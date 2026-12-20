@@ -40,7 +40,6 @@ DEFAULT_ONLINE_ADALN_HOST_CACHE_GB: float = 8.0
 # Resident adaln_proj is ~24.2 GiB / tp_size while the online GPU slab is
 # ~2.30 GiB unsharded; beyond tp_size=8 the slab would exceed sharded weights.
 DEFAULT_ONLINE_ADALN_MAX_TP_SIZE: int = 8
-_ONLINE_ADALN_COMPATIBLE_QUANTIZATIONS = (None, "fp8", "mxfp8")
 
 
 @dataclass
@@ -331,8 +330,7 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
                 and names_gguf_checkpoint(os.path.expanduser(weights_override))
             )
             component_quant_ok = all(
-                server_args.component_quantizations.get(comp)
-                in _ONLINE_ADALN_COMPATIBLE_QUANTIZATIONS
+                server_args.component_quantizations.get(comp) is None
                 for comp in dit_components
             )
             residency_ok = all(
@@ -344,6 +342,7 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
                 and current_platform.is_cuda_alike()
                 and server_args.performance_mode != "manual"
                 and server_args.minimax_h3_adaln_cache_path is None
+                and server_args.admin_api_key is None
                 and server_args.lora_path is None
                 and not server_args.lora_paths
                 and not server_args.allow_request_lora_paths
@@ -351,7 +350,8 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
                 and not server_args.use_fsdp_inference
                 and (server_args.tp_size or 1) <= DEFAULT_ONLINE_ADALN_MAX_TP_SIZE
                 and residency_ok
-                and server_args.quantization in _ONLINE_ADALN_COMPATIBLE_QUANTIZATIONS
+                and server_args.quantization is None
+                and not server_args.quantization_overrides
                 and component_quant_ok
                 and not is_gguf_override
             ):

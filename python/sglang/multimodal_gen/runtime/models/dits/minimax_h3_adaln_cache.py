@@ -52,6 +52,7 @@ _FP32_DTYPE = torch.float32
 # without them (Diffusers layout, quantized export) cannot serve as a rebuild
 # source.
 _NATIVE_ADALN_PROBE_KEY = "blocks.0.adaln_proj.linear.weight"
+_NATIVE_ADALN_FLOAT_DTYPES = frozenset({"BF16", "F16", "F32"})
 
 
 # A ref2va request carrying both a visual and an audio reference reaches four
@@ -77,6 +78,59 @@ def has_native_adaln_weights(weight_files: Sequence[str]) -> bool:
             if _NATIVE_ADALN_PROBE_KEY in handle.keys():
                 return True
     return False
+
+
+def validate_native_adaln_weights(
+    weight_files: Sequence[str],
+    *,
+    num_layers: int,
+    hidden_size: int,
+    time_embed_dim: int,
+) -> str | None:
+    """Verify every required native adaln_proj tensor's presence, shape, and dtype.
+
+    Reads safetensors headers only (zero tensor data). Returns ``None`` when
+    all required unquantized projection weights and biases are present and
+    valid, or a short incompatibility description otherwise.
+    """
+    if not weight_files:
+        return "checkpoint has no safetensors files"
+    block_width = 6 * MINIMAX_H3_ADALN_MODALITY_NUM * hidden_size
+    final_width = 2 * hidden_size
+    expected: dict[str, list[int]] = {}
+    for layer in range(num_layers):
+        prefix = f"blocks.{layer}.adaln_proj.linear"
+        expected[f"{prefix}.weight"] = [block_width, time_embed_dim]
+        expected[f"{prefix}.bias"] = [block_width]
+    expected["final_layer.adaln_proj.linear.weight"] = [final_width, time_embed_dim]
+    expected["final_layer.adaln_proj.linear.bias"] = [final_width]
+
+    found: dict[str, tuple[list[int], str]] = {}
+    for file in weight_files:
+        with safe_open(file, framework="pt", device="cpu") as handle:
+            for key in handle.keys():
+                if key in expected and key not in found:
+                    tensor_slice = handle.get_slice(key)
+                    found[key] = (
+                        list(tensor_slice.get_shape()),
+                        str(tensor_slice.get_dtype()),
+                    )
+
+    for key, want_shape in expected.items():
+        meta = found.get(key)
+        if meta is None:
+            return f"missing native tensor {key!r}"
+        got_shape, got_dtype = meta
+        if got_shape != want_shape:
+            return (
+                f"unexpected shape for {key!r}: got {got_shape}, expected {want_shape}"
+            )
+        if got_dtype not in _NATIVE_ADALN_FLOAT_DTYPES:
+            return (
+                f"unsupported dtype {got_dtype!r} for {key!r} "
+                "(expected BF16, F16, or F32)"
+            )
+    return None
 
 
 def native_adaln_weight_files(weights_path: str) -> list[str]:
@@ -390,17 +444,20 @@ def _allocate_host_slab(
 
 def _all_ranks_min(value: int, *, device: torch.device) -> int:
     """Every rank must run the same tier capacity or build()'s collectives
-    desynchronize; MIN over the world group is the conservative agreement."""
+    desynchronize; MIN over the world CPU group works for both resident GPU
+    and CPU-starting component-offloaded DiTs without sending CPU tensors to
+    NCCL."""
+    del device
     if not torch.distributed.is_initialized() or not world_group_is_initialized():
         return value
     if torch.distributed.get_world_size() == 1:
         return value
-    probe = torch.tensor(
-        [value],
-        dtype=torch.int64,
-        device=device if device.type == "cuda" else "cpu",
+    probe = torch.tensor([value], dtype=torch.int64, device="cpu")
+    torch.distributed.all_reduce(
+        probe,
+        op=torch.distributed.ReduceOp.MIN,
+        group=get_world_group().cpu_group,
     )
-    probe = get_world_group().all_reduce(probe, op=torch.distributed.ReduceOp.MIN)
     return int(probe.item())
 
 
@@ -778,57 +835,93 @@ class MiniMaxH3AdalnCache(nn.Module):
         sp_size, sp_rank, sp_group = _get_sp_shard_context()
         owned_layers = range(sp_rank, self.num_layers, sp_size)
         owns_final = sp_rank == 0
+        # Match the resident parameter dtype (or fp32 in explicit fp32 mode) so
+        # native unquantized FP32/FP16 weight overrides do not mismatch the
+        # BF16 timestep embedding in F.linear.
+        target_dtype = _FP32_DTYPE if self.precision == "fp32" else slots[0][2].dtype
 
+        local_error: BaseException | None = None
         if owned_layers or owns_final:
-            with ExitStack() as stack:
-                index = {}
-                move_to = None
-                for f in self.weight_files:
-                    handle, move_to = on_device_or_cpu(
-                        partial(safe_open, f, framework="pt"), device=str(device)
-                    )
-                    stack.enter_context(handle)
-                    index.update(dict.fromkeys(handle.keys(), handle))
-
-                def read_shard(name: str, out_features: int) -> torch.Tensor:
-                    if tp_size == 1:
-                        tensor = index[name].get_tensor(name)
-                    else:
-                        shard = out_features // tp_size
-                        start = tp_rank * shard
-                        tensor = index[name].get_slice(name)[start : start + shard]
-                    if move_to is not None:
-                        tensor = tensor.to(move_to)
-                    if self.precision == "fp32":
-                        tensor = tensor.float()
-                    return tensor
-
-                def project(adaln_input: torch.Tensor, weight, bias) -> torch.Tensor:
-                    out = nn.functional.linear(adaln_input, weight, bias)
-                    return tensor_model_parallel_all_gather(out) if tp_size > 1 else out
-
-                for layer in owned_layers:
-                    prefix = f"blocks.{layer}.adaln_proj.linear"
-                    weight = read_shard(f"{prefix}.weight", self.block_width)
-                    bias = read_shard(f"{prefix}.bias", self.block_width)
-                    for slot, length, adaln_input in slots:
-                        self.block_params[slot, :length, layer] = project(
-                            adaln_input, weight, bias
+            try:
+                with ExitStack() as stack:
+                    index = {}
+                    move_to = None
+                    for f in self.weight_files:
+                        handle, move_to = on_device_or_cpu(
+                            partial(safe_open, f, framework="pt"), device=str(device)
                         )
-                    del weight, bias
-                if owns_final:
-                    prefix = "final_layer.adaln_proj.linear"
-                    weight = read_shard(f"{prefix}.weight", self.final_width)
-                    bias = read_shard(f"{prefix}.bias", self.final_width)
-                    for slot, length, adaln_input in slots:
-                        self.final_params[slot, :length] = project(
-                            adaln_input, weight, bias
+                        stack.enter_context(handle)
+                        index.update(dict.fromkeys(handle.keys(), handle))
+
+                    def read_shard(name: str, out_features: int) -> torch.Tensor:
+                        if tp_size == 1:
+                            tensor = index[name].get_tensor(name)
+                        else:
+                            shard = out_features // tp_size
+                            start = tp_rank * shard
+                            tensor = index[name].get_slice(name)[start : start + shard]
+                        if move_to is not None:
+                            tensor = tensor.to(move_to)
+                        if tensor.dtype != target_dtype:
+                            tensor = tensor.to(target_dtype)
+                        return tensor
+
+                    def project(
+                        adaln_input: torch.Tensor, weight, bias
+                    ) -> torch.Tensor:
+                        out = nn.functional.linear(adaln_input, weight, bias)
+                        return (
+                            tensor_model_parallel_all_gather(out)
+                            if tp_size > 1
+                            else out
                         )
-                    del weight, bias
+
+                    for layer in owned_layers:
+                        prefix = f"blocks.{layer}.adaln_proj.linear"
+                        weight = read_shard(f"{prefix}.weight", self.block_width)
+                        bias = read_shard(f"{prefix}.bias", self.block_width)
+                        for slot, length, adaln_input in slots:
+                            self.block_params[slot, :length, layer] = project(
+                                adaln_input, weight, bias
+                            )
+                        del weight, bias
+                    if owns_final:
+                        prefix = "final_layer.adaln_proj.linear"
+                        weight = read_shard(f"{prefix}.weight", self.final_width)
+                        bias = read_shard(f"{prefix}.bias", self.final_width)
+                        for slot, length, adaln_input in slots:
+                            self.final_params[slot, :length] = project(
+                                adaln_input, weight, bias
+                            )
+                        del weight, bias
+            except Exception as exc:
+                local_error = exc
 
         if sp_size <= 1:
+            if local_error is not None:
+                raise local_error
             return
         assert sp_group is not None
+        # Coordinate owner-side read/projection errors over the CPU group before
+        # entering the broadcasts so an error on one owner aborts every SP peer
+        # symmetrically instead of stranding peers in a collective.
+        err_flag = torch.tensor(
+            [1 if local_error is not None else 0],
+            dtype=torch.int32,
+            device="cpu",
+        )
+        torch.distributed.all_reduce(
+            err_flag,
+            op=torch.distributed.ReduceOp.MAX,
+            group=sp_group.cpu_group,
+        )
+        if int(err_flag.item()) > 0:
+            if local_error is not None:
+                raise local_error
+            raise RuntimeError(
+                "MiniMax H3 AdaLN SP rebuild aborted because a peer SP rank "
+                "failed during checkpoint projection"
+            )
         # Each SP rank read and projected 1/sp_size of the layers in parallel
         # at exact full-width GEMM shape; broadcast the compact projected
         # outputs (~180 KiB/layer/timestep) across the SP group using one

@@ -19,12 +19,18 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
-from ..constants import MINIMAX_H3_SIGMAS_EXTRA_KEY
+from ..constants import (
+    MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY,
+    MINIMAX_H3_SIGMAS_EXTRA_KEY,
+)
 
 
 class MiniMaxH3TimestepPreparationStage(PipelineStage):
     deduplicated_tensor_tree_output_fields = ("timesteps", "sigmas")
-    deduplicated_extra_tensor_tree_output_keys = (MINIMAX_H3_SIGMAS_EXTRA_KEY,)
+    deduplicated_extra_tensor_tree_output_keys = (
+        MINIMAX_H3_SIGMAS_EXTRA_KEY,
+        MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY,
+    )
 
     def __init__(
         self,
@@ -159,6 +165,7 @@ class MiniMaxH3TimestepPreparationStage(PipelineStage):
         # every interval, so the fused heads' in-block weights are unchanged.
         sigma_max = float(config.get("sigma_max", 1.0))
         sigmas = batch.extra[MINIMAX_H3_SIGMAS_EXTRA_KEY]
+        prewarm: dict[str, list[float]] = {}
         for modality in ("video", "audio"):
             full_expected = minimax_h3_time_shift_sigmas(
                 num_steps=config["num_inference_steps"],
@@ -170,9 +177,7 @@ class MiniMaxH3TimestepPreparationStage(PipelineStage):
                 # as serving rather than rescaling a shorter grid to [1, 0].
                 expected = full_expected[: batch.num_inference_steps + 1]
                 if batch.num_inference_steps < config["num_inference_steps"]:
-                    sigmas[f"full_{modality}"] = [
-                        sigma * sigma_max for sigma in full_expected
-                    ]
+                    prewarm[modality] = [sigma * sigma_max for sigma in full_expected]
             else:
                 actual = sigmas[modality]
                 if len(actual) != len(expected) or any(
@@ -186,6 +191,8 @@ class MiniMaxH3TimestepPreparationStage(PipelineStage):
                     )
             if batch.is_warmup or sigma_max != 1.0:
                 sigmas[modality] = [sigma * sigma_max for sigma in expected]
+        if prewarm:
+            batch.extra[MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY] = prewarm
 
     @staticmethod
     def _publish_native_timestep_state(batch: Req) -> None:
@@ -280,6 +287,7 @@ class MiniMaxH3TimestepPreparationStage(PipelineStage):
             # warmup truncates the trained rungs instead of rescaling a shorter grid
             num_steps = len(trained)
         sigmas: dict[str, list[float]] = {}
+        prewarm: dict[str, list[float]] = {}
         full_serving_steps = len(trained) if trained is not None else 50
         for modality in ("video", "audio"):
             full_grid = minimax_h3_time_shift_sigmas(
@@ -293,7 +301,7 @@ class MiniMaxH3TimestepPreparationStage(PipelineStage):
             else:
                 sigmas[modality] = full_grid
             if batch.is_warmup and requested_num_steps < full_serving_steps:
-                sigmas[f"full_{modality}"] = (
+                prewarm[modality] = (
                     full_grid
                     if num_steps == full_serving_steps
                     else minimax_h3_time_shift_sigmas(
@@ -304,6 +312,8 @@ class MiniMaxH3TimestepPreparationStage(PipelineStage):
                     )
                 )
         batch.extra[MINIMAX_H3_SIGMAS_EXTRA_KEY] = sigmas
+        if prewarm:
+            batch.extra[MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY] = prewarm
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
         result = VerificationResult()

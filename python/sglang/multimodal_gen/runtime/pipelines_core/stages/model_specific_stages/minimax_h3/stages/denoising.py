@@ -45,6 +45,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     DenoisingStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+    MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY,
     MINIMAX_H3_HIGH_QUALITY_CACHE_DIT_PHASES,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
@@ -1010,6 +1011,11 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                             step, _target_rows_to_latents(ctx, target_rows.clone())
                         )
 
+                prewarm_sigmas = (
+                    batch.extra.get(MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY)
+                    if batch.is_warmup
+                    else None
+                )
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     model=model,
                     model_forward=partial(
@@ -1028,10 +1034,10 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     sigmas_video=sigmas_video,
                     sigmas_audio=[float(v) for v in ctx.sigmas["audio"]],
                     adaln_prewarm_sigmas_video=(
-                        ctx.sigmas.get("full_video") if batch.is_warmup else None
+                        prewarm_sigmas.get("video") if prewarm_sigmas else None
                     ),
                     adaln_prewarm_sigmas_audio=(
-                        ctx.sigmas.get("full_audio") if batch.is_warmup else None
+                        prewarm_sigmas.get("audio") if prewarm_sigmas else None
                     ),
                     device=device,
                     imgvid_cond_noise_aug_for_inference=float(imgvid_noise_aug),

@@ -1,20 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for MiniMax-H3 video default-on online AdaLN and its 5 safety guards."""
+"""Unit tests for MiniMax-H3 video default-on online AdaLN and its safety guards."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from safetensors.torch import save_file
+from torch import nn
 
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
-    MINIMAX_H3_ADALN_MODALITY_NUM,
     MiniMaxH3DiTArchConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs import minimax_h3 as video_config
+from sglang.multimodal_gen.configs.pipeline_configs import minimax_h3_vdn as vdn_config
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     DEFAULT_ONLINE_ADALN_HOST_CACHE_GB,
     FastH3OmniPipelineConfig,
@@ -23,6 +27,17 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     PiH3PipelineConfig,
     PikaH3FlexPipelineConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_vdn import (
+    VDNH3PipelineConfig,
+)
+from sglang.multimodal_gen.runtime.cache.conditioning import (
+    invalidate_conditioning_caches,
+)
+from sglang.multimodal_gen.runtime.distributed import (
+    group_coordinator,
+    parallel_state,
+)
+from sglang.multimodal_gen.runtime.loader import transformer_load_utils
 from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
     _check_minimax_h3_online_adaln_compat,
 )
@@ -33,8 +48,10 @@ from sglang.multimodal_gen.runtime.models.dits import minimax_h3_adaln_cache
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     MiniMaxH3AdalnCache,
     has_native_adaln_weights,
+    validate_native_adaln_weights,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+    MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY,
     MINIMAX_H3_SIGMAS_EXTRA_KEY,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
@@ -43,10 +60,25 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.timestep_preparation import (
     MiniMaxH3TimestepPreparationStage,
 )
-from sglang.multimodal_gen.runtime.platforms.interface import Platform, PlatformEnum
+from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
+from sglang.multimodal_gen.runtime.platforms.interface import (
+    AttentionBackendEnum,
+    Platform,
+    PlatformEnum,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_module
 from sglang.multimodal_gen.runtime.server_args import server_args as args_module
+from sglang.multimodal_gen.test.unit.test_minimax_h3_adaln_cache import (
+    _ARCH,
+    _BLOCK_WIDTH,
+    _FINAL_WIDTH,
+    _PAGE_BYTES,
+    _cache_mode_model,
+    _embed,
+    _weights_fill,
+    _write_online_weights,
+)
 from sglang.multimodal_gen.test.unit.test_minimax_h3_denoise_loop import (
     _branch as _video_branch,
 )
@@ -57,15 +89,6 @@ from sglang.multimodal_gen.test.unit.test_minimax_h3_image_server_args import (
 
 pytestmark = pytest.mark.usefixtures("single_process_model_parallel")
 
-_ARCH = MiniMaxH3DiTArchConfig(
-    num_layers=4,
-    hidden_size=4,
-    time_embed_dim=3,
-)
-_BLOCK_WIDTH = 6 * MINIMAX_H3_ADALN_MODALITY_NUM * _ARCH.hidden_size
-_FINAL_WIDTH = 2 * _ARCH.hidden_size
-_PAGE_BYTES = (_ARCH.num_layers * _BLOCK_WIDTH + _FINAL_WIDTH) * 2
-
 
 class _SimulatedCPU(Platform):
     _enum = PlatformEnum.CPU
@@ -73,29 +96,36 @@ class _SimulatedCPU(Platform):
     device_type = "cpu"
 
 
-def _weights_fill(*shape: int, scale: float = 1.0) -> torch.Tensor:
-    values = torch.arange(int(torch.tensor(shape).prod()), dtype=torch.float32)
-    return (((values % 13) - 6) * 0.01 * scale).reshape(shape).bfloat16()
+class _SimulatedBlackwell(SimulatedCUDA):
+    device_name = "CPU-test-simulated-Blackwell"
+
+    def is_blackwell(self) -> bool:
+        return True
 
 
-def _write_native_weights(path: Path, *, num_layers: int = _ARCH.num_layers) -> None:
+def _write_bf16_weights(
+    path: Path, *, num_layers: int = _ARCH.num_layers, omit: str | None = None
+) -> None:
     tensors: dict[str, torch.Tensor] = {}
     for layer in range(num_layers):
         prefix = f"blocks.{layer}.adaln_proj.linear"
+        scale = 1.0 + 0.1 * layer
         tensors[f"{prefix}.weight"] = _weights_fill(
-            _BLOCK_WIDTH, _ARCH.time_embed_dim, scale=1.0 + 0.1 * layer
-        )
-        tensors[f"{prefix}.bias"] = _weights_fill(_BLOCK_WIDTH, scale=1.0 + 0.1 * layer)
+            _BLOCK_WIDTH, _ARCH.time_embed_dim, scale=scale
+        ).bfloat16()
+        tensors[f"{prefix}.bias"] = _weights_fill(_BLOCK_WIDTH, scale=scale).bfloat16()
     prefix = "final_layer.adaln_proj.linear"
     tensors[f"{prefix}.weight"] = _weights_fill(
         _FINAL_WIDTH, _ARCH.time_embed_dim, scale=2.0
-    )
-    tensors[f"{prefix}.bias"] = _weights_fill(_FINAL_WIDTH, scale=2.0)
+    ).bfloat16()
+    tensors[f"{prefix}.bias"] = _weights_fill(_FINAL_WIDTH, scale=2.0).bfloat16()
+    if omit is not None:
+        tensors.pop(omit)
     save_file(tensors, path)
 
 
-def _embed(timesteps: torch.Tensor) -> torch.Tensor:
-    return timesteps[:, None].expand(-1, _ARCH.time_embed_dim).bfloat16()
+def _embed_bf16(timesteps: torch.Tensor) -> torch.Tensor:
+    return _embed(timesteps).bfloat16()
 
 
 @pytest.fixture
@@ -114,7 +144,13 @@ def make_video_server(monkeypatch, tmp_path):
             if platform_cls is not _SimulatedCPU
             else _SimulatedCPU()
         )
-        for module in (args_module, auto_tune_module, video_config):
+        for module in (
+            args_module,
+            auto_tune_module,
+            video_config,
+            vdn_config,
+            transformer_load_utils,
+        ):
             monkeypatch.setattr(module, "current_platform", platform)
         if platform_cls is SimulatedROCm:
             monkeypatch.setattr(
@@ -209,11 +245,25 @@ def test_subclasses_opt_in_or_out_of_auto_online_adaln(
         (140, {"component_residency": "transformer=layerwise-offload"}),
         (140, {"performance_mode": "manual"}),
         (140, {"minimax_h3_adaln_cache_path": "/tmp/adaln.safetensors"}),
+        # Servers exposing admin weight-mutation routes preserve resident mode
+        # by default so /update_weights_from_tensor and adaln_proj LoRAs work.
+        (140, {"admin_api_key": "test-admin-key"}),
         (140, {"lora_path": "/tmp/adapter.safetensors"}),
         (140, {"allow_request_lora_paths": True}),
         (140, {"use_fsdp_inference": True, "num_gpus": 2}),
         (140, {"comfyui_mode": True}),
+        # Any quantization keeps resident AdaLN quantization by default.
         (140, {"quantization": "int8"}),
+        (140, {"quantization": "fp8"}),
+        (140, {"quantization": "mxfp8"}),
+        (140, {"component_quantizations": {"transformer": "fp8"}}),
+        (
+            140,
+            {
+                "quantization": "fp8",
+                "quantization_overrides": ["blocks.0.*=convrot_int8"],
+            },
+        ),
         (140, {"transformer_weights_path": "/tmp/model.gguf"}),
     ],
 )
@@ -223,6 +273,49 @@ def test_incompatible_or_layerwise_configs_do_not_auto_enable(
     args = make_video_server(memory_gib, **kwargs)
     assert args.minimax_h3_adaln_online is False
     assert args.minimax_h3_adaln_online_auto is False
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"quantization": "fp8"},
+        {"admin_api_key": "test-admin-key"},
+    ],
+)
+def test_explicit_online_adaln_still_honors_user_opt_in(make_video_server, kwargs):
+    args = make_video_server(140, minimax_h3_adaln_online=True, **kwargs)
+    assert args.minimax_h3_adaln_online is True
+    assert args.minimax_h3_adaln_online_auto is False
+
+
+def test_vdn_h3_blackwell_default_mxfp8_does_not_auto_enable(
+    make_video_server, monkeypatch
+):
+    # Resolve hybrid_window_attn_h3 without requiring CUDA backend registration.
+    monkeypatch.setattr(
+        VDNH3PipelineConfig,
+        "resolve_transformer_attention_backend",
+        lambda self, sa: AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3,
+    )
+    args = make_video_server(
+        268,
+        config=VDNH3PipelineConfig(),
+        platform_cls=_SimulatedBlackwell,
+    )
+    assert args.quantization == "mxfp8"
+    assert args.minimax_h3_adaln_online is False
+    assert args.minimax_h3_adaln_online_auto is False
+
+    # Opting out of MXFP8 (bf16) leaves VDN-H3 unquantized so auto-enable applies.
+    bf16_args = make_video_server(
+        268,
+        config=VDNH3PipelineConfig(),
+        platform_cls=_SimulatedBlackwell,
+        quantization="bf16",
+    )
+    assert bf16_args.quantization is None
+    assert bf16_args.minimax_h3_adaln_online is True
+    assert bf16_args.minimax_h3_adaln_online_auto is True
 
 
 def test_cpu_platform_does_not_auto_enable(make_video_server):
@@ -243,29 +336,36 @@ def test_gguf_validation_falls_back_when_auto_but_rejects_explicit(make_video_se
         _validate_gguf_runtime_support(explicit_args, component_name="transformer")
 
 
-def test_checkpoint_compat_checks_all_incompatible_variants(tmp_path):
+def test_checkpoint_compat_validates_layout_quant_and_full_adaln_headers(tmp_path):
     native_file = tmp_path / "native.safetensors"
-    _write_native_weights(native_file)
+    _write_bf16_weights(native_file)
+    fp32_file = tmp_path / "fp32.safetensors"
+    _write_online_weights(fp32_file, scale=1.0)
     other_file = tmp_path / "other.safetensors"
     save_file({"unrelated.weight": torch.zeros(1)}, other_file)
 
     assert has_native_adaln_weights([str(native_file)]) is True
     assert has_native_adaln_weights([str(other_file)]) is False
 
-    good_arch = MiniMaxH3DiTArchConfig()
     good_quant = SimpleNamespace(gguf_file=None, runtime_quant_config=None)
-    assert _check_minimax_h3_online_adaln_compat(
-        is_minimax_h3=True,
-        adaln_cache_path=None,
-        lora_path=None,
-        adaln_online_auto=True,
-        arch_config=good_arch,
-        quant_spec=good_quant,
-        safetensors_list=[str(native_file)],
-    ) == (None, "")
+    for weight_file in (native_file, fp32_file):
+        assert _check_minimax_h3_online_adaln_compat(
+            is_minimax_h3=True,
+            adaln_cache_path=None,
+            lora_path=None,
+            adaln_online_auto=True,
+            arch_config=_ARCH,
+            quant_spec=good_quant,
+            safetensors_list=[str(weight_file)],
+        ) == (None, "")
 
     # Diffusers layout
-    diffusers_arch = MiniMaxH3DiTArchConfig(checkpoint_uses_diffusers_layout=True)
+    diffusers_arch = MiniMaxH3DiTArchConfig(
+        num_layers=_ARCH.num_layers,
+        hidden_size=_ARCH.hidden_size,
+        time_embed_dim=_ARCH.time_embed_dim,
+        checkpoint_uses_diffusers_layout=True,
+    )
     reason, err = _check_minimax_h3_online_adaln_compat(
         is_minimax_h3=True,
         adaln_cache_path=None,
@@ -278,7 +378,12 @@ def test_checkpoint_compat_checks_all_incompatible_variants(tmp_path):
     assert reason == "Diffusers-layout checkpoint" and "Diffusers-layout" in err
 
     # Pruned AdaLN curve
-    pruned_arch = MiniMaxH3DiTArchConfig(adaln_curve_grid=64)
+    pruned_arch = MiniMaxH3DiTArchConfig(
+        num_layers=_ARCH.num_layers,
+        hidden_size=_ARCH.hidden_size,
+        time_embed_dim=_ARCH.time_embed_dim,
+        adaln_curve_grid=64,
+    )
     reason, err = _check_minimax_h3_online_adaln_compat(
         is_minimax_h3=True,
         adaln_cache_path=None,
@@ -299,13 +404,13 @@ def test_checkpoint_compat_checks_all_incompatible_variants(tmp_path):
         adaln_cache_path=None,
         lora_path=None,
         adaln_online_auto=True,
-        arch_config=good_arch,
+        arch_config=_ARCH,
         quant_spec=SimpleNamespace(gguf_file=None, runtime_quant_config=serialized_fp8),
         safetensors_list=[str(native_file)],
     )
     assert reason is not None and "online" in err
 
-    # Online FP8 remains compatible
+    # Explicit online FP8 remains compatible with native BF16 checkpoint
     online_fp8 = SimpleNamespace(
         get_name=lambda: "fp8", is_checkpoint_fp8_serialized=False
     )
@@ -313,160 +418,396 @@ def test_checkpoint_compat_checks_all_incompatible_variants(tmp_path):
         is_minimax_h3=True,
         adaln_cache_path=None,
         lora_path=None,
-        adaln_online_auto=True,
-        arch_config=good_arch,
+        adaln_online_auto=False,
+        arch_config=_ARCH,
         quant_spec=SimpleNamespace(gguf_file=None, runtime_quant_config=online_fp8),
         safetensors_list=[str(native_file)],
     ) == (None, "")
 
-    # Missing native adaln_proj tensors
+    # Missing final bias (block-0 probe alone would miss this!)
+    missing_bias = tmp_path / "missing_final_bias.safetensors"
+    _write_bf16_weights(missing_bias, omit="final_layer.adaln_proj.linear.bias")
+    err_msg = validate_native_adaln_weights(
+        [str(missing_bias)],
+        num_layers=_ARCH.num_layers,
+        hidden_size=_ARCH.hidden_size,
+        time_embed_dim=_ARCH.time_embed_dim,
+    )
+    assert err_msg is not None and "final_layer.adaln_proj.linear.bias" in err_msg
+
+    # Wrong tensor shape
+    bad_shape = tmp_path / "bad_shape.safetensors"
+    bad_shape_tensors = {}
+    for layer in range(_ARCH.num_layers):
+        prefix = f"blocks.{layer}.adaln_proj.linear"
+        bad_shape_tensors[f"{prefix}.weight"] = torch.zeros(
+            _BLOCK_WIDTH, _ARCH.time_embed_dim, dtype=torch.bfloat16
+        )
+        bad_shape_tensors[f"{prefix}.bias"] = torch.zeros(
+            _BLOCK_WIDTH, dtype=torch.bfloat16
+        )
+    bad_shape_tensors["blocks.1.adaln_proj.linear.weight"] = torch.zeros(
+        _BLOCK_WIDTH - 1, _ARCH.time_embed_dim, dtype=torch.bfloat16
+    )
+    bad_shape_tensors["final_layer.adaln_proj.linear.weight"] = torch.zeros(
+        _FINAL_WIDTH, _ARCH.time_embed_dim, dtype=torch.bfloat16
+    )
+    bad_shape_tensors["final_layer.adaln_proj.linear.bias"] = torch.zeros(
+        _FINAL_WIDTH, dtype=torch.bfloat16
+    )
+    save_file(bad_shape_tensors, bad_shape)
+    err_msg = validate_native_adaln_weights(
+        [str(bad_shape)],
+        num_layers=_ARCH.num_layers,
+        hidden_size=_ARCH.hidden_size,
+        time_embed_dim=_ARCH.time_embed_dim,
+    )
+    assert err_msg is not None and "unexpected shape" in err_msg
+
+    # Quantized integer dtype in an unquantized-claimed checkpoint
+    bad_dtype = tmp_path / "bad_dtype.safetensors"
+    bad_shape_tensors["blocks.1.adaln_proj.linear.weight"] = torch.zeros(
+        _BLOCK_WIDTH, _ARCH.time_embed_dim, dtype=torch.int8
+    )
+    save_file(bad_shape_tensors, bad_dtype)
+    err_msg = validate_native_adaln_weights(
+        [str(bad_dtype)],
+        num_layers=_ARCH.num_layers,
+        hidden_size=_ARCH.hidden_size,
+        time_embed_dim=_ARCH.time_embed_dim,
+    )
+    assert err_msg is not None and "unsupported dtype" in err_msg
+
+    # Completely missing native adaln_proj tensors
     reason, err = _check_minimax_h3_online_adaln_compat(
         is_minimax_h3=True,
         adaln_cache_path=None,
         lora_path=None,
         adaln_online_auto=True,
-        arch_config=good_arch,
+        arch_config=_ARCH,
         quant_spec=good_quant,
         safetensors_list=[str(other_file)],
     )
     assert reason is not None and "native adaln_proj" in err
 
 
-@pytest.mark.parametrize("sp_size", [2, 4, 6])
-def test_sp_layer_sharding_matches_single_rank_bit_exactly(
-    tmp_path, monkeypatch, sp_size
-):
-    weight_path = tmp_path / "model.safetensors"
-    _write_native_weights(weight_path)
-    plans = [torch.tensor([0.125, 0.5]), torch.tensor([0.75, 0.999])]
+def test_match_mode_casts_fp32_native_weights_to_bf16_embedding_dtype(tmp_path):
+    """Native FP32 weight overrides must cast to match BF16 embeddings just like
+    resident parameter loading, rather than failing in F.linear."""
+    fp32_file = tmp_path / "fp32.safetensors"
+    _write_online_weights(fp32_file, scale=1.5)
+    plan = torch.tensor([0.25, 0.75])
 
-    ref = MiniMaxH3AdalnCache(
-        _ARCH, weight_files=[str(weight_path)], max_plans=4, max_plan_width=2
+    cache = MiniMaxH3AdalnCache(
+        _ARCH,
+        weight_files=[str(fp32_file)],
+        max_plans=2,
+        max_plan_width=2,
+        precision="match",
     )
-    ref.load(torch.device("cpu"))
-    ref.build(plans, embed=_embed)
+    cache.load(torch.device("cpu"))
+    cache.build([plan], embed=_embed_bf16)
 
-    # Simulate sp_size independent rank caches sharing one synchronous broadcast
-    # medium, verifying each rank reads ONLY its sharded layers and finishes
-    # bit-identical to the sp_size=1 reference.
-    caches = []
-    for _ in range(sp_size):
+    slot = int(cache.resolve_slots([plan])[0])
+    embed_val = _embed_bf16(plan)
+    expected_w0 = _weights_fill(
+        _BLOCK_WIDTH, _ARCH.time_embed_dim, scale=1.5
+    ).bfloat16()
+    expected_b0 = _weights_fill(_BLOCK_WIDTH, scale=1.5).bfloat16()
+    expected_block0 = nn.functional.linear(embed_val, expected_w0, expected_b0)
+    assert torch.equal(cache.block_params[slot, :2, 0], expected_block0)
+
+
+def test_online_cache_invalidates_both_tiers_on_conditioning_epoch_change(tmp_path):
+    """Runtime /v1/set_lora updates targeting time_embedder advance the
+    conditioning weights epoch and must drop both GPU and host cache tiers."""
+    weight_path = tmp_path / "model.safetensors"
+    _write_bf16_weights(weight_path)
+    cache = MiniMaxH3AdalnCache(
+        _ARCH,
+        weight_files=[str(weight_path)],
+        max_plans=2,
+        max_plan_width=1,
+        host_cache_bytes=16 * _PAGE_BYTES,
+    )
+    cache.load(torch.device("cpu"))
+    model = _cache_mode_model(cache)
+
+    class _TimeEmbedder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(1, _ARCH.time_embed_dim, bias=False)
+            with torch.no_grad():
+                self.proj.weight.copy_(
+                    torch.arange(
+                        1, _ARCH.time_embed_dim + 1, dtype=torch.float32
+                    ).unsqueeze(1)
+                    * 0.25
+                )
+
+        def forward(self, timesteps: torch.Tensor) -> torch.Tensor:
+            return self.proj(timesteps[:, None])
+
+    model.time_embedder = _TimeEmbedder()
+    orig_weight = model.time_embedder.proj.weight.detach().clone()
+
+    plan_a = torch.tensor([0.25])
+    plan_b = torch.tensor([0.5])
+    plan_c = torch.tensor([0.75])
+    plan_d = torch.tensor([0.9])
+
+    # Warm [plan_a, plan_b] on GPU, then push them into the host tier with [c, d].
+    slots_ab = model.prepare_adaln_plans([plan_a, plan_b])
+    before_a = cache.block_params[int(slots_ab[0]), :1].clone()
+    before_b = cache.block_params[int(slots_ab[1]), :1].clone()
+    assert cache.rebuilds == 1
+
+    model.prepare_adaln_plans([plan_c, plan_d])
+    assert cache.rebuilds == 2
+
+    # Simulate runtime LoRA activation on time_embedder: both GPU ([c, d]) and
+    # host ([a, b]) entries must be dropped before recomputing.
+    with torch.no_grad():
+        model.time_embedder.proj.weight.mul_(3.0)
+    invalidate_conditioning_caches([model.time_embedder])
+
+    slots_after = model.prepare_adaln_plans([plan_a, plan_b])
+    after_a = cache.block_params[int(slots_after[0]), :1].clone()
+    after_b = cache.block_params[int(slots_after[1]), :1].clone()
+    assert cache.rebuilds == 3
+    assert cache.stats.host_hit_plans == 0
+    assert not torch.equal(after_a, before_a)
+    assert not torch.equal(after_b, before_b)
+
+    # Repeating the same schedule under the active LoRA hits the GPU slab.
+    model.prepare_adaln_plans([plan_a, plan_b])
+    assert cache.rebuilds == 3
+
+    # Simulate LoRA deactivation: restoring time_embedder weights + advancing
+    # the epoch recomputes outputs bit-exact with the original pre-LoRA plans.
+    with torch.no_grad():
+        model.time_embedder.proj.weight.copy_(orig_weight)
+    invalidate_conditioning_caches([model.time_embedder])
+
+    slots_restored = model.prepare_adaln_plans([plan_a, plan_b])
+    assert cache.rebuilds == 4
+    assert torch.equal(cache.block_params[int(slots_restored[0]), :1], before_a)
+    assert torch.equal(cache.block_params[int(slots_restored[1]), :1], before_b)
+
+
+def _sp2_distributed_worker(
+    rank: int,
+    init_method: str,
+    full_path_str: str,
+    single_layer_path_str: str,
+    missing_bias_path_str: str,
+    ref_tensors_path_str: str,
+) -> None:
+    with patch.object(group_coordinator, "current_platform", CpuPlatform()):
+        parallel_state.init_distributed_environment(
+            world_size=2,
+            rank=rank,
+            local_rank=0,
+            distributed_init_method=init_method,
+            backend="gloo",
+            timeout=30,
+        )
+        parallel_state.initialize_model_parallel(
+            sequence_parallel_degree=2,
+            ulysses_degree=2,
+            backend="gloo",
+        )
+    try:
+        plans = [torch.tensor([0.125, 0.5]), torch.tensor([0.75, 0.999])]
+        refs = torch.load(ref_tensors_path_str, weights_only=True)
+
+        # 1. CPU-starting component-offloaded DiT with host tier enabled:
+        # _all_ranks_min() must reduce over cpu_group without failing.
         cache = MiniMaxH3AdalnCache(
-            _ARCH, weight_files=[str(weight_path)], max_plans=4, max_plan_width=2
+            _ARCH,
+            weight_files=[full_path_str],
+            max_plans=4,
+            max_plan_width=2,
+            host_cache_bytes=16 * _PAGE_BYTES,
         )
         cache.load(torch.device("cpu"))
-        caches.append(cache)
+        assert cache._host_tier is not None and cache._host_tier.num_pages == 16
 
-    reads_by_rank: list[list[str]] = [[] for _ in range(sp_size)]
-    real_safe_open = minimax_h3_adaln_cache.safe_open
+        # 2. SP=2 happy path: strict disjoint layer ownership + bit-exact parity.
+        reads: list[str] = []
+        real_safe_open = minimax_h3_adaln_cache.safe_open
 
-    class _TrackingHandle:
-        def __init__(self, inner, rank: int):
-            self._inner = inner
-            self._rank = rank
+        class _TrackingHandle:
+            def __init__(self, inner):
+                self._inner = inner
 
-        def __enter__(self):
-            self._inner.__enter__()
-            return self
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
 
-        def __exit__(self, *exc):
-            return self._inner.__exit__(*exc)
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
 
-        def keys(self):
-            return self._inner.keys()
+            def keys(self):
+                return self._inner.keys()
 
-        def get_tensor(self, name: str):
-            reads_by_rank[self._rank].append(name)
-            return self._inner.get_tensor(name)
+            def get_tensor(self, name: str):
+                reads.append(name)
+                return self._inner.get_tensor(name)
 
-    # Phase 1: run each rank's projection and record its owned broadcasts
-    layer_payloads: dict[int, torch.Tensor] = {}
-    final_payload: list[torch.Tensor] = []
-
-    class _TwoPassSPGroup:
-        def __init__(self, rank: int):
-            self._rank = rank
-            self._call = 0
-
-        def broadcast(self, tensor: torch.Tensor, src: int = 0):
-            call = self._call
-            self._call += 1
-            if call < _ARCH.num_layers:
-                if self._rank == src:
-                    layer_payloads[call] = tensor.clone()
-            else:
-                if self._rank == src:
-                    final_payload.append(tensor.clone())
-            return tensor
-
-    for rank in range(sp_size):
-        monkeypatch.setattr(
-            minimax_h3_adaln_cache,
-            "_get_sp_shard_context",
-            lambda r=rank: (sp_size, r, _TwoPassSPGroup(r)),
-        )
-        monkeypatch.setattr(
+        with patch.object(
             minimax_h3_adaln_cache,
             "safe_open",
-            lambda f, framework="pt", device="cpu", r=rank: _TrackingHandle(
-                real_safe_open(f, framework=framework, device=device), r
+            side_effect=lambda f, framework="pt", device="cpu": _TrackingHandle(
+                real_safe_open(f, framework=framework, device=device)
             ),
-        )
-        caches[rank].build(plans, embed=_embed)
+        ):
+            cache.build(plans, embed=_embed_bf16)
 
-    # Verify strict layer sharding: no weight tensor was read by two ranks.
-    all_reads = [name for rank_reads in reads_by_rank for name in rank_reads]
-    assert len(all_reads) == len(set(all_reads))
-    for rank in range(sp_size):
-        expected_layers = set(range(rank, _ARCH.num_layers, sp_size))
-        for name in reads_by_rank[rank]:
-            if name.startswith("blocks."):
-                layer_idx = int(name.split(".")[1])
-                assert layer_idx in expected_layers
-            else:
-                assert rank == 0 and name.startswith("final_layer.")
-
-    # Replay the captured broadcasts into fresh caches to verify end-to-end
-    # bit-exactness across all ranks.
-    class _ReplaySPGroup:
-        def __init__(self, rank: int):
-            self._rank = rank
-            self._call = 0
-
-        def broadcast(self, tensor: torch.Tensor, src: int = 0):
-            call = self._call
-            self._call += 1
-            if call < _ARCH.num_layers:
-                if self._rank != src:
-                    tensor.copy_(layer_payloads[call])
-            else:
-                if self._rank != src:
-                    tensor.copy_(final_payload[0])
-            return tensor
-
-    for rank in range(sp_size):
-        cache = MiniMaxH3AdalnCache(
-            _ARCH, weight_files=[str(weight_path)], max_plans=4, max_plan_width=2
-        )
-        cache.load(torch.device("cpu"))
-        monkeypatch.setattr(
-            minimax_h3_adaln_cache,
-            "_get_sp_shard_context",
-            lambda r=rank: (sp_size, r, _ReplaySPGroup(r)),
-        )
-        monkeypatch.setattr(minimax_h3_adaln_cache, "safe_open", real_safe_open)
-        cache.build(plans, embed=_embed)
-        ref_slots = ref.resolve_slots(plans)
+        if rank == 0:
+            assert set(reads) == {
+                "blocks.0.adaln_proj.linear.weight",
+                "blocks.0.adaln_proj.linear.bias",
+                "final_layer.adaln_proj.linear.weight",
+                "final_layer.adaln_proj.linear.bias",
+            }
+        else:
+            assert set(reads) == {
+                "blocks.1.adaln_proj.linear.weight",
+                "blocks.1.adaln_proj.linear.bias",
+            }
         got_slots = cache.resolve_slots(plans)
-        assert torch.equal(cache.block_params[got_slots], ref.block_params[ref_slots])
-        assert torch.equal(cache.final_params[got_slots], ref.final_params[ref_slots])
+        assert torch.equal(cache.block_params[got_slots], refs["block_2l"])
+        assert torch.equal(cache.final_params[got_slots], refs["final_2l"])
+
+        # 3. sp_size > num_layers (num_layers=1): rank 1 reads zero tensors yet
+        # receives bit-exact params through the real SP broadcasts.
+        single_arch = MiniMaxH3DiTArchConfig(
+            num_layers=1,
+            hidden_size=_ARCH.hidden_size,
+            time_embed_dim=_ARCH.time_embed_dim,
+        )
+        single_cache = MiniMaxH3AdalnCache(
+            single_arch,
+            weight_files=[single_layer_path_str],
+            max_plans=4,
+            max_plan_width=2,
+        )
+        single_cache.load(torch.device("cpu"))
+        reads.clear()
+        with patch.object(
+            minimax_h3_adaln_cache,
+            "safe_open",
+            side_effect=lambda f, framework="pt", device="cpu": _TrackingHandle(
+                real_safe_open(f, framework=framework, device=device)
+            ),
+        ):
+            single_cache.build(plans, embed=_embed_bf16)
+        if rank == 1:
+            assert reads == []
+        single_slots = single_cache.resolve_slots(plans)
+        assert torch.equal(single_cache.block_params[single_slots], refs["block_1l"])
+        assert torch.equal(single_cache.final_params[single_slots], refs["final_1l"])
+
+        # 4. Owner-only Phase-1 failure: missing final_layer bias fails ONLY on
+        # rank 0. Both ranks must abort symmetrically before broadcasts, restore
+        # free slots, and succeed on retry once the checkpoint is complete.
+        retry_cache = MiniMaxH3AdalnCache(
+            _ARCH,
+            weight_files=[missing_bias_path_str],
+            max_plans=4,
+            max_plan_width=2,
+        )
+        retry_cache.load(torch.device("cpu"))
+        if rank == 0:
+            with pytest.raises(KeyError, match="final_layer.adaln_proj.linear.bias"):
+                retry_cache.build(plans, embed=_embed_bf16)
+        else:
+            with pytest.raises(RuntimeError, match="peer SP rank failed"):
+                retry_cache.build(plans, embed=_embed_bf16)
+        assert len(retry_cache._free_slots) == retry_cache.max_plans
+        assert retry_cache._slots == {}
+
+        # Restore complete weights on rank 0, sync, and verify clean retry.
+        sp_cpu_group = parallel_state.get_sp_group().cpu_group
+        dist.barrier(group=sp_cpu_group)
+        if rank == 0:
+            _write_bf16_weights(Path(missing_bias_path_str))
+        dist.barrier(group=sp_cpu_group)
+
+        retry_cache.build(plans, embed=_embed_bf16)
+        retry_slots = retry_cache.resolve_slots(plans)
+        assert torch.equal(retry_cache.block_params[retry_slots], refs["block_2l"])
+        assert torch.equal(retry_cache.final_params[retry_slots], refs["final_2l"])
+    finally:
+        parallel_state.destroy_model_parallel()
+        parallel_state.destroy_distributed_environment()
+
+
+def test_sp2_distributed_cpu_load_sharding_and_owner_failure_propagation(tmp_path):
+    """Real two-process Gloo regression covering CPU-starting host-tier init,
+    SP=2 disjoint layer projection/broadcasts, and symmetric failure abort."""
+    full_path = tmp_path / "full.safetensors"
+    _write_bf16_weights(full_path)
+    single_layer_path = tmp_path / "single_layer.safetensors"
+    _write_bf16_weights(single_layer_path, num_layers=1)
+    missing_bias_path = tmp_path / "missing_bias.safetensors"
+    _write_bf16_weights(missing_bias_path, omit="final_layer.adaln_proj.linear.bias")
+
+    plans = [torch.tensor([0.125, 0.5]), torch.tensor([0.75, 0.999])]
+
+    ref_2l = MiniMaxH3AdalnCache(
+        _ARCH, weight_files=[str(full_path)], max_plans=4, max_plan_width=2
+    )
+    ref_2l.load(torch.device("cpu"))
+    ref_2l.build(plans, embed=_embed_bf16)
+    ref_2l_slots = ref_2l.resolve_slots(plans)
+
+    single_arch = MiniMaxH3DiTArchConfig(
+        num_layers=1,
+        hidden_size=_ARCH.hidden_size,
+        time_embed_dim=_ARCH.time_embed_dim,
+    )
+    ref_1l = MiniMaxH3AdalnCache(
+        single_arch,
+        weight_files=[str(single_layer_path)],
+        max_plans=4,
+        max_plan_width=2,
+    )
+    ref_1l.load(torch.device("cpu"))
+    ref_1l.build(plans, embed=_embed_bf16)
+    ref_1l_slots = ref_1l.resolve_slots(plans)
+
+    ref_tensors_path = tmp_path / "refs.pt"
+    torch.save(
+        {
+            "block_2l": ref_2l.block_params[ref_2l_slots].clone(),
+            "final_2l": ref_2l.final_params[ref_2l_slots].clone(),
+            "block_1l": ref_1l.block_params[ref_1l_slots].clone(),
+            "final_1l": ref_1l.final_params[ref_1l_slots].clone(),
+        },
+        ref_tensors_path,
+    )
+
+    mp.spawn(
+        _sp2_distributed_worker,
+        args=(
+            f"file://{tmp_path / 'rendezvous'}",
+            str(full_path),
+            str(single_layer_path),
+            str(missing_bias_path),
+            str(ref_tensors_path),
+        ),
+        nprocs=2,
+        join=True,
+    )
 
 
 def test_chunked_denoise_loop_supports_steps_above_max_plans_and_hits_host_tier(
     tmp_path,
 ):
     weight_path = tmp_path / "model.safetensors"
-    _write_native_weights(weight_path)
+    _write_bf16_weights(weight_path)
     branch = _video_branch("t2va")
 
     class _CacheModel:
@@ -475,7 +816,7 @@ def test_chunked_denoise_loop_supports_steps_above_max_plans_and_hits_host_tier(
             self.seen_block_params: list[torch.Tensor] = []
 
         def prepare_adaln_plans(self, step_timesteps):
-            self.adaln_cache.build(step_timesteps, embed=_embed)
+            self.adaln_cache.build(step_timesteps, embed=_embed_bf16)
             return self.adaln_cache.resolve_slots(step_timesteps)
 
         def __call__(self, **kwargs):
@@ -558,7 +899,7 @@ def test_chunked_denoise_loop_supports_steps_above_max_plans_and_hits_host_tier(
 
 def test_video_warmup_prewarms_full_serving_schedule_in_one_pass(tmp_path):
     weight_path = tmp_path / "model.safetensors"
-    _write_native_weights(weight_path)
+    _write_bf16_weights(weight_path)
     branch = _video_branch("t2va")
 
     stage = MiniMaxH3TimestepPreparationStage(
@@ -581,9 +922,11 @@ def test_video_warmup_prewarms_full_serving_schedule_in_one_pass(tmp_path):
     )
     stage._generate_sigmas_from_plan(warmup_batch, plan)
     sigmas = warmup_batch.extra[MINIMAX_H3_SIGMAS_EXTRA_KEY]
+    prewarm = warmup_batch.extra[MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY]
+    assert set(sigmas.keys()) == {"video", "audio"}
     assert len(sigmas["video"]) == 2
-    assert len(sigmas["full_video"]) == 51
-    assert len(sigmas["full_audio"]) == 51
+    assert len(prewarm["video"]) == 51
+    assert len(prewarm["audio"]) == 51
 
     cache = MiniMaxH3AdalnCache(
         _ARCH, weight_files=[str(weight_path)], max_plans=64, max_plan_width=2
@@ -595,7 +938,7 @@ def test_video_warmup_prewarms_full_serving_schedule_in_one_pass(tmp_path):
         adaln_cache = cache
 
         def prepare_adaln_plans(self, step_timesteps):
-            cache.build(step_timesteps, embed=_embed)
+            cache.build(step_timesteps, embed=_embed_bf16)
             return cache.resolve_slots(step_timesteps)
 
         def __call__(self, **_kwargs):
@@ -616,14 +959,14 @@ def test_video_warmup_prewarms_full_serving_schedule_in_one_pass(tmp_path):
         keyframe_cond_rows=None,
         sigmas_video=sigmas["video"],
         sigmas_audio=sigmas["audio"],
-        adaln_prewarm_sigmas_video=sigmas["full_video"],
-        adaln_prewarm_sigmas_audio=sigmas["full_audio"],
+        adaln_prewarm_sigmas_video=prewarm["video"],
+        adaln_prewarm_sigmas_audio=prewarm["audio"],
         device=torch.device("cpu"),
     )
     assert forward_calls == 1
     assert cache.rebuilds == 1
 
-    # First real 50-step request hits 50/50 GPU slab plans with ZERO checkpoint reads!
+    # First real 50-step request hits 50/50 GPU slab plans with ZERO checkpoint reads.
     forward_calls = 0
     minimax_h3_denoise_loop(
         model=_Model(),
@@ -631,8 +974,8 @@ def test_video_warmup_prewarms_full_serving_schedule_in_one_pass(tmp_path):
         initial_video_rows=torch.zeros(branch.img_pos.numel(), 96),
         initial_audio_rows=torch.zeros(branch.audio_pos.numel(), 32),
         keyframe_cond_rows=None,
-        sigmas_video=sigmas["full_video"],
-        sigmas_audio=sigmas["full_audio"],
+        sigmas_video=prewarm["video"],
+        sigmas_audio=prewarm["audio"],
         device=torch.device("cpu"),
     )
     assert forward_calls == 50

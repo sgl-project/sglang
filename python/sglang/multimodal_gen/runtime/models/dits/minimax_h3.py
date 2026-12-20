@@ -2716,6 +2716,15 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         cache = self.adaln_cache
         if cache is None:
             return None
+        if cache.weight_files is not None:
+            # Runtime LoRAs on time_embedder (or weight mutations) advance the
+            # conditioning epoch; drop both GPU and host tiers so plans are
+            # recomputed from the current time_embedder weights.
+            epoch = conditioning_weights_epoch()
+            last_epoch = self.__dict__.get("_adaln_conditioning_epoch")
+            if last_epoch is not None and last_epoch != epoch:
+                cache.invalidate()
+            self.__dict__["_adaln_conditioning_epoch"] = epoch
         # Keying costs one D2H sync per plan; compute the keys once and share
         # them between build and resolve.
         keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
@@ -2789,6 +2798,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         self.validate_weight_update_source(weights_path=weights_path)
         cache.weight_files = native_adaln_weight_files(weights_path)
         cache.invalidate()
+        self.__dict__["_adaln_conditioning_epoch"] = conditioning_weights_epoch()
 
     def _adaln_memo_params(
         self, adaln_input: torch.Tensor, timestep_bits: tuple[int, ...] | None

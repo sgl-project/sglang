@@ -46,7 +46,7 @@ from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
-    has_native_adaln_weights,
+    validate_native_adaln_weights,
 )
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
 from sglang.multimodal_gen.runtime.platforms import (
@@ -197,11 +197,18 @@ def _check_minimax_h3_online_adaln_compat(
             "MiniMax H3 AdaLN cache requires unquantized weights or online "
             "FP8 with AdaLN rebuilt from native checkpoint weights",
         )
-    if not has_native_adaln_weights(safetensors_list):
+    adaln_err = validate_native_adaln_weights(
+        safetensors_list,
+        num_layers=arch_config.num_layers,
+        hidden_size=arch_config.hidden_size,
+        time_embed_dim=arch_config.time_embed_dim,
+    )
+    if adaln_err is not None:
         return (
-            "checkpoint lacks native adaln_proj safetensors",
-            "--minimax-h3-adaln-online requires native adaln_proj tensors in "
-            "the transformer safetensors checkpoint",
+            f"checkpoint lacks complete native adaln_proj tensors ({adaln_err})",
+            f"--minimax-h3-adaln-online requires complete unquantized native "
+            f"adaln_proj tensors in the transformer safetensors checkpoint "
+            f"({adaln_err})",
         )
     return None, ""
 
