@@ -26,6 +26,8 @@ class TestEngineSnapshotGPU(CustomTestCase):
                 "--disable-overlap-schedule",
                 "--disable-decode-cuda-graph",
                 "--disable-prefill-cuda-graph",
+                "--chunked-prefill-size",
+                "128",
             ],
             "eager",
         )
@@ -56,19 +58,19 @@ class TestEngineSnapshotGPU(CustomTestCase):
             )
             try:
                 # Prime radix reuse and then submit distinct tails to a shared prefix.
-                prefix = "A short chapter about rain and clouds. " * 12
-                for text, sampling in [
+                prefix = list(range(1000, 1192))
+                for input_ids, sampling in [
                     (prefix, {"temperature": 0}),
                     (
-                        [prefix + word for word in ("North", "East", "West")],
+                        [prefix + [token] for token in (1200, 1201, 1202)],
                         {"temperature": 0.8, "sampling_seed": 1234},
                     ),
-                    ("A different prompt", {"temperature": 0.8}),
+                    (list(range(2000, 2032)), {"temperature": 0.8}),
                 ]:
                     response = requests.post(
                         DEFAULT_URL_FOR_TEST + "/generate",
                         json={
-                            "text": text,
+                            "input_ids": input_ids,
                             "sampling_params": {
                                 "max_new_tokens": 3,
                                 "ignore_eos": True,
@@ -114,10 +116,21 @@ class TestEngineSnapshotGPU(CustomTestCase):
             self.assertTrue(
                 any("sampling.sampling_seeds" in b["devices"] for b in batches)
             )
-            self.assertTrue(
-                any(any(b["batch"].get("extend_prefix_lens_cpu", [])) for b in batches)
-            )
+            self.assertTrue(any((s / "base.safetensors").exists() for s in steps(run)))
+            prefixes = [
+                n
+                for b in batches
+                if b["batch"]["forward_mode"] == "EXTEND"
+                for n in b["batch"]["extend_prefix_lens_cpu"]
+            ]
+            self.assertIn(0, prefixes)
+            self.assertIn(len(prefix), prefixes)
+            if expected == "eager":
+                self.assertIn(128, prefixes)
             if expected == "decode_graph":
+                self.assertTrue(
+                    any(row["route"]["kind"] == "prefill_graph" for row in rows)
+                )
                 self.assertTrue(
                     any(
                         row["mode"] == "DECODE"

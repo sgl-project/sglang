@@ -10,7 +10,7 @@ Synchronous recording changes timing and can hide races.
 ```bash
 sglang serve --model-path Qwen/Qwen2.5-0.5B-Instruct \
     --enable-engine-snapshot --engine-snapshot-dir /tmp/sglang-debug \
-    --engine-snapshot-steps 4
+    --engine-snapshot-steps 4 --engine-snapshot-kv-interval 10
 ```
 
 Send your workload. The scheduler logs a private `run-*` directory. Each run
@@ -28,10 +28,11 @@ link to the checkpoint's state file as `base.safetensors`. For example, if
 only steps 106–109 remain, all four can still read the KV saved at step 100.
 Replaying step 109 does not run steps 100–108.
 
-Reuse assumes that existing prefix slots are immutable. Prefill, a change
-in requests or slot mappings, or a break in one-token appends starts a new
-checkpoint. Set the interval to 1 to investigate unexpected writes to old
-KV slots or to record on a filesystem without hard links.
+Reuse assumes that existing prefix slots are immutable. The recorder saves
+the full prefix for every prefill. It starts a new decode checkpoint whenever
+the requests or slot mappings change or a request stops appending one token
+per step. Set the interval to 1 to investigate unexpected writes to old KV
+slots or to record on a filesystem without hard links.
 
 Keep the directory private. It contains token IDs, request IDs, KV, logits and
 model settings. SGLang's known credential fields are omitted. Review any
@@ -80,9 +81,10 @@ python test/registered/unit/debug_utils/test_engine_snapshot.py
 python test/manual/debug_utils/test_engine_snapshot_gpu.py
 ```
 
-The second command needs one CUDA GPU. It starts and stops a server for each
-case and replays each retained step twice. Set `SGLANG_SNAPSHOT_TEST_MODEL`
-to use a local standard MHA/GQA checkpoint.
+The second command needs one CUDA GPU. It covers chunked prefill in eager
+mode, prefill and decode graphs with overlap, prefix cache hits and KV
+checkpoint reuse. It replays each retained step twice. Set
+`SGLANG_SNAPSHOT_TEST_MODEL` to use a local standard MHA/GQA checkpoint.
 
 ### Worker recovery and recording overhead
 
@@ -93,16 +95,26 @@ On one idle CUDA GPU, run both checks or select `--case recovery` or
 python test/manual/debug_utils/run_engine_snapshot_checks.py --report checks.json
 ```
 
-- **Recovery** sends SIGKILL to the test scheduler after it writes the second
-  decode graph's route and before the graph runs. Watchdog errors are expected.
-  The script replays only the interrupted step twice, checks the graph bucket
-  and expects `NO_REFERENCE`. This exercises worker death before kernel launch.
-- **Overhead** runs `server_traffic` with recording off and then on. Each run
-  warms up four requests, flushes the cache and measures the same 32 seeded
-  prompts at concurrency 4 (128 input and 32 output tokens each). The report
-  includes output tokens/s, mean TTFT, TPOT and end-to-end latency in ms.
-  `mean_step_bytes` covers the last four steps. `retained_bytes` includes
-  those steps and `engine.json`. Neither measures cumulative disk writes.
+- **Recovery** tests a decode step that shares a KV checkpoint and a prefill
+  step that hits the prefix cache. Each test sends SIGKILL to its scheduler
+  after it writes the graph route and before the graph runs. Watchdog errors
+  are expected. The script replays the interrupted step twice, checks the
+  graph bucket and expects `NO_REFERENCE`.
+- **Overhead** runs `server_traffic` with recording off, with a full checkpoint
+  at every step and with the default interval of 10. Each workload warms up
+  four requests, flushes the cache and measures 32 seeded prompts at
+  concurrency 4. Decode workloads use 128 or 4096 input tokens and 32 output
+  tokens. Prefill workloads use the same input lengths and one output token.
+  A fifth workload shares a 4096-token prefix across 128-token suffixes and
+  generates one token per request. Use `--case overhead --workload short-decode`
+  to run only the comparison with 128 input tokens and 32 output tokens.
+
+The report includes output tokens per second, mean TTFT, mean end-to-end
+latency and mean TPOT for decode. All times are in milliseconds.
+`mean_step_bytes` is the average number of bytes in new files per retained
+step. `retained_bytes` includes `engine.json` and counts each shared checkpoint
+once. Neither measures cumulative disk writes. Long decode runs can write
+tens of gigabytes even with only four retained steps.
 
 Set `TMPDIR` to choose the filesystem for the temporary snapshots. The
 script removes them on exit and keeps the requested JSON report.
