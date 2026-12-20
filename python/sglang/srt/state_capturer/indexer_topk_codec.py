@@ -18,6 +18,8 @@ reads.
 from __future__ import annotations
 
 import struct
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -32,6 +34,7 @@ ZSTD = "zstd"
 
 CHUNK_ROWS = 64
 _LEVEL = 1
+_ENCODE_THREADS = 8
 
 _MAGIC = b"SGIT"
 _VERSION = 1
@@ -318,7 +321,21 @@ class IndexerTopkEncoder:
         if encoding not in (BASE64_INT32, ZSTD):
             raise ValueError(f"unsupported indexer top-k encoding {encoding!r}")
         self._zstd = encoding == ZSTD
-        self._compressor = zstandard.ZstdCompressor(level=_LEVEL)
+        # A request's chunks are self-contained, and numpy and zstd release the GIL
+        # while encoding one, so they encode in parallel. The pool starts its
+        # threads on first use.
+        self._pool = ThreadPoolExecutor(
+            _ENCODE_THREADS, thread_name_prefix="indexer-topk-encode"
+        )
+        self._thread_state = threading.local()
+
+    def _encode_chunk(self, chunk: np.ndarray) -> bytes:
+        # A ZstdCompressor must not compress on two threads at once.
+        compressor = getattr(self._thread_state, "compressor", None)
+        if compressor is None:
+            compressor = zstandard.ZstdCompressor(level=_LEVEL)
+            self._thread_state.compressor = compressor
+        return encode_indexer_chunk(chunk, compressor, _canonical=True)
 
     def encode_bytes(self, rows: RowInput) -> bytes:
         arr = _to_int32_array(rows)
@@ -332,12 +349,12 @@ class IndexerTopkEncoder:
         if num_rows == 0:
             return header
         chunks = [
-            encode_indexer_chunk(
-                arr[start : start + CHUNK_ROWS], self._compressor, _canonical=True
-            )
-            for start in range(0, num_rows, CHUNK_ROWS)
+            arr[start : start + CHUNK_ROWS] for start in range(0, num_rows, CHUNK_ROWS)
         ]
-        return header + b"".join(chunks)
+        if len(chunks) == 1:
+            return header + self._encode_chunk(chunks[0])
+        # ``map`` yields in chunk order, so the bytes match a serial encode.
+        return header + b"".join(self._pool.map(self._encode_chunk, chunks))
 
     def encode(self, rows: RowInput) -> str:
         return pybase64.b64encode_as_string(self.encode_bytes(rows))

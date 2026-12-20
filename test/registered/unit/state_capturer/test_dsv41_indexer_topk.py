@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import zstandard
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -54,6 +55,42 @@ class TestDSV41IndexerTopkCodec(unittest.TestCase):
         np.testing.assert_array_equal(
             _CODEC.decode_indexer_topk(payload),
             _CODEC.canonicalize_indexer_rows(rows),
+        )
+
+    def test_parallel_chunks_match_a_serial_encode(self):
+        rng = np.random.default_rng(11)
+        num_rows, num_layers, top_k = 64 * 40 + 5, 8, 512
+        rows = np.full((num_rows, num_layers, top_k), -1, dtype=np.int32)
+        # Each row keeps most of the row before it, as captured rows do.
+        current = np.sort(
+            rng.choice(60_000, size=(num_layers, top_k), replace=False), axis=-1
+        )
+        for t in range(num_rows):
+            for l_idx in range(num_layers):
+                keep = current[l_idx][rng.random(top_k) < 0.7]
+                fresh = np.setdiff1d(rng.choice(60_000, size=top_k), keep)
+                merged = np.concatenate([keep, fresh[: top_k - keep.size]])
+                current[l_idx, : merged.size] = np.sort(merged)
+                rows[t, l_idx, : merged.size] = current[l_idx, : merged.size]
+
+        enc = _CODEC.IndexerTopkEncoder(_CODEC.ZSTD)
+        canonical = _CODEC.canonicalize_indexer_rows(rows)
+        for count in (1, 63, 64, 65, 129, num_rows):
+            compressor = zstandard.ZstdCompressor(level=1)
+            serial = _CODEC._HEADER.pack(
+                b"SGIT", 1, 0, num_layers, top_k, _CODEC.CHUNK_ROWS, count
+            ) + b"".join(
+                _CODEC.encode_indexer_chunk(
+                    canonical[start : min(start + _CODEC.CHUNK_ROWS, count)],
+                    compressor,
+                )
+                for start in range(0, count, _CODEC.CHUNK_ROWS)
+            )
+            # Twice: worker threads reuse their compressors across requests.
+            self.assertEqual(enc.encode_bytes(rows[:count]), serial)
+            self.assertEqual(enc.encode_bytes(rows[:count]), serial)
+        np.testing.assert_array_equal(
+            _CODEC.decode_indexer_topk(enc.encode(rows)), canonical
         )
 
     def test_base64_int32_not_misdetected_as_sgit(self):
