@@ -736,8 +736,9 @@ def accept_owned(group, target: torch.Tensor, bs: int, gamma: int, ids, draft, i
         logits = exchange_draft_logits(group, draft.corrected_logits, bs, gamma, cap, out=draft_dst)
     if os.getenv("M31_V19_LOCAL_COINS", "1") != "0":
         if local_bs > 0:
-            accept_local = torch.rand((local_bs, gamma), dtype=torch.float32, device=logits.device)
-            final_local = torch.rand((local_bs,), dtype=torch.float32, device=logits.device)
+            _coins = torch.rand((local_bs * (gamma + 1),), dtype=torch.float32, device=logits.device)
+            accept_local = _coins[: local_bs * gamma].view(local_bs, gamma)
+            final_local = _coins[local_bs * gamma :]
     else:
         accept_all, final_all = verifier._accept_coins(group, bs, gamma, logits.device)
         accept_local = accept_all[owned]
@@ -806,9 +807,16 @@ def simulated_bonus_owned(group, current: torch.Tensor, bs: int, stride: int, le
             and not info.facts.need_min_p
             and os.getenv("M31_V12_REUSE_PROBS", "1") != "0"
         ):
-            idx = torch.arange(local_bs, device=bonus.device)
-            probs = graph.target_probs[idx, lengths[owned].long()]
-            local_bonus = _isolated_multinomial(probs, seed, group.rank_in_group).to(bonus.dtype).view(local_bs)
+            if os.getenv("M31_V23_FLY_MULTINOMIAL", "1") != "0":
+                from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+                _mn = _require_amd_op("sampling.minimax_m31.f32.multinomial_indexed_v200064").multinomial_indexed
+                _mn_seed = (int(seed) * 1000003 + int(group.rank_in_group) * 97 + 1) & 0x7FFFFFFF
+                _ridx = lengths[owned].contiguous()
+                local_bonus = _mn(graph.target_probs[:local_bs], _ridx, _mn_seed).to(bonus.dtype).view(local_bs)
+            else:
+                idx = torch.arange(local_bs, device=bonus.device)
+                probs = graph.target_probs[idx, lengths[owned].long()]
+                local_bonus = _isolated_multinomial(probs, seed, group.rank_in_group).to(bonus.dtype).view(local_bs)
         else:
             sub_info = _OwnedSamplingInfo(info, owned, bs)
             local_bonus = sample_simulated_bonus(
@@ -901,6 +909,9 @@ def enable(worker, parallel, envs) -> bool:
     proc._m31_owner_min_rows = MIN_BS * stride
     proc._m31_owner_max_rows = max_bs * stride
     proc._m31_owner_stride = stride
+    if os.getenv("M31_V23_FLY_MULTINOMIAL", "1") != "0":
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        _require_amd_op("sampling.minimax_m31.f32.multinomial_indexed_v200064").warmup_multinomial_indexed(worker.device)
     logger.info("M31_V15_OWNER_LOGITS enabled for TP4 graphs BS=%d..%d gamma=%d", MIN_BS, max_bs, gamma)
     return True
 

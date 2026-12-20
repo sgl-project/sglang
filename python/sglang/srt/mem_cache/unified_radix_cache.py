@@ -5696,6 +5696,64 @@ class UnifiedRadixCache(BasePrefixCache):
             if not hasattr(storage_metrics, "prefetch_stats"):
                 storage_metrics.prefetch_stats = self.prefetch_outcome_stats_snapshot()
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
+        self._prebackup_cold_leaves_for_write_back()
+
+    def _prebackup_cold_leaves_for_write_back(self) -> None:
+        """Proactively stream-backup coldest unbacked evictable leaves under write_back
+        when free GPU HBM falls below SGLANG_HICACHE_WRITE_BACK_HEADROOM_TOKENS.
+        Leaves remain warm in GPU HBM with is_backuped=True so subsequent evictions
+        demote in O(1) without synchronous D2H stalls. 100% TP-rank deterministic.
+        """
+        headroom = int(os.getenv("SGLANG_HICACHE_WRITE_BACK_HEADROOM_TOKENS", "0"))
+        if (
+            headroom <= 0
+            or not self.is_write_back
+            or self.cache_controller is None
+            or self.linker is not None
+            or self.buffer_pipeline is not None
+            or self.supports_mamba()
+            or self.supports_swa()
+            or self.ongoing_write_through
+            or self.queued_backups
+        ):
+            return
+        avail_hbm = self.token_to_kv_pool_allocator.available_size()
+        if avail_hbm >= headroom:
+            return
+        step_budget = max(
+            self.page_size,
+            int(os.getenv("SGLANG_HICACHE_WRITE_BACK_STEP_TOKENS", "131072")),
+        )
+        ct = ComponentType.FULL
+        tracker = {ct: 0}
+        queued_tokens = 0
+        self.tree_core.evict_device_start(ct, step_budget)
+        try:
+            for _ in range(32):
+                node_id, made_progress = self._evict_device_next_node(ct, tracker)
+                if node_id is None:
+                    if not made_progress:
+                        break
+                    continue
+                if (
+                    self.tree_core.is_backuped(node_id)
+                    or node_id in self.ongoing_write_through
+                    or node_id in self.queued_backups
+                ):
+                    continue
+                action = self.tree_core.build_backup_kv_action(node_id)
+                if not action.node_ids:
+                    continue
+                self._queue_write_through_backup(action)
+                for nid in action.node_ids:
+                    dv, _ = self.tree_core.build_backup_spec(nid)
+                    queued_tokens += int(dv.numel())
+                if queued_tokens >= step_budget:
+                    break
+        finally:
+            self.tree_core.evict_device_end(ct)
+        if self.queued_backups:
+            self.flush_pending_backups()
 
     def _commit_linker_offloads(self) -> None:
         finish_counts = torch.tensor(

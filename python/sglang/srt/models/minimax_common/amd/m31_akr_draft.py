@@ -67,6 +67,15 @@ def prepare(model):
         model._mxfp8_ctx_kv_cache = stacked_kv(
             [layer.self_attn.qkv_proj for layer in layers]
         )
+    fly_qknr = os.getenv("M31_V23_FLY_DRAFT_QKNR", "1") != "0"
+    fly_qknr_fn = None
+    if fly_qknr:
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        _qknr_mod = _require_amd_op("attention.minimax_m31.fp8.norm_rope_insert_d128_rot64")
+        fly_qknr_fn = _qknr_mod.qkv_norm_rope_insert.host.qkv_norm_rope_inplace
+        _qknr_mod.qkv_norm_rope_insert.host.warmup_qkv_norm_rope_inplace(
+            16, 1, layers[0].self_attn.q_norm.weight.device
+        )
     for layer in layers:
         attn = layer.self_attn
         akr._install(attn.qkv_proj, QKV)
@@ -75,6 +84,17 @@ def prepare(model):
         attn.qkv_proj._m31_accepts_prequant = True
         layer.decoder_layer.mlp.gate_up_proj._m31_accepts_prequant = True
         layer.decoder_layer.mlp.down_proj._m31_accepts_prequant = True
+        if (
+            fly_qknr_fn is not None
+            and isinstance(attn.q_norm, GemmaRMSNorm)
+            and isinstance(attn.k_norm, GemmaRMSNorm)
+            and attn.rotary_emb.is_neox_style
+            and attn.rotary_emb.rotary_dim == 64
+            and attn.num_heads == 16
+            and attn.num_kv_heads == 1
+        ):
+            attn._m31_fly_qknr_fn = fly_qknr_fn
+            attn._m31_fly_qknr_cs = attn.rotary_emb.cos_sin_cache_as(torch.bfloat16)
     model._m31_draft_ready = True
     logger.info(
         "M3.1 native MXFP8 draft at 5 layers, stacked context KV = %s", stacked

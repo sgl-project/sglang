@@ -1970,21 +1970,40 @@ class MiniMaxM3Attention(nn.Module):
             qkv, _ = self.qkv_proj(hidden_states)
 
         if self._use_fused_qknorm_rope:
-            from sglang.kernels.ops.attention.minimax_qknorm_rope import (
-                minimax_qknorm_rope,
-            )
+            _fly_qknr = getattr(self, "_m31_fly_qknr_fn", None)
+            if (
+                _fly_qknr is not None
+                and qkv.dtype == torch.bfloat16
+                and qkv.stride(1) == 1
+                and positions.dtype == torch.int64
+                and positions.is_contiguous()
+            ):
+                _fly_qknr(
+                    qkv,
+                    positions,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self._m31_fly_qknr_cs,
+                    self.q_norm.variance_epsilon,
+                    self.num_heads,
+                    self.num_kv_heads,
+                )
+            else:
+                from sglang.kernels.ops.attention.minimax_qknorm_rope import (
+                    minimax_qknorm_rope,
+                )
 
-            minimax_qknorm_rope(
-                qkv,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                self.rotary_emb.cos_sin_cache,
-                positions,
-                self.num_heads,
-                self.num_kv_heads,
-                self.num_kv_heads,
-                self.q_norm.variance_epsilon,
-            )
+                minimax_qknorm_rope(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.rotary_emb.cos_sin_cache,
+                    positions,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.num_kv_heads,
+                    self.q_norm.variance_epsilon,
+                )
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             main_qk_already_normed = True
         else:
