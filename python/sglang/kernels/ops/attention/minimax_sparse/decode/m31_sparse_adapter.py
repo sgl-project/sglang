@@ -102,7 +102,6 @@ def try_launch(q, k_cache, v_cache, req_to_token, seq_lens, slot_ids, block_size
         return fast.flash_decode_nvfp4_neon(
             q, k_cache, v_cache, req_to_token, li, ii, block_size, topk_idx, sm_scale, v_scale, out_quant
         )
-    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
     fused = _require_amd_op("attention.minimax_m31.nvfp4.sparse_decode_fused")
     splits = 2 if num_topk_chunks == 1 else min(8, num_topk_chunks)
     key = (n, splits, q.device)
