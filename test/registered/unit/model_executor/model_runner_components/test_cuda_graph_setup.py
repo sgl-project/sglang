@@ -1,5 +1,7 @@
 import logging
+import subprocess
 import sys
+from textwrap import dedent
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -208,6 +210,93 @@ def test_release_graph_runners_frees_only_graph_runners(monkeypatch, caplog):
     assert [r.getMessage() for r in caplog.records] == [
         "Not releasing graphs held by SimpleNamespace: not a graph runner"
     ]
+
+
+def test_release_decode_runner_from_frozen_heap():
+    script = dedent(
+        """
+        import gc
+        import weakref
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            DecodeCudaGraphRunner,
+        )
+        from sglang.srt.model_executor.runner.metadata_glue_graph import (
+            MetadataGlueGraph,
+        )
+        from sglang.srt.model_executor.runner_backend import full_cuda_graph_backend
+        from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+            FullCudaGraphBackend,
+        )
+
+        class Resource:
+            pass
+
+        class Graph:
+            def reset(self):
+                pass
+
+        class Cycle:
+            def __init__(self):
+                self.ref = self
+
+        def make_owner():
+            runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+            backend = FullCudaGraphBackend.__new__(FullCudaGraphBackend)
+            runner.backend = backend
+            backend._cuda_graph_runner = runner
+            backend._graphs = {"shape": Graph()}
+            backend._outputs = {"shape": Resource()}
+            backend._capture_inputs = {"shape": Resource()}
+            backend._output_buffer = Resource()
+            backend._pool = Resource()
+
+            glue = MetadataGlueGraph("cuda")
+            graph = Graph()
+            metadata = Resource()
+            metadata.page_table = Resource()
+            glue._states["shape"] = {"graph": graph, "meta": [(None, metadata)]}
+            runner._metadata_glue = glue
+            refs = {
+                "runner": weakref.ref(runner),
+                "backend": weakref.ref(backend),
+                "glue": weakref.ref(glue),
+                "graph": weakref.ref(graph),
+                "metadata": weakref.ref(metadata),
+                "page_table": weakref.ref(metadata.page_table),
+            }
+            return SimpleNamespace(decode_cuda_graph_runner=runner), refs
+
+        gc.enable()
+        owner, refs = make_owner()
+        unrelated = Cycle()
+        unrelated_ref = weakref.ref(unrelated)
+        gc.collect()
+        gc.freeze()
+        del unrelated
+
+        platform = SimpleNamespace(synchronize=lambda: None)
+        with (
+            patch.object(cuda_graph_setup, "current_platform", new=platform),
+            patch.object(
+                full_cuda_graph_backend, "sync_graph_pool_reader_events", new=lambda: None
+            ),
+        ):
+            cuda_graph_setup.release_decode_cuda_graph(
+                decode_runner=owner.decode_cuda_graph_runner, eager_runner=object()
+            )
+            owner.decode_cuda_graph_runner = None
+
+        assert all(ref() is None for ref in refs.values()), refs
+        gc.collect()
+        assert unrelated_ref() is not None
+        assert gc.isenabled()
+        """
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
 
 
 if __name__ == "__main__":

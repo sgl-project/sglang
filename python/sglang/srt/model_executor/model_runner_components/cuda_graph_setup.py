@@ -434,12 +434,13 @@ def recapture_elastic_cuda_graph(
 def release_decode_cuda_graph(
     *, decode_runner: Optional[BaseRunner], eager_runner: EagerRunner
 ) -> None:
-    """Free a decode runner's captured graphs before it is replaced; the runner
-    and its backend reference each other, so dropping it alone leaves them to
-    the cyclic GC, which never frees them once the heap is frozen."""
+    """Retire a decode runner without relying on cyclic GC."""
     current_platform.synchronize()
     if decode_runner is not None and decode_runner is not eager_runner:
         decode_runner.backend.cleanup()
+        # Break the runner/backend ownership cycle so the frozen
+        # serving heap does not retain the retired runner.
+        del decode_runner.backend
         current_platform.synchronize()
 
 
