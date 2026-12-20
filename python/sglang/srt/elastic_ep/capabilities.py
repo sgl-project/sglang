@@ -17,12 +17,38 @@ import msgspec
 
 CAPABILITIES_SCHEMA_VERSION = 1
 
+ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL = "observed_physical"
+ACTIVE_MASK_SOURCE_OBSERVED_DP = "observed_dp"
+ACTIVE_MASK_SOURCE_INFERRED_SCALE = "inferred_scale"
+ACTIVE_MASK_SOURCE_STALE = "stale"
+ACTIVE_MASK_SOURCE_UNINITIALIZED = "uninitialized"
+
+VALID_ACTIVE_MASK_SOURCES = frozenset(
+    {
+        ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL,
+        ACTIVE_MASK_SOURCE_OBSERVED_DP,
+        ACTIVE_MASK_SOURCE_INFERRED_SCALE,
+        ACTIVE_MASK_SOURCE_STALE,
+        ACTIVE_MASK_SOURCE_UNINITIALIZED,
+    }
+)
+OBSERVED_ACTIVE_MASK_SOURCES = frozenset(
+    {
+        ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL,
+        ACTIVE_MASK_SOURCE_OBSERVED_DP,
+    }
+)
+
 
 class SlotClassification(msgspec.Struct, frozen=True):
     """Partition of pre-allocated EP rank slots ``[0, max_ep_size)`` by lifecycle class.
 
     Follows SGLang's launch-cohort admission boundary (``scheduler.py`` / ``parallel_hook.py``):
-    - ``active_ranks``: slots currently active in the committed topology.
+    - ``active_ranks``: slots inside ``[0, effective_ep_size)`` confirmed active by an
+      observed, valid health mask (empty whenever ``mask_valid`` is False so external
+      orchestrators never mistake unknown/stale/inferred ranks for verified healthy ones).
+    - ``unknown_ranks``: slots inside ``[0, effective_ep_size)`` whose live health status
+      has not yet been observed or is stale/inferred.
     - ``recoverable_inactive_ranks``: inactive slots inside ``[0, max(initial_ep_size, effective_ep_size))``
       (retired launch-cohort slots requiring ``--elastic-ep-join-mode recover``, or sparse faulted holes).
     - ``appendable_ranks``: inactive slots ``>= max(initial_ep_size, effective_ep_size)`` and
@@ -32,6 +58,9 @@ class SlotClassification(msgspec.Struct, frozen=True):
     active_ranks: Tuple[int, ...]
     recoverable_inactive_ranks: Tuple[int, ...]
     appendable_ranks: Tuple[int, ...]
+    unknown_ranks: Tuple[int, ...] = ()
+    mask_valid: bool = False
+    status_source: str = ACTIVE_MASK_SOURCE_UNINITIALIZED
 
 
 class ElasticEPCapabilities(msgspec.Struct, frozen=True):
@@ -69,6 +98,10 @@ class ElasticEPCapabilities(msgspec.Struct, frozen=True):
     slots: SlotClassification
     config_fingerprint: str
     instance_id: Optional[str] = None
+    mask_valid: bool = False
+    status_source: str = ACTIVE_MASK_SOURCE_UNINITIALIZED
+    status_version: int = 0
+    status_updated_at: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to a stable JSON-compatible payload for HTTP status endpoints."""
@@ -105,8 +138,13 @@ class ElasticEPCapabilities(msgspec.Struct, frozen=True):
                 "cuda_graph_reuse": self.cuda_graph_reuse,
             },
             "active_ranks": list(self.slots.active_ranks),
+            "unknown_ranks": list(self.slots.unknown_ranks),
             "recoverable_inactive_ranks": list(self.slots.recoverable_inactive_ranks),
             "appendable_ranks": list(self.slots.appendable_ranks),
+            "mask_valid": self.mask_valid,
+            "status_source": self.status_source,
+            "status_version": self.status_version,
+            "status_updated_at": self.status_updated_at,
             "config_fingerprint": self.config_fingerprint,
         }
 
@@ -187,14 +225,22 @@ def classify_ep_slots(
     initial_ep_size: int,
     max_ep_size: int,
     active_mask: Optional[Sequence[int]] = None,
+    mask_valid: Optional[bool] = None,
+    status_source: Optional[str] = None,
 ) -> SlotClassification:
-    """Classify all slots in ``[0, max_ep_size)`` as active, recoverable, or appendable.
+    """Classify all slots in ``[0, max_ep_size)`` as active, unknown, recoverable, or appendable.
 
     Matches SGLang's runtime admission boundary: slots ``< initial_ep_size`` that are inactive
     require ``--elastic-ep-join-mode recover``, sparse faulted slots inside
     ``[0, effective_ep_size)`` are also recoverable, and slots
     ``>= max(initial_ep_size, effective_ep_size)`` are appendable via
     ``--elastic-ep-join-mode scale``.
+
+    Safety invariant: slots inside ``[0, effective_ep_size)`` are placed in ``active_ranks``
+    ONLY when ``active_mask`` is present and ``mask_valid`` is True (observed physical or DP
+    health). When ``active_mask`` is None or ``status_source`` is uninitialized/stale/inferred,
+    unverified slots are placed in ``unknown_ranks`` so external orchestrators cannot mistake
+    missing or stale health information for verified healthy ranks.
     """
     if max_ep_size <= 0:
         raise ValueError(f"max_ep_size must be positive, got {max_ep_size}.")
@@ -208,14 +254,49 @@ def classify_ep_slots(
             "Slot classification requires 0 < initial_ep_size <= max_ep_size "
             f"(got initial={initial_ep_size}, max={max_ep_size})."
         )
-    if active_mask is not None and len(active_mask) < max_ep_size:
-        raise ValueError(
-            f"active_mask length ({len(active_mask)}) is smaller than "
-            f"max_ep_size ({max_ep_size})."
+
+    if status_source is None:
+        resolved_source = (
+            ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL
+            if active_mask is not None
+            else ACTIVE_MASK_SOURCE_UNINITIALIZED
         )
+    else:
+        resolved_source = status_source
+
+    if resolved_source not in VALID_ACTIVE_MASK_SOURCES:
+        raise ValueError(
+            f"Unsupported status_source {resolved_source!r}; expected one of "
+            f"{sorted(VALID_ACTIVE_MASK_SOURCES)}."
+        )
+
+    if active_mask is None:
+        if resolved_source in OBSERVED_ACTIVE_MASK_SOURCES:
+            raise ValueError(
+                f"status_source {resolved_source!r} requires a non-None active_mask."
+            )
+        if mask_valid is True:
+            raise ValueError("mask_valid cannot be True when active_mask is None.")
+        resolved_mask_valid = False
+    else:
+        if len(active_mask) < max_ep_size:
+            raise ValueError(
+                f"active_mask length ({len(active_mask)}) is smaller than "
+                f"max_ep_size ({max_ep_size})."
+            )
+        if mask_valid is None:
+            resolved_mask_valid = resolved_source in OBSERVED_ACTIVE_MASK_SOURCES
+        else:
+            resolved_mask_valid = bool(mask_valid)
+        if resolved_mask_valid and resolved_source not in OBSERVED_ACTIVE_MASK_SOURCES:
+            raise ValueError(
+                f"mask_valid cannot be True for non-observed status_source "
+                f"{resolved_source!r}."
+            )
 
     recover_boundary = max(initial_ep_size, effective_ep_size)
     active: List[int] = []
+    unknown: List[int] = []
     recoverable: List[int] = []
     appendable: List[int] = []
 
@@ -223,20 +304,41 @@ def classify_ep_slots(
         if rank >= recover_boundary:
             appendable.append(rank)
             continue
-        # Clamp to effective_ep_size: a wider active_mask can arrive during
-        # warming_up or after fail_scale() before/without widening the committed width.
-        is_active = rank < effective_ep_size and (
-            bool(active_mask[rank]) if active_mask is not None else True
-        )
-        if is_active:
-            active.append(rank)
-        else:
+        if rank >= effective_ep_size:
+            # Retired launch-cohort slot (< initial_ep_size, >= effective_ep_size).
             recoverable.append(rank)
+            continue
+
+        # Slot is inside the committed width [0, effective_ep_size).
+        if resolved_mask_valid:
+            assert active_mask is not None
+            if bool(active_mask[rank]):
+                active.append(rank)
+            else:
+                recoverable.append(rank)
+        elif (
+            resolved_source == ACTIVE_MASK_SOURCE_INFERRED_SCALE
+            and active_mask is not None
+        ):
+            # Inferred post-scale mask: preserve known-inactive fault bits as
+            # recoverable, but report inferred-active slots as unknown until
+            # confirmed by a fresh ActiveRanksOutput heartbeat.
+            if bool(active_mask[rank]):
+                unknown.append(rank)
+            else:
+                recoverable.append(rank)
+        else:
+            # Uninitialized, stale, or explicitly invalidated mask: never report
+            # unverified slots as healthy in active_ranks.
+            unknown.append(rank)
 
     return SlotClassification(
         active_ranks=tuple(active),
         recoverable_inactive_ranks=tuple(recoverable),
         appendable_ranks=tuple(appendable),
+        unknown_ranks=tuple(unknown),
+        mask_valid=resolved_mask_valid,
+        status_source=resolved_source,
     )
 
 
@@ -400,6 +502,10 @@ def build_elastic_ep_capabilities(
     retiree_lifecycle: str = "exit",
     reuse_cuda_graph: bool = False,
     active_mask: Optional[Sequence[int]] = None,
+    mask_valid: Optional[bool] = None,
+    status_source: Optional[str] = None,
+    status_version: int = 0,
+    status_updated_at: Optional[float] = None,
     mooncake_ep_elastic_enabled: Optional[bool] = None,
     mooncake_deactivate_ranks_available: bool = True,
     instance_id: Optional[str] = None,
@@ -458,6 +564,8 @@ def build_elastic_ep_capabilities(
         initial_ep_size=initial_ep_size,
         max_ep_size=max_ep_size,
         active_mask=active_mask,
+        mask_valid=mask_valid,
+        status_source=status_source,
     )
 
     # Do not hash volatile instance_id into config_fingerprint so engine restarts with
@@ -516,6 +624,10 @@ def build_elastic_ep_capabilities(
         slots=slots,
         config_fingerprint=fingerprint,
         instance_id=instance_id,
+        mask_valid=slots.mask_valid,
+        status_source=slots.status_source,
+        status_version=status_version,
+        status_updated_at=status_updated_at,
     )
 
 

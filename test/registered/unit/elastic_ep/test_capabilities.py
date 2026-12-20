@@ -12,6 +12,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.elastic_ep.capabilities import (
+    ACTIVE_MASK_SOURCE_INFERRED_SCALE,
+    ACTIVE_MASK_SOURCE_OBSERVED_DP,
+    ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL,
+    ACTIVE_MASK_SOURCE_STALE,
+    ACTIVE_MASK_SOURCE_UNINITIALIZED,
     CAPABILITIES_SCHEMA_VERSION,
     build_elastic_ep_capabilities,
     classify_ep_slots,
@@ -131,27 +136,67 @@ class TestElasticEPScaleMappingAndSlots(CustomTestCase):
             self.assertFalse(ok)
 
     def test_classify_ep_slots_matches_launch_cohort_admission_boundary(self):
-        # Initial launch: 4 active, 0 recoverable, 4 appendable.
-        initial = classify_ep_slots(
+        # Uninitialized health (active_mask=None): NEVER falsely reports unverified
+        # slots as healthy in active_ranks; places them in unknown_ranks instead.
+        uninit_initial = classify_ep_slots(
             effective_ep_size=4, initial_ep_size=4, max_ep_size=8
+        )
+        self.assertEqual(uninit_initial.active_ranks, ())
+        self.assertEqual(uninit_initial.unknown_ranks, (0, 1, 2, 3))
+        self.assertEqual(uninit_initial.recoverable_inactive_ranks, ())
+        self.assertEqual(uninit_initial.appendable_ranks, (4, 5, 6, 7))
+        self.assertFalse(uninit_initial.mask_valid)
+        self.assertEqual(
+            uninit_initial.status_source, ACTIVE_MASK_SOURCE_UNINITIALIZED
+        )
+
+        # Initial launch with observed health mask: 4 active, 0 recoverable, 4 appendable.
+        initial = classify_ep_slots(
+            effective_ep_size=4,
+            initial_ep_size=4,
+            max_ep_size=8,
+            active_mask=[1, 1, 1, 1, 0, 0, 0, 0],
         )
         self.assertEqual(initial.active_ranks, (0, 1, 2, 3))
+        self.assertEqual(initial.unknown_ranks, ())
         self.assertEqual(initial.recoverable_inactive_ranks, ())
         self.assertEqual(initial.appendable_ranks, (4, 5, 6, 7))
+        self.assertTrue(initial.mask_valid)
+        self.assertEqual(initial.status_source, ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL)
 
-        # Shrink below launch width (4 -> 2): slots 2, 3 (< initial) require recover; 4..7 appendable.
+        # Shrink below launch width (4 -> 2) with observed health: slots 2, 3 (< initial)
+        # require recover; 4..7 appendable.
         shrunk_below_launch = classify_ep_slots(
-            effective_ep_size=2, initial_ep_size=4, max_ep_size=8
+            effective_ep_size=2,
+            initial_ep_size=4,
+            max_ep_size=8,
+            active_mask=[1, 1, 0, 0, 0, 0, 0, 0],
         )
         self.assertEqual(shrunk_below_launch.active_ranks, (0, 1))
+        self.assertEqual(shrunk_below_launch.unknown_ranks, ())
         self.assertEqual(shrunk_below_launch.recoverable_inactive_ranks, (2, 3))
         self.assertEqual(shrunk_below_launch.appendable_ranks, (4, 5, 6, 7))
+        self.assertTrue(shrunk_below_launch.mask_valid)
 
-        # Grow 4 -> 6 then shrink 6 -> 4: slots 4, 5 (>= initial) are appendable (scale mode, not recover).
+        # Shrink below launch width with uninitialized mask: 0, 1 unknown; 2, 3 still known retired/recoverable.
+        shrunk_uninit = classify_ep_slots(
+            effective_ep_size=2, initial_ep_size=4, max_ep_size=8
+        )
+        self.assertEqual(shrunk_uninit.active_ranks, ())
+        self.assertEqual(shrunk_uninit.unknown_ranks, (0, 1))
+        self.assertEqual(shrunk_uninit.recoverable_inactive_ranks, (2, 3))
+        self.assertEqual(shrunk_uninit.appendable_ranks, (4, 5, 6, 7))
+        self.assertFalse(shrunk_uninit.mask_valid)
+
+        # Grow 4 -> 6 then shrink 6 -> 4 with observed health: slots 4, 5 (>= initial) are appendable.
         after_append_shrink = classify_ep_slots(
-            effective_ep_size=4, initial_ep_size=4, max_ep_size=8
+            effective_ep_size=4,
+            initial_ep_size=4,
+            max_ep_size=8,
+            active_mask=[1, 1, 1, 1, 0, 0, 0, 0],
         )
         self.assertEqual(after_append_shrink.active_ranks, (0, 1, 2, 3))
+        self.assertEqual(after_append_shrink.unknown_ranks, ())
         self.assertEqual(after_append_shrink.recoverable_inactive_ranks, ())
         self.assertEqual(after_append_shrink.appendable_ranks, (4, 5, 6, 7))
 
@@ -163,8 +208,59 @@ class TestElasticEPScaleMappingAndSlots(CustomTestCase):
             active_mask=[1, 1, 0, 1, 1, 0, 0, 0],
         )
         self.assertEqual(faulted.active_ranks, (0, 1, 3, 4))
+        self.assertEqual(faulted.unknown_ranks, ())
         self.assertEqual(faulted.recoverable_inactive_ranks, (2, 5))
         self.assertEqual(faulted.appendable_ranks, (6, 7))
+        self.assertTrue(faulted.mask_valid)
+
+        # Inferred post-scale mask: known fault bits stay recoverable, inferred-active
+        # slots are reported as unknown (mask_valid=False) until confirmed by heartbeat.
+        inferred = classify_ep_slots(
+            effective_ep_size=6,
+            initial_ep_size=4,
+            max_ep_size=8,
+            active_mask=[1, 0, 1, 1, 1, 1, 0, 0],
+            status_source=ACTIVE_MASK_SOURCE_INFERRED_SCALE,
+        )
+        self.assertEqual(inferred.active_ranks, ())
+        self.assertEqual(inferred.unknown_ranks, (0, 2, 3, 4, 5))
+        self.assertEqual(inferred.recoverable_inactive_ranks, (1,))
+        self.assertEqual(inferred.appendable_ranks, (6, 7))
+        self.assertFalse(inferred.mask_valid)
+        self.assertEqual(inferred.status_source, ACTIVE_MASK_SOURCE_INFERRED_SCALE)
+
+        # Stale mask (e.g. after failed scale): all committed slots are unknown, never active.
+        stale = classify_ep_slots(
+            effective_ep_size=4,
+            initial_ep_size=4,
+            max_ep_size=8,
+            active_mask=[1, 0, 1, 1, 0, 0, 0, 0],
+            status_source=ACTIVE_MASK_SOURCE_STALE,
+        )
+        self.assertEqual(stale.active_ranks, ())
+        self.assertEqual(stale.unknown_ranks, (0, 1, 2, 3))
+        self.assertEqual(stale.recoverable_inactive_ranks, ())
+        self.assertEqual(stale.appendable_ranks, (4, 5, 6, 7))
+        self.assertFalse(stale.mask_valid)
+        self.assertEqual(stale.status_source, ACTIVE_MASK_SOURCE_STALE)
+
+        # Disjoint full-partition invariant holds across every status source.
+        for sc in (
+            uninit_initial,
+            initial,
+            shrunk_below_launch,
+            shrunk_uninit,
+            faulted,
+            inferred,
+            stale,
+        ):
+            parts = (
+                list(sc.active_ranks)
+                + list(sc.unknown_ranks)
+                + list(sc.recoverable_inactive_ranks)
+                + list(sc.appendable_ranks)
+            )
+            self.assertEqual(sorted(parts), list(range(8)))
 
         # Wider active_mask (e.g. during warming_up or after fail_scale()) is clamped to
         # effective_ep_size so uncommitted ranks >= effective_ep_size never appear active.
@@ -175,6 +271,7 @@ class TestElasticEPScaleMappingAndSlots(CustomTestCase):
             active_mask=[1, 1, 1, 1, 0, 0, 0, 0],
         )
         self.assertEqual(clamped.active_ranks, (0, 1))
+        self.assertEqual(clamped.unknown_ranks, ())
         self.assertEqual(clamped.recoverable_inactive_ranks, (2, 3))
         self.assertEqual(clamped.appendable_ranks, (4, 5, 6, 7))
 
@@ -185,10 +282,11 @@ class TestElasticEPScaleMappingAndSlots(CustomTestCase):
             active_mask=[1, 0, 1, 1, 0, 0, 0, 0],
         )
         self.assertEqual(clamped_with_fault.active_ranks, (0,))
+        self.assertEqual(clamped_with_fault.unknown_ranks, ())
         self.assertEqual(clamped_with_fault.recoverable_inactive_ranks, (1, 2, 3))
         self.assertEqual(clamped_with_fault.appendable_ranks, (4, 5, 6, 7))
 
-        # Invalid bounds rejected.
+        # Invalid bounds and invalid status_source / mask_valid combinations rejected.
         with self.assertRaises(ValueError):
             classify_ep_slots(effective_ep_size=10, initial_ep_size=4, max_ep_size=8)
         with self.assertRaises(ValueError):
@@ -199,6 +297,38 @@ class TestElasticEPScaleMappingAndSlots(CustomTestCase):
                 initial_ep_size=4,
                 max_ep_size=8,
                 active_mask=[1, 1],
+            )
+        with self.assertRaises(ValueError):
+            classify_ep_slots(
+                effective_ep_size=4,
+                initial_ep_size=4,
+                max_ep_size=8,
+                active_mask=None,
+                mask_valid=True,
+            )
+        with self.assertRaises(ValueError):
+            classify_ep_slots(
+                effective_ep_size=4,
+                initial_ep_size=4,
+                max_ep_size=8,
+                active_mask=None,
+                status_source=ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL,
+            )
+        with self.assertRaises(ValueError):
+            classify_ep_slots(
+                effective_ep_size=4,
+                initial_ep_size=4,
+                max_ep_size=8,
+                active_mask=[1, 1, 1, 1, 0, 0, 0, 0],
+                status_source=ACTIVE_MASK_SOURCE_STALE,
+                mask_valid=True,
+            )
+        with self.assertRaises(ValueError):
+            classify_ep_slots(
+                effective_ep_size=4,
+                initial_ep_size=4,
+                max_ep_size=8,
+                status_source="bogus_source",
             )
 
 
@@ -214,6 +344,10 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
             attn_cp_size=1,
             retiree_lifecycle="external",
             reuse_cuda_graph=True,
+            active_mask=[1, 1, 0, 0, 0, 0, 0, 0],
+            status_source=ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL,
+            status_version=3,
+            status_updated_at=1700000000.0,
             mooncake_deactivate_ranks_available=True,
         )
         payload = caps.to_dict()
@@ -229,8 +363,13 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
         self.assertEqual(decoded["grow_blockers"], [])
         self.assertEqual(decoded["shrink_blockers"], [])
         self.assertEqual(decoded["active_ranks"], [0, 1])
+        self.assertEqual(decoded["unknown_ranks"], [])
         self.assertEqual(decoded["recoverable_inactive_ranks"], [2, 3])
         self.assertEqual(decoded["appendable_ranks"], [4, 5, 6, 7])
+        self.assertTrue(decoded["mask_valid"])
+        self.assertEqual(decoded["status_source"], ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL)
+        self.assertEqual(decoded["status_version"], 3)
+        self.assertEqual(decoded["status_updated_at"], 1700000000.0)
         self.assertTrue(decoded["capabilities"]["suffix_retirement"])
         self.assertTrue(decoded["capabilities"]["survivor_reconfiguration"])
         self.assertTrue(decoded["capabilities"]["fixed_slot_restoration"])
@@ -541,7 +680,11 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
         self.assertEqual(payload["effective_ep_size"], 2)
         self.assertEqual(payload["initial_ep_size"], 4)
         self.assertEqual(payload["max_ep_size"], 8)
-        self.assertEqual(payload["active_ranks"], [0, 1])
+        # No ActiveRanksOutput received yet: ranks 0, 1 are unknown, NOT falsely active.
+        self.assertEqual(payload["active_ranks"], [])
+        self.assertEqual(payload["unknown_ranks"], [0, 1])
+        self.assertFalse(payload["mask_valid"])
+        self.assertEqual(payload["status_source"], ACTIVE_MASK_SOURCE_UNINITIALIZED)
         self.assertEqual(payload["recoverable_inactive_ranks"], [2, 3])
         self.assertEqual(payload["appendable_ranks"], [4, 5, 6, 7])
         self.assertEqual(payload["supported_scale_directions"], ["grow", "shrink"])
@@ -813,8 +956,13 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
         self.assertEqual(dispatched, [ranks, short_ranks])
         self.assertEqual(fake_mgr.elastic_active_mask, [1, 0, 1, 1, 0, 0, 0, 0])
         self.assertEqual(payload["active_ranks"], [0, 2, 3])
+        self.assertEqual(payload["unknown_ranks"], [])
         self.assertEqual(payload["recoverable_inactive_ranks"], [1])
         self.assertEqual(payload["appendable_ranks"], [4, 5, 6, 7])
+        self.assertTrue(payload["mask_valid"])
+        self.assertEqual(payload["status_source"], ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL)
+        self.assertEqual(payload["status_version"], 1)
+        self.assertIsInstance(payload["status_updated_at"], float)
 
     def test_tokenizer_manager_active_mask_attn_tp2_physical_and_fallback(self):
         from sglang.srt.managers.io_struct import ActiveRanksOutput
@@ -886,13 +1034,25 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
 
         self.assertEqual(dispatched, [physical_msg, fallback_msg])
         self.assertEqual(physical_payload["active_ranks"], [0, 2, 3])
+        self.assertEqual(physical_payload["unknown_ranks"], [])
         self.assertEqual(physical_payload["recoverable_inactive_ranks"], [1])
         self.assertEqual(physical_payload["appendable_ranks"], [4, 5, 6, 7])
+        self.assertTrue(physical_payload["mask_valid"])
+        self.assertEqual(
+            physical_payload["status_source"], ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL
+        )
+        self.assertEqual(physical_payload["status_version"], 1)
 
         self.assertEqual(fake_mgr.elastic_active_mask, [0, 0, 1, 1, 0, 0, 0, 0])
         self.assertEqual(fallback_payload["active_ranks"], [2, 3])
+        self.assertEqual(fallback_payload["unknown_ranks"], [])
         self.assertEqual(fallback_payload["recoverable_inactive_ranks"], [0, 1])
         self.assertEqual(fallback_payload["appendable_ranks"], [4, 5, 6, 7])
+        self.assertTrue(fallback_payload["mask_valid"])
+        self.assertEqual(
+            fallback_payload["status_source"], ACTIVE_MASK_SOURCE_OBSERVED_DP
+        )
+        self.assertEqual(fallback_payload["status_version"], 2)
 
     def test_forward_elastic_scale_update_maintains_active_mask(self):
         from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
@@ -928,11 +1088,14 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
             def update_control_communicator_fan_out(self, count):
                 self.fan_outs.append(count)
 
-        # Grow (attn_replica_size=1): marks only newly admitted slots [4, 5] as 1,
-        # preserving existing fault bit 0 on rank 1.
+        # Grow (attn_replica_size=1): marks newly admitted slots [4, 5] as 1,
+        # preserves existing fault bit 0 on rank 1, and tags status_source as
+        # inferred_scale (mask_valid=False until confirmed by ActiveRanksOutput).
         grow_mgr = _ScaleManager(
             worker_count=4, replica_size=1, mask=[1, 0, 1, 1, 0, 0, 0, 0]
         )
+        grow_mgr.elastic_active_mask_source = ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL
+        grow_mgr.elastic_active_mask_version = 1
         grow_mgr.forward_elastic_scale_update(
             ElasticScaleUpdateReq(
                 success=True,
@@ -943,6 +1106,10 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
             )
         )
         self.assertEqual(grow_mgr.elastic_active_mask, [1, 0, 1, 1, 1, 1, 0, 0])
+        self.assertEqual(
+            grow_mgr.elastic_active_mask_source, ACTIVE_MASK_SOURCE_INFERRED_SCALE
+        )
+        self.assertEqual(grow_mgr.elastic_active_mask_version, 2)
 
         # Grow (attn_replica_size=2): converts logical DP slot_offset/slot_count into
         # physical rank range [4, 6), preserving rank 1's fault bit.
@@ -959,9 +1126,12 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
             )
         )
         self.assertEqual(grow_tp2_mgr.elastic_active_mask, [1, 0, 1, 1, 1, 1, 0, 0])
+        self.assertEqual(
+            grow_tp2_mgr.elastic_active_mask_source, ACTIVE_MASK_SOURCE_INFERRED_SCALE
+        )
 
         # Shrink: marks retired tail >= effective_ep_size as 0 while preserving
-        # surviving fault bit 0 on rank 1.
+        # surviving fault bit 0 on rank 1, tagged as inferred_scale.
         shrink_mgr = _ScaleManager(
             worker_count=4, replica_size=1, mask=[1, 0, 1, 1, 0, 0, 0, 0]
         )
@@ -975,11 +1145,17 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
             )
         )
         self.assertEqual(shrink_mgr.elastic_active_mask, [1, 0, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(
+            shrink_mgr.elastic_active_mask_source, ACTIVE_MASK_SOURCE_INFERRED_SCALE
+        )
 
-        # Failed scale: preserves elastic_active_mask untouched.
+        # Failed scale without rank departure: marks cached health as stale so
+        # orchestrators cannot trust pre-failure health bits.
         fail_mgr = _ScaleManager(
             worker_count=4, replica_size=1, mask=[1, 0, 1, 1, 0, 0, 0, 0]
         )
+        fail_mgr.elastic_active_mask_source = ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL
+        fail_mgr.elastic_active_mask_version = 5
         fail_mgr.forward_elastic_scale_update(
             ElasticScaleUpdateReq(
                 success=False,
@@ -988,6 +1164,354 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
             )
         )
         self.assertEqual(fail_mgr.elastic_active_mask, [1, 0, 1, 1, 0, 0, 0, 0])
+        self.assertEqual(
+            fail_mgr.elastic_active_mask_source, ACTIVE_MASK_SOURCE_STALE
+        )
+        self.assertEqual(fail_mgr.elastic_active_mask_version, 6)
+
+        # Failed shrink after ranks departed (4 -> 2): clears departed tail [2, 3]
+        # and marks remaining mask stale.
+        fail_depart_mgr = _ScaleManager(
+            worker_count=4, replica_size=1, mask=[1, 1, 1, 1, 0, 0, 0, 0]
+        )
+        fail_depart_mgr.elastic_active_mask_source = ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL
+        fail_depart_mgr.forward_elastic_scale_update(
+            ElasticScaleUpdateReq(
+                success=False,
+                effective_ep_size=2,
+                error="shrink failed after retirees exited",
+            )
+        )
+        self.assertEqual(fail_depart_mgr.elastic_active_mask, [1, 1, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(
+            fail_depart_mgr.elastic_active_mask_source, ACTIVE_MASK_SOURCE_STALE
+        )
+
+    def test_health_lifecycle_uninitialized_scale_fail_and_recovery(self):
+        from sglang.srt.managers.io_struct import (
+            ActiveRanksOutput,
+            ElasticScaleUpdateReq,
+        )
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        class _LifecycleManager:
+            update_active_ranks = TokenizerManager.update_active_ranks
+            forward_elastic_scale_update = TokenizerManager.forward_elastic_scale_update
+            get_elastic_ep_capabilities = TokenizerManager.get_elastic_ep_capabilities
+            _elastic_ep_size = TokenizerManager._elastic_ep_size
+            _clear_staged_scale = TokenizerManager._clear_staged_scale
+
+            def __init__(self):
+                self.elastic_instance_id = "inst-life"
+                self.elastic_worker_count = 4
+                self.attn_replica_size = 1
+                self.elastic_active_mask = None
+                self.elastic_active_mask_source = ACTIVE_MASK_SOURCE_UNINITIALIZED
+                self.elastic_active_mask_version = 0
+                self.elastic_active_mask_updated_at = None
+                self.elastic_pending_ep_size = None
+                self.elastic_scale_phase = "idle"
+                self.elastic_last_error = None
+                self.elastic_retired_ranks = []
+                self.elastic_pending_stages = []
+                self.elastic_staged_from = None
+                self.dispatched = []
+
+            def _elastic_launch_ep(self):
+                return 4
+
+            def _dispatch_to_scheduler(self, obj):
+                self.dispatched.append(obj)
+
+            def _clear_elastic_draining(self):
+                pass
+
+            def _open_elastic_shrink_gate(self):
+                pass
+
+            def update_control_communicator_fan_out(self, count):
+                pass
+
+        mgr = _LifecycleManager()
+        parallel = SimpleNamespace(
+            max_world_size=8,
+            max_ep_size=8,
+            elastic_ep_initial_size=4,
+            tp_size=4,
+            dp_size=4,
+            attn_tp_size=1,
+            attn_cp_size=1,
+            pp_size=1,
+            load_balance_method="round_robin",
+            attn_dp_enabled=True,
+        )
+        moe_cfg = SimpleNamespace(
+            elastic_ep_backend="mooncake",
+            moe_a2a_backend="nixl",
+            elastic_ep_retiree_lifecycle="exit",
+            elastic_ep_reuse_cuda_graph=False,
+        )
+        modules = {
+            "mooncake": SimpleNamespace(),
+            "mooncake.pg": SimpleNamespace(deactivate_ranks=lambda *args: None),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_exec",
+                return_value=SimpleNamespace(moe=moe_cfg),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=SimpleNamespace(tokenizer_worker_num=1),
+            ),
+        ):
+            # 1. Before any heartbeat: uninitialized, mask_valid=False, active_ranks=[]
+            c0 = mgr.get_elastic_ep_capabilities()
+            self.assertFalse(c0["mask_valid"])
+            self.assertEqual(c0["status_source"], ACTIVE_MASK_SOURCE_UNINITIALIZED)
+            self.assertEqual(c0["active_ranks"], [])
+            self.assertEqual(c0["unknown_ranks"], [0, 1, 2, 3])
+            self.assertEqual(c0["status_version"], 0)
+            self.assertIsNone(c0["status_updated_at"])
+
+            # 2. First observed physical health arrives (rank 2 faulted).
+            mgr.update_active_ranks(
+                ActiveRanksOutput(
+                    status=[True, True, False, True, False, False, False, False],
+                    physical_status=[
+                        True,
+                        True,
+                        False,
+                        True,
+                        False,
+                        False,
+                        False,
+                        False,
+                    ],
+                )
+            )
+            c1 = mgr.get_elastic_ep_capabilities()
+            self.assertTrue(c1["mask_valid"])
+            self.assertEqual(c1["status_source"], ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL)
+            self.assertEqual(c1["active_ranks"], [0, 1, 3])
+            self.assertEqual(c1["unknown_ranks"], [])
+            self.assertEqual(c1["recoverable_inactive_ranks"], [2])
+            self.assertEqual(c1["status_version"], 1)
+
+            # 3. Scale commit (grow 4 -> 6): transitions to inferred_scale (mask_valid=False).
+            mgr.forward_elastic_scale_update(
+                ElasticScaleUpdateReq(
+                    success=True,
+                    effective_ep_size=6,
+                    slot_offset=4,
+                    slot_count=2,
+                    direction="grow",
+                )
+            )
+            c2 = mgr.get_elastic_ep_capabilities()
+            self.assertFalse(c2["mask_valid"])
+            self.assertEqual(c2["status_source"], ACTIVE_MASK_SOURCE_INFERRED_SCALE)
+            self.assertEqual(c2["active_ranks"], [])
+            self.assertEqual(c2["unknown_ranks"], [0, 1, 3, 4, 5])
+            self.assertEqual(c2["recoverable_inactive_ranks"], [2])
+            self.assertEqual(c2["status_version"], 2)
+
+            # 4. Failed scale: transitions to stale (mask_valid=False, all committed unknown).
+            mgr.forward_elastic_scale_update(
+                ElasticScaleUpdateReq(
+                    success=False,
+                    effective_ep_size=6,
+                    error="peer timeout",
+                )
+            )
+            c3 = mgr.get_elastic_ep_capabilities()
+            self.assertFalse(c3["mask_valid"])
+            self.assertEqual(c3["status_source"], ACTIVE_MASK_SOURCE_STALE)
+            self.assertEqual(c3["active_ranks"], [])
+            self.assertEqual(c3["unknown_ranks"], [0, 1, 2, 3, 4, 5])
+            self.assertEqual(c3["status_version"], 3)
+
+            # 5. Recovery heartbeat confirms rank 2 recovered and ranks 0..5 healthy.
+            mgr.update_active_ranks(
+                ActiveRanksOutput(
+                    status=[True, True, True, True, True, True, False, False],
+                    physical_status=[True, True, True, True, True, True, False, False],
+                )
+            )
+            c4 = mgr.get_elastic_ep_capabilities()
+            self.assertTrue(c4["mask_valid"])
+            self.assertEqual(c4["status_source"], ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL)
+            self.assertEqual(c4["active_ranks"], [0, 1, 2, 3, 4, 5])
+            self.assertEqual(c4["unknown_ranks"], [])
+            self.assertEqual(c4["recoverable_inactive_ranks"], [])
+            self.assertEqual(c4["appendable_ranks"], [6, 7])
+            self.assertEqual(c4["status_version"], 4)
+            # Config fingerprint stays completely invariant across all health transitions.
+            self.assertEqual(c0["config_fingerprint"], c4["config_fingerprint"])
+
+    def test_non_dp_attention_health_reporting_single_vs_multi_replica(self):
+        import torch
+
+        from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+        from sglang.srt.managers.io_struct import ActiveRanksOutput
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        # Single-replica non-DP-attention (attn_dp_enabled=False, dp_size=1):
+        # Scheduler reports physical_status; TokenizerManager records it without forwarding to DPC.
+        sent = []
+        fake_runner = SimpleNamespace(_pending_elastic_scale_update=None)
+        fake_scheduler = SimpleNamespace(
+            attn_dp_enabled=False,
+            ipc_channels=SimpleNamespace(
+                send_to_tokenizer=SimpleNamespace(send_output=sent.append)
+            ),
+            tp_worker=SimpleNamespace(model_runner=fake_runner),
+            _publish_pending_elastic_scale=lambda *a: None,
+        )
+        fake_state = SimpleNamespace(
+            active_ranks_cpu=torch.tensor([1, 1, 0, 1], dtype=torch.int32)
+        )
+        single_parallel = SimpleNamespace(
+            max_world_size=4,
+            max_ep_size=None,
+            elastic_ep_initial_size=None,
+            tp_size=4,
+            dp_size=1,
+            attn_tp_size=4,
+            attn_cp_size=1,
+            pp_size=1,
+            load_balance_method="round_robin",
+            attn_dp_enabled=False,
+        )
+        moe_cfg = SimpleNamespace(
+            elastic_ep_backend="mooncake",
+            moe_a2a_backend="nixl",
+            elastic_ep_retiree_lifecycle="exit",
+            elastic_ep_reuse_cuda_graph=False,
+        )
+        modules = {
+            "mooncake": SimpleNamespace(),
+            "mooncake.pg": SimpleNamespace(deactivate_ranks=lambda *args: None),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch(
+                "sglang.srt.managers.scheduler.get_exec",
+                return_value=SimpleNamespace(moe=moe_cfg),
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.get_parallel",
+                return_value=single_parallel,
+            ),
+            patch.object(
+                ElasticEPStateManager,
+                "instance",
+                return_value=fake_state,
+            ),
+        ):
+            # First tick (before any inference request): emits initial health once.
+            Scheduler._maybe_report_active_ranks(fake_scheduler, only_if_changed=True)
+            # Second idle tick with unchanged health: suppressed (no ZMQ spam).
+            Scheduler._maybe_report_active_ranks(fake_scheduler, only_if_changed=True)
+            # Health changes (rank 2 recovers): re-emits immediately.
+            fake_state.active_ranks_cpu = torch.tensor([1, 1, 1, 1], dtype=torch.int32)
+            Scheduler._maybe_report_active_ranks(fake_scheduler, only_if_changed=True)
+
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0].physical_status, [True, True, False, True])
+        self.assertEqual(sent[1].physical_status, [True, True, True, True])
+
+        dispatched = []
+        fake_mgr = SimpleNamespace(
+            elastic_instance_id="inst-nodp-1",
+            _elastic_ep_size=4,
+            attn_replica_size=4,
+            elastic_active_mask=None,
+            elastic_active_mask_source=ACTIVE_MASK_SOURCE_UNINITIALIZED,
+            elastic_active_mask_version=0,
+            elastic_active_mask_updated_at=None,
+            _elastic_launch_ep=lambda: 4,
+            _dispatch_to_scheduler=dispatched.append,
+        )
+        with (
+            patch.dict(sys.modules, modules),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_parallel",
+                return_value=single_parallel,
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_exec",
+                return_value=SimpleNamespace(moe=moe_cfg),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=SimpleNamespace(tokenizer_worker_num=1),
+            ),
+        ):
+            TokenizerManager.update_active_ranks(fake_mgr, sent[0])
+            nodp_caps = TokenizerManager.get_elastic_ep_capabilities(fake_mgr)
+
+        # Must NOT forward ActiveRanksOutput to standalone Scheduler when attn_dp_enabled=False.
+        self.assertEqual(dispatched, [])
+        self.assertTrue(nodp_caps["mask_valid"])
+        self.assertEqual(nodp_caps["active_ranks"], [0, 1, 3])
+        self.assertEqual(nodp_caps["recoverable_inactive_ranks"], [2])
+        self.assertEqual(nodp_caps["unknown_ranks"], [])
+
+        # Multi-replica non-DP-attention (attn_dp_enabled=False, dp_size=2):
+        # Scheduler does NOT emit ambiguous per-replica mask; capabilities reports uninitialized.
+        multi_sent = []
+        multi_sched = SimpleNamespace(
+            attn_dp_enabled=False,
+            ipc_channels=SimpleNamespace(
+                send_to_tokenizer=SimpleNamespace(send_output=multi_sent.append)
+            ),
+            tp_worker=SimpleNamespace(model_runner=fake_runner),
+            _publish_pending_elastic_scale=lambda *a: None,
+        )
+        multi_parallel = SimpleNamespace(
+            max_world_size=4,
+            max_ep_size=None,
+            elastic_ep_initial_size=None,
+            tp_size=4,
+            dp_size=2,
+            attn_tp_size=4,
+            attn_cp_size=1,
+            pp_size=1,
+            load_balance_method="round_robin",
+            attn_dp_enabled=False,
+        )
+        with (
+            patch(
+                "sglang.srt.managers.scheduler.get_exec",
+                return_value=SimpleNamespace(moe=moe_cfg),
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.get_parallel",
+                return_value=multi_parallel,
+            ),
+            patch.object(
+                ElasticEPStateManager,
+                "instance",
+                return_value=fake_state,
+            ),
+        ):
+            Scheduler._maybe_report_active_ranks(multi_sched)
+        self.assertEqual(multi_sent, [])
 
     def test_scheduler_maybe_report_active_ranks_emits_dp_and_physical_status(self):
         import torch

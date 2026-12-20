@@ -811,6 +811,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.elastic_operation_id = None
         self.elastic_retired_ranks: List[int] = []
         self.elastic_active_mask: Optional[List[int]] = None
+        self.elastic_active_mask_source: str = "uninitialized"
+        self.elastic_active_mask_version: int = 0
+        self.elastic_active_mask_updated_at: Optional[float] = None
         # Staged grow: targets still owed, caller's start width (stage 2 can shrink).
         self.elastic_pending_stages: List[int] = []
         self.elastic_staged_from: Optional[int] = None
@@ -5149,9 +5152,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def update_active_ranks(self, ranks: ActiveRanksOutput):
         parallel = get_parallel()
         max_world_size = parallel.max_world_size
+        updated = False
         if ranks.physical_status is not None:
             if len(ranks.physical_status) == max_world_size:
                 self.elastic_active_mask = [int(bool(v)) for v in ranks.physical_status]
+                self.elastic_active_mask_source = "observed_physical"
+                updated = True
         else:
             replica_size = getattr(self, "attn_replica_size", None)
             if replica_size is None:
@@ -5160,7 +5166,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.elastic_active_mask = [
                     int(bool(v)) for v in ranks.status for _ in range(replica_size)
                 ]
-        self._dispatch_to_scheduler(ranks)
+                self.elastic_active_mask_source = "observed_dp"
+                updated = True
+        if updated:
+            self.elastic_active_mask_version = (
+                getattr(self, "elastic_active_mask_version", 0) + 1
+            )
+            self.elastic_active_mask_updated_at = time.time()
+        # Only forward to DataParallelController when DP attention is enabled;
+        # standalone Scheduler processes do not handle incoming ActiveRanksOutput.
+        if parallel.attn_dp_enabled:
+            self._dispatch_to_scheduler(ranks)
 
     def forward_elastic_scale_update(self, msg: ElasticScaleUpdateReq):
         if not msg.success:
@@ -5182,6 +5198,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     msg.effective_ep_size, self.attn_replica_size
                 )
                 self.update_control_communicator_fan_out(self.elastic_worker_count)
+            # Invalidate cached health status on scale failure so stale rank health
+            # is never advertised as verified healthy before the next heartbeat.
+            active_mask = getattr(self, "elastic_active_mask", None)
+            if active_mask is not None:
+                updated_mask = list(active_mask)
+                if msg.effective_ep_size and msg.effective_ep_size < len(updated_mask):
+                    for rank in range(max(0, msg.effective_ep_size), len(updated_mask)):
+                        updated_mask[rank] = 0
+                self.elastic_active_mask = updated_mask
+                self.elastic_active_mask_source = "stale"
+                self.elastic_active_mask_version = (
+                    getattr(self, "elastic_active_mask_version", 0) + 1
+                )
+                self.elastic_active_mask_updated_at = time.time()
             # The DPC still holds the retiring slots out of routing; release them.
             if self.elastic_worker_count < old_worker_count:
                 # Ranks left before the failure: retire their slots instead.
@@ -5219,6 +5249,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 for rank in range(max(0, msg.effective_ep_size), len(updated_mask)):
                     updated_mask[rank] = 0
             self.elastic_active_mask = updated_mask
+            self.elastic_active_mask_source = "inferred_scale"
+            self.elastic_active_mask_version = (
+                getattr(self, "elastic_active_mask_version", 0) + 1
+            )
+            self.elastic_active_mask_updated_at = time.time()
         if self.elastic_pending_stages:
             # Intermediate stage: keep pending_ep_size and the shrink gate as they are.
             self.update_control_communicator_fan_out(self.elastic_worker_count)
@@ -5303,15 +5338,25 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         )
         raw_active_mask = getattr(self, "elastic_active_mask", None)
-        active_mask = (
-            raw_active_mask
-            if (
-                parallel.attn_dp_enabled
-                and raw_active_mask is not None
-                and len(raw_active_mask) >= max_ep
-            )
-            else None
+        single_cohort_reporting = parallel.attn_dp_enabled or (
+            getattr(parallel, "dp_size", 1) == 1 and self._elastic_ep_size <= max_ep
         )
+        if (
+            single_cohort_reporting
+            and raw_active_mask is not None
+            and len(raw_active_mask) >= max_ep
+        ):
+            active_mask = raw_active_mask
+            status_source = getattr(
+                self, "elastic_active_mask_source", "observed_physical"
+            )
+            status_version = getattr(self, "elastic_active_mask_version", 0)
+            status_updated_at = getattr(self, "elastic_active_mask_updated_at", None)
+        else:
+            active_mask = None
+            status_source = "uninitialized"
+            status_version = getattr(self, "elastic_active_mask_version", 0)
+            status_updated_at = getattr(self, "elastic_active_mask_updated_at", None)
         return build_elastic_ep_capabilities(
             elastic_ep_backend=moe_cfg.elastic_ep_backend,
             moe_a2a_backend=moe_cfg.moe_a2a_backend,
@@ -5329,6 +5374,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             retiree_lifecycle=moe_cfg.elastic_ep_retiree_lifecycle,
             reuse_cuda_graph=moe_cfg.elastic_ep_reuse_cuda_graph,
             active_mask=active_mask,
+            status_source=status_source,
+            status_version=status_version,
+            status_updated_at=status_updated_at,
             mooncake_ep_elastic_enabled=mooncake_ep_elastic_enabled,
             mooncake_deactivate_ranks_available=(
                 mooncake_deactivate_ranks_available()

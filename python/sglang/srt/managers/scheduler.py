@@ -6542,8 +6542,12 @@ class Scheduler(
         ret.forward_launch = launch
         return ret
 
-    def _maybe_report_active_ranks(self) -> None:
-        if not (self.attn_dp_enabled and get_exec().moe.elastic_ep_backend is not None):
+    def _maybe_report_active_ranks(self, *, only_if_changed: bool = False) -> None:
+        if get_exec().moe.elastic_ep_backend is None:
+            return
+        if not self.attn_dp_enabled and get_parallel().dp_size > 1:
+            # Independent non-DP-attention replicas have separate WORLD groups
+            # that cannot be merged into one TokenizerManager active-rank mask.
             return
         from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
         from sglang.srt.elastic_ep.topology import (
@@ -6554,10 +6558,20 @@ class Scheduler(
         inst = ElasticEPStateManager.instance()
         if inst is not None and inst.active_ranks_cpu is not None:
             physical_status = [bool(v) for v in inst.active_ranks_cpu.tolist()]
-            dp_status = collapse_physical_rank_status(
-                physical_status,
-                attn_replica_size(),
-            )
+            if (
+                only_if_changed
+                and getattr(self, "_last_reported_elastic_physical_status", None)
+                == physical_status
+            ):
+                return
+            self._last_reported_elastic_physical_status = list(physical_status)
+            if self.attn_dp_enabled:
+                dp_status = collapse_physical_rank_status(
+                    physical_status,
+                    attn_replica_size(),
+                )
+            else:
+                dp_status = [all(physical_status)] if physical_status else []
             self.ipc_channels.send_to_tokenizer.send_output(
                 ActiveRanksOutput(
                     status=dp_status,
@@ -6568,7 +6582,8 @@ class Scheduler(
             logger.debug("[Elastic EP] active rank state is unavailable")
             return
 
-        self._publish_pending_elastic_scale(self.tp_worker.model_runner)
+        if self.attn_dp_enabled:
+            self._publish_pending_elastic_scale(self.tp_worker.model_runner)
 
     def _publish_pending_elastic_scale(self, model_runner) -> None:
         """Send a finished scale's completion notice once the cohort can serve it."""
@@ -6908,6 +6923,10 @@ class Scheduler(
 
         # Same event loop as forward(), so forward_pass_id > 0 means one has returned.
         ElasticEPStateManager.settle_warmup(served=model_runner.forward_pass_id > 0)
+        # Report initial / changed physical health before the first inference batch and
+        # across idle scale/fault transitions so /elastic_ep_capabilities never stalls
+        # in an uninitialized or stale state while the server is idle.
+        self._maybe_report_active_ranks(only_if_changed=True)
         # The only drain on an idle cohort; settle_warmup's deadline releases it there.
         self._publish_pending_elastic_scale(model_runner)
 
