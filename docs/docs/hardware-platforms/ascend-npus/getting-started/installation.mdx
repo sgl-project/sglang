@@ -409,6 +409,8 @@ We publish both **stable releases** and **daily builds**. Choose a stable releas
 
 CANN 9.2.0 has no stable release yet, so use a validated build for now. The `cann9.2.0-<device>-B<NN>` tags (e.g., `cann9.2.0-a3-B060`, `cann9.2.0-950-B060`) are validated builds rather than stable releases; they stand in until a stable release is published. The exact component versions inside each build are listed in the [image dependency manifest](https://ascend.github.io/sglang/) — see for example the `cann9.2.0-950-B060` entry for the 950PR/DT Series.
 
+Starting with v1.0.1, SGLang's own NPU images are published to [`lmsysorg/sglang-npu`](https://hub.docker.com/r/lmsysorg/sglang-npu/tags) (stable) and [`lmsysorg/sglang-npu-nightly`](https://hub.docker.com/r/lmsysorg/sglang-npu-nightly/tags) (daily `main-cann<ver>-<device>`); earlier images, including the validated builds below, stay in `lmsysorg/sglang`. See [Docker image repositories](/docs/get-started/install#docker-image-repositories).
+
 {/* TODO: Interim explanation (CANN 9.2.0 has no stable release yet). Remove it and switch the tags below to the stable release once it is published. */}
 </Tip>
 
