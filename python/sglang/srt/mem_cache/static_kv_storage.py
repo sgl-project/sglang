@@ -772,6 +772,14 @@ class StaticKVStorage:
             return self._owner_region
         return self._states().regions[sub_pool]
 
+    @property
+    def mamba_state_shard_on_attn_cp(self) -> bool:
+        state = self._allocator.state
+        pool = getattr(self._allocator.get_kvcache(), "mamba_pool", None)
+        if pool is None and state is not None:
+            pool = state.pool
+        return bool(getattr(pool, "state_shard_on_attn_cp", False))
+
     def wire_entries(self) -> Tuple[WireEntry, ...]:
         return self._states().wire_entries
 
@@ -1201,9 +1209,14 @@ def _static_state_entries(
                     dsa_pool.get_compress_tail_buf_infos()
                 )
                 # The draft's index cache and tail follow the target's in the
-                # same components, as in the plain DSA branch below.
+                # same components, as in the plain DSA path below. A raw
+                # DSATokenToKVPool draft is already the DSA pool itself.
                 draft_dsa_pool = (
-                    draft_token_to_kv_pool.full_kv_pool
+                    getattr(
+                        draft_token_to_kv_pool,
+                        "full_kv_pool",
+                        draft_token_to_kv_pool,
+                    )
                     if getattr(draft_token_to_kv_pool, "use_dsa", False)
                     else draft_token_to_kv_pool
                 )
