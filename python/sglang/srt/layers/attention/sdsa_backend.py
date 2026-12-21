@@ -28,6 +28,10 @@ core attends to them:
    per group of a request's extend rows for the union of their top-k positions
    (``flashinfer.sdsa.token_sparse.compact_nvfp4_kv_cache``).
 
+On SM103 with FlashInfer's Cake kernels, step 3 for an NVFP4 cache is one call
+to ``flashinfer.sdsa.core_attention_nvfp4`` that attends the NVFP4 pages directly
+(see ``sdsa_cake``), with no conversion.
+
 With at most ``index_topk`` causal keys every key is kept, so this is exact for
 short contexts too. Decode always takes the sparse path (one graph-safe
 program); extend runs the dense TRT-LLM path unless some row sees more keys.
@@ -35,6 +39,7 @@ program); extend runs the dense TRT-LLM path unless some row sees more keys.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import msgspec
@@ -53,6 +58,8 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
+logger = logging.getLogger(__name__)
+
 # Bound on the FP32 score matrix of one sparse-prefill chunk; arbitrary.
 _SCORE_CHUNK_BYTES = 1 << 30
 # Query rows per attention launch over converted NVFP4 K/V, and the most rows of
@@ -66,6 +73,8 @@ _NVFP4_GATHER_TOKENS_PER_PROGRAM = 16
 _NVFP4_GATHER_WARPS = 4
 # The gathered FP8 values are NVFP4 values over E2M1's max, 6 (see the gather).
 _NVFP4_GATHER_DESCALE = 6.0
+# Query heads of a Cake call (fewer are zero padded).
+_CAKE_HEADS = 32
 
 
 class SdsaRows(msgspec.Struct, frozen=True):
@@ -97,6 +106,9 @@ def create_sdsa_backend(runner: ModelRunner, full_attn_backend):
 
 class SdsaAttnBackend(TRTLLMHAAttnBackend):
     """TRT-LLM MHA backend whose layers attend to their SDSA top-k keys."""
+
+    cake = False
+    cake_state: Optional[_CakeState] = None
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
@@ -145,6 +157,17 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             if self.kv_is_nvfp4
             else None
         )
+        # The pool holds fused NVFP4 pages when Cake can attend them (sdsa_cake).
+        self.cake = (
+            self.kv_is_nvfp4
+            and getattr(pool.full_kv_pool, "page_buffer", None) is not None
+        )
+        self.cake_state = _CakeState.allocate(pool) if self.cake else None
+        if self.kv_is_nvfp4:
+            logger.info(
+                "SDSA NVFP4 KV attention: %s",
+                "Cake on fused pages" if self.cake else "FP8 conversion + trtllm-gen",
+            )
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         # Score columns covered by the 64-key page table of a req_to_token row.
         self.score_width = (
@@ -172,7 +195,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.extend_rows = self._extend_rows(forward_batch)
         # GPU-only batches carry no host lengths; they convert per row.
         extend_lens = forward_batch.extend_seq_lens_cpu
-        if self.kv_is_nvfp4 and extend_lens is not None:
+        if self.kv_is_nvfp4 and not self.cake and extend_lens is not None:
             self.extend_union = self._union_plan(
                 spans=_extend_spans(seq_lens=seq_lens, extend_lens=extend_lens)
             )
@@ -413,7 +436,9 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 page_table=page_table,
                 out_dtype=out_dtype,
             )
-            if self.kv_is_nvfp4:
+            if self.cake:
+                o = self._cake_attention(q[start:end], layer, **selection)
+            elif self.kv_is_nvfp4:
                 o = self._nvfp4_attention(
                     q[start:end],
                     layer,
@@ -480,6 +505,52 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             uses_shared_paged_kv_idx=False,
             sparse_top_k=topk,
         )
+
+    def _cake_attention(
+        self, q, layer, *, scores, rows, batch_rows, page_table, out_dtype
+    ) -> torch.Tensor:
+        """Token-sparse attention over the fused NVFP4 pages with FlashInfer's Cake
+        kernels. Every row is its own request and reads pages through one identity
+        block table, so its positions are the pool slots Top-K selected."""
+        from flashinfer import top_k_page_table_transform
+        from flashinfer.sdsa import core_attention_nvfp4
+
+        num_rows, num_heads, head_dim = q.shape
+        topk = self.index_topk
+        slots = top_k_page_table_transform(
+            scores,
+            self.req_to_token,
+            rows.context_lens,
+            topk,
+            row_to_batch=batch_rows,
+            dsa_graph_safe=True,
+        )
+        if num_heads != _CAKE_HEADS:
+            padded = torch.zeros(
+                num_rows, _CAKE_HEADS, head_dim, dtype=q.dtype, device=q.device
+            )
+            padded[:, :num_heads] = q
+            q = padded
+        state = self.cake_state
+        k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
+        out = torch.empty(
+            num_rows, _CAKE_HEADS, head_dim, dtype=torch.bfloat16, device=q.device
+        )
+        lse = torch.empty(num_rows, _CAKE_HEADS, dtype=torch.float32, device=q.device)
+        core_attention_nvfp4(
+            q.contiguous(),
+            state.pages(layer.layer_id, self.token_to_kv_pool),
+            slots,
+            state.block_table,
+            state.workspace,
+            bmm1_scale=layer.scaling * k_scale,
+            bmm2_scale=v_scale,
+            out=out,
+            lse=lse,
+            lengths=rows.context_lens.clamp(max=topk),
+            shared_block_table=True,
+        )
+        return out[:, :num_heads].to(out_dtype)
 
     def _nvfp4_attention(
         self,
@@ -759,6 +830,34 @@ def _plan_union_groups(
             launches.append(groups)
         chunks.append(launches)
     return chunks
+
+
+class _CakeState(msgspec.Struct, frozen=True):
+    """Buffers of the Cake calls, allocated before CUDA graph capture."""
+
+    block_table: torch.Tensor  # int32 [1, pages]: identity, slot // 64 is a page
+    workspace: torch.Tensor  # uint8, zero filled, reserved for the calls
+
+    @classmethod
+    def allocate(cls, pool) -> _CakeState:
+        from flashinfer.sdsa.core_attention import MIN_WORKSPACE_BYTES
+
+        page_buffer = pool.full_kv_pool.page_buffer
+        device = page_buffer[0].device
+        return cls(
+            block_table=torch.arange(
+                page_buffer[0].shape[0], dtype=torch.int32, device=device
+            )[None],
+            workspace=torch.zeros(
+                MIN_WORKSPACE_BYTES, dtype=torch.uint8, device=device
+            ),
+        )
+
+    @staticmethod
+    def pages(layer_id: int, pool) -> torch.Tensor:
+        """The layer's fused pages, ``[pages, 2, 64, 144]`` uint8."""
+        kv = pool.layer_router.read(layer_id)
+        return kv.view.page_buffer[kv.view_layer_id - kv.view.start_layer]
 
 
 class _Nvfp4Workspace(msgspec.Struct, frozen=True):

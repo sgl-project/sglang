@@ -24,6 +24,16 @@ def _has_sdsa() -> bool:
     return True
 
 
+def _has_cake() -> bool:
+    if not _has_sdsa():
+        return False
+    from sglang.srt.layers.attention.sdsa_cake import cake_nvfp4_available
+
+    return cake_nvfp4_available(
+        torch.device("cuda"), head_dim=256, num_heads=16, index_topk=2048, page_size=64
+    )
+
+
 HEADS, HEAD_DIM, INDEX_DIM, TOPK, PAGE = 16, 256, 128, 2048, 64
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -138,6 +148,7 @@ class TestSdsaSparseAttention(CustomTestCase):
         self.v = (_dequant_e2m1(v_fp4, _unswizzle_v_scales(v_sf)) * v_scale).view(
             -1, HEAD_DIM
         )
+        self.native_pages = (k_fp4, v_fp4, k_sf, v_sf)
         # The pool's layout: data [slots, 1, d / 2], scales [pages, 1, page, d / 16].
         native = (k_fp4.view(-1, 1, HEAD_DIM // 2), v_fp4.view(-1, 1, HEAD_DIM // 2))
         patcher = patch.object(
@@ -227,6 +238,40 @@ class TestSdsaSparseAttention(CustomTestCase):
         with patch("sglang.srt.layers.attention.sdsa_backend._SCORE_CHUNK_BYTES", 1):
             self._check(requests, context_lens, tol=8e-2)
 
+    @unittest.skipUnless(_has_cake(), "needs SM103, CUDA 13.4 and FlashInfer's Cake")
+    def test_nvfp4_kv_cache_cake(self):
+        # Cake attends the fused pages directly: no conversion to FP8 first.
+        from sglang.srt.layers.attention import sdsa_backend
+
+        self._use_nvfp4_cache()
+        k_fp4, v_fp4, k_sf, v_sf = self.native_pages
+        pages = k_fp4.numel() // (PAGE * HEAD_DIM // 2)
+        fused = torch.empty(pages, 2, PAGE, 144, dtype=torch.uint8, device="cuda")
+        for side, (data, scales) in enumerate(((k_fp4, k_sf), (v_fp4, v_sf))):
+            # A side is its 64 tokens' data, then their scales.
+            flat = fused[:, side].view(pages, -1)
+            flat[:, : PAGE * 128] = data.reshape(pages, -1)
+            flat[:, PAGE * 128 :] = scales.view(torch.uint8).reshape(pages, -1)
+        backend = self.backend
+        backend.cake = True
+        backend.cake_state = sdsa_backend._CakeState(
+            block_table=torch.arange(pages, dtype=torch.int32, device="cuda")[None],
+            workspace=torch.zeros(192 << 20, dtype=torch.uint8, device="cuda"),
+        )
+        backend.token_to_kv_pool = types.SimpleNamespace(
+            layer_router=types.SimpleNamespace(
+                read=lambda layer_id: types.SimpleNamespace(
+                    view=types.SimpleNamespace(page_buffer=[fused], start_layer=0),
+                    view_layer_id=0,
+                )
+            )
+        )
+        self._check(list(range(len(self.lens))), self.lens, tol=8e-2)
+        requests = [0, 2, 2, 3, 3, 4, 4, 4]
+        context_lens = [1, 2047, 2048, 2048, 2049, 1, 2500, 3000]
+        with patch("sglang.srt.layers.attention.sdsa_backend._SCORE_CHUNK_BYTES", 1):
+            self._check(requests, context_lens, tol=8e-2)
+
     def test_nvfp4_kv_cache_extend_groups(self):
         # Causal extend rows of every request. Groups of up to 2 rows and room
         # for 2 top-k rows split groups and launches; a request's last group of
@@ -249,6 +294,60 @@ class TestSdsaSparseAttention(CustomTestCase):
         self._check(list(range(len(self.lens))), self.lens)
         self._use_nvfp4_cache(launch_rows=32)
         self._check(list(range(len(self.lens))), self.lens, tol=8e-2)
+
+
+@unittest.skipUnless(_has_sdsa(), "needs SM100 and FlashInfer >= 0.7.4 (sdsa)")
+class TestNvfp4FusedPageStore(CustomTestCase):
+    def test_store_matches_flat_layout(self):
+        """Writing K/V into the fused page layout puts every byte where the flat
+        layout puts it (data rows and native scales, K linear and V swizzled)."""
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            NVFP4KVCacheMethod,
+        )
+
+        torch.manual_seed(0)
+        pages = 4
+        buffers = {}
+        for fused in (False, True):
+            method = NVFP4KVCacheMethod(
+                num_layers=1, device="cuda", page_size=PAGE, native_scale_layout=True
+            )
+            method.configure_attention_backends("trtllm_mha", "trtllm_mha")
+            method.fused_page_layout = fused
+            buffers[fused] = (
+                method,
+                method.create_buffers(pages * PAGE, 1, HEAD_DIM, 1, "cuda"),
+            )
+        loc = torch.tensor([3, 64, 65, 130, 255, 70], dtype=torch.int64, device="cuda")
+        cache_k = torch.randn(
+            len(loc), 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16
+        )
+        cache_v = torch.randn_like(cache_k)
+        for method, buf in buffers.values():
+            method.quantize_and_store(
+                buf["k_buffer"][0],
+                buf["v_buffer"][0],
+                None,
+                None,
+                loc,
+                cache_k,
+                cache_v,
+                k_scale=method.k_scales_gpu,
+                v_scale=method.v_scales_gpu,
+                native_k_scale_buffer=buf["native_k_scale_buffer"][0],
+                native_v_scale_buffer=buf["native_v_scale_buffer"][0],
+            )
+        flat, fused = buffers[False][1], buffers[True][1]
+        for name, width in (
+            ("k_buffer", 128),
+            ("v_buffer", 128),
+            ("native_k_scale_buffer", 16),
+            ("native_v_scale_buffer", 16),
+        ):
+            expected = flat[name][0].view(torch.uint8).view(pages, 1, PAGE, width)
+            self.assertTrue(
+                torch.equal(fused[name][0].view(torch.uint8), expected), name
+            )
 
 
 if __name__ == "__main__":

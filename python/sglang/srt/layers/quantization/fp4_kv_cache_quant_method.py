@@ -469,6 +469,9 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
         self.v_scales_gpu = torch.ones(num_layers, dtype=torch.float32, device=device)
         self.k_scales_float = [1.0] * num_layers
         self.v_scales_float = [1.0] * num_layers
+        # One fused [pages, 2, 64, 144] tensor per layer instead of separate
+        # K/V data and scale tensors (see create_buffers); set by the pool setup.
+        self.fused_page_layout = False
 
     def needs_global_scale(self) -> bool:
         return True
@@ -596,6 +599,9 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
                     f"rows={m}, page_size={self.page_size}."
                 )
 
+        if self.fused_page_layout:
+            return self._create_fused_page_buffers(m, n, k, layer_num, device)
+
         k_buffer = [
             torch.zeros((m, n, k // 2), dtype=store_dtype, device=device)
             for _ in range(layer_num)
@@ -671,6 +677,60 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
             "native_v_scale_buffer": native_v_scale_buffer,
             "dq_k_buffer": dq_k_buffer,
             "dq_v_buffer": dq_v_buffer,
+            "store_dtype": store_dtype,
+        }
+
+    def _create_fused_page_buffers(
+        self, m: int, n: int, k: int, layer_num: int, device: str
+    ) -> dict:
+        """One uint8 ``[pages, 2, 64, 144]`` tensor per layer: a page holds K data
+        (8192 B), K scales (1024 B), V data (8192 B), V scales (1024 B). The usual
+        K/V data and native scale tensors are strided views of it."""
+        if (
+            self.dequant_workspace_dtype() is not None
+            or self.needs_linear_scale_buffer()
+            or not self.needs_native_fp4_scales()
+        ):
+            raise ValueError(
+                "The fused NVFP4 KV page layout needs native block scales and "
+                "no linear-scale buffer or dequant workspace."
+            )
+        if n != 1 or k != 256 or self.page_size != 64:
+            raise ValueError(
+                "The fused NVFP4 KV page layout needs one KV head of 256 and "
+                f"64-token pages, got {n} heads of {k} and page size {self.page_size}."
+            )
+        store_dtype = self.kv_storage_dtype()
+        pages = m // self.page_size
+        page_row = k // 2 + k // self.SCALE_BLOCK_SIZE
+        side = self.page_size * page_row
+        page_buffer = [
+            torch.zeros(
+                (pages, 2, self.page_size, page_row), dtype=store_dtype, device=device
+            )
+            for _ in range(layer_num)
+        ]
+
+        def view(t, offset, width):
+            return t.as_strided(
+                (pages, 1, self.page_size, width),
+                (2 * side, side, width, 1),
+                offset,
+            )
+
+        data = self.page_size * (k // 2)
+        return {
+            "k_buffer": [view(t, 0, k // 2) for t in page_buffer],
+            "v_buffer": [view(t, side, k // 2) for t in page_buffer],
+            "k_scale_buffer": None,
+            "v_scale_buffer": None,
+            "native_k_scale_buffer": [view(t, data, k // 16) for t in page_buffer],
+            "native_v_scale_buffer": [
+                view(t, side + data, k // 16) for t in page_buffer
+            ],
+            "page_buffer": page_buffer,
+            "dq_k_buffer": None,
+            "dq_v_buffer": None,
             "store_dtype": store_dtype,
         }
 

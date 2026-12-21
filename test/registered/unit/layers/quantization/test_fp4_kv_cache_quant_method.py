@@ -147,6 +147,42 @@ class TestNVFP4KVCacheMethod(CustomTestCase):
         self.assertAlmostEqual(k_scale, 0.012)
         self.assertAlmostEqual(v_scale, 0.018)
 
+    def test_fused_page_layout_views(self):
+        """K/V data and native scales are views into one [pages, 2, 64, 144] page
+        (K data | K scales | V data | V scales), at 288 B per token."""
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            NVFP4KVCacheMethod,
+        )
+
+        method = NVFP4KVCacheMethod(
+            num_layers=2, device="cpu", page_size=64, native_scale_layout=True
+        )
+        method.configure_attention_backends("trtllm_mha", "trtllm_mha")
+        method.fused_page_layout = True
+        pages = 3
+        buffers = method.create_buffers(pages * 64, 1, 256, 2, "cpu")
+
+        page = buffers["page_buffer"][1]
+        self.assertEqual(page.shape, (pages, 2, 64, 144))
+        self.assertEqual(page.element_size() * page[0].numel(), 64 * 288)
+        flat = page.view(pages, -1)
+        for name, start, width in (
+            ("k_buffer", 0, 128),
+            ("native_k_scale_buffer", 8192, 16),
+            ("v_buffer", 9216, 128),
+            ("native_v_scale_buffer", 17408, 16),
+        ):
+            view = buffers[name][1].view(torch.uint8)
+            self.assertEqual(view.shape, (pages, 1, 64, width))
+            view.fill_(0)
+            view[1, 0, 5, 3] = 7
+            self.assertEqual(flat[1, start + 5 * width + 3].item(), 7, name)
+            self.assertEqual(flat.nonzero().shape[0], 1, name)
+            flat.zero_()
+        self.assertEqual(
+            method.compute_cell_size(1, 256, 1, 1), 288, "bytes per token unchanged"
+        )
+
 
 class TestFP4E4M3Block16KVCacheMethod(CustomTestCase):
     def test_properties_and_buffers(self):

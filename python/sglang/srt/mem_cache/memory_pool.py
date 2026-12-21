@@ -2764,9 +2764,14 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             else None
         )
 
-        if enable_kv_cache_copy and not self.use_hnd:
+        if (
+            enable_kv_cache_copy
+            and not self.use_hnd
+            and getattr(self, "page_buffer", None) is None
+        ):
             # The tiled byte copy assumes NHD slot-rows; HND uses a (page, off)
             # gather in move_kv_cache instead, so skip the slot-row copy config.
+            # A fused NVFP4 page layout has no slot rows either.
             self._init_kv_copy_and_warmup()
         else:
             self._kv_copy_config = None
@@ -2948,6 +2953,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         self.v_scale_buffer = buf.get("v_scale_buffer")
         self.native_k_scale_buffer = buf.get("native_k_scale_buffer")
         self.native_v_scale_buffer = buf.get("native_v_scale_buffer")
+        # Fused NVFP4 pages [pages, 2, 64, 144]; k_buffer etc. are views of them.
+        self.page_buffer = buf.get("page_buffer")
         self.dq_k_buffer = buf.get("dq_k_buffer")
         self.dq_v_buffer = buf.get("dq_v_buffer")
         self.store_dtype = buf.get("store_dtype", torch.uint8)
@@ -3145,6 +3152,8 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         """Per-buffer layout descriptors, k0..k(L-1) then v0..v(L-1). Drives both the
         CUDA-VMM post-capture backing and PD-transfer registration
         (get_contiguous_buf_infos). Override per layout."""
+        if getattr(self, "page_buffer", None) is not None:
+            return []  # fused NVFP4 pages: no slot rows to describe
         itemsize = self.store_dtype.itemsize
         # Derive from the real buffers when they exist (covers arbitrary layouts,
         # e.g. vectorized_5d); fall back to _kv_buffer_shapes for the pre-allocation
