@@ -29,6 +29,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
+from sglang.srt.multimodal.serving_preprocessing import retry_on_cpu_after_gpu_oom
 from sglang.srt.utils import is_cuda, print_warning_once
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -655,19 +656,28 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             processor_device = self._fast_image_processor_device(processor)
             if processor_device is not None:
                 image_kwargs["device"] = processor_device
-        images = [
-            entry.media.cpu()
-            if processor_device is None
-            and isinstance(entry.media, torch.Tensor)
-            and entry.media.device.type != "cpu"
-            else entry.media
-            for entry in entries
-        ]
-        with self._temporary_fast_processor_cuda_pool(processor_device):
-            result = processor.image_processor(
-                images=images, return_tensors="pt", **image_kwargs
-            )
-            self._move_processor_output_to_cpu(result)
+        def _run_image_processor(device, call_kwargs):
+            call_images = [
+                entry.media.cpu()
+                if (device is None or str(device) == "cpu")
+                and isinstance(entry.media, torch.Tensor)
+                and entry.media.device.type != "cpu"
+                else entry.media
+                for entry in entries
+            ]
+            with self._temporary_fast_processor_cuda_pool(device):
+                out = processor.image_processor(
+                    images=call_images, return_tensors="pt", **call_kwargs
+                )
+                self._move_processor_output_to_cpu(out)
+            return out
+
+        result = retry_on_cpu_after_gpu_oom(
+            lambda: _run_image_processor(processor_device, image_kwargs),
+            lambda: _run_image_processor("cpu", {**image_kwargs, "device": "cpu"}),
+            device=image_kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            what=f"Multimodal preprocessing of {len(entries)} image(s)",
+        )
         return self.build_image_grid_artifacts(
             entries,
             result,

@@ -492,3 +492,31 @@ def test_tensor_media_artifact_cache_value_and_size_items():
     assert artifact.has_feature
     assert artifact.cache_value() is artifact
     assert any(item is cpu_tensor for item in artifact.cache_size_items())
+
+
+def test_glm4v_cache_miss_retries_on_cpu_after_gpu_oom(monkeypatch):
+    from transformers.image_processing_utils import BaseImageProcessor
+
+    img = _png_data_url(84, 42, (20, 80, 180))
+    with _make_model("glm4v", cache_mb=64) as (proc, run):
+        monkeypatch.setattr(proc, "disable_fast_image_processor", False)
+        monkeypatch.setattr(proc, "_fast_image_processor_device", lambda _p: "cuda:0")
+        orig_ip = proc._processor.image_processor
+        calls: list[str] = []
+
+        class _FlakyIP(BaseImageProcessor):
+            def __call__(self, *args, **kwargs):
+                dev = str(kwargs.get("device", "cpu"))
+                calls.append(dev)
+                if dev.startswith("cuda"):
+                    raise torch.cuda.OutOfMemoryError("simulated OOM")
+                kwargs.pop("device", None)
+                return orig_ip(*args, **kwargs)
+
+        monkeypatch.setattr(proc._processor, "image_processor", _FlakyIP())
+        cold = run([ImageData(url=img)])
+        assert calls == ["cuda:0", "cpu"]
+        hit = run([ImageData(url=img)])
+        assert proc.mm_preprocess_cache.hits == 1
+        assert calls == ["cuda:0", "cpu"]
+        _assert_outputs_equal(cold, hit)
