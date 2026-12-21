@@ -4504,6 +4504,14 @@ class KimiK3LinearForCausalLM(nn.Module):
             self_attn.w_vc = bind_or_assign(
                 self_attn.w_vc, w_vc.contiguous().transpose(1, 2)
             )
+            # AscendC BMM needs [H,K,N] contiguous. Reloads update this storage in place.
+            if (
+                _is_npu
+                and get_parallel().attn_dcp_size == 2
+                and is_kimi_k31(self.config)
+            ):
+                self_attn.w_kc = self_attn.w_kc.contiguous()
+                self_attn.w_vc = self_attn.w_vc.contiguous()
             if self_attn._dcp_v_weights is not None:
                 self_attn._prepare_dcp_v_weights(get_parallel().dcp_group)
             kv_b_scale = getattr(self_attn.kv_b_proj, "weight_scale", None)

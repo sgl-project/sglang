@@ -33,7 +33,11 @@ _device_utils.is_npu = lambda: False
 _utils.is_npu = _device_utils.is_npu
 try:
     from sglang.srt import runtime_context as rc
+    from sglang.srt.hardware_backend.npu.attention import dcp as _dcp
     from sglang.srt.hardware_backend.npu.attention import dsa_dcp as _dsa_dcp
+    from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+        AscendAttnBackend,
+    )
     from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
         forward_dcp_sparse_attention,
     )
@@ -55,6 +59,7 @@ try:
         ForwardContext,
         forward_context,
     )
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 finally:
     _device_utils.is_npu = _real_is_npu
     _utils.is_npu = _real_utils_is_npu
@@ -228,6 +233,21 @@ class _FakeGroup:
 class TestNpuDcpLengths(CustomTestCase):
     PAGE_SIZE = 4
 
+    def test_verify_uses_committed_prefix_not_reserved_slots(self):
+        backend = SimpleNamespace(
+            page_size=4,
+            max_kv_len=16,
+            req_to_token=torch.arange(32).view(2, 16),
+            speculative_num_draft_tokens=3,
+        )
+        with rc.get_parallel().override(attn_dcp_size=2, attn_dcp_rank=1):
+            for bound in (torch.tensor([16, 16]), None):
+                lens, tables = AscendAttnBackend._get_kv_lens_and_block_tables(
+                    backend, bound, torch.arange(2), verify_prefix=torch.tensor([7, 10])
+                )
+                self.assertEqual(lens.tolist(), [4, 4, 5, 5, 6, 6])
+                self.assertEqual(tables.tolist(), [[0, 1]] * 3 + [[2, 3]] * 3)
+
     def test_owner_counts_cover_every_position(self):
         for size in (1, 2, 3, 4, 8):
             for length in range(0, 65):
@@ -379,12 +399,13 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
         def fake_sparse_attention(**kwargs):
             self.calls.append(kwargs)
             rows, heads, dim = kwargs["query"].shape
-            out = torch.arange(rows * heads * dim, dtype=torch.float32).view(
+            self.partial = torch.arange(rows * heads * dim, dtype=torch.float32).view(
                 rows, heads, dim
             )
-            softmax_max = torch.zeros(heads, rows, 1)
+            # A distinct maximum for each (row, head) exposes a wrong LSE slice.
+            softmax_max = self.partial[:, :, :1].transpose(0, 1)
             softmax_sum = torch.full((heads, rows, 1), 2.0)
-            return out, softmax_max, softmax_sum
+            return self.partial, softmax_max, softmax_sum
 
         self.fake_op = fake_sparse_attention
 
@@ -396,8 +417,8 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
             dcp_spec_seq_lens=torch.arange(3, 3 + rows, dtype=torch.int32),
         )
 
-    def _inputs(self, rows=2):
-        q_nope = torch.ones(rows, 2, 4, dtype=torch.float16)
+    def _inputs(self, rows=2, heads=2):
+        q_nope = torch.ones(rows, heads, 4, dtype=torch.float16)
         q_rope = torch.zeros_like(q_nope)
         k_nope = torch.ones(rows, 2, 4, dtype=torch.float16)
         k_rope = torch.zeros_like(k_nope)
@@ -405,7 +426,8 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
         return q_nope, q_rope, k_nope, k_rope, topk
 
     def test_decode_passes_rank_local_metadata_to_operator(self):
-        q, rope, k_nope, k_rope, topk = self._inputs()
+        q, rope, k_nope, k_rope, topk = self._inputs(heads=96)
+        rope.fill_(2)
         batch = SimpleNamespace(forward_mode=_Mode(False))
         metadata = self._metadata()
         with patch.object(_dsa_dcp, "sparse_flash_attention", self.fake_op):
@@ -428,10 +450,12 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
         self.assertEqual(call["sparse_mode"], 0)
         self.assertEqual(call["attention_mode"], 2)
         self.assertEqual(call["layout_kv"], "PA_BSND")
-        self.assertEqual(out.shape, q.shape)
-        self.assertEqual(lse.shape, (2, 2))
-        expected_lse = torch.full((2, 2), torch.log(torch.tensor(2.0)))
-        self.assertTrue(torch.allclose(lse, expected_lse))
+        for padded, original in ((call["query"], q), (call["query_rope"], rope)):
+            self.assertEqual(padded.shape, (2, 128, 4))
+            torch.testing.assert_close(padded[:, :96], original)
+            self.assertFalse(padded[:, 96:].any())
+        torch.testing.assert_close(out, self.partial[:, : q.shape[1]])
+        torch.testing.assert_close(lse, out[:, :, 0] + torch.tensor(2.0).log())
 
     def test_verify_replaces_query_lengths_and_uses_spec_metadata(self):
         rows = 4
@@ -632,6 +656,56 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
                 )
                 self.assertEqual(state_item_lens, [64, 64, 32, 32])
                 self.assertTrue(set(ptrs).isdisjoint(state_ptrs))
+
+    def test_dsa_gathers_v_weights_once_before_dcp_merge(self):
+        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
+            DeepseekMLAForwardMixin,
+        )
+
+        out = torch.arange(512 * 2 * 4, dtype=torch.bfloat16).view(512, 2, 4)
+        weights = torch.arange(16, dtype=torch.bfloat16).view(2, 4, 2)
+        group = _FakeGroup(2)
+        group.all_gather = MagicMock(return_value=weights)
+        module = DeepseekMLAForwardMixin()
+        module.dcp_v_preproject = True
+        module.num_local_heads = 1
+        module.kv_lora_rank = 4
+        module.v_head_dim = 2
+        module.w_vc = weights[:1]
+        module.attn_mqa_for_dcp_decode = lambda q, *a, **kw: (q, q[..., 0])
+        backend = SimpleNamespace(
+            use_dsa=True, dcp_size=2, uses_dcp_partial_attention=lambda _: True
+        )
+        matmul = SimpleNamespace(
+            batch_matmul_transpose=lambda x, w, **kw: torch.einsum("thd,hdv->thv", x, w)
+        )
+        projected = torch.bmm(out.transpose(0, 1), weights).transpose(0, 1)
+        with (
+            patch.dict("sys.modules", {"sgl_kernel_npu.operators.matmul": matmul}),
+            patch.object(_dcp, "cp_lse_ag_out_rs_mla_npu", lambda x, *_: x[:, 1:]),
+            patch.object(_dcp, "is_device_stream_capturing") as capturing,
+            rc.get_parallel().override(dcp_group=group),
+        ):
+
+            def check(mode, rows, expected, *, capture=False):
+                capturing.return_value = capture
+                batch = SimpleNamespace(forward_mode=mode)
+                q = out[:rows]
+                result = _dcp.forward_mla_attention_npu(
+                    module, backend, batch, q, q, q, q
+                )
+                torch.testing.assert_close(result, expected[:rows, 1:])
+
+            check(ForwardMode.DECODE, 511, out)
+            check(ForwardMode.EXTEND, 512, out)
+            check(ForwardMode.DECODE, 512, out, capture=True)
+            with patch.object(module, "w_vc", module.w_vc.half()):
+                check(ForwardMode.DECODE, 512, out)
+            group.all_gather.assert_not_called()
+            check(ForwardMode.DECODE, 512, projected)
+            check(ForwardMode.TARGET_VERIFY, 512, projected, capture=True)
+            check(ForwardMode.DECODE, 512, projected)
+        group.all_gather.assert_called_once_with(module.w_vc, dim=0)
 
     def test_lse_merge_world_size_one_is_identity(self):
         group = _FakeGroup(world_size=1)
