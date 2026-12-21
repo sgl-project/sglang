@@ -17,6 +17,7 @@ class KandinskyImageSRArchConfig(DiTArchConfig):
     model_dim: int = 2560
     ff_dim: int = 10240
     num_visual_blocks: int = 50
+    flash_layout: list[list[int]] | None = None
     axes_dims: tuple[int, int, int] = (32, 48, 48)
     visual_cond: bool = False
     attention_type: str = "regular"
@@ -116,6 +117,21 @@ class KandinskyImageSRArchConfig(DiTArchConfig):
         ):
             raise ValueError(
                 "Kandinsky ImageSR requires unique baked timesteps in [0, 1]"
+            )
+
+        if self.flash_layout is not None and (
+            self.num_visual_blocks != 47
+            or len(self.flash_layout) != self.num_visual_blocks
+            or self.patch_size != (1, 2, 2)
+            or any(
+                not isinstance(block, (list, tuple))
+                or len(block) != 2
+                or any(type(dim) is not int or dim <= 0 for dim in block)
+                for block in self.flash_layout
+            )
+        ):
+            raise ValueError(
+                "ImageSR Flash requires 47 (heads, FFN width) pairs and 2x2 spatial patches"
             )
 
         self.hidden_size = self.model_dim
