@@ -2026,6 +2026,23 @@ class TestKV4Compatibility(unittest.TestCase):
         handle_kv4_compatibility(self._make_nvfp4_hicache_args())
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    @patch("sglang.srt.arg_groups.kv_cache_hook.mambaish_config", return_value=object())
+    def test_sm100_native_nvfp4_hicache_hybrid_needs_sdsa(self, _):
+        args = self._make_nvfp4_hicache_args()
+        with patch(
+            "sglang.srt.arg_groups.kv_cache_hook._is_sdsa_hybrid", return_value=False
+        ):
+            with self.assertRaisesRegex(ValueError, "hierarchical KV cache"):
+                handle_kv4_compatibility(args)
+        with patch(
+            "sglang.srt.arg_groups.kv_cache_hook._is_sdsa_hybrid", return_value=True
+        ):
+            handle_kv4_compatibility(args)
+            args = self._make_nvfp4_hicache_args(speculative_algorithm="NEXTN")
+            with self.assertRaisesRegex(ValueError, "hierarchical KV cache"):
+                handle_kv4_compatibility(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_sm100_native_nvfp4_rejects_pd_disaggregation(self):
         args = self._make_nvfp4_args(disaggregation_mode="decode")
         with self.assertRaisesRegex(ValueError, "PD disaggregation"):

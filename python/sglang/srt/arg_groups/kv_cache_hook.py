@@ -237,6 +237,13 @@ def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
         )
 
 
+def _is_sdsa_hybrid(model_config) -> bool:
+    # Its full-attention KV is a plain MHA pool, so the native-scale host pool applies.
+    from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+
+    return sdsa_index_head_dim(model_config.hf_config) is not None
+
+
 def handle_kv4_compatibility(server_args: Any) -> None:
     """Check FP4 KV cache compatibility with the attention backend"""
 
@@ -405,7 +412,10 @@ def handle_kv4_compatibility(server_args: Any) -> None:
             and speculative_algorithm in (None, "NGRAM")
             and cfg.pp_size == 1
             and not model_config_of(server_args).is_hybrid_swa
-            and mambaish_config(model_config_of(server_args)) is None
+            and (
+                mambaish_config(model_config_of(server_args)) is None
+                or _is_sdsa_hybrid(model_config_of(server_args))
+            )
         )
         if uses_sm100_trtllm_nvfp4 and (
             cfg.enable_lmcache
@@ -415,7 +425,8 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "SM100 native NVFP4 with trtllm_mha supports hierarchical KV cache "
                 "only with --hicache-mem-layout page_first, --hicache-io-backend "
                 "kernel, no storage backend, no draft model, no pipeline "
-                "parallelism and a non-hybrid model, and does not support LMCache."
+                "parallelism and a non-hybrid or SDSA hybrid model, and does not "
+                "support LMCache."
             )
 
         if prefill_backend != decode_backend and prefill_backend != "fa4":
