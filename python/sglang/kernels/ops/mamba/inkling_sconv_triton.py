@@ -995,12 +995,20 @@ def fused_causal_conv1d_update_decode(
     T, D = x.shape
     W = weight.shape[1]
 
+    # The CUDA kernel loads/stores bf16x2 pairs, so x/cache base pointers
+    # must be 4-byte aligned and their outer strides even; channel-contiguous
+    # views that miss either fall through to the Triton kernel below.
     if (
         is_cuda()
         and x.dtype == torch.bfloat16
         and D % 2 == 0
         and x.stride(1) == 1
         and sconv_cache.stride(2) == 1
+        and x.data_ptr() % 4 == 0
+        and x.stride(0) % 2 == 0
+        and sconv_cache.data_ptr() % 4 == 0
+        and sconv_cache.stride(0) % 2 == 0
+        and sconv_cache.stride(1) % 2 == 0
     ):
         from sglang.kernels.ops.mamba.inkling_sconv import (
             fused_causal_conv1d_update_decode as _cuda_fused_decode,

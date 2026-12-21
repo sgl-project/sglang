@@ -149,12 +149,12 @@ struct FusedDecodeUpdateKernel {
     Wd.set_value(W);
     W1s.set_value(W - 1);
 
-    TensorMatcher({T, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(x);
-    TensorMatcher({-1, W1s, D}).with_strides({-1, -1, 1}).with_dtype<DType>().with_device(dev).verify(cache);
+    TensorMatcher({T, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).ensure_alignment(4).verify(x);
+    TensorMatcher({-1, W1s, D}).with_strides({-1, -1, 1}).with_dtype<DType>().with_device(dev).ensure_alignment(4).verify(cache);
     TensorMatcher({T}).with_dtype<int32_t>().with_device(dev).verify(cache_indices);
     TensorMatcher({T}).with_device(dev).verify(cache_mask);
     TensorMatcher({D, Wd}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(weight);
-    TensorMatcher({T, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).verify(y);
+    TensorMatcher({T, D}).with_strides({-1, 1}).with_dtype<DType>().with_device(dev).ensure_alignment(4).verify(y);
     RuntimeCheck(sizeof(DType) == 2, "fused_decode: bf16x2 kernel requires 16-bit dtype");
     RuntimeCheck(D.unwrap() % 2 == 0, "fused_decode: D must be even for the bf16x2 kernel");
     RuntimeCheck(cache.stride(2) == 1, "fused_decode: cache must be channel-contiguous");

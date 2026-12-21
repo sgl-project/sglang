@@ -6,6 +6,7 @@ from sglang.kernels.ops.mamba.inkling_sconv_triton import (
     HIS_ZEROS,
     PAD_SLOT_ID,
     causal_conv1d,
+    fused_causal_conv1d_update_decode,
     fused_decode_sconv_metadata,
     fused_extend_sconv_metadata,
     update_sconv_cache,
@@ -166,6 +167,38 @@ def test_cached_continuations_match_full_prefill():
     torch.testing.assert_close(
         suffix_output, full_output[prefix_len:], rtol=2e-2, atol=2e-2
     )
+
+
+@requires_cuda
+@pytest.mark.parametrize("mode", ["odd_offset", "odd_stride"])
+def test_fused_decode_misaligned_x_matches_contiguous(mode):
+    # Channel-contiguous bf16 views whose rows are not 4-byte aligned used
+    # to crash the CUDA bf16x2 kernel with cudaErrorMisalignedAddress; they
+    # must fall back and match the contiguous-input result.
+    torch.manual_seed(0)
+    dim, width, tokens, pool = 128, 4, 4, 16
+    if mode == "odd_offset":
+        proj = torch.randn(tokens, dim + 2, dtype=torch.bfloat16, device="cuda")
+        x = proj[:, 1 : dim + 1]
+    else:
+        proj = torch.randn(tokens, dim + 1, dtype=torch.bfloat16, device="cuda")
+        x = proj[:, :dim]
+    weight = torch.randn(dim, width, dtype=torch.bfloat16, device="cuda")
+    cache = torch.randn(pool, width - 1, dim, dtype=torch.bfloat16, device="cuda")
+    cache_indices = torch.arange(tokens, dtype=torch.int32, device="cuda")
+    cache_mask = torch.ones(tokens, dtype=torch.bool, device="cuda")
+
+    expected_cache = cache.clone()
+    expected = fused_causal_conv1d_update_decode(
+        x.contiguous(), weight, expected_cache, cache_indices, cache_mask
+    )
+    actual_cache = cache.clone()
+    actual = fused_causal_conv1d_update_decode(
+        x, weight, actual_cache, cache_indices, cache_mask
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(actual_cache, expected_cache, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
