@@ -1028,8 +1028,13 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
     """
     if not get_exec().mamba.enable_mamba_extra_buffer:
         return
-    if not batch.token_to_kv_pool_allocator.state.tracks_decode_state:
-        batch.mamba_track_indices = batch.mamba_track_mask = None
+    batch.mamba_track_mask = None
+    batch.mamba_track_seqlens = None
+    batch.mamba_prefill_track_mask_cpu = None
+    batch.mamba_track_seqlens_cpu = None
+    # An idle DP rank can run verify with only padding rows and no plan.
+    if not batch.token_to_kv_pool_allocator.state.tracks_decode_state or not batch.reqs:
+        batch.mamba_track_indices = None
         return
     plan = batch.decode_tracking
     assert plan is not None and len(plan.positions) == len(batch.reqs), (
@@ -1042,10 +1047,6 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
         _VERIFY_TRACK_INDICES.set_from_reqs(batch)
     else:
         set_mamba_track_indices_from_reqs(batch, plan.positions)
-    batch.mamba_track_mask = None
-    batch.mamba_track_seqlens = None
-    batch.mamba_prefill_track_mask_cpu = None
-    batch.mamba_track_seqlens_cpu = None
 
 
 def _verify_commit_step_indices(

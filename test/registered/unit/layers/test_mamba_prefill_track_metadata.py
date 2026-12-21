@@ -587,6 +587,32 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
                 self.assertEqual(self._prepare(batch, reuse), want)
                 self.assertEqual(self.builds, builds + 1)
 
+    def test_idle_verify_padding_has_no_checkpoint_destinations(self):
+        # A compact DP verify can participate with device rows but no requests.
+        for strategy in ("extra_buffer", "extra_buffer_lazy"):
+            for rows in (1, 2):
+                with (
+                    self.subTest(strategy=strategy, rows=rows),
+                    get_context().override_server_args(
+                        mamba_radix_cache_strategy=strategy,
+                        disable_overlap_schedule=False,
+                    ),
+                ):
+                    batch = make_verify_batch()
+                    batch.reqs = []
+                    batch.req_pool_indices = torch.zeros(rows, dtype=torch.int64)
+                    batch.mamba_track_indices = torch.tensor([11])
+                    batch.mamba_track_mask = torch.tensor([True])
+                    batch.mamba_track_seqlens = torch.tensor([64])
+                    batch.mamba_prefill_track_mask_cpu = [True]
+                    batch.mamba_track_seqlens_cpu = [64]
+                    spec_utils.prepare_mamba_track_for_verify(batch)
+                    self.assertIsNone(batch.mamba_track_indices)
+                    self.assertIsNone(batch.mamba_track_mask)
+                    self.assertIsNone(batch.mamba_track_seqlens)
+                    self.assertIsNone(batch.mamba_prefill_track_mask_cpu)
+                    self.assertIsNone(batch.mamba_track_seqlens_cpu)
+
     def test_verify_uses_the_launched_positions_while_still_owned(self):
         for reuse in (None, spec_utils.VerifyTrackIndices()):
             batch = make_verify_batch()
