@@ -161,7 +161,7 @@ class Schedule(msgspec.Struct):
     ] = False
     enable_priority_scheduling: A[
         bool,
-        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof, lpm, shortest-prefill-first, and uniboost.",
+        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof, lpm, shortest-prefill-first, uniboost, dfs-weight, random, and routing-key.",
     ] = False
     disable_priority_preemption: A[
         bool,
