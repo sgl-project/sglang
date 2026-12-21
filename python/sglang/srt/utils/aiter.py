@@ -38,12 +38,13 @@ def use_aiter_bpreshuffle_gfx95() -> bool:
 
 
 def aiter_block_fp8_moe_applies_swiglu_limit() -> bool:
-    """Whether AITER's fused_moe clamps SiLU at ``swiglu_limit`` for 128x128
-    block-FP8 (per_1x128) experts.
+    """Whether AITER says its fused_moe clamps SiLU at ``swiglu_limit`` for
+    128x128 block-FP8 (per_1x128) experts.
 
     ROCm/aiter#7019 added the clamp and #7361 lists the quant types that apply
     it. Builds before #7019 accept ``swiglu_limit`` but run these experts
-    unclamped.
+    unclamped; builds from #7019 until #7361 clamp without listing it. Both
+    return False, so callers must not rely on the clamp there.
     """
     try:
         from aiter import QuantType

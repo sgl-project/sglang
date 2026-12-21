@@ -1,5 +1,6 @@
 """gfx950 component checks for GLM-5.3 shared-expert AITER fusion."""
 
+import importlib.util
 import unittest
 
 import aiter
@@ -439,14 +440,25 @@ class TestGlm53SharedExpertFusion(CustomTestCase):
         return ((actual.float() - expected).norm() / expected.norm()).item()
 
     @torch.inference_mode()
-    def test_tp2_dispatch_clamps_exactly_where_aiter_reports_it(self):
+    def test_tp2_dispatch_clamps_where_aiter_advertises_it(self):
         """At TP2 fusion moves the shared expert, which the separate path clamps
         at swiglu_limit, into expert 288 of the production fused_moe dispatch.
-        The gate fuses only where aiter_block_fp8_moe_applies_swiglu_limit()
-        holds. With the routed experts weighted 0 the output is the shared
-        expert alone: clamped where that function holds, unclamped where it
-        does not."""
-        aiter_clamps = aiter_block_fp8_moe_applies_swiglu_limit()
+        With the routed experts weighted 0 the output is the shared expert alone.
+        Where AITER advertises the clamp (the gate fuses) it must be clamped. A
+        build without `aiter.ops.moe_limits` predates ROCm/aiter#7019, which
+        added the clamp, and runs it unclamped: the reason the gate keeps the
+        shared expert separate there. A build in between may clamp without
+        advertising it; its gate decision is tested on CPU
+        (test_hip_tp2_block_fp8_fusion_needs_an_advertised_aiter_clamp)."""
+        if aiter_block_fp8_moe_applies_swiglu_limit():
+            aiter_clamps = True
+        elif importlib.util.find_spec("aiter.ops.moe_limits") is None:
+            aiter_clamps = False
+        else:
+            self.skipTest(
+                "this AITER may clamp without listing it (ROCm/aiter#7019 "
+                "before #7361), so which reference applies is unknown"
+            )
         fused_info, _, shared = self._shared_expert_clamp_case(tp_size=2)
         runner = AiterRunnerCore(MoeRunnerConfig(activation="silu"))
         for tokens in self.TOKEN_BUCKETS:
