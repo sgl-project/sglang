@@ -45,6 +45,12 @@ _NVFP4_PREFILL_DEQUANT_DTYPE = {
 }
 
 
+def uses_global_only_nvfp4(model_config) -> bool:
+    return get_platform().is_sm120 and getattr(
+        model_config.hf_config, "nvfp4_kv_global_only", False
+    )
+
+
 def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
     """Resolve the public prefill dequantization dtype to attention backends."""
 
@@ -69,7 +75,18 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
             "--kv-cache-dtype fp8_e4m3 or auto."
         )
 
-    if requested_dtype == "auto":
+    model_config = model_config_of(server_args)
+    native_flashinfer = uses_global_only_nvfp4(model_config)
+    if native_flashinfer:
+        if not model_config.is_hybrid_swa:
+            raise ValueError("Global-only NVFP4 KV requires hybrid SWA memory.")
+        if requested_dtype == "fp8_e4m3":
+            raise ValueError(
+                "Global-only NVFP4 KV on SM12x requires packed FlashInfer "
+                "prefill. Use --prefill-kv-cache-dequant-dtype=auto."
+            )
+        requested_dtype = "nvfp4"
+    elif requested_dtype == "auto":
         explicit_backend = cfg.prefill_attention_backend or cfg.attention_backend
         if explicit_backend in _NVFP4_PREFILL_DEQUANT_DTYPE:
             requested_dtype = _NVFP4_PREFILL_DEQUANT_DTYPE[explicit_backend]
@@ -81,14 +98,20 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
                 )
             requested_dtype = "nvfp4" if get_platform().is_sm100 else "fp8_e4m3"
 
-    if requested_dtype == "nvfp4" and not get_platform().is_sm100:
+    if requested_dtype == "nvfp4" and not (
+        get_platform().is_sm100 or native_flashinfer
+    ):
         raise ValueError(
-            "Native NVFP4 prefill currently requires SM100; use "
+            "Native NVFP4 prefill requires SM100 or SM12x with global-only NVFP4 KV. Use "
             "--prefill-kv-cache-dequant-dtype=fp8_e4m3 on this platform."
         )
 
-    target_prefill_backend = _NVFP4_PREFILL_BACKEND[requested_dtype]
+    target_prefill_backend = (
+        "flashinfer" if native_flashinfer else _NVFP4_PREFILL_BACKEND[requested_dtype]
+    )
     explicit_prefill_backend = cfg.prefill_attention_backend
+    if native_flashinfer and explicit_prefill_backend is None:
+        explicit_prefill_backend = cfg.attention_backend
     if (
         explicit_prefill_backend is not None
         and explicit_prefill_backend != target_prefill_backend
@@ -112,6 +135,17 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
         "prefill_attention_backend": target_prefill_backend,
         "decode_attention_backend": "trtllm_mha",
     }
+    if native_flashinfer and (cfg.speculative_algorithm or "").upper() == "DFLASH":
+        if cfg.speculative_draft_kv_cache_dtype not in (
+            None,
+            "auto",
+            "bfloat16",
+            "bf16",
+        ):
+            raise ValueError("Global-only NVFP4 KV requires BF16 draft KV.")
+        updates["speculative_draft_kv_cache_dtype"] = "bf16"
+        if cfg.speculative_attention_mode == "prefill":
+            updates["speculative_attention_mode"] = "decode"
     if cfg.prefill_kv_cache_dequant_dtype == "auto":
         updates["prefill_kv_cache_dequant_dtype"] = requested_dtype
     declare_resolution(server_args, "_handle_nvfp4_prefill_kv_dequant_dtype", **updates)
@@ -304,9 +338,7 @@ def handle_kv4_compatibility(server_args: Any) -> None:
             "NEXTN",
             "NGRAM",
         }
-        if uses_sm100_trtllm_nvfp4 and speculative_algorithm in (
-            "DSPARK",
-        ):
+        if uses_sm100_trtllm_nvfp4 and speculative_algorithm in ("DSPARK",):
             # These workers commit only a prefix of a dense candidate block
             # through set_kv_buffer_prefix_valid(). That specialized writer
             # does not produce GenMHA's physical K/V scale layout yet.
