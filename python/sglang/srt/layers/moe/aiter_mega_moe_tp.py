@@ -5,8 +5,9 @@ all-reduce as one persistent AITER kernel (``aiter.ops.flydsl.mega_moe_tp``, ``a
 mode); its docstring states the collective, whole-GPU and watchdog contract. Only eager
 extend forwards of up to ``SGLANG_AITER_MEGA_MOE_TP_MAX_TOKENS`` tokens take it, and
 every gate reads values equal on all TP ranks. Decode, CUDA graphs, torch.compile and
-larger forwards keep the stock path. A timed-out kernel wait is raised, ending the
-server, by a later eligible forward on the rank that observes it. The kernel binds the
+larger forwards keep the stock path. A kernel forward ends with one check of every TP
+rank's watchdog: a timed-out wait on any rank raises on all of them before the forward
+returns, so its outputs are never sampled and the server ends. The kernel binds the
 expert weights at load, so online weight updates are rejected.
 """
 
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
+import torch.distributed as dist
 
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -114,26 +116,29 @@ class _ArRows:
         return pad, slice(self.first - pad, end)
 
 
+def raise_if_any_rank_timed_out(error_flag: torch.Tensor, group) -> None:
+    """Collective over ``group``: raise on every rank if any rank's sticky watchdog
+    bits (``MegaMoeTP.error_flag()``) are set. Waits for the launches before it."""
+    local = error_flag.cpu()
+    status = local.clone()
+    dist.all_reduce(status, op=dist.ReduceOp.MAX, group=group)
+    if status.item():
+        raise RuntimeError(
+            "AITER MegaMoE-TP: a kernel wait timed out (watchdog bits: this rank "
+            f"{local.item():#x}, max over TP ranks {status.item():#x}); the ranks are "
+            "out of step and this forward's MoE outputs are invalid"
+        )
+
+
 class _Runner:
     """One MegaMoeTP shared by all hosted layers (one symmetric arena per rank)."""
 
-    def __init__(self, kernel, rows, max_tokens, layer_ids, err_host, err_event):
+    def __init__(self, kernel, rows, max_tokens, layer_ids, group):
         self.kernel, self.rows, self.max_tokens = kernel, rows, max_tokens
-        self.first_layer, self.last_layer = min(layer_ids), max(layer_ids)
-        self.err_host, self.err_event = err_host, err_event
+        self.last_layer, self.group = max(layer_ids), group
         self.launches = 0
 
     def run(self, layer_id, weights, x, topk_ids, topk_weights) -> torch.Tensor:
-        # The flag is copied to pinned memory after the last layer: reading it here
-        # neither synchronizes nor blocks, and a copy still in flight is checked later.
-        if layer_id == self.first_layer and self.err_event.query() and self.err_host[0]:
-            raise RuntimeError(
-                "AITER MegaMoE-TP: a kernel wait timed out (ranks out of step); MoE "
-                "outputs since then are invalid"
-            )
-        self.launches += 1
-        if self.launches % _RESET_PERIOD == 0:
-            self.kernel.reset()
         self.kernel.set_weights(**weights)
         pad, rows = self.rows.fill(x, topk_ids, topk_weights)
         route = (self.rows.weights[rows], self.rows.ids[rows])
@@ -142,9 +147,14 @@ class _Runner:
             out.copy_(self.kernel(self.rows.x[rows], *route)[pad:])
         else:
             self.kernel(x, *route, out=out)
+        self.launches += 1
         if layer_id == self.last_layer:
-            self.err_host.copy_(self.kernel.error_flag(), non_blocking=True)
-            self.err_event.record()
+            # Every hosted layer of a forward takes the kernel, so this is its end.
+            raise_if_any_rank_timed_out(self.kernel.error_flag(), self.group)
+            # reset() clears the sticky bits: only right after they were checked.
+            if self.launches >= _RESET_PERIOD:
+                self.kernel.reset()
+                self.launches = 0
         return out
 
 
@@ -328,14 +338,7 @@ def _build_runner(blocks, weights) -> _Runner:
         f"extend forwards of 1-{max_tokens} tokens, comm {comm_dtype}, {len(configs)} "
         "launch configs prepared",
     )
-    return _Runner(
-        kernel,
-        rows,
-        max_tokens,
-        [b.layer_id for b in blocks],
-        torch.zeros(1, dtype=torch.int32, pin_memory=True),
-        torch.cuda.Event(),
-    )
+    return _Runner(kernel, rows, max_tokens, [b.layer_id for b in blocks], tp.cpu_group)
 
 
 def finalize(model: torch.nn.Module) -> None:
