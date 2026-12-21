@@ -44,8 +44,8 @@ _ALL_SPLITS = {
 
 class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
     model = "deepseek-ai/DeepSeek-OCR-2"
-    # Aggregate score (total_passed / total_tests) must clear this.
-    accuracy = 0.75
+    # Unweighted mean of per-split scores; H200 reference is 79.5%.
+    accuracy = 0.775
     # Errored samples are dropped from the score, so cap how many may be dropped.
     max_error_rate = 0.01
     # Full run at concurrency 4 took ~3.6h, over the 3h per-file limit.
@@ -134,6 +134,12 @@ class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
         total_errored = sum(r.get("error_samples", 0) for r in results.values())
         total_samples = sum(r.get("total_samples", 0) for r in results.values())
         score = total_passed / total_tests if total_tests else 0.0
+        split_scores = [
+            r["total_passed"] / r["total_tests"]
+            for r in results.values()
+            if r.get("total_tests", 0) > 0
+        ]
+        mean_score = sum(split_scores) / len(split_scores) if split_scores else 0.0
         expected_splits = _ALL_SPLITS if self.split == "all" else {self.split}
 
         lines = [
@@ -152,6 +158,7 @@ class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
             f"| **TOTAL** | {total_tests} | {total_passed} | "
             f"**{100.0 * score:.1f}%** | {total_errored} |"
         )
+        lines.append(f"\nUnweighted split mean: **{100.0 * mean_score:.1f}%**")
         write_github_step_summary("\n".join(lines) + "\n")
 
         # bench_sglang skips missing splits with only a warning.
@@ -173,10 +180,10 @@ class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
             total_tests, 0, f"olmOCR-bench scored 0 tests for {self.model}"
         )
         self.assertGreaterEqual(
-            score,
+            mean_score,
             self.accuracy,
-            f"olmOCR-bench aggregate for {self.model} is {100.0 * score:.1f}%, "
-            f"below the {100.0 * self.accuracy:.0f}% threshold "
+            f"olmOCR-bench split mean for {self.model} is {100.0 * mean_score:.1f}%, "
+            f"below the {100.0 * self.accuracy:.1f}% threshold "
             f"({total_errored} samples errored)",
         )
 
