@@ -6,11 +6,27 @@ use serde_json::{Map, Value, json};
 use super::schema_types::normalize_json_schema_types;
 use crate::render::RenderError;
 
-/// The request's `continue_final_message`, coerced as pydantic's `bool`.
+/// The request's `continue_final_message`, coerced as pydantic's `bool`; or
+/// the DeepSeek API spelling of the same continuation, a final assistant
+/// message carrying `prefix: true`, which SGLang's
+/// `map_deepseek_prefix_completion` validator maps onto the flag.
 pub fn continues_final_message(request: &Value) -> Result<bool, String> {
-    request
+    if request
         .get("continue_final_message")
-        .map_or(Ok(false), pydantic_bool)
+        .map_or(Ok(false), pydantic_bool)?
+    {
+        return Ok(true);
+    }
+    Ok(request["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .is_some_and(|last| {
+            last["prefix"] == Value::Bool(true)
+                && last["role"]
+                    .as_str()
+                    // Raw input: pydantic lowercases the role only later.
+                    .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+        }))
 }
 
 /// `_handle_last_assistant_message`: the `continue_final_message` prefix, taken
@@ -245,6 +261,40 @@ mod tests {
                 ),
                 "expected Failed for {invalid}"
             );
+        }
+    }
+
+    /// `map_deepseek_prefix_completion`: a final assistant message carrying
+    /// `prefix: true` continues, whatever the role's casing, and wins over an
+    /// explicit `continue_final_message: false`; elsewhere it is ignored.
+    #[test]
+    fn prefix_spells_continue_final_message() {
+        let prefixed = |role: &str| {
+            json!([
+                {"role": "user", "content": "Hi"},
+                {"role": role, "content": "Hel", "prefix": true},
+            ])
+        };
+        for role in ["assistant", "Assistant"] {
+            let body = json!({"messages": prefixed(role)});
+            assert_eq!(continues_final_message(&body), Ok(true), "{role}");
+        }
+        let body = json!({"messages": prefixed("assistant"), "continue_final_message": false});
+        assert_eq!(continues_final_message(&body), Ok(true));
+
+        for messages in [
+            // `prefix` false or absent leaves the default.
+            json!([{"role": "assistant", "content": "Hel", "prefix": false}]),
+            json!([{"role": "assistant", "content": "Hel"}]),
+            // Only the final message counts, and only an assistant one.
+            json!([
+                {"role": "assistant", "content": "Hel", "prefix": true},
+                {"role": "user", "content": "Hi"},
+            ]),
+            json!([{"role": "user", "content": "Hi", "prefix": true}]),
+        ] {
+            let body = json!({"messages": messages});
+            assert_eq!(continues_final_message(&body), Ok(false), "{messages}");
         }
     }
 }
