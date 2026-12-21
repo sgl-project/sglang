@@ -1424,8 +1424,6 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.uniform_query_len = 1
         if self.needs_cpu_seq_lens and not self.dense_mla_dcp_target:
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
-        # Each draft step writes its own offset lengths during replay. Keep
-        # the runner's input intact for the next step and the IndexShare seed.
         if (
             self.use_flash_mla
             or self.use_paged_mtp
