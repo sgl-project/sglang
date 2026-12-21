@@ -8,12 +8,30 @@ import torch
 
 import sglang.multimodal_gen.runtime.managers.gpu_worker as gpu_worker_module
 import sglang.multimodal_gen.runtime.managers.memory_managers.component_manager as component_manager_module
-import sglang.multimodal_gen.runtime.utils.perf_logger as perf_logger_module
+import sglang.multimodal_gen.runtime.observability.perf_logger as perf_logger_module
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
     _deserialize_request_metrics,
 )
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
+    estimate_allocator_headroom_bytes,
+    estimate_default_workload_timing,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
+    WarmupPhasePeak,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    LayerwiseOffloadableModuleMixin,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
+    MemorySnapshot,
+    PerformanceLogger,
+    RequestMetrics,
+    RequestPerfRecord,
+    StageProfiler,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising_av import (
@@ -26,12 +44,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
     TextEncodingStage,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
-    MemorySnapshot,
-    PerformanceLogger,
-    RequestMetrics,
-    RequestPerfRecord,
-)
 from sglang.multimodal_gen.test.server.conftest import _write_results_json
 from sglang.multimodal_gen.test.server.test_server_utils import PerformanceValidator
 from sglang.multimodal_gen.test.server.testcase_configs import (
@@ -326,10 +338,14 @@ def test_worker_records_replica_load_and_runtime_peaks():
 def test_server_warmup_preserves_peak_after_managed_stage_timeline():
     worker = GPUWorker.__new__(GPUWorker)
     worker._auto_residency_warmup_records = []
+    worker.pipeline = None
     residency_manager = Mock()
     residency_manager.take_warmup_phase_peaks.return_value = {
-        "0:denoise:use:transformer": 8
+        "0:denoise:use:transformer": WarmupPhasePeak(
+            ("transformer",), 8, reserved_bytes=24
+        )
     }
+    residency_manager.current_device_components.return_value = ("vae",)
     device_module = Mock()
     device_module.max_memory_allocated.return_value = 9
     device_module.max_memory_reserved.return_value = 12
@@ -342,22 +358,32 @@ def test_server_warmup_preserves_peak_after_managed_stage_timeline():
         ),
     ):
         worker._record_server_warmup_memory(
-            workload=(128, 96, 9),
+            req=SimpleNamespace(metrics=None),
+            workload=(128, 96, 9, 4),
             baseline_allocated_bytes=3,
+            baseline_reserved_bytes=3,
             succeeded=True,
         )
 
     record = worker._auto_residency_warmup_records[0]
     assert record.peak_allocated_bytes == 9
+    assert record.peak_reserved_bytes == 24
     assert (record.width, record.height, record.num_frames) == (128, 96, 9)
+    assert record.num_inference_steps == 4
+    assert record.phase_peak_allocated_bytes == {
+        "0:denoise:use:transformer": 8,
+        "request:untracked": 9,
+    }
+    assert record.phase_active_components["request:untracked"] == ("vae",)
 
 
 def test_server_warmup_does_not_treat_allocator_cache_as_untracked_live_memory():
     worker = GPUWorker.__new__(GPUWorker)
     worker._auto_residency_warmup_records = []
+    worker.pipeline = None
     residency_manager = Mock()
     residency_manager.take_warmup_phase_peaks.return_value = {
-        "0:denoise:use:transformer": 8
+        "0:denoise:use:transformer": WarmupPhasePeak(("transformer",), 8)
     }
     device_module = Mock()
     device_module.max_memory_allocated.return_value = 8
@@ -371,13 +397,60 @@ def test_server_warmup_does_not_treat_allocator_cache_as_untracked_live_memory()
         ),
     ):
         worker._record_server_warmup_memory(
-            workload=(64, 64, 1),
+            req=SimpleNamespace(metrics=None),
+            workload=(64, 64, 1, 1),
             baseline_allocated_bytes=3,
+            baseline_reserved_bytes=12,
             succeeded=True,
         )
 
     record = worker._auto_residency_warmup_records[0]
     assert record.peak_allocated_bytes == 8
+    assert "request:untracked" not in record.phase_peak_allocated_bytes
+
+
+def test_server_warmup_preserves_earlier_phase_reserved_peak():
+    worker = GPUWorker.__new__(GPUWorker)
+    worker._auto_residency_warmup_records = []
+    worker.pipeline = None
+    residency_manager = Mock()
+    residency_manager.take_warmup_phase_peaks.return_value = {
+        "0:denoise:use:transformer": WarmupPhasePeak(
+            ("transformer",),
+            20,
+            used_components=("transformer",),
+            reserved_bytes=24,
+        ),
+        "1:decode:use:vae": WarmupPhasePeak(
+            ("vae",),
+            10,
+            used_components=("vae",),
+            reserved_bytes=12,
+        ),
+    }
+    device_module = Mock()
+    device_module.max_memory_allocated.return_value = 10
+    device_module.max_memory_reserved.return_value = 12
+    with (
+        patch.object(torch, "get_device_module", return_value=device_module),
+        patch.object(
+            gpu_worker_module,
+            "peek_global_component_residency_manager",
+            return_value=residency_manager,
+        ),
+    ):
+        worker._record_server_warmup_memory(
+            req=SimpleNamespace(metrics=None),
+            workload=(128, 128, 1, 4),
+            baseline_allocated_bytes=3,
+            baseline_reserved_bytes=4,
+            succeeded=True,
+        )
+
+    (record,) = worker._auto_residency_warmup_records
+    assert record.peak_allocated_bytes == 20
+    assert record.peak_reserved_bytes == 24
+    assert estimate_allocator_headroom_bytes(records=[record], target_units=None) == 4
 
 
 def test_baseline_config_loads_per_scenario_peak_vram(tmp_path):
@@ -782,3 +855,215 @@ def test_log_request_summary_records_requested_tag(monkeypatch, tmp_path):
     )
 
     assert "custom_tag" in (tmp_path / "performance.log").read_text()
+
+
+def test_request_metrics_attribute_steps_to_the_active_stage():
+    metrics = RequestMetrics("request")
+    metrics.record_step(0.125)
+    metrics.active_stage_name = "ShapeStage"
+    metrics.record_step(0.25)
+    metrics.active_stage_name = "PaintStage"
+    metrics.record_step(0.5)
+
+    assert metrics.steps == [125.0, 250.0, 500.0]
+    assert metrics.steps_by_stage == {"ShapeStage": [250.0], "PaintStage": [500.0]}
+
+
+@pytest.mark.parametrize(
+    "is_warmup,suppressed",
+    [(False, False), (True, True), (True, False)],
+    ids=["serving", "default-warmup", "residency-warmup"],
+)
+def test_stage_call_attributes_warmup_steps_to_the_profiled_stage(
+    is_warmup, suppressed, monkeypatch
+):
+    req = Req(
+        sampling_params=SamplingParams(num_inference_steps=2, perf_dump_path="metrics"),
+        is_warmup=is_warmup,
+    )
+    metrics = req.metrics
+    metrics.suppress_stage_breakdown = suppressed
+    stage = DenoisingStage.__new__(DenoisingStage)
+    stage.server_args = SimpleNamespace(
+        enable_layerwise_nvtx_marker=False, comfyui_mode=False
+    )
+    stage.set_registered_stage_name("denoise")
+    stage.set_profile_stage_name("custom_denoise")
+    monkeypatch.setattr(
+        stage, "verify_input", PipelineStage.verify_input.__get__(stage)
+    )
+    monkeypatch.setattr(
+        stage, "verify_output", PipelineStage.verify_output.__get__(stage)
+    )
+    active_during_forward = []
+
+    def forward(batch, args):
+        active_during_forward.append(batch.metrics.active_stage_name)
+        for _ in range(2):
+            batch.metrics.record_step(0.001)
+        return batch
+
+    monkeypatch.setattr(stage, "forward", forward)
+    assert stage(req, stage.server_args) is req
+
+    assert active_during_forward == ["custom_denoise" if is_warmup else None]
+    assert metrics.active_stage_name is None
+    assert metrics.steps == ([] if suppressed else [1.0, 1.0])
+    if suppressed or not is_warmup:
+        assert metrics.steps_by_stage == {}
+        return
+    assert "custom_denoise" in metrics.stages
+    assert metrics.steps_by_stage == {"custom_denoise": [1.0, 1.0]}
+
+
+def test_server_warmup_record_keys_stage_metrics_by_registered_name():
+    worker = GPUWorker.__new__(GPUWorker)
+    worker._auto_residency_warmup_records = []
+    stage = Mock()
+    stage._active_profile_stage_name.return_value = "RefinerStage"
+    stage._component_stage_name.return_value = "refiner"
+    worker.pipeline = SimpleNamespace(stages=[stage])
+    residency_manager = Mock()
+    residency_manager.take_warmup_phase_peaks.return_value = {
+        "0:refiner:use:transformer_2": WarmupPhasePeak(
+            ("transformer_2",), 8, used_components=("transformer_2",)
+        )
+    }
+    device_module = Mock()
+    device_module.max_memory_allocated.return_value = 8
+    device_module.max_memory_reserved.return_value = 8
+    metrics = RequestMetrics("warmup")
+    metrics.total_duration_ms = 12.0
+    metrics.stages = {"RefinerStage": 10.0}
+    metrics.steps_by_stage = {"RefinerStage": [4.0, 4.0]}
+    uses_by_stage = {"RefinerStage": {"transformer_2": {"blocks": (2,)}}}
+
+    with (
+        patch.object(torch, "get_device_module", return_value=device_module),
+        patch.object(
+            gpu_worker_module,
+            "peek_global_component_residency_manager",
+            return_value=residency_manager,
+        ),
+    ):
+        worker._record_server_warmup_memory(
+            req=SimpleNamespace(metrics=metrics),
+            workload=(64, 64, 1, 2),
+            baseline_allocated_bytes=3,
+            baseline_reserved_bytes=3,
+            succeeded=True,
+            layerwise_layer_uses={"transformer_2": {"blocks": (2,)}},
+            layerwise_layer_uses_by_stage=uses_by_stage,
+        )
+
+    (record,) = worker._auto_residency_warmup_records
+    assert record.stage_duration_ms == {"refiner": 10.0}
+    assert record.step_duration_ms_by_stage == {"refiner": (4.0, 4.0)}
+    assert record.layerwise_layer_uses_by_stage == {
+        "refiner": {"transformer_2": {"blocks": (2,)}}
+    }
+    # the estimator joins stage timings with the phase timeline by stage name
+    _, _, component_stages = estimate_default_workload_timing(
+        records=[record], target_units=None, target_num_inference_steps=2
+    )
+    assert component_stages == {"transformer_2": ("refiner",)}
+
+
+class _TinyTransformer(torch.nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["blocks"]
+
+    def __init__(self):
+        super().__init__()
+        self.blocks = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+
+
+@pytest.mark.parametrize("calibration", [True, False])
+def test_calibration_warmup_measurements_reach_the_record(calibration, monkeypatch):
+    device_module = SimpleNamespace(
+        is_available=lambda: False,
+        max_memory_allocated=lambda: 8,
+        max_memory_reserved=lambda: 9,
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
+    req = Req(sampling_params=SamplingParams(num_inference_steps=8))
+    req.set_as_warmup(2)
+    if calibration:
+        req.metrics.suppress_stage_breakdown = False
+        req.metrics.auto_residency_calibration = True
+    model = _TinyTransformer()
+    stage = DenoisingStage.__new__(DenoisingStage)
+    stage.server_args = SimpleNamespace(
+        enable_layerwise_nvtx_marker=False, comfyui_mode=False
+    )
+    stage.set_registered_stage_name("denoise")
+    stage.set_profile_stage_name("custom_denoise")
+    monkeypatch.setattr(
+        stage, "verify_input", PipelineStage.verify_input.__get__(stage)
+    )
+    monkeypatch.setattr(
+        stage, "verify_output", PipelineStage.verify_output.__get__(stage)
+    )
+
+    def forward(batch, args):
+        for _ in range(2):
+            model.blocks[0](torch.ones(1, 2))
+            batch.metrics.record_step(0.001)
+        return batch
+
+    monkeypatch.setattr(stage, "forward", forward)
+    worker = GPUWorker.__new__(GPUWorker)
+    worker._auto_residency_warmup_records = []
+    worker.pipeline = SimpleNamespace(modules={"transformer": model}, stages=[stage])
+
+    tracker = worker._layerwise_usage_tracker(req)
+    if not calibration:
+        # the global hook stays off for warmups that do not calibrate residency
+        assert tracker is None
+        assert stage(req, stage.server_args) is req
+        assert req.metrics.stages == {}
+        return
+    try:
+        assert stage(req, stage.server_args) is req
+    finally:
+        uses, uses_by_stage = tracker.finish_with_stages()
+    with patch.object(
+        gpu_worker_module, "peek_global_component_residency_manager", return_value=None
+    ):
+        worker._record_server_warmup_memory(
+            req=req,
+            workload=(64, 64, 1, req.num_inference_steps),
+            baseline_allocated_bytes=3,
+            baseline_reserved_bytes=3,
+            succeeded=True,
+            layerwise_layer_uses=uses,
+            layerwise_layer_uses_by_stage=uses_by_stage,
+        )
+
+    (record,) = worker._auto_residency_warmup_records
+    assert record.num_inference_steps == 2
+    # stage timing is on without perf_dump_path or stage logging
+    assert record.stage_duration_ms.keys() == {"denoise"}
+    assert record.step_duration_ms_by_stage == {"denoise": (1.0, 1.0)}
+    assert record.layerwise_layer_uses == {"transformer": {"blocks": (2,)}}
+    assert record.layerwise_layer_uses_by_stage == {
+        "denoise": {"transformer": {"blocks": (2,)}}
+    }
+
+
+@pytest.mark.parametrize("calibration", [True, False])
+def test_stage_profiler_times_and_syncs_calibration_warmups(calibration, monkeypatch):
+    synchronize = Mock()
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda: SimpleNamespace(is_available=lambda: True, synchronize=synchronize),
+    )
+    monkeypatch.setattr(perf_logger_module, "get_metrics", lambda: None)
+    metrics = RequestMetrics("warmup")
+    metrics.auto_residency_calibration = calibration
+
+    with StageProfiler("encode", perf_logger_module.logger, metrics):
+        pass
+
+    assert ("encode" in metrics.stages) is calibration
+    assert synchronize.call_count == (2 if calibration else 0)
