@@ -137,7 +137,7 @@ class TestGfx115BlockFp8DefaultConfig(CustomTestCase):
         return try_get_optimal_moe_config(
             (e, 2 * n, k),
             (e, k, n),
-            8,
+            9 if e == 257 else 8,
             "fp8_w8a8",
             m,
             block_shape=block_shape,
@@ -146,21 +146,22 @@ class TestGfx115BlockFp8DefaultConfig(CustomTestCase):
 
     def test_measured_row_bands_apply_to_both_gemms(self):
         with mock.patch.object(fused_moe_triton_config, "_is_gfx115", True):
-            for m, block_m in ((1, 16), (1024, 16), (1025, 32), (8192, 32)):
-                with self.subTest(m=m):
-                    up, (down, _) = self._resolve(m=m)
-                    expected = {
-                        "BLOCK_SIZE_M": block_m,
-                        "BLOCK_SIZE_N": 64,
-                        "BLOCK_SIZE_K": 128,
-                        "GROUP_SIZE_M": 1,
-                        "num_warps": 4,
-                        "num_stages": 2 if fused_moe_triton_config._is_hip else 3,
-                    }
-                    self.assertEqual(up, expected)
-                    # Without a _down.json, fused_experts_impl uses the up
-                    # config for the second GEMM (`down_config or config`).
-                    self.assertEqual(down or up, expected)
+            for e in (256, 257):
+                for m, block_m in ((1, 16), (1024, 16), (1025, 32), (8192, 32)):
+                    with self.subTest(e=e, m=m):
+                        up, (down, _) = self._resolve(m=m, e=e)
+                        expected = {
+                            "BLOCK_SIZE_M": block_m,
+                            "BLOCK_SIZE_N": 64,
+                            "BLOCK_SIZE_K": 128,
+                            "GROUP_SIZE_M": 1,
+                            "num_warps": 4,
+                            "num_stages": (2 if fused_moe_triton_config._is_hip else 3),
+                        }
+                        self.assertEqual(up, expected)
+                        # Without a _down.json, fused_experts_impl uses the up
+                        # config for the second GEMM (`down_config or config`).
+                        self.assertEqual(down or up, expected)
 
     def test_unmeasured_platforms_and_shapes_keep_the_generic_default(self):
         generic = {
@@ -175,7 +176,7 @@ class TestGfx115BlockFp8DefaultConfig(CustomTestCase):
             {"gfx115": False, "m": 1},
             {"gfx115": True, "m": 8193},
             {"gfx115": True, "e": 128},
-            {"gfx115": True, "e": 257},
+            {"gfx115": True, "e": 258},
             {"gfx115": True, "n": 256},
             {"gfx115": True, "k": 4096},
             {"gfx115": True, "block_shape": [128, 64]},

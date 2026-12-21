@@ -294,15 +294,17 @@ def get_default_config(
             if (
                 _is_gfx115
                 and M <= 8192
-                and E == 256
+                and E in (256, 257)
                 and N == 512
                 and K == 2048
                 and block_shape == [128, 128]
             ):
                 # Qwen4-35B-A3B TP=1, measured on Radeon 8060S / ROCm 7.2.4 /
-                # Triton 3.7.0. BM16 is fastest through 1,024 rows; BM32 wins
-                # at 2,048 and 4,096 rows. Keep the generic tiles above for
-                # larger prefills and all other shapes.
+                # Triton 3.7.0. E=256 is the separate shared-expert shape;
+                # E=257 is the AITER shared-expert-fused shape (top-k 9).
+                # BM16 is fastest through 1,024 rows; BM32 wins at 2,048 and
+                # 4,096 rows. Keep the generic tiles above for larger prefills
+                # and all other shapes.
                 config.update(
                     BLOCK_SIZE_M=16 if M <= 1024 else 32,
                     BLOCK_SIZE_N=64,

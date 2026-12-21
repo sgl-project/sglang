@@ -24,7 +24,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=180, suite="base-b-test-1-gpu-small-amd")
 
-E, K, N, TOPK = 256, 2048, 512, 8
+K, N = 2048, 512
 BLOCK = [128, 128]
 
 
@@ -46,22 +46,24 @@ class TestQwen4BlockFp8MoeGfx115(CustomTestCase):
     def setUpClass(cls):
         torch.manual_seed(20261214)
         torch.cuda.manual_seed_all(20261214)
-        w1 = torch.randn(E, 2 * N, K, device="cuda", dtype=torch.bfloat16) * 0.02
-        w2 = torch.randn(E, K, N, device="cuda", dtype=torch.bfloat16) * 0.02
-        cls.w1, cls.s1 = _quantize_block_fp8(w1)
-        cls.w2, cls.s2 = _quantize_block_fp8(w2)
-        del w1, w2
+        cls.weights = {}
+        for e in (256, 257):
+            w1 = torch.randn(e, 2 * N, K, device="cuda", dtype=torch.bfloat16) * 0.02
+            w2 = torch.randn(e, K, N, device="cuda", dtype=torch.bfloat16) * 0.02
+            cls.weights[e] = (*_quantize_block_fp8(w1), *_quantize_block_fp8(w2))
+            del w1, w2
 
-    def _inputs(self, m):
+    def _inputs(self, m, e, topk):
         x = torch.randn(m, K, device="cuda", dtype=torch.bfloat16) * 0.05
-        ids = torch.topk(torch.randn(m, E, device="cuda"), TOPK, dim=1).indices.int()
+        ids = torch.topk(torch.randn(m, e, device="cuda"), topk, dim=1).indices.int()
         weights = torch.softmax(
-            torch.randn(m, TOPK, device="cuda", dtype=torch.float32), dim=-1
+            torch.randn(m, topk, device="cuda", dtype=torch.float32), dim=-1
         )
         return x, ids, weights
 
-    def _run(self, inputs, gfx115):
+    def _run(self, inputs, e, gfx115):
         x, ids, weights = inputs
+        w1, s1, w2, s2 = self.weights[e]
         common = dict(
             topk_weights=weights,
             topk_ids=ids,
@@ -76,8 +78,8 @@ class TestQwen4BlockFp8MoeGfx115(CustomTestCase):
             use_int8_w8a16=False,
             use_int4_w4a16=False,
             per_channel_quant=False,
-            w1_scale=self.s1,
-            w2_scale=self.s2,
+            w1_scale=s1,
+            w2_scale=s2,
             a1_scale=None,
             a2_scale=None,
             block_shape=BLOCK,
@@ -106,20 +108,21 @@ class TestQwen4BlockFp8MoeGfx115(CustomTestCase):
                 triton_moe, "is_allocation_symmetric", return_value=False
             ),
         ):
-            out = fused_experts_impl(x, self.w1, self.w2, **common)
+            out = fused_experts_impl(x, w1, w2, **common)
         torch.cuda.synchronize()
         return out
 
     def test_tuned_tiles_match_generic_block_fp8(self):
-        for m in (1, 128, 2048):
-            with self.subTest(m=m):
-                inputs = self._inputs(m)
-                expected = self._run(inputs, gfx115=False)
-                actual = self._run(inputs, gfx115=True)
-                self.assertTrue(torch.isfinite(actual).all())
-                torch.testing.assert_close(
-                    actual.float(), expected.float(), rtol=2e-3, atol=1e-5
-                )
+        for e, topk in ((256, 8), (257, 9)):
+            for m in (1, 128, 2048):
+                with self.subTest(e=e, m=m):
+                    inputs = self._inputs(m, e, topk)
+                    expected = self._run(inputs, e, gfx115=False)
+                    actual = self._run(inputs, e, gfx115=True)
+                    self.assertTrue(torch.isfinite(actual).all())
+                    torch.testing.assert_close(
+                        actual.float(), expected.float(), rtol=2e-3, atol=1e-5
+                    )
 
 
 if __name__ == "__main__":
