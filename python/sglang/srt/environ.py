@@ -2654,6 +2654,10 @@ class Envs:
     # Under MegaMoE, prefill computes the MoE input (AttnRes, norm, router) only
     # for the tokens this rank dispatches.
     SGLANG_OPT_INKLING2_MEGA_MOE_LOCAL_INPUT = EnvBool(True)
+    # gfx950 ROCm, Inkling-2-Small at EP8 on AITER's fused MoE: decode batches
+    # (1-16 tokens) of the MXFP4 expert layers run the FlyDSL decode MoE
+    # (inkling2_flydsl_decode) instead of the fused front and AITER's stages.
+    SGLANG_INKLING2_FLYDSL_DECODE = EnvBool(False)
 
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
