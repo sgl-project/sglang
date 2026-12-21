@@ -1,8 +1,12 @@
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+
+from sglang.kernels.ops.speculative.dflash_ring_locs import (
+    dflash_ring_locs_from_positions,
+)
 
 
 @triton.jit
@@ -338,6 +342,13 @@ def _prepare_dflash_draft_block_contig_kernel(
     req_to_token_width,
     block_size,
     mask_token_id,
+    ring_locs_out_ptr,
+    ring_min_pos_ptr,
+    ring_rows_per_req,
+    ring_dcp_size,
+    ring_sink_add,
+    RING: tl.constexpr,
+    RING_HAS_MIN_POS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -368,6 +379,19 @@ def _prepare_dflash_draft_block_contig_kernel(
         slot_ids.to(tl.int64),
         mask=row_mask,
     )
+    if RING:
+        # Must stay equal to dflash_ring_block_locs on the positions stored above.
+        ring_pos = logical_pos
+        if RING_HAS_MIN_POS:
+            ring_pos = ring_pos - tl.load(ring_min_pos_ptr + req_idx).to(tl.int64)
+        ring_locs = dflash_ring_locs_from_positions(
+            req_idx.to(tl.int64),
+            ring_pos,
+            ring_rows_per_req,
+            ring_dcp_size,
+            ring_sink_add,
+        )
+        tl.store(ring_locs_out_ptr + row * block_size + cols, ring_locs, mask=row_mask)
 
 
 def _prepare_dflash_draft_block_unchecked(
@@ -379,6 +403,11 @@ def _prepare_dflash_draft_block_unchecked(
     positions_out: torch.Tensor,
     cache_loc_out: torch.Tensor,
     mask_token_id: int,
+    ring_locs_out: Optional[torch.Tensor] = None,
+    ring_rows_per_req: int = 1,
+    ring_dcp_size: int = 1,
+    ring_min_pos: Optional[torch.Tensor] = None,
+    ring_sink_add: int = 0,
 ) -> None:
     batch_size = int(bonus_tokens.numel())
     if batch_size == 0:
@@ -400,6 +429,20 @@ def _prepare_dflash_draft_block_unchecked(
         )
 
     block_size = int(block_ids_out.shape[1])
+    if ring_locs_out is not None and (
+        ring_locs_out.dtype != torch.int64
+        or not ring_locs_out.is_contiguous()
+        or ring_locs_out.numel() != batch_size * block_size
+    ):
+        raise ValueError(
+            "DFLASH Triton prepare_block requires contiguous int64 ring_locs_out "
+            "with batch_size * block_size elements."
+        )
+    if ring_min_pos is not None and (
+        ring_min_pos.dim() != 1 or ring_min_pos.stride(0) != 1
+    ):
+        raise ValueError("DFLASH Triton prepare_block requires a contiguous min_pos.")
+
     block = triton.next_power_of_2(block_size)
     num_warps = _pick_num_warps(block)
     _prepare_dflash_draft_block_contig_kernel[(batch_size,)](
@@ -420,6 +463,13 @@ def _prepare_dflash_draft_block_unchecked(
         int(req_to_token.shape[1]),
         block_size,
         int(mask_token_id),
+        block_ids_out if ring_locs_out is None else ring_locs_out,
+        block_ids_out if ring_min_pos is None else ring_min_pos,
+        int(ring_rows_per_req),
+        int(ring_dcp_size),
+        int(ring_sink_add),
+        RING=ring_locs_out is not None,
+        RING_HAS_MIN_POS=ring_min_pos is not None,
         BLOCK_SIZE=block,
         num_warps=num_warps,
     )
