@@ -654,6 +654,8 @@ class AITerImpl(AttentionImpl):
             is not None
         )
 
+    supports_asymmetric_varlen: bool = True
+
     @torch.compiler.disable
     def forward_varlen(
         self,
@@ -664,11 +666,20 @@ class AITerImpl(AttentionImpl):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         cu_seqlens_host: tuple[int, ...] | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        max_seqlen_k: int | None = None,
+        cu_seqlens_k_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
+        del cu_seqlens_k_host
+        is_asymmetric = cu_seqlens_k is not None
         used = None
         # gfx942 and gfx950 only: the batch kernels and the key split were
         # measured there; other architectures keep the varlen kernel
-        if (USE_AITER_GFX942 or USE_AITER_GFX95) and cu_seqlens_host is not None:
+        if (
+            not is_asymmetric
+            and (USE_AITER_GFX942 or USE_AITER_GFX95)
+            and cu_seqlens_host is not None
+        ):
             if tuple(cu_seqlens_host) == (0, query.shape[0]):
                 used = query.shape[0]
             elif self.packed_trailing_padding:
@@ -712,15 +723,23 @@ class AITerImpl(AttentionImpl):
             return output
         attention_func = aiter.flash_attn_varlen_func
 
-        cu_seqlens = cu_seqlens.to(device=query.device, dtype=torch.int32).contiguous()
+        cu_seqlens_q = cu_seqlens.to(
+            device=query.device, dtype=torch.int32
+        ).contiguous()
+        eff_cu_k = (
+            cu_seqlens_q
+            if cu_seqlens_k is None
+            else cu_seqlens_k.to(device=query.device, dtype=torch.int32).contiguous()
+        )
+        eff_max_k = max_seqlen if max_seqlen_k is None else max_seqlen_k
         output = attention_func(
             q=query.contiguous(),
             k=key.contiguous(),
             v=value.contiguous(),
-            cu_seqlens_q=cu_seqlens,
-            cu_seqlens_k=cu_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=eff_cu_k,
             max_seqlen_q=max_seqlen,
-            max_seqlen_k=max_seqlen,
+            max_seqlen_k=eff_max_k,
             softmax_scale=self.softmax_scale,
             causal=self.causal,
             how_v3_bf16_cvt=AITER_BF16_CVT_MODE,
