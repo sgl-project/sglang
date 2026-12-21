@@ -381,10 +381,18 @@ async fn generate_batch_context_limit_pairs_each_prompt_with_its_output_budget()
     let mut bucket = Bucket::new("short", BucketGroups::Plain(group("w", policy)));
     bucket.max_context_tokens = Some(64);
     let app = build_router(context(&[("w", Stage::Plain, &worker)], vec![bucket]));
-    for (first_output, status) in [(1, StatusCode::OK), (5, StatusCode::BAD_REQUEST)] {
+    let budget = |n| serde_json::json!({"max_new_tokens": n});
+    let omitted = serde_json::json!({});
+    for (first, second, status) in [
+        (budget(1), budget(60), StatusCode::OK),
+        (budget(5), budget(60), StatusCode::BAD_REQUEST),
+        (budget(4), omitted.clone(), StatusCode::OK),
+        (budget(5), omitted.clone(), StatusCode::BAD_REQUEST),
+        (omitted, budget(64), StatusCode::BAD_REQUEST),
+    ] {
         let body = serde_json::json!({
             "input_ids": [vec![1; 60], vec![1]],
-            "sampling_params": [{"max_new_tokens": first_output}, {"max_new_tokens": 60}]
+            "sampling_params": [first, second]
         });
         let request = Request::post("/generate")
             .header("content-type", "application/json")

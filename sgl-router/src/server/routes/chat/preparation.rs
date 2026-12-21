@@ -496,36 +496,45 @@ impl Preprocessor {
             let embeds = input_embeds(&value).map(|rows| rows.len().max(1));
             vec![embeds.unwrap_or_else(|| input_token_count(tokens.as_ref(), &body))]
         });
-        let outputs: Option<Vec<u64>> = match &value["sampling_params"] {
-            Value::Array(params) if params.len() == lengths.len() => params
-                .iter()
-                .map(|params| params["max_new_tokens"].as_u64())
-                .collect(),
-            Value::Array(_) => None, // The engine rejects the mismatch.
-            params => params["max_new_tokens"]
-                .as_u64()
-                .map(|output| vec![output; lengths.len()]),
-        };
         let sequence_tokens = lengths.iter().copied().max().unwrap_or(1);
+        let longest = sequence_tokens as u64;
+        let (output_tokens, expected_peak_sequence_tokens) = match &value["sampling_params"] {
+            Value::Array(params) if params.len() == lengths.len() => {
+                // A missing budget makes the total unknown, but cannot hide another
+                // prompt's peak or the longest input from the context limit.
+                let mut total = Some(0u64);
+                let mut peak = None;
+                for (&input, params) in lengths.iter().zip(params) {
+                    if let Some(output) = params["max_new_tokens"].as_u64() {
+                        total = total.map(|sum| sum.saturating_add(output));
+                        peak = peak.max(Some((input as u64).saturating_add(output)));
+                    } else {
+                        total = None;
+                    }
+                }
+                (total, peak.map(|p| p.max(longest)))
+            }
+            Value::Array(_) => (None, None), // The engine rejects the mismatch.
+            params => {
+                let output = params["max_new_tokens"].as_u64();
+                (
+                    output.map(|o| o.saturating_mul(lengths.len() as u64)),
+                    output.map(|o| longest.saturating_add(o)),
+                )
+            }
+        };
         Ok(PreparedRequest {
             path: GENERATE_PATH,
             model,
             streaming: stream.unwrap_or(false),
-            output_tokens: outputs.as_ref().map(|outputs| {
-                let output = outputs.iter().fold(0, |sum: u64, &o| sum.saturating_add(o));
-                output.saturating_mul(samples)
-            }),
+            output_tokens: output_tokens.map(|total| total.saturating_mul(samples)),
             input_token_count: lengths
                 .iter()
                 .sum::<usize>()
                 .max(1)
                 .saturating_mul(samples as usize),
             sequence_token_count: sequence_tokens,
-            expected_peak_sequence_tokens: outputs.map(|outputs| {
-                let peaks = lengths.iter().zip(outputs);
-                let peaks = peaks.map(|(&input, output)| (input as u64).saturating_add(output));
-                peaks.max().unwrap_or(sequence_tokens as u64)
-            }),
+            expected_peak_sequence_tokens,
             body,
             tokens,
             cache_namespace: cache_namespace(GENERATE_PATH, &value),
@@ -2234,11 +2243,16 @@ mod tests {
                 true,
                 (4, 3, Some(4), Some(5)),
             ),
-            // The engine default bounds the second prompt, unseen by the router.
+            // The total is unknown, but the bucket must fit every known peak.
             (
                 json!({"input_ids": [[1], [2]], "sampling_params": [{"max_new_tokens": 8}, {}]}),
                 true,
-                (2, 1, None, None),
+                (2, 1, None, Some(9)),
+            ),
+            (
+                json!({"input_ids": [[1, 2, 3], [4]], "sampling_params": [{}, {"max_new_tokens": 1}]}),
+                true,
+                (4, 3, None, Some(3)),
             ),
             // Each sample is its own engine request, with its own KV.
             (
