@@ -35,6 +35,7 @@ import math
 import types
 import unittest
 import weakref
+from unittest.mock import patch
 
 import torch
 
@@ -53,6 +54,7 @@ from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
     pipeline_config_sp_fns,
     prepare_rollout_if_enabled,
     publish_rollout_if_enabled,
+    rollout_scope,
     rollout_step_kwargs,
 )
 
@@ -846,6 +848,100 @@ class TestRolloutStopStepUnit(unittest.TestCase):
     def test_stop_step_outside_schedule_is_rejected(self):
         with self.assertRaises(ValueError):
             _make_rollout_controller(self._batch("cps")).stop_at(5)
+        with self.assertRaises(ValueError):
+            _make_rollout_controller(self._batch("cps")).stop_at(-2)
+
+    def test_stop_before_first_step_runs_zero_steps_and_returns_initial_noise(self):
+        """rollout_stop_step_index=-1 stops before step 0 (zero DiT forwards),
+        returning the untouched initial noise at latent_step_indices=[0], step-0
+        (timestep, sigma) to pin the schedule, and empty [B, 0] rollout_log_probs."""
+        for debug_mode in (False, True):
+            batch = Req(
+                sampling_params=SamplingParams(
+                    prompt="test",
+                    rollout=True,
+                    rollout_sde_type="ode",
+                    rollout_log_prob_no_const=True,
+                    rollout_debug_mode=debug_mode,
+                    rollout_return_dit_trajectory=True,
+                    rollout_return_denoising_env=True,
+                    rollout_return_generated_output=False,
+                    rollout_return_step_indices=[0],
+                    rollout_stop_step_index=-1,
+                )
+            )
+            batch.scheduler = FlowMatchEulerDiscreteScheduler(shift=3.0)
+            batch.scheduler.set_timesteps(4)
+            uncut_t0 = batch.scheduler.timesteps[0].clone()
+            uncut_s0 = batch.scheduler.sigmas[0].clone()
+            batch.timesteps = batch.scheduler.timesteps
+            initial_latents = torch.randn(2, 4, 8, 8)
+            batch.latents = initial_latents.clone()
+            batch.generator = [torch.Generator().manual_seed(i) for i in range(2)]
+            pipeline_config = types.SimpleNamespace(
+                gather_denoising_env_static_for_sp=lambda _b, kw: kw
+            )
+            with (
+                patch(
+                    "sglang.multimodal_gen.runtime.post_training.sp_utils.get_sp_world_size",
+                    return_value=1,
+                ),
+                rollout_scope(batch),
+            ):
+                _prepare_primary_stream(batch, pipeline_config)
+                init_rollout_env_if_enabled(
+                    batch=batch,
+                    pos_cond_kwargs={"encoder_hidden_states": torch.zeros(2, 3, 4)},
+                    neg_cond_kwargs=None,
+                    pipeline_config=pipeline_config,
+                )
+                self.assertEqual(len(batch.timesteps), 0)
+                finalize_rollout_if_enabled(
+                    batch=batch,
+                    stream=PRIMARY_STREAM,
+                    latents=batch.latents,
+                    num_inference_steps=0,
+                    final_timestep=batch.timesteps.new_zeros(()),
+                )
+                publish_rollout_if_enabled(batch=batch, pipeline_config=pipeline_config)
+            primary = batch.rollout_trajectory_data.streams[PRIMARY_STREAM]
+            self.assertEqual(primary.rollout_log_probs.shape, (2, 0))
+            traj = primary.dit_trajectory
+            self.assertIsNotNone(traj)
+            self.assertEqual(traj.latent_step_indices.tolist(), [0])
+            self.assertEqual(traj.latents.shape, (2, 1, 4, 8, 8))
+            self.assertTrue(torch.equal(traj.latents[:, 0], initial_latents))
+            self.assertEqual(traj.timesteps.shape, (1,))
+            self.assertEqual(traj.sigmas.shape, (1,))
+            self.assertEqual(float(traj.timesteps[0]), float(uncut_t0))
+            self.assertEqual(float(traj.sigmas[0]), float(uncut_s0))
+            if debug_mode:
+                self.assertIsNotNone(primary.rollout_debug_tensors)
+                self.assertEqual(
+                    primary.rollout_debug_tensors.rollout_model_outputs.shape,
+                    (2, 0, 4, 8, 8),
+                )
+                self.assertEqual(
+                    primary.rollout_debug_tensors.rollout_noise_std_devs.shape,
+                    (2, 0, 1),
+                )
+
+    def test_stop_before_first_step_requires_skip_generated_output(self):
+        with self.assertRaisesRegex(
+            ValueError, "rollout_return_generated_output=False"
+        ):
+            SamplingParams(
+                prompt="test",
+                rollout=True,
+                rollout_return_generated_output=True,
+                rollout_stop_step_index=-1,
+            )
+        with self.assertRaisesRegex(ValueError, "requires rollout=True"):
+            SamplingParams(
+                prompt="test",
+                rollout=False,
+                rollout_stop_step_index=-1,
+            )
 
     def test_stop_cuts_the_timesteps_the_pipeline_published(self):
         """A pipeline may publish batch.timesteps on the DiT's own scale while

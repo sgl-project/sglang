@@ -89,6 +89,11 @@ class GPUWorkerPostTrainingMixin:
     def update_weights_from_distributed(
         self, req: UpdateWeightsFromDistributedReqInput
     ) -> tuple[bool, str]:
+        if self.server_args.skip_dit_load:
+            return (
+                False,
+                "Cannot update DiT weights when server was started with --skip-dit-load",
+            )
         group = self._weights_update_groups.get(req.group_name)
         if group is None:
             return False, f"Unknown weight update group {req.group_name}"
@@ -117,6 +122,11 @@ class GPUWorkerPostTrainingMixin:
     ) -> tuple[bool, str]:
         if not self.pipeline:
             return False, "Pipeline is not initialized"
+        if self.server_args.skip_dit_load:
+            return (
+                False,
+                "Cannot update DiT weights when server was started with --skip-dit-load",
+            )
 
         updater = WeightsUpdater(self.pipeline)
         success, message = updater.update_weights_from_disk(
@@ -135,6 +145,11 @@ class GPUWorkerPostTrainingMixin:
     ) -> tuple[bool, str]:
         if not self.pipeline:
             return False, "Pipeline is not initialized"
+        if self.server_args.skip_dit_load:
+            return (
+                False,
+                "Cannot update DiT weights when server was started with --skip-dit-load",
+            )
 
         payload, error = self._select_own_gpu_payload(
             payloads=req.serialized_named_tensors,
@@ -165,6 +180,11 @@ class GPUWorkerPostTrainingMixin:
     ) -> tuple[bool, str]:
         if not self.pipeline:
             return False, "Pipeline is not initialized"
+        if self.server_args.skip_dit_load:
+            return (
+                False,
+                "Cannot check DiT weights when server was started with --skip-dit-load",
+            )
 
         checker = TensorUpdateChecker(self.pipeline)
         result = checker.verify_across_tp(

@@ -658,6 +658,75 @@ def test_stopped_rollout_records_each_step_and_lands_on_x0(
     assert torch.equal(video[branch.video_target_slice], latents[-1])
 
 
+def test_zero_step_rollout_returns_initial_noise_and_skips_dit(single_sp_rank):
+    """rollout_stop_step_index=-1 prepares a 0-step grid (len(sigmas)==1), runs
+    zero DiT forwards even when transformer is None (--skip-dit-load), and
+    emits both video and audio initial noise + step-0 (timestep, sigma) + env."""
+    branch = _branch("t2va")
+    sigmas = {
+        name: minimax_h3_time_shift_sigmas(num_steps=4, shift_scale=shift)
+        for name, shift in (("video", 2.5), ("audio", 3.0))
+    }
+    noise = torch.Generator().manual_seed(7)
+    initial_video = torch.randn(branch.img_pos.numel(), 96, generator=noise)
+    initial_audio = torch.randn(branch.audio_pos.numel(), 32, generator=noise)
+    batch = _rollout_request(
+        rollout_extra_streams=(AUDIO_STREAM,),
+        rollout_sde_type="ode",
+        rollout_log_prob_no_const=True,
+        rollout_return_denoising_env=True,
+        rollout_return_generated_output=False,
+        rollout_return_step_indices=[0],
+        rollout_stop_step_index=-1,
+    )
+    with rollout_scope(batch):
+        cut_video, cut_audio = prepare_minimax_h3_rollout(
+            batch,
+            sigmas_video=sigmas["video"],
+            sigmas_audio=sigmas["audio"],
+            initial_video_rows=initial_video,
+            initial_audio_rows=initial_audio,
+            device=torch.device("cpu"),
+            pipeline_config=_SP_IDENTITY_PIPELINE_CONFIG,
+        )
+        assert cut_video == [sigmas["video"][0]]
+        assert cut_audio == [sigmas["audio"][0]]
+        record_minimax_h3_rollout_env(
+            batch,
+            text_embeddings=torch.zeros(3, 8),
+            packed={},
+            token_tags=torch.zeros(3, dtype=torch.long),
+            reference_visual_rows=None,
+            reference_audio_rows=None,
+            imgvid_noise_aug=0.999,
+            audio_noise_aug=1.0,
+            pipeline_config=MiniMaxH3PipelineConfig(),
+        )
+        finalize_minimax_h3_rollout(
+            batch,
+            video_rows=initial_video,
+            audio_rows=initial_audio,
+            positive=branch,
+            num_inference_steps=0,
+            pipeline_config=MiniMaxH3PipelineConfig(),
+        )
+
+    streams = batch.rollout_trajectory_data.streams
+    assert set(streams) == {PRIMARY_STREAM, AUDIO_STREAM}
+    for stream, expected_rows, target_slice, uncut_sigmas in (
+        (PRIMARY_STREAM, initial_video, branch.video_target_slice, sigmas["video"]),
+        (AUDIO_STREAM, initial_audio, branch.audio_target_slice, sigmas["audio"]),
+    ):
+        data = streams[stream]
+        assert data.rollout_log_probs.shape == (1, 0)
+        traj = data.dit_trajectory
+        assert traj is not None
+        assert traj.latent_step_indices.tolist() == [0]
+        assert torch.equal(traj.latents[0, 0], expected_rows[target_slice])
+        assert traj.sigmas.tolist() == pytest.approx([uncut_sigmas[0]])
+        assert traj.timesteps.tolist() == pytest.approx([uncut_sigmas[0] * 1000.0])
+
+
 def test_env_carries_reference_rows_only_for_a_request_that_pins_them():
     """miles_diffusion's H3 replay reads reference rows whenever h3_reference_visual
     is present and then writes both kinds, so a request that pins condition rows

@@ -20,12 +20,16 @@ _LOG_SQRT_2PI = math.log(math.sqrt(2 * math.pi))
 def truncate_rollout_sigmas(
     sigmas: torch.Tensor | list[float], *, stop_step_index: int
 ) -> torch.Tensor | list[float]:
-    """Keep steps 0..stop_step_index of a sigma grid and send the last one to the terminal sigma."""
+    """Keep steps 0..stop_step_index of a sigma grid and send the last one to the
+    terminal sigma. ``stop_step_index == -1`` stops before step 0 (zero denoising
+    steps) and keeps only ``sigmas[:1]`` (the step-0 sigma)."""
     num_steps = len(sigmas) - 1
-    if not 0 <= stop_step_index < num_steps:
+    if not -1 <= stop_step_index < num_steps:
         raise ValueError(
-            f"rollout_stop_step_index must be in [0, {num_steps}), got {stop_step_index}"
+            f"rollout_stop_step_index must be in [-1, {num_steps}), got {stop_step_index}"
         )
+    if stop_step_index == -1:
+        return sigmas[:1]
     end = stop_step_index + 1
     if isinstance(sigmas, torch.Tensor):
         return torch.cat([sigmas[:end], sigmas[-1:]])
@@ -81,6 +85,11 @@ class FlowRolloutController:
         # terminal included; stop_at cuts both.
         self.sigmas = sigmas
         self.timesteps = timesteps
+        self.initial_timestep = (
+            timesteps[0].detach().clone()
+            if len(timesteps) > 0
+            else timesteps.new_zeros(())
+        )
         self.uncut_num_steps = len(timesteps)
         self.latents_shape = latents_shape
         # The model's own deterministic update, called as
@@ -105,7 +114,8 @@ class FlowRolloutController:
         self.stream_data: RolloutStreamData | None = None
 
     def stop_at(self, stop_step_index: int) -> None:
-        """Keep steps 0..stop_step_index; the last one steps to the terminal sigma."""
+        """Keep steps 0..stop_step_index; the last one steps to the terminal sigma.
+        ``stop_step_index == -1`` stops before step 0 (empty ``timesteps``, zero steps)."""
         self.sigmas = truncate_rollout_sigmas(
             self.sigmas, stop_step_index=stop_step_index
         )
@@ -148,6 +158,15 @@ class FlowRolloutController:
 
         Returns rollout debug tensors with shape [B, T, ...].
         """
+        if not self.local_variance_noises:
+            batch_size = self.latents_shape[0]
+            empty_latents = torch.empty((batch_size, 0, *self.latents_shape[1:]))
+            return RolloutDebugTensors(
+                rollout_variance_noises=empty_latents,
+                rollout_prev_sample_means=empty_latents.clone(),
+                rollout_noise_std_devs=torch.empty((batch_size, 0, 1)),
+                rollout_model_outputs=empty_latents.clone(),
+            )
         variance_noises, prev_sample_means, noise_std_devs, model_outputs = (
             self.consume_local_rollout_debug_tensors()
         )
@@ -447,6 +466,8 @@ class FlowRolloutController:
         """Per-step sums are already computed on the full pre-shard noise
         buffer inside flow_sde_sampling, so every SP rank holds identical
         values here and no all-reduce is needed."""
+        if not self.local_log_prob_sum:
+            return torch.empty((self.latents_shape[0], 0), dtype=torch.float32)
 
         trajectory_log_prob_sum, trajectory_log_prob_count = (
             self.consume_local_rollout_log_probs()
@@ -501,9 +522,15 @@ class FlowRolloutController:
             stream_data.rollout_debug_tensors = self.collect_rollout_debug_tensors(
                 batch
             )
+        # When zero denoising steps ran (rollout_stop_step_index == -1), final_latents
+        # is the untouched initial noise at step 0, whose timestep is initial_timestep
+        # (matching sigmas == [sigma_0]), not the terminal denoised timestep 0.
+        recorded_final_timestep = (
+            self.initial_timestep if num_inference_steps == 0 else final_timestep
+        )
         self.record_trajectory_step(
             latents=final_latents,
-            timestep_value=final_timestep,
+            timestep_value=recorded_final_timestep,
             step_index=num_inference_steps,
         )
         if self.step_latents:

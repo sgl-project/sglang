@@ -732,6 +732,15 @@ class QwenImageEditPlusPipelineConfig(QwenImageEditPipelineConfig):
             batch, 0, text_seq_len, batch_size, negative=negative
         )
 
+        if rotary_emb is None:
+            return {
+                "txt_seq_lens": txt_seq_lens,
+                "freqs_cis": None,
+                "freqs_complex": None,
+                "img_shapes": img_shapes,
+                "encoder_hidden_states_mask": encoder_hidden_states_mask,
+            }
+
         freqs_cis, freqs_complex = QwenImageEditPlusPipelineConfig.get_freqs_cis(
             img_shapes, txt_seq_lens, rotary_emb, device, dtype
         )
@@ -808,6 +817,22 @@ class QwenImageLayeredPipelineConfig(QwenImageEditPipelineConfig):
             batch, 0, text_seq_len, batch_size, negative=negative
         )
 
+        # one tensor for both CFG branches, so the DiT's modulation cache hits
+        additional_t_cond = batch.extra.get("qwen_layered_t_cond")
+        if additional_t_cond is None:
+            additional_t_cond = torch.zeros(1, device=device, dtype=torch.long)
+            batch.extra["qwen_layered_t_cond"] = additional_t_cond
+
+        if rotary_emb is None:
+            return {
+                "txt_seq_lens": txt_seq_lens,
+                "img_shapes": img_shapes,
+                "freqs_cis": None,
+                "freqs_complex": None,
+                "additional_t_cond": additional_t_cond,
+                "encoder_hidden_states_mask": encoder_hidden_states_mask,
+            }
+
         freqs_cis, freqs_complex = QwenImageEditPlusPipelineConfig.get_freqs_cis(
             img_shapes, txt_seq_lens, rotary_emb, device, dtype
         )
@@ -829,11 +854,6 @@ class QwenImageLayeredPipelineConfig(QwenImageEditPipelineConfig):
             [noisy_img_complex, img_complex[noisy_img_seq_len:, :]], dim=0
         ).to(device=device)
 
-        # one tensor for both CFG branches, so the DiT's modulation cache hits
-        additional_t_cond = batch.extra.get("qwen_layered_t_cond")
-        if additional_t_cond is None:
-            additional_t_cond = torch.zeros(1, device=device, dtype=torch.long)
-            batch.extra["qwen_layered_t_cond"] = additional_t_cond
         cond_kwargs = {
             "txt_seq_lens": txt_seq_lens,
             "img_shapes": img_shapes,

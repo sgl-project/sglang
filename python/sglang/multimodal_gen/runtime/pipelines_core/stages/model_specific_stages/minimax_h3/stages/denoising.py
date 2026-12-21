@@ -515,6 +515,11 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
         self._minimax_h3_quality = "exact"
         self._minimax_h3_cache_mode: str | None = None
 
+    def supports_skip_dit_load(self, server_args: ServerArgs) -> bool:
+        del server_args
+        pipeline = self.pipeline() if self.pipeline else None
+        return pipeline is not None and pipeline.is_video_pipeline
+
     def component_uses(
         self, server_args: ServerArgs, stage_name: str | None = None
     ) -> list[ComponentUse]:
@@ -783,10 +788,11 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             device=device,
             pipeline_config=server_args.pipeline_config,
         )
-        self._maybe_enable_cache_dit_and_torch_compile(
-            len(sigmas_video) - 1,
-            batch,
-        )
+        if len(sigmas_video) > 1:
+            self._maybe_enable_cache_dit_and_torch_compile(
+                len(sigmas_video) - 1,
+                batch,
+            )
 
         _assemble_condition_rows(ctx)
 
@@ -823,151 +829,170 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             audio_noise_aug=audio_noise_aug,
             stochastic_sampling=self.stochastic_sampling,
         )
-        attn_metadata = _build_cube_attn_metadata(
-            server_args,
+        positive = MiniMaxH3DenoiseBranch(
             packed=packed,
-            num_steps=len(sigmas_video) - 1,
+            text_embeddings=emb["hidden_states"],
+            token_tags=tags,
+            video_query_indices=video_query_indices,
             device=device,
         )
-        transformer_backend = (server_args.component_attention_backends or {}).get(
-            "transformer", server_args.attention_backend
+        initial_video, initial_audio = _expand_initial_rows(ctx, positive)
+        pipeline = self.pipeline() if self.pipeline else None
+        dit_model = (
+            getattr(self.transformer, "model", self.transformer)
+            if self.transformer is not None
+            else None
         )
-        if current_platform.is_npu() and (
-            transformer_backend is None or transformer_backend.lower() == "fa"
-        ):
-            attn_metadata = AscendFAMetadataBuilder().build(
-                attention_backend_config=server_args.attention_backend_config,
-                ring_degree=server_args.ring_degree,
+        has_pdd_heads = (
+            dit_model is not None
+            and getattr(getattr(dit_model, "final_layer", None), "_pdd_heads", None)
+            is not None
+        ) or (pipeline is not None and getattr(pipeline, "pdd_heads", None) is not None)
+        if has_pdd_heads:
+            initial_video, initial_audio = _scale_pdd_initial_noise(
+                ctx, positive, initial_video, initial_audio
             )
-
-        placement_managed = self._component_residency_manager is not None
-        if placement_managed:
-            self._manage_dit_use_site(self.transformer, "transformer", batch)
-        try:
-            model = _resolve_denoise_model(
-                self.transformer,
-                device,
-                placement_managed=placement_managed,
-            )
-            build_vsa_h3_step_metadata = _maybe_prepare_vsa_h3_step_metadata(
-                model=model,
+        record_minimax_h3_rollout_env(
+            batch,
+            text_embeddings=emb["hidden_states"],
+            packed=packed,
+            token_tags=tags,
+            reference_visual_rows=ctx.cond_rows,
+            reference_audio_rows=ctx.audio_ref_rows,
+            imgvid_noise_aug=imgvid_noise_aug,
+            audio_noise_aug=audio_noise_aug,
+            pipeline_config=server_args.pipeline_config,
+        )
+        if len(sigmas_video) == 1:
+            video_rows, audio_rows = initial_video, initial_audio
+        else:
+            if self.transformer is None:
+                raise RuntimeError(
+                    "MiniMaxH3DenoisingStage has no transformer loaded (--skip-dit-load); "
+                    "cannot run denoising steps"
+                )
+            attn_metadata = _build_cube_attn_metadata(
+                server_args,
                 packed=packed,
-                is_ref2va=ctx.is_ref2va,
-                latent_shape=(ctx.latent_t, ctx.latent_h, ctx.latent_w),
-                server_args=server_args,
+                num_steps=len(sigmas_video) - 1,
                 device=device,
             )
-            if build_vsa_h3_step_metadata is None:
-                from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn_attention import (
-                    prepare_hybrid_attention_metadata,
+            transformer_backend = (server_args.component_attention_backends or {}).get(
+                "transformer", server_args.attention_backend
+            )
+            if current_platform.is_npu() and (
+                transformer_backend is None or transformer_backend.lower() == "fa"
+            ):
+                attn_metadata = AscendFAMetadataBuilder().build(
+                    attention_backend_config=server_args.attention_backend_config,
+                    ring_degree=server_args.ring_degree,
                 )
 
-                build_vsa_h3_step_metadata = prepare_hybrid_attention_metadata(
+            placement_managed = self._component_residency_manager is not None
+            if placement_managed:
+                self._manage_dit_use_site(self.transformer, "transformer", batch)
+            try:
+                model = _resolve_denoise_model(
+                    self.transformer,
+                    device,
+                    placement_managed=placement_managed,
+                )
+                build_vsa_h3_step_metadata = _maybe_prepare_vsa_h3_step_metadata(
                     model=model,
                     packed=packed,
+                    is_ref2va=ctx.is_ref2va,
                     latent_shape=(ctx.latent_t, ctx.latent_h, ctx.latent_w),
                     server_args=server_args,
                     device=device,
                 )
-            positive = MiniMaxH3DenoiseBranch(
-                packed=packed,
-                text_embeddings=emb["hidden_states"],
-                token_tags=tags,
-                video_query_indices=video_query_indices,
-                device=device,
-            )
-            _precompute_refined_prompt_embeds(
-                model,
-                positive,
-                device=device,
-                shared_conditioning=emb,
-            )
-            _precompute_rope_cache(
-                model,
-                positive,
-                device=device,
-            )
-            initial_video, initial_audio = _expand_initial_rows(ctx, positive)
-            if model.final_layer._pdd_heads is not None:
-                initial_video, initial_audio = _scale_pdd_initial_noise(
-                    ctx, positive, initial_video, initial_audio
-                )
-            record_minimax_h3_rollout_env(
-                batch,
-                text_embeddings=emb["hidden_states"],
-                packed=packed,
-                token_tags=tags,
-                reference_visual_rows=ctx.cond_rows,
-                reference_audio_rows=ctx.audio_ref_rows,
-                imgvid_noise_aug=imgvid_noise_aug,
-                audio_noise_aug=audio_noise_aug,
-                pipeline_config=server_args.pipeline_config,
-            )
-            renoise_generator = None
-            if self.stochastic_sampling:
-                # The plan carries this output's own seed after output expansion
-                # (42 is latent preparation's default). A device generator keeps
-                # the stream independent of the CPU generators seeded with the
-                # same value for the initial and condition noise.
-                seed = 42 if ctx.plan.seed is None else int(ctx.plan.seed)
-                renoise_generator = torch.Generator(device=device).manual_seed(seed)
-            with (
-                maybe_nvtx_range("denoising_loop", self.current_use_nvtx),
-                self.progress_bar(
-                    total=len(sigmas_video) - 1,
-                    batch=batch,
-                    desc="minimax_h3 denoise",
-                ) as progress_bar,
-            ):
+                if build_vsa_h3_step_metadata is None:
+                    from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn_attention import (
+                        prepare_hybrid_attention_metadata,
+                    )
 
-                def on_step(_step, _video_rows, _audio_rows):
-                    self.check_cancelled(batch)
-                    progress_bar.update()
-                    if not batch.is_warmup:
-                        self.step_profile()
-
-                video_rows, audio_rows = minimax_h3_denoise_loop(
-                    model=model,
-                    model_forward=partial(
-                        self._forward_dit,
-                        batch=batch,
-                        attn_metadata=attn_metadata,
-                        build_vsa_h3_step_metadata=build_vsa_h3_step_metadata,
-                    ),
-                    positive=positive,
-                    initial_video_rows=initial_video,
-                    initial_audio_rows=initial_audio,
-                    keyframe_cond_rows=ctx.cond_rows,
-                    audio_ref_rows=ctx.audio_ref_rows,
-                    sigmas_video=sigmas_video,
-                    sigmas_audio=sigmas_audio,
+                    build_vsa_h3_step_metadata = prepare_hybrid_attention_metadata(
+                        model=model,
+                        packed=packed,
+                        latent_shape=(ctx.latent_t, ctx.latent_h, ctx.latent_w),
+                        server_args=server_args,
+                        device=device,
+                    )
+                _precompute_refined_prompt_embeds(
+                    model,
+                    positive,
                     device=device,
-                    imgvid_cond_noise_aug_for_inference=float(imgvid_noise_aug),
-                    audio_cond_noise_aug_for_inference=float(audio_noise_aug),
-                    attn_metadata=attn_metadata,
-                    on_step=on_step,
-                    step_profiler=partial(
-                        self._profile_denoising_step,
+                    shared_conditioning=emb,
+                )
+                _precompute_rope_cache(
+                    model,
+                    positive,
+                    device=device,
+                )
+                renoise_generator = None
+                if self.stochastic_sampling:
+                    # The plan carries this output's own seed after output expansion
+                    # (42 is latent preparation's default). A device generator keeps
+                    # the stream independent of the CPU generators seeded with the
+                    # same value for the initial and condition noise.
+                    seed = 42 if ctx.plan.seed is None else int(ctx.plan.seed)
+                    renoise_generator = torch.Generator(device=device).manual_seed(seed)
+                with (
+                    maybe_nvtx_range("denoising_loop", self.current_use_nvtx),
+                    self.progress_bar(
+                        total=len(sigmas_video) - 1,
                         batch=batch,
-                    ),
-                    renoise_generator=renoise_generator,
-                    **minimax_h3_rollout_step_kwargs(
-                        batch,
+                        desc="minimax_h3 denoise",
+                    ) as progress_bar,
+                ):
+
+                    def on_step(_step, _video_rows, _audio_rows):
+                        self.check_cancelled(batch)
+                        progress_bar.update()
+                        if not batch.is_warmup:
+                            self.step_profile()
+
+                    video_rows, audio_rows = minimax_h3_denoise_loop(
+                        model=model,
+                        model_forward=partial(
+                            self._forward_dit,
+                            batch=batch,
+                            attn_metadata=attn_metadata,
+                            build_vsa_h3_step_metadata=build_vsa_h3_step_metadata,
+                        ),
+                        positive=positive,
+                        initial_video_rows=initial_video,
+                        initial_audio_rows=initial_audio,
+                        keyframe_cond_rows=ctx.cond_rows,
+                        audio_ref_rows=ctx.audio_ref_rows,
                         sigmas_video=sigmas_video,
                         sigmas_audio=sigmas_audio,
                         device=device,
-                    ),
-                )
-                finalize_minimax_h3_rollout(
-                    batch,
-                    video_rows=video_rows,
-                    audio_rows=audio_rows,
-                    positive=positive,
-                    num_inference_steps=len(sigmas_video) - 1,
-                    pipeline_config=server_args.pipeline_config,
-                )
-        finally:
-            self._finish_active_component_use()
+                        imgvid_cond_noise_aug_for_inference=float(imgvid_noise_aug),
+                        audio_cond_noise_aug_for_inference=float(audio_noise_aug),
+                        attn_metadata=attn_metadata,
+                        on_step=on_step,
+                        step_profiler=partial(
+                            self._profile_denoising_step,
+                            batch=batch,
+                        ),
+                        renoise_generator=renoise_generator,
+                        **minimax_h3_rollout_step_kwargs(
+                            batch,
+                            sigmas_video=sigmas_video,
+                            sigmas_audio=sigmas_audio,
+                            device=device,
+                        ),
+                    )
+            finally:
+                self._finish_active_component_use()
+        finalize_minimax_h3_rollout(
+            batch,
+            video_rows=video_rows,
+            audio_rows=audio_rows,
+            positive=positive,
+            num_inference_steps=len(sigmas_video) - 1,
+            pipeline_config=server_args.pipeline_config,
+        )
         _publish_full_loop_outputs(
             ctx,
             batch=batch,
@@ -995,6 +1020,11 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             minimax_h3_unpatchify_video_tokens,
         )
 
+        if self.transformer is None:
+            raise RuntimeError(
+                "MiniMaxH3DenoisingStage has no transformer loaded (--skip-dit-load); "
+                "cannot run image denoising"
+            )
         self._maybe_enable_cache_dit_and_torch_compile(len(batch.sigmas) - 1, batch)
         state = batch.extra[MINIMAX_H3_DENOISE_STATE_EXTRA_KEY]
         latent_h, latent_w = state["latent_h"], state["latent_w"]

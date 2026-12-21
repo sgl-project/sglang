@@ -159,6 +159,8 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
 
     def _apply_release_lora_adapter(self) -> None:
         """Load a release's bundled LoRA adapter as the startup adapter."""
+        if self.server_args.skip_dit_load:
+            return
         adapter = self.release_metadata.lora_adapter
         if adapter is None:
             return

@@ -1296,6 +1296,414 @@ class TestRolloutPreQueueHook(unittest.IsolatedAsyncioTestCase):
             await self._generate(_fail), ["prepare", "forward", "cleanup", "failed"]
         )
 
+    async def test_stop_before_first_step_validation(self):
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+            RolloutRequest,
+        )
+
+        server_args = types.SimpleNamespace(
+            pipeline_config=types.SimpleNamespace(
+                sampling_params_cls=SamplingParams,
+            ),
+            model_path="dummy",
+        )
+        with (
+            patch.object(
+                rollout_api, "get_global_server_args", return_value=server_args
+            ),
+            patch.object(
+                rollout_api,
+                "build_sampling_params",
+                side_effect=lambda _rid, **kw: SamplingParams(**kw),
+            ),
+        ):
+            with self.assertRaises(rollout_api.HTTPException) as raised:
+                await rollout_api.rollout_generate(
+                    RolloutRequest(
+                        prompt="x",
+                        rollout=False,
+                        rollout_return_generated_output=False,
+                        rollout_stop_step_index=-1,
+                    )
+                )
+            self.assertEqual(raised.exception.status_code, 400)
+
+            with self.assertRaises(rollout_api.HTTPException) as raised:
+                await rollout_api.rollout_generate(
+                    RolloutRequest(
+                        prompt="x",
+                        rollout=True,
+                        rollout_return_generated_output=True,
+                        rollout_stop_step_index=-1,
+                    )
+                )
+            self.assertEqual(raised.exception.status_code, 400)
+
+
+class TestSkipDitLoad(unittest.TestCase):
+    def test_skip_dit_load_request_admission(self):
+        from sglang.multimodal_gen.configs.sample.sampling_params import (
+            SamplingParams,
+        )
+        from sglang.multimodal_gen.runtime.managers.gpu_worker import (
+            _skip_dit_load_error,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+        from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+            SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+        )
+
+        valid = Req(
+            sampling_params=SamplingParams(
+                prompt="x",
+                rollout=True,
+                rollout_stop_step_index=-1,
+                rollout_return_generated_output=False,
+            )
+        )
+        self.assertIsNone(_skip_dit_load_error([valid], skip_dit_load=True))
+        for bad_kwargs in (
+            dict(
+                rollout=False,
+                rollout_return_generated_output=True,
+            ),
+            dict(
+                rollout=True,
+                rollout_stop_step_index=0,
+                rollout_return_generated_output=False,
+            ),
+            dict(
+                rollout=True,
+                rollout_stop_step_index=None,
+                rollout_return_generated_output=False,
+            ),
+            dict(
+                rollout=True,
+                rollout_stop_step_index=0,
+                rollout_return_generated_output=True,
+            ),
+        ):
+            bad = Req(sampling_params=SamplingParams(prompt="x", **bad_kwargs))
+            self.assertEqual(
+                _skip_dit_load_error([bad], skip_dit_load=True),
+                SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+            )
+            self.assertIsNone(_skip_dit_load_error([bad], skip_dit_load=False))
+
+        exc = rollout_api._engine_error(SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR)
+        self.assertEqual(exc.status_code, 400)
+
+    def test_skip_dit_load_warmup_and_weight_update_guards(self):
+        from sglang.multimodal_gen.runtime.post_training.gpu_worker_post_training_mixin import (
+            GPUWorkerPostTrainingMixin,
+        )
+        from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+        args = ServerArgs(model_path="dummy", skip_dit_load=True)
+        self.assertEqual(args.warmup_mode, "off")
+        with self.assertRaises(ValueError):
+            ServerArgs(model_path="dummy", skip_dit_load=True, warmup_mode="server")
+        with self.assertRaises(ValueError):
+            ServerArgs(
+                model_path="dummy",
+                skip_dit_load=True,
+                lora_path="/tmp/adapter.safetensors",
+            )
+        with self.assertRaises(ValueError):
+            ServerArgs(
+                model_path="dummy",
+                skip_dit_load=True,
+                lora_target_modules=["to_q"],
+            )
+
+        class _DummyWorker(GPUWorkerPostTrainingMixin):
+            def __init__(self):
+                self.pipeline = object()
+                self.server_args = types.SimpleNamespace(skip_dit_load=True)
+
+        worker = _DummyWorker()
+        for fn in (
+            lambda: worker.update_weights_from_disk("dummy"),
+            lambda: worker.update_weights_from_tensor(types.SimpleNamespace()),
+            lambda: worker.update_weights_from_distributed(types.SimpleNamespace()),
+            lambda: worker.update_weights_from_tensor_checker(types.SimpleNamespace()),
+        ):
+            ok, msg = fn()
+            self.assertFalse(ok)
+            self.assertIn("--skip-dit-load", msg)
+
+    def test_composed_pipeline_skip_dit_load_filters_denoisers(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+            WanT2V480PConfig,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+            ComposedPipelineBase,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages import (
+            DecodingStage,
+            DenoisingStage,
+        )
+        from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+        class _DummyPipeline(ComposedPipelineBase):
+            pipeline_name = "DummyPipeline"
+            _required_config_modules = [
+                "tokenizer",
+                "text_encoder",
+                "vae",
+                "scheduler",
+                "transformer",
+                "transformer_2",
+            ]
+
+            def load_modules(self, server_args, loaded_modules=None):
+                return {name: object() for name in self.required_config_modules}
+
+            def create_pipeline_stages(self, server_args):
+                self.add_stage(
+                    DenoisingStage(
+                        transformer=self.get_module("transformer"),
+                        scheduler=self.get_module("scheduler"),
+                    )
+                )
+                self.add_stage(DecodingStage(vae=self.get_module("vae")))
+
+        args = ServerArgs(
+            model_path="dummy",
+            skip_dit_load=True,
+            pipeline_config=WanT2V480PConfig(),
+        )
+        with patch(
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.base.get_global_server_args",
+            return_value=args,
+        ):
+            pipeline = _DummyPipeline("dummy", args, executor=object())
+        self.assertEqual(
+            pipeline.required_config_modules,
+            ["tokenizer", "text_encoder", "vae", "scheduler"],
+        )
+        self.assertNotIn("transformer", pipeline.modules)
+        self.assertNotIn("transformer_2", pipeline.modules)
+        self.assertIsNone(pipeline.get_module("transformer"))
+
+    def test_skip_dit_load_rejects_unsupported_pipelines_at_startup(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+        from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+            MiniMaxH3PipelineConfig,
+        )
+        from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+            WanT2V480PConfig,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+            ComposedPipelineBase,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages import (
+            DecodingStage,
+            DenoisingStage,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
+            MiniMaxH3DenoisingStage,
+        )
+        from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+        class _CustomDenoisingStage(DenoisingStage):
+            pass
+
+        class _NoSkipDecodeStage(DecodingStage):
+            skip_decode_supported = False
+
+        def _make_pipeline(stage_factory, *, is_video=False, pipeline_config=None):
+            class _P(ComposedPipelineBase):
+                pipeline_name = "TestPipeline"
+                is_video_pipeline = is_video
+                _required_config_modules = ["vae", "scheduler", "transformer"]
+
+                def load_modules(self, server_args, loaded_modules=None):
+                    return {name: object() for name in self.required_config_modules}
+
+                def create_pipeline_stages(self, server_args):
+                    stage_factory(self)
+
+            args = ServerArgs(
+                model_path="dummy",
+                skip_dit_load=True,
+                pipeline_config=pipeline_config or WanT2V480PConfig(),
+            )
+            with patch(
+                "sglang.multimodal_gen.runtime.pipelines_core.stages.base.get_global_server_args",
+                return_value=args,
+            ):
+                return _P("dummy", args, executor=object())
+
+        # Unregistered pipeline_config (no denoising_env_args)
+        unregistered_cfg = PipelineConfig()
+        unregistered_cfg.dit_config.arch_config.num_attention_heads = 1
+        with self.assertRaisesRegex(ValueError, "does not support --skip-dit-load"):
+            _make_pipeline(
+                lambda p: (
+                    p.add_stage(DenoisingStage(transformer=None, scheduler=object())),
+                    p.add_stage(DecodingStage(vae=object())),
+                ),
+                pipeline_config=unregistered_cfg,
+            )
+
+        # Custom DenoisingStage subclass that has not opted in
+        with self.assertRaisesRegex(ValueError, "does not support --skip-dit-load"):
+            _make_pipeline(
+                lambda p: (
+                    p.add_stage(
+                        _CustomDenoisingStage(transformer=None, scheduler=object())
+                    ),
+                    p.add_stage(DecodingStage(vae=object())),
+                )
+            )
+
+        # Decoding stage that does not support skipping decode
+        with self.assertRaisesRegex(ValueError, "cannot skip VAE decode"):
+            _make_pipeline(
+                lambda p: (
+                    p.add_stage(DenoisingStage(transformer=None, scheduler=object())),
+                    p.add_stage(_NoSkipDecodeStage(vae=object())),
+                )
+            )
+
+        # MiniMax H3 image pipeline (is_video_pipeline=False) rejected, video accepted
+        with self.assertRaisesRegex(ValueError, "does not support --skip-dit-load"):
+            _make_pipeline(
+                lambda p: (
+                    p.add_stage(MiniMaxH3DenoisingStage(transformer=None, pipeline=p)),
+                    p.add_stage(DecodingStage(vae=object())),
+                ),
+                is_video=False,
+                pipeline_config=MiniMaxH3PipelineConfig(),
+            )
+        video_p = _make_pipeline(
+            lambda p: (
+                p.add_stage(MiniMaxH3DenoisingStage(transformer=None, pipeline=p)),
+                p.add_stage(DecodingStage(vae=object())),
+            ),
+            is_video=True,
+            pipeline_config=MiniMaxH3PipelineConfig(),
+        )
+        self.assertIsNotNone(video_p)
+
+    def test_init_skipped_component_configs_preserves_class_name_and_fails_fast(self):
+        from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+            MiniMaxH3PipelineConfig,
+        )
+        from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+        from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
+            ComposedPipelineBase,
+        )
+        from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+        class _CfgPipeline(ComposedPipelineBase):
+            pipeline_name = "CfgPipeline"
+            _required_config_modules = ["vae"]
+            _unfiltered_required_config_modules = ("vae", "transformer")
+
+            def __init__(self, role=RoleType.MONOLITHIC):
+                self._disagg_role = role
+                self._required_config_modules = ["vae"]
+                self._unfiltered_required_config_modules = ("vae", "transformer")
+                self._extra_config_module_map = {}
+                self._external_component_paths = {}
+                self.model_path = "/tmp/dummy_model"
+
+            def load_modules(self, server_args, loaded_modules=None):
+                return {}
+
+            def create_pipeline_stages(self, server_args):
+                return
+
+        # 1. Preserves _class_name for MiniMaxH3DiTConfig.update_model_arch
+        cfg = MiniMaxH3PipelineConfig()
+        args = ServerArgs(model_path="dummy", skip_dit_load=True, pipeline_config=cfg)
+        pruned_hf_cfg = {
+            "_class_name": "MiniMaxH3PrunedTransformer3DModel",
+            "_diffusers_version": "0.33.0",
+            "time_embed_dim": 640,
+            "adaln_rank": 128,
+            "time_table_size": 1001,
+            "audio_enabled": True,
+        }
+        p = _CfgPipeline()
+        with patch(
+            "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.get_diffusers_component_config",
+            return_value=dict(pruned_hf_cfg),
+        ):
+            p._init_skipped_component_configs(
+                {"vae": ["diffusers", "VAE"], "transformer": ["diffusers", "DiT"]},
+                args,
+            )
+        self.assertEqual(cfg.dit_config.arch_config.adaln_affine_input_dim, 640)
+        self.assertEqual(cfg.dit_config.arch_config.time_embed_dim, 128)
+        self.assertEqual(cfg.dit_config.arch_config.adaln_curve_grid, 1001)
+
+        # 2. Fails fast when reading skipped denoiser config fails under skip_dit_load
+        with (
+            patch(
+                "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.get_diffusers_component_config",
+                side_effect=FileNotFoundError("missing config.json"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "skip_dit_load=True"),
+        ):
+            p._init_skipped_component_configs(
+                {"vae": ["diffusers", "VAE"], "transformer": ["diffusers", "DiT"]},
+                args,
+            )
+
+        # 3. Does not touch transformer config in disagg mode when skip_dit_load=False
+        disagg_args = ServerArgs(
+            model_path="dummy",
+            skip_dit_load=False,
+            pipeline_config=MiniMaxH3PipelineConfig(),
+        )
+        p_disagg = _CfgPipeline(role=RoleType.ENCODER)
+        with patch(
+            "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.get_diffusers_component_config",
+            side_effect=AssertionError("should not read transformer config in disagg"),
+        ):
+            p_disagg._init_skipped_component_configs(
+                {"vae": ["diffusers", "VAE"], "transformer": ["diffusers", "DiT"]},
+                disagg_args,
+            )
+
+    def test_filter_transformer_kwargs_without_transformer_uses_registered_env_args(
+        self,
+    ):
+        from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+        from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+            WanT2V480PConfig,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages import DenoisingStage
+        from sglang.multimodal_gen.runtime.server_args import ServerArgs
+
+        args = ServerArgs(
+            model_path="dummy",
+            skip_dit_load=True,
+            pipeline_config=WanT2V480PConfig(),
+        )
+        with patch(
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.base.get_global_server_args",
+            return_value=args,
+        ):
+            stage = DenoisingStage(transformer=None, scheduler=object())
+        filtered = stage._filter_transformer_kwargs(
+            {
+                "encoder_hidden_states": "keep",
+                "encoder_attention_mask": "drop",
+                "guidance": "drop",
+            },
+            WanT2V480PConfig(),
+        )
+        self.assertEqual(filtered, {"encoder_hidden_states": "keep"})
+        with self.assertRaisesRegex(RuntimeError, "no registered denoising_env_args"):
+            stage._filter_transformer_kwargs(
+                {"encoder_hidden_states": "x"}, PipelineConfig()
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

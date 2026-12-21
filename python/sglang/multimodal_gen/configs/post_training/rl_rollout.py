@@ -51,6 +51,7 @@ class RLRolloutArgs:
     rollout_log_prob_no_const: bool = False
     rollout_debug_mode: bool = False
     rollout_return_generated_output: bool = True
+    rollout_stop_step_index: int | None = None
 
     def validate(self) -> None:
         _validate_sde_kernel_values(
@@ -65,6 +66,20 @@ class RLRolloutArgs:
                 "rollout_return_generated_output=False requires rollout=True; "
                 "it is a /rollout/generate option"
             )
+        if self.rollout_stop_step_index is not None:
+            if not self.rollout:
+                raise ValueError(
+                    "rollout_stop_step_index requires rollout=True; "
+                    "it is a /rollout/generate option"
+                )
+            if (
+                self.rollout_stop_step_index == -1
+                and self.rollout_return_generated_output
+            ):
+                raise ValueError(
+                    "rollout_stop_step_index=-1 skips all denoising steps and "
+                    "requires rollout_return_generated_output=False"
+                )
 
     def _validate_extra_streams(self) -> None:
         extra_streams = self.rollout_extra_streams
@@ -130,6 +145,7 @@ class RLRolloutArgs:
             rollout_log_prob_no_const=params.rollout_log_prob_no_const,
             rollout_debug_mode=params.rollout_debug_mode,
             rollout_return_generated_output=params.rollout_return_generated_output,
+            rollout_stop_step_index=params.rollout_stop_step_index,
         ).validate()
 
     @staticmethod

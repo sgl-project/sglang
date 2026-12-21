@@ -103,6 +103,9 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutTrajectoryData,
     concat_rollout_trajectory_data,
 )
+from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+    SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+)
 from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache
 from sglang.multimodal_gen.runtime.realtime.video import (
     RAW_RGB_CONTENT_TYPE,
@@ -277,6 +280,20 @@ def _skip_decode_error(
     if isinstance(last_stage, DecodingStage) and last_stage.skip_decode_supported:
         return None
     return SKIP_DECODE_UNSUPPORTED_ERROR
+
+
+def _skip_dit_load_error(batch: list[Req], *, skip_dit_load: bool) -> str | None:
+    """Reject requests that need a DiT when the server skipped loading DiT weights."""
+    if not skip_dit_load:
+        return None
+    for req in batch:
+        if (
+            not req.rollout
+            or req.rollout_stop_step_index != -1
+            or req.rollout_return_generated_output
+        ):
+            return SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR
+    return None
 
 
 def _releases_cache_after(output_batch: OutputBatch, req: Req) -> bool:
@@ -627,6 +644,11 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 retrieve via take_deferred_finalize() and run off the event loop.
         """
         assert self.pipeline is not None
+        skip_dit_error = _skip_dit_load_error(
+            batch, skip_dit_load=self.server_args.skip_dit_load
+        )
+        if skip_dit_error is not None:
+            return OutputBatch(error=skip_dit_error)
         skip_decode_error = _skip_decode_error(
             self.pipeline.stages, batch, disagg_mode=self.server_args.disagg_mode
         )
@@ -677,6 +699,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     def execute_forward_sequentially(self, batch: list[Req]) -> Iterator[OutputBatch]:
         """Yield grouped results after each request finishes its terminal stage."""
         assert self.pipeline is not None
+        skip_dit_error = _skip_dit_load_error(
+            batch, skip_dit_load=self.server_args.skip_dit_load
+        )
+        if skip_dit_error is not None:
+            for _ in batch:
+                yield OutputBatch(error=skip_dit_error)
+            return
         skip_decode_error = _skip_decode_error(
             self.pipeline.stages, batch, disagg_mode=self.server_args.disagg_mode
         )

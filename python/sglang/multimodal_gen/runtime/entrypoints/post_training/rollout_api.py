@@ -47,6 +47,9 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutStreamData,
     map_per_sample_tensors,
 )
+from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+    SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR,
+)
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -530,7 +533,12 @@ def _build_response(
 
 
 def _engine_error(error: str) -> HTTPException:
-    status_code = 400 if error == SKIP_DECODE_UNSUPPORTED_ERROR else 500
+    status_code = (
+        400
+        if error
+        in (SKIP_DECODE_UNSUPPORTED_ERROR, SKIP_DIT_LOAD_UNSUPPORTED_REQUEST_ERROR)
+        else 500
+    )
     return HTTPException(status_code=status_code, detail=error)
 
 

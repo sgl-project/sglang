@@ -46,6 +46,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     FluxPipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipelineConfig
+from sglang.multimodal_gen.configs.post_training.denoising_env import (
+    denoising_env_args_of,
+)
 from sglang.multimodal_gen.configs.post_training.rl_rollout import PRIMARY_STREAM
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     quality_allows,
@@ -1226,7 +1229,6 @@ class DenoisingStage(PipelineStage):
         """
         batch = server_args.pipeline_config.expand_conditioning_to_sample_batch(batch)
 
-        assert self.transformer is not None
         pipeline = self.pipeline() if self.pipeline else None
         scheduler = batch.scheduler
         assert scheduler is not None
@@ -1259,22 +1261,34 @@ class DenoisingStage(PipelineStage):
         )
         num_warmup_steps = len(timesteps) - num_inference_steps * scheduler.order
 
-        if uses_boundary_transformer_2:
-            assert boundary_timestep is not None, "boundary_timestep must be provided"
-            num_high_noise_steps = (timesteps >= boundary_timestep).sum().item()
-            num_low_noise_steps = num_inference_steps - num_high_noise_steps
-            cache_dit_num_inference_steps = (num_high_noise_steps, num_low_noise_steps)
-        else:
-            cache_dit_num_inference_steps = num_inference_steps
+        if num_inference_steps > 0:
+            if self.transformer is None and server_args.skip_dit_load:
+                raise RuntimeError(
+                    "DenoisingStage has no transformer loaded (--skip-dit-load); "
+                    "cannot run denoising steps"
+                )
+            assert self.transformer is not None
+            if uses_boundary_transformer_2:
+                assert boundary_timestep is not None, (
+                    "boundary_timestep must be provided"
+                )
+                num_high_noise_steps = (timesteps >= boundary_timestep).sum().item()
+                num_low_noise_steps = num_inference_steps - num_high_noise_steps
+                cache_dit_num_inference_steps = (
+                    num_high_noise_steps,
+                    num_low_noise_steps,
+                )
+            else:
+                cache_dit_num_inference_steps = num_inference_steps
 
-        freshly_loaded = load_transformer_if_needed(self, server_args)
+            freshly_loaded = load_transformer_if_needed(self, server_args)
 
-        self._maybe_enable_cache_dit_and_torch_compile(
-            cache_dit_num_inference_steps, batch
-        )
+            self._maybe_enable_cache_dit_and_torch_compile(
+                cache_dit_num_inference_steps, batch
+            )
 
-        if freshly_loaded:
-            register_loaded_transformer(self, server_args, pipeline)
+            if freshly_loaded:
+                register_loaded_transformer(self, server_args, pipeline)
 
         # Prepare extra step kwargs for scheduler
         extra_step_kwargs = self.prepare_extra_func_kwargs(
@@ -1367,8 +1381,7 @@ class DenoisingStage(PipelineStage):
             latents.device,
         )
 
-        image_kwargs = self.prepare_extra_func_kwargs(
-            getattr(self.transformer, "forward", self.transformer),
+        image_kwargs = self._filter_transformer_kwargs(
             {
                 # Pass None (not []) so T2V paths whose transformer has no
                 # image_embedder skip the branch; diffusers guards on
@@ -1376,10 +1389,10 @@ class DenoisingStage(PipelineStage):
                 # TODO: make sure on-device
                 "encoder_hidden_states_image": image_embeds if image_embeds else None,
             },
+            server_args.pipeline_config,
         )
 
-        pos_cond_kwargs = self.prepare_extra_func_kwargs(
-            getattr(self.transformer, "forward", self.transformer),
+        pos_cond_kwargs = self._filter_transformer_kwargs(
             {
                 "encoder_hidden_states_2": batch.clip_embedding_pos,
                 "encoder_attention_mask": batch.prompt_attention_mask,
@@ -1400,11 +1413,11 @@ class DenoisingStage(PipelineStage):
                     batch
                 )
             ),
+            server_args.pipeline_config,
         )
 
         if batch.do_classifier_free_guidance:
-            neg_cond_kwargs = self.prepare_extra_func_kwargs(
-                getattr(self.transformer, "forward", self.transformer),
+            neg_cond_kwargs = self._filter_transformer_kwargs(
                 {
                     "encoder_hidden_states_2": batch.clip_embedding_neg,
                     "encoder_attention_mask": batch.negative_attention_mask,
@@ -1425,6 +1438,7 @@ class DenoisingStage(PipelineStage):
                         batch
                     )
                 ),
+                server_args.pipeline_config,
             )
         else:
             neg_cond_kwargs = {}
@@ -2045,6 +2059,38 @@ class DenoisingStage(PipelineStage):
         with rollout_scope(batch), self._offload_for_torch_compile_warmup(batch):
             return self._denoise(batch, server_args)
 
+    def supports_skip_dit_load(self, server_args: ServerArgs) -> bool:
+        """Whether this denoising stage can run 0-step rollouts without a DiT.
+
+        Fail-closed for subclasses: a custom denoising stage must opt in once
+        its 0-step / transformer=None path is wired and tested.
+        """
+        return (
+            type(self) is DenoisingStage
+            and denoising_env_args_of(server_args.pipeline_config) is not None
+        )
+
+    def _filter_transformer_kwargs(
+        self,
+        kwargs: dict[str, Any],
+        pipeline_config: Any | None = None,
+    ) -> dict[str, Any]:
+        if self.transformer is None:
+            env_args = (
+                denoising_env_args_of(pipeline_config)
+                if pipeline_config is not None
+                else None
+            )
+            if env_args is None:
+                raise RuntimeError(
+                    "DenoisingStage has no transformer loaded (--skip-dit-load) and "
+                    f"{type(pipeline_config).__name__} has no registered denoising_env_args"
+                )
+            return {k: v for k, v in kwargs.items() if k in env_args}
+        return self.prepare_extra_func_kwargs(
+            getattr(self.transformer, "forward", self.transformer), kwargs
+        )
+
     @torch.no_grad()
     def _denoise(
         self,
@@ -2055,9 +2101,8 @@ class DenoisingStage(PipelineStage):
         Run the denoising loop.
         """
         ctx = self._prepare_denoising_loop(batch, server_args)
-        forward = getattr(self.transformer, "forward", self.transformer)
-        guidance_kwargs = self.prepare_extra_func_kwargs(
-            forward, {"guidance": ctx.guidance}
+        guidance_kwargs = self._filter_transformer_kwargs(
+            {"guidance": ctx.guidance}, server_args.pipeline_config
         )
         # The kwargs CFGPolicy.build gives each branch; a negative cond built without
         # CFG runs no branch but still goes into the env.
