@@ -522,12 +522,11 @@ def _front2k_state(experts, state):
     if not envs.SGLANG_OPT_USE_INKLING2_MOE_FRONT2K.get():
         return None
     try:
-        from sglang.kernels.ops.moe.inkling2_front2k import (
-            BLOCK_M,
+        from sglang.kernels.ops.moe.inkling2_aiter_front import (
             MAX_LOCAL_EXPERTS,
-            MAX_TOKENS,
             QUANT_CHUNK,
         )
+        from sglang.kernels.ops.moe.inkling2_front2k import BLOCK_M, MAX_TOKENS
     except ImportError as err:
         logger.warning(
             "SGLANG_OPT_USE_INKLING2_MOE_FRONT2K is on, but inkling2_front2k does not import (%r)",
