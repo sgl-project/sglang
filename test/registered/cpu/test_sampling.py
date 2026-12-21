@@ -52,5 +52,22 @@ def test_murmur_hash32_cpu_shape_and_dtype(positions_dtype):
     assert actual.shape == (3, 128)
 
 
+@pytest.mark.parametrize("rows", [1, 2, 7])
+@pytest.mark.parametrize("vocab", [65536, 248320, 248321])
+@pytest.mark.parametrize("case", ["random", "ties", "nan"])
+def test_argmax_cpu_matches_torch(rows, vocab, case):
+    from sglang.kernels.ops.sampling import argmax
+
+    torch.manual_seed(0)
+    logits = torch.randn(rows, vocab)
+    if case == "ties":
+        logits[:, ::997] = logits.max() + 1
+    elif case == "nan":
+        logits[0, vocab // 3] = float("nan")
+        logits[0, vocab - 5] = float("nan")
+
+    assert torch.equal(argmax(logits), torch.argmax(logits, dim=-1))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
