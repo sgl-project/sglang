@@ -536,25 +536,33 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertTrue(fully_checked)
         self.assertIsNone(reason)
 
-    def test_mooncake_mha_draft_kv_ring_needs_the_same_attn_tp(self):
-        # A ring row is this rank's heads: a smaller decode attention TP is
-        # refused; a larger one takes a head slice when the heads split.
-        for paged, dst_tp, ring_heads, dst_items, gathers, reason in (
-            (True, 2, 1, [256, 256], True, None),
-            (True, 1, 1, [256, 256], True, "same attention TP size"),
-            (True, 4, 1, [256, 256], True, None),
-            (True, 4, 1, [512, 512], True, "do not split"),
-            (True, 4, 0, [256, 256], True, "does not publish"),
+    def test_mooncake_draft_ring_peer_layout(self):
+        # A full replica can cross TP sizes without a gather. A shard still
+        # needs a matching rank or the TP-up gather.
+        for paged, dst_tp, ring_heads, dst_items, gathers, whole, reason in (
+            (True, 1, 1, [256, 256], False, True, None),
+            (True, 4, 1, [256, 256], False, True, None),
+            (True, 4, 1, [128, 128], False, True, "same attention TP size"),
+            (True, 1, 1, [256], False, True, "same attention TP size"),
+            (True, 2, 1, [256, 256], True, False, None),
+            (True, 1, 1, [256, 256], True, False, "same attention TP size"),
+            (True, 4, 1, [256, 256], True, False, None),
+            (True, 4, 1, [512, 512], True, False, "do not split"),
+            (True, 4, 0, [256, 256], True, False, "does not publish"),
             # Without the GPU gather (no CUDA, PP, CP-TP group sharing).
-            (True, 4, 1, [256, 256], False, "same attention TP size"),
+            (True, 4, 1, [256, 256], False, False, "same attention TP size"),
             # The gather needs paired entries of one width.
-            (True, 4, 1, [128, 256], True, "same attention TP size"),
-            (True, 4, 1, [128], True, "same attention TP size"),
+            (True, 4, 1, [128, 256], True, False, "same attention TP size"),
+            (True, 4, 1, [128], True, False, "same attention TP size"),
             # An unpaged ring holds replicated rows; it is never head-sliced.
-            (False, 4, 0, [256, 256], True, None),
+            (False, 4, 0, [256, 256], True, False, None),
         ):
             with self.subTest(
-                paged=paged, dst_tp=dst_tp, dst_items=dst_items, gathers=gathers
+                paged=paged,
+                dst_tp=dst_tp,
+                dst_items=dst_items,
+                gathers=gathers,
+                whole=whole,
             ):
                 manager = object.__new__(MooncakeKVManager)
                 manager.kv_args = SimpleNamespace(
@@ -567,6 +575,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     kv_item_lens=[],
                     draft_kv_ring_paged=paged,
                     draft_kv_ring_head_num=ring_heads,
+                    draft_kv_ring_whole_heads=whole,
                 )
                 manager.is_mla_backend = False
                 manager.is_hybrid_mla_backend = False
@@ -2112,11 +2121,16 @@ class TestQwen4StateWire(unittest.TestCase):
             dst_state_dim_per_tensor=[[], [], [], []],
             dst_state_layer_ids=[[], [], [], []],
         )
-        for engine_rank, expected in ((0, state_types), (1, [])):
+        for engine_rank, paged in ((0, False), (1, False), (0, True), (1, True)):
+            expected = state_types if engine_rank == 0 else []
             manager = self._qsa_compressed_manager(src_item_len=576)
+            manager.aux_writer_tp = (manager.attn_tp_size, engine_rank)
+            decode_info.dst_tp_rank = 0
             manager.kv_args = SimpleNamespace(
                 engine_rank=engine_rank,
                 state_types=state_types,
+                draft_kv_ring_paged=paged,
+                draft_kv_ring_whole_heads=paged,
                 state_data_ptrs=[[900], [950], [1000], [1100]],
                 state_item_lens=[[512], [4], [576], [4]],
                 state_dim_per_tensor=[[], [], [], []],

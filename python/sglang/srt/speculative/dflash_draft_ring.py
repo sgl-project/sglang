@@ -193,6 +193,16 @@ def draft_kv_ring_rows_per_req(
     return -(-span // dcp_size) + 1
 
 
+def draft_kv_ring_holds_whole_heads(pool, draft_model_config) -> bool:
+    """Whether each rank's draft KV rows hold every KV head of the draft, as with
+    a single-KV-head draft at any TP size. Such rows are the same on every rank,
+    so PD can send them between different attention TP sizes unsliced."""
+    head_num = getattr(pool, "head_num", None)
+    return head_num is not None and head_num == int(
+        draft_model_config.get_total_num_kv_heads()
+    )
+
+
 def draft_kv_ring_paged_rows_per_req(
     *, window_left: int, block_size: int, page_size: int
 ) -> int:
@@ -254,8 +264,11 @@ class DFlashDraftKVRing:
         dcp_rank: int,
         pool,
         page_size: Optional[int] = None,
+        whole_heads: bool = False,
     ):
         self.rows_per_req = rows_per_req
+        # Every rank's rows hold all the draft's KV heads (draft_kv_ring_holds_whole_heads).
+        self.whole_heads = whole_heads
         self.dcp_size = dcp_size
         self.window_left = window_left
         self.dcp_rank = dcp_rank

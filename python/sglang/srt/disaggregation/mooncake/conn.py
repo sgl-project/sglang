@@ -941,6 +941,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _gathers_state_to(self, dst_attn_tp_size: int) -> bool:
         return self.attn_tp_size < dst_attn_tp_size and self._gathers_tp_up_state
 
+    def _draft_ring_rows_replicated(self, i: int, peer: KVArgsRegisterInfo) -> bool:
+        """Only copy full-head rows directly when both peers agree on every stride."""
+        if not getattr(self.kv_args, "draft_kv_ring_whole_heads", False):
+            return False
+        if i >= len(peer.dst_state_item_lens):
+            return False
+        src = self.kv_args.state_item_lens[i]
+        return bool(src) and list(src) == list(peer.dst_state_item_lens[i])
+
     def _gathers_head_slices_of(
         self, i: int, st: StateType, peer: KVArgsRegisterInfo
     ) -> bool:
@@ -950,8 +959,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return False
         if not self._gathers_state_to(peer.dst_attn_tp_size):
             return False
-        # An unpaged ring holds replicated MLA draft rows, sent whole by one rank.
-        if st == StateType.DRAFT_RING and not self.kv_args.draft_kv_ring_paged:
+        # Replicated rows are sent whole by one rank.
+        if st == StateType.DRAFT_RING and (
+            not self.kv_args.draft_kv_ring_paged
+            or self._draft_ring_rows_replicated(i, peer)
+        ):
             return False
         # The gather kernel copies one width for every entry.
         src_lens = self.kv_args.state_item_lens[i]
@@ -1278,7 +1290,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
         state_types = getattr(self.kv_args, "state_types", [])
         if StateType.DRAFT_RING in state_types and self.kv_args.draft_kv_ring_paged:
-            # An MHA draft's ring rows hold this rank's head shard, sent unsliced.
+            ring_index = state_types.index(StateType.DRAFT_RING)
             # Under CP-TP group sharing the registered TP is the CP size: decode
             # pairs its TP rank r with CP rank r, whose plain-TP draft holds
             # head shard r.
@@ -1287,10 +1299,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 (registered_attn_tp_size, _), _ = self._registered_attn_tp_cp()
             if (
                 registration_info.dst_attn_tp_size != registered_attn_tp_size
+                and not self._draft_ring_rows_replicated(ring_index, registration_info)
                 and not self._gathers_head_slices_of(
-                    state_types.index(StateType.DRAFT_RING),
-                    StateType.DRAFT_RING,
-                    registration_info,
+                    ring_index, StateType.DRAFT_RING, registration_info
                 )
             ):
                 return False, (
@@ -2913,9 +2924,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if st == StateType.DRAFT_RING and getattr(
                     self.kv_args, "draft_kv_ring_paged", False
                 ):
-                    # An MHA draft's ring is head-sharded: pairing checked equal
-                    # registered TP sizes, so this rank sends its own rows to its
-                    # peer, also under CP-TP group sharing (attn TP 1, CP n).
+                    # A sharded ring has one matching peer per rank. For a full
+                    # replica, elect one writer using the registered TP mapping,
+                    # which also accounts for CP-TP group sharing.
+                    peer = target_rank_registration_info
+                    if (
+                        peer is not None
+                        and self._draft_ring_rows_replicated(i, peer)
+                        and not self._is_aux_writer(
+                            dst_tp_rank=peer.dst_tp_rank,
+                            dst_attn_tp_size=peer.dst_attn_tp_size,
+                        )
+                    ):
+                        continue
                     has_heterogeneous_attn_tp = False
                 slice_kv_heads = (
                     has_heterogeneous_attn_tp
