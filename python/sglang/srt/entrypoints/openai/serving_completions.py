@@ -64,7 +64,13 @@ class OpenAIServingCompletion(OpenAIServingBase):
     def _validate_request(self, request: CompletionRequest) -> str | None:
         """Validate that the input is valid."""
         prompt = request.prompt
-        if not prompt or (isinstance(prompt, list) and all(not p for p in prompt)):
+        if not prompt or (
+            isinstance(prompt, list)
+            and all(
+                not (isinstance(p, int) and not isinstance(p, bool)) and not p
+                for p in prompt
+            )
+        ):
             return "Prompt cannot be empty"
 
         return self._top_logprobs_error("logprobs", request.logprobs)

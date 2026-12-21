@@ -147,6 +147,20 @@ class ServingCompletionTestCase(unittest.TestCase):
                         error, f"logprobs must be in [0, 32000], got {logprobs}."
                     )
 
+    def test_validate_request_allows_token_id_zero_and_rejects_empty_prompts(self):
+        """Token ID 0 is a valid prompt token and must not be rejected as empty."""
+        for valid_prompt in ([0], [0, 0], [[0]], [[0, 0]], "Hi", ["Hi"]):
+            with self.subTest(valid_prompt=valid_prompt):
+                req = CompletionRequest(model="x", prompt=valid_prompt)
+                self.assertIsNone(self.sc._validate_request(req))
+
+        for empty_prompt in ("", [], ["", ""], [[], []]):
+            with self.subTest(empty_prompt=empty_prompt):
+                req = CompletionRequest(model="x", prompt=empty_prompt)
+                self.assertEqual(
+                    self.sc._validate_request(req), "Prompt cannot be empty"
+                )
+
     # ---------- prompt-handling ----------
 
     def test_cache_salt_and_extra_key_remain_distinct(self):
