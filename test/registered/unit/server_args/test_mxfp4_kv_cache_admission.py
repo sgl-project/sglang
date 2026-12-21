@@ -22,6 +22,7 @@ def arguments(**changes):
         kv_cache_dtype="mxfp4_ds_mla",
         speculative_draft_kv_cache_dtype=None,
         speculative_algorithm="EAGLE",
+        speculative_draft_attention_backend=None,
         dsa_prefill_backend="mxfp4_ds_mla",
         dsa_decode_backend="mxfp4_ds_mla",
         prefill_attention_backend="dsa",
@@ -29,7 +30,7 @@ def arguments(**changes):
         page_size=64,
         cuda_graph_config=NS(decode=NS(backend="full"), prefill=NS(backend="disabled")),
         disable_cuda_graph=False,
-        enable_hierarchical_cache=True,
+        enable_hierarchical_cache=False,
         dcp_size=1,
         attn_cp_size=1,
         enable_prefill_cp=False,
@@ -48,7 +49,6 @@ def arguments(**changes):
         attn_dp_size=1,
         ep_join_mode=None,
         pp_size=1,
-        hicache_storage_backend="nixl",
     )
     cfg.__dict__.update(changes)
     model = NS(
@@ -56,6 +56,7 @@ def arguments(**changes):
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         head_dim=256,
+        dtype=torch.bfloat16,
     )
     return cfg, model
 
@@ -82,26 +83,12 @@ def policy_context(cfg, model, *, hip=True, gfx95=True):
 
 class TestMXFP4Admission(CustomTestCase):
     def test_every_capability_row_is_reachable(self):
-        cases = [
-            ("target", None, False, 1),
-            ("target", None, False, 64),
-            ("target", None, True, 64),
-        ]
-        cases += [
-            (role, "EAGLE", hicache, 64)
-            for role in ("target", "draft")
-            for hicache in (False, True)
-        ]
+        cases = [("target", None, 1), ("target", None, 64)]
+        cases += [(role, "EAGLE", 64) for role in ("target", "draft")]
         reached = set()
-        for role, algorithm, hicache, page in cases:
-            with self.subTest(
-                role=role, algorithm=algorithm, hicache=hicache, page=page
-            ):
-                cfg, model = arguments(
-                    speculative_algorithm=algorithm,
-                    enable_hierarchical_cache=hicache,
-                    page_size=page,
-                )
+        for role, algorithm, page in cases:
+            with self.subTest(role=role, algorithm=algorithm, page=page):
+                cfg, model = arguments(speculative_algorithm=algorithm, page_size=page)
                 with policy_context(cfg, model):
                     cap = policy._mxfp4_capability_of(cfg, role=role)
                 self.assertIsNotNone(cap)
@@ -128,11 +115,13 @@ class TestMXFP4Admission(CustomTestCase):
             dict(attn_dp_size=2),
             dict(pp_size=2),
             dict(enable_prefill_cp=True),
-            dict(hicache_storage_backend="mooncake"),
-            dict(hicache_storage_backend="file"),
+            # The NextN draft must write the 400-byte pool through DSA.
+            dict(speculative_draft_attention_backend="triton"),
+            dict(speculative_draft_attention_backend="flashinfer"),
         ] + [
             {flag: True}
             for flag in (
+                "enable_hierarchical_cache",
                 "enable_torch_compile",
                 "enable_mixed_chunk",
                 "enable_unified_memory",
@@ -150,6 +139,8 @@ class TestMXFP4Admission(CustomTestCase):
             dict(kv_lora_rank=576, qk_rope_head_dim=0),
             dict(kv_lora_rank=512.0),
             dict(qk_rope_head_dim=64.0),
+            dict(dtype=torch.float16),
+            dict(dtype=torch.float32),
         ]
         cases = [(c, {}, True, True) for c in cfg_changes]
         cases += [({}, m, True, True) for m in model_changes]
@@ -163,6 +154,11 @@ class TestMXFP4Admission(CustomTestCase):
                 self.assertRaises(ValueError),
             ):
                 policy.handle_mxfp4_kv_cache_compatibility(cfg)
+
+    def test_dsa_draft_backend_is_admitted(self):
+        cfg, model = arguments(speculative_draft_attention_backend="dsa")
+        with policy_context(cfg, model):
+            policy.handle_mxfp4_kv_cache_compatibility(cfg)
 
     def test_fp8_prefill_policy_flag_is_rejected(self):
         # The FP8 baseline picks TileLang or AITER prefill with

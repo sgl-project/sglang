@@ -14,6 +14,7 @@ from sglang.kernels.ops.attention.dsv4 import topk as native_topk
 from sglang.srt.layers.attention.dsa import dsa_indexer as indexer
 from sglang.srt.layers.attention.dsa import dsa_indexer_metadata as metadata_module
 from sglang.srt.layers.attention.dsa import dsa_topk_backend as topk
+from sglang.srt.layers.attention.dsa import mxfp4_glm_backend as mxfp4_backend
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -203,23 +204,36 @@ class TestDSAMXFP4IndexerGraph(CustomTestCase):
         self.assertIs(sink.topk_transform.call_args.kwargs["out"], out)
 
     def test_page64_requires_the_matching_indexer_layout(self):
-        with (
-            mock.patch.object(indexer, "_is_glm53_mxfp4_pool", return_value=True),
-            mock.patch.object(indexer, "_use_aiter_preshuffle", False),
+        # Checked once when the lane is created, not on every indexer call.
+        for page_size, preshuffle, ok in (
+            (64, False, False),
+            (64, True, True),
+            (1, False, True),
         ):
-            with self.assertRaises(RuntimeError):
-                indexer._require_glm53_mxfp4_page_size_for_indexer(64)
-            with self.assertRaises(RuntimeError):
-                indexer._require_glm53_mxfp4_page_size_for_indexer(16)
-            indexer._require_glm53_mxfp4_page_size_for_indexer(1)
+            with (
+                self.subTest(page_size=page_size, preshuffle=preshuffle),
+                mock.patch(
+                    "sglang.srt.layers.attention.dsa.utils."
+                    "aiter_can_use_preshuffle_paged_mqa",
+                    return_value=preshuffle,
+                ),
+            ):
+                if ok:
+                    mxfp4_backend._check_indexer_layout(page_size)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        mxfp4_backend._check_indexer_layout(page_size)
 
     def test_fused_fp8_writers_stay_disabled_only_for_the_mxfp4_pool(self):
         obj = make_indexer()
         batch = NS(attn_cp_metadata=None)
         for mxfp4 in (True, False):
             with (
-                mock.patch.object(indexer, "_is_glm53_mxfp4_pool", return_value=mxfp4),
-                mock.patch.object(indexer, "get_token_to_kv_pool", return_value=NS()),
+                mock.patch.object(
+                    indexer,
+                    "get_token_to_kv_pool",
+                    return_value=NS(dsa_kv_cache_store_mxfp4=mxfp4),
+                ),
                 mock.patch.object(indexer, "is_cp_active", return_value=False),
             ):
                 self.assertEqual(obj._aiter_fused_fp8_active(batch), not mxfp4)

@@ -225,10 +225,10 @@ class TestGLM53MXFP4HipKernel(CustomTestCase):
         hip.glm53_mxfp4_sparse_mla(
             q,
             qr,
-            hip.select_glm53_mxfp4_hip_plan(n, 2048, "prefill"),
             *_kv_views(kv_cache),
             idx,
             out=out,
+            plan=hip.select_glm53_mxfp4_hip_plan(n, 2048, "prefill"),
             softmax_scale=self.SM,
             role="prefill",
             sink=sink,

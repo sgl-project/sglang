@@ -333,10 +333,6 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     return hadamard_transform(x, scale=hidden_size**-0.5)
 
 
-def _is_glm53_mxfp4_pool() -> bool:
-    return get_token_to_kv_pool().dsa_kv_cache_store_mxfp4
-
-
 def _glm53_mxfp4_lane():
     """The attention backend's GLM-5.3 MXFP4 lane, or None for every other backend."""
     from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
@@ -345,26 +341,6 @@ def _glm53_mxfp4_lane():
     if isinstance(backend, DeepseekSparseAttnBackend):
         return backend.mxfp4_lane
     return None
-
-
-def _require_glm53_mxfp4_page_size_for_indexer(page_size: int) -> None:
-    """Fail closed before GLM-5.3 MXFP4 indexer dispatch on unsupported pages.
-
-    page_size=1 uses the legacy flat row path; page_size=64 requires the HIP aiter
-    preshuffle paged-MQA indexer, which gathers the same 132-byte indexer rows
-    through the compact ``get_page_table_64()`` mapping.
-    """
-    if not _is_glm53_mxfp4_pool():
-        return
-    if page_size not in (1, 64):
-        raise RuntimeError(
-            f"GLM-5.3 MXFP4 DSA indexer supports only page_size 1 or 64, got {page_size}"
-        )
-    if page_size > 1 and not _use_aiter_preshuffle:
-        raise RuntimeError(
-            "GLM-5.3 MXFP4 DSA indexer page_size=64 requires the HIP aiter "
-            "preshuffle paged-MQA path"
-        )
 
 
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
@@ -916,12 +892,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return kw.split([self.head_dim, self.n_heads], dim=-1)
 
     def _aiter_fused_fp8_active(self, forward_batch: ForwardBatch) -> bool:
-        if not self.use_aiter_fused_fp8_writer or _is_glm53_mxfp4_pool():
+        if not self.use_aiter_fused_fp8_writer:
+            return False
+        pool = get_token_to_kv_pool()
+        # The GLM-5.3 MXFP4 pool keeps its own index-K writer.
+        if pool.dsa_kv_cache_store_mxfp4:
             return False
         if is_cp_active(forward_batch) or forward_batch.attn_cp_metadata is not None:
             return False
         # Layer-split needs a no-write fused mode for non-owners; fall back.
-        return not hasattr(get_token_to_kv_pool(), "_is_layer_owned")
+        return not hasattr(pool, "_is_layer_owned")
 
     def _aiter_fused_fp8_rope_caches(
         self, device: torch.device, dtype: torch.dtype
@@ -1634,7 +1614,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
 
         page_size = get_token_to_kv_pool().index_page_size
-        _require_glm53_mxfp4_page_size_for_indexer(page_size)
         # NOTE(dark): blocksize = 64 is hardcoded in deep_gemm
         if _is_hip:
             if _use_aiter_preshuffle:
@@ -2093,7 +2072,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         assert forward_batch.forward_mode.is_extend_without_speculative()
 
         page_size = get_token_to_kv_pool().index_page_size
-        _require_glm53_mxfp4_page_size_for_indexer(page_size)
         if _is_hip:
             if _use_aiter_preshuffle:
                 assert page_size % 16 == 0, (

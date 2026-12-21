@@ -107,8 +107,9 @@ python3 -m sglang.launch_server \
 Requirements:
 
 - GLM-5.3 (`GlmMoeDsaForCausalLM`) on gfx950, with `--dsa-prefill-backend mxfp4_ds_mla --dsa-decode-backend mxfp4_ds_mla`.
-- TP4 (16 local heads) or TP2 (32 local heads), page size 64 (page size 1 only without EAGLE or hierarchical cache), full decode CUDA graphs and two-batch overlap off.
-- EAGLE speculative decoding (the NextN draft uses the same format; do not set `--speculative-draft-kv-cache-dtype`) and hierarchical cache are supported.
+- TP4 (16 local heads) or TP2 (32 local heads), `--dtype bfloat16`, page size 64 (page size 1 only without EAGLE), full decode CUDA graphs and two-batch overlap off.
+- EAGLE speculative decoding is supported: the NextN draft uses the same format through the `dsa` draft attention backend (do not set `--speculative-draft-kv-cache-dtype` or a non-`dsa` `--speculative-draft-attention-backend`).
+- Hierarchical cache (`--enable-hierarchical-cache`) is not supported.
 
 ```bash Command
 python3 -m sglang.launch_server \

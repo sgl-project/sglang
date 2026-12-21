@@ -31,6 +31,7 @@
 
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <hip/hip_runtime.h>
 #include <tvm/ffi/container/tensor.h>
@@ -247,12 +248,7 @@ __global__ __launch_bounds__(256, 2) void glm53_mx_prefill(
         const int v = row_all[j];
         if (v >= 0 && v < capacity) lv = j;
       }
-      lv = max(lv, __shfl_xor(lv, 32));
-      lv = max(lv, __shfl_xor(lv, 16));
-      lv = max(lv, __shfl_xor(lv, 8));
-      lv = max(lv, __shfl_xor(lv, 4));
-      lv = max(lv, __shfl_xor(lv, 2));
-      lv = max(lv, __shfl_xor(lv, 1));
+      lv = device::warp::reduce_max<64>(lv);
       if (L == 0 && lv >= 0) atomicMax(&s_last, lv);
       __syncthreads();
       nbk = max((s_last + 64) >> 6, 1);
@@ -911,12 +907,7 @@ __global__ __launch_bounds__(256, 2) void glm53_mx_decode_split(
   }
   GLM53_STORE_SCD(0);
   if (trimS) {
-    lvS = max(lvS, __shfl_xor(lvS, 32));
-    lvS = max(lvS, __shfl_xor(lvS, 16));
-    lvS = max(lvS, __shfl_xor(lvS, 8));
-    lvS = max(lvS, __shfl_xor(lvS, 4));
-    lvS = max(lvS, __shfl_xor(lvS, 2));
-    lvS = max(lvS, __shfl_xor(lvS, 1));
+    lvS = device::warp::reduce_max<64>(lvS);
     if (L == 0) s_lvw[w] = lvS;
   }
   __syncthreads();
@@ -1256,12 +1247,7 @@ __global__ __launch_bounds__(256, 4) void glm53_mx_prefill_long(
       const int v = row_all[j];
       if (v >= 0 && v < capacity) lv = j;
     }
-    lv = max(lv, __shfl_xor(lv, 32));
-    lv = max(lv, __shfl_xor(lv, 16));
-    lv = max(lv, __shfl_xor(lv, 8));
-    lv = max(lv, __shfl_xor(lv, 4));
-    lv = max(lv, __shfl_xor(lv, 2));
-    lv = max(lv, __shfl_xor(lv, 1));
+    lv = device::warp::reduce_max<64>(lv);
     if (L == 0 && lv >= 0) atomicMax(&s_last, lv);
     __syncthreads();
     nbk = max((s_last + 64) >> 6, 1);
@@ -1508,12 +1494,7 @@ __global__ __launch_bounds__(256, 4) void glm53_mx_prefill_long(
   }
   GLM53_STORE_SCL();
   if (trimS) {
-    lvS = max(lvS, __shfl_xor(lvS, 32));
-    lvS = max(lvS, __shfl_xor(lvS, 16));
-    lvS = max(lvS, __shfl_xor(lvS, 8));
-    lvS = max(lvS, __shfl_xor(lvS, 4));
-    lvS = max(lvS, __shfl_xor(lvS, 2));
-    lvS = max(lvS, __shfl_xor(lvS, 1));
+    lvS = device::warp::reduce_max<64>(lvS);
     if (L == 0) s_lvw[w] = lvS;
   }
   __syncthreads();

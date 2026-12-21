@@ -146,9 +146,6 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             else self.kv_lora_rank + self.qk_rope_head_dim
         )
         self.dsa_kv_cache_store_fp8 = buffer_info.packed_fp8
-        if self.dtype == torch.uint8 and self.kv_cache_dim == 400:
-            # mxfp4_ds_mla rows must miss FP8/BF16 pages stored under the same model name.
-            self.storage_format_tag = "mxfp4_ds_mla"
         self.target_layer_num = target_layer_num
         self.layer_num = target_layer_num + (
             buffer_info.draft_layer_num if self._is_dummy else len(draft_buffer_infos)

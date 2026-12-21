@@ -133,6 +133,7 @@ def make_backend(
                 "get_exec",
                 return_value=NS(overlap=NS(enable_two_batch_overlap=two_batch_overlap)),
             ),
+            mock.patch.object(mxfp4_backend, "_check_indexer_layout"),
         ):
             obj.mxfp4_lane = mxfp4_backend.GLM53MXFP4AttentionLane.create(
                 obj, is_hip=True, is_gfx95=True
@@ -369,12 +370,13 @@ class TestDSAMXFP4MHAOneShotPrefill(CustomTestCase):
             get_max_chunk_capacity=lambda: 32768,
         )
 
-    def _decide(self, batch):
+    def _decide(self, batch, *, aiter=True):
         obj = make_backend()
         obj._is_in_tc_piecewise_cuda_graph = lambda: False
         obj._is_in_breakable_cuda_graph = lambda: False
         with (
             mock.patch.object(backend, "_IS_GFX95", True),
+            mock.patch.object(backend, "_USE_AITER_GFX95", aiter),
             mock.patch.object(backend, "is_dsa_enable_prefill_cp", lambda: False),
         ):
             return obj._glm_mxfp4_use_mha_one_shot(batch)
@@ -387,6 +389,17 @@ class TestDSAMXFP4MHAOneShotPrefill(CustomTestCase):
         self.assertFalse(self._decide(self._batch([4096], [0])))
         # Over one chunk.
         self.assertFalse(self._decide(self._batch([2048] * 17, [0] * 17)))
+        # SGLANG_USE_AITER=0: the MHA prepare would write a combined row.
+        self.assertFalse(self._decide(self._batch([1024], [0]), aiter=False))
+
+    def test_backend_and_pool_default_to_no_mxfp4(self):
+        from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
+
+        bare = backend.DeepseekSparseAttnBackend.__new__(
+            backend.DeepseekSparseAttnBackend
+        )
+        self.assertIsNone(bare.mxfp4_lane)
+        self.assertFalse(RoutedKVCache.dsa_kv_cache_store_mxfp4)
 
 
 class ActualMode(Mode):

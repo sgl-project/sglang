@@ -60,6 +60,20 @@ def _check_glm53_mxfp4_geometry(
         )
 
 
+def _check_indexer_layout(page_size: int) -> None:
+    """page_size 64 needs the HIP AITER preshuffle paged-MQA indexer; page_size 1
+    uses the legacy flat rows. Checked once here instead of per indexer call."""
+    from sglang.srt.layers.attention.dsa.utils import (
+        aiter_can_use_preshuffle_paged_mqa,
+    )
+
+    if page_size > 1 and not aiter_can_use_preshuffle_paged_mqa():
+        raise RuntimeError(
+            "GLM-5.3 MXFP4 DSA indexer page_size=64 requires the HIP aiter "
+            "preshuffle paged-MQA path"
+        )
+
+
 def _check_serving_geometry(*, num_q_heads: int, is_hip: bool, is_gfx95: bool) -> None:
     """The HIP kernels serve gfx950 at TP4/H16 or TP2/H32 with two-batch overlap off."""
     if not (is_hip and is_gfx95):
@@ -126,6 +140,7 @@ class GLM53MXFP4AttentionLane:
         _check_serving_geometry(
             num_q_heads=backend.num_q_heads, is_hip=is_hip, is_gfx95=is_gfx95
         )
+        _check_indexer_layout(backend.physical_page_size)
         self.pool = backend.token_to_kv_pool
         self.device = backend.device
         self.num_q_heads: int = backend.num_q_heads

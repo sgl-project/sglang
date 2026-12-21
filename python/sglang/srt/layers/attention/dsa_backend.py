@@ -156,9 +156,13 @@ from sglang.srt.utils import (
     is_xpu,
     print_warning_once,
 )
+from sglang.srt.utils.aiter import use_aiter_gfx95
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _IS_GFX95 = is_gfx95_supported()
+# The ROCm MHA prepare writes split NoPE/RoPE rows (store_mla) only on this path;
+# otherwise it writes a combined row, which the mxfp4_ds_mla pool rejects.
+_USE_AITER_GFX95 = use_aiter_gfx95()
 if _IS_GFX95:
     from sglang.srt.layers.attention.dsa import dsa_backend_hip
 
@@ -845,6 +849,8 @@ class DeepseekSparseAttnBackend(
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+    # The GLM-5.3 MXFP4 lane; None on every other pool.
+    mxfp4_lane: Optional[GLM53MXFP4AttentionLane] = None
     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
     dsa_fp4_index_k: bool = False
     _prims_ts_prefill_shard_q: bool = False
@@ -5721,10 +5727,12 @@ class DeepseekSparseAttnBackend(
         straight from this step's projection in BF16 and are still stored to the
         packed MXFP4 cache, so nothing is read back or dequantized from the cache.
         With kv_len <= index_topk the sparse kernel attends to every key anyway,
-        so the dense kernel computes the same attention.
+        so the dense kernel computes the same attention. Requires the AITER gfx950
+        MHA prepare, the only one that stores the split rows the MXFP4 pool takes.
         """
         if (
             forward_batch is None
+            or not _USE_AITER_GFX95
             or not forward_batch.forward_mode.is_extend_without_speculative()
             or self._is_in_tc_piecewise_cuda_graph()
             or self._is_in_breakable_cuda_graph()

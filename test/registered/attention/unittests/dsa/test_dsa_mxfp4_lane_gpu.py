@@ -134,11 +134,7 @@ class TestDSAMXFP4LaneGPU(CustomTestCase):
         scale = torch.exp(
             torch.randn((n, 16, 1), generator=self.g, device="cuda") * 0.5
         )
-        nope = (
-            torch.randn((n, 16, 512), generator=self.g, device="cuda")
-            * scale.repeat_interleave(32, -1)
-            * 0.5
-        )
+        nope = torch.randn((n, 16, 32), generator=self.g, device="cuda") * scale * 0.5
         nope = nope.view(n, 512).bfloat16()
         rope = (torch.randn((n, 64), generator=self.g, device="cuda") * 0.5).bfloat16()
         self.pool.set_mla_kv_buffer(

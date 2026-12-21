@@ -1958,6 +1958,20 @@ class ModelRunner:
 
     def configure_kv_cache_dtype(self):
         spec_algorithm = getattr(self, "spec_algorithm", None)
+        is_draft_worker = getattr(self, "is_draft_worker", False)
+        server_kv_cache_dtype = get_model().kv_cache_dtype
+        # Only an MXFP4 draft needs its architecture; other runners may not carry
+        # a model config yet.
+        is_glm53_mxfp4_draft = (
+            server_kv_cache_dtype == "mxfp4_ds_mla"
+            and is_draft_worker
+            and kv_cache_dtype.is_glm53_mxfp4_eagle_draft(
+                kv_cache_dtype=server_kv_cache_dtype,
+                is_draft_worker=is_draft_worker,
+                architecture=self.model_config.hf_config.architectures[0],
+                spec_algorithm=spec_algorithm,
+            )
+        )
         # Backends read this runner's own label, not get_model().kv_cache_dtype:
         # a draft runner does not publish its args, so that would be the target's.
         self.kv_cache_dtype_str, self.kv_cache_dtype = (
@@ -1973,12 +1987,7 @@ class ModelRunner:
                     if spec_algorithm is not None
                     else False
                 ),
-                is_glm53_mxfp4_eagle_draft=kv_cache_dtype.is_glm53_mxfp4_eagle_draft(
-                    kv_cache_dtype=get_model().kv_cache_dtype,
-                    is_draft_worker=self.is_draft_worker,
-                    architecture=self.model_config.hf_config.architectures[0],
-                    spec_algorithm=spec_algorithm,
-                ),
+                is_glm53_mxfp4_eagle_draft=is_glm53_mxfp4_draft,
                 speculative_draft_attention_backend=self.draft_attention_backend,
                 speculative_draft_kv_cache_dtype=get_spec().speculative_draft_kv_cache_dtype,
                 model_config=getattr(self, "model_config", None),

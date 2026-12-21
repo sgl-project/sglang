@@ -23,22 +23,12 @@ def _mxfp4_model_architecture(architecture):
     )
 
 
-def _mxfp4_runtime_features(
-    architecture, speculative_algorithm=None, *, enable_hierarchical_cache=False
-):
+def _mxfp4_runtime_features(architecture, speculative_algorithm=None):
     if architecture != "GlmMoeDsaForCausalLM":
         return frozenset()
     if speculative_algorithm == "EAGLE":
-        return (
-            _GLM53_MXFP4_EAGLE_HICACHE_FEATURES
-            if enable_hierarchical_cache
-            else _GLM53_MXFP4_EAGLE_FEATURES
-        )
-    return (
-        _GLM53_MXFP4_HICACHE_FEATURES
-        if enable_hierarchical_cache
-        else _GLM53_MXFP4_FEATURES
-    )
+        return _GLM53_MXFP4_EAGLE_FEATURES
+    return _GLM53_MXFP4_FEATURES
 
 
 def _mxfp4_cache_layout(architecture):
@@ -57,6 +47,14 @@ def _mxfp4_runtime_violations(cfg, model_architecture=None):
     algorithm = _mxfp4_speculative_algorithm(cfg)
     if algorithm not in (None, "EAGLE"):
         violations.append("unsupported speculative algorithm")
+    if algorithm == "EAGLE" and cfg.speculative_draft_attention_backend not in (
+        None,
+        "dsa",
+    ):
+        # The NextN draft shares the 400-byte pool; only the DSA backend writes it.
+        violations.append(
+            f"draft attention backend {cfg.speculative_draft_attention_backend}"
+        )
     if cfg.dcp_size != 1 or cfg.attn_cp_size != 1 or cfg.enable_prefill_cp:
         violations.append("context parallelism")
     if cfg.disaggregation_mode != "null":
@@ -65,10 +63,8 @@ def _mxfp4_runtime_violations(cfg, model_architecture=None):
         violations.append("DP attention")
     if cfg.pp_size != 1:
         violations.append("pipeline parallelism")
-    if cfg.hicache_storage_backend not in (None, "nixl"):
-        # Only NIXL has been validated with 400-byte MXFP4 host pages.
-        violations.append(f"HiCache L3 backend {cfg.hicache_storage_backend}")
     for flag in (
+        "enable_hierarchical_cache",
         "enable_torch_compile",
         "enable_mixed_chunk",
         "enable_lmcache",
@@ -151,13 +147,6 @@ _GLM53_MXFP4_EAGLE_FEATURES = _GLM53_MXFP4_FEATURES | frozenset(
     {"eagle_target_verify", "eagle_draft_extend_v2"}
 )
 
-_GLM53_MXFP4_EAGLE_HICACHE_FEATURES = _GLM53_MXFP4_EAGLE_FEATURES | frozenset(
-    {"hicache_packed_mtp"}
-)
-
-# Target-only HiCache: the MLA host pool without draft layers.
-_GLM53_MXFP4_HICACHE_FEATURES = _GLM53_MXFP4_FEATURES | frozenset({"hicache_target"})
-
 _GLM53_EAGLE_DRAFT_ARCHITECTURE = "GlmMoeDsaForCausalLMNextN"
 
 
@@ -229,6 +218,13 @@ def _mxfp4_capability_of(
         raise ValueError(f"unsupported MXFP4 model architecture: {model_architecture}")
     if _mxfp4_runtime_violations(cfg, model_architecture):
         return None
+    import torch
+
+    if model_config.dtype != torch.bfloat16:
+        # The MXFP4 writer and the query validators take BF16 tensors only.
+        raise ValueError(
+            f"--kv-cache-dtype mxfp4_ds_mla requires --dtype bfloat16; got {model_config.dtype}"
+        )
     if not hf_archs:
         return None
     # HF configs only define learnable_sink for models that have it.
@@ -249,9 +245,7 @@ def _mxfp4_capability_of(
         dsa_decode_backend=dsa_decode_backend,
         gpu_architecture=_mxfp4_gpu_architecture(),
         runtime_features=_mxfp4_runtime_features(
-            model_architecture,
-            speculative_algorithm,
-            enable_hierarchical_cache=cfg.enable_hierarchical_cache,
+            model_architecture, speculative_algorithm
         ),
         page_size=cfg.page_size,
         head_dim=model_config.head_dim,
@@ -284,14 +278,9 @@ MXFP4_KV_CACHE_CAPABILITY_MATRIX: frozenset[MXFP4KVCacheCapability] = frozenset(
     {
         _glm53_capability("target", _GLM53_MXFP4_FEATURES, 1),
         _glm53_capability("target", _GLM53_MXFP4_FEATURES, 64),
-        _glm53_capability("target", _GLM53_MXFP4_HICACHE_FEATURES, 64),
         *(
-            _glm53_capability(role, features, 64, "EAGLE")
+            _glm53_capability(role, _GLM53_MXFP4_EAGLE_FEATURES, 64, "EAGLE")
             for role in ("target", "draft")
-            for features in (
-                _GLM53_MXFP4_EAGLE_FEATURES,
-                _GLM53_MXFP4_EAGLE_HICACHE_FEATURES,
-            )
         ),
     }
 )
