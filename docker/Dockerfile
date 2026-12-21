@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
 ARG ENABLE_SGL_NVIDIA_MEGA=1
+ARG SGL_DEEP_GEMM_COMMIT=b23aba83ade4e1fe61a706363a39a0beeff6d213
 
 # MSA has no versioned release yet; pin a commit with the multi-head q8kv4 indexer,
 # strided cache views, and the SGLang monokernel plugin.
@@ -623,6 +624,18 @@ ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${SGL_NVIDIA_MEGA_REF} /src/
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
 
+FROM torch_deps AS deepgemm_wheel
+ARG SGL_DEEP_GEMM_COMMIT
+WORKDIR /build/DeepGEMM
+RUN git init -q \
+    && git remote add origin https://github.com/sgl-project/DeepGEMM.git \
+    && git fetch --depth=1 origin "${SGL_DEEP_GEMM_COMMIT}" \
+    && git checkout --detach FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${SGL_DEEP_GEMM_COMMIT}" \
+    && git submodule update --init --recursive --depth=1 \
+    && printf '0.3.0+git.%.8s\n' "${SGL_DEEP_GEMM_COMMIT}" > sgl_deep_gemm/VERSION \
+    && bash build_sgl_deep_gemm.sh
+
 FROM framework AS framework_final
 
 ARG BRANCH_TYPE
@@ -750,6 +763,30 @@ assert any(e.name == 'msa' for e in entry_points(group='sglang.srt.plugins')), '
 
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang
+
+# Install last so the dependency resolver cannot replace the SM90 MXFP4 operators.
+ARG SGL_DEEP_GEMM_COMMIT
+RUN --mount=type=bind,from=deepgemm_wheel,source=/build/DeepGEMM/dist,target=/tmp/deepgemm-dist <<'EOF'
+set -e
+uv pip install --no-deps --reinstall /tmp/deepgemm-dist/*.whl
+python3 - <<'PY'
+import os
+from importlib.metadata import version
+
+import deep_gemm
+import torch
+
+expected = "0.3.0+git." + os.environ["SGL_DEEP_GEMM_COMMIT"][:8]
+assert version("sgl-deep-gemm") == deep_gemm.__version__ == expected
+for name in ("mega_moe_pre_dispatch_sm90", "fp8_mxfp4_mega_moe",
+             "transform_weights_for_fp8_mxfp4_mega_moe_sm90"):
+    assert callable(getattr(deep_gemm, name)), name
+for name in ("mega_moe_pre_dispatch_sm90", "sm90_fp8_mxfp4_mega_moe"):
+    assert callable(getattr(torch.ops.deep_gemm, name).default), name
+print("Verified SM90 MXFP4 MegaMoE", expected, deep_gemm.__file__, torch.__version__)
+PY
+EOF
+LABEL ai.sglang.deepgemm.commit="${SGL_DEEP_GEMM_COMMIT}"
 
 # Keep build provenance at the end so metadata changes do not invalidate build layers.
 ARG SGLANG_BUILD_COMMIT=unknown
