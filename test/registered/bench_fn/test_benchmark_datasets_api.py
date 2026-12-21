@@ -554,6 +554,26 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(isinstance(row, DatasetRow) for row in rows))
 
+    def test_custom_sampler_preserves_bos_inside_prompt(self):
+        path = self.tmpdir_path / "bos.jsonl"
+        content = "explain [BOS] in this example"
+        turns = [{"content": content}, {"content": "a special token"}]
+        path.write_text(json.dumps({"conversations": turns}) + "\n")
+        for prefix in ("", "{{ bos_token }}"):
+            with self.subTest(prefix=prefix):
+                self.tokenizer.chat_template = prefix + "{{ messages[0].content }}"
+                rows = sample_custom_requests(
+                    dataset_path=str(path),
+                    num_requests=1,
+                    tokenizer=self.tokenizer,
+                    apply_chat_template=True,
+                )
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0].prompt, content)
+                self.assertEqual(
+                    rows[0].prompt_len, len(self.tokenizer.encode(content))
+                )
+
     def test_openai_sampler(self):
         dataset_path = self._write_openai_jsonl()
         rows = sample_openai_requests(

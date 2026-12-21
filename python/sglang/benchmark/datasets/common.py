@@ -158,7 +158,7 @@ def tokenize_and_filter_turn_pairs(
                 return_dict=False,
             )
             if tokenizer.bos_token:
-                prompt = prompt.replace(tokenizer.bos_token, "")
+                prompt = prompt.removeprefix(tokenizer.bos_token)
 
         prompt_token_ids = tokenizer.encode(prompt)
         completion = dataset[i][1]
