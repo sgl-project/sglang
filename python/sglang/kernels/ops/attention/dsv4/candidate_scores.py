@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
+from sglang.kernels.ops.attention.dsv4.index_score_reduce import reduce_head_scores
 from sglang.srt.utils.device import is_cuda
 
 
@@ -141,9 +142,7 @@ def candidate_scores(
             has_k_starts,
             num_warps=4,
         )
-    per_head.relu_()
-    per_head.mul_(weights.unsqueeze(-1))
-    scores = per_head.sum(dim=1).float()
+    scores = reduce_head_scores(per_head, weights, overwrite_scores=True)
     if rows and width:
         _mask_scores[(rows, triton.cdiv(width, 256))](
             scores,

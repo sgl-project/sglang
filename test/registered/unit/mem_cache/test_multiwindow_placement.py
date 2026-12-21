@@ -10,9 +10,8 @@ import torch
 from sglang.srt.mem_cache.capacity import create_prefill_budget, reclaim_for_prealloc
 from sglang.srt.mem_cache.kv.alloc.band import FloatBand
 from sglang.srt.mem_cache.kv.alloc.pricing import NO_MOVE, plan
-from sglang.srt.mem_cache.kv.decl import WindowLifetime
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLifetime
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -34,12 +33,12 @@ def _build(*, state, lazy, draft_dim, device="cpu"):
     setup_allocator_context()
     placement = FusedDraftPlacement.from_counts(
         counts={"draft_swa": [1]},
-        regions={
-            "draft_swa": DenseDraftRegion(
-                lane_num=1,
+        geometries={
+            "draft_swa": MHAGeometry(
                 head_num=1,
                 head_dim=draft_dim,
-                store_dtype=torch.bfloat16,
+                v_head_dim=draft_dim,
+                kv_cache_dtype=torch.bfloat16,
             )
         },
         lifetimes={"draft_swa": WindowLifetime(window=12)},
@@ -138,12 +137,12 @@ class TestMultiwindowPlacement(unittest.TestCase):
                 setup_allocator_context()
                 placement = FusedDraftPlacement.from_counts(
                     counts={"draft_swa": [1]},
-                    regions={
-                        "draft_swa": DenseDraftRegion(
-                            lane_num=1,
+                    geometries={
+                        "draft_swa": MHAGeometry(
                             head_num=1,
                             head_dim=352,
-                            store_dtype=torch.bfloat16,
+                            v_head_dim=352,
+                            kv_cache_dtype=torch.bfloat16,
                         )
                     },
                     lifetimes={"draft_swa": WindowLifetime(window=12)},

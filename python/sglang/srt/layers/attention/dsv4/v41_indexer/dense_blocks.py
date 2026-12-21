@@ -23,6 +23,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_scores import (
     candidate_scores,
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
+from sglang.kernels.ops.attention.dsv4.fp4_indexer import VerifyWorkspace
 from sglang.kernels.ops.attention.dsv4.index_logits import FLAT_LOGITS_WIDTH_ALIGN
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
@@ -71,6 +72,7 @@ class BlockIds(CandidateMetadata, msgspec.Struct):
     rows_per_request: Optional[List[int]] = None
     # Hopper decode materializes this once at the source and reuses it in consumers.
     decode_mask: Optional[torch.Tensor] = None
+    verify_workspace: Optional[VerifyWorkspace] = None
 
     def tail(self, rows_per_request: List[int]) -> BlockIds:
         assert self.rows_per_request is not None, "prefill block ids missing"
@@ -153,6 +155,7 @@ class DenseBlocksBackend:
             published = BlockIds(
                 blocks=blocks,
                 decode_mask=candidate_block_mask(blocks, d.lmax, self.block_size),
+                verify_workspace=VerifyWorkspace() if inputs.is_verify else None,
             )
         else:
             blocks = select_candidate_block_ids(
@@ -176,6 +179,7 @@ class DenseBlocksBackend:
             token_to_kv_pool=self.token_to_kv_pool,
             req_to_token=self.req_to_token,
             candidate_mask=published.decode_mask if published is not None else None,
+            workspace=published.verify_workspace if published is not None else None,
             compute_topk_plan=self.selector.needs_topk_plan,
         )
         if d is None:
