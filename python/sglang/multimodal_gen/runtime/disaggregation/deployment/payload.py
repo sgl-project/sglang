@@ -26,11 +26,11 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     RequestUnpickler,
     request_pickle_globals,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
     MemorySnapshot,
     RequestMetrics,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 
 _REPLY_GLOBALS = {
     (cls.__module__, cls.__qualname__): cls
