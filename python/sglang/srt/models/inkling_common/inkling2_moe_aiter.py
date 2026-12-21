@@ -436,6 +436,25 @@ def _bf16_combine(group, out):
     return None
 
 
+def _upcast_all_reduce(group, out):
+    """group.all_reduce(out.float()) for a bf16 out in one launch, where that call would run the custom all-reduce's
+    own kernels: AITER's upcast all-reduce sums the ranks' bf16 rows in FP32 in the same rank order, so its result is
+    bitwise the same, without the cast kernel. None where it does not apply (an AITER without the upcast entry, or
+    a group that would run another backend first); the caller then casts and all-reduces as before."""
+    ca = group.ca_comm
+    if (
+        out.dtype != torch.bfloat16
+        or ca is None
+        or ca.disabled
+        or not hasattr(ca, "custom_all_reduce_upcast")
+        or group.pymscclpp_comm is not None
+        or getattr(group, "_fi_workspace_hint", None) is not None
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    return ca.custom_all_reduce_upcast(out)
+
+
 def _reduce(experts, out, tokens, combine, dtype):
     if experts.ep_size > 1:
         group = get_parallel().moe_ep_group
@@ -450,8 +469,15 @@ def _reduce(experts, out, tokens, combine, dtype):
                 reduced = _bf16_combine(group, out)
                 if reduced is not None:
                     return reduced
-            out = out.float()
-        out = group.all_reduce(out)
+            reduced = None
+            if (
+                envs.SGLANG_OPT_INKLING2_MOE_UPCAST_ALL_REDUCE.get()
+                and is_gfx95_supported()
+            ):
+                reduced = _upcast_all_reduce(group, out)
+            out = reduced if reduced is not None else group.all_reduce(out.float())
+        else:
+            out = group.all_reduce(out)
     if not combine:
         return RoutedOutput(out, None, 0)
     return out.to(dtype)

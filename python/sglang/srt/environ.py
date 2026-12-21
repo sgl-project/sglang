@@ -2545,6 +2545,12 @@ class Envs:
     # has no custom all-reduce that takes the rows it logs once and keeps the FP32
     # all-reduce.
     SGLANG_OPT_USE_INKLING2_BF16_EP_COMBINE = EnvBool(False)
+    # ROCm gfx95 AITER MoE with expert parallelism, up to 512 rows: the FP32 EP
+    # all-reduce of the bf16 rows runs as AITER's upcast custom all-reduce (one
+    # launch, same FP32 sums in the same rank order, bitwise the same result)
+    # instead of a cast kernel plus the FP32 all-reduce. Needs an AITER whose
+    # custom all-reduce has custom_all_reduce_upcast; otherwise nothing changes.
+    SGLANG_OPT_INKLING2_MOE_UPCAST_ALL_REDUCE = EnvBool(False)
 
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)
