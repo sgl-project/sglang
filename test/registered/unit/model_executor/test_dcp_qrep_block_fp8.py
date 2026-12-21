@@ -14,18 +14,25 @@ from types import SimpleNamespace  # noqa: E402
 
 import torch  # noqa: E402
 
-from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod  # noqa: E402
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod  # noqa: E402
 from sglang.srt.layers.quantization.fp8_utils import is_block_fp8_linear  # noqa: E402
 from sglang.srt.model_executor.model_runner import _is_block_fp8  # noqa: E402
 
 
-def _layer(n=256, k=512, *, preshuffled=False, marlin=False, mxfp8=False):
-    method = object.__new__(Fp8LinearMethod)
+def _method(*, marlin=False, mxfp8=False):
+    method = Fp8LinearMethod(
+        Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    )
+    # __init__ resolves these two from the running platform, which a CPU test
+    # cannot vary; is_block_fp8_linear reads them plus weight_block_size.
     method.use_marlin = marlin
     method.use_mxfp8 = mxfp8
-    method.weight_block_size = [128, 128]
+    return method
+
+
+def _layer(n=256, k=512, *, preshuffled=False, marlin=False, mxfp8=False):
     layer = SimpleNamespace(
-        quant_method=method,
+        quant_method=_method(marlin=marlin, mxfp8=mxfp8),
         weight=torch.empty(n, k, dtype=torch.float8_e4m3fn),
     )
     if preshuffled:
