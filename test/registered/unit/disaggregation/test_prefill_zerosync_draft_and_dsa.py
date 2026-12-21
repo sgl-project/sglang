@@ -1,6 +1,7 @@
 """Unit tests for PD prefill async draft D2H and DSA/Mamba state indices."""
 
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
@@ -218,6 +219,37 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 self.assertEqual(seen[0].shape, (1,))
                 self.assertEqual(args[1][0].shape, (1,))
             assert_array_equal(args[1][0], [3, 4] if stype == st.DSA else [107])
+
+    def test_pp_local_result_async_draft_copy(self):
+        t = torch.ones((1, 4), device=_DEV)
+        draft = EagleDraftInput(
+            hidden_states=t, topk_p=t, topk_index=t.long(), dsa_topk_indices=t.int()
+        )
+        r1, r2 = object(), object()
+        for enabled, reqs, ch, want in (
+            (True, [r1], None, True),
+            (True, [r1], r1, False),
+            (True, [r1, r2], r2, True),
+            (False, [r1], None, False),
+        ):
+            s = SchedulerPPMixin()
+            s.pp_group = NS(is_last_rank=True)
+            s._pp_prefill_draft_async_d2h = enabled
+            s.copy_stream_ctx, s.copy_stream, s.schedule_stream = (
+                nullcontext(),
+                Mock(),
+                object(),
+            )
+            s._pp_local_outputs = {0: (object(), object())}
+            s._pp_prep_batch_result = lambda *_a: GenerationBatchResult(
+                next_token_ids=torch.tensor([7], device=_DEV), next_draft_input=draft
+            )
+            s._pp_result_done_event = lambda _m: "done"
+            _, res, ev = s._pp_make_local_result(NS(reqs=reqs, chunked_req=ch), None, 0)
+            if _DEV.type == "cuda":
+                torch.cuda.synchronize()
+            self.assertEqual((ev, res.next_token_ids.tolist()), ("done", [7]))
+            self.assertEqual(res.prefill_draft_host is not None, want)
 
 
 if __name__ == "__main__":

@@ -270,6 +270,7 @@ class _LoopStage(mock.Mock):
     _pp_make_local_result = SchedulerPPMixin._pp_make_local_result
     _pp_make_skip_output_result = SchedulerPPMixin._pp_make_skip_output_result
     _pp_result_done_event = SchedulerPPMixin._pp_result_done_event
+    _pp_prefill_draft_async_d2h = SchedulerPPMixin._pp_prefill_draft_async_d2h
 
 
 def _run_loop(is_last_rank, kv_writes, hf_config=None):

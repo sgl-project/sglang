@@ -549,7 +549,11 @@ class SchedulerPPMixin:
             self.copy_stream.wait_stream(self.schedule_stream)
             self.copy_stream.wait_event(ready_event)
             batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
-            batch_result.next_token_ids = async_d2h(batch_result.next_token_ids)
+            copy_pp_prefill_result_to_host(
+                batch_result,
+                copy_draft=self._pp_prefill_draft_async_d2h
+                and any(req is not batch.chunked_req for req in batch.reqs),
+            )
             d2h_event = self._pp_result_done_event(mb_metadata)
         return None, batch_result, d2h_event
 
