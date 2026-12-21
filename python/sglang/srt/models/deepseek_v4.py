@@ -1707,8 +1707,9 @@ class MQALayer(MqaAttentionBase):
             and self.mega_wo_a[1].shape == (8, 1024, 32)
             and self.mega_wo_a[1].dtype == torch.int32
         ):
-            self.mega_wo_a_sf_t = pretranspose_wo_a_weight_scales(self.mega_wo_a[1])
-            precompile_wo_a_einsum_sm103()
+            self.use_sm103_wo_a_einsum = precompile_wo_a_einsum_sm103()
+            if self.use_sm103_wo_a_einsum:
+                self.mega_wo_a_sf_t = pretranspose_wo_a_weight_scales(self.mega_wo_a[1])
 
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input

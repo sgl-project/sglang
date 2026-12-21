@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import pathlib
 from typing import TYPE_CHECKING, Optional
 
@@ -12,6 +13,8 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
+
+logger = logging.getLogger(__name__)
 
 GROUPS, RANK, GROUP_K, SCALE_K, MAX_M = 8, 1024, 4096, 32, 128
 
@@ -38,8 +41,17 @@ def _jit_module() -> Module:
     )
 
 
-def precompile_wo_a_einsum_sm103() -> None:
-    _jit_module()
+@cache_once
+def precompile_wo_a_einsum_sm103() -> bool:
+    try:
+        _jit_module()
+    except Exception:
+        logger.warning(
+            "SM103 wo_a einsum JIT compilation failed. Falling back to DeepGEMM.",
+            exc_info=True,
+        )
+        return False
+    return True
 
 
 def pretranspose_wo_a_weight_scales(w_sf: torch.Tensor) -> torch.Tensor:
