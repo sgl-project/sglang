@@ -371,6 +371,79 @@ def decode_retraction_strategy(
     return "snapshot"
 
 
+def _mamba_pool_needing_backup(req_to_token_pool, allocator):
+    if allocator.cpu_copy_carries_mamba:
+        return None
+    if not req_to_token_pool.holds_state_slots:
+        return None
+    return allocator.state.pool
+
+
+def backup_to_cpu(req: Req, req_to_token_pool, token_to_kv_pool_allocator) -> None:
+    token_indices = req_to_token_pool.req_to_token[
+        req.kv.req_pool_idx, : req.seqlen - 1
+    ]
+    mamba_pool = _mamba_pool_needing_backup(
+        req_to_token_pool, token_to_kv_pool_allocator
+    )
+    req.kv.retraction_backup = RetractionBackup(
+        cpu_tensors=token_to_kv_pool_allocator.get_cpu_copy(
+            token_indices,
+            mamba_indices=req.kv.mamba_pool_idx,
+            req_pool_index=req.kv.req_pool_idx,
+            kv=req.kv,
+        ),
+        mamba_cpu=(
+            mamba_pool.get_cpu_copy(req.kv.mamba_pool_idx.unsqueeze(0))
+            if mamba_pool is not None and req.kv.holds_mamba
+            else None
+        ),
+        draft_cpu_tensors=tuple(
+            pool.get_cpu_copy(
+                token_indices,
+                mamba_indices=req.kv.mamba_pool_idx if owns_state else None,
+                req_pool_index=req.kv.req_pool_idx,
+            )
+            for pool, owns_state in zip(
+                token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+                token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+                strict=True,
+            )
+        ),
+    )
+
+
+def restore_from_cpu(req: Req, req_to_token_pool, token_to_kv_pool_allocator) -> None:
+    assert req.kv.retraction_backup is not None
+    token_indices = req_to_token_pool.req_to_token[
+        req.kv.req_pool_idx, : req.seqlen - 1
+    ]
+    mamba_cpu = req.kv.retraction_backup.mamba_cpu
+    if mamba_cpu is not None and req.kv.holds_mamba:
+        token_to_kv_pool_allocator.state.pool.load_cpu_copy(
+            mamba_cpu, req.kv.mamba_pool_idx.unsqueeze(0)
+        )
+    token_to_kv_pool_allocator.load_cpu_copy(
+        req.kv.retraction_backup.cpu_tensors,
+        token_indices,
+        mamba_indices=req.kv.mamba_pool_idx,
+        req_pool_index=req.kv.req_pool_idx,
+    )
+    for pool, owns_state, cpu_tensors in zip(
+        token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+        token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+        req.kv.retraction_backup.draft_cpu_tensors,
+        strict=True,
+    ):
+        pool.load_cpu_copy(
+            cpu_tensors,
+            token_indices,
+            mamba_indices=req.kv.mamba_pool_idx if owns_state else None,
+            req_pool_index=req.kv.req_pool_idx,
+        )
+    req.kv.retraction_backup = None
+
+
 def backup_kv_cache(
     req: Req,
     tree_cache: BasePrefixCache,
@@ -394,7 +467,7 @@ def backup_kv_cache(
         return True
     assert req.inflight_steps == 0, "Cannot snapshot a request with a pending result"
     if backend == "cpu_tensor":
-        req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
+        backup_to_cpu(req, req_to_token_pool, token_to_kv_pool_allocator)
         return True
     if req.seqlen <= 1:
         return True
@@ -413,7 +486,7 @@ def restore_kv_cache(
     backend: str,
 ) -> None:
     if backend == "cpu_tensor":
-        req.load_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
+        restore_from_cpu(req, req_to_token_pool, token_to_kv_pool_allocator)
         return
     if backend != "host_pool":
         raise ValueError(f"Unknown retraction backup backend: {backend}")
@@ -458,6 +531,11 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
     if backup.host_indices is not None:
         cast("UnifiedRadixCache", tree_cache).discard_kv_cache_backup(backup)
     req.kv.retraction_backup = None
+
+
+def holds_kv_resources(req: Req) -> bool:
+    """State can outlive the token row during partial allocation or release."""
+    return req.kv.holds_kv or req.kv.holds_mamba
 
 
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
