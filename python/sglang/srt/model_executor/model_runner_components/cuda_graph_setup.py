@@ -791,7 +791,10 @@ def capture_prefill_graph(
 
 
 def capture_decode_graph(
-    *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner] = None
+    *,
+    model_runner: ModelRunner,
+    prefill_runner: Optional[BaseRunner] = None,
+    capture_bs: tuple[int, ...] | None = None,
 ) -> Optional[BaseRunner]:
     """Capture device graphs."""
     if get_exec().moe.enable_paged_experts and not model_runner.is_draft_worker:
@@ -885,7 +888,10 @@ def capture_decode_graph(
                 },
             )
             GraphRunnerCls = graph_runners[model_runner.device]
-        runner = GraphRunnerCls(model_runner)
+        if capture_bs is not None and model_runner.device == "cuda":
+            runner = GraphRunnerCls(model_runner, capture_bs=capture_bs)
+        else:
+            runner = GraphRunnerCls(model_runner)
 
     runner.capture_usage = capture.usage
     # The runner owns the bucket list: a dp-local draft aligns by its local

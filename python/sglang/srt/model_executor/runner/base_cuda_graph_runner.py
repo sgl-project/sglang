@@ -18,6 +18,7 @@ from __future__ import annotations
 import bisect
 import gc
 import logging
+import math
 from abc import abstractmethod
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
@@ -79,6 +80,7 @@ def get_batch_sizes_to_capture(
     *,
     gathered_buffer_required: Optional[bool] = None,
     capture_bs: Optional[Sequence[int]] = None,
+    dispatch_max_bs: Optional[int] = None,
 ) -> Tuple[List[int], List[int]]:
     """Build the (capture_bs, compile_bs) lists for the decode runner.
 
@@ -120,7 +122,10 @@ def get_batch_sizes_to_capture(
 
     # pad `num_max_requests` to avoid being filtered out
     num_max_requests = ceil_align(num_max_requests, mul_base)
-    if max(capture_bs) > num_max_requests:
+    max_requested_bs = max(capture_bs)
+    if dispatch_max_bs is not None and dispatch_max_bs <= num_max_requests:
+        num_max_requests = dispatch_max_bs
+    elif max_requested_bs > num_max_requests:
         # In some cases (e.g., with a small GPU or --max-running-requests), the #max-running-requests
         # is very small. We add more values here to make sure we capture the maximum bs.
         capture_bs += [num_max_requests]
@@ -130,13 +135,22 @@ def get_batch_sizes_to_capture(
     capture_bs = [bs for bs in capture_bs if bs <= num_max_requests]
     capture_bs = list(sorted(set(capture_bs)))
 
+    if dispatch_max_bs is not None and not capture_bs:
+        # Substitute a bucket only when the dispatch limit dropped the last one.
+        step = mul_base // math.gcd(mul_base, alignment_width)
+        if max_requested_bs <= dispatch_max_bs or dispatch_max_bs < step:
+            return [], []
+        capture_bs = [dispatch_max_bs // step * step]
     assert len(capture_bs) > 0 and capture_bs[0] > 0, f"{capture_bs=}"
-    compile_bs = (
+    return capture_bs, get_compile_batch_sizes(capture_bs)
+
+
+def get_compile_batch_sizes(capture_bs: Sequence[int]) -> List[int]:
+    return (
         [bs for bs in capture_bs if bs <= get_exec().graph.torch_compile_max_bs]
         if get_flags().capture.enable_torch_compile
         else []
     )
-    return capture_bs, compile_bs
 
 
 class BaseCudaGraphRunner(BaseRunner):
