@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from sglang.benchmark.result_table import print_end, print_rows, print_title
+from sglang.benchmark.traffic_metrics import retokenize_output_len
+
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
@@ -173,12 +176,7 @@ def calculate_steady_state_metrics(
 
     output_lens = [output.output_len if output.success else 0 for output in outputs]
     retokenized_output_lens = [
-        (
-            len(tokenizer.encode(output.generated_text, add_special_tokens=False))
-            if output.success
-            else 0
-        )
-        for output in outputs
+        retokenize_output_len(output, tokenizer) for output in outputs
     ]
     total_output, total_output_retokenized, token_events = _output_tokens_in_window(
         outputs,
@@ -256,39 +254,35 @@ def steady_state_output_throughput(
 
 
 def print_steady_state_metrics(metrics: SteadyStateMetrics) -> None:
-    print("\n{s:{c}^{n}}".format(s=" Steady-State Result ", n=50, c="="))
-    print("{:<40} {:<10.2f}".format("Concurrency ratio:", metrics.concurrency_ratio))
-    print("{:<40} {:<10.2f}".format("Measurement duration (s):", metrics.duration))
-    print("{:<40} {:<10}".format("Minimum concurrency:", metrics.concurrency_threshold))
-    print("{:<40} {:<10}".format("Completed requests:", metrics.completed))
     if metrics.input_throughput is None:
-        print("{:<40} {:<10}".format("Input token throughput (tok/s):", "N/A"))
+        input_rows = [("Input token throughput (tok/s):", "N/A", "")]
     else:
-        print("{:<40} {:<10}".format("Input tokens:", metrics.total_input))
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Input token throughput (tok/s):", metrics.input_throughput
-            )
-        )
-    print("{:<40} {:<10.2f}".format("Generated tokens:", metrics.total_output))
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Output token throughput (tok/s):", metrics.output_throughput
-        )
+        input_rows = [
+            ("Input tokens:", metrics.total_input, ""),
+            ("Input token throughput (tok/s):", metrics.input_throughput, ".2f"),
+        ]
+    print_title("Steady-State Result")
+    print_rows(
+        [
+            ("Concurrency ratio:", metrics.concurrency_ratio, ".2f"),
+            ("Measurement duration (s):", metrics.duration, ".2f"),
+            ("Minimum concurrency:", metrics.concurrency_threshold, ""),
+            ("Completed requests:", metrics.completed, ""),
+            *input_rows,
+            ("Generated tokens:", metrics.total_output, ".2f"),
+            ("Output token throughput (tok/s):", metrics.output_throughput, ".2f"),
+            (
+                "Output throughput, retokenized (tok/s):",
+                metrics.output_throughput_retokenized,
+                ".2f",
+            ),
+            ("Average concurrency:", metrics.average_concurrency, ".2f"),
+            ("Peak concurrency:", metrics.peak_concurrency, ""),
+            (
+                "Peak output throughput (tok/s):",
+                metrics.peak_output_throughput,
+                ".2f",
+            ),
+        ]
     )
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Output throughput, retokenized (tok/s):",
-            metrics.output_throughput_retokenized,
-        )
-    )
-    print(
-        "{:<40} {:<10.2f}".format("Average concurrency:", metrics.average_concurrency)
-    )
-    print("{:<40} {:<10}".format("Peak concurrency:", metrics.peak_concurrency))
-    print(
-        "{:<40} {:<10.2f}".format(
-            "Peak output throughput (tok/s):", metrics.peak_output_throughput
-        )
-    )
-    print("=" * 50)
+    print_end()
