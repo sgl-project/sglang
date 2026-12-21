@@ -123,6 +123,60 @@ def _make_dummy_loader_module(
     return _DummyModel()
 
 
+def _make_ba_layer(input_size):
+    return MergedColumnParallelLinear(
+        input_size=input_size,
+        output_sizes=[48, 48],
+        bias=False,
+        quant_config=None,
+        parallel_group="tp",
+    )
+
+
+def _make_column(output_size, *, parallel_group="tp"):
+    return ColumnParallelLinear(
+        input_size=5120,
+        output_size=output_size,
+        bias=False,
+        quant_config=None,
+        parallel_group=parallel_group,
+    )
+
+
+def _make_qkvz_proj(hidden_size, output_sizes, gptq_cfg):
+    return MergedColumnParallelLinear(
+        input_size=hidden_size,
+        output_sizes=output_sizes,
+        bias=False,
+        quant_config=gptq_cfg,
+        parallel_group="tp",
+        prefix="model.layers.0.linear_attn.in_proj_qkvz",
+    )
+
+
+def _make_wna16_gptq_config():
+    return MoeWNA16Config.from_config(
+        {
+            "quant_method": "gptq",
+            "bits": 4,
+            "group_size": 128,
+            "desc_act": False,
+            "sym": True,
+            "packed_modules_mapping": Qwen3_5ForCausalLM.packed_modules_mapping,
+        }
+    )
+
+
+def _publish_tp4_context():
+    reset_context()
+    publish(
+        ServerArgs(model_path="dummy", device="cpu", tp_size=4, attn_dp_size=2),
+        role="test",
+        ranks=SpawnRanks(world_rank=0),
+    )
+    get_parallel().override_permanently(tp_group=None, attn_tp_group=None)
+
+
 class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
     def setUp(self):
         reset_context()
@@ -221,62 +275,26 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
 
     def test_check_marlin_supports_layer_tile_indivisible(self):
         """Verify check_marlin_supports_layer checks partition shape against Marlin tiles."""
-        layer_96 = MergedColumnParallelLinear(
-            input_size=5120,
-            output_sizes=[48, 48],
-            bias=False,
-            quant_config=None,
-            parallel_group="tp",
-        )
+        layer_96 = _make_ba_layer(5120)
         self.assertFalse(check_marlin_supports_layer(layer_96, group_size=128))
 
-        layer_128 = ColumnParallelLinear(
-            input_size=5120,
-            output_size=128,
-            bias=False,
-            quant_config=None,
-            parallel_group="tp",
-        )
+        layer_128 = _make_column(128)
         self.assertTrue(check_marlin_supports_layer(layer_128, group_size=128))
 
     def test_check_marlin_supports_layer_resolves_parallel_group_pre_init(self):
         """Verify check_marlin_supports_layer resolves per-layer tp_group before partition attrs exist."""
-        reset_context()
-        publish(
-            ServerArgs(model_path="dummy", device="cpu", tp_size=4, attn_dp_size=2),
-            role="test",
-            ranks=SpawnRanks(world_rank=0),
-        )
-        get_parallel().override_permanently(tp_group=None, attn_tp_group=None)
+        _publish_tp4_context()
 
         # Simulate pre-create_weights state during LinearBase.__init__.
-        col_attn_tp = ColumnParallelLinear(
-            input_size=5120,
-            output_size=128,
-            bias=False,
-            quant_config=None,
-            parallel_group="attn_tp",
-        )
+        col_attn_tp = _make_column(128, parallel_group="attn_tp")
         del col_attn_tp.output_size_per_partition
         self.assertTrue(check_marlin_supports_layer(col_attn_tp, group_size=128))
 
-        col_tp = ColumnParallelLinear(
-            input_size=5120,
-            output_size=128,
-            bias=False,
-            quant_config=None,
-            parallel_group="tp",
-        )
+        col_tp = _make_column(128)
         del col_tp.output_size_per_partition
         self.assertFalse(check_marlin_supports_layer(col_tp, group_size=128))
 
-        col_replicated = ColumnParallelLinear(
-            input_size=5120,
-            output_size=128,
-            bias=False,
-            quant_config=None,
-            parallel_group="replicated",
-        )
+        col_replicated = _make_column(128, parallel_group="replicated")
         del col_replicated.output_size_per_partition
         self.assertTrue(check_marlin_supports_layer(col_replicated, group_size=128))
 
@@ -304,13 +322,7 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
 
     def test_gptq_marlin_rejects_quantized_incompatible_shape_without_exclusions(self):
         """Quantized layers with Marlin-incompatible TP partitions must raise instead of falling back to BF16."""
-        layer_96 = MergedColumnParallelLinear(
-            input_size=5120,
-            output_sizes=[48, 48],
-            bias=False,
-            quant_config=None,
-            parallel_group="tp",
-        )
+        layer_96 = _make_ba_layer(5120)
         with self.assertRaisesRegex(ValueError, "incompatible with GPTQMarlin"):
             self.quant_config.get_quant_method(
                 layer_96, prefix="model.layers.0.linear_attn.in_proj_ba"
@@ -318,13 +330,7 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
 
         # Quantized 64-head in_proj_ba at TP=4 (32 per rank) must fail loudly rather than
         # allocating an uninitialized BF16 parameter that skips .qweight/.scales loading.
-        reset_context()
-        publish(
-            ServerArgs(model_path="dummy", device="cpu", tp_size=4, attn_dp_size=2),
-            role="test",
-            ranks=SpawnRanks(world_rank=0),
-        )
-        get_parallel().override_permanently(tp_group=None, attn_tp_group=None)
+        _publish_tp4_context()
         with self.assertRaisesRegex(ValueError, "incompatible with GPTQMarlin"):
             MergedColumnParallelLinear(
                 input_size=5120,
@@ -338,13 +344,7 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
         # Compatible quantized layer succeeds (256 / TP=4 = 64); full negative
         # dynamic rules bypass Marlin check; positive overrides apply before
         # verify_marlin_supports_layer.
-        layer_256 = ColumnParallelLinear(
-            input_size=5120,
-            output_size=256,
-            bias=False,
-            quant_config=None,
-            parallel_group="tp",
-        )
+        layer_256 = _make_column(256)
         quant_method = self.quant_config.get_quant_method(
             layer_256, prefix="model.layers.0.self_attn.o_proj"
         )
@@ -449,13 +449,7 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
 
         # Even at TP=4 with 64 heads (partition=32) or TP=1 with 48 heads (partition=96),
         # checkpoint-dense in_proj_ba is instantiated as UnquantizedLinearMethod.
-        reset_context()
-        publish(
-            ServerArgs(model_path="dummy", device="cpu", tp_size=4, attn_dp_size=2),
-            role="test",
-            ranks=SpawnRanks(world_rank=0),
-        )
-        get_parallel().override_permanently(tp_group=None, attn_tp_group=None)
+        _publish_tp4_context()
         ba_tp4 = Qwen3_5GatedDeltaNet.create_ba_proj(
             None,
             hidden_size=5120,
@@ -520,13 +514,7 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
             }
         )
         gptq_cfg.set_checkpoint_tensor_names(tensor_names)
-        layer_96 = MergedColumnParallelLinear(
-            input_size=5120,
-            output_sizes=[48, 48],
-            bias=False,
-            quant_config=None,
-            parallel_group="tp",
-        )
+        layer_96 = _make_ba_layer(5120)
         self.assertIsInstance(
             gptq_cfg.get_quant_method(
                 layer_96, prefix="model.layers.0.linear_attn.in_proj_ba"
@@ -649,62 +637,41 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
             Qwen3NextForCausalLM.load_weights,
         )
         for loader_fn in dense_loaders:
-            with self.subTest(
-                loader=loader_fn.__qualname__, case="split_qweight_to_dense"
+            for case, weight_name, width in (
+                (
+                    "split_qweight_to_dense",
+                    "model.layers.0.linear_attn.in_proj_b.qweight",
+                    48,
+                ),
+                (
+                    "unified_qweight_to_dense",
+                    "model.layers.0.linear_attn.in_proj_ba.qweight",
+                    96,
+                ),
             ):
-                mod = _make_dummy_loader_module(dense_ba)
-                with self.assertRaisesRegex(ValueError, "Incompatible quantized"):
-                    loader_fn(
-                        mod,
-                        [
-                            (
-                                "model.layers.0.linear_attn.in_proj_b.qweight",
-                                torch.zeros(32, 48, dtype=torch.int32),
-                            )
-                        ],
-                    )
-            with self.subTest(
-                loader=loader_fn.__qualname__, case="unified_qweight_to_dense"
+                with self.subTest(loader=loader_fn.__qualname__, case=case):
+                    mod = _make_dummy_loader_module(dense_ba)
+                    with self.assertRaisesRegex(ValueError, "Incompatible quantized"):
+                        loader_fn(
+                            mod,
+                            [(weight_name, torch.zeros(32, width, dtype=torch.int32))],
+                        )
+            for case, weight_name, height in (
+                (
+                    "split_weight_to_quant",
+                    "model.layers.0.linear_attn.in_proj_b.weight",
+                    64,
+                ),
+                (
+                    "unified_weight_to_quant",
+                    "model.layers.0.linear_attn.in_proj_ba.weight",
+                    128,
+                ),
             ):
-                mod = _make_dummy_loader_module(dense_ba)
-                with self.assertRaisesRegex(ValueError, "Incompatible quantized"):
-                    loader_fn(
-                        mod,
-                        [
-                            (
-                                "model.layers.0.linear_attn.in_proj_ba.qweight",
-                                torch.zeros(32, 96, dtype=torch.int32),
-                            )
-                        ],
-                    )
-            with self.subTest(
-                loader=loader_fn.__qualname__, case="split_weight_to_quant"
-            ):
-                mod = _make_dummy_loader_module(quant_ba)
-                with self.assertRaisesRegex(ValueError, "Incompatible dense"):
-                    loader_fn(
-                        mod,
-                        [
-                            (
-                                "model.layers.0.linear_attn.in_proj_b.weight",
-                                torch.zeros(64, 256),
-                            )
-                        ],
-                    )
-            with self.subTest(
-                loader=loader_fn.__qualname__, case="unified_weight_to_quant"
-            ):
-                mod = _make_dummy_loader_module(quant_ba)
-                with self.assertRaisesRegex(ValueError, "Incompatible dense"):
-                    loader_fn(
-                        mod,
-                        [
-                            (
-                                "model.layers.0.linear_attn.in_proj_ba.weight",
-                                torch.zeros(128, 256),
-                            )
-                        ],
-                    )
+                with self.subTest(loader=loader_fn.__qualname__, case=case):
+                    mod = _make_dummy_loader_module(quant_ba)
+                    with self.assertRaisesRegex(ValueError, "Incompatible dense"):
+                        loader_fn(mod, [(weight_name, torch.zeros(height, 256))])
 
     def test_qwen3_5_gdn_gptq_in_proj_qkv_split_loading_gpu_and_cpu(self):
         """Qwen3_5GatedDeltaNet binds qweight/qzeros/scales/g_idx and loads split in_proj_qkv safely on GPU and CPU."""
@@ -729,14 +696,7 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
                 patch("sglang.srt.layers.linear._is_cpu", cpu_mode),
                 patch("sglang.srt.layers.parameter._is_cpu", cpu_mode),
             ):
-                proj = MergedColumnParallelLinear(
-                    input_size=hidden_size,
-                    output_sizes=output_sizes,
-                    bias=False,
-                    quant_config=gptq_cfg,
-                    parallel_group="tp",
-                    prefix="model.layers.0.linear_attn.in_proj_qkvz",
-                )
+                proj = _make_qkvz_proj(hidden_size, output_sizes, gptq_cfg)
                 Qwen3_5GatedDeltaNet._bind_packed_weight_loaders(proj)
 
                 qkv_qweight = torch.arange(
@@ -776,14 +736,7 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
             patch("sglang.srt.layers.linear._is_cpu", True),
             patch("sglang.srt.layers.parameter._is_cpu", True),
         ):
-            proj_next = MergedColumnParallelLinear(
-                input_size=hidden_size,
-                output_sizes=output_sizes,
-                bias=False,
-                quant_config=gptq_cfg,
-                parallel_group="tp",
-                prefix="model.layers.0.linear_attn.in_proj_qkvz",
-            )
+            proj_next = _make_qkvz_proj(hidden_size, output_sizes, gptq_cfg)
             qkv_qzeros = torch.arange(64, dtype=torch.int32).reshape(1, 64) + 100
             proj_next.qzeros.weight_loader(proj_next.qzeros, qkv_qzeros, (0, 1, 2))
             self.assertTrue(torch.equal(proj_next.qzeros[:, :64], qkv_qzeros))
@@ -803,16 +756,7 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
         """MoeWNA16Config propagates checkpoint manifest/mapper/dynamic rules for GPTQ and skips manifest for AWQ."""
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
-        cfg = MoeWNA16Config.from_config(
-            {
-                "quant_method": "gptq",
-                "bits": 4,
-                "group_size": 128,
-                "desc_act": False,
-                "sym": True,
-                "packed_modules_mapping": Qwen3_5ForCausalLM.packed_modules_mapping,
-            }
-        )
+        cfg = _make_wna16_gptq_config()
         self.assertTrue(cfg.uses_checkpoint_tensor_manifest)
         cfg.set_checkpoint_tensor_names(
             {
@@ -833,13 +777,7 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
             cfg.is_linear_unquantized("language_model.model.layers.0.self_attn.q_proj")
         )
 
-        ba_layer = MergedColumnParallelLinear(
-            input_size=256,
-            output_sizes=[48, 48],
-            bias=False,
-            quant_config=None,
-            parallel_group="tp",
-        )
+        ba_layer = _make_ba_layer(256)
         self.assertIsInstance(
             cfg.get_quant_method(
                 ba_layer, "language_model.model.layers.0.linear_attn.in_proj_ba"
@@ -874,16 +812,7 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
             "sglang.srt.layers.quantization.moe_wna16.GPTQMarlinConfig.is_gptq_marlin_compatible",
             return_value=True,
         ):
-            marlin_cfg = MoeWNA16Config.from_config(
-                {
-                    "quant_method": "gptq",
-                    "bits": 4,
-                    "group_size": 128,
-                    "desc_act": False,
-                    "sym": True,
-                    "packed_modules_mapping": Qwen3_5ForCausalLM.packed_modules_mapping,
-                }
-            )
+            marlin_cfg = _make_wna16_gptq_config()
         self.assertTrue(marlin_cfg.use_marlin)
         self.assertIsInstance(marlin_cfg._get_gptq_config(), GPTQMarlinConfig)
         marlin_cfg.set_checkpoint_tensor_names(
