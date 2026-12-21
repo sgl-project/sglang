@@ -25,9 +25,9 @@ _CAPABILITY = CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))
 
 # Per-device scratch, allocated once and never freed: the post-verify CUDA graphs share one
 # memory pool across batch sizes and slots, and a slot's outputs must outlive the other slot's
-# replay, so the captured body allocates exactly what the stock tree sampling does. Every call
-# is a verify on the worker's forward stream (eager, or a post-verify graph replay on the
-# current stream), so calls never overlap on it.
+# replay, so the captured body allocates only a zeroed draft_probs beyond the stock tree
+# sampling. Every call is a verify on the worker's forward stream (eager, or a post-verify
+# graph replay on the current stream), so calls never overlap on it.
 _scratch: dict = {}
 
 
@@ -103,14 +103,14 @@ def tree_speculative_sampling_target_only(
     uniform_samples: torch.Tensor,
     uniform_samples_for_final_sampling: torch.Tensor,
     target_probs: torch.Tensor,
-    draft_probs: torch.Tensor,
+    draft_probs: torch.Tensor | None = None,
     threshold_single: float = 1.0,
     threshold_acc: float = 1.0,
     deterministic: bool = True,
 ) -> None:
     """sglang.kernels.ops.speculative.sampling.tree_speculative_sampling_target_only, bitwise:
-    the same outputs. It also takes a zeroed draft_probs buffer, which the stock kernel no
-    longer needs."""
+    the same outputs. These kernels still read the rejected tokens from a zeroed draft_probs
+    buffer, allocated here unless the caller passes one."""
     bs, _, vocab = target_probs.shape
     vec_size = math.gcd(4, vocab)
     nchunks = _num_chunks(vocab)
@@ -118,6 +118,8 @@ def tree_speculative_sampling_target_only(
         raise ValueError(
             f"multi-CTA tree sampling: batch {bs} or {nchunks} chunks past the scratch"
         )
+    if draft_probs is None:
+        draft_probs = torch.zeros_like(target_probs)
     bufs = _scratch_for(target_probs.device)
     meta = bufs["meta"][:bs]
     chunk_sums = bufs["chunk_sums"][: 2 * bs * nchunks].view(2, bs, nchunks)

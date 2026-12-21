@@ -66,7 +66,7 @@ def benchmark(vocab_size: int, batch_size: int, impl: str):
         if not mcta.applies(kwargs["target_probs"]):
             marker.skip("the multi-CTA kernels are checked on SM 10.x only")
         fn = mcta.tree_speculative_sampling_target_only
-        # Only these kernels still read a zeroed draft_probs buffer.
+        # Passed in so the gated line times the kernels, not the zeroing.
         kwargs["draft_probs"] = torch.zeros_like(kwargs["target_probs"])
     else:
         fn = stock_tree

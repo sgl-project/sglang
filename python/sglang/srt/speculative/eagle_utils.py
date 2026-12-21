@@ -1119,11 +1119,9 @@ def _tree_accept(
             # target-only tree kernel masks the rejected tokens itself.
             sampling_fn = partial(sampling_fn, draft_probs=draft_probs)
         elif multi_cta_verify_sampling.applies(target_probs):
-            # Bitwise to the stock tree sampler. These kernels still read the
-            # rejected tokens from a zeroed draft_probs buffer.
-            sampling_fn = partial(
-                multi_cta_verify_sampling.tree_speculative_sampling_target_only,
-                draft_probs=torch.zeros_like(target_probs),
+            # Bitwise to the stock tree sampler.
+            sampling_fn = (
+                multi_cta_verify_sampling.tree_speculative_sampling_target_only
             )
 
         coins, coins_for_final_sampling = _verify_coins(
