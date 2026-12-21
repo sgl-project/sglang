@@ -607,7 +607,7 @@ class TestAutoPipelineGroups(CustomTestCase):
             ipc_a2a_multi,
         )
 
-        def groups(rows, heads, world=4, min_waves=ipc_a2a_multi._MIN_GROUP_WAVES):
+        def groups(rows, heads, world=4, min_waves=None):
             plan = ipc_a2a_multi._PipelinePlan(
                 batch=1,
                 s_local=rows // world,
@@ -618,6 +618,8 @@ class TestAutoPipelineGroups(CustomTestCase):
                 world=world,
                 groups=-1,
             )
+            if min_waves is None:
+                return ipc_a2a_multi._auto_pipeline_groups(plan)
             return ipc_a2a_multi._auto_pipeline_groups(plan, min_waves=min_waves)
 
         with mock.patch.object(torch.cuda, "current_device", return_value=0):
