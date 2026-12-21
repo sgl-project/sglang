@@ -8,6 +8,7 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include "canary_bindings.cuh"
 #include "canary_common.cuh"
 #include <cstdint>
 
@@ -18,8 +19,7 @@ namespace canary {
 constexpr uint32_t kCanaryInfoBlockSize = 128;
 
 struct CanaryInfoKernelParams {
-  const uint8_t* canary_buf;
-  int64_t slot_stride_bytes;
+  LabelRows labels;
   const int64_t* out_cache_loc;
   const int32_t* next_token_ids;
   const int32_t* accept_lens;
@@ -57,13 +57,13 @@ __global__ void canary_info_kernel(const CanaryInfoKernelParams __grid_constant_
     p.canary_info_out[flat] = 0;
     return;
   }
-  const uint64_t prefix = compute_slot_hash(p.canary_buf, p.slot_stride_bytes, slot);
+  const uint64_t prefix = compute_slot_hash(p.labels, slot);
   const uint64_t sampling = canary_info_sampling_digest(p, row);
   const uint64_t token = static_cast<uint64_t>(p.next_token_ids[flat]);
   p.canary_info_out[flat] = static_cast<int64_t>(splitmix64_mix3(prefix, token, sampling));
 }
 
-inline void canary_info_cuda(
+void canary_info_cuda(
     tvm::ffi::TensorView canary_buf,
     tvm::ffi::TensorView out_cache_loc,
     tvm::ffi::TensorView next_token_ids,
@@ -76,14 +76,12 @@ inline void canary_info_cuda(
     tvm::ffi::TensorView canary_info_out) {
   using namespace host;
 
-  SymbolicSize N_slots = {"num_canary_slots"};
-  SymbolicSize N_stride = {"slot_stride_bytes"};
   SymbolicSize N_rows = {"num_rows"};
   SymbolicSize N_draft_tokens = {"num_draft_tokens"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
 
-  TensorMatcher({N_slots, N_stride}).with_dtype<uint8_t>().with_device<kDLGPU>(device_).verify(canary_buf);
+  const LabelRows labels = match_label_rows(canary_buf, device_);
   TensorMatcher({N_rows, N_draft_tokens})
       .with_dtype<int64_t>()
       .with_device<kDLGPU>(device_)
@@ -101,17 +99,9 @@ inline void canary_info_cuda(
       .verify(min_ps);
   TensorMatcher({N_rows}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(top_ks);
 
-  const int64_t slot_stride_bytes = N_stride.unwrap();
   const int64_t num_rows = N_rows.unwrap();
   const int64_t num_draft_tokens = N_draft_tokens.unwrap();
   const DLDevice device = device_.unwrap();
-
-  RuntimeCheck(
-      slot_stride_bytes >= static_cast<int64_t>(kCanaryFieldsPerSlot * sizeof(int64_t)),
-      "canary_info: slot_stride_bytes must hold at least ",
-      static_cast<int64_t>(kCanaryFieldsPerSlot * sizeof(int64_t)),
-      " bytes per slot, got ",
-      slot_stride_bytes);
 
   const int64_t total = num_rows * num_draft_tokens;
   if (total == 0) {
@@ -119,8 +109,7 @@ inline void canary_info_cuda(
   }
 
   CanaryInfoKernelParams p{};
-  p.canary_buf = static_cast<const uint8_t*>(canary_buf.data_ptr());
-  p.slot_stride_bytes = slot_stride_bytes;
+  p.labels = labels;
   p.out_cache_loc = static_cast<const int64_t*>(out_cache_loc.data_ptr());
   p.next_token_ids = static_cast<const int32_t*>(next_token_ids.data_ptr());
   p.accept_lens = has_accept_lens != 0 ? static_cast<const int32_t*>(accept_lens.data_ptr()) : nullptr;

@@ -76,7 +76,10 @@ class TestRealKvSources(PoolPatcherHelper, CustomTestCase):
         tensor = torch.zeros(4, 16, dtype=torch.uint8, device=self.device)
         sources = tuple(
             RealKvSource(
-                tensor=tensor, page_size=1, num_bytes_per_token=16, read_bytes=16
+                tensor=tensor,
+                page_size=1,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
             )
             for _ in range(MAX_REAL_KV_SOURCES + 1)
         )
