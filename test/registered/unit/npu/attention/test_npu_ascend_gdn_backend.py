@@ -92,6 +92,7 @@ def _make_layer_cache(
 def _make_backend():
     """Build an instance without the heavy NPU base __init__."""
     backend = object.__new__(AscendGDNAttnBackend)
+    backend._is_npu_arch22 = False
     backend.forward_metadata = None
     backend.graph_mode = False
     backend.conv_states_shape = torch.Size((2, 4, 24))
@@ -152,6 +153,10 @@ class TestInit(CustomTestCase):
         with (
             patch.object(AscendMambaAttnBackendBase, "__init__", lambda self, mr: None),
             patch(
+                "sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend.is_npu_arch22",
+                return_value=True,
+            ),
+            patch(
                 "sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend.bound_linear_attn_backends",
                 return_value=bound,
             ),
@@ -161,6 +166,7 @@ class TestInit(CustomTestCase):
         # [layers, pool, window, channels] is transposed to [..., channels, window].
         self.assertEqual(backend.conv_states_shape, torch.Size((2, 5, 3)))
         self.assertIsInstance(backend.kernel_dispatcher, GDNKernelDispatcher)
+        self.assertTrue(backend._is_npu_arch22)
 
 
 class TestPrepareGdnInputs(CustomTestCase):
@@ -486,12 +492,27 @@ class TestForwardExtend(CustomTestCase):
 
 
 class TestChunkGdn(CustomTestCase):
-    def test_chunk_gdn_returns_state_and_h(self):
+    def _inputs(self, *, initial_state_dtype=torch.float32, k_dim=4, v_dim=4):
+        q = torch.zeros(6, 2, k_dim, dtype=torch.bfloat16)
+        k = torch.zeros(6, 2, k_dim, dtype=torch.bfloat16)
+        v = torch.zeros(6, 2, v_dim, dtype=torch.bfloat16)
+        g = torch.zeros(6, 2)
+        beta = torch.zeros(6, 2, dtype=torch.bfloat16)
+        initial_state = (
+            torch.zeros(2, 2, v_dim, k_dim, dtype=initial_state_dtype)
+            if initial_state_dtype is not None
+            else None
+        )
+        cu_seqlens = torch.tensor([0, 3, 6], dtype=torch.int32)
+        return q, k, v, g, beta, initial_state, cu_seqlens
+
+    def test_chunk_gdn_arch35_fp32_initial_state(self):
         backend = _make_backend()
+        backend._is_npu_arch22 = False
         backend.actual_seq_lengths = torch.tensor([3, 3], dtype=torch.int32)
-        q = torch.zeros(6, 2, 4)
-        k = torch.zeros(6, 2, 4)
-        v = torch.zeros(6, 2, 2, 4)
+        q, k, v, g, beta, initial_state, cu_seqlens = self._inputs(
+            initial_state_dtype=torch.float32
+        )
         chunk_out = (torch.zeros(6, 2, 4), torch.zeros(2, 2, 4, 4))
         with (
             patch.object(gdn_mod, "l2norm_fwd", MagicMock(side_effect=lambda t: t)),
@@ -501,21 +522,125 @@ class TestChunkGdn(CustomTestCase):
             patch.object(
                 gdn_mod, "chunk_gated_delta_rule", MagicMock(return_value=chunk_out)
             ) as kernel,
+            patch.object(gdn_mod, "chunk_gated_delta_rule_npu") as triton_kernel,
         ):
             out, last_state, h = backend.chunk_gdn(
-                q,
-                k,
-                v,
-                torch.zeros(6, 2),
-                torch.zeros(6, 2),
-                torch.zeros(2, 2, 4, 4),
-                torch.tensor([0, 3, 6], dtype=torch.int32),
+                q, k, v, g, beta, initial_state, cu_seqlens
             )
         self.assertIs(out, chunk_out[0])
         self.assertIs(last_state, chunk_out[1])
         self.assertEqual(h.shape, (2, 2, 4, 4))
+        # The SSM state pool is fp32 while q/k/v are bf16.
+        self.assertEqual(h.dtype, torch.float32)
         prep.assert_called_once()
         kernel.assert_called_once()
+        triton_kernel.assert_not_called()
+
+    def test_chunk_gdn_arch22_bf16_initial_state(self):
+        backend = _make_backend()
+        backend._is_npu_arch22 = True
+        backend.actual_seq_lengths = torch.tensor([3, 3], dtype=torch.int32)
+        q, k, v, g, beta, initial_state, cu_seqlens = self._inputs(
+            initial_state_dtype=torch.bfloat16
+        )
+        chunk_out = (
+            torch.zeros(6, 2, 4),
+            torch.zeros(2, 2, 4, 4, dtype=torch.bfloat16),
+        )
+        with (
+            patch.object(gdn_mod, "l2norm_fwd", MagicMock(side_effect=lambda t: t)),
+            patch.object(
+                gdn_mod, "prepare_chunk_indices", MagicMock(return_value=[0, 1])
+            ),
+            patch.object(
+                gdn_mod, "chunk_gated_delta_rule", MagicMock(return_value=chunk_out)
+            ) as kernel,
+            patch.object(gdn_mod, "chunk_gated_delta_rule_npu") as triton_kernel,
+        ):
+            out, last_state, h = backend.chunk_gdn(
+                q, k, v, g, beta, initial_state, cu_seqlens
+            )
+        self.assertIs(out, chunk_out[0])
+        self.assertIs(last_state, chunk_out[1])
+        self.assertEqual(h.shape, (2, 2, 4, 4))
+        self.assertEqual(h.dtype, torch.bfloat16)
+        kernel.assert_called_once()
+        triton_kernel.assert_not_called()
+
+    def test_chunk_gdn_none_initial_state_uses_k_dtype(self):
+        backend = _make_backend()
+        backend._is_npu_arch22 = True
+        backend.actual_seq_lengths = torch.tensor([3, 3], dtype=torch.int32)
+        q, k, v, g, beta, initial_state, cu_seqlens = self._inputs(
+            initial_state_dtype=None
+        )
+        chunk_out = (
+            torch.zeros(6, 2, 4),
+            torch.zeros(2, 2, 4, 4, dtype=torch.bfloat16),
+        )
+        with (
+            patch.object(gdn_mod, "l2norm_fwd", MagicMock(side_effect=lambda t: t)),
+            patch.object(
+                gdn_mod, "prepare_chunk_indices", MagicMock(return_value=[0, 1])
+            ),
+            patch.object(
+                gdn_mod, "chunk_gated_delta_rule", MagicMock(return_value=chunk_out)
+            ) as kernel,
+            patch.object(gdn_mod, "chunk_gated_delta_rule_npu") as triton_kernel,
+        ):
+            out, last_state, h = backend.chunk_gdn(
+                q, k, v, g, beta, initial_state, cu_seqlens
+            )
+        self.assertIs(out, chunk_out[0])
+        self.assertIs(last_state, chunk_out[1])
+        self.assertEqual(h.shape, (2, 2, 4, 4))
+        self.assertEqual(h.dtype, k.dtype)
+        kernel.assert_called_once()
+        triton_kernel.assert_not_called()
+
+    def test_chunk_gdn_arch22_fp32_initial_state_falls_back_to_triton(self):
+        backend = _make_backend()
+        backend._is_npu_arch22 = True
+        backend.actual_seq_lengths = torch.tensor([3, 3], dtype=torch.int32)
+        q, k, v, g, beta, initial_state, cu_seqlens = self._inputs(
+            initial_state_dtype=torch.float32, k_dim=4, v_dim=6
+        )
+        triton_out = (
+            torch.zeros(1, 6, 2, 6, dtype=torch.bfloat16),
+            torch.zeros(2, 2, 4, 6, dtype=torch.float32),
+            torch.zeros(1, 2, 2, 4, 6, dtype=torch.bfloat16),
+        )
+        with (
+            patch.object(gdn_mod, "l2norm_fwd", MagicMock(side_effect=lambda t: t)),
+            patch.object(gdn_mod, "prepare_chunk_indices") as prep,
+            patch.object(gdn_mod, "chunk_gated_delta_rule") as ascendc_kernel,
+            patch.object(
+                gdn_mod,
+                "chunk_gated_delta_rule_npu",
+                MagicMock(return_value=triton_out),
+            ) as triton_kernel,
+        ):
+            out, last_state, h = backend.chunk_gdn(
+                q, k, v, g, beta, initial_state, cu_seqlens
+            )
+
+        prep.assert_not_called()
+        ascendc_kernel.assert_not_called()
+        triton_kernel.assert_called_once()
+        args = triton_kernel.call_args.args
+        kwargs = triton_kernel.call_args.kwargs
+        self.assertEqual(args[0].shape, (1, 6, 2, 4))
+        self.assertEqual(args[2].shape, (1, 6, 2, 6))
+        self.assertEqual(kwargs["initial_state"].shape, (2, 2, 4, 6))
+        self.assertTrue(kwargs["initial_state"].is_contiguous())
+        self.assertTrue(kwargs["output_final_state"])
+        self.assertTrue(torch.equal(kwargs["cu_seqlens"], cu_seqlens))
+        self.assertEqual(out.shape, (6, 2, 6))
+        self.assertEqual(out.dtype, torch.bfloat16)
+        self.assertEqual(last_state.shape, (2, 2, 6, 4))
+        self.assertEqual(last_state.dtype, torch.float32)
+        self.assertEqual(h.shape, (2, 2, 6, 4))
+        self.assertEqual(h.dtype, torch.bfloat16)
 
 
 class TestFusedRecurrentGatedDeltaRuleUpdate(CustomTestCase):
