@@ -142,8 +142,20 @@ class DSparkSharedModulesProvider(Protocol):
     draft its vocabulary modules instead of exposing `lm_head` /
     `get_input_embeddings`.
 
-    Both modules must carry the raw vocab `weight`; the draft reads the weights
-    directly, so any target-only postprocessing in their `forward` is skipped.
+    The first item is the embedding. The draft calls it on token ids, so it must
+    be callable and its `forward` must be the plain vocab lookup.
+
+    The second item is the LM head. The draft reads its raw `weight` directly,
+    so any target-only postprocessing in its `forward` is skipped, and it also
+    reads these attributes (checked at startup, see
+    `DSparkWorkerV2._resolve_target_dspark_modules`):
+      - always: `weight`, `quant_method` (None when the head is not quantized),
+        `org_vocab_size`
+      - with the Markov TP shard (`SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD`, on by
+        default): `tp_size`, `num_embeddings_per_partition`,
+        `num_embeddings_padded`, and `shard_indices` with
+        `org_vocab_start_index` / `org_vocab_end_index`
+      - optionally: `use_attn_tp_group`
     """
 
     def get_dspark_shared_modules(
@@ -385,8 +397,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
         else:
             target_model = self.target_worker.model_runner.model
-            embed_tokens, lm_head = self._resolve_target_dspark_modules(target_model)
-            lm_head = unwrap_lora_layer(lm_head)
+            embed_tokens, lm_head = self._resolve_target_dspark_modules(
+                target_model,
+                markov_tp_shard=bool(
+                    getattr(
+                        getattr(self.draft_model, "markov_head", None),
+                        "_opt_markov_w2_tp_shard",
+                        False,
+                    )
+                ),
+            )
             if lm_head is None or not hasattr(lm_head, "weight"):
                 raise RuntimeError(
                     f"DSpark requires {type(target_model).__name__} to expose an "
@@ -394,7 +414,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
             with draft_model_scope():
                 self.draft_model.attach_shared_modules(
-                    embed_tokens=unwrap_lora_layer(embed_tokens), lm_head=lm_head
+                    embed_tokens=embed_tokens, lm_head=lm_head
                 )
         self._target_hidden_projection_enabled = False
 
@@ -676,8 +696,50 @@ class DSparkWorkerV2(BaseSpecWorker):
             return target_model.get_input_embeddings()
         return target_model.model.get_input_embeddings()
 
-    def _resolve_target_dspark_modules(self, target_model):
-        """Return the target's (embed_tokens, lm_head) for the draft to share."""
+    def _resolve_target_dspark_modules(self, target_model, *, markov_tp_shard: bool):
+        """Return the target's LoRA-unwrapped (embed_tokens, lm_head) for the
+        draft to share. A provider's modules are checked here, at init."""
+
+        def validate_provider_modules(embed_tokens, lm_head) -> None:
+            """Fail naming the target class and field when a provider's modules
+            lack what the draft reads from them later."""
+            where = f"{type(target_model).__name__}.get_dspark_shared_modules()"
+            if embed_tokens is None or not callable(embed_tokens):
+                raise RuntimeError(
+                    f"{where} must return a callable embedding module as its "
+                    f"first item, got {type(embed_tokens).__name__}."
+                )
+            if lm_head is None:
+                raise RuntimeError(
+                    f"{where} must return an lm_head as its second item."
+                )
+            required = ["weight", "quant_method", "org_vocab_size"]
+            if markov_tp_shard:
+                required += [
+                    "tp_size",
+                    "num_embeddings_per_partition",
+                    "num_embeddings_padded",
+                    "shard_indices",
+                ]
+            missing = [name for name in required if not hasattr(lm_head, name)]
+            if markov_tp_shard and hasattr(lm_head, "shard_indices"):
+                missing += [
+                    f"shard_indices.{name}"
+                    for name in ("org_vocab_start_index", "org_vocab_end_index")
+                    if not hasattr(lm_head.shard_indices, name)
+                ]
+            if missing:
+                hint = (
+                    " The Markov TP shard needs the partition fields; set "
+                    "SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD=0 to run without it."
+                    if markov_tp_shard
+                    else ""
+                )
+                raise RuntimeError(
+                    f"{where} returned an lm_head ({type(lm_head).__name__}) "
+                    f"missing {', '.join(missing)}.{hint}"
+                )
+
         if isinstance(target_model, DSparkSharedModulesProvider):
             modules = target_model.get_dspark_shared_modules()
             if not isinstance(modules, tuple) or len(modules) != 2:
@@ -685,10 +747,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                     f"{type(target_model).__name__}.get_dspark_shared_modules() "
                     "must return (embed_tokens, lm_head)."
                 )
-            return modules
+            embed_tokens, lm_head = (unwrap_lora_layer(m) for m in modules)
+            validate_provider_modules(embed_tokens, lm_head)
+            return embed_tokens, lm_head
         return (
-            self._resolve_target_embed_tokens(target_model),
-            getattr(target_model, "lm_head", None),
+            unwrap_lora_layer(self._resolve_target_embed_tokens(target_model)),
+            unwrap_lora_layer(getattr(target_model, "lm_head", None)),
         )
 
     @property
