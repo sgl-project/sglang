@@ -100,6 +100,11 @@ if TYPE_CHECKING:
     # distinct (n_local, n_peer, dtype) staging pairs kept; each is two
     # slots and is never freed, so multi-resolution serving needs a cap
     SGLANG_DIFFUSION_IPC_A2A_MAX_BUFFERS: int
+    # B200/sm_100: route dense non-causal head_dim=128 attention with H >= 4 and
+    # Sq, Skv >= 1024 through FlashInfer cute-dsl FMHA inside DynamicCudnnSDPAImpl
+    # (keeping H < 4, short-KV cross-attention, exact mode, and non-SM100 GPUs on
+    # their existing paths). Set 0 to disable for cuDNN SDPA A/B comparison.
+    SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL: bool
     # device-IPC K/V gather for a 2-rank K/V-gather SP group; ROCm only and off
     # by default while it is validated. Falls back to NCCL when unavailable.
     SGLANG_DIFFUSION_IPC_KV_GATHER: bool
@@ -397,6 +402,7 @@ _register_bool("SGLANG_DIFFUSION_IPC_A2A_MULTI", None)
 _register_number("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", int, -1)
 _register_number("SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS", float, 10000.0)
 _register_number("SGLANG_DIFFUSION_IPC_A2A_MAX_BUFFERS", int, 16)
+_register_bool("SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL", "true")
 # device-IPC K/V gather for a 2-rank K/V-gather SP group
 _register_bool("SGLANG_DIFFUSION_IPC_KV_GATHER")
 _register_number("SGLANG_DIFFUSION_IPC_KV_GATHER_MAX_BUFFERS", int, 8)
