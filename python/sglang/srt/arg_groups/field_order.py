@@ -615,7 +615,10 @@ POSITIONAL_FIELD_ORDER = (
     "_allow_legacy_dspine",
     "metrics_server_port",
     "kv_cache_dtype_skip_layers",
+    "enable_xpu_monokernel",
     "mm_decode_slots",
+    "gc_freeze_after_batches",
+    "gc_freeze_every_batches",
     "mm_preprocess_cache_admission",
 )
 # fmt: on
