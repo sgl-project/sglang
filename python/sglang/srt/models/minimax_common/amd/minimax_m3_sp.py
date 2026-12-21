@@ -623,9 +623,20 @@ class Prefill:
                     out[cuts[i]], *attn._m31_sp_o, residuals[i],
                     post.weight, post.variance_epsilon,
                 )
+                shared_local = None
                 if layer.is_layer_sparse:
                     weights = mlp._mxfp4_weights
-                    features, res = ph.attention_moe(*args, weights, **kw)
+                    sf = (
+                        None
+                        if (last or os.getenv("M31_V33_SP_LOCAL_SHARED", "1") == "0")
+                        else getattr(mlp, "_m31_sp_shared_full", None)
+                    )
+                    if sf is not None:
+                        features, res, shared_local = ph.attention_moe(
+                            *args, weights, shared_full=sf, **kw
+                        )
+                    else:
+                        features, res = ph.attention_moe(*args, weights, **kw)
                     partial = mlp._mxfp4_moe(features, weights, return_partials=True)
                     del features
                 else:
@@ -640,14 +651,17 @@ class Prefill:
                     nxt = nxt_layer.input_layernorm
                     value, res = ph.ffn_norm_qkv_a2a(
                         partial, res, nxt.weight, nxt.variance_epsilon,
-                        *nxt_layer.self_attn._m31_sp_qkv_full, **kw,
+                        *nxt_layer.self_attn._m31_sp_qkv_full,
+                        shared_local=shared_local, **kw,
                     )
                 else:
                     nxt = model.layers[li + 1].input_layernorm
                     q, s, res = ph.ffn_norm_gather(
-                        partial, res, nxt.weight, nxt.variance_epsilon, **kw
+                        partial, res, nxt.weight, nxt.variance_epsilon,
+                        shared_local=shared_local, **kw,
                     )
                     value = (q, s)
+                del shared_local
                 residuals[i] = res
                 # DSpark reads the unnormalized residual *after* the layer.
                 tap = None
