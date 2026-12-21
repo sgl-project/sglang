@@ -140,7 +140,60 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                         self.assertEqual(band.swa_index_lut.numel(), lut.numel())
                     else:
                         self.assertIsNone(band.swa_index_lut)
-                self.assertFalse(storage.carries_retraction)
+                self.assertEqual(
+                    storage.carries_retraction, name in _RETRACTION_CARRIED
+                )
+
+    def test_retraction_relocates_full_and_window_labels(self):
+        """Move full and window labels to different slots, dropping an evicted row."""
+        pool = _window_pool(self.device, mla=False)
+        full, window = attach_bands(
+            pool=pool,
+            config=dataclasses.replace(
+                self.config,
+                real_kv_hash_mode=RealKvHashMode.ALL,
+                fold_v_into_fingerprint=True,
+            ),
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+        for band, view in ((full, pool.full_kv_pool), (window, pool.swa_kv_pool)):
+            k, v = band.real_kv_sources
+            self.assertEqual(k.tensor.data_ptr(), view.k_buffer[0].data_ptr())
+            self.assertEqual(v.tensor.data_ptr(), view.v_buffer[0].data_ptr())
+
+        old = torch.tensor([1, 2], device=self.device)
+        new = torch.tensor([21, 22], device=self.device)
+        mapping = pool.full_to_swa_index_mapping
+        mapping[old] = torch.tensor([4, 5], device=self.device)
+        self.assertEqual(window.resolve_rows(old).tolist(), [4, 5])
+        full.labels[1].fill_(11)
+        full.labels[2].fill_(12)
+        window.labels[4].fill_(14)
+        window.labels[5].fill_(15)
+        backup = pool.get_cpu_copy(old)
+        full.labels.zero_()
+        window.labels.zero_()
+        mapping.zero_()
+        mapping[22] = 9
+        pool.load_cpu_copy(backup, new)
+        self.assertEqual(full.labels[new, 0].tolist(), [11, 12])
+        self.assertEqual(window.labels[[0, 9], 0].tolist(), [0, 15])
+
+    def test_unsupported_window_copy_keeps_native_payload(self):
+        """A window over MLA cannot filter a latent chunk as a list of tensors."""
+        pool = _window_pool(self.device, mla=True)
+        pool.full_to_swa_index_mapping[1] = 3
+        attach_bands(
+            pool=pool,
+            config=self.config,
+            device=self.device,
+            kv_token_id_vs_position_offset=0,
+        )
+        with _dcp():
+            backup = pool.get_cpu_copy(torch.tensor([1], device=self.device))
+        self.assertEqual(len(backup["full"]), pool.full_kv_pool.layer_num)
+        self.assertEqual(len(backup["swa"]), pool.swa_kv_pool.layer_num)
 
     def test_composite_pool_rejects_unserved_sub_pool_leaf(self):
         """HybridLinearKVPool wrapping an unserved MLA subclass must not be served."""
@@ -473,6 +526,14 @@ def _hybrid_linear_pool(device, *, mla: bool, dsa: bool = False) -> HybridLinear
         **(mla_kwargs if mla else {}),
         **(dsa_kwargs if dsa else {}),
     )
+
+
+# The pools whose CPU copy carries their labels: an HND pool refuses its copy,
+# a vectorized_5d one indexes its pages by slot, DSA's is a dict, and a window
+# restore would index an MLA chunk, one tensor, as rows.
+_RETRACTION_CARRIED = frozenset(
+    ("mha", "mxfp8", "mla", "window", "hybrid linear", "hybrid linear over mla")
+)
 
 
 def _served_pools(device) -> tuple[tuple[str, object], ...]:

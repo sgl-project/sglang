@@ -15,6 +15,7 @@ from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
     make_row_source,
     resolve_real_kv_read_bytes,
 )
+from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_label_copy
 from sglang.srt.kv_canary.storage.api import (
     CanaryBand,
     PoolKind,
@@ -87,7 +88,7 @@ class StaticCanaryStorage:
     @staticmethod
     def retraction_carried(pool: KVCache) -> bool:
         """Whether ``cpu_tensor`` retraction backup saves and restores labels."""
-        return False
+        return _retraction_carried(pool)
 
     @classmethod
     def attach(
@@ -124,6 +125,14 @@ class StaticCanaryStorage:
             # A window-only EAGLE step routes no layers to the full pool.
             if sub_pool.layer_ids
         )
+        # Build every band before changing any copy method. A window restore
+        # filters each sub-pool's own chunks, including its label rows.
+        if retraction:
+            for band in bands:
+                assert band.sub_pool is not None
+                patch_label_copy(
+                    router.view(band.sub_pool), label_buffers=(band.labels,)
+                )
         logger.info(
             "kv-canary static storage: pool=%s read_bytes=%d bands=%s "
             "sources=%s kv_token_id_vs_position_offset=%d carries_retraction=%s",
@@ -340,3 +349,47 @@ def _first_kept_layer(buffers: list[torch.Tensor]) -> torch.Tensor:
         if buffer.shape[0] > 0:
             return buffer
     raise NotImplementedError("kv-canary: no layer of this sub-pool keeps rows")
+
+
+def _retraction_carried(pool: KVCache) -> bool:
+    """Whether the label wrapper handles the CPU copy of every token sub-pool
+    of ``pool``: a list of per-layer entries, whose chunks a window restore
+    can filter when the sub-pool is a window."""
+    if isinstance(pool, SWAKVPool):
+        return _copy_carries_labels(
+            pool.full_kv_pool, window=False
+        ) and _copy_carries_labels(pool.swa_kv_pool, window=True)
+    # Its copy is its full-attention sub-pool's, beside the state the canary
+    # does not label.
+    if isinstance(pool, HybridLinearKVPool):
+        return _copy_carries_labels(pool.full_kv_pool, window=False)
+    return _copy_carries_labels(pool, window=False)
+
+
+def _copy_carries_labels(sub_pool: object, *, window: bool) -> bool:
+    if type(sub_pool) not in _SERVED_LEAF_POOLS:
+        return False
+    # An NHD MHA pool copies a list of [K, V] chunks per layer, with an FP4
+    # pool's per-token scales after them, MXFP8's [K, V, scales]. An HND pool
+    # refuses its copy; a vectorized_5d one indexes its pages by slot.
+    if isinstance(sub_pool, MHATokenToKVPool):
+        return sub_pool.kv_cache_layout == "nhd" and _copy_carries_scales(sub_pool)
+    # A DSA pool's copy is a dict. An MLA pool copies a list of latent chunks
+    # per layer, each one tensor, which a window restore would index as rows.
+    if isinstance(sub_pool, DSATokenToKVPool):
+        return False
+    if isinstance(sub_pool, MLATokenToKVPool):
+        return not window
+    return False
+
+
+def _copy_carries_scales(pool: MHATokenToKVPool) -> bool:
+    """Whether ``pool``'s CPU copy moves every per-slot scale its reader
+    needs. The MHA copy moves K and V with the per-token scales an FP4 pool
+    keeps; MXFP8's moves its block scales with them. Scales a quantization
+    method keeps in the native layout are left behind: a restore would pair
+    the labels with K and V read against the destination slots' old
+    scales."""
+    if isinstance(pool, (MHATokenToKVPoolMXFP8, MHATokenToKVPoolFP4)):
+        return True
+    return pool.native_k_scale_buffer is None
