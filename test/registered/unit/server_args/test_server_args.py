@@ -1033,6 +1033,22 @@ class TestPrepareServerArgs(CustomTestCase):
                 disaggregation_mode="decode",
             )
 
+        # A Hopper MXFP4 worker can verify 64 requests eagerly even when its
+        # largest graph captures only 32. Each request contributes six rows.
+        with (
+            override_platform(is_hip=False, is_sm90=True),
+            patch(
+                "sglang.srt.arg_groups.mega_moe_hook.resolving_view",
+                return_value=view(8, 8, 512, 32),
+            ),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(256),
+        ):
+            validate_mega_moe_token_budget(None, "DeepseekV4ForCausalLM")
+            with self.assertRaisesRegex(ValueError, "384"):
+                validate_mega_moe_token_budget(
+                    None, "DeepseekV4ForCausalLM", sm90_mxfp4=True
+                )
+
         self.assertEqual(
             mega_moe_decode_tokens_per_rank(view(16, 16, 4096, 4096)), 1536
         )
