@@ -10,6 +10,7 @@ or processes carrying the artifact's marker.
 """
 
 import contextlib
+import ctypes
 import errno
 import math
 import os
@@ -78,6 +79,19 @@ _MIN_CRIU_VERSION = (4, 3)
 _MIN_DIRECT_DRIVER_MAJOR = 580
 _CRIU_TIMEOUT_CUSHION_SECONDS = 5
 _CUDA_PLUGIN_NAME = "cuda_plugin.so"
+_LOOPBACK_IPS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+_LOOPBACK_OR_WILDCARD_IPS = _LOOPBACK_IPS | frozenset({"0.0.0.0", "::"})
+_SYS_PIDFD_GETFD = 438
+_LIBC = None
+
+
+def _get_libc():
+    global _LIBC
+    if _LIBC is None:
+        _LIBC = ctypes.CDLL(None, use_errno=True)
+    return _LIBC
+
+
 _CRIU_VERSION_PATTERN = re.compile(r"\bVersion:\s*(\d+)\.(\d+)(?:\.(\d+))?")
 _DRIVER_MAJOR_PATTERN = re.compile(r"^\s*(\d+)\b")
 
@@ -582,6 +596,143 @@ class SnapshotRuntime:
             if "anon_inode:[io_uring]" in self.descriptor_targets(pid)
         ]
 
+    def _pidfd_tcp_sockets(self, pid):
+        """Inspect TCP socket descriptors directly via ``pidfd_getfd``.
+
+        Linux omits ``bind()``-without-``listen()`` TCP sockets (such as
+        pre-reserved HTTP/metrics sockets) from ``/proc/net/tcp`` and
+        ``NETLINK_SOCK_DIAG`` because they stay in ``TCP_CLOSE``. Duplicating
+        each ``socket:[...]`` descriptor via ``pidfd_getfd`` lets us read its
+        bound local address via ``getsockname()``.
+        """
+        if not callable(getattr(os, "pidfd_open", None)):
+            return []
+        try:
+            fd_entries = list(Path(f"/proc/{pid}/fd").iterdir())
+        except OSError:
+            return []
+        socket_fds = []
+        for entry in fd_entries:
+            try:
+                if os.readlink(entry).startswith("socket:["):
+                    socket_fds.append(int(entry.name))
+            except (OSError, ValueError):
+                continue
+        if not socket_fds:
+            return []
+        try:
+            pidfd = os.pidfd_open(pid)
+        except OSError:
+            return []
+        libc = _get_libc()
+        results = []
+        try:
+            for target_fd in socket_fds:
+                dup = libc.syscall(_SYS_PIDFD_GETFD, pidfd, target_fd, 0)
+                if dup < 0:
+                    if ctypes.get_errno() == errno.ENOSYS:
+                        break
+                    continue
+                sock = None
+                try:
+                    sock = socket.socket(fileno=dup)
+                    if (
+                        sock.family not in (socket.AF_INET, socket.AF_INET6)
+                        or sock.type != socket.SOCK_STREAM
+                    ):
+                        continue
+                    sockname = sock.getsockname()
+                    lip, lport = sockname[0], sockname[1]
+                    if lport == 0:
+                        continue
+                    try:
+                        peername = sock.getpeername()
+                        rip, rport = peername[0], peername[1]
+                    except OSError:
+                        rip, rport = None, None
+                    if rip is not None:
+                        status = psutil.CONN_ESTABLISHED
+                    elif sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+                        status = psutil.CONN_LISTEN
+                    else:
+                        status = "BOUND"
+                    results.append((lip, lport, rip, rport, status))
+                except OSError:
+                    continue
+                finally:
+                    if sock is not None:
+                        sock.close()
+                    else:
+                        os.close(dup)
+        finally:
+            os.close(pidfd)
+        return results
+
+    def _process_tcp_sockets(self, pid):
+        try:
+            proc = psutil.Process(pid)
+            getter = getattr(proc, "net_connections", None) or proc.connections
+            connections = getter(kind="tcp")
+        except psutil.Error as error:
+            raise SnapshotRuntimeFailure(
+                f"cannot inspect TCP sockets of PID {pid}"
+            ) from error
+        sockets = []
+        seen = set()
+        for conn in connections:
+            if not conn.laddr or conn.laddr.port == 0:
+                continue
+            lip, lport = conn.laddr.ip, conn.laddr.port
+            if conn.raddr:
+                rip, rport = conn.raddr.ip, conn.raddr.port
+            else:
+                rip, rport = None, None
+            key = (lip, lport, rip, rport)
+            seen.add(key)
+            sockets.append((lip, lport, rip, rport, conn.status))
+        for lip, lport, rip, rport, status in self._pidfd_tcp_sockets(pid):
+            key = (lip, lport, rip, rport)
+            if key not in seen:
+                seen.add(key)
+                sockets.append((lip, lport, rip, rport, status))
+        return sockets
+
+    def unexpected_tcp_sockets(self, root_pid, pids, cuda_pids, dist_port):
+        """Bound TCP sockets the snapshot boundary does not account for.
+
+        At the capture barrier the root launcher must not hold any bound TCP
+        socket (HTTP, metrics, etc. bind after release). Inside the GPU worker,
+        PyTorch holds ``dist_port`` (loopback or wildcard listener plus its
+        loopback peer connection) and ``ProcessGroupGloo`` holds loopback-only
+        listeners bound via ``GLOO_SOCKET_IFNAME=lo``. Any other bound TCP
+        socket — including a pre-bound non-listening socket or a non-loopback
+        listener — would leak into the CRIU image unchecked.
+        """
+        cuda_set = set(cuda_pids)
+        unexpected = []
+        for pid in pids:
+            for lip, lport, rip, rport, status in self._process_tcp_sockets(pid):
+                if rip is not None:
+                    if (
+                        pid in cuda_set
+                        and pid != root_pid
+                        and lip in _LOOPBACK_IPS
+                        and rip in _LOOPBACK_IPS
+                        and (lport == dist_port or rport == dist_port)
+                    ):
+                        continue
+                    unexpected.append(
+                        f"pid={pid} {lip}:{lport}->{rip}:{rport} ({status})"
+                    )
+                    continue
+                if pid in cuda_set and pid != root_pid and status == psutil.CONN_LISTEN:
+                    if lport == dist_port and lip in _LOOPBACK_OR_WILDCARD_IPS:
+                        continue
+                    if lip in _LOOPBACK_IPS:
+                        continue
+                unexpected.append(f"pid={pid} {lip}:{lport} ({status})")
+        return unexpected
+
     def cache_escapes(self, targets, artifact_path, model_path):
         """Cache files still referenced outside the artifact."""
         escapes = set()
@@ -608,39 +759,63 @@ class SnapshotRuntime:
         except BaseException as error:
             failures.append(f"{label}: {error_detail(error)}")
 
-    def _owns(self, pid, artifact_path):
-        """Whether ``pid`` carries this artifact's ownership marker.
+    def _owns(self, pid, artifact_path, snapshot_id):
+        """Whether ``pid`` carries this artifact's path and unique snapshot id.
 
-        The marker is inherited only by the captured engine tree and the helpers
-        this runtime starts for it, so it is what makes a process ours to signal.
+        Both markers are inherited only by the captured engine tree and the
+        helpers started for it, so an engine from another artifact mounted at
+        the same path cannot match.
         """
-        marker = f"SGLANG_SNAPSHOT_DIR={artifact_path}".encode()
+        dir_marker = f"SGLANG_SNAPSHOT_DIR={artifact_path}".encode()
+        id_marker = f"SGLANG_SNAPSHOT_ID={snapshot_id}".encode()
         try:
             environment = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
         except OSError:
             return False
-        return marker in environment
+        return dir_marker in environment and id_marker in environment
 
-    def cleanup_tagged(self, artifact_path):
-        """Kill every process carrying this artifact's marker.
+    def _pid_in_cleanup_scope(self, pid, session, allowed):
+        if pid in allowed:
+            return True
+        if session is None:
+            return False
+        try:
+            return self._process_state(pid)[2] == session
+        except SnapshotRuntimeFailure:
+            return False
 
-        Retained as the fallback owner check: a tree that could not be pinned is
-        not ours to signal through handles, but it still carries the marker.
+    def cleanup_tagged(
+        self, artifact_path, snapshot_id, *, session=None, allowed_pids=None
+    ):
+        """Kill processes belonging to this snapshot's session or captured PIDs.
+
+        Retained as the fallback owner check when a tree could not be pinned;
+        requiring both the per-artifact snapshot id and membership in the
+        captured session or PID set prevents a failed attempt from touching
+        healthy engines restored from other artifacts in a shared PID namespace.
         """
+        allowed = set(allowed_pids or ())
+        if session is None and not allowed:
+            return
         killed = []
-        candidates = set()
-        candidates.update(
+        candidates = {
             int(path.name) for path in Path("/proc").iterdir() if path.name.isdecimal()
-        )
+        }
         for pid in sorted(candidates, reverse=True):
-            if pid <= 1 or pid == os.getpid() or not self._owns(pid, artifact_path):
+            if pid <= 1 or pid == os.getpid():
+                continue
+            if not self._pid_in_cleanup_scope(pid, session, allowed):
+                continue
+            if not self._owns(pid, artifact_path, snapshot_id):
                 continue
             try:
                 pidfd = os.pidfd_open(pid)
                 try:
                     # Re-check through the pinned handle: the PID may have been
                     # recycled between the scan and pidfd_open.
-                    if not self._owns(pid, artifact_path):
+                    if not self._pid_in_cleanup_scope(
+                        pid, session, allowed
+                    ) or not self._owns(pid, artifact_path, snapshot_id):
                         continue
                     signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                     killed.append(pid)
@@ -704,7 +879,7 @@ class SnapshotRuntime:
             os.fsdecode(argument) for argument in payload.split(b"\0") if argument
         )
 
-    def pin_restored_tree(self, artifact_path, root_pid, pids):
+    def pin_restored_tree(self, artifact_path, snapshot_id, root_pid, pids):
         """Take ownership of a restored tree, or refuse to signal it later.
 
         The tree is only ours if it carries this artifact's marker, every
@@ -738,7 +913,7 @@ class SnapshotRuntime:
                 raise SnapshotRuntimeFailure(
                     "restored root process command does not match the snapshot barrier"
                 )
-            if not self._owns(root_pid, artifact_path):
+            if not self._owns(root_pid, artifact_path, snapshot_id):
                 raise SnapshotRuntimeFailure(
                     "restored tree does not belong to this snapshot artifact"
                 )
@@ -823,7 +998,7 @@ class SnapshotRuntime:
             args.append("--plugin-option=cuda_plugin.backend=driver-api")
         return args
 
-    def dump_process_tree(self, root_pid, artifact_path, timeout):
+    def dump_process_tree(self, root_pid, artifact_path, snapshot_id, timeout):
         work = artifact_path / "work"
         seconds = _criu_internal_timeout(timeout)
         with self._isolated_plugin_dir(work) as libdir:
@@ -847,10 +1022,16 @@ class SnapshotRuntime:
                 ],
                 work / "dump-command.log",
                 timeout,
-                env=dict(os.environ, SGLANG_SNAPSHOT_DIR=str(artifact_path)),
+                env=dict(
+                    os.environ,
+                    SGLANG_SNAPSHOT_DIR=str(artifact_path),
+                    SGLANG_SNAPSHOT_ID=snapshot_id,
+                ),
             )
 
-    def restore_process_tree(self, artifact_path, work, pidfile, streams, timeout):
+    def restore_process_tree(
+        self, artifact_path, snapshot_id, work, pidfile, streams, timeout
+    ):
         # The captured streams are remapped onto the caller's descriptors, so
         # the restored engine logs where this command logs.
         inherit = [
@@ -880,7 +1061,11 @@ class SnapshotRuntime:
                 work / "command.log",
                 timeout,
                 pass_fds=tuple(fd for _resource, fd in streams),
-                env=dict(os.environ, SGLANG_SNAPSHOT_DIR=str(artifact_path)),
+                env=dict(
+                    os.environ,
+                    SGLANG_SNAPSHOT_DIR=str(artifact_path),
+                    SGLANG_SNAPSHOT_ID=snapshot_id,
+                ),
             )
 
     def _read_restored_pid(self, pidfile):
@@ -962,11 +1147,14 @@ class SnapshotRuntime:
                 path.unlink()
 
     def restore_dev_shm(self, artifact_path, records):
-        """Recreate /dev/shm files, accepting an identical leftover.
+        """Recreate /dev/shm files, replacing unreferenced owner-only leftovers.
 
-        A failed restore is retried on the same artifact, and CRIU needs the
-        file to exist with the captured bytes. An unrelated file under the same
-        name is never replaced.
+        A restored engine updates files such as ``sglang_loads_*.shm`` while
+        serving and does not unlink them on exit. Identical leftovers are
+        reused; owner-only leftovers that no live process holds open or mapped
+        are atomically replaced with the captured bytes; anything held by a
+        live process, owned by another user, group/world-accessible, or a
+        symlink is refused.
         """
         created = {}
         try:
@@ -984,9 +1172,12 @@ class SnapshotRuntime:
                 if target.exists() or target.is_symlink():
                     if self._same_dev_shm(target, source):
                         continue
-                    raise SnapshotSecurityError(
-                        f"/dev/shm file already exists: {target}"
-                    )
+                    if not self._replaceable_dev_shm(target):
+                        raise SnapshotSecurityError(
+                            f"/dev/shm file already exists: {target}"
+                        )
+                    self._replace_dev_shm(target, source, created)
+                    continue
                 fd = os.open(
                     target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
                 )
@@ -1010,6 +1201,95 @@ class SnapshotRuntime:
             return sha256_file(target) == sha256_file(source)
         except OSError:
             return False
+
+    def _replaceable_dev_shm(self, target):
+        try:
+            metadata = target.lstat()
+        except OSError:
+            return False
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            return False
+        if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+            return False
+        return not self._path_in_use(target, metadata)
+
+    def _path_in_use(self, target, metadata):
+        """Whether any live process has ``target`` open or memory-mapped."""
+        target_str = str(target)
+        target_deleted = f"{target_str} (deleted)"
+        target_id = (metadata.st_dev, metadata.st_ino)
+        target_dev = f"{os.major(metadata.st_dev):02x}:{os.minor(metadata.st_dev):02x}"
+        target_ino = str(metadata.st_ino)
+        shm_prefix = str(self.SHM_DIR) + os.sep
+        euid = os.geteuid()
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                fd_entries = list((entry / "fd").iterdir())
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                try:
+                    if entry.stat().st_uid == euid:
+                        return True
+                except OSError:
+                    pass
+                continue
+            except OSError:
+                continue
+            for fd_entry in fd_entries:
+                try:
+                    link = os.readlink(fd_entry)
+                except OSError:
+                    continue
+                if link == target_str or link == target_deleted:
+                    return True
+                if link.startswith(shm_prefix):
+                    try:
+                        fd_stat = os.stat(fd_entry)
+                    except OSError:
+                        continue
+                    if (fd_stat.st_dev, fd_stat.st_ino) == target_id:
+                        return True
+            try:
+                maps_text = (entry / "maps").read_text()
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                try:
+                    if entry.stat().st_uid == euid:
+                        return True
+                except OSError:
+                    pass
+                continue
+            except OSError:
+                continue
+            for line in maps_text.splitlines():
+                fields = line.split(None, 5)
+                if (
+                    len(fields) >= 5
+                    and fields[3] == target_dev
+                    and fields[4] == target_ino
+                ):
+                    return True
+                if len(fields) == 6 and fields[5] in (target_str, target_deleted):
+                    return True
+        return False
+
+    def _replace_dev_shm(self, target, source, created):
+        fd, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=self.SHM_DIR)
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                metadata = os.fstat(output.fileno())
+                with source.open("rb") as data:
+                    shutil.copyfileobj(data, output)
+            os.replace(temporary, target)
+            created[target] = (metadata.st_dev, metadata.st_ino)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
 
     # ------------------------------------------------------------------ #
     # readiness
@@ -1163,7 +1443,9 @@ class SnapshotRuntime:
         )
         return control.read_json(control_dir, control.READY, control.EngineInfo)
 
-    def inventory(self, artifact_path, root_pid, model_path, reported_gpu_uuid):
+    def inventory(
+        self, artifact_path, root_pid, model_path, reported_gpu_uuid, dist_port
+    ):
         """Collect the process tree, GPU holders and every external reference."""
         pids = self.tree_pids(root_pid)
         cuda_pids, gpu_uuid = self.cuda_holders(pids)
@@ -1176,6 +1458,11 @@ class SnapshotRuntime:
                 "engine owns io_uring state that CRIU cannot dump (pids: "
                 f"{', '.join(map(str, io_uring))}); start it with USE_LIBUV=0, "
                 "which snapshot create sets for its own child"
+            )
+        if sockets := self.unexpected_tcp_sockets(root_pid, pids, cuda_pids, dist_port):
+            raise SnapshotUsageError(
+                "engine holds unexpected bound TCP sockets at the snapshot "
+                f"barrier: {', '.join(sockets)}"
             )
         targets = self.referenced_paths(pids)
         if escapes := self.cache_escapes(targets, artifact_path, model_path):
@@ -1197,9 +1484,9 @@ class SnapshotRuntime:
             },
         )
 
-    def dump(self, artifact_path, inventory, timeout):
+    def dump(self, artifact_path, inventory, snapshot_id, timeout):
         remaps_before = set(self.SHM_DIR.glob("link_remap.*"))
-        self.dump_process_tree(inventory.root_pid, artifact_path, timeout)
+        self.dump_process_tree(inventory.root_pid, artifact_path, snapshot_id, timeout)
         new_remaps = set(self.SHM_DIR.glob("link_remap.*")) - remaps_before
         return msgspec.structs.replace(
             inventory,
@@ -1251,7 +1538,7 @@ class SnapshotRuntime:
                 f"processes survived the dump: {', '.join(map(str, surviving))}"
             )
 
-    def abort_create(self, root_pid, artifact_path, failures):
+    def abort_create(self, root_pid, artifact_path, snapshot_id, failures):
         """Stop the launched tree after a failed create."""
         process = self._children.pop(root_pid, None)
         if root_pid is not None:
@@ -1264,12 +1551,31 @@ class SnapshotRuntime:
                 process.wait(timeout=_CLEANUP_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
                 failures.append(f"engine process {root_pid} survived SIGKILL")
-        self._attempt(failures, "process sweep", self.cleanup_tagged, artifact_path)
+        if root_pid is not None:
+            self._attempt(
+                failures,
+                "process sweep",
+                lambda: self.cleanup_tagged(
+                    artifact_path,
+                    snapshot_id,
+                    session=root_pid,
+                    allowed_pids=(root_pid,),
+                ),
+            )
 
-    def stop_restored_tree(self, root_pid, artifact_path, failures):
+    def stop_restored_tree(self, root_pid, artifact_path, snapshot_id, pids, failures):
         """Best-effort teardown of a restore that will not be completed."""
         self._attempt(failures, "restore cleanup", self.cleanup_restored, root_pid)
-        self._attempt(failures, "process sweep", self.cleanup_tagged, artifact_path)
+        self._attempt(
+            failures,
+            "process sweep",
+            lambda: self.cleanup_tagged(
+                artifact_path,
+                snapshot_id,
+                session=root_pid,
+                allowed_pids=pids,
+            ),
+        )
 
     def discard_new_link_remaps(self, before):
         for path in set(self.SHM_DIR.glob("link_remap.*")) - before:
@@ -1283,7 +1589,8 @@ class SnapshotRuntime:
         if occupied := self.occupied_pids(manifest.pids):
             raise SnapshotUsageError(
                 "captured PIDs are already in use ("
-                f"{', '.join(map(str, occupied))}); use a fresh container PID namespace"
+                f"{', '.join(map(str, occupied))}); stop the existing process "
+                "tree or restore in a fresh container PID namespace"
             )
         if port == manifest.dist_port:
             raise SnapshotUsageError(
@@ -1300,12 +1607,15 @@ class SnapshotRuntime:
         work.mkdir()
         pidfile = work / "root-process.pid"
         created = {}
+        restore_started = False
         try:
             created = self.restore_dev_shm(artifact_path, manifest.dev_shm)
             stream_fds = (os.dup(sys.stdout.fileno()), os.dup(sys.stderr.fileno()))
+            restore_started = True
             try:
                 self.restore_process_tree(
                     artifact_path,
+                    manifest.snapshot_id,
                     work,
                     pidfile,
                     list(zip(manifest.stdio, stream_fds)),
@@ -1319,10 +1629,22 @@ class SnapshotRuntime:
                 raise SnapshotRuntimeFailure(
                     "restored root process PID differs from manifest"
                 )
-            self.pin_restored_tree(artifact_path, manifest.root_pid, manifest.pids)
+            self.pin_restored_tree(
+                artifact_path,
+                manifest.snapshot_id,
+                manifest.root_pid,
+                manifest.pids,
+            )
         except BaseException as error:
             failures = []
-            self.stop_restored_tree(manifest.root_pid, artifact_path, failures)
+            if restore_started:
+                self.stop_restored_tree(
+                    manifest.root_pid,
+                    artifact_path,
+                    manifest.snapshot_id,
+                    manifest.pids,
+                    failures,
+                )
             self._attempt(failures, "/dev/shm rollback", self.rollback_dev_shm, created)
             if failures:
                 raise SnapshotRuntimeFailure(

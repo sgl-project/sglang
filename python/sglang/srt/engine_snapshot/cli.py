@@ -56,7 +56,7 @@ def add_cli_args(parser):
 
     restore = commands.add_parser(
         "restore",
-        help="Restore an artifact on the captured GPU in a fresh container.",
+        help="Restore an artifact on the captured GPU into a free PID namespace.",
     )
     restore.add_argument(
         "--artifact",

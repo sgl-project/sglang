@@ -5,9 +5,10 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from snapshot_fixtures import ROOT_PID, SnapshotArtifacts
+from snapshot_fixtures import ROOT_PID, SNAPSHOT_ID, SnapshotArtifacts
 
 import sglang.srt.engine_snapshot.runtime as runtime_module
 from sglang.srt.engine_snapshot import control
@@ -58,6 +59,7 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
             tree_pids=[1],
             cuda_holders=([1], "GPU-1"),
             io_uring_pids=[],
+            unexpected_tcp_sockets=[],
             referenced_paths=set(),
         )
         fields.update(overrides)
@@ -231,9 +233,12 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
             patch.dict(os.environ, {"SGLANG_CRIU_PLUGIN_DIR": str(plugin_dir)}),
             patch.object(self.runtime, "_run", side_effect=fake_run),
         ):
-            self.runtime.dump_process_tree(ROOT_PID, self.artifact_path, 120.5)
+            self.runtime.dump_process_tree(
+                ROOT_PID, self.artifact_path, SNAPSHOT_ID, 120.5
+            )
             self.runtime.restore_process_tree(
                 self.artifact_path,
+                SNAPSHOT_ID,
                 self.artifact_path / "work",
                 self.artifact_path / "work" / "root.pid",
                 [("pipe:[1]", 1), ("pipe:[2]", 2)],
@@ -318,7 +323,9 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
                 str(self.artifact_path / "runtime/x"),
             }
         ):
-            captured = self.runtime.inventory(self.artifact_path, 1, "/model", "GPU-1")
+            captured = self.runtime.inventory(
+                self.artifact_path, 1, "/model", "GPU-1", 29500
+            )
         self.assertEqual(captured.shared_paths, {shared, unrelated})
         self.assertEqual((captured.pids, captured.cuda_pids), ([1], [1]))
 
@@ -337,6 +344,12 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
                 "holds GPU-2",
             ),
             (
+                "unexpected tcp socket",
+                {"unexpected_tcp_sockets": ["pid=1 0.0.0.0:9090 (NONE)"]},
+                SnapshotUsageError,
+                "unexpected bound TCP sockets",
+            ),
+            (
                 "escaped cache",
                 {"referenced_paths": {os.path.expanduser("~/.triton/cache/x")}},
                 SnapshotUsageError,
@@ -346,7 +359,122 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
         for name, overrides, error, expected in cases:
             with self.subTest(case=name), self.patched(**overrides):
                 with self.assertRaisesRegex(error, expected):
-                    self.runtime.inventory(self.artifact_path, 1, "/model", "GPU-1")
+                    self.runtime.inventory(
+                        self.artifact_path, 1, "/model", "GPU-1", 29500
+                    )
+
+    def test_unexpected_tcp_sockets_filters_allowed_and_rejects_leaks(self):
+        # Real pre-bound non-listening socket on root_pid (like reserve_metrics_socket).
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved:
+            reserved.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+            leaks = self.runtime.unexpected_tcp_sockets(
+                os.getpid(), [os.getpid()], [os.getpid()], 29500
+            )
+        self.assertTrue(any(f"127.0.0.1:{port}" in item for item in leaks), leaks)
+
+        def conn(lip, lport, status, rip=None, rport=None):
+            laddr = SimpleNamespace(ip=lip, port=lport)
+            raddr = SimpleNamespace(ip=rip, port=rport) if rip is not None else ()
+            return SimpleNamespace(laddr=laddr, raddr=raddr, status=status)
+
+        by_pid = {
+            100: [],
+            101: [
+                conn("::", 29500, runtime_module.psutil.CONN_LISTEN),
+                conn("127.0.0.1", 41234, runtime_module.psutil.CONN_LISTEN),
+                conn(
+                    "::ffff:127.0.0.1",
+                    29500,
+                    runtime_module.psutil.CONN_ESTABLISHED,
+                    "::ffff:127.0.0.1",
+                    52000,
+                ),
+                conn(
+                    "::ffff:127.0.0.1",
+                    52000,
+                    runtime_module.psutil.CONN_ESTABLISHED,
+                    "::ffff:127.0.0.1",
+                    29500,
+                ),
+            ],
+            102: [],
+        }
+
+        def fake_proc(pid):
+            return SimpleNamespace(net_connections=lambda kind="tcp": by_pid[pid])
+
+        with (
+            patch.object(runtime_module.psutil, "Process", side_effect=fake_proc),
+            patch.object(self.runtime, "_pidfd_tcp_sockets", return_value=[]),
+        ):
+            self.assertEqual(
+                self.runtime.unexpected_tcp_sockets(100, [100, 101, 102], [101], 29500),
+                [],
+            )
+
+        bad_cases = (
+            (
+                "root reserved",
+                100,
+                conn("127.0.0.1", 9090, runtime_module.psutil.CONN_NONE),
+            ),
+            (
+                "root listen",
+                100,
+                conn("0.0.0.0", 30000, runtime_module.psutil.CONN_LISTEN),
+            ),
+            (
+                "worker wildcard non-dist",
+                101,
+                conn("0.0.0.0", 9090, runtime_module.psutil.CONN_LISTEN),
+            ),
+            (
+                "worker reserved",
+                101,
+                conn("127.0.0.1", 9090, runtime_module.psutil.CONN_NONE),
+            ),
+            (
+                "worker external ip",
+                101,
+                conn("192.0.2.2", 41234, runtime_module.psutil.CONN_LISTEN),
+            ),
+            (
+                "worker external peer",
+                101,
+                conn(
+                    "127.0.0.1",
+                    50000,
+                    runtime_module.psutil.CONN_ESTABLISHED,
+                    "192.0.2.9",
+                    443,
+                ),
+            ),
+            (
+                "detokenizer listen",
+                102,
+                conn("127.0.0.1", 41234, runtime_module.psutil.CONN_LISTEN),
+            ),
+        )
+        for name, pid, bad_conn in bad_cases:
+            with self.subTest(case=name):
+                mutated = {k: list(v) for k, v in by_pid.items()}
+                mutated[pid].append(bad_conn)
+                with (
+                    patch.object(
+                        runtime_module.psutil,
+                        "Process",
+                        side_effect=lambda p, m=mutated: SimpleNamespace(
+                            net_connections=lambda kind="tcp": m[p]
+                        ),
+                    ),
+                    patch.object(self.runtime, "_pidfd_tcp_sockets", return_value=[]),
+                ):
+                    leaks = self.runtime.unexpected_tcp_sockets(
+                        100, [100, 101, 102], [101], 29500
+                    )
+                self.assertEqual(len(leaks), 1, leaks)
 
     def test_verify_dead_and_pidfile_validation(self):
         with patch.object(self.runtime, "alive", return_value=True):
@@ -411,16 +539,37 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
             ),
             {},
         )
-        # Anything else under the same name is never replaced.
-        (self.artifact_path / "shm/conflict").write_bytes(b"another engine")
+        # An unreferenced owner-only leftover (such as sglang_loads_*.shm after
+        # an earlier restored engine exited) is replaced with the snapshot bytes.
+        stale = self.artifact_path / "shm/sglang_loads_prev.shm"
+        stale.write_bytes(b"stale timestamp from prior run")
+        stale.chmod(0o600)
+        replaced = self.runtime.restore_dev_shm(
+            self.artifact_path, [self.record("sglang_loads_prev.shm")]
+        )
+        self.assertEqual(stale.read_bytes(), b"snapshot")
+        self.assertIn(stale, replaced)
+
+        # A file held open by a live process is never replaced.
+        conflict = self.artifact_path / "shm/conflict"
+        conflict.write_bytes(b"another engine")
+        conflict.chmod(0o600)
+        with conflict.open("rb"):
+            with self.assertRaisesRegex(SnapshotSecurityError, "already exists"):
+                self.runtime.restore_dev_shm(
+                    self.artifact_path, [self.record("conflict"), self.record("fresh")]
+                )
+        self.assertEqual(conflict.read_bytes(), b"another engine")
+        self.assertFalse((self.artifact_path / "shm/fresh").exists())
+
+        # A group/world-accessible file is also refused.
+        shared_mode = self.artifact_path / "shm/world_readable"
+        shared_mode.write_bytes(b"other bytes")
+        shared_mode.chmod(0o644)
         with self.assertRaisesRegex(SnapshotSecurityError, "already exists"):
             self.runtime.restore_dev_shm(
-                self.artifact_path, [self.record("conflict"), self.record("fresh")]
+                self.artifact_path, [self.record("world_readable")]
             )
-        self.assertEqual(
-            (self.artifact_path / "shm/conflict").read_bytes(), b"another engine"
-        )
-        self.assertFalse((self.artifact_path / "shm/fresh").exists())
 
         for name in ("../etc/passwd", "link_remap.../file", "/etc/passwd"):
             with self.subTest(name=name), self.assertRaises(SnapshotSecurityError):
@@ -468,7 +617,10 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
                 patch.object(runtime_module.os, "close"),
             ):
                 self.runtime.pin_restored_tree(
-                    patched["artifact"], patched["root_pid"], patched["pids"]
+                    patched["artifact"],
+                    SNAPSHOT_ID,
+                    patched["root_pid"],
+                    patched["pids"],
                 )
 
         pin_once(**base)
@@ -507,25 +659,50 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
         with self.assertRaisesRegex(SnapshotRuntimeFailure, "no pinned"):
             self.runtime.complete_restore(100)
 
-        # The marker sweep is the fallback owner check: an untagged process is
-        # left alone, a tagged one is killed.
+        # The marker sweep requires both the per-artifact snapshot id and
+        # membership in the target session/PIDs, so another engine mounted at
+        # the same path in a shared PID namespace is untouched.
         with patch.object(runtime_module.os, "kill") as kill:
-            self.runtime.cleanup_tagged(self.artifact_path)
+            self.runtime.cleanup_tagged(self.artifact_path, SNAPSHOT_ID)
         kill.assert_not_called()
 
         tagged = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(60)"],
-            env=dict(os.environ, SGLANG_SNAPSHOT_DIR=str(self.artifact_path)),
+            env=dict(
+                os.environ,
+                SGLANG_SNAPSHOT_DIR=str(self.artifact_path),
+                SGLANG_SNAPSHOT_ID=SNAPSHOT_ID,
+            ),
+            start_new_session=True,
+        )
+        other_gpu = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            env=dict(
+                os.environ,
+                SGLANG_SNAPSHOT_DIR=str(self.artifact_path),
+                SGLANG_SNAPSHOT_ID="ffffffffffffffffffffffffffffffff",
+            ),
+            start_new_session=True,
         )
         try:
-            self.runtime.cleanup_tagged(self.artifact_path)
+            self.runtime.cleanup_tagged(
+                self.artifact_path,
+                SNAPSHOT_ID,
+                session=tagged.pid,
+                allowed_pids=(tagged.pid,),
+            )
             self.assertEqual(tagged.wait(timeout=5), -9)
+            self.assertIsNone(other_gpu.poll())
         finally:
-            if tagged.poll() is None:
-                tagged.kill()
-                tagged.wait()
+            for proc in (tagged, other_gpu):
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
-        marker = f"SGLANG_SNAPSHOT_DIR={self.artifact_path}".encode()
+        marker = (
+            f"SGLANG_SNAPSHOT_DIR={self.artifact_path}\0"
+            f"SGLANG_SNAPSHOT_ID={SNAPSHOT_ID}"
+        ).encode()
         with (
             patch.object(Path, "iterdir", return_value=[Path("/proc/1234")]),
             patch.object(Path, "read_bytes", side_effect=[marker, b"unrelated"]),
@@ -533,7 +710,9 @@ class TestSnapshotRuntime(SnapshotArtifacts, CustomTestCase):
             patch.object(runtime_module.os, "close") as close,
             patch("signal.pidfd_send_signal") as signal_pidfd,
         ):
-            self.runtime.cleanup_tagged(self.artifact_path)
+            self.runtime.cleanup_tagged(
+                self.artifact_path, SNAPSHOT_ID, allowed_pids=(1234,)
+            )
         signal_pidfd.assert_not_called()
         close.assert_called_once_with(72)
 

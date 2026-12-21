@@ -531,13 +531,13 @@ def run_detokenizer_process(
         logger.error(f"DetokenizerManager hit an exception: {traceback.format_exc()}")
         if manager is not None:
             manager.maybe_clear_socket_mapping()
-        try:
-            parent_process.send_signal(signal.SIGQUIT)
-        except psutil.NoSuchProcess:
-            # CRIU restores the parent with the same PID but a fresh start time.
-            if (
-                parent_process is not None
-                and os.getppid() == parent_process.pid
-                and (refreshed := psutil.Process().parent()) is not None
-            ):
-                refreshed.send_signal(signal.SIGQUIT)
+        if parent_process is not None:
+            try:
+                parent_process.send_signal(signal.SIGQUIT)
+            except psutil.NoSuchProcess:
+                # CRIU restores the parent with the same PID but a fresh start time.
+                if (
+                    os.getppid() == parent_process.pid
+                    and (refreshed := psutil.Process().parent()) is not None
+                ):
+                    refreshed.send_signal(signal.SIGQUIT)

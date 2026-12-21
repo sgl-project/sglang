@@ -48,6 +48,7 @@ _REQUIRED_SERVER_ARGS = {
     "checkpoint_prepare_on_startup": False,
     "use_ray": False,
     "encoder_only": False,
+    "metrics_server_port": None,
 }
 
 _RELOADABLE_LOAD_FORMATS = ("auto", "pt", "safetensors")

@@ -24,6 +24,7 @@ register_cpu_ci(
 
 # Nothing in the suite may depend on a number that is actually in use.
 ROOT_PID = 99999991
+SNAPSHOT_ID = "0123456789abcdef0123456789abcdef"
 CANARY_PROMPT = "The first month of the year is"
 
 
@@ -54,6 +55,7 @@ def identity(**overrides):
 def artifact_manifest(artifact_path, **overrides):
     fields = dict(
         format=MANIFEST_FORMAT,
+        snapshot_id=SNAPSHOT_ID,
         artifact_path=str(artifact_path),
         created_at="2026-09-15T00:00:00+00:00",
         artifact_bytes=1,

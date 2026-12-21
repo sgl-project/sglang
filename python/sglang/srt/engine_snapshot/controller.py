@@ -8,6 +8,7 @@ process, CRIU, artifact-file and /dev/shm operations belong to
 """
 
 import os
+import time
 from pathlib import Path
 
 import msgspec
@@ -27,6 +28,7 @@ from sglang.srt.engine_snapshot.manifest import (
     created_at_now,
     load_manifest,
     locked,
+    new_snapshot_id,
     publish_manifest,
     record_failure,
     validate_artifact_path,
@@ -90,7 +92,14 @@ _MANAGED_CACHE_VARS = (
 )
 
 
-def _child_environment(launch_environment, artifact_path, dist_port):
+def _remaining_timeout(deadline, phase):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SnapshotRuntimeFailure(f"{phase}: timed out")
+    return remaining
+
+
+def _child_environment(launch_environment, artifact_path, dist_port, snapshot_id):
     """Environment for the captured engine, with its state inside the artifact.
 
     Triton, Inductor, CUDA and FlashInfer roots come from the repository's own
@@ -109,6 +118,7 @@ def _child_environment(launch_environment, artifact_path, dist_port):
     }
     environment.update(
         SGLANG_SNAPSHOT_DIR=str(artifact_path),
+        SGLANG_SNAPSHOT_ID=snapshot_id,
         SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE=f"tcp://127.0.0.1:{dist_port}",
         USE_LIBUV="0",
         GLOO_SOCKET_IFNAME="lo",
@@ -138,6 +148,7 @@ def _select_dist_port(runtime, server_args):
 
 def _assemble_manifest(
     artifact_path,
+    snapshot_id,
     engine_info,
     dist_port,
     inventory,
@@ -152,6 +163,7 @@ def _assemble_manifest(
     )
     return SnapshotManifest(
         format=MANIFEST_FORMAT,
+        snapshot_id=snapshot_id,
         artifact_path=str(artifact_path),
         created_at=created_at_now(),
         artifact_bytes=artifact_bytes(artifact_path),
@@ -195,21 +207,39 @@ def create_snapshot(artifact, server_argv, timeout=600, runtime=None):
         for directory in _ARTIFACT_SUBDIRS:
             (artifact_path / directory).mkdir(parents=True, exist_ok=True)
         control_dir = artifact_path / control.CONTROL_DIRNAME
+        snapshot_id = new_snapshot_id()
         remaps_before = set(runtime.SHM_DIR.glob("link_remap.*"))
+        deadline = time.monotonic() + timeout
         root_pid = None
         try:
             root_pid = runtime.launch_child(
                 server_argv,
-                _child_environment(launch_environment, artifact_path, dist_port),
+                _child_environment(
+                    launch_environment, artifact_path, dist_port, snapshot_id
+                ),
             )
-            engine_info = runtime.wait_ready(artifact_path, root_pid, timeout)
+            engine_info = runtime.wait_ready(
+                artifact_path,
+                root_pid,
+                _remaining_timeout(deadline, "engine did not finish initializing"),
+            )
             inventory = runtime.inventory(
-                artifact_path, root_pid, engine_info.model_path, engine_info.gpu_uuid
+                artifact_path,
+                root_pid,
+                engine_info.model_path,
+                engine_info.gpu_uuid,
+                dist_port,
             )
-            inventory = runtime.dump(artifact_path, inventory, timeout)
+            inventory = runtime.dump(
+                artifact_path,
+                inventory,
+                snapshot_id,
+                _remaining_timeout(deadline, "snapshot dump"),
+            )
             runtime.verify_dead(inventory)
             manifest = _assemble_manifest(
                 artifact_path,
+                snapshot_id,
                 engine_info,
                 dist_port,
                 inventory,
@@ -224,7 +254,7 @@ def create_snapshot(artifact, server_argv, timeout=600, runtime=None):
         except BaseException as error:
             control.write_abort(control_dir)
             failures = []
-            runtime.abort_create(root_pid, artifact_path, failures)
+            runtime.abort_create(root_pid, artifact_path, snapshot_id, failures)
             runtime.discard_new_link_remaps(remaps_before)
             record_failure(artifact_path, error, failures)
             raise
@@ -251,16 +281,25 @@ def restore_snapshot(artifact, timeout=300, runtime=None, host=None, port=None):
         validate_listen_host(effective_host)
         control.clear_handshake(control_dir)
         runtime.verify_restorable(manifest, effective_host, effective_port)
+        deadline = time.monotonic() + timeout
         root_pid = None
         try:
-            root_pid = runtime.restore(artifact_path, manifest, timeout)
+            root_pid = runtime.restore(
+                artifact_path,
+                manifest,
+                _remaining_timeout(deadline, "snapshot restore"),
+            )
             # CRIU restore takes tens of seconds; re-check the address it is
             # about to bind so a listener that appeared meanwhile is reported
             # here instead of as a readiness timeout.
             runtime.check_port_free(effective_host, effective_port)
             control.write_release(control_dir, host=host, port=port)
             runtime.wait_listener(
-                artifact_path, manifest, effective_host, effective_port, timeout
+                artifact_path,
+                manifest,
+                effective_host,
+                effective_port,
+                _remaining_timeout(deadline, "engine did not become healthy"),
             )
             _verify_resumed(manifest, control_dir)
             runtime.complete_restore(root_pid)
@@ -269,7 +308,13 @@ def restore_snapshot(artifact, timeout=300, runtime=None, host=None, port=None):
             control.write_abort(control_dir)
             failures = []
             if root_pid is not None:
-                runtime.stop_restored_tree(root_pid, artifact_path, failures)
+                runtime.stop_restored_tree(
+                    root_pid,
+                    artifact_path,
+                    manifest.snapshot_id,
+                    manifest.pids,
+                    failures,
+                )
             if failures:
                 raise SnapshotRuntimeFailure(
                     f"Snapshot restore failed: {error_detail(error)}; "

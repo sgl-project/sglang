@@ -89,6 +89,8 @@ class TestSnapshotManifest(SnapshotArtifacts, CustomTestCase):
     def test_rejects_malformed_or_inconsistent_manifests(self):
         for name, overrides in (
             ("format", {"format": 2}),
+            ("empty snapshot_id", {"snapshot_id": ""}),
+            ("whitespace snapshot_id", {"snapshot_id": "bad id"}),
             ("artifact_path", {"artifact_path": "/elsewhere"}),
             ("root_pid", {"root_pid": 1}),
             ("duplicate pids", {"pids": [ROOT_PID, ROOT_PID]}),
@@ -107,6 +109,7 @@ class TestSnapshotManifest(SnapshotArtifacts, CustomTestCase):
         # defaulted, so an artifact from another format never loads.
         for name, edit in (
             ("missing file", None),
+            ("missing snapshot_id", lambda data: data.pop("snapshot_id")),
             ("missing canary", lambda data: data.pop("canary")),
             ("missing dist_port", lambda data: data.pop("dist_port")),
             ("unknown field", lambda data: data.update(device_map="GPU-1=GPU-2")),
@@ -146,6 +149,7 @@ class TestSnapshotManifest(SnapshotArtifacts, CustomTestCase):
                 "SGLANG_HOST_IP": "127.0.0.1",
                 "SGLANG_API_KEY": "secret",
                 "SGLANG_SNAPSHOT_DIR": "/artifact",
+                "SGLANG_SNAPSHOT_ID": "abc123",
                 "SGLANG_SNAPSHOT_ENGINE": "1",
                 "SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE": "tcp://127.0.0.1:29500",
                 "SGLANG_CRIU": "/opt/criu/sbin/criu",

@@ -426,6 +426,9 @@ class Envs:
     # sets it for the engine child; it is not a user-facing knob, and it is
     # excluded from the artifact's own environment identity.
     SGLANG_SNAPSHOT_DIR = EnvStr("")
+    # Per-artifact random id paired with SGLANG_SNAPSHOT_DIR so failure
+    # cleanup never mistakes another snapshot sharing the same mount path.
+    SGLANG_SNAPSHOT_ID = EnvStr("")
     # Set by the snapshot engine entry for the tree it starts; the engine-side
     # barriers engage on this marker, so a leftover SGLANG_SNAPSHOT_DIR in an
     # operator's environment cannot park a plain serve.

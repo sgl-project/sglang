@@ -56,12 +56,13 @@ class TestSnapshotController(SnapshotArtifacts, CustomTestCase):
         publish_manifest(artifact, self.manifest(**overrides))
         return artifact
 
-    def create(self, runtime, output=None, *, port=30184, nccl_port=None):
+    def create(self, runtime, output=None, *, port=30184, nccl_port=None, timeout=600):
         validated = SimpleNamespace(port=port, nccl_port=nccl_port)
         with patch.object(controller, "validate_server_args", return_value=validated):
             return controller.create_snapshot(
                 str(output or self.artifact_path / "artifact"),
                 ["--model-path", "/model"],
+                timeout=timeout,
                 runtime=runtime,
             )
 
@@ -72,9 +73,13 @@ class TestSnapshotController(SnapshotArtifacts, CustomTestCase):
     def test_child_environment_pins_dist_init_and_caches_inside_artifact(self):
         artifact = self.artifact_path / "artifact"
         env = controller._child_environment(
-            {"PATH": "/usr/bin", "TRITON_CACHE_DIR": "/outside"}, artifact, 29500
+            {"PATH": "/usr/bin", "TRITON_CACHE_DIR": "/outside"},
+            artifact,
+            29500,
+            "snap-123",
         )
         self.assertEqual(env["SGLANG_SNAPSHOT_DIR"], str(artifact))
+        self.assertEqual(env["SGLANG_SNAPSHOT_ID"], "snap-123")
         self.assertEqual(
             env["SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE"], "tcp://127.0.0.1:29500"
         )
@@ -136,7 +141,8 @@ class TestSnapshotController(SnapshotArtifacts, CustomTestCase):
         )
         runtime.inventory.return_value = inv
 
-        def fake_dump(artifact_path, inventory, timeout):
+        def fake_dump(artifact_path, inventory, snapshot_id, timeout):
+            self.assertTrue(snapshot_id)
             write_json_atomic(
                 artifact_path / control.CONTROL_DIRNAME / control.SCHEDULER,
                 msgspec.to_builtins(
@@ -148,8 +154,54 @@ class TestSnapshotController(SnapshotArtifacts, CustomTestCase):
             return inventory
 
         runtime.dump.side_effect = fake_dump
-        self.create(runtime)
+        manifest = self.create(runtime)
+        self.assertEqual(len(manifest.snapshot_id), 32)
         runtime.discard_new_link_remaps.assert_called_once_with(set())
+
+    def test_create_and_restore_share_single_timeout_deadline(self):
+        runtime = self.mock_runtime()
+        runtime.launch_child.return_value = 99999991
+        runtime.wait_ready.return_value = self.engine_info()
+        runtime.inventory.return_value = SimpleNamespace(
+            root_pid=99999991,
+            pids=[99999991],
+            cuda_pids=[99999991],
+            files=[],
+            dev_shm=[],
+        )
+        observed_create = []
+
+        def fake_dump(artifact_path, inventory, snapshot_id, timeout):
+            observed_create.append(timeout)
+            write_json_atomic(
+                artifact_path / control.CONTROL_DIRNAME / control.SCHEDULER,
+                msgspec.to_builtins(
+                    control.SchedulerInfo(
+                        gpu_uuid="GPU-1", canary=self.manifest().canary
+                    )
+                ),
+            )
+            return inventory
+
+        runtime.dump.side_effect = fake_dump
+        with patch.object(
+            controller.time, "monotonic", side_effect=[100.0, 100.0, 104.0]
+        ):
+            self.create(runtime, output=self.artifact_path / "budget", timeout=10.0)
+        self.assertAlmostEqual(runtime.wait_ready.call_args.args[2], 10.0)
+        self.assertAlmostEqual(observed_create[0], 6.0)
+
+        # Exhausting the budget in phase 1 fails before phase 2 starts.
+        artifact = self.publish()
+        runtime = self.mock_runtime()
+        runtime.restore.return_value = 99999991
+        with (
+            patch.object(controller.time, "monotonic", side_effect=[50.0, 50.0, 61.0]),
+            self.assertRaisesRegex(SnapshotRuntimeFailure, "timed out"),
+        ):
+            controller.restore_snapshot(str(artifact), timeout=10.0, runtime=runtime)
+        runtime.wait_listener.assert_not_called()
+        runtime.stop_restored_tree.assert_called_once()
 
     # ------------------------------------------------------------------ #
     # restore
@@ -175,7 +227,7 @@ class TestSnapshotController(SnapshotArtifacts, CustomTestCase):
         runtime.restore.return_value = 99999991
         runtime.wait_listener.side_effect = SnapshotRuntimeFailure("not healthy")
 
-        def stop(root_pid, artifact_path, failures):
+        def stop(root_pid, artifact_path, snapshot_id, pids, failures):
             failures.append("restore cleanup: incomplete")
 
         runtime.stop_restored_tree.side_effect = stop

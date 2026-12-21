@@ -19,6 +19,7 @@ import json
 import math
 import os
 import platform
+import secrets
 import stat
 import tempfile
 from contextlib import contextmanager
@@ -59,6 +60,7 @@ _REDACTED_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 # Set per operation or used only to locate host tools; never part of the contract.
 _TRANSPORT_ENV_NAMES = (
     "SGLANG_SNAPSHOT_DIR",
+    "SGLANG_SNAPSHOT_ID",
     "SGLANG_SNAPSHOT_ENGINE",
     "SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE",
     "SGLANG_CRIU",
@@ -135,6 +137,7 @@ class SnapshotManifest(
     msgspec.Struct, forbid_unknown_fields=True, frozen=True, kw_only=True
 ):
     format: int
+    snapshot_id: str
     artifact_path: str
     created_at: str
     artifact_bytes: int
@@ -429,6 +432,10 @@ def load_manifest(artifact_path, identity=None):
         raise SnapshotCompatibilityError(
             "Unsupported snapshot format or changed artifact mount path"
         )
+    if not manifest.snapshot_id or any(
+        ch.isspace() or ch == "\0" for ch in manifest.snapshot_id
+    ):
+        raise SnapshotCompatibilityError("Invalid snapshot id")
     if (
         manifest.root_pid <= 1
         or manifest.root_pid not in manifest.pids
@@ -454,6 +461,10 @@ def load_manifest(artifact_path, identity=None):
     if identity is not None:
         validate_identity(manifest.identity, identity)
     return manifest
+
+
+def new_snapshot_id():
+    return secrets.token_hex(16)
 
 
 def created_at_now():
