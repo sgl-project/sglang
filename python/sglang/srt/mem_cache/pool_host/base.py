@@ -635,8 +635,12 @@ class HostKVCache(abc.ABC):
             "index_k_device_ptrs",
         )
 
+    # A failed unregister leaves the buffer owned by this pool until a retry.
+    _host_cleanup_pending = False
+
     def _release_host_buffers(self) -> None:
         """Drop every host buffer and view; unregister pinned CUDA/ROCm memory."""
+        self._host_cleanup_pending = True
         seen_ptrs = set()
         for attr in self._host_derived_attr_names():
             if getattr(self, attr, None) is not None:
@@ -651,6 +655,7 @@ class HostKVCache(abc.ABC):
                         _cuda_host_unregister(tensor, strict=True)
             setattr(self, attr, None)
         self.kv_buffer = None
+        self._host_cleanup_pending = False
 
     @property
     def _host_pool_label(self) -> str:
@@ -664,9 +669,10 @@ class HostKVCache(abc.ABC):
         Idempotent. The KV content is dropped, not kept: a resume allocates a
         fresh, empty pool of the same geometry.
         """
-        if getattr(self, "_destroyed", False) or self._host_memory_released:
+        if getattr(self, "_destroyed", False):
             return
-        self._release_host_buffers()
+        if self._host_memory_released and not self._host_cleanup_pending:
+            return
         # Keep the pool unusable and "empty" while offloaded: no free slots, so
         # an unguarded alloc() cannot hand out slots into a freed buffer.
         self.mem_state = torch.empty((0,), dtype=torch.uint8, device=self.device)
@@ -675,6 +681,7 @@ class HostKVCache(abc.ABC):
         self.num_release_slots = 0
         self.slot_used = torch.empty((0,), dtype=torch.bool)
         self._host_memory_released = True
+        self._release_host_buffers()
         logger.info(
             "Released %.2f GB of HiCache host buffers for pool %s.",
             self._requested_host_memory_bytes() / 1e9,
@@ -686,6 +693,8 @@ class HostKVCache(abc.ABC):
         """Re-allocate the host pool released by release_memory_occupation()."""
         if not self._host_memory_released:
             return
+        if self._host_cleanup_pending:
+            self._release_host_buffers()
         # Non-source MLA and indexer ranks only own slot bookkeeping.
         if not getattr(self, "_is_dummy", False):
             self._check_host_memory_available()

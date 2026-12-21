@@ -256,6 +256,17 @@ class TestCheckpointManager(unittest.TestCase):
         self.assertFalse(out.success)
         self.assertEqual(calls, ["pause"])
 
+    def test_unsuccessful_resume_keeps_generation_paused(self):
+        tokenizer, ranks, calls = _server(True)
+        self.assertEqual(_prepare(tokenizer).state, CheckpointState.PREPARED)
+        ranks[0]._resume_memory_occupation = MagicMock(
+            return_value=ResumeMemoryOccupationReqOutput(success=False, message="oom")
+        )
+        out = _restore(tokenizer)
+        self.assertEqual(out.state, CheckpointState.FAILED)
+        self.assertIn("oom", out.message)
+        self.assertNotIn("continue", calls)
+
     def test_failure_on_a_tp_rank_that_does_not_reply_is_reported(self):
         """Only the first TP rank of a DP rank replies to the tokenizer. If
         another one fails to release its KV cache, the server must not report

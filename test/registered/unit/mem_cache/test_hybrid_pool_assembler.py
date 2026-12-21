@@ -756,6 +756,12 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
         self.assertIsNotNone(full.alloc(4))
         self.assertIsNotNone(swa.alloc(4))
         full.release_memory_occupation()
+        pair = [(full.pool_label, 4), (swa.pool_label, 4)]
+        self.assertEqual(backing.available_size(full.pool_label), 0)
+        before = swa.available_size()
+        self.assertIsNone(backing.alloc_many(pair))
+        self.assertFalse(backing.can_fit_many_then(pair[1:], pair[:1]))
+        self.assertEqual(swa.available_size(), before)
         # One side offloaded: its sibling still addresses the backing.
         self.assertIsNotNone(backing.raw)
         self.assertIsNone(full._host_page_buffer_view)
@@ -765,6 +771,7 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
         self.assertIsNone(full._host_page_buffer_view)
         self.assertIsNone(swa._host_page_buffer_view)
         self.assertIsNone(full.alloc(4))
+        self.assertIsNone(backing.alloc_many(pair))
 
         full.release_memory_occupation()
         full.resume_memory_occupation()
@@ -772,8 +779,7 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
         self.assertIsNotNone(allocation)
         swa.resume_memory_occupation()
         self.assertIs(backing.raw, allocation)
-        self.assertIsNotNone(full.alloc(4))
-        self.assertIsNotNone(swa.alloc(4))
+        self.assertIsNotNone(backing.alloc_many(pair))
         # Destroying an offloaded pair must not attempt to unregister None.
         full.release_memory_occupation()
         swa.release_memory_occupation()

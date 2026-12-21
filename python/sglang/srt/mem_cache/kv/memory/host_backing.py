@@ -558,6 +558,8 @@ class _SharedPageEnvelopeHostBacking:
 
     def available_size(self, name: str) -> int:
         with self.lock:
+            if name in self._released_users:
+                return 0
             side = self.sides[name]
             page_count = min(
                 self._logical_free_page_count(side),
@@ -588,6 +590,9 @@ class _SharedPageEnvelopeHostBacking:
         self, requests: Sequence[tuple[str, int]]
     ) -> list[torch.Tensor] | None:
         with self.lock:
+            # The hybrid controller reserves FULL and SWA pages directly here.
+            if any(name in self._released_users for name, _ in requests):
+                return None
             request_page_counts, page_counts = self._request_page_counts(requests)
             if not self._can_reserve_without_compaction(page_counts):
                 if not self._can_fit_packed(page_counts):
@@ -649,6 +654,11 @@ class _SharedPageEnvelopeHostBacking:
     ) -> bool:
         """Whether both allocation groups fit in order without mutating state."""
         with self.lock:
+            if any(
+                name in self._released_users
+                for name, _ in (*requests, *following_requests)
+            ):
+                return False
             _, first_page_counts = self._request_page_counts(requests)
             _, following_page_counts = self._request_page_counts(following_requests)
             if empty:

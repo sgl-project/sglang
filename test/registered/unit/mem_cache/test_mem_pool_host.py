@@ -17,6 +17,8 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
     IndexKeyLayout,
+    KVScaleBuffers,
+    KVScaleLayout,
     MambaStateBufferInfo,
     MLABufferInfo,
     MLASplitBuffers,
@@ -230,14 +232,41 @@ class TestHostKVCache(CustomTestCase):
                 self.assertIs(self.host_pool.kv_buffer, original)
 
     def test_mxfp8_release_drops_scale_views_and_rebuilds_them(self):
-        # Reuse CPU payload geometry; scale lifecycle does not execute kernels.
-        pool = object.__new__(MHATokenToKVPoolMXFP8Host)
-        pool.__dict__.update(self.host_pool.__dict__)
+        scales = tuple(torch.empty((3, 4), dtype=torch.uint8) for _ in range(2))
+        info = msgspec.structs.replace(
+            self.device_pool.get_device_pool_infos()[0].buffer_info,
+            scales=KVScaleBuffers(
+                k=scales, v=scales, layout=KVScaleLayout.MXFP8_INTERLEAVED
+            ),
+        )
+
+        def cpu_staging(pool, *_):
+            pool.can_use_write_back_jit = True
+            pool.staging_page_capacity = 1
+
+        with (
+            unittest.mock.patch.object(
+                MHATokenToKVPoolMXFP8Host,
+                "_init_write_back_staging_buffers",
+                cpu_staging,
+            ),
+            unittest.mock.patch(
+                "sglang.srt.mem_cache.pool_host.mha_mxfp8.can_use_write_back_jit_kernel",
+                return_value=True,
+            ),
+        ):
+            pool = MHATokenToKVPoolMXFP8Host(
+                info,
+                host_to_device_ratio=2,
+                host_size=0,
+                page_size=self.page_size,
+                layout="page_first",
+                pin_memory=False,
+                device_capacity_tokens=self.device_pool.size,
+                start_layer=self.device_pool.start_layer,
+                end_layer=self.device_pool.end_layer,
+            )
         self.addCleanup(pool.destroy)
-        pool.k_sf_page_bytes = pool.v_sf_page_bytes = 4
-        pool._k_scales = [torch.empty((pool.page_num, 4), dtype=torch.uint8)] * 2
-        pool._v_scales = [torch.empty((pool.page_num, 4), dtype=torch.uint8)] * 2
-        pool._init_scale_buffers(pool._k_scales, pool._v_scales)
 
         def owner_ref(tensor):
             while tensor._base is not None:
@@ -347,15 +376,28 @@ class TestHostKVCache(CustomTestCase):
 
     def test_resume_scope_checks_whole_group_budget(self):
         group = self._lifecycle_group()
-        self.host_pool.release_memory_occupation()
+        other = TestHostKVCache()
+        other.setUp()
+        self.addCleanup(other.host_pool.destroy)
+        group.add_entry(
+            PoolEntry(
+                PoolName.SWA, other.host_pool, other.device_pool, lambda layer: layer
+            )
+        )
         requested = sum(self.host_pool.get_mapping_lengths())
-        with base.host_memory_budget_scope((requested - 1, 0)):
-            with self.assertRaisesRegex(ValueError, "Not enough host memory"):
-                self.host_pool.resume_memory_occupation()
-        self.assertTrue(self.host_pool._host_memory_released)
-        self.assertIsNone(self.host_pool.kv_buffer)
-        with base.host_memory_budget_scope((requested, 0)):
-            self.host_pool.resume_memory_occupation()
+        with unittest.mock.patch(
+            "sglang.srt.mem_cache.pool_host.group.is_npu", return_value=False
+        ):
+            group.release_memory_occupation()
+            with base.host_memory_budget_scope((2 * requested - 1, 0)):
+                with self.assertRaisesRegex(ValueError, "Not enough host memory"):
+                    group.resume_memory_occupation()
+            self.assertIsNotNone(self.host_pool.kv_buffer)
+            self.assertIsNone(other.host_pool.kv_buffer)
+            group.release_memory_occupation()
+            with base.host_memory_budget_scope((2 * requested, 0)):
+                group.resume_memory_occupation()
+        self.assertIsNotNone(other.host_pool.kv_buffer)
         self.assertEqual(group.available_size(), self.host_pool.size)
 
     def test_resume_budget_uses_backed_side_pool_of_logical_anchor(self):
@@ -730,9 +772,20 @@ class TestHostKVCache(CustomTestCase):
                             base, "_cuda_host_unregister"
                         ) as unregister,
                     ):
-                        with self.assertRaisesRegex(MemoryError, "V buffer"):
+                        unregister.side_effect = [RuntimeError("unregister K"), None]
+                        with self.assertRaisesRegex(
+                            RuntimeError, "unregister K"
+                        ) as failure:
                             host.resume_memory_occupation()
-                        unregister.assert_called_once_with(k, strict=True)
+                        self.assertIsInstance(
+                            failure.exception.__context__, MemoryError
+                        )
+                        self.assertEqual(host.available_size(), 0)
+                        host.release_memory_occupation()
+                        self.assertEqual(
+                            unregister.call_args_list,
+                            [unittest.mock.call(k, strict=True)] * 2,
+                        )
                     self.assertIsNone(host.kv_buffer)
                     host.resume_memory_occupation()
                     self.assertEqual(host.available_size(), host.logical_size)
