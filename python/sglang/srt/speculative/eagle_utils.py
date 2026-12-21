@@ -866,6 +866,25 @@ def eagle_sample(
     )
 
 
+def sync_tree_sampling_mask_status(statuses: torch.Tensor) -> None:
+    """Make the same abort decision on every replica of a request."""
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    if is_dp_attention_enabled():
+        groups = [parallel.attn_tp_group]
+        if parallel.attn_cp_size > 1:
+            groups.append(parallel.attn_cp_group)
+    else:
+        groups = [parallel.tp_group]
+    for group in groups:
+        if group.world_size > 1:
+            torch.distributed.all_reduce(
+                statuses, op=torch.distributed.ReduceOp.MAX, group=group.device_group
+            )
+
+
 def _tree_accept(
     *,
     verify_input: EagleVerifyInput,
@@ -1276,18 +1295,7 @@ def _tree_accept(
             accept_lens,
             get_exec().features.sampling_mask_max_tokens,
         )
-        tp_group = (
-            get_parallel().attn_tp_group
-            if is_dp_attention_enabled()
-            else get_parallel().tp_group
-        )
-        if tp_group.world_size > 1:
-            # Replicas must agree when a captured row exceeds the transport limit.
-            torch.distributed.all_reduce(
-                output.statuses,
-                op=torch.distributed.ReduceOp.MAX,
-                group=tp_group.device_group,
-            )
+        sync_tree_sampling_mask_status(output.statuses)
         logits_output.sampling_mask_output = output
     return predict, accept_lens, accept_index
 

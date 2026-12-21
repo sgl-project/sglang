@@ -1458,7 +1458,9 @@ class SchedulerBatchResultProcessor:
             still_in_batch_rows=still_in_batch_rows,
             logits_output=logits_output,
         )
-        self.materialize_sampling_mask_output(batch.reqs, logits_output, output_ids)
+        self.materialize_sampling_mask_output(
+            batch.reqs, logits_output, output_ids, model_config=self.model_config
+        )
         if result.output_emitted:
             self._check_emitted_output(result, output_ids, still_in_batch_rows)
 
@@ -1725,6 +1727,7 @@ class SchedulerBatchResultProcessor:
         logprobs: list,
         status_by_batch: list,
         output_ids: Optional[List[List[int]]],
+        model_config: Optional[ModelConfig],
     ) -> None:
         """Speculative rows carry one support per draft position; keep the
         accepted prefix, as a list with one entry per accepted token."""
@@ -1746,6 +1749,12 @@ class SchedulerBatchResultProcessor:
                 start = len(preview.output_ids)
                 preview.output_ids.extend(tokens)
                 if tokens:
+                    if preview.sampling_params.ignore_stop_in_reasoning:
+                        # The implicit matcher advances its prefix lengths in place.
+                        preview._think_implicit_end_match_lens = copy(
+                            preview._think_implicit_end_match_lens
+                        )
+                        update_req_reasoning_tokens(preview, tokens, model_config)
                     preview.update_finish_state(len(tokens))
                 end = SchedulerBatchResultProcessor._visible_output_len(preview)
                 num_tokens = max(0, min(num_tokens, end - start))
@@ -1775,6 +1784,8 @@ class SchedulerBatchResultProcessor:
         reqs: List[Req],
         output: Optional[LogitsProcessorOutput],
         output_ids: Optional[List[List[int]]] = None,
+        *,
+        model_config: Optional[ModelConfig] = None,
     ) -> None:
         """Convert opted-in tensor rows to batch-aligned host rows."""
         if output is None or output.sampling_mask_output is None:
@@ -1811,6 +1822,7 @@ class SchedulerBatchResultProcessor:
                 logprobs=logprobs,
                 status_by_batch=status_by_batch,
                 output_ids=output_ids,
+                model_config=model_config,
             )
             output.next_token_sampling_mask_idx = masks
             output.next_token_sampling_logprobs = logprobs

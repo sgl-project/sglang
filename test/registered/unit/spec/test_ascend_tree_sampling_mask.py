@@ -1,5 +1,6 @@
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -88,6 +89,28 @@ def test_ascend_tree_sampling_mask_uses_committed_rows_and_detects_overflow():
     ]
     torch.testing.assert_close(
         output.selected_logprobs[0, :2], torch.tensor([0.75, 0.5]).log()
+    )
+
+
+def test_tree_status_reaches_context_parallel_replicas():
+    from sglang.srt.speculative.eagle_utils import sync_tree_sampling_mask_status
+
+    parallel = SimpleNamespace(
+        attn_tp_group=SimpleNamespace(world_size=1),
+        attn_cp_size=2,
+        attn_cp_group=SimpleNamespace(world_size=2, device_group="cp"),
+    )
+    statuses = torch.zeros((1, 2), dtype=torch.int8)
+    with (
+        patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+        patch(
+            "sglang.srt.layers.dp_attention.is_dp_attention_enabled", return_value=True
+        ),
+        patch.object(torch.distributed, "all_reduce") as reduce,
+    ):
+        sync_tree_sampling_mask_status(statuses)
+    reduce.assert_called_once_with(
+        statuses, op=torch.distributed.ReduceOp.MAX, group="cp"
     )
 
 
