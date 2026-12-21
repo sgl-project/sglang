@@ -1,7 +1,13 @@
 """Check encoded-media accounting across source types and worker threads."""
 
+import asyncio
 import base64
+import gc
 import io
+import logging
+import threading
+import weakref
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import pytest
 from PIL import Image
@@ -11,6 +17,7 @@ from sglang.srt.multimodal.media_budget import (
     MediaBudgetExceeded,
     MediaThreadPool,
     media_budget,
+    wait_for_all,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -79,5 +86,179 @@ def test_ordinary_pcm_has_a_decoded_sample_budget(monkeypatch, backend):
         media_io.load_audio(payload, sr=16000, mono=False)
 
 
+def test_wait_for_all_resumes_the_caller_once_for_many_inputs():
+    """Awaiting media futures one at a time cost a request two event-loop turns
+    per input, and each turn waits behind every other request's work."""
+
+    async def turns_until_resumed():
+        futures = [Future() for _ in range(8)]
+        waiter = asyncio.create_task(wait_for_all(futures))
+        await asyncio.sleep(0)
+        for index, future in enumerate(futures):
+            future.set_result(index)
+        turns = 0
+        while not waiter.done():
+            turns += 1
+            await asyncio.sleep(0)
+        return turns
+
+    assert asyncio.run(turns_until_resumed()) <= 2
+
+
+def test_wait_for_all_resumes_once_an_input_fails():
+    """A failed input is reported without waiting for a slow one still loading."""
+
+    async def resumed_before_the_slow_input(fail_first):
+        failed, slow = Future(), Future()
+        if fail_first:
+            failed.set_exception(ValueError("bad image"))
+        waiter = asyncio.create_task(wait_for_all([slow, failed]))
+        await asyncio.sleep(0)
+        if not fail_first:
+            failed.set_exception(ValueError("bad image"))
+        await asyncio.wait_for(waiter, timeout=5)
+        return not slow.done()
+
+    for fail_first in (True, False):
+        assert asyncio.run(resumed_before_the_slow_input(fail_first))
+
+
+class _FailsRightAfterFirstCheck(Future):
+    def __init__(self):
+        super().__init__()
+        self._checked = False
+
+    def done(self):
+        done = super().done()
+        if not self._checked:
+            self._checked = True
+            self.set_exception(ValueError("bad image"))
+        return done
+
+
+def test_wait_for_all_resumes_when_an_input_fails_between_its_checks():
+    """An input that fails right after the wait first sees it unfinished still wakes it."""
+
+    async def wait():
+        failing, slow = _FailsRightAfterFirstCheck(), Future()
+        await asyncio.wait_for(wait_for_all([failing, slow]), timeout=5)
+        return failing.exception() is not None and not slow.done()
+
+    assert asyncio.run(wait())
+
+
+def test_cancelled_wait_cancels_media_work_that_has_not_started():
+    async def cancel_while_queued(pool, release):
+        running = pool.submit(release.wait)
+        queued = pool.submit(lambda: None)
+        waiter = asyncio.create_task(wait_for_all([running, queued]))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        return running, queued
+
+    release = threading.Event()
+    with ThreadPoolExecutor(1) as pool:
+        running, queued = asyncio.run(cancel_while_queued(pool, release))
+    assert queued.cancelled()
+    assert running.result() is True
+
+
+def test_cancelled_wait_does_not_wake_a_closed_loop(caplog):
+    running = Future()
+    assert running.set_running_or_notify_cancel()
+
+    async def cancel_wait():
+        waiter = asyncio.create_task(wait_for_all([running]))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+    asyncio.run(cancel_wait())
+    with caplog.at_level(logging.ERROR, logger="concurrent.futures"):
+        running.set_result(None)
+    assert not caplog.records
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_run_to_completion_resumes_a_cancelled_caller_after_the_running_job():
+    """A cancelled caller's cleanup must not run while the worker still holds its inputs."""
+    started, release, events = threading.Event(), threading.Event(), []
+
+    def job():
+        started.set()
+        release.wait(5)
+        events.append("job returned")
+
+    async def cancel_while_running():
+        with MediaThreadPool(1) as pool:
+            caller = asyncio.create_task(pool.run_to_completion(job))
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            caller.cancel()
+            await asyncio.sleep(0.05)
+            events.append("caller resumed" if caller.done() else "caller waiting")
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+
+    asyncio.run(cancel_while_running())
+    assert events == ["caller waiting", "job returned"]
+
+
+def test_run_to_completion_frees_a_failed_jobs_frames_without_the_cycle_collector():
+    """A worker error must not keep the failed job's locals, such as decoded
+    frames, alive until a cyclic collection: the caller's slot is free by then."""
+    refs = []
+
+    class Frames:
+        pass
+
+    def decode_then_fail():
+        frames = Frames()
+        refs.append(weakref.ref(frames))
+        raise ValueError("unsupported aspect ratio")
+
+    async def run():
+        with MediaThreadPool(1) as pool:
+            try:
+                await pool.run_to_completion(decode_then_fail)
+            except ValueError:
+                pass
+
+    gc.disable()
+    try:
+        asyncio.run(run())
+        assert refs[0]() is None
+    finally:
+        gc.enable()
+
+
+def test_run_to_completion_drops_a_queued_job_when_cancelled():
+    started, release, ran = threading.Event(), threading.Event(), []
+
+    def busy():
+        started.set()
+        release.wait(5)
+
+    async def cancel_while_queued():
+        with MediaThreadPool(1) as pool:
+            pool.submit(busy)
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            caller = asyncio.create_task(pool.run_to_completion(ran.append, "queued"))
+            await asyncio.sleep(0.01)
+            caller.cancel()
+            # the caller does not wait for the busy worker
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(caller, 1)
+            release.set()
+
+    asyncio.run(cancel_while_queued())
+    assert ran == []

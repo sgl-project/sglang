@@ -19,11 +19,11 @@ on:
         required: false
         default: ""
       cu_version:
-        description: "CU_VERSION the install script uses; keep in step with the fleet. Empty uses cu130."
+        description: "CU_VERSION the install script uses; keep in step with the fleet. Empty uses cu134."
         required: false
         default: ""
       cuda_version:
-        description: "CUDA base image version. Empty uses 13.0.3."
+        description: "CUDA base image version. Empty uses 13.4.1."
         required: false
         default: ""
       tag:
@@ -72,8 +72,8 @@ jobs:
           CUDA_VERSION: ${{ inputs.cuda_version }}
         run: |
           set -euo pipefail
-          CU_VERSION="${CU_VERSION:-cu130}"
-          CUDA_VERSION="${CUDA_VERSION:-13.0.3}"
+          CU_VERSION="${CU_VERSION:-cu134}"
+          CUDA_VERSION="${CUDA_VERSION:-13.4.1}"
           case "${GPU_FAMILY}" in
             # Sorted, comma-separated, as ARCHES is normalized below.
             blackwell) IS_BLACKWELL=1 DEFAULT_ARCHES=amd64,arm64 ;;

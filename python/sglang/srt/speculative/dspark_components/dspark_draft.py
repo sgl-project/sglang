@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dspark.draft_params import (
+    resolve_draft_params_by_slot_triton,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
 )
@@ -40,12 +43,14 @@ from sglang.srt.speculative.spec_info import (
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import draft_tp_context
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import is_npu, is_pin_memory_available
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 if TYPE_CHECKING:
     from sglang.srt.models.dspark import BaseDSparkMarkovHead, VocabShard
     from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
+
+_is_npu = is_npu()
 
 
 # Draft step logits: NaN is a bug, but -inf is legitimate (masking).
@@ -158,6 +163,18 @@ def resolve_greedy_rows_by_slot(
     row greedy at temperature 1. It is set for an all-greedy info: a greedy
     stand-in's rows are not in the table, and nothing reads a greedy row's
     temperature."""
+    if not _is_npu and table.values.is_cuda:
+        resolve_draft_params_by_slot_triton(
+            table.values,
+            slots,
+            force_greedy=force_greedy,
+            temperatures=temperatures,
+            greedy_mask=greedy_mask,
+            step_temperatures=None,
+            temp_row=table.TEMPERATURE,
+            topk_row=table.TOP_K,
+        )
+        return
     torch.clamp(table.temperatures(slots), min=1e-5, out=temperatures)
     temperatures.masked_fill_(force_greedy, 1.0)
     torch.le(table.top_ks(slots), 1, out=greedy_mask)
@@ -175,6 +192,18 @@ def resolve_draft_params_by_slot(
     temperatures, greedy_mask, step_temperatures = (
         buf[: slots.shape[0]] for buf in out
     )
+    if not _is_npu and table.values.is_cuda:
+        resolve_draft_params_by_slot_triton(
+            table.values,
+            slots,
+            force_greedy=force_greedy,
+            temperatures=temperatures,
+            greedy_mask=greedy_mask,
+            step_temperatures=step_temperatures,
+            temp_row=table.TEMPERATURE,
+            topk_row=table.TOP_K,
+        )
+        return
     resolve_greedy_rows_by_slot(
         table,
         slots,
@@ -442,8 +471,6 @@ def sample_draft_block(
 
 
 class DraftBlockProposer:
-    deferred_draft_kv = None
-
     def __init__(
         self,
         *,
@@ -488,8 +515,6 @@ class DraftBlockProposer:
                 )
             )
         )
-        # SGLANG_DSPARK_DEFER_CONTEXT_KV's draft KV store, set by its attach_draft.
-        self.deferred_draft_kv = None
         # Persistent (bs, gamma) mask-token buffer: only column 0 (the bonus
         # token) changes per step, so avoid a fresh torch.full every decode.
         self._draft_block_ids_buf: Optional[torch.Tensor] = None
@@ -508,6 +533,10 @@ class DraftBlockProposer:
     @property
     def noise(self) -> DraftNoise:
         return self._noise
+
+    @property
+    def base_logits_layout(self):
+        return self._base_logits_layout
 
     def attach_draft_sampler(self, draft_sampler) -> None:
         self._draft_sampler = draft_sampler
@@ -729,6 +758,14 @@ class DraftBlockProposer:
             global_num_token_non_padded=self._num_token_non_padded,
             global_num_token_non_padded_cpu=draft_num_tokens,
         )
+        if getattr(
+            getattr(self.draft_model_runner, "model_config", None),
+            "model_is_mrope",
+            False,
+        ):
+            draft_forward_batch.compute_spec_mrope_positions(
+                self.draft_model_runner, batch, seq_positions=draft_positions
+            )
         verify_window.iteration_ids.bind(
             draft_forward_batch,
             self.draft_model_runner.runner_ids,
@@ -741,9 +778,6 @@ class DraftBlockProposer:
         )
         if draft_sampler is not None:
             draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
-        # A megakernel runtime's round passes its own; the stock round's is the store's.
-        if before_forward is None and self.deferred_draft_kv is not None:
-            before_forward = self.deferred_draft_kv.before_draft_forward
         if before_forward is not None:
             before_forward(
                 graph_bs=(
@@ -757,7 +791,7 @@ class DraftBlockProposer:
             )
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(draft_forward_batch)
-        # before_draft_forward took runs_graph as whether the graph writes the staging.
+        # before_forward took runs_graph as whether the graph writes the staging.
         assert before_forward is None or draft_out.can_run_graph == runs_graph
         logits_output = draft_out.logits_output
         raw_hidden = logits_output.hidden_states
@@ -794,6 +828,9 @@ class DraftBlockProposer:
         forward_batch.is_extend_in_batch = batch.is_extend_in_batch
         forward_batch.dp_spec_prefill_coordination_applied = (
             batch.dp_spec_prefill_coordination_applied
+        )
+        forward_batch.dp_spec_prefill_coordination_prefills = getattr(
+            batch, "dp_spec_prefill_coordination_prefills", None
         )
         device = self.draft_model_runner.device
         num_tokens = forward_batch.input_ids.numel()
