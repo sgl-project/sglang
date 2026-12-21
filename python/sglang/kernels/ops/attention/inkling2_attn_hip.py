@@ -461,9 +461,12 @@ def _rel_verify_split(
             )
 
     if T2:
-        base = _t2_part(
-            b, kvh, split, tl.num_programs(0), tl.num_programs(1), SPLITS, S_BASE
-        ) * BM
+        base = (
+            _t2_part(
+                b, kvh, split, tl.num_programs(0), tl.num_programs(1), SPLITS, S_BASE
+            )
+            * BM
+        )
     else:
         base = ((b * tl.num_programs(1) + kvh) * SPLITS + split).to(tl.int64) * BM
     l_safe = tl.where(l_i == 0.0, 1.0, l_i)
@@ -541,7 +544,9 @@ def _rel_verify_combine(
             lv = (t0 + sc) * chunk < prefix
             rows = _t2_part(b, kvh, t0 + sc, nb, nkv, SPLITS, S_BASE) * BM + r
             w = tl.exp2(tl.load(Mid_L + rows, lv, other=float("-inf")) - m)
-            part = tl.load(Mid_O + rows[:, None] * D + d[None, :], lv[:, None], other=0.0)
+            part = tl.load(
+                Mid_O + rows[:, None] * D + d[None, :], lv[:, None], other=0.0
+            )
             o += tl.sum(part * w[:, None], 0)
             wsum += tl.sum(w, 0)
         o = o / wsum
@@ -641,6 +646,23 @@ def rel_verify_attention(
     causal=False makes the extend's own keys bidirectional (MTP draft blocks).
     gate_sink=(gate, sinks, y) also writes gate_sink(o, gate, lse, sinks) into y
     (tokens, heads * d), bitwise, from the same reduction."""
+    if causal and is_gfx95_supported():
+        if window < 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_GLOBAL_K1.get():
+            from sglang.kernels.ops.attention.inkling2_attn_hip_small_batch import (
+                _k1_rel_verify_attention as small_batch_attention,
+            )
+        elif window >= 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LOCAL_LA.get():
+            from sglang.kernels.ops.attention.inkling2_attn_hip_small_batch import (
+                _la_rel_verify_attention as small_batch_attention,
+            )
+        else:
+            small_batch_attention = None
+        if small_batch_attention is not None:
+            return small_batch_attention(
+                q, k_ext, v_ext, k_buf, v_buf, rel_bias, o, lse, qo_indptr,
+                kv_indptr, kv_indices, max_extend_len, sm_scale,
+                window=window, page_size=page_size, causal=causal, gate_sink=gate_sink,
+            )  # fmt: skip
     tokens, heads, d = q.shape
     kv_heads = k_ext.shape[1]
     group = heads // kv_heads

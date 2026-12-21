@@ -549,6 +549,54 @@ def test_long_kv_verify_deep_pipeline_is_bitwise_equal():
         assert torch.equal(a, b)
 
 
+@pytest.mark.parametrize("window", [None, 1023])
+@pytest.mark.parametrize(
+    "prefix, ext",
+    [
+        ((70000,), (8,)),
+        ((300, 5000), (8, 5)),
+        ((0, 37, 300, 1100, 70000), (1, 5, 8, 8, 2)),
+    ],
+)
+def test_small_batch_verify_attention_matches_reference(prefix, ext, window):
+    """The opt-in small-batch verify kernels (global K1, sliding-window LA) against
+    the float64 reference, and run to run."""
+    from sglang.kernels.ops.attention import inkling2_attn_hip as attention_hip
+    from sglang.srt.environ import envs
+    from sglang.srt.utils import is_gfx95_supported
+
+    if not is_gfx95_supported():
+        pytest.skip("the small-batch verify kernels are gfx950's")
+    q, k_ext, v_ext, kc, vc, bias, qo, kvp, kvi, slots, seq = _paged_problem(
+        prefix, ext, window
+    )
+    o = torch.empty(q.shape, device="cuda", dtype=torch.float32)
+    lse = torch.empty(q.shape[:2], device="cuda", dtype=torch.float32)
+    args = (q, k_ext, v_ext, kc, vc, bias, o, lse, qo, kvp, kvi, max(ext), D**-0.5)
+    with (
+        envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_GLOBAL_K1.override(True),
+        envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LOCAL_LA.override(True),
+    ):
+        attention_hip.rel_verify_attention(
+            *args, window=-1 if window is None else window, page_size=128
+        )
+        first = o.clone()
+        for _ in range(5):
+            o.fill_(1e3)
+            attention_hip.rel_verify_attention(
+                *args, window=-1 if window is None else window, page_size=128
+            )
+            assert torch.equal(o, first)
+    for b in range(len(prefix)):
+        rows = slice(qo[b].item(), qo[b + 1].item())
+        q_pos = torch.arange(prefix[b], seq[b], device="cuda")
+        ro, rl = _attention_reference(
+            q[rows], kc[slots[b]], vc[slots[b]], bias[rows], q_pos, window
+        )
+        assert _rel(first[rows], ro) < 1e-2
+        assert (lse[rows].double() - rl).abs().max().item() < 1e-3
+
+
 @pytest.mark.parametrize("bs", [1, 64])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("window", [None, 4096])

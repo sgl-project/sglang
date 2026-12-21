@@ -2594,6 +2594,10 @@ class Envs:
     # minimum far-key tiles a program needs to use it.
     SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES = EnvInt(0)
     SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LMIN = EnvInt(64)
+    # Separate split-KV kernels for gfx950 target-verify attention, global layers
+    # (K1) and sliding-window layers (LA); change the softmax reduction order.
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_GLOBAL_K1 = EnvBool(False)
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LOCAL_LA = EnvBool(False)
     # Decode and MTP verify attention all-reduce through the push all-reduce
     # (rank-order FP32 sum) instead of the multimem one-shot.
     SGLANG_OPT_INKLING2_ATTN_PUSH_ALL_REDUCE = EnvBool(True)
