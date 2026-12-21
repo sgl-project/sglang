@@ -107,6 +107,7 @@ class TestNgramPrepareForForward(CustomTestCase):
             forward_mode=ForwardMode.PREBUILT,
             reqs=[req_b],
             req_pool_indices=torch.tensor([1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([8], dtype=torch.int64),
             ne_token_table=None,
         )
 
@@ -131,6 +132,7 @@ class TestNgramPrepareForForward(CustomTestCase):
             forward_mode=ForwardMode.PREBUILT,
             reqs=[req_b],
             req_pool_indices=torch.tensor([2], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([1], dtype=torch.int64),
             ne_token_table=None,
         )
 
