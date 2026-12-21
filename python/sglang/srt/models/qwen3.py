@@ -1,5 +1,6 @@
 # Adapted from qwen2.py
 import logging
+from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
@@ -99,7 +100,10 @@ if _use_aiter:
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 
-    from sglang.srt.hardware_backend.npu.cmo import get_cmo_stream, wait_cmo_stream
+    from sglang.srt.hardware_backend.npu.stream_management import (
+        join_cmo_after_ffn,
+        wait_cmo_stream,
+    )
 
 
 def aiter_fused_qk_norm_rope_set_kv(
@@ -698,23 +702,27 @@ class Qwen3DecoderLayer(nn.Module):
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            **({"quant_format": ffn_quant} if ffn_quant else {}),
-            cache=(
-                [self.mlp.gate_up_proj.weight, self.mlp.down_proj.weight]
-                if _is_npu
-                and check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
-                and (
-                    hasattr(self.mlp.gate_up_proj, "weight")
-                    and hasattr(self.mlp.down_proj, "weight")
-                )
-                else None
-            ),
+        cache = (
+            [self.mlp.gate_up_proj.weight, self.mlp.down_proj.weight]
+            if _is_npu
+            and check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+            and (
+                hasattr(self.mlp.gate_up_proj, "weight")
+                and hasattr(self.mlp.down_proj, "weight")
+            )
+            else None
         )
-        hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
-        if _is_npu and get_cmo_stream():
+        # Keep Python context state out of the compiled forward.
+        track_cmo = _is_npu and not torch.compiler.is_compiling()
+        with join_cmo_after_ffn() if track_cmo else nullcontext():
+            hidden_states = self.ffn_boundary.prepare(
+                hidden_states,
+                forward_batch,
+                **({"quant_format": ffn_quant} if ffn_quant else {}),
+                cache=cache,
+            )
+            hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
+        if _is_npu and not track_cmo:
             wait_cmo_stream()
         hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
         return hidden_states

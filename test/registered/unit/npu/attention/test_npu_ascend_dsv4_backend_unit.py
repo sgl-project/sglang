@@ -1141,7 +1141,7 @@ class TestForwardPrepareMultiStream(CustomTestCase):
         with (
             patch.object(torch, "npu", npu_ns, create=True),
             patch(
-                "sglang.srt.hardware_backend.npu.utils.get_indexer_weight_stream",
+                "sglang.srt.hardware_backend.npu.stream_management.get_indexer_weight_stream",
                 return_value=_FakeStream(),
             ),
             patch.object(torch.Tensor, "record_stream", lambda self, s: None),
@@ -1175,7 +1175,7 @@ class TestForwardPrepareMultiStream(CustomTestCase):
         with (
             patch.object(torch, "npu", npu_ns, create=True),
             patch(
-                "sglang.srt.hardware_backend.npu.utils.get_indexer_weight_stream",
+                "sglang.srt.hardware_backend.npu.stream_management.get_indexer_weight_stream",
                 return_value=_FakeStream(),
             ),
             patch.object(torch.Tensor, "record_stream", lambda self, s: None),

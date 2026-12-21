@@ -18,6 +18,7 @@ from sgl_kernel_npu.operators import norm as npu_norm_ops
 from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu import stream_management as npu_stream_management
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     ForwardMetadata,
@@ -1070,13 +1071,9 @@ class C4IndexerAscendBackendMixin:
         q_lora_ready,
         skip_compressor: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        from sglang.srt.hardware_backend.npu.utils import (
-            get_indexer_weight_stream,
-        )
-
         cur = torch.npu.current_stream()
         stream_q = self._get_npu_indexer_q_stream()
-        stream_w = get_indexer_weight_stream()
+        stream_w = npu_stream_management.get_indexer_weight_stream()
 
         # q_lora/x are produced on cur; workers wait for them.
         stream_q.wait_stream(cur)
