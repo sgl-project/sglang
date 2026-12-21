@@ -2242,6 +2242,7 @@ class Scheduler(
             )
 
     def init_mamba_truncation_align(self):
+        """Fold the prefill cut grid into the truncation alignment."""
         self.truncation_align_size = prefill_alignment(
             self.tree_cache, self.truncation_align_size
         )
