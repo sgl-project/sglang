@@ -3900,8 +3900,8 @@ class KVCacheConfigurator:
         KV pool: under post-capture KV sizing, when no explicit or request-derived
         slot count fixes it before capture."""
         return (
-            self.post_capture_kv_active
-            and self.mambaish_config is not None
+            self.mambaish_config is not None
+            and self.post_capture_kv_active
             and not self.is_draft_worker
             and not get_memory().enable_unified_memory
             and get_schedule().max_mamba_cache_size is None
