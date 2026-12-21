@@ -253,7 +253,9 @@ class FlashKDAKernel(LinearAttnKernelBase):
         **kwargs,
     ) -> bool:
         """Apply semantic eligibility separately from sequence-length policy."""
-        if is_spec_decode or torch.cuda.is_current_stream_capturing():
+        if is_spec_decode:
+            return True
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             return True
         if extend_seq_lens_cpu is None:
             return True
