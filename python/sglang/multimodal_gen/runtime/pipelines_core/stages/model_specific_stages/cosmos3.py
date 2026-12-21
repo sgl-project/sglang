@@ -53,6 +53,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     use_vae_decode_quality,
 )
+from sglang.multimodal_gen.runtime.observability.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     expand_request_outputs,
 )
@@ -98,7 +99,6 @@ from sglang.multimodal_gen.runtime.post_training.rollout_scheduler import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.utils.vision import (
     load_image,
     load_video,

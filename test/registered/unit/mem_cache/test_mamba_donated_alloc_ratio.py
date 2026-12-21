@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     TreeLock,
 )
+from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN, TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -377,7 +378,7 @@ class TestMambaDonatedAllocRatio(CustomTestCase):
 
 
 class TestMambaDonationCheckpointIntegration(CustomTestCase):
-    """Exercise the scheduler's checkpoint entry point with real cache pools."""
+    """Exercise the running-chunk checkpoint with real cache pools."""
 
     cfg = CacheConfig(
         page_size=4,
@@ -442,16 +443,7 @@ class TestMambaDonationCheckpointIntegration(CustomTestCase):
             held.append(slot)
         ping_pong = req.kv.mamba_ping_pong_track_buffer.clone()
 
-        # The scheduler stashes a running chunk through the same path used
-        # after prefill, without launching a model or CUDA kernels.
-        from sglang.test.test_utils import maybe_stub_sgl_kernel
-
-        maybe_stub_sgl_kernel()
-        from sglang.srt.managers.scheduler import Scheduler
-
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.tree_cache = cache
-        scheduler.stash_chunked_request(req)
+        checkpoint_kv_cache(req, cache)
 
         match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
         self.assertEqual(match.device_prefix_len, 0)
@@ -542,6 +534,7 @@ class TestPPMambaPoolSizing(CustomTestCase):
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(), num_hidden_layers=cls.TOTAL_LAYERS
             ),
+            post_capture_mamba_active=False,
         )
         for name in ("_replayssm_spec_model", "_mamba2_replayssm_spec"):
             setattr(fake, name, MethodType(getattr(KVCacheConfigurator, name), fake))
@@ -604,6 +597,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         pp_spec=False,
         gdn=False,
         total_mib=120,
+        post_capture=False,
         **schedule,
     ):
         from sglang.srt import runtime_context as rc
@@ -632,6 +626,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             _linear_lossless_verify_enabled=lambda: tuple_bytes_per_req is not None,
             hybrid_gdn_config=object() if gdn else None,
             hybrid_kda_config=None,
+            post_capture_mamba_active=post_capture,
         )
         fake._spec_intermediate_bytes = MethodType(
             KVCacheConfigurator._spec_intermediate_bytes, fake
@@ -696,6 +691,23 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                             remaining,
                             (120 << 20) - (slots + 1) * (12 << 20) // pp_size,
                         )
+
+    def test_post_capture_reserves_slots_and_charges_only_fixed_state(self):
+        """Sized after capture: the pool reserves VA for every slot the budget
+        could hold and charges nothing for it now; fixed request-row state and
+        the speculative scratch for the running requests are still allocated."""
+        mib = 1 << 20
+        self.assertEqual(self._size(0, post_capture=True), (29, 120 * mib))
+        self.assertEqual(self._size(4 * mib, post_capture=True), (14, 120 * mib))
+        self.assertEqual(
+            self._size(0, row_bytes=mib, max_running_requests=8, post_capture=True),
+            (26, 108 * mib),
+        )
+        # 4 running requests + the padding row, 2 draft snapshots of 4 MiB each.
+        self.assertEqual(
+            self._size(0, draft_tokens=2, max_running_requests=4, post_capture=True),
+            (29, 80 * mib),
+        )
 
     def test_speculative_auto_capacity_keeps_scratch_separate(self):
         # The mock's 3 pre-allocation scratch rows are guarded (upstream
