@@ -75,13 +75,18 @@ def _is_string_type(tool_name: str, arg_name: str, tools: Sequence[Tool]) -> boo
     return False
 
 
-def _deserialize(value: str) -> Any:
+def _deserialize(value: str, *, tag_value: bool = False) -> Any:
     try:
         return json.loads(value)
     except Exception:
         pass
     try:
-        return ast.literal_eval(value)
+        parsed = ast.literal_eval(value)
+        if tag_value:
+            # Keep Python-only literals (e.g. sets) as text instead of
+            # failing JSON serialization for all calls in the response.
+            json.dumps(parsed)
+        return parsed
     except Exception:
         pass
     return value
@@ -147,7 +152,7 @@ def _parse_payload(payload: str, tools: Sequence[Tool]) -> tuple[str, Dict[str, 
         arg_key = key.strip()
         arg_val = value.strip()
         if not _is_string_type(tool_name, arg_key, tools):
-            arg_val = _deserialize(arg_val)
+            arg_val = _deserialize(arg_val, tag_value=True)
         arguments[arg_key] = arg_val
 
     return tool_name, arguments

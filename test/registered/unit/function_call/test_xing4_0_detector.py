@@ -101,6 +101,30 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
 
         self.assertEqual(json.loads(result.calls[0].parameters), {"city": "123"})
 
+    def test_python_only_literals_do_not_drop_neighboring_calls(self):
+        for raw in ("{1, 2}", "b'abc'", "{'nested': [1j]}"):
+            with self.subTest(raw=raw):
+                text = (
+                    _json_call("get_time", {"timezone": "UTC"})
+                    + _tag_call("get_weather", [("note", raw), ("count", "1_000")])
+                    + _json_call("get_time", {"timezone": "GMT"})
+                )
+                result = Xing4_0Detector().detect_and_parse(text, self.tools)
+                for content, calls in (
+                    (result.normal_text, result.calls),
+                    _stream(text, self.tools, chunked=True),
+                ):
+                    self.assertEqual(content, "")
+                    self.assertEqual([c.tool_index for c in calls], [0, 1, 2])
+                    self.assertEqual(
+                        [json.loads(c.parameters) for c in calls],
+                        [
+                            {"timezone": "UTC"},
+                            {"note": raw, "count": 1000},
+                            {"timezone": "GMT"},
+                        ],
+                    )
+
     def test_json_format_is_supported(self):
         text = _json_call("get_time", {"timezone": "UTC"})
 
