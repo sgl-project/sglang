@@ -949,7 +949,8 @@ class TestDcpGatherExtendKv(CustomTestCase):
 
 class TestForwardDsaCore(CustomTestCase):
     def _run(self, m, *, gathers_kv=False, topk: Any = "topk"):
-        metadata = SimpleNamespace()
+        # None selects the piecewise _dcp_gather_extend_kv_npu path.
+        metadata = SimpleNamespace(extend_gather_plan=None)
 
         def _run_attention(*args, **kwargs):
             return _zeros(_TOKENS, _HEADS, _KV_LORA)
