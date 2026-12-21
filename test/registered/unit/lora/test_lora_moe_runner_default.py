@@ -305,6 +305,30 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                         f"*.{ext}", download.call_args.kwargs["allow_patterns"]
                     )
 
+    def test_modelscope_shared_adapter_skips_hub_weight_download(self):
+        """A Hub weight timeout must not block a ModelScope adapter preload."""
+        import torch
+
+        adapter = Path(self.moe_adapter)
+        name = "model.layers.0.mlp.shared_experts.down_proj.lora_A.weight"
+        torch.save({name: torch.ones(2, 4)}, adapter / "adapter_model.bin")
+        with (
+            patch(
+                "sglang.srt.lora.lora_config.snapshot_download", return_value=adapter
+            ),
+            patch(
+                "sglang.srt.model_loader.loader.DefaultModelLoader._maybe_download_from_modelscope",
+                return_value=str(adapter),
+            ) as resolve,
+            patch(
+                "sglang.srt.model_loader.weight_utils.download_weights_from_hf",
+                side_effect=TimeoutError,
+            ) as download,
+        ):
+            self.assert_runner(None, quantization="fp8", lora_paths=["org/shared"])
+        resolve.assert_called_once_with("org/shared", revision=None)
+        download.assert_not_called()
+
     def test_hub_adapter_download_failure_stops_runner_selection(self):
         """Startup must not reuse a partial snapshot after a shard download fails."""
         with (

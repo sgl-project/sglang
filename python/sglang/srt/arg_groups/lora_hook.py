@@ -278,12 +278,17 @@ def _preload_tensor_names(folder: str) -> Collection[str]:
 
 
 def _preload_may_have_routed_weights(path: str, download_dir: str | None) -> bool:
+    from sglang.srt.configs.load_config import LoadConfig
+    from sglang.srt.model_loader.loader import DefaultModelLoader
     from sglang.srt.model_loader.weight_utils import download_weights_from_hf
 
     # A failed download can leave a partial snapshot that the loader would reuse.
-    folder = download_weights_from_hf(
-        path, cache_dir=download_dir, allow_patterns=["*.safetensors", "*.bin"]
-    )
+    loader = DefaultModelLoader(LoadConfig(download_dir=download_dir))
+    folder = loader._maybe_download_from_modelscope(path, revision=None)
+    if not os.path.isdir(folder):
+        folder = download_weights_from_hf(
+            folder, cache_dir=download_dir, allow_patterns=["*.safetensors", "*.bin"]
+        )
     try:
         keys = _preload_tensor_names(folder)
         return not keys or any(re.search(r"(?:^|\.)experts\.", key) for key in keys)
