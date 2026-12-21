@@ -1067,35 +1067,9 @@ def load_image(
             gpu_image_decode=gpu_image_decode,
             apply_exif_orientation=apply_exif_orientation,
         )
-    elif isinstance(image_file, str) and image_file.startswith(("http://", "https://")):
-        image = _load_image(
-            image_file=image_file,
-            gpu_image_decode=gpu_image_decode,
-            apply_exif_orientation=apply_exif_orientation,
-        )
-    elif isinstance(image_file, str) and image_file.startswith("file://"):
-        image = _load_image(
-            image_file=unquote(urlparse(image_file).path),
-            gpu_image_decode=gpu_image_decode,
-            apply_exif_orientation=apply_exif_orientation,
-        )
-    elif isinstance(image_file, str) and image_file.lower().endswith(
-        image_extension_names
-    ):
-        image = _load_image(
-            image_file=image_file,
-            gpu_image_decode=gpu_image_decode,
-            apply_exif_orientation=apply_exif_orientation,
-        )
-    elif isinstance(image_file, str) and image_file.startswith("data:"):
-        image = _load_image(
-            image_file=image_file,
-            gpu_image_decode=gpu_image_decode,
-            apply_exif_orientation=apply_exif_orientation,
-        )
-    elif isinstance(
-        image_file, str
-    ):  # Other formats, try to decode as base64 by default
+    elif isinstance(image_file, str):
+        if image_file.startswith("file://"):
+            image_file = unquote(urlparse(image_file).path)
         image = _load_image(
             image_file=image_file,
             gpu_image_decode=gpu_image_decode,
