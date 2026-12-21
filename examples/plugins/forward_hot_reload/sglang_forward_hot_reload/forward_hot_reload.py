@@ -59,6 +59,7 @@ import torch
 import torch.distributed as dist
 
 from . import BUSY_REFUSAL, custom_allreduce
+from .candidate_grid import CandidateGrid
 from .prefill_recapture import (
     recapture_prefill_and_decode,
     validate_prefill_backend,
@@ -137,6 +138,7 @@ class ForwardSlot:
         # The same for the prefill graphs' token counts.
         self.prefill_tokens = None
         self.launch_prefill_tokens = None
+        self.candidate_grid = None
         self.calls = _no_calls()
 
 
@@ -539,11 +541,16 @@ def hot_reload_forward(
     prefill_graphs=False,
     eager_fallback: bool = False,
     build_timeout_s: float | None = None,
+    candidate_buckets=None,
 ) -> str:
     if prefill_graphs and eager_fallback:
         # The fallback runs the original outer forward, which reaches the
         # candidate layer forward again.
         raise ValueError("eager_fallback=True cannot cover a prefill layer candidate")
+    if prefill_graphs and candidate_buckets is not None:
+        raise ValueError("candidate_buckets cannot be combined with prefill_graphs=True")
+    if isinstance(candidate_buckets, str):
+        candidate_buckets = json.loads(candidate_buckets)
     runner = scheduler.tp_worker.model_runner
     slot = _slot(runner)
     if build_timeout_s is None:
@@ -551,7 +558,10 @@ def hot_reload_forward(
             os.environ.get(BUILD_TIMEOUT_ENV, DEFAULT_BUILD_TIMEOUT_S)
         )
 
+    grid = None
+
     def preflight():
+        nonlocal grid
         active = _preflight(scheduler, runner, slot, prefill_graphs=prefill_graphs)
         if active == ORIGINAL:
             # The engine has served on its original state and is about to leave
@@ -562,6 +572,12 @@ def hot_reload_forward(
             raise RuntimeError(
                 "restore the active candidate first: it defines teardown()"
             )
+        if candidate_buckets is not None:
+            if active != ORIGINAL:
+                raise RuntimeError(
+                    "restore the original forward before using candidate_buckets"
+                )
+            grid = CandidateGrid(scheduler, runner, candidate_buckets)
         return active
 
     _all_ranks(scheduler, preflight)
@@ -609,6 +625,7 @@ def hot_reload_forward(
     slot.calls = _no_calls()
     if prefill_graphs:
         slot.calls.update(layer_capture=0, layer_eager=0)
+    swap_decode_bs = list(grid.buckets) if grid is not None else _SLOT_SHAPES
     capture_s = _swap(
         scheduler,
         runner,
@@ -617,7 +634,11 @@ def hot_reload_forward(
         sha256,
         layer_forward=layer_forward,
         prefill_graphs=prefill_graphs,
+        decode_bs=swap_decode_bs,
     )
+    if grid is not None:
+        _all_ranks(scheduler, lambda: grid.check(scheduler, runner, reduced=True))
+        slot.candidate_grid = grid
     calls = _every_rank(scheduler, dict(slot.calls))
     return _report(
         scheduler,
@@ -647,6 +668,8 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
     if slot.active != ORIGINAL:
         custom_ar_capture = custom_allreduce.capture_mode()
         calls = _every_rank(scheduler, dict(slot.calls))
+        active_grid = slot.candidate_grid
+        restore_decode_bs = None if active_grid is not None else _SLOT_SHAPES
         swap = functools.partial(
             _swap,
             scheduler,
@@ -656,6 +679,7 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
             ORIGINAL,
             layer_forward=slot.original_layer_forward,
             prefill_graphs=slot.active_prefill_graphs,
+            decode_bs=restore_decode_bs,
         )
         # Every rank takes the same path, also when only some of them define
         # teardown(): the others run none inside the same gather.
@@ -674,6 +698,11 @@ def restore_forward(scheduler, *, status_dir=None) -> str:
                 raise SystemExit(
                     f"teardown() ran, but capturing the original forward failed: {exc}"
                 ) from exc
+        if active_grid is not None:
+            _all_ranks(
+                scheduler, lambda: active_grid.check(scheduler, runner, reduced=False)
+            )
+            slot.candidate_grid = None
         slot.calls = _no_calls()
     _verify_original(scheduler, slot, "original forward restored")
     moved = slot.guard.moved()

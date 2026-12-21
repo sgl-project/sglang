@@ -118,6 +118,7 @@ def hot_reload_forward(
     prefill_graphs: bool = False,
     eager_fallback: bool = False,
     build_timeout_s: float | None = None,
+    candidate_buckets: list[int] | None = None,
 ) -> dict:
     """Activate a trusted candidate on an idle engine.
 
@@ -128,8 +129,10 @@ def hot_reload_forward(
     ``build_timeout_s`` bounds loading the module and calling ``make_forward``
     on each rank (default 60 s, or ``SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S``).
     ``eager_fallback`` serves the original forward for an eager call the
-    candidate raises on. The result's ``calls`` holds each rank's capture and
-    eager calls of the candidate, and with prefill_graphs=True of its layer
+    candidate raises on. ``candidate_buckets`` restricts target decode recapture
+    to a strict sorted subset covering ``max_bs`` while keeping draft and
+    auxiliary graphs immutable. The result's ``calls`` holds each rank's capture
+    and eager calls of the candidate, and with prefill_graphs=True of its layer
     forward too.
 
     Forward implementation, TP validation, graph recapture, process-state guard,
@@ -138,15 +141,16 @@ def hot_reload_forward(
     path = os.path.realpath(path)
     if sha256 is None:
         sha256 = hashlib.sha256(Path(path).read_bytes()).hexdigest()
-    return _call(
-        engine,
-        "plugin_forward_hot_reload",
+    kwargs = dict(
         path=path,
         sha256=sha256,
         prefill_graphs=prefill_graphs,
         eager_fallback=eager_fallback,
         build_timeout_s=build_timeout_s,
     )
+    if candidate_buckets is not None:
+        kwargs["candidate_buckets"] = _sizes_parameter(candidate_buckets)
+    return _call(engine, "plugin_forward_hot_reload", **kwargs)
 
 
 def restore_forward(engine) -> dict:
