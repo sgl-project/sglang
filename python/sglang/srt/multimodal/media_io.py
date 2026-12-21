@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import socket
+import ssl
 import stat
 import threading
 import time
@@ -310,10 +311,16 @@ class _MediaProxyHTTPSConnection(_MediaHTTPSConnection):
     _new_conn = HTTPSConnection._new_conn
     media_origin_ip = None
 
+    def _remaining_timeout(self):
+        remaining = self.media_deadline - time.monotonic()
+        if remaining <= 0:
+            raise ConnectTimeoutError("Media proxy connection timed out")
+        return remaining
+
     def _tunnel(self):
         origin = self._tunnel_host
         headers = self._tunnel_headers
-        address = approved_media_addresses(origin)[0]
+        address = self.media_origin_ip
         authority = f"[{address}]" if address.version == 6 else str(address)
 
         self._tunnel_host = authority
@@ -322,8 +329,9 @@ class _MediaProxyHTTPSConnection(_MediaHTTPSConnection):
         }
         self._tunnel_headers["Host"] = f"{authority}:{self._tunnel_port}"
         try:
+            self.sock.settimeout(self._remaining_timeout())
             super()._tunnel()
-            self.media_origin_ip = address
+            self.sock.settimeout(self._remaining_timeout())
         finally:
             self._tunnel_host = origin
             self._tunnel_headers = headers
@@ -360,6 +368,23 @@ class _MediaHTTPSPool(_MediaPool, HTTPSConnectionPool):
 
 class _MediaProxyHTTPSPool(_MediaHTTPSPool):
     ConnectionCls = _MediaProxyHTTPSConnection
+
+    def _prepare_proxy(self, conn):
+        # Share the remaining download budget across proxy dials, CONNECT and TLS.
+        conn.media_deadline = time.monotonic() + conn.timeout
+        addresses = approved_media_addresses(self.host)
+        for index, address in enumerate(addresses):
+            conn.timeout = conn._remaining_timeout()
+            conn.media_origin_ip = address
+            try:
+                return super()._prepare_proxy(conn)
+            except ssl.SSLError:
+                raise
+            except (OSError, ConnectTimeoutError):
+                if index + 1 == len(addresses):
+                    raise
+                # A failed CONNECT may have closed the socket and cleared the tunnel.
+                conn.close()
 
     def _origin_ip(self, connection):
         return connection.media_origin_ip

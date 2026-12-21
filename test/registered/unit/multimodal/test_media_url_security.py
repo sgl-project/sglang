@@ -5,6 +5,8 @@ import http.server
 import ipaddress
 import os
 import socket
+import ssl
+import subprocess
 import tempfile
 import threading
 import time
@@ -35,10 +37,19 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 class _MediaHandler(http.server.BaseHTTPRequestHandler):
     def do_CONNECT(self):
         self.server.connect_targets.append((self.path, self.headers.get("Host")))
-        self.send_error(502)
+        if self.server.tls_context is None or self.path.startswith("["):
+            self.send_error(502)
+            return
+        self.send_response_only(200)
+        self.end_headers()
+        with self.server.tls_context.wrap_socket(
+            self.connection, server_side=True
+        ) as tls:
+            _MediaHandler(tls, self.client_address, self.server)
 
     def do_GET(self):
         if self.path == "/media":
+            self.server.media_host = self.headers["Host"]
             self.server.media_hits += 1
             payload = b"remote-media"
             self.send_response(200)
@@ -168,6 +179,7 @@ class TestMediaURLSecurity(CustomTestCase):
         self.server.redirect_target_reached = False
         self.server.media_hits = 0
         self.server.connect_targets = []
+        self.server.tls_context = None
         configure_media_url_security([], max_file_size_mb=64)
 
     def tearDown(self):
@@ -200,6 +212,50 @@ class TestMediaURLSecurity(CustomTestCase):
                 ("[2606:4700:4700::1111]:443", "[2606:4700:4700::1111]:443"),
             ],
         )
+
+    def test_https_proxy_falls_back_to_next_approved_address(self):
+        """An IPv4-only proxy can still reach a dual-stack HTTPS origin."""
+        with tempfile.TemporaryDirectory() as directory:
+            cert = os.path.join(directory, "cert.pem")
+            key = os.path.join(directory, "key.pem")
+            subprocess.run(
+                "openssl req -x509 -newkey rsa:2048 -nodes -days 1 "
+                "-subj /CN=media.test -addext subjectAltName=DNS:media.test".split()
+                + ["-keyout", key, "-out", cert],
+                check=True,
+                capture_output=True,
+            )
+            names = []
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            ctx.set_servername_callback(lambda sock, name, context: names.append(name))
+            self.server.tls_context = ctx
+            addresses = [
+                ipaddress.ip_address(ip)
+                for ip in ("2606:4700:4700::1111", "93.184.216.34")
+            ]
+            with (
+                patch.dict(
+                    os.environ,
+                    https_proxy=self._url(""),
+                    no_proxy="",
+                    NO_PROXY="",
+                    REQUESTS_CA_BUNDLE=cert,
+                ),
+                patch(
+                    "sglang.srt.multimodal.media_io._resolve_host_ips",
+                    return_value=addresses,
+                ),
+            ):
+                body = download_remote_media("https://media.test/media", timeout=5)
+
+        self.assertEqual(body, b"remote-media")
+        self.assertEqual(
+            [target for target, _ in self.server.connect_targets],
+            ["[2606:4700:4700::1111]:443", "93.184.216.34:443"],
+        )
+        self.assertEqual(names, ["media.test"])
+        self.assertEqual(self.server.media_host, "media.test")
 
     def test_https_proxy_checks_dns_before_tunneling(self):
         with (
