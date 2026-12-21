@@ -553,10 +553,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install nixl nixl-cu13 --no-deps \
     && uv pip install "cuda-python>=13,<14"
 
-# Install the latest available AI Dynamo prerelease from NVIDIA's package index.
+# Install AI Dynamo from NVIDIA's package index, pinned to the prerelease this branch was validated with.
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --prerelease=allow --index-strategy unsafe-best-match \
-        --extra-index-url https://pypi.nvidia.com/ ai-dynamo
+        --extra-index-url https://pypi.nvidia.com/ "ai-dynamo==1.9.0.dev20261214"
 
 # Install the AWS EFA userspace for NIXL's LIBFABRIC backend, Mooncake's EFA
 # transport and NCCL over aws-ofi-nccl.
