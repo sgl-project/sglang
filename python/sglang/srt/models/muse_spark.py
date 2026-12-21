@@ -154,7 +154,6 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
         if _hopper_kernels_enabled():
             self.lm_scale = 1.0 if self.logit_scale is None else self.logit_scale
             self.logit_scale = None
-        self.use_row_gather = is_cuda()
 
     def _compute_lm_head(
         self, hidden_states, lm_head, embedding_bias=None, *, out=None

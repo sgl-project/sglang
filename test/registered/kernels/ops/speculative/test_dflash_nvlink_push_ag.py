@@ -219,8 +219,8 @@ def test_deferred_argmax_row_gather_eager_and_graph(softcap):
         final_logit_softcapping=softcap,
     )
     proc = LogitsProcessor(cfg)
+    assert proc.use_row_gather is True
     proc.valid_vocab_size = valid_vocab
-    proc.use_row_gather = True
 
     def _ref_argmax(shard_logits: torch.Tensor) -> torch.Tensor:
         full = group.all_gather(shard_logits.float(), dim=-1)

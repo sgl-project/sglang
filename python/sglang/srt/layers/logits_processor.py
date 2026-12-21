@@ -95,6 +95,7 @@ from sglang.srt.utils.device import (
     async_d2h,
     async_h2d_tensor,
     is_cpu,
+    is_cuda,
     is_gfx1250_supported,
     is_npu,
     is_pin_memory_available,
@@ -108,6 +109,7 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
+_is_cuda = is_cuda()
 # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
 _use_aiter_lm_head = use_aiter() and is_gfx1250_supported()
 if _use_aiter_lm_head:
@@ -649,8 +651,8 @@ class LogitsProcessor(nn.Module):
     # Override point: a subclass serving input candidate selectors names its
     # InputLogprobProcessor subclass here.
     input_logprob_processor_cls = InputLogprobProcessor
-    # deferred_argmax via row_gather (Muse Spark, Hopper)
-    use_row_gather = False
+    # deferred_argmax via row_gather (NVLink push with NCCL fallback)
+    use_row_gather = _is_cuda
 
     def __init__(
         self,
