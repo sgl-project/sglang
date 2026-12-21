@@ -2433,9 +2433,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         dst, dst_base = topk_dst, 0
         if tp_split is not None and tp_split.gather:
-            if _use_aiter_gfx95 or _use_aiter_gfx942:
+            if _use_aiter_gfx95:
                 gather_buf, dst = dsa_indexer_hip.tp_split_topk_rows(
                     tp_split, row_hi - row_lo, self.index_topk, device
+                )
+            elif _use_aiter_gfx942:
+                # as gfx950's, with the buffer held to a byte bound
+                gather_buf, dst = dsa_indexer_hip.tp_split_topk_rows(
+                    tp_split,
+                    row_hi - row_lo,
+                    self.index_topk,
+                    device,
+                    out=topk_result[:q_offset],
+                    max_bytes=dsa_indexer_hip.TP_SPLIT_GATHER_MAX_BYTES,
                 )
             else:
                 dst = torch.empty(

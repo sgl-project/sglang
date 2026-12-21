@@ -944,15 +944,38 @@ def filter_topk(
     )
 
 
+# Bytes a TP-split top-k gather buffer may take before the gather runs in rounds. A
+# fixed size, so that every rank decides the same: the logits budget follows a card's
+# free memory and must not decide a collective
+TP_SPLIT_GATHER_MAX_BYTES = 1 << 30
+
+
 def tp_split_topk_rows(
-    tp_split, rows: int, topk: int, device
+    tp_split,
+    rows: int,
+    topk: int,
+    device,
+    *,
+    out: Optional[torch.Tensor] = None,
+    max_bytes: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """An equal-stride ``[world * max(sizes), topk]`` top-k buffer and this rank's
     ``rows`` of its slot, so the TP-split gather is aiter's in-place all-gather instead
-    of PyNCCL ``all_gatherv``."""
+    of PyNCCL ``all_gatherv``. With ``max_bytes``, a buffer that would be larger has
+    slots of the rows that fit, gathered in rounds, and this rank's rows are those of
+    ``out``, the gathered top-k."""
     group = tp_split.group
     sizes = tp_split.rows_per_rank
     slot = max(sizes)
+    if max_bytes is not None:
+        # int32 rows; from the bound and host-side row counts alone, as on every rank
+        slot_cap = max(1, max_bytes // (group.world_size * topk * 4))
+        if slot > slot_cap:
+            buf = torch.empty(
+                (group.world_size * slot_cap, topk), device=device, dtype=torch.int32
+            )
+            # rank order is row order: where the gather would put this rank's rows
+            return buf, out[tp_split.row_lo : tp_split.row_hi]
     buf = torch.empty((group.world_size * slot, topk), device=device, dtype=torch.int32)
     mine = group.rank_in_group * slot
     return buf, buf[mine : mine + rows]
@@ -965,11 +988,44 @@ def tp_split_gather_topk(tp_split, buf: torch.Tensor, out: torch.Tensor) -> None
     sizes = tp_split.rows_per_rank
     slot = buf.shape[0] // group.world_size
     mine = group.rank_in_group * slot
+    if slot < max(sizes):
+        # a buffer held to its byte bound: the largest shard takes several rounds
+        _tp_split_gather_topk_rounds(tp_split, buf, out)
+        return
     # int32 rows travel as float32 bits (the custom all-gather is typed)
     group.all_gather_into_tensor(
         buf.view(torch.float32), buf[mine : mine + slot].view(torch.float32)
     )
     torch.cat([buf[r * slot : r * slot + n] for r, n in enumerate(sizes)], out=out)
+
+
+def _tp_split_gather_topk_rounds(
+    tp_split, buf: torch.Tensor, out: torch.Tensor
+) -> None:
+    """``tp_split_gather_topk`` for slots smaller than the largest shard: every round
+    all-gathers each shard's next slot of rows. ``out`` holds this rank's rows already;
+    the other ranks' rows are copied to theirs."""
+    group = tp_split.group
+    sizes = tp_split.rows_per_rank
+    world, rank = group.world_size, group.rank_in_group
+    slot = buf.shape[0] // world
+    starts = [sum(sizes[:r]) for r in range(world)]
+    largest = max(sizes)
+    for sent in range(0, largest, slot):
+        # the last round's slots shrink to the rows still to come, so the rounds
+        # move as many rows as the one padded gather
+        width = min(slot, largest - sent)
+        counts = [max(0, min(size - sent, width)) for size in sizes]
+        wire = buf[: world * width]
+        mine = wire[rank * width : (rank + 1) * width]
+        row = starts[rank] + sent
+        mine[: counts[rank]] = out[row : row + counts[rank]]
+        # int32 rows travel as float32 bits (the custom all-gather is typed)
+        group.all_gather_into_tensor(wire.view(torch.float32), mine.view(torch.float32))
+        for r, count in enumerate(counts):
+            if r != rank and count:
+                row = starts[r] + sent
+                out[row : row + count] = wire[r * width : r * width + count]
 
 
 class Fp32LayerNormHip(LayerNorm):
