@@ -821,7 +821,9 @@ class TestDWDPNSlotStateAndBuffer(CustomTestCase):
                 def _boom(self_updater):
                     raise RuntimeError("injected local update failure")
 
-                with self.assertRaisesRegex(RuntimeError, "injected local update failure"):
+                with self.assertRaisesRegex(
+                    RuntimeError, "injected local update failure"
+                ):
                     _boom(updater)
                 self.assertEqual(fake_mgr.sync_peer_calls, [True, False])
 
