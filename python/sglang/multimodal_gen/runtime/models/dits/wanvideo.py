@@ -12,6 +12,7 @@ import torch.nn as nn
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     NVFP4_BIAS_GELU,
+    WAN_ROCM_QKNORM_ROPE,
     WAN_XPU_FFN_RESIDUAL_CHAIN,
     WAN_XPU_QKNORM_ROPE,
     BitExactFusionGate,
@@ -97,6 +98,7 @@ from sglang.srt.utils import is_device_stream_capturing
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
 _is_xpu = current_platform.is_xpu()
+_is_rocm = current_platform.is_rocm()
 
 if _is_cuda:
     from sglang.kernels.ops.diffusion import (
@@ -110,6 +112,10 @@ if _is_xpu:
     from sglang.kernels.ops.diffusion import (
         apply_interleaved_rope_qk,
         can_use_interleaved_rope_qk,
+    )
+
+if _is_xpu or _is_rocm:
+    from sglang.kernels.ops.diffusion import (
         can_use_rmsnorm_interleaved_rope_qk,
         rmsnorm_interleaved_rope_qk,
     )
@@ -622,19 +628,24 @@ class WanTransformerBlock(nn.Module):
             and not self.norm_q.cast_x_before_out_mul
             and self.norm_q._forward_method == self.norm_q.forward_cuda
         )
-        # the XPU across-heads q/k RMSNorm (sgl-kernel rmsnorm) and RoPE can run as one
-        # Triton pass; SGLANG_ENABLE_FUSED_QKNORM_ROPE=0 keeps the separate ops
+        # the XPU (sgl-kernel rmsnorm) and ROCm (aiter rms_norm) across-heads q/k
+        # RMSNorm and RoPE can run as one Triton pass; SGLANG_ENABLE_FUSED_QKNORM_ROPE=0
+        # keeps the separate ops
+        qknorm_rope_site = None
+        if _is_xpu and self.norm_q._forward_method == self.norm_q.forward_xpu:
+            qknorm_rope_site = WAN_XPU_QKNORM_ROPE
+        elif _is_rocm and self.norm_q._forward_method == self.norm_q.forward_aiter:
+            qknorm_rope_site = WAN_ROCM_QKNORM_ROPE
         if (
-            _is_xpu
+            qknorm_rope_site is not None
             and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
             and qk_norm == "rms_norm_across_heads"
             and not self.tp_rmsnorm
             and not self.norm_q.cast_x_before_out_mul
             and self.norm_q.variance_size_override is None
-            and self.norm_q._forward_method == self.norm_q.forward_xpu
             and self.norm_q.variance_epsilon == self.norm_k.variance_epsilon
         ):
-            WAN_XPU_QKNORM_ROPE.mark(self)
+            qknorm_rope_site.mark(self)
         self.self_attn_residual_norm = ScaleResidualLayerNormScaleShift(
             dim,
             eps=eps,
@@ -1106,7 +1117,7 @@ class WanTransformerBlock(nn.Module):
         complex_freqs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         cos, sin = freqs_cis
-        if self._fuses_qk_norm_rope_xpu(query, key, cos, sin):
+        if self._fuses_qk_norm_rope_triton(query, key, cos, sin):
             query, key, value = (t.squeeze(1) for t in (query, key, value))
             query, key = rmsnorm_interleaved_rope_qk(
                 q=query,
@@ -1159,15 +1170,16 @@ class WanTransformerBlock(nn.Module):
             )
         return self._attend_roped(query, key, value)
 
-    def _fuses_qk_norm_rope_xpu(
+    def _fuses_qk_norm_rope_triton(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
     ) -> bool:
-        return WAN_XPU_QKNORM_ROPE.is_enabled(
-            self
+        return (
+            WAN_XPU_QKNORM_ROPE.is_enabled(self)
+            or WAN_ROCM_QKNORM_ROPE.is_enabled(self)
         ) and can_use_rmsnorm_interleaved_rope_qk(
             q=query.squeeze(1),
             k=key.squeeze(1),

@@ -8,8 +8,9 @@ input dtype; the RoPE then runs on that rounded ``y`` with the fma order of
 ``_interleaved_rope_qk_kernel``. Only the order of the fp32 sum of squares differs from
 the unfused ops, so a few outputs differ by one bf16 ulp (lossless tier).
 
-XPU only: verified against sgl-kernel-xpu's ``rmsnorm`` on bf16 q/k with head_dim 64 and
-128 and up to 40 heads; CUDA Wan runs ``fused_rmsnorm_interleaved_rope`` instead.
+XPU and ROCm: verified against sgl-kernel-xpu's ``rmsnorm`` and against aiter's
+``rms_norm`` + ``rope_cached_2c_fwd_inplace`` on bf16 q/k with head_dim 64 and 128 and
+up to 40 heads; CUDA Wan runs ``fused_rmsnorm_interleaved_rope`` instead.
 """
 
 import torch
@@ -82,7 +83,7 @@ def can_use_rmsnorm_interleaved_rope_qk(
     hidden = q.shape[-1]
     # One single-device launch reads all six tensors.
     return (
-        q.device.type == "xpu"
+        (q.device.type == "xpu" or (q.is_cuda and torch.version.hip is not None))
         and all(t.device == q.device for t in (k, weight_q, weight_k, cos, sin))
         and q.shape == k.shape
         and q.dtype == k.dtype
@@ -140,7 +141,8 @@ def rmsnorm_interleaved_rope_qk(
     q_out = torch.empty(out_shape, dtype=q.dtype, device=q.device)
     k_out = torch.empty(out_shape, dtype=k.dtype, device=k.device)
     # Measured on Intel XPU (40 heads x 128, 37.8k tokens): 8 warps 1.24 ms (~1.25 TB/s),
-    # 4 / 16 / 32 warps 1.52 / 1.61 / 2.48 ms.
+    # 4 / 16 / 32 warps 1.52 / 1.61 / 2.48 ms. On ROCm gfx1250 (40 heads x 128, 8.5k
+    # tokens): 4 warps 79 us, 8 / 16 warps 91 / 105 us.
     _rmsnorm_interleaved_rope_qk_kernel[(num_tokens, 2)](
         q_out,
         k_out,
@@ -158,6 +160,6 @@ def rmsnorm_interleaved_rope_qk(
         eps,
         HEAD_DIM=head_size,
         BLOCK_HEADS=triton.next_power_of_2(num_heads),
-        num_warps=8,
+        num_warps=4 if torch.version.hip is not None else 8,
     )
     return q_out, k_out
