@@ -433,6 +433,15 @@ def _validate_dwdp(server_args: Any, *, flag: str, size: int) -> int:
             f"{flag} does not support --enable-two-batch-overlap: rotating layer "
             "slots cannot overlap across interleaved micro-batches."
         )
+    if (
+        getattr(cfg, "cpu_offload_gb", 0) > 0
+        or getattr(cfg, "offload_group_size", 0) > 0
+    ):
+        raise ValueError(
+            f"{flag} does not support CPU weight offloading "
+            "(--cpu-offload-gb / --offload-group-size): sharded dense weights "
+            "are deferred until DWDP build and gathered into GPU slots."
+        )
     graph = cfg.cuda_graph_config
     for phase in ("prefill", "decode"):
         if graph is not None and getattr(graph, phase).backend == Backend.FULL:

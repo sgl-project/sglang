@@ -3394,13 +3394,11 @@ class DeepseekV2DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
         dwdp = getattr(self, "_dense_dwdp", None)
-        local_num_tokens = positions.shape[0]
-        skip_attn_dwdp = (
-            dwdp is not None
-            and not get_attn_tp_context().input_scattered
-            and local_num_tokens == 0
-        )
         if dwdp is not None:
+            local_num_tokens = positions.shape[0]
+            skip_attn_dwdp = (
+                not get_attn_tp_context().input_scattered and local_num_tokens == 0
+            )
             dwdp.on_layer_start(self.layer_id, skip_attn=skip_attn_dwdp)
         hidden_states = self.attn_boundary.prepare(
             hidden_states,

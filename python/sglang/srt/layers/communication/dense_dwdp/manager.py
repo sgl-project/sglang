@@ -123,10 +123,10 @@ def _rebind_parameter(
 ) -> torch.nn.Parameter:
     """Rebind ``module.<attr>`` to ``new_data``, preserving Parameter subclasses and metadata."""
     old = getattr(module, attr)
-    if not old.is_meta:
+    if old.is_meta == new_data.is_meta:
         old.data = new_data
         return old
-    # PyTorch forbids set_data() across meta -> real device; preserve the exact
+    # PyTorch forbids set_data() across meta <-> real device; preserve the exact
     # Parameter subclass (e.g. ModelWeightParameter / BlockQuantScaleParameter).
     new_param = torch.nn.Parameter.__new__(type(old), new_data, requires_grad=False)
     new_param.__dict__.update(old.__dict__)
@@ -148,17 +148,17 @@ def _materialize_meta_param(
     device: torch.device,
     *,
     init_scale: bool = False,
-) -> None:
+) -> torch.nn.Parameter:
     param = getattr(module, attr)
     if not param.is_meta:
-        return
+        return param
     if init_scale and param.dtype == torch.uint8:
         data = torch.zeros(param.shape, dtype=param.dtype, device=device)
     else:
         data = torch.empty(param.shape, dtype=param.dtype, device=device)
         if init_scale and param.dtype == torch.float32:
             data.fill_(torch.finfo(torch.float32).min)
-    _rebind_parameter(module, attr, data)
+    return _rebind_parameter(module, attr, data)
 
 
 def _materialize_meta_module(
@@ -169,27 +169,46 @@ def _materialize_meta_module(
 ) -> None:
     """Materialize meta buffers and parameters of ``module`` onto ``device``.
 
-    When ``include_weights=False``, ``weight`` parameters stay on ``meta`` until
-    ``DenseDwdp.build()`` binds them to rotating slots (or materializes them if
-    skipped), while per-layer scales (``weight_scale_inv``), biases, and buffers
-    are materialized immediately.
+    When ``include_weights=False``, unaliased ``weight`` parameters stay on
+    ``meta`` until ``DenseDwdp.build()`` binds them to rotating slots (or
+    materializes them if skipped), while per-layer scales
+    (``weight_scale_inv``), biases, buffers, and any parameter aliased under
+    another name (such as W4A16 ``weight_packed``) are materialized once and
+    rebound across every alias.
     """
+    rebound: Dict[int, Tuple[torch.nn.Parameter, torch.nn.Parameter]] = {}
     for sub in module.modules():
         for name, param in list(sub._parameters.items()):
             if param is None or not param.is_meta:
                 continue
             if not include_weights and name == "weight":
                 continue
-            _materialize_meta_param(
-                sub,
-                name,
-                device,
-                init_scale=(name == "weight_scale_inv"),
+            old_id = id(param)
+            if old_id in rebound and rebound[old_id][0] is param:
+                setattr(sub, name, rebound[old_id][1])
+                continue
+            rebound[old_id] = (
+                param,
+                _materialize_meta_param(
+                    sub,
+                    name,
+                    device,
+                    init_scale=(name == "weight_scale_inv"),
+                ),
             )
         for name, buf in list(sub._buffers.items()):
             if buf is None or not buf.is_meta:
                 continue
             sub._buffers[name] = torch.empty(buf.shape, dtype=buf.dtype, device=device)
+    if rebound:
+        for sub in module.modules():
+            for name, param in list(sub._parameters.items()):
+                if (
+                    param is not None
+                    and id(param) in rebound
+                    and rebound[id(param)][0] is param
+                ):
+                    setattr(sub, name, rebound[id(param)][1])
 
 
 def _is_supported_quant_method(proj) -> bool:
@@ -514,6 +533,11 @@ class DwdpWeights:
                         _materialize_meta_module(
                             proj, self._device, include_weights=True
                         )
+                    elif (
+                        isinstance(getattr(proj, "weight", None), torch.nn.Parameter)
+                        and proj.weight.is_meta
+                    ):
+                        _materialize_meta_param(proj, "weight", self._device)
             self._pending_pairs.clear()
             return
 
@@ -581,6 +605,25 @@ class DwdpWeights:
                     f"DWDP {self.name}: TP views need the DWDP group to be the TP group"
                 )
             tp_pair = (tp_in_proj, tp_out_proj)
+        # Release staged GPU weight storage immediately (e.g. 69 Kimi-K3 KDA
+        # pairs) until build() binds slots or materializes a skipped family.
+        for _kind, proj, _blocks in entries:
+            w = proj.weight
+            if not w.is_meta:
+                _rebind_parameter(
+                    proj,
+                    "weight",
+                    torch.empty(w.shape, dtype=w.dtype, device="meta"),
+                )
+        if tp_pair is not None:
+            for tp_proj in tp_pair:
+                w = tp_proj.weight
+                if not w.is_meta:
+                    _rebind_parameter(
+                        tp_proj,
+                        "weight",
+                        torch.empty(w.shape, dtype=w.dtype, device="meta"),
+                    )
         self._pending_pairs[layer_idx] = (owner, entries, tp_pair)
 
     def _bind_entries(

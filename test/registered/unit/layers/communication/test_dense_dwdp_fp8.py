@@ -16,7 +16,9 @@ from sglang.srt.layers.communication.dense_dwdp.manager import (
     DenseDwdp,
     DwdpWeights,
     _block_fp8_block_size,
+    _materialize_meta_module,
 )
+from sglang.srt.layers.communication.dense_dwdp.prefetch import SlotPrefetcher
 from sglang.srt.layers.communication.dense_dwdp.store import ShardStore
 from sglang.srt.layers.linear import LinearBase, MergedColumnParallelLinear
 from sglang.srt.layers.parameter import (
@@ -1083,22 +1085,33 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         out0 = _FakeLinear(128, 128, dtype=torch.bfloat16, quant_method=qm)
         in1 = _FakeLinear(256, 128, dtype=torch.bfloat16, quant_method=qm)
         out1 = _FakeLinear(128, 256, dtype=torch.bfloat16, quant_method=qm)
-        orig_in0_ptr = in0.weight.data_ptr()
-        orig_out0_ptr = out0.weight.data_ptr()
         with patch(
             "sglang.srt.layers.communication.dense_dwdp.manager.get_group_rank_size",
             return_value=(0, 1),
         ):
             w_nosave.bind_pair(0, owner=nn.Module(), in_proj=in0, out_proj=out0)
-            w_nosave.bind_pair(1, owner=nn.Module(), in_proj=in1, out_proj=out1)
-            # No premature store creation or layer 0 mutation before commit.
+            # Staged weight storage is released to meta immediately (avoiding
+            # multi-layer GPU buildup on Kimi-K3's 69 KDA pairs before build()),
+            # without creating a store or binding layer 0 prematurely.
             self.assertFalse(w_nosave.is_bound)
-            self.assertEqual(in0.weight.data_ptr(), orig_in0_ptr)
-            self.assertEqual(out0.weight.data_ptr(), orig_out0_ptr)
+            self.assertTrue(in0.weight.is_meta)
+            self.assertTrue(out0.weight.is_meta)
+            w_nosave.bind_pair(1, owner=nn.Module(), in_proj=in1, out_proj=out1)
+            self.assertTrue(in1.weight.is_meta)
+            self.assertTrue(out1.weight.is_meta)
             w_nosave.commit_registered()
             self.assertFalse(w_nosave.is_bound)
-            self.assertEqual(in0.weight.data_ptr(), orig_in0_ptr)
-            self.assertEqual(out0.weight.data_ptr(), orig_out0_ptr)
+            # Atomic skip materializes all skipped weights back onto target device.
+            for p, expected_shape in (
+                (in0, (128, 128)),
+                (out0, (128, 128)),
+                (in1, (256, 128)),
+                (out1, (128, 256)),
+            ):
+                self.assertFalse(p.weight.is_meta)
+                self.assertEqual(p.weight.device, torch.device("cpu"))
+                self.assertEqual(tuple(p.weight.shape), expected_shape)
+                self.assertFalse(getattr(p, "_dwdp_managed_weight", False))
 
         # Case 2: Heterogeneous saving 6-layer family via bind_pair() sizes
         # ShardStore slots to the largest layer across the whole family.
@@ -1340,6 +1353,30 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         self.assertEqual(mla_pf.waits, [1, 1])
         self.assertEqual(mla_pf.wait_issued_calls, 2)
 
+        # When DWDP is disabled (_dense_dwdp is None), eager DeepSeek layers
+        # must not read positions.shape at all on the non-DWDP path.
+        class _CountingPositions:
+            def __init__(self):
+                self.shape_reads = 0
+
+            @property
+            def shape(self):
+                self.shape_reads += 1
+                return (4,)
+
+        non_dwdp_layer = _StubDeepseekLayer(None, layer_id=1)
+        pos_proxy = _CountingPositions()
+        with patch(
+            "sglang.srt.models.deepseek_v2.maybe_prefetch_next_full_attention_kv"
+        ):
+            non_dwdp_layer.forward(
+                positions=pos_proxy,
+                hidden_states=torch.ones((4, 16), dtype=torch.bfloat16),
+                forward_batch=types.SimpleNamespace(),
+                zero_allocator=None,
+            )
+        self.assertEqual(pos_proxy.shape_reads, 0)
+
     def test_block_fp8_as_mxfp8_rejected_and_dwdp_managed_sets_mxfp8_ready_false(self):
         # block_fp8_as_mxfp8 converts weight_scale_inv into a separate MXFP8 view
         # during process_weights_after_loading_block_quant; Dense DWDP must skip
@@ -1367,6 +1404,168 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         managed.quant_method.process_weights_after_loading_block_quant(managed)
         self.assertFalse(managed.small_m_w8a16)
         self.assertFalse(managed.block_fp8_mxfp8_ready)
+
+    def test_validate_dwdp_rejects_cpu_offload_flags_upfront(self):
+        hf_cfg = types.SimpleNamespace(
+            architectures=["DeepseekV3ForCausalLM"], model_type="deepseek_v3"
+        )
+        fake_view = types.SimpleNamespace(attn_cp_size=1, attn_dp_size=4)
+        for flag, offload_kwargs in (
+            ("--dense-dwdp-size", {"cpu_offload_gb": 1.0, "offload_group_size": -1}),
+            ("--dense-dwdp-size", {"cpu_offload_gb": 0.0, "offload_group_size": 2}),
+            (
+                "--shared-experts-dwdp-size",
+                {"cpu_offload_gb": 1.0, "offload_group_size": -1},
+            ),
+        ):
+            cfg_arch = (
+                types.SimpleNamespace(
+                    architectures=["KimiK3ForConditionalGeneration"],
+                    model_type="kimi_k3",
+                )
+                if flag == "--shared-experts-dwdp-size"
+                else hf_cfg
+            )
+            fake_cfg = types.SimpleNamespace(
+                disaggregation_mode="prefill",
+                tp_size=8,
+                pp_size=1,
+                load_format="auto",
+                weight_cache_mode="off",
+                model_path="/tmp/fake-model",
+                attn_dp_size=4,
+                enable_two_batch_overlap=False,
+                cuda_graph_config=None,
+                **offload_kwargs,
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.parallel_hook.resolving_view",
+                    return_value=fake_cfg,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.parallel_hook.resolved_view",
+                    return_value=fake_view,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.parallel_hook.model_config_of",
+                    return_value=types.SimpleNamespace(hf_config=cfg_arch),
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, "CPU weight offloading"):
+                    _validate_dwdp(object(), flag=flag, size=4)
+
+    def test_materialize_meta_module_rebinds_aliased_weight_packed_once(self):
+        # W4A16 linear layers alias layer.weight -> layer.weight_packed.
+        # Materializing non-weights must rebind both names to the same parameter
+        # so fallback never allocates a second copy of the weight tensor.
+        for order in (("weight", "weight_packed"), ("weight_packed", "weight")):
+            with self.subTest(order=order):
+                with torch.device("meta"):
+                    mod = nn.Module()
+                    shared = nn.Parameter(
+                        torch.empty((64, 32), dtype=torch.int32), requires_grad=False
+                    )
+                    for attr in order:
+                        setattr(mod, attr, shared)
+
+                alloc_shapes = []
+                orig_empty = torch.empty
+
+                def _counting_empty(*args, **kwargs):
+                    alloc_shapes.append(args[0])
+                    return orig_empty(*args, **kwargs)
+
+                with patch(
+                    "sglang.srt.layers.communication.dense_dwdp.manager.torch.empty",
+                    side_effect=_counting_empty,
+                ):
+                    _materialize_meta_module(
+                        mod, torch.device("cpu"), include_weights=False
+                    )
+                    self.assertIs(mod.weight, mod.weight_packed)
+                    self.assertFalse(mod.weight.is_meta)
+                    self.assertEqual(mod.weight.device, torch.device("cpu"))
+                    self.assertEqual(len(alloc_shapes), 1)
+                    # Fallback pass with include_weights=True allocates nothing extra.
+                    _materialize_meta_module(
+                        mod, torch.device("cpu"), include_weights=True
+                    )
+                    self.assertEqual(len(alloc_shapes), 1)
+                    self.assertIs(mod.weight, mod.weight_packed)
+
+    def test_dwdp_managed_block32_fp8_sets_power_of_two_on_b200_deepgemm(self):
+        # On B200 with DeepGEMM UE8M0 enabled, [32, 32] block-FP8 scales must
+        # still set weight_scale_inv.power_of_two without touching layer.weight.
+        from sglang.srt.layers import deep_gemm_wrapper
+
+        for scale_val, expected_pot in ((0.5, True), (0.75, False)):
+            with self.subTest(scale_val=scale_val):
+                proj = _FakeLinear(
+                    256,
+                    256,
+                    dtype=torch.float8_e4m3fn,
+                    quant_method=_FakeFp8Method(weight_block_size=(32, 32)),
+                    with_scale=True,
+                    scale_block=(32, 32),
+                )
+                proj.weight_scale_inv.data.fill_(scale_val)
+                proj._dwdp_managed_weight = True
+                with patch.object(deep_gemm_wrapper, "DEEPGEMM_SCALE_UE8M0", True):
+                    proj.quant_method.process_weights_after_loading_block_quant(proj)
+                self.assertEqual(proj.weight_scale_inv.power_of_two, expected_pot)
+                self.assertFalse(proj.block_fp8_mxfp8_ready)
+
+    def test_slot_prefetcher_tracks_pending_unit_by_slot_o1(self):
+        class _FakeEvent:
+            def __init__(self):
+                self.recorded = 0
+
+            def record(self, _stream):
+                self.recorded += 1
+
+        class _FakeStream:
+            def __init__(self):
+                self.waited = []
+
+            def wait_event(self, ev):
+                self.waited.append(ev)
+
+        copies = []
+        current_stream = _FakeStream()
+        copy_stream = _FakeStream()
+        with (
+            patch("torch.cuda.Stream", return_value=copy_stream),
+            patch(
+                "torch.cuda.stream",
+                side_effect=lambda _s: contextlib.nullcontext(),
+            ),
+            patch("torch.cuda.Event", side_effect=_FakeEvent),
+            patch("torch.cuda.current_stream", return_value=current_stream),
+            patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        ):
+            pf = SlotPrefetcher(
+                lambda u, _s: copies.append(u),
+                num_slots=2,
+                device=torch.device("cpu"),
+            )
+            # Active path: wait(0) clears _slot_unit[0], then issue(2) populates slot 0.
+            pf.issue(0)
+            self.assertEqual(pf._slot_unit, [0, None])
+            pf.wait(0)
+            self.assertEqual(pf._slot_unit, [None, None])
+            pf.issue(1)
+            pf.issue(2)
+            self.assertEqual(pf._slot_unit, [2, 1])
+
+            # Idle skip: unit 1 is never waited on; issuing unit 3 (same slot 1)
+            # evicts stale unit 1 in O(1) via _slot_unit[1].
+            pf.wait(2)
+            pf.issue(3)
+            self.assertNotIn(1, pf._pending)
+            self.assertIn(3, pf._pending)
+            self.assertEqual(pf._slot_unit, [None, 3])
+            self.assertEqual(copies, [0, 1, 2, 3])
 
 
 if __name__ == "__main__":

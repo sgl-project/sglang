@@ -842,9 +842,26 @@ class Fp8LinearMethod(LinearMethodBase):
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
         # Per layer, not on self: a DCP q_b_proj replica shares this method.
         layer.small_m_w8a16 = False
+        use_deepgemm_runner = (
+            getattr(self.w8a8_block_fp8_linear, "func", self.w8a8_block_fp8_linear)
+            is deepgemm_w8a8_block_fp8_linear_with_fallback
+        )
         if getattr(layer, "_dwdp_managed_weight", False):
             # Dense DWDP aliases layer.weight to a shared rotating gather slot that
-            # is unpopulated at load time; leave slot storage and scales untouched.
+            # is unpopulated at load time; leave slot storage untouched, but keep
+            # the scale-only power_of_two check for [32, 32] DeepGEMM on B200.
+            if use_deepgemm_runner and self.weight_block_size == [32, 32]:
+                from sglang.srt.layers import deep_gemm_wrapper
+
+                scale = getattr(layer, "weight_scale_inv", None)
+                if (
+                    deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+                    and isinstance(scale, torch.Tensor)
+                    and not scale.is_meta
+                ):
+                    scale.power_of_two = bool(
+                        (torch.frexp(scale.data)[0] == 0.5).all().item()
+                    )
             layer.block_fp8_mxfp8_ready = False
             if hasattr(layer, "_block_fp8_bf16_weight"):
                 layer._block_fp8_bf16_weight = None
@@ -852,10 +869,6 @@ class Fp8LinearMethod(LinearMethodBase):
         if self.use_npu_block_fp8:
             # G-B consumes checkpoint-layout E4M3 weights and FP32 scales.
             return
-        use_deepgemm_runner = (
-            getattr(self.w8a8_block_fp8_linear, "func", self.w8a8_block_fp8_linear)
-            is deepgemm_w8a8_block_fp8_linear_with_fallback
-        )
         if self.convert_mxfp8_to_block:
             from sglang.srt.layers.quantization.mxfp8_block_convert import (
                 convert_mxfp8_weight_to_block_fp8,
