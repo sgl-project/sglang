@@ -102,6 +102,13 @@ class _Int8LinearCheck(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         init_single_process_dist()
+        if is_sail():
+            from sglang.srt.layers.deep_gemm_wrapper import compile_utils
+
+            warmup_ms = sorted({m for m, *_ in CHANNEL_SHAPES + SAIL_SHAPES})
+            cls.enterClassContext(
+                patch.object(compile_utils, "_BUILTIN_M_LIST", warmup_ms)
+            )
 
     def _check(self, shapes, build_layer):
         torch.manual_seed(7)
