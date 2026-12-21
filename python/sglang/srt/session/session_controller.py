@@ -28,6 +28,7 @@ from sglang.srt.managers.io_struct import (
     OpenSessionReqOutput,
     TokenizedGenerateReqInput,
 )
+from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req import Req
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
@@ -392,6 +393,7 @@ class Session:
             dllm_config=dllm_config,
             eos_token_ids=eos_token_ids,
             require_reasoning=req.require_reasoning,
+            initial_reasoning_state=req.initial_reasoning_state,
             return_hidden_states=req.return_hidden_states,
             return_routed_experts=req.return_routed_experts,
             routed_experts_start_len=req.routed_experts_start_len,
@@ -658,6 +660,7 @@ class SessionController:
         # output_processor) so features stay alive until the session closes.
         seen_mm = set()
         for turn in session.turns.values():
+            release_held_video_tail(turn.rid)
             mm = turn.multimodal_inputs
             if mm is not None and id(mm) not in seen_mm:
                 seen_mm.add(id(mm))
