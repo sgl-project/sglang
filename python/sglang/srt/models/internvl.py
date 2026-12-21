@@ -82,6 +82,8 @@ class InternAttention(nn.Module):
             or getattr(config, "use_qk_norm", False),
             flatten_batch=False,
             use_data_parallel=use_data_parallel,
+            # run_dp_sharded_vision_model pads tiles to TP width before encoding.
+            dp_warms_all_ranks=use_data_parallel,
             aux_stream=aux_stream,
         )
 

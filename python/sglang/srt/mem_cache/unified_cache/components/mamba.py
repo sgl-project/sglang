@@ -238,8 +238,11 @@ class MambaComponent(TreeComponent):
         if src_index is None:
             # A source from an earlier match of an unadmitted request may have
             # been evicted and its slot reused since; never carry it over.
-            if params.req is not None:
-                params.req.kv.mamba_cow_src_index = None
+            req = params.req
+            if req is not None and req.kv.mamba_cow_src_index is not None:
+                req.kv.mamba_cow_src_index = None
+                # The slot kept from that match never received its copy.
+                req.kv.mamba_needs_clear = req.kv.holds_mamba
             return result
         req = params.req
         assert req is not None
@@ -446,10 +449,11 @@ class MambaComponent(TreeComponent):
     ) -> None:
         """Evict shallow eligible device checkpoints beyond the path cap.
 
-        Full KV and any existing host backup are retained. The tail, forks,
-        locked nodes (including a pending backup chain's write-through locks),
-        and device leaves are preserved, so the cap is a best-effort soft
-        limit. Freed slots are collected into the caller's dicts. With
+        Full KV and any existing host backup are retained. The tail, forks (or
+        the nearest state ancestor above a stateless fork), locked nodes
+        (including a pending backup chain's write-through locks), and device
+        leaves are preserved, so the cap is a best-effort soft limit. Freed
+        slots are collected into the caller's dicts. With
         ``mamba_path_cap_counts_host``, host copies count toward the cap too and
         a capped state loses its host copy unless it is locked or in flight.
         """
@@ -460,12 +464,16 @@ class MambaComponent(TreeComponent):
         ct = self.component_type
         count_host = self.tree_core.mamba_path_cap_counts_host
         host_holders = self._mamba_host_only_checkpoint() or count_host
-        holders = []
+        holders: list[tuple[UnifiedTreeNode, bool]] = []
+        seen_fork_below = False
         node = tail
         while node is not None and node is not self.tree_core.root_node:
             cd = node.component_data[ct]
             if cd.value is not None or (host_holders and cd.host_value is not None):
-                holders.append(node)
+                holders.append((node, seen_fork_below))
+                seen_fork_below = False
+            elif len(node.children) > 1:
+                seen_fork_below = True
             node = node.parent
 
         excess = len(holders) - cap
@@ -473,12 +481,12 @@ class MambaComponent(TreeComponent):
             return
 
         tracker = {component: 0 for component in self.cache.tree_components}
-        for node in reversed(holders):
+        for node, protects_fork in reversed(holders):
             if excess <= 0 or node is tail:
                 break
             cd = node.component_data[ct]
             has_device = cd.value is not None
-            if cd.lock_ref > 0 or len(node.children) != 1:
+            if cd.lock_ref > 0 or len(node.children) != 1 or protects_fork:
                 continue
             # With count_host, a host copy in flight (backup or load-back) also stays.
             host_freeable = cd.host_lock_ref == 0 and not (
@@ -1325,7 +1333,13 @@ class MambaComponent(TreeComponent):
     def finalize_load_back(
         self, req: Optional[Req], prep: PrepareLoadBackResult, success: bool
     ) -> None:
-        if success or req is None:
+        if req is None:
+            return
+        if success:
+            # A host checkpoint may have filled a slot kept from an earlier
+            # match. A KV-only load must preserve a pending device copy.
+            if req.mamba_host_hit_length > 0 and req.kv.holds_mamba:
+                self._adopt_loaded_state(req)
             return
         # A refused load-back leaves req at its device anchor (req.last_node), which
         # holds a device state unless it is the root (init_load_back retries a
