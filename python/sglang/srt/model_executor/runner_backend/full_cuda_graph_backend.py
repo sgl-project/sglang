@@ -18,7 +18,7 @@ torch.cuda.CUDAGraph per shape.
 from __future__ import annotations
 
 import logging
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
@@ -41,6 +41,9 @@ from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
     has_replay_hooks,
     replay_until_settled,
     save_recurrent_state,
+)
+from sglang.srt.model_executor.runner_backend_utils.skippable_graph_nodes import (
+    SKIPPABLE,
 )
 from sglang.srt.model_executor.runner_backend_utils.symmetric_memory import (
     should_prime_symmetric_memory_graph,
@@ -301,10 +304,17 @@ class FullCudaGraphBackend(BaseGraphBackend):
             self._device_module.synchronize()
             self._tp_group.barrier()
 
-        graph = torch.cuda.CUDAGraph()
+        # A kept raw graph lets a replay switch captured regions off (SKIPPABLE).
+        keep_graph = SKIPPABLE.keep_graph and SKIPPABLE.supported
+        graph = (
+            torch.cuda.CUDAGraph(keep_graph=True)
+            if keep_graph
+            else torch.cuda.CUDAGraph()
+        )
         with (
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
+            SKIPPABLE.capturing() if keep_graph else nullcontext(),
         ):
             self._precarve.mint()
             out = forward_fn()
@@ -315,8 +325,10 @@ class FullCudaGraphBackend(BaseGraphBackend):
                 self._reuse_output_buffer = shared_output is not None
                 if shared_output is not None:
                     out = shared_output
-        del prime_graph
 
+        if keep_graph:
+            graph.instantiate()
+        del prime_graph
         _upload_cuda_graph(graph, self._capture_stream)
 
         if profiler is not None:
@@ -340,21 +352,24 @@ class FullCudaGraphBackend(BaseGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
+        graph = self._graphs[shape_key]
+        SKIPPABLE.apply(graph)
         with graph_pool_replay_scope():
             if not has_replay_hooks():
-                self._graphs[shape_key].replay()
+                graph.replay()
             else:  # a step may need replaying (paged experts' disk tier)
                 restore = save_recurrent_state(
                     self._cuda_graph_runner.model_runner.req_to_token_pool,
                     static_forward_batch.req_pool_indices,
                 )
-                self._graphs[shape_key].replay()
-                replay_until_settled(self._graphs[shape_key].replay, restore)
+                graph.replay()
+                replay_until_settled(graph.replay, restore)
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
         sync_graph_pool_reader_events()
         for graph in self._graphs.values():
+            SKIPPABLE.forget(graph)
             graph.reset()
         self._graphs.clear()
         self._outputs.clear()
