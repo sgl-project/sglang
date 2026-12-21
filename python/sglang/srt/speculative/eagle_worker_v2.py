@@ -50,6 +50,7 @@ from sglang.srt.model_executor.runner import (
     get_batch_sizes_to_capture,
 )
 from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
+from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_context,
@@ -140,6 +141,7 @@ from sglang.srt.utils.device import (
     is_xpu,
 )
 from sglang.srt.utils.log_utils import log_info_on_rank0
+from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
@@ -835,9 +837,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         with canary_outside_ctx:
             # Run draft
             if can_run_decode_cuda_graph:
-                parent_list, top_scores_index, draft_tokens, draft_probs = (
-                    self.cuda_graph_runner.execute(forward_batch)
-                )
+                # Graph replay bypasses ModelRunner.forward, which emits the
+                # step[...] trace span on the eager path; emit it here. One
+                # replay runs every inner draft forward, hence num_forwards.
+                with forward_nvtx_range(
+                    build_step_span_name(
+                        forward_batch,
+                        is_draft_worker=True,
+                        num_forwards=self.speculative_num_steps - 1,
+                    )
+                ):
+                    parent_list, top_scores_index, draft_tokens, draft_probs = (
+                        self.cuda_graph_runner.execute(forward_batch)
+                    )
                 if draft_probs is not None:
                     # draft_probs is the one graph output read after the target
                     # forward rather than by it, and it points into the graph's
@@ -1517,9 +1529,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
         with canary_ctx:
             if can_run_decode_cuda_graph:
-                draft_logits_output = self.cuda_graph_runner_for_draft_extend.execute(
-                    forward_batch, select_index
-                )
+                # Graph replay bypasses ModelRunner.forward, which emits the
+                # step[...] trace span on the eager path; emit it here.
+                with forward_nvtx_range(
+                    build_step_span_name(forward_batch, is_draft_worker=True)
+                ):
+                    draft_logits_output = (
+                        self.cuda_graph_runner_for_draft_extend.execute(
+                            forward_batch, select_index
+                        )
+                    )
             else:
                 draft_logits_output = self.draft_runner.forward(
                     forward_batch
