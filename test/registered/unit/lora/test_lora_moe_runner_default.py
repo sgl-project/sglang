@@ -203,13 +203,14 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
 
-            def preload(label, target, key, shape):
+            def preload(label, target, key, shape, binary=False):
                 path = _adapter(directory, label, target)
                 name = f"base_model.model.model.layers.{key}.lora_A.weight"
-                save_file(
-                    {name: torch.ones(shape)},
-                    str(Path(path) / "adapter_model.safetensors"),
-                )
+                weights = {name: torch.ones(shape)}
+                if binary:
+                    torch.save(weights, Path(path) / "adapter_model.bin")
+                else:
+                    save_file(weights, str(Path(path) / "adapter_model.safetensors"))
                 return path
 
             down = preload(
@@ -217,6 +218,20 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
             )
             shared = preload(
                 "shared", ["down_proj"], "1.mlp.shared_experts.down_proj", (2, 4)
+            )
+            shared_bin = preload(
+                "shared_bin",
+                ["down_proj"],
+                "1.mlp.shared_experts.down_proj",
+                (2, 4),
+                binary=True,
+            )
+            routed_bin = preload(
+                "routed_bin",
+                ["down_proj"],
+                "1.mlp.experts.down_proj",
+                (8, 2, 4),
+                binary=True,
             )
             for label, pattern in (
                 ("optional", r".*\.mlp\.(?:experts\.)?(gate|up)_proj"),
@@ -227,6 +242,8 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                     ([gate, down], "lora_marlin"),
                     ([down, gate], "lora_marlin"),
                     ([gate, shared], None),
+                    ([gate, shared_bin], None),
+                    ([gate, routed_bin], "lora_marlin"),
                 ):
                     with self.subTest(pattern=pattern, paths=paths):
                         self.assert_runner(

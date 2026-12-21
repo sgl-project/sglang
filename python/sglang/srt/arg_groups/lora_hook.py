@@ -255,30 +255,47 @@ def _mlp_projection_names(model_config: Any) -> Iterator[str]:
                 yield f"{base}.{expert}.{proj}"
 
 
-def _preload_may_have_routed_weights(path: str) -> bool:
-    """Inspect PEFT headers only. Keep config-based routing if unavailable."""
-    from huggingface_hub import parse_safetensors_file_metadata, try_to_load_from_cache
+def _preload_tensor_names(path: str):
+    from huggingface_hub import (
+        hf_hub_download,
+        parse_safetensors_file_metadata,
+        try_to_load_from_cache,
+    )
+    from huggingface_hub.errors import EntryNotFoundError
 
     from sglang.srt.model_loader.weight_utils import inspect_safetensors_tensor_names
 
     filename = "adapter_model.safetensors"
+    binary = "adapter_model.bin"
     if os.path.isdir(path):
         keys = inspect_safetensors_tensor_names(path, local_files_only=True)
+        binary_path = os.path.join(path, binary)
+        if keys or not os.path.isfile(binary_path):
+            return keys
     else:
-        try:
-            cached = try_to_load_from_cache(path, filename)
-            if isinstance(cached, str):
-                keys = inspect_safetensors_tensor_names(
-                    os.path.dirname(cached), local_files_only=True
-                )
-            else:
-                keys = parse_safetensors_file_metadata(path, filename).tensors
-        except Exception:
-            logger.debug(
-                "Unable to inspect LoRA tensor names for %s", path, exc_info=True
+        cached = try_to_load_from_cache(path, filename)
+        if isinstance(cached, str):
+            return inspect_safetensors_tensor_names(
+                os.path.dirname(cached), local_files_only=True
             )
-            return True
-    return not keys or any(re.search(r"(?:^|\.)experts\.", key) for key in keys)
+        try:
+            return parse_safetensors_file_metadata(path, filename).tensors
+        except EntryNotFoundError:
+            binary_path = hf_hub_download(path, binary)
+
+    import torch
+
+    return torch.load(binary_path, map_location="meta", weights_only=True).keys()
+
+
+def _preload_may_have_routed_weights(path: str) -> bool:
+    """Keep config-based routing if the adapter cannot be inspected."""
+    try:
+        keys = _preload_tensor_names(path)
+        return not keys or any(re.search(r"(?:^|\.)experts\.", key) for key in keys)
+    except Exception:
+        logger.debug("Unable to inspect LoRA tensor names for %s", path, exc_info=True)
+        return True
 
 
 def _matching_mlp_projection_names(pattern: str, model_config: Any) -> Iterator[str]:
