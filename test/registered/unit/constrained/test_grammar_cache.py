@@ -484,6 +484,51 @@ class TestGrammarCompilationBounds(CustomTestCase):
         self.assertEqual(b.compile_count, 2)
         self.assertEqual(b._pending_compilations, 0)
 
+    def test_get_or_compile_sync_promotes_queued_entry(self):
+        class _SelectiveBlockingBackend(BaseGrammarBackend):
+            def __init__(self):
+                super().__init__(max_workers=1, max_pending_compilations=4)
+                self.started = threading.Event()
+                self.release = threading.Event()
+                self.compiles = []
+                self._lock_c = threading.Lock()
+
+            def dispatch_json(self, key_string: str) -> BaseGrammarObject:
+                with self._lock_c:
+                    self.compiles.append(key_string)
+                if key_string == "blocker":
+                    self.started.set()
+                    self.release.wait(timeout=5)
+                return _DummyGrammar(key_string, size=10)
+
+        b = _SelectiveBlockingBackend()
+        self.addCleanup(lambda: (b.release.set(), b.executor.shutdown(wait=True)))
+
+        f_block, _ = b.get_cached_or_future_value(("json", "blocker"), False)
+        self.assertTrue(b.started.wait(timeout=2))
+
+        q_key = ("json", "queued_shared")
+        f_q1, _ = b.get_cached_or_future_value(q_key, False)
+        f_q2, _ = b.get_cached_or_future_value(q_key, True)
+        self.assertIn(q_key, b._queued_entries)
+
+        # Synchronous recovery promotes the queued entry, compiles once, and
+        # resolves all queued waiters from that single result.
+        sync_g = b.get_or_compile_sync(q_key, True)
+        self.assertNotIn(q_key, b._queued_entries)
+        g1 = f_q1.result(timeout=2)
+        g2 = f_q2.result(timeout=2)
+        self.assertEqual(b.compiles.count("queued_shared"), 1)
+        self.assertIsNot(sync_g, g1)
+        self.assertIsNot(g1, g2)
+        self.assertIs(g1.reasoning_init, False)
+        self.assertIs(g2.reasoning_init, True)
+        self.assertIs(sync_g.reasoning_init, True)
+
+        b.release.set()
+        self.assertEqual(f_block.result(timeout=5).tag, "blocker")
+        self.assertEqual(b._pending_compilations, 0)
+
     def test_max_cache_entry_bytes_skips_oversized_without_evicting_hot_entries(self):
         entry_cap = 50
         b = _BlockingBackend(

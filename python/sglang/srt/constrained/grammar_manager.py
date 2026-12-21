@@ -4,11 +4,12 @@ import logging
 import time
 from concurrent import futures
 from http import HTTPStatus
-from typing import TYPE_CHECKING, List, NamedTuple
+from typing import TYPE_CHECKING, List, NamedTuple, Sequence
 
 import torch
 
 from sglang.srt.constrained.base_grammar_backend import (
+    BaseGrammarBackend,
     GrammarCompilationQueueFullError,
     InvalidGrammarObject,
     create_grammar_backend,
@@ -94,14 +95,27 @@ class GrammarManager:
         # Cache local Future outcomes across poll rounds so each completed
         # Future is resolved at most once while waiting for slower peers.
         self._resolved_futures: dict[futures.Future, _ResolvedGrammar] = {}
+        # Request IDs whose rejection was agreed across all TP/CP/PP ranks in
+        # the latest get_ready_grammar_requests() round so the scheduler can
+        # retire them before waiting_queue admission.
+        self._pp_agreed_rejected_rids: set[str] = set()
 
     def __len__(self):
         return len(self.grammar_queue)
 
     def clear(self):
         self._resolved_futures.clear()
+        self._pp_agreed_rejected_rids.clear()
         if self.grammar_backend:
             self.grammar_backend.reset()
+
+    def should_retire_rejected(self, req: Req) -> bool:
+        """Return True once for a grammar request rejected in lockstep across
+        all ranks so the scheduler retires it before waiting_queue admission."""
+        if req.rid in self._pp_agreed_rejected_rids:
+            self._pp_agreed_rejected_rids.discard(req.rid)
+            return True
+        return False
 
     def _active_sync_groups(self) -> list[tuple[object, int]]:
         groups: list[tuple[object, int]] = []
@@ -206,19 +220,26 @@ class GrammarManager:
                             outcome = _ResolvedGrammar(
                                 grammar_obj, grammar_obj.error_message, True
                             )
+                            if recovered_by_key is not None:
+                                recovered_by_key[req.grammar_key] = outcome
+                        elif recovered_by_key is not None:
+                            # Keep grammar_obj as the single pristine template
+                            # reused for duplicate waiters and set_cache().
+                            recovered_by_key[req.grammar_key] = _ResolvedGrammar(
+                                grammar_obj, None, False
+                            )
+                            copied = grammar_obj.copy()
+                            copied.maybe_init_reasoning(
+                                getattr(req, "require_reasoning", False)
+                            )
+                            outcome = _ResolvedGrammar(copied, None, False)
                         else:
                             outcome = _ResolvedGrammar(grammar_obj, None, False)
-                    if recovered_by_key is not None:
-                        if (
-                            outcome.error_msg is None
-                            and outcome.grammar is not None
-                            and not isinstance(outcome.grammar, InvalidGrammarObject)
-                        ):
-                            recovered_by_key[req.grammar_key] = _ResolvedGrammar(
-                                outcome.grammar.copy(), None, False
-                            )
-                        else:
-                            recovered_by_key[req.grammar_key] = outcome
+                    if (
+                        recovered_by_key is not None
+                        and req.grammar_key not in recovered_by_key
+                    ):
+                        recovered_by_key[req.grammar_key] = outcome
                 else:
                     logger.error(
                         "Grammar compilation rejected by full queue: %s, "
@@ -288,6 +309,7 @@ class GrammarManager:
         failed_req_idxs: set[int],
         uncached_ready_idxs: set[int] | None = None,
         unavailable_failed_idxs: set[int] | None = None,
+        invalid_ready_idxs: set[int] | None = None,
     ) -> tuple:
         """
         Synchronize ready/failed grammar request indexes across the PP pipeline.
@@ -297,8 +319,16 @@ class GrammarManager:
         un-waited for the window's depth so this rank's rounds are not tied to
         the next rank's.
         """
-        if uncached_ready_idxs or unavailable_failed_idxs:
+        if invalid_ready_idxs:
             data: tuple = (
+                ready_req_idxs,
+                failed_req_idxs,
+                uncached_ready_idxs or set(),
+                unavailable_failed_idxs or set(),
+                invalid_ready_idxs,
+            )
+        elif uncached_ready_idxs or unavailable_failed_idxs:
+            data = (
                 ready_req_idxs,
                 failed_req_idxs,
                 uncached_ready_idxs or set(),
@@ -330,13 +360,18 @@ class GrammarManager:
     def _commit_ready_requests(
         self,
         grammar_queue: List[Req],
-        ready_idxs: set[int],
+        ready_idxs: Sequence[int],
         skip_cache_idxs: set[int],
         recovered_by_key: dict[tuple[str, str], _ResolvedGrammar] | None = None,
-    ) -> tuple[List[Req], set[int]]:
+        invalid_ready_idxs: set[int] | None = None,
+    ) -> List[Req]:
         ready_reqs: List[Req] = []
-        uncached_idxs: set[int] = set()
-        for i in sorted(ready_idxs):
+        cached_keys_this_round: set[tuple[str, str]] = set()
+        agreed_invalid_idxs = invalid_ready_idxs or set()
+        use_pp_cap_override = self.pp_rank > 0 and isinstance(
+            self.grammar_backend, BaseGrammarBackend
+        )
+        for i in ready_idxs:
             req = grammar_queue[i]
             ready_reqs.append(req)
             if req.finished() or req.grammar is None:  # It is aborted by AbortReq
@@ -350,6 +385,20 @@ class GrammarManager:
                 resolved = self._resolve_future(req, recovered_by_key=recovered_by_key)
                 self._resolved_futures.pop(req.grammar, None)
             req.grammar = resolved.grammar
+            if (
+                self.pp_rank > 0
+                and i in agreed_invalid_idxs
+                and not isinstance(req.grammar, InvalidGrammarObject)
+            ):
+                req.grammar = InvalidGrammarObject("PP0 grammar compilation failed")
+            pp_agreed_invalid = self.pp_size <= 1 or i in agreed_invalid_idxs
+            if isinstance(req.grammar, InvalidGrammarObject) and not pp_agreed_invalid:
+                # PP1+-only local failure while PP0 compiled a valid grammar:
+                # tag the cached entry so retries keep entering the queue in
+                # lockstep with PP0 instead of retiring early on PP1+ alone.
+                req.grammar = InvalidGrammarObject(
+                    req.grammar.error_message, pp_local_error=True
+                )
             if i in skip_cache_idxs:
                 should_cache = False
             elif resolved.error_msg is not None and not resolved.is_cacheable:
@@ -361,14 +410,28 @@ class GrammarManager:
                 should_cache = self.pp_rank > 0
             else:
                 should_cache = True
-            if should_cache:
-                admitted = self.grammar_backend.set_cache(
-                    req.grammar_key, req.grammar.copy()
+            if should_cache and req.grammar_key not in cached_keys_this_round:
+                recovered = (
+                    recovered_by_key.get(req.grammar_key)
+                    if recovered_by_key is not None
+                    else None
                 )
-                if admitted is False:
-                    uncached_idxs.add(i)
-            else:
-                uncached_idxs.add(i)
+                if (
+                    recovered is not None
+                    and recovered.error_msg is None
+                    and recovered.grammar is not None
+                    and not isinstance(req.grammar, InvalidGrammarObject)
+                ):
+                    cache_value = recovered.grammar
+                else:
+                    cache_value = req.grammar.copy()
+                if use_pp_cap_override:
+                    self.grammar_backend.set_cache(
+                        req.grammar_key, cache_value, enforce_entry_cap=False
+                    )
+                else:
+                    self.grammar_backend.set_cache(req.grammar_key, cache_value)
+                cached_keys_this_round.add(req.grammar_key)
             self._apply_request_reasoning_config(req)
             if isinstance(req.grammar, InvalidGrammarObject):
                 error_msg = (
@@ -376,7 +439,9 @@ class GrammarManager:
                     f"{req.grammar.error_message}"
                 )
                 self._abort_req(req, error_msg, resolved.status_code)
-        return ready_reqs, uncached_idxs
+                if pp_agreed_invalid:
+                    self._pp_agreed_rejected_rids.add(req.rid)
+        return ready_reqs
 
     def _abort(self, recv_req: AbortReq) -> None:
         # An aborted request still runs one prefill pass, which
@@ -429,6 +494,7 @@ class GrammarManager:
             if self.grammar_backend is None:
                 error_msg = "Grammar-based generation (json_schema, regex, ebnf, structural_tag) is not supported when the server is launched with --grammar-backend none"
                 req.set_finish_with_abort(error_msg)
+                self._pp_agreed_rejected_rids.add(req.rid)
             else:
                 if req.sampling_params.json_schema is not None:
                     key = ("json", req.sampling_params.json_schema)
@@ -468,6 +534,8 @@ class GrammarManager:
                             f"Failed to compile {key[0]} grammar: {value.error_message}"
                         )
                         req.set_finish_with_abort(error_msg)
+                        if not getattr(value, "pp_local_error", False):
+                            self._pp_agreed_rejected_rids.add(req.rid)
                     else:
                         self._apply_request_reasoning_config(req)
         elif self._enable_strict_thinking:
@@ -500,6 +568,7 @@ class GrammarManager:
         ranks receive and apply the propagated ready/failed decision.
         """
         assert self.grammar_backend
+        self._pp_agreed_rejected_rids.clear()
         # Indices into this snapshot are synced across ranks.
         grammar_queue = list(self.grammar_queue)
         ready_req_idxs: set[int] = set()
@@ -619,11 +688,27 @@ class GrammarManager:
                 synced_failed_req_idxs |= divergent_errors
                 synced_ready_req_idxs -= synced_failed_req_idxs
 
-            # Commit PP0 ready requests before PP sync so PP1+ learns which
-            # entries PP0 skipped caching (e.g. > max_cache_entry_bytes).
-            return_reqs, pp0_uncached_ready_idxs = self._commit_ready_requests(
-                grammar_queue, synced_ready_req_idxs, set()
-            )
+            # Compute PP0 cache admission decisions via lock-free can_cache()
+            # before PP sync so PP1+ does not wait on PP0 matcher copies or
+            # cache mutations.
+            ordered_ready_idxs = sorted(synced_ready_req_idxs)
+            pp0_uncached_ready_idxs: set[int] = set()
+            pp0_invalid_ready_idxs: set[int] = set()
+            if pp_sync_enabled:
+                can_cache = getattr(self.grammar_backend, "can_cache", None)
+                for i in ordered_ready_idxs:
+                    req = grammar_queue[i]
+                    if req.finished() or req.grammar is None:
+                        continue
+                    resolved = self._resolve_future(req)
+                    if isinstance(resolved.grammar, InvalidGrammarObject):
+                        pp0_invalid_ready_idxs.add(i)
+                    if resolved.error_msg is not None and not resolved.is_cacheable:
+                        pp0_uncached_ready_idxs.add(i)
+                    elif callable(can_cache) and not can_cache(
+                        req.grammar_key, resolved.grammar
+                    ):
+                        pp0_uncached_ready_idxs.add(i)
             pp0_unavailable_failed_idxs = (
                 synced_unavailable_idxs & synced_failed_req_idxs
             )
@@ -631,8 +716,9 @@ class GrammarManager:
             synced_ready_req_idxs = ready_req_idxs
             synced_failed_req_idxs = failed_req_idxs
             synced_compile_errors = {}
-            return_reqs = []
+            ordered_ready_idxs = []
             pp0_uncached_ready_idxs = set()
+            pp0_invalid_ready_idxs = set()
             pp0_unavailable_failed_idxs = set()
 
         # Propagate PP0's grammar queue decision to later PP ranks.
@@ -641,30 +727,50 @@ class GrammarManager:
             synced_failed_req_idxs,
             pp0_uncached_ready_idxs,
             pp0_unavailable_failed_idxs,
+            pp0_invalid_ready_idxs,
         )
-        if len(pp_data) == 4:
+        if len(pp_data) == 5:
+            (
+                synced_ready_req_idxs,
+                synced_failed_req_idxs,
+                synced_uncached_ready_idxs,
+                synced_unavailable_failed_idxs,
+                synced_invalid_ready_idxs,
+            ) = pp_data
+        elif len(pp_data) == 4:
             (
                 synced_ready_req_idxs,
                 synced_failed_req_idxs,
                 synced_uncached_ready_idxs,
                 synced_unavailable_failed_idxs,
             ) = pp_data
+            synced_invalid_ready_idxs = set()
         else:
             synced_ready_req_idxs, synced_failed_req_idxs = pp_data
             synced_uncached_ready_idxs = set()
             synced_unavailable_failed_idxs = set()
+            synced_invalid_ready_idxs = set()
 
-        # On later PP stages, peers resolve their own futures after PP0 admits
-        # the request. Agree on compilation errors across TP/CP before caching
-        # or starting prefill, keeping synced_ready_req_idxs intact so queue
-        # ordering matches PP0. Mirror PP0's cache admission decision
-        # (synced_uncached_ready_idxs) so retries stay aligned on every stage.
-        if self.pp_rank > 0:
+        if self.pp_rank == 0:
+            return_reqs = self._commit_ready_requests(
+                grammar_queue,
+                ordered_ready_idxs,
+                synced_uncached_ready_idxs,
+                invalid_ready_idxs=synced_invalid_ready_idxs,
+            )
+        else:
+            # On later PP stages, peers resolve their own futures after PP0
+            # admits the request. Agree on compilation errors across TP/CP
+            # before caching or starting prefill, keeping synced_ready_req_idxs
+            # intact so queue ordering matches PP0. Mirror PP0's cache admission
+            # decision (synced_uncached_ready_idxs) so retries stay aligned on
+            # every stage.
+            ordered_ready_idxs = sorted(synced_ready_req_idxs)
             recovered_by_key: dict[tuple[str, str], _ResolvedGrammar] = {}
-            if sync_groups and synced_ready_req_idxs:
+            if sync_groups and ordered_ready_idxs:
                 pp_compile_errors: dict[int, str] = {}
                 pp_unavailable_idxs: set[int] = set()
-                for i in sorted(synced_ready_req_idxs):
+                for i in ordered_ready_idxs:
                     req = grammar_queue[i]
                     if req.finished() or req.grammar is None:
                         continue
@@ -703,11 +809,12 @@ class GrammarManager:
                             resolved.is_cacheable,
                             err_status,
                         )
-            return_reqs, _ = self._commit_ready_requests(
+            return_reqs = self._commit_ready_requests(
                 grammar_queue,
-                synced_ready_req_idxs,
+                ordered_ready_idxs,
                 synced_uncached_ready_idxs,
                 recovered_by_key=recovered_by_key,
+                invalid_ready_idxs=synced_invalid_ready_idxs,
             )
 
         # Return failed requests
@@ -754,5 +861,6 @@ class GrammarManager:
             else:
                 error_msg = f"Grammar preprocessing timed out: {req.grammar_key=}"
             self._abort_req(req, error_msg, status_code)
+            self._pp_agreed_rejected_rids.add(req.rid)
 
         return return_reqs

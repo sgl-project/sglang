@@ -4465,7 +4465,13 @@ class Scheduler(
         self.invariant_checker.expect_output(req)
         added_to_grammar_queue = self.grammar_manager.process_req_with_grammar(req)
         if not added_to_grammar_queue:
-            self._add_request_to_queue(req)
+            should_retire = getattr(
+                self.grammar_manager, "should_retire_rejected", None
+            )
+            if callable(should_retire) and should_retire(req):
+                self._retire_rejected_grammar_request(req)
+            else:
+                self._add_request_to_queue(req)
 
     def _uses_pp_linker_boundary(self) -> bool:
         return (
@@ -4796,6 +4802,25 @@ class Scheduler(
         )
         req.time_stats.trace_ctx.abort(abort_info={"reason": message})
 
+    def _retire_rejected_grammar_request(self, req: Req) -> None:
+        """Retire a grammar request rejected in lockstep across all ranks
+        before it can occupy or evict from waiting_queue."""
+        self._flush_linker_ingress_batch()
+        abort_reason = (
+            req.finished_reason
+            if isinstance(req.finished_reason, FINISH_ABORT)
+            else req.to_finish
+        )
+        if not isinstance(abort_reason, FINISH_ABORT):
+            abort_reason = FINISH_ABORT()
+        finished_reason = abort_reason.to_json()
+        req.time_stats.trace_ctx.abort(abort_info=finished_reason)
+        self.request_retirer.abort(
+            req,
+            reason=abort_reason,
+            finished_reason=finished_reason,
+        )
+
     def _abort_uocr_doc_windows(
         self,
         reqs: List[Req],
@@ -4814,25 +4839,6 @@ class Scheduler(
             or len(self.waiting_queue) + 1 <= self.max_queued_requests
         ):
             return False
-
-        abort_reason = (
-            recv_req.finished_reason
-            if isinstance(recv_req.finished_reason, FINISH_ABORT)
-            else (
-                recv_req.to_finish
-                if isinstance(recv_req.to_finish, FINISH_ABORT)
-                else None
-            )
-        )
-        if abort_reason is not None:
-            finished_reason = abort_reason.to_json()
-            recv_req.time_stats.trace_ctx.abort(abort_info=finished_reason)
-            self.request_retirer.abort(
-                recv_req,
-                reason=abort_reason,
-                finished_reason=finished_reason,
-            )
-            return True
 
         if self.enable_priority_scheduling:
             # With priority scheduling, consider aboritng an existing request based on the priority.
@@ -5520,7 +5526,10 @@ class Scheduler(
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
             for req in ready_grammar_requests:
-                self._add_request_to_queue(req)
+                if self.grammar_manager.should_retire_rejected(req):
+                    self._retire_rejected_grammar_request(req)
+                else:
+                    self._add_request_to_queue(req)
 
         if self.enable_priority_preemption or self.is_hybrid_swa:
             # Reset batch_is_full to try preemption with a prefill adder.

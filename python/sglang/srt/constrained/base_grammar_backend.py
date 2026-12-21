@@ -194,12 +194,23 @@ def _grammar_key_contains_nul(key_type: str, key_string: str) -> bool:
 class InvalidGrammarObject(BaseGrammarObject):
     """Represents a grammar that failed to compile, carrying the original error message."""
 
-    def __init__(self, error_message: str = "Unknown grammar error"):
+    def __init__(
+        self,
+        error_message: str = "Unknown grammar error",
+        *,
+        pp_local_error: bool = False,
+    ):
         super().__init__()
         self.error_message = error_message
+        self.pp_local_error = pp_local_error
 
     def __repr__(self):
         return f"InvalidGrammarObject(error_message={self.error_message!r})"
+
+    def copy(self) -> "InvalidGrammarObject":
+        return InvalidGrammarObject(
+            self.error_message, pp_local_error=self.pp_local_error
+        )
 
     def memory_size_bytes(self) -> int:
         # The scheduler caches failed compilations too, so a stream of distinct
@@ -466,7 +477,7 @@ class BaseGrammarBackend:
                 if self._in_flight.get(entry.key) is entry:
                     del self._in_flight[entry.key]
 
-    def _run_compilation(self, entry: _InFlightCompilation) -> None:
+    def _execute_entry(self, entry: _InFlightCompilation, *, is_worker: bool) -> None:
         result: Optional[BaseGrammarObject] = None
         template: Optional[BaseGrammarObject] = None
         exc: Optional[BaseException] = None
@@ -486,7 +497,8 @@ class BaseGrammarBackend:
             entry.done = True
             if self._in_flight.get(entry.key) is entry:
                 del self._in_flight[entry.key]
-            self._active_workers = max(0, self._active_workers - 1)
+            if is_worker:
+                self._active_workers = max(0, self._active_workers - 1)
             if (
                 exc is None
                 and template is not None
@@ -496,27 +508,28 @@ class BaseGrammarBackend:
                 self._store_completed_locked(entry.key, template)
             waiters = list(entry.waiters.items())
             entry.waiters.clear()
-            while self._active_workers < self.max_workers and self._queued_entries:
-                next_key, next_entry = self._queued_entries.popitem(last=False)
-                if next_entry.done or not next_entry.waiters:
-                    next_entry.done = True
-                    if self._in_flight.get(next_key) is next_entry:
-                        del self._in_flight[next_key]
-                    continue
-                next_entry.running = True
-                self._active_workers += 1
-                try:
-                    self.executor.submit(self._run_compilation, next_entry)
-                except BaseException as submit_exc:
-                    self._active_workers -= 1
-                    next_entry.running = False
-                    next_entry.done = True
-                    if self._in_flight.get(next_key) is next_entry:
-                        del self._in_flight[next_key]
-                    failed_submissions.append(
-                        (list(next_entry.waiters.keys()), submit_exc)
-                    )
-                    next_entry.waiters.clear()
+            if is_worker:
+                while self._active_workers < self.max_workers and self._queued_entries:
+                    next_key, next_entry = self._queued_entries.popitem(last=False)
+                    if next_entry.done or not next_entry.waiters:
+                        next_entry.done = True
+                        if self._in_flight.get(next_key) is next_entry:
+                            del self._in_flight[next_key]
+                        continue
+                    next_entry.running = True
+                    self._active_workers += 1
+                    try:
+                        self.executor.submit(self._run_compilation, next_entry)
+                    except BaseException as submit_exc:
+                        self._active_workers -= 1
+                        next_entry.running = False
+                        next_entry.done = True
+                        if self._in_flight.get(next_key) is next_entry:
+                            del self._in_flight[next_key]
+                        failed_submissions.append(
+                            (list(next_entry.waiters.keys()), submit_exc)
+                        )
+                        next_entry.waiters.clear()
 
         # Resolve waiter Futures outside _lock to avoid callback re-entrancy.
         for failed_waiters, submit_exc in failed_submissions:
@@ -558,6 +571,9 @@ class BaseGrammarBackend:
                     wf.set_exception(copy_exc)
                 except InvalidStateError:
                     pass
+
+    def _run_compilation(self, entry: _InFlightCompilation) -> None:
+        self._execute_entry(entry, is_worker=True)
 
     def get_cached_or_future_value(
         self, key: Tuple[str, str], require_reasoning: bool
@@ -643,6 +659,7 @@ class BaseGrammarBackend:
             return oversized
 
         waiter: Optional[Future[BaseGrammarObject]] = None
+        promoted_entry: Optional[_InFlightCompilation] = None
         with self._lock:
             value = self.cache.get(key)
             if value is not None:
@@ -659,8 +676,19 @@ class BaseGrammarBackend:
                 return copied_value
 
             entry = self._in_flight.get(key)
-            if entry is not None and entry.running:
+            if entry is not None:
                 waiter = self._attach_waiter_locked(entry, require_reasoning)
+                if not entry.running:
+                    # Promote the queued compilation onto this thread so all
+                    # queued waiters share one compile instead of recompiling.
+                    self._queued_entries.pop(key, None)
+                    entry.running = True
+                    promoted_entry = entry
+
+        if promoted_entry is not None:
+            self._execute_entry(promoted_entry, is_worker=False)
+            assert waiter is not None
+            return waiter.result()
 
         if waiter is not None:
             return waiter.result()
@@ -731,11 +759,24 @@ class BaseGrammarBackend:
                 evicted_key, 0
             )
 
-    def set_cache(self, key: Tuple[str, str], value: BaseGrammarObject) -> bool:
+    def can_cache(self, key: Tuple[str, str], value: BaseGrammarObject) -> bool:
+        """Return whether ``set_cache(key, value)`` will admit ``value`` under
+        the single-entry byte cap (pure, lock-free, zero copies)."""
+        if self.max_cache_entry_bytes <= 0:
+            return True
+        return self._charge_bytes(key, value) <= self.max_cache_entry_bytes
+
+    def set_cache(
+        self,
+        key: Tuple[str, str],
+        value: BaseGrammarObject,
+        *,
+        enforce_entry_cap: bool = True,
+    ) -> bool:
         with self._lock:
             self._discard_completed_locked(key)
             size = self._charge_bytes(key, value)
-            if 0 < self.max_cache_entry_bytes < size:
+            if enforce_entry_cap and 0 < self.max_cache_entry_bytes < size:
                 if key in self.cache:
                     self.cache.pop(key, None)
                     self.cache_size_bytes -= self._cache_entry_bytes.pop(key, 0)
