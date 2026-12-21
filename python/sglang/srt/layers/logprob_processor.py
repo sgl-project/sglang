@@ -92,12 +92,12 @@ def input_log_softmax(logits: torch.Tensor) -> torch.Tensor:
     if is_int_exact():
         from sglang.kernels.ops.sampling.int_exact_sampling import int_exact_log_softmax
 
-        # In place, in row blocks: beside a full KV cache only the float64 temporaries of
-        # one block fit; rows are independent, so blocking leaves the bits unchanged.
-        out = logits if logits.dtype == torch.float32 else logits.float()
-        for i in range(0, out.shape[0], _INT_EXACT_LOGPROB_ROWS):
-            rows = out[i : i + _INT_EXACT_LOGPROB_ROWS]
-            rows.copy_(int_exact_log_softmax(rows))
+        # Row blocks keep the float64 temporaries small; rows are independent, so blocking
+        # leaves the bits unchanged. Out of place: callers still read the raw logits.
+        out = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
+        for i in range(0, logits.shape[0], _INT_EXACT_LOGPROB_ROWS):
+            rows = logits[i : i + _INT_EXACT_LOGPROB_ROWS].float()
+            out[i : i + _INT_EXACT_LOGPROB_ROWS] = int_exact_log_softmax(rows)
         return out
     return torch.nn.functional.log_softmax(logits, dim=-1)
 
