@@ -711,4 +711,7 @@ void tinygemm_kernel_int4_w4a8(
     int64_t lda,
     int64_t ldc,
     bool brg,
-    bool do_unpack = true);
+    bool do_unpack = true,
+    const float* __restrict__ Bresidual = nullptr,
+    const float* __restrict__ act_group_sums = nullptr,
+    int64_t num_groups = 0);

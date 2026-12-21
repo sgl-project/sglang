@@ -964,7 +964,7 @@ def register_fake_ops(tp_size: int):
         return mat1.new_empty(sizes)
 
     @register_cpu_compile_fake("int4_scaled_mm_cpu")
-    def _(x, w, w_zeros, w_scales, bias):
+    def _(x, w, w_zeros, w_scales, bias, w_residual=None):
         sizes = list(x.shape)
         sizes[-1] = w_scales.shape[0] * w_scales.shape[-1]
         return x.new_empty(sizes)

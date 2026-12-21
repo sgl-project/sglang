@@ -1,0 +1,258 @@
+"""fractional_q4 (Muse Glimmer 1.5 INT4) weight math and CPU loading."""
+
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+
+from sglang.srt.hardware_backend.xpu.quantization.int4pack_utils import (
+    unpack_awq_to_codes,
+)
+from sglang.srt.layers.quantization import fractional_q4
+from sglang.srt.layers.quantization.fractional_q4 import (
+    FractionalQ4Config,
+    FractionalQ4EmbeddingMethod,
+    FractionalQ4LinearMethod,
+    FractionalQ4Weight,
+    dequantize_fractional_q4,
+    dequantize_ptq_vision_weights,
+)
+from sglang.srt.utils import cpu_has_amx_support
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+GROUP_SIZE = 256
+
+
+def _quantize_like_checkpoint(weight: torch.Tensor, group_size: int):
+    """The checkpoint's export formula from qat_quantization_spec.json."""
+    n, k = weight.shape
+    grouped = weight.float().view(n, k // group_size, group_size)
+    low, high = grouped.amin(-1), grouped.amax(-1)
+    span = torch.where(high - low > 0, high - low, high.abs())
+    scale = torch.clamp(span / 15.0, min=2**-24).half()
+    offset = (low / scale.float()).half()
+    codes = torch.round(
+        grouped / scale.float()[..., None] - offset.float()[..., None]
+    ).clamp(0, 15)
+    codes = codes.view(n, k).to(torch.uint8)
+    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+    return packed.contiguous(), scale, offset, codes
+
+
+def _spec_dequant(codes, scale, offset, group_size):
+    # Literal "dequant" expression from packed_quant_config.json.
+    n, k = codes.shape
+    return (
+        (codes.float().view(n, k // group_size, group_size) + offset.float()[..., None])
+        * scale.float()[..., None]
+    ).view(n, k)
+
+
+class TestFractionalQ4Math(CustomTestCase):
+    def setUp(self):
+        torch.manual_seed(0)
+        self.weight = torch.randn(64, 2 * GROUP_SIZE) * 0.05
+        self.packed, self.scale, self.offset, self.codes = _quantize_like_checkpoint(
+            self.weight, GROUP_SIZE
+        )
+
+    def test_packed_layout_matches_spec(self):
+        expected = _spec_dequant(self.codes, self.scale, self.offset, GROUP_SIZE)
+        got = dequantize_fractional_q4(
+            self.packed, self.scale, self.offset, GROUP_SIZE, torch.float32
+        )
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+    def test_integer_zero_point_plus_residual_is_exact(self):
+        weight = FractionalQ4Weight.from_packed(self.packed, self.scale, self.offset)
+        n, k = weight.codes.shape
+        integer_part = (
+            weight.codes.float().view(n, -1, GROUP_SIZE)
+            - weight.zero.float()[..., None]
+        ) * weight.scale[..., None]
+        rebuilt = (integer_part + weight.residual_scale[..., None]).view(n, k)
+        expected = _spec_dequant(self.codes, self.scale, self.offset, GROUP_SIZE)
+        torch.testing.assert_close(rebuilt, expected, rtol=1e-6, atol=1e-7)
+        # Keeps the integer GEMM close to the result instead of cancelling.
+        self.assertLessEqual(
+            (weight.residual_scale.abs() / weight.scale).max().item(), 0.5
+        )
+
+    def test_residual_correction_matches_dense_gemm(self):
+        weight = FractionalQ4Weight.from_packed(self.packed, self.scale, self.offset)
+        n, k = weight.codes.shape
+        x = torch.randn(3, k)
+        integer_weight = (
+            (
+                weight.codes.float().view(n, -1, GROUP_SIZE)
+                - weight.zero.float()[..., None]
+            )
+            * weight.scale[..., None]
+        ).view(n, k)
+        group_sums = x.view(3, -1, GROUP_SIZE).sum(-1)
+        out = x @ integer_weight.t() + group_sums @ weight.residual_scale.t()
+        expected = (
+            x @ _spec_dequant(self.codes, self.scale, self.offset, GROUP_SIZE).t()
+        )
+        torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
+
+    def test_unsupported_platform_raises(self):
+        # No dequantize-and-matmul fallback: only the platform int4 kernels run fractional_q4.
+        with (
+            mock.patch.object(fractional_q4, "is_cpu", return_value=False),
+            mock.patch.object(fractional_q4, "is_xpu", return_value=False),
+        ):
+            with self.assertRaises(NotImplementedError):
+                FractionalQ4LinearMethod(FractionalQ4Config(GROUP_SIZE))
+
+    def test_awq_repack_round_trips(self):
+        from sglang.srt.hardware_backend.cpu.quantization.fractional_q4_kernels import (
+            _pack_awq_int32,
+        )
+
+        codes_t = self.codes.t().contiguous()  # [K, N]
+        packed = _pack_awq_int32(codes_t)
+        self.assertEqual(packed.dtype, torch.int32)
+        torch.testing.assert_close(
+            unpack_awq_to_codes(packed, codes_t.shape[0]), codes_t, rtol=0, atol=0
+        )
+
+    def test_embedding_rows_match_dequantized_table(self):
+        method = FractionalQ4EmbeddingMethod(FractionalQ4Config(GROUP_SIZE))
+        layer = SimpleNamespace(
+            weight_packed=self.packed,
+            weight_scale=self.scale,
+            weight_offset=self.offset,
+            fractional_q4_dtype=torch.bfloat16,
+        )
+        ids = torch.tensor([[3, 0], [63, 3]])
+        table = dequantize_fractional_q4(
+            self.packed, self.scale, self.offset, GROUP_SIZE, torch.bfloat16
+        )
+        torch.testing.assert_close(
+            method.embedding(layer, ids), table[ids], rtol=0, atol=0
+        )
+
+
+class TestPtqVisionWeights(CustomTestCase):
+    def _int4_affine(self, n=8, k=64, gs=32):
+        codes = torch.randint(0, 16, (n, k), dtype=torch.uint8)
+        scale = torch.rand(n, k // gs).half() * 0.01
+        minimum = -torch.rand(n, k // gs).half() * 0.05
+        packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+        expected = (
+            codes.float().view(n, -1, gs) * scale.float()[..., None]
+            + minimum.float()[..., None]
+        ).view(n, k)
+        return packed, scale, minimum, expected
+
+    def test_folds_out_of_order_parts_and_passes_others_through(self):
+        packed, scale, minimum, expected_q = self._int4_affine()
+        int8_w = torch.randint(-127, 128, (8, 64), dtype=torch.int8)
+        int8_s = torch.rand(8, 2).half() * 0.01
+        expected_v = (int8_w.float().view(8, 2, 32) * int8_s.float()[..., None]).view(
+            8, 64
+        )
+        lm_packed = torch.zeros(4, 128, dtype=torch.uint8)
+        stream = [
+            ("model.vision_tower.layers.0.attn.q_proj.weight_scale", scale),
+            ("model.vision_tower.layers.0.attn.v_proj.weight_scale", int8_s),
+            ("model.language_model.layers.0.mlp.up_proj.weight_packed", lm_packed),
+            ("model.vision_tower.layers.0.attn.q_proj.bias", torch.ones(8)),
+            ("model.vision_tower.layers.0.attn.q_proj.weight_min", minimum),
+            ("model.vision_tower.layers.0.attn.v_proj.weight", int8_w),
+            ("model.vision_tower.layers.0.attn.q_proj.weight_packed", packed),
+        ]
+        out = dict(
+            dequantize_ptq_vision_weights(
+                stream,
+                is_vision_weight=lambda name: "vision_tower" in name,
+                dtype=torch.float32,
+            )
+        )
+        self.assertEqual(
+            sorted(out),
+            [
+                "model.language_model.layers.0.mlp.up_proj.weight_packed",
+                "model.vision_tower.layers.0.attn.q_proj.bias",
+                "model.vision_tower.layers.0.attn.q_proj.weight",
+                "model.vision_tower.layers.0.attn.v_proj.weight",
+            ],
+        )
+        torch.testing.assert_close(
+            out["model.vision_tower.layers.0.attn.q_proj.weight"], expected_q
+        )
+        torch.testing.assert_close(
+            out["model.vision_tower.layers.0.attn.v_proj.weight"], expected_v
+        )
+        self.assertIs(
+            out["model.language_model.layers.0.mlp.up_proj.weight_packed"], lm_packed
+        )
+
+    def test_incomplete_module_raises(self):
+        packed, scale, _, _ = self._int4_affine()
+        stream = [
+            ("model.vision_tower.layers.0.mlp.fc1.weight_packed", packed),
+            ("model.vision_tower.layers.0.mlp.fc1.weight_scale", scale),
+        ]
+        with self.assertRaisesRegex(ValueError, "mlp.fc1"):
+            list(
+                dequantize_ptq_vision_weights(
+                    stream,
+                    is_vision_weight=lambda name: "vision_tower" in name,
+                    dtype=torch.bfloat16,
+                )
+            )
+
+
+def _amx_kernel_available() -> bool:
+    try:
+        import sgl_kernel  # noqa: F401
+    except ImportError:
+        return False
+    return cpu_has_amx_support()
+
+
+@unittest.skipUnless(_amx_kernel_available(), "needs sgl_kernel CPU with AMX")
+class TestFractionalQ4IntelAMX(CustomTestCase):
+    def test_matches_reference_within_int8_activation_error(self):
+        from sglang.srt.hardware_backend.cpu.quantization.fractional_q4_kernels import (
+            FractionalQ4IntelAMXLinearKernel,
+        )
+
+        torch.manual_seed(0)
+        n, k = 96, 3 * GROUP_SIZE
+        packed, scale, offset, _ = _quantize_like_checkpoint(
+            torch.randn(n, k) * 0.05, GROUP_SIZE
+        )
+        layer = torch.nn.Module()
+        for name, value in (
+            ("weight_packed", packed),
+            ("weight_scale", scale),
+            ("weight_offset", offset),
+        ):
+            layer.register_parameter(
+                name, torch.nn.Parameter(value.clone(), requires_grad=False)
+            )
+        weight = dequantize_fractional_q4(
+            packed, scale, offset, GROUP_SIZE, torch.float32
+        )
+        amx = FractionalQ4IntelAMXLinearKernel(GROUP_SIZE)
+        amx.process_weights_after_loading(layer)
+        # bf16 takes the AVX512 quantize + group-sum row pass, fp16 the scalar one.
+        for dtype in (torch.bfloat16, torch.float16):
+            for m in (1, 5, 64):
+                x = torch.randn(m, k, dtype=dtype)
+                ref = x.float() @ weight.t()
+                got = amx.apply(layer, x, None).float()
+                # Per-token int8 activations bound the error to ~1% of the output scale.
+                err = (got - ref).abs().max() / ref.abs().max()
+                self.assertLess(err.item(), 2e-2, f"M={m} dtype={dtype}")
+
+
+if __name__ == "__main__":
+    unittest.main()

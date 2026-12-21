@@ -166,8 +166,13 @@ inline void accum_int4_w4a8_C_row(
 }
 
 template <typename out_t, bool has_bias>
-inline void
-finalize_int4_w4a8_C_row(out_t* __restrict__ C, const float* __restrict__ Ctmp, const float* __restrict__ bias) {
+inline void finalize_int4_w4a8_C_row(
+    out_t* __restrict__ C,
+    const float* __restrict__ Ctmp,
+    const float* __restrict__ bias,
+    const float* __restrict__ Bresidual = nullptr,
+    const float* __restrict__ act_group_sums = nullptr,
+    int64_t num_groups = 0) {
   constexpr int COLS = BLOCK_N / 16;
   static_assert(COLS % 2 == 0);
 
@@ -178,6 +183,14 @@ finalize_int4_w4a8_C_row(out_t* __restrict__ C, const float* __restrict__ Ctmp, 
       vc[col] = _mm512_add_ps(vc[col], _mm512_loadu_ps(bias + col * 16));
     }
   });
+
+  if (Bresidual != nullptr) {
+    for (int64_t g = 0; g < num_groups; ++g) {
+      __m512 vs = _mm512_set1_ps(act_group_sums[g]);
+      const float* res_g = Bresidual + g * BLOCK_N;
+      Unroll<COLS>{}([&](auto col) { vc[col] = _mm512_fmadd_ps(vs, _mm512_loadu_ps(res_g + col * 16), vc[col]); });
+    }
+  }
 
   if constexpr (std::is_same_v<out_t, float>) {
     Unroll<COLS>{}([&](auto col) { _mm512_storeu_ps(C + col * 16, vc[col]); });
@@ -204,6 +217,9 @@ inline void tinygemm_kernel_int4_w4a8_small_m(
     const int32_t* __restrict__ Bcomp,
     const int8_t* __restrict__ Bmeta,
     const float* __restrict__ bias,
+    const float* __restrict__ Bresidual,
+    const float* __restrict__ act_group_sums,
+    int64_t num_groups,
     int64_t K,
     int64_t group_size,
     int64_t lda,
@@ -319,6 +335,14 @@ inline void tinygemm_kernel_int4_w4a8_small_m(
           vf[col] = vf_acc[row * COLS + col];
         }
       });
+      if (Bresidual != nullptr) {
+        const float* row_sums = act_group_sums + row * num_groups;
+        for (int64_t g = 0; g < num_groups; ++g) {
+          __m512 vs = _mm512_set1_ps(row_sums[g]);
+          const float* res_g = Bresidual + g * BLOCK_N;
+          Unroll<COLS>{}([&](auto col) { vf[col] = _mm512_fmadd_ps(vs, _mm512_loadu_ps(res_g + col * 16), vf[col]); });
+        }
+      }
       if constexpr (std::is_same_v<out_t, float>) {
         _mm512_storeu_ps(C + row * ldc + 0, vf[0]);
         _mm512_storeu_ps(C + row * ldc + 16, vf[1]);
@@ -330,8 +354,15 @@ inline void tinygemm_kernel_int4_w4a8_small_m(
       }
     });
   } else {
-    Unroll<ROWS>{}(
-        [&](auto row) { finalize_int4_w4a8_C_row<out_t, has_bias>(C + row * ldc, Ctmp + row * BLOCK_N, bias); });
+    Unroll<ROWS>{}([&](auto row) {
+      finalize_int4_w4a8_C_row<out_t, has_bias>(
+          C + row * ldc,
+          Ctmp + row * BLOCK_N,
+          bias,
+          Bresidual,
+          act_group_sums ? act_group_sums + row * num_groups : nullptr,
+          num_groups);
+    });
   }
 }
 
@@ -346,11 +377,40 @@ inline void tinygemm_kernel_int4_w4a8_small_m(
       Bcomp,                                                           \
       Bmeta,                                                           \
       Bbias,                                                           \
+      Bresidual,                                                       \
+      act_group_sums ? act_group_sums + mb_start * num_groups : nullptr, \
+      num_groups,                                                      \
       K,                                                               \
       group_size,                                                      \
       lda,                                                             \
       ldc);
 #endif
+
+template <typename scalar_t>
+inline void compute_row_group_sums(
+    float* __restrict__ sums, const scalar_t* __restrict__ row, int64_t K, int64_t group_size) {
+  using bVec = at::vec::Vectorized<scalar_t>;
+  using fVec = at::vec::Vectorized<float>;
+  constexpr int64_t kVecSize = bVec::size();
+  const int64_t num_groups = K / group_size;
+
+  for (int64_t g = 0; g < num_groups; ++g) {
+    const scalar_t* src = row + g * group_size;
+    fVec acc0(0.0f);
+    fVec acc1(0.0f);
+    int64_t k = 0;
+    for (; k + kVecSize <= group_size; k += kVecSize) {
+      auto [v0, v1] = at::vec::convert_to_float(bVec::loadu(src + k));
+      acc0 = acc0 + v0;
+      acc1 = acc1 + v1;
+    }
+    float total = at::vec::vec_reduce_all([](fVec& x, fVec& y) { return x + y; }, acc0 + acc1);
+    for (; k < group_size; ++k) {
+      total += static_cast<float>(src[k]);
+    }
+    sums[g] = total;
+  }
+}
 
 template <typename out_dtype, bool has_bias, bool is_sym>
 void _da8w4_linear_impl(
@@ -360,6 +420,8 @@ void _da8w4_linear_impl(
     const uint8_t* __restrict__ weight,
     const float* __restrict__ weight_scales,
     const int8_t* __restrict__ weight_meta,
+    const float* __restrict__ weight_residual,
+    const float* __restrict__ act_group_sums,
     const float* __restrict__ bias,
     out_dtype* __restrict__ output,
     int8_t* __restrict__ dequant_weight_temp,
@@ -407,7 +469,10 @@ void _da8w4_linear_impl(
           K,
           N,
           use_brgemm,
-          do_unpack);
+          do_unpack,
+          weight_residual ? weight_residual + nb * num_groups * BLOCK_N : nullptr,
+          act_group_sums ? act_group_sums + m_start * num_groups : nullptr,
+          num_groups);
     });
 
     if (use_brgemm) {
@@ -437,7 +502,10 @@ void tinygemm_kernel_int4_w4a8(
     int64_t lda,
     int64_t ldc,
     bool brg,
-    bool do_unpack) {
+    bool do_unpack,
+    const float* __restrict__ Bresidual,
+    const float* __restrict__ act_group_sums,
+    int64_t num_groups) {
 #if defined(CPU_CAPABILITY_AVX512)
   static_assert(BLOCK_N == 32);
   TORCH_CHECK(N == BLOCK_N, "tinygemm_kernel_int4_w4a8: expect N == 32, got ", N);
@@ -470,7 +538,13 @@ void tinygemm_kernel_int4_w4a8(
       }
     }
     for (int64_t m = 0; m < M; ++m) {
-      finalize_int4_w4a8_C_row<out_t, has_bias>(C + m * ldc, Ctmp + m * BLOCK_N, Bbias);
+      finalize_int4_w4a8_C_row<out_t, has_bias>(
+          C + m * ldc,
+          Ctmp + m * BLOCK_N,
+          Bbias,
+          Bresidual,
+          act_group_sums ? act_group_sums + m * num_groups : nullptr,
+          num_groups);
     }
     return;
   }
@@ -533,7 +607,10 @@ void tinygemm_kernel_int4_w4a8(
       int64_t lda,                                                      \
       int64_t ldc,                                                      \
       bool brg,                                                         \
-      bool do_unpack)
+      bool do_unpack,                                                   \
+      const float* __restrict__ Bresidual,                              \
+      const float* __restrict__ act_group_sums,                         \
+      int64_t num_groups)
 
 INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, false, false);
 INSTANTIATE_TINYGEMM_INT4_W4A8_TEMPLATE(at::BFloat16, false, true);
@@ -795,6 +872,7 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
     const at::Tensor& weight_scales,
     const at::Tensor& weight_qzeros,
     const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& weight_residual,
     at::ScalarType output_dtype) {
   int64_t M_a = input.size(0);
   int64_t K_a = input.size(1);
@@ -812,12 +890,23 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const int64_t Nc = weight.size(0);
   TORCH_CHECK(N == Nc * BLOCK_N, "DA8W4: weight and input shapes mismatch");
   const int64_t num_groups = weight_qzeros.size(1);
+  const int64_t group_size = K_a / num_groups;
   const bool is_sym = weight_qzeros.size(2) == kInt4GroupMetaSymBytes;
   const int64_t KB = int4_w4a8_num_k_blocks(K_a);
+
+  const bool has_residual = weight_residual.has_value();
+  if (has_residual) {
+    TORCH_CHECK(
+        weight_residual->scalar_type() == at::kFloat && weight_residual->is_contiguous() &&
+            weight_residual->dim() == 3 && weight_residual->size(0) == Nc && weight_residual->size(1) == num_groups &&
+            weight_residual->size(2) == BLOCK_N,
+        "DA8W4: weight_residual must be a contiguous fp32 tensor of shape [Nc, num_groups, BLOCK_N]");
+  }
 
   const uint8_t* b_ptr = weight.data_ptr<uint8_t>();
   const float* b_scales_ptr = weight_scales.data_ptr<float>();
   const int8_t* b_meta_ptr = weight_qzeros.data_ptr<int8_t>();
+  const float* b_residual_ptr = has_residual ? weight_residual->data_ptr<float>() : nullptr;
   const float* bias_ptr = bias.has_value() ? bias.value().data_ptr<float>() : nullptr;
   int num_threads = at::get_num_threads();
   const bool use_brgemm = can_use_brgemm<int8_t>(M_a);
@@ -830,11 +919,13 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const size_t off_aq = ws.reserve<uint8_t>(M_a * K_a);
   const size_t off_as = ws.reserve<float>(M_a * KB);
   const size_t off_azp = ws.reserve<int32_t>(M_a * KB);
+  const size_t off_sums = has_residual ? ws.reserve<float>(M_a * num_groups) : 0;
   ws.allocate();
   int8_t* dqB_temp_ptr = dqB_size_per_thread > 0 ? ws.ptr<int8_t>(off_dqB) : nullptr;
   uint8_t* Aq_data = ws.ptr<uint8_t>(off_aq);
   float* As_data = ws.ptr<float>(off_as);
   int32_t* Azp_data = ws.ptr<int32_t>(off_azp);
+  float* act_group_sums_ptr = has_residual ? ws.ptr<float>(off_sums) : nullptr;
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(output_dtype, "int4_scaled_mm_cpu_with_quant", [&] {
     const scalar_t* __restrict__ A_data = input.data_ptr<scalar_t>();
@@ -845,6 +936,9 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
       for (int64_t m = begin; m < end; ++m) {
         quantize_row_uint8_asym_grouped<scalar_t>(
             Aq_data + m * K_a, As_data + m * KB, Azp_data + m * KB, A_data + m * lda, K_a, kInt4W4A8KBlock);
+        if (has_residual) {
+          compute_row_group_sums<scalar_t>(act_group_sums_ptr + m * num_groups, A_data + m * lda, K_a, group_size);
+        }
       }
     });
     AT_DISPATCH_BOOL(bias.has_value(), has_bias, [&] {
@@ -856,6 +950,8 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
             b_ptr,
             b_scales_ptr,
             b_meta_ptr,
+            b_residual_ptr,
+            act_group_sums_ptr,
             bias_ptr,
             c_ptr,
             dqB_temp_ptr,
@@ -872,6 +968,11 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
 
 // int4 gemm dispatch api register
 at::Tensor int4_scaled_mm_cpu(
-    at::Tensor& x, at::Tensor& w, at::Tensor& w_zeros, at::Tensor& w_scales, std::optional<at::Tensor> bias) {
-  return int4_scaled_mm_cpu_with_quant(x, w, w_scales, w_zeros, bias, x.scalar_type());
+    at::Tensor& x,
+    at::Tensor& w,
+    at::Tensor& w_zeros,
+    at::Tensor& w_scales,
+    std::optional<at::Tensor> bias,
+    std::optional<at::Tensor> w_residual) {
+  return int4_scaled_mm_cpu_with_quant(x, w, w_scales, w_zeros, bias, w_residual, x.scalar_type());
 }

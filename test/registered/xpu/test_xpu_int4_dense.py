@@ -354,5 +354,53 @@ class TestXPUCompressedTensorsWNA16Kernel(CustomTestCase):
                     XPUCompressedTensorsWNA16(**kwargs)
 
 
+@unittest.skipIf(not is_xpu(), "XPU int4 dense UT requires an Intel XPU")
+class TestXPUFractionalQ4Kernel(CustomTestCase):
+    """fractional_q4 (fp16 scale + fractional zero point) vs an fp32 dequant."""
+
+    def test_fractional_q4_numeric(self):
+        for m in M_VALUES:
+            for k, n in ((512, 256), (1536, 384)):
+                with self.subTest(M=m, K=k, N=n):
+                    self._run(m, k, n, group_size=256)
+
+    def _run(self, m, k, n, group_size):
+        from sglang.srt.hardware_backend.xpu.quantization.fractional_q4_kernels import (
+            FractionalQ4XPULinearKernel,
+        )
+
+        torch.manual_seed(0)
+        ng = k // group_size
+        codes = torch.randint(0, 16, (n, k), dtype=torch.uint8)
+        scale = (torch.rand(n, ng) * 0.01 + 0.001).half()
+        # Fractional zero points as exported: offset = fp16(low / scale) in [-15, 0].
+        offset = (-torch.rand(n, ng) * 15).half()
+        w_ref = (
+            (codes.float().view(n, ng, group_size) + offset.float()[..., None])
+            * scale.float()[..., None]
+        ).view(n, k)
+        x = torch.randn(m, k, dtype=torch.bfloat16)
+        ref = x.float() @ w_ref.t()
+
+        layer = _make_layer()
+        layer.fractional_q4_dtype = torch.bfloat16
+        for name, value in (
+            ("weight_packed", (codes[:, 0::2] | (codes[:, 1::2] << 4)).contiguous()),
+            ("weight_scale", scale),
+            ("weight_offset", offset),
+        ):
+            layer.register_parameter(
+                name, torch.nn.Parameter(value.to(DEV), requires_grad=False)
+            )
+        kernel = FractionalQ4XPULinearKernel(group_size)
+        kernel.process_weights_after_loading(layer)
+        out = kernel.apply(layer, x.to(DEV)).float().cpu()
+
+        self.assertEqual(tuple(out.shape), (m, n))
+        # bf16 activations and the op's bf16 scales bound the error.
+        rel = (out - ref).abs().max().item() / ref.abs().max().item()
+        self.assertLess(rel, REL_TOL[torch.bfloat16], f"rel={rel:.2e}")
+
+
 if __name__ == "__main__":
     unittest.main()
