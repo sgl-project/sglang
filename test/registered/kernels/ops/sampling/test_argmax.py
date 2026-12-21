@@ -87,6 +87,21 @@ def test_argmax_misaligned_view_falls_back() -> None:
     torch.testing.assert_close(got.cpu().to(torch.int32), _reference(logits))
 
 
+def test_argmax_grid_limit_accepts_max_rows() -> None:
+    logits = torch.randn(65535, 64, device="cuda", dtype=torch.float32)
+    assert can_argmax(logits)
+    got = sampling_argmax(logits)
+    torch.testing.assert_close(got.cpu().to(torch.int32), _reference(logits))
+
+
+def test_argmax_grid_limit_falls_back() -> None:
+    """Rows above CUDA's grid.y limit must fall back to torch.argmax."""
+    logits = torch.randn(65536, 64, device="cuda", dtype=torch.float32)
+    assert not can_argmax(logits)
+    got = sampling_argmax(logits)
+    torch.testing.assert_close(got.cpu().to(torch.int32), _reference(logits))
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_argmax_all_equal(dtype) -> None:
     got = argmax(torch.full((8, 8192), -2.5, dtype=dtype, device="cuda"))
