@@ -546,29 +546,23 @@ def init_fi_a2a_workspace(cp_group: "GroupCoordinator") -> None:
 
 
 _PUSH_COMBINE_COMM = None
-_PUSH_COMBINE_HEAD_DIM = None
 
 
-def init_dcp_push_combine(
-    cp_group: "GroupCoordinator", num_heads: int, head_dim: int = 128
-) -> None:
+def init_dcp_push_combine(cp_group: "GroupCoordinator", num_heads: int) -> None:
     """Declare the push slots of the one-kernel DCP reduce (see
     dcp_push_combine_reduce) on the CP group's symmetric workspace. Call once
     per process during model construction, before CUDA-graph capture."""
-    global _PUSH_COMBINE_COMM, _PUSH_COMBINE_HEAD_DIM
+    global _PUSH_COMBINE_COMM
     from sglang.srt.environ import envs
 
     if _PUSH_COMBINE_COMM is not None or cp_group.world_size == 1:
         return
-    # The push plane's HIP VMM IPC stalls DCP8 startup on gfx950, so it is opt-in there
-    if get_platform().is_gfx95 and not envs.SGLANG_DCP_PUSH_COMBINE_GFX95.get():
+    # gfx950 keeps the a2a reduce: the push plane's HIP VMM IPC stalls DCP8 startup
+    if get_platform().is_gfx95:
         return
     if not envs.SGLANG_ENABLE_DCP_PUSH_COMBINE.get() or num_heads % cp_group.world_size:
         return
     from sglang.kernels.ops.attention import dcp_push_combine as pc
-
-    if head_dim not in pc.HEAD_DIMS:
-        return
     from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
         get_all_reduce_config,
     )
@@ -580,7 +574,7 @@ def init_dcp_push_combine(
     slot_bytes = (
         envs.SGLANG_DCP_PUSH_COMBINE_MAX_ROWS.get()
         * (num_heads // cp_group.world_size)
-        * pc.slot_bytes_per_row(head_dim)
+        * pc.SLOT_BYTES_PER_ROW
     )
     lease = request_group_workspace(
         cp_group, WorkspaceRequest(owner="dcp_push_combine", push_slot_bytes=slot_bytes)
@@ -598,21 +592,16 @@ def init_dcp_push_combine(
         world_size=lease.world_size,
     )
     _PUSH_COMBINE_COMM = lease
-    _PUSH_COMBINE_HEAD_DIM = head_dim
-    logger.info(
-        f"DCP push-combine reduce enabled: head_dim={head_dim}, slot_bytes={slot_bytes}"
-    )
 
 
 def dcp_push_combine_fits(rows: int) -> bool:
     """Whether the push plane is set up and takes ``rows`` (batch x this rank's
-    heads) of partials."""
+    heads) of 128-wide partials."""
     from sglang.kernels.ops.attention import dcp_push_combine as pc
 
     return (
         _PUSH_COMBINE_COMM is not None
-        and rows * pc.slot_bytes_per_row(_PUSH_COMBINE_HEAD_DIM)
-        <= _PUSH_COMBINE_COMM.request.push_slot_bytes
+        and rows * pc.SLOT_BYTES_PER_ROW <= _PUSH_COMBINE_COMM.request.push_slot_bytes
     )
 
 
@@ -622,13 +611,13 @@ def dcp_push_combine_reduce(
     cp_group: "GroupCoordinator",
     is_lse_base_on_e: bool = True,
 ) -> Optional[torch.Tensor]:
-    """The DCP reduce of head partials ``v`` [B, H, D] as one push + combine
-    kernel; returns this rank's heads [B, H / N * D], or None when the push
-    plane is not set up for D or too small for ``B`` rows."""
+    """The DCP reduce of 128-wide head partials ``v`` [B, H, 128] as one push +
+    combine kernel; returns this rank's heads [B, H / N * 128], or None when the
+    push plane is not set up or too small for ``B`` rows."""
     from sglang.kernels.ops.attention import dcp_push_combine as pc
 
     n = cp_group.world_size
-    if v.shape[-1] != _PUSH_COMBINE_HEAD_DIM or not dcp_push_combine_fits(
+    if v.shape[-1] != pc.HEAD_DIM or not dcp_push_combine_fits(
         v.shape[0] * (v.shape[1] // n)
     ):
         return None

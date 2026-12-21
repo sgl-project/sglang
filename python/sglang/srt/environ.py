@@ -2916,9 +2916,6 @@ class Envs:
     # kernels/ops/attention/dcp_push_combine.py.
     SGLANG_ENABLE_DCP_PUSH_COMBINE = EnvBool(True)
     SGLANG_DCP_PUSH_COMBINE_MAX_ROWS = EnvInt(_k31_gb_best(1536, 1024))
-    # Opt in to the push-combine reduce on gfx950, where it also takes the
-    # 256-wide heads of the ROCm project-before-merge route.
-    SGLANG_DCP_PUSH_COMBINE_GFX95 = EnvBool(False)
     # Keep K3's post-MoE residual stream token-sharded between consecutive
     # SP-MoE layers. The next attention-residual aggregation and snapshot
     # bank write run on the local shard, then only the normalized attention
