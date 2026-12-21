@@ -1925,8 +1925,6 @@ def _fwd_kernel_ep_scatter_2(
     HIDDEN_SIZE_PAD: tl.constexpr,
     SCALE_HIDDEN_SIZE: tl.constexpr,
     SCALE_HIDDEN_SIZE_PAD: tl.constexpr,
-    # Platform-specific semaphore for atomic_add performance tuning
-    ATOMIC_ADD_SEM: tl.constexpr,
     IS_FP8: tl.constexpr,
 ):
     start_token_id = tl.program_id(0)
@@ -1963,8 +1961,10 @@ def _fwd_kernel_ep_scatter_2(
             # Initialize non-local/padding lanes in this same kernel.
             tl.store(output_index_ptr, -1)
             if valid:
+                # The counter only hands out distinct slots and orders no other
+                # memory, so relaxed semantics are enough.
                 dest_token_index_int32 = tl.atomic_add(
-                    expert_start_loc + expert_id, 1, sem=ATOMIC_ADD_SEM
+                    expert_start_loc + expert_id, 1, sem="relaxed"
                 )
                 dest_token_index = dest_token_index_int32.to(tl.int64)
 
@@ -2185,8 +2185,6 @@ def ep_scatter(
         HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size),
         SCALE_HIDDEN_SIZE=scale_hidden_size,
         SCALE_HIDDEN_SIZE_PAD=triton.next_power_of_2(scale_hidden_size),
-        # XXX (MUSA): Atomic add with "relaxed" semaphore on musa backend for better performance
-        ATOMIC_ADD_SEM=None if not _is_musa else "relaxed",
         IS_FP8=is_fp8,
     )
     return
@@ -2373,7 +2371,6 @@ def ep_scatter_from_psum(
         HIDDEN_SIZE_PAD=triton.next_power_of_2(hidden_size),
         SCALE_HIDDEN_SIZE=scale_hidden_size,
         SCALE_HIDDEN_SIZE_PAD=triton.next_power_of_2(scale_hidden_size),
-        ATOMIC_ADD_SEM=None if not _is_musa else "relaxed",
         IS_FP8=is_fp8,
     )
     return
