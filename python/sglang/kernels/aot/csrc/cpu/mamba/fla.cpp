@@ -26,14 +26,14 @@ namespace {
 
 // * convert to vnni format, expect contiguous input and output
 //     from [K/2, 2, N] FP32 to [K/2, N, 2] BF16
-// * update src: GDN multiplies all rows by exp(g_last[0]); KDA multiplies row k by g_decay[k]
+// * update src: GDN multiplies all rows by g_decay[0] (exp(g_last)); KDA multiplies row k by g_decay[k]
 template <typename scalar_t, int K, int N, bool IS_KDA = false>
 void pack_vnni2(
     scalar_t* __restrict__ dst, float* __restrict__ src, const float* __restrict__ g_decay, int ld_src, int ld_dst) {
   static_assert(K % 32 == 0);
   static_assert(N % 32 == 0);
 
-  const float scalar_scale = IS_KDA ? 1.0f : std::exp(g_decay[0]);
+  const float scalar_scale = IS_KDA ? 1.0f : g_decay[0];
 #if defined(CPU_CAPABILITY_AVX512)
   constexpr int KB = K / 2;
   constexpr int NB = N / 32;
@@ -541,6 +541,96 @@ struct apply_beta_kernel<at::BFloat16, CHUNK_SIZE, D, has_beta, has_g> {
 };
 #endif
 
+// Fused apply_beta + VNNI2 packing: scales input[size, D] by beta (and optional exp(g))
+// and packs directly into VNNI2 layout [padded_size / 2, D, 2], zero-padding rows >= size.
+template <typename scalar_t, int CHUNK_SIZE, int D, bool has_beta, bool has_g>
+struct apply_beta_pack_vnni2_kernel {
+  static inline void apply(
+      scalar_t* __restrict__ out_packed,
+      const scalar_t* __restrict__ input,
+      const scalar_t* __restrict__ beta,
+      const float* __restrict__ g,
+      int size,
+      int padded_size,
+      int ld_src,
+      int b_stride) {
+    TORCH_CHECK(false, "apply_beta_pack_vnni2_kernel: scalar path not implemented!");
+  }
+};
+
+#if defined(CPU_CAPABILITY_AVX512)
+template <int CHUNK_SIZE, int D, bool has_beta, bool has_g>
+struct apply_beta_pack_vnni2_kernel<at::BFloat16, CHUNK_SIZE, D, has_beta, has_g> {
+  static inline void apply(
+      at::BFloat16* __restrict__ out_packed,
+      const at::BFloat16* __restrict__ input,
+      const at::BFloat16* __restrict__ beta,
+      const float* __restrict__ g,
+      int size,
+      int padded_size,
+      int ld_src,
+      int b_stride) {
+    static_assert(D % 32 == 0);
+    constexpr int COLS32 = D / 32;
+
+    alignas(64) float g_arr[CHUNK_SIZE];
+    if constexpr (has_g) {
+      Unroll<CHUNK_SIZE / 16>{}(
+          [&](auto col) { _mm512_storeu_ps(g_arr + col * 16, _mm512_fexp_u20_ps(_mm512_loadu_ps(g + col * 16))); });
+    }
+
+    const __m512i vzero = _mm512_setzero_si512();
+    for (int kb = 0; kb < padded_size / 2; ++kb) {
+      const int r0 = kb * 2;
+      const int r1 = r0 + 1;
+      const bool valid0 = r0 < size;
+      const bool valid1 = r1 < size;
+      float s0 = 1.0f;
+      float s1 = 1.0f;
+      if constexpr (has_beta) {
+        if (valid0) {
+          s0 *= static_cast<float>(beta[r0 * b_stride]);
+        }
+        if (valid1) {
+          s1 *= static_cast<float>(beta[r1 * b_stride]);
+        }
+      }
+      if constexpr (has_g) {
+        if (valid0) {
+          s0 *= g_arr[r0];
+        }
+        if (valid1) {
+          s1 *= g_arr[r1];
+        }
+      }
+      const __m512 vs0 = _mm512_set1_ps(s0);
+      const __m512 vs1 = _mm512_set1_ps(s1);
+      at::BFloat16* __restrict__ dst = out_packed + kb * D * 2;
+
+      Unroll<COLS32>{}([&](auto col) {
+        __m512i row0 = vzero;
+        __m512i row1 = vzero;
+        if (valid0) {
+          __m512i a16 = _mm512_loadu_si512(input + r0 * ld_src + col * 32);
+          __m512 va0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(a16, 0)), vs0);
+          __m512 va1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(a16, 1)), vs0);
+          row0 = (__m512i)_mm512_cvtne2ps_pbh(va1, va0);
+        }
+        if (valid1) {
+          __m512i a16 = _mm512_loadu_si512(input + r1 * ld_src + col * 32);
+          __m512 va0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(a16, 0)), vs1);
+          __m512 va1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(a16, 1)), vs1);
+          row1 = (__m512i)_mm512_cvtne2ps_pbh(va1, va0);
+        }
+        auto [d0, d1] = transpose_2x32_16bit(row0, row1);
+        _mm512_storeu_si512(dst + col * 64, d0);
+        _mm512_storeu_si512(dst + col * 64 + 32, d1);
+      });
+    }
+  }
+};
+#endif
+
 template <typename scalar_t, int D>
 struct update_kernel {
   static inline void
@@ -652,7 +742,7 @@ struct update_key_kernel<at::BFloat16, CHUNK_SIZE, D> {
       int size,
       int k_strideT) {
     static_assert(D % 32 == 0);
-    const int MB = div_up(size, 16);
+    const int MB = div_up(size, TILE_K) * (TILE_K / 16);
     const int KB = D / 16;
 
     const float g_last = g[size - 1];
@@ -662,12 +752,14 @@ struct update_key_kernel<at::BFloat16, CHUNK_SIZE, D> {
     __m256i va[16];
 
     // from [C, D](MB, KB) to [D, C](KB, MB)
-    // pad size to 16 in this kernel so that transpose can be done in one loop
+    // pad size to TILE_K so tail chunks have zero-filled columns for BRGEMM
     for (int mb = 0; mb < MB; ++mb) {
-      const int mb_size = std::min(size - mb * 16, 16);
+      const int mb_size = std::max(0, std::min(size - mb * 16, 16));
       // prepare exp(g_last - g)
-      __m512 vg = _mm512_loadu_ps(g + mb * 16);
-      _mm512_storeu_ps(scale_arr, _mm512_fexp_u20_ps(_mm512_sub_ps(vg_last, vg)));
+      if (mb_size > 0) {
+        __m512 vg = _mm512_loadu_ps(g + mb * 16);
+        _mm512_storeu_ps(scale_arr, _mm512_fexp_u20_ps(_mm512_sub_ps(vg_last, vg)));
+      }
       for (int kb = 0; kb < KB; ++kb) {
         const at::BFloat16* __restrict__ k_ptr = k + mb * 16 * k_strideT + kb * 16;
         at::BFloat16* __restrict__ k_updated_ptr = k_updated + kb * 16 * CHUNK_SIZE + mb * 16;
@@ -735,11 +827,11 @@ void chunk_local_cumsum_kernel_impl(
   DECL_BUF(type, name, size_expr);           \
   fill_stub<type, (size_expr)>(name, 0.f)
 
-// q_wave : [NT, H, CHUNK_SIZE, D] (chunk-contiguous, normalized & scaled)
-// k_wave : [NT, H, CHUNK_SIZE, D] (chunk-contiguous, normalized)
-// w : [NT, Hv, CHUNK_SIZE, D] (chunk-contiguous)
+// wqg : [NT, Hv, 2 * CHUNK_SIZE, D] (chunk-contiguous; w at [0..mb_size), qg at [mb_size..2*mb_size))
 // u : [NT, Hv, CHUNK_SIZE, Dv] (chunk-contiguous)
-// d : [NT, Hv, CHUNK_SIZE, CHUNK_SIZE]
+// Aqk : [NT, Hv, CHUNK_SIZE, CHUNK_SIZE] (chunk-contiguous)
+// kg_T : [NT, Hv, D, CHUNK_SIZE] (chunk-contiguous)
+// g_last_exp : [NT, Hv] (exp(g_last) scalar per chunk/head)
 // q : [B, T, H, D]
 // k : [B, T, H, D]
 // v : [B, T, Hv, Dv]
@@ -749,11 +841,11 @@ void chunk_local_cumsum_kernel_impl(
 // chunk_indices : [NT * 2]
 template <typename scalar_t, int D, int CHUNK_SIZE>
 void chunk_gated_delta_rule_fwd_intra_kernel_impl(
-    scalar_t* __restrict__ q_wave,
-    scalar_t* __restrict__ k_wave,
-    scalar_t* __restrict__ w,
+    scalar_t* __restrict__ wqg,
     scalar_t* __restrict__ u,
-    float* __restrict__ d,
+    scalar_t* __restrict__ Aqk,
+    scalar_t* __restrict__ kg_T,
+    float* __restrict__ g_last_exp,
     const scalar_t* __restrict__ q,
     const scalar_t* __restrict__ k,
     const scalar_t* __restrict__ v,
@@ -777,31 +869,26 @@ void chunk_gated_delta_rule_fwd_intra_kernel_impl(
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
 
   // [NB]: parallel on [NT, H]
-  //   * fuse wave-local l2norm(q, k) -> q_wave, k_wave (eliminates full-seq allocation)
-  //   * parallel on num_heads and go sequential on num_heads_v,
-  //   * avoid instantialize k_beta (beta * k)
-  //   * compute key @ key^T * beta instead of k_beta @ key^T, same as triton impl
-  //   * compute key @ key^T once for each k head index and reuse for v head index
+  //   * keep l2norm(q, k) and decay_mask in L1d stack buffers (zero global q_wave/k_wave/decay_mask)
+  //   * fuse [q; k] @ k^T into one AMX BRGEMM per H (reuses k_packed & eliminates Hv*NV redundant q@k^T in inter)
+  //   * emit contiguous [w; qg], u, Aqk, kg_T, g_last_exp so GDN and KDA share the same fused inter kernel
   at::parallel_for(0, NT * H, 0, [&](int64_t begin, int64_t end) {
     int64_t nt{0}, h{0};
     data_index_init(begin, nt, NT, h, H);
 
     // thread local temp buffer
+    DECL_ZERO_BUF(scalar_t, qk_chunk, 2 * CHUNK_SIZE * D);
     DECL_ZERO_BUF(scalar_t, tmp, CHUNK_SIZE * D);
-    DECL_ZERO_BUF(scalar_t, tmp2, CHUNK_SIZE * D);
-    DECL_ZERO_BUF(float, attn, CHUNK_SIZE* CHUNK_SIZE);
+    DECL_ZERO_BUF(float, attn_qk_kk, 2 * CHUNK_SIZE * CHUNK_SIZE);
+    DECL_ZERO_BUF(float, d_buf, CHUNK_SIZE* CHUNK_SIZE);
     DECL_ZERO_BUF(float, attn_tril, CHUNK_SIZE* CHUNK_SIZE);
     DECL_ZERO_BUF(scalar_t, attn2, CHUNK_SIZE * CHUNK_SIZE);
     DECL_ZERO_BUF(float, tmp3, CHUNK_SIZE* D);
 
     // alias
     scalar_t* __restrict__ k_packed = tmp;
-    scalar_t* __restrict__ k_beta = tmp;
-    scalar_t* __restrict__ v_beta = tmp;
-    scalar_t* __restrict__ k_beta_packed = tmp2;
-    scalar_t* __restrict__ v_beta_packed = tmp2;
-    float* __restrict__ k_updated = tmp3;
-    float* __restrict__ v_updated = tmp3;
+    scalar_t* __restrict__ kv_beta_packed = tmp;
+    float* __restrict__ kv_updated = tmp3;
 
     for (int64_t i = begin; i < end; ++i) {
       int32_t bs = chunk_indices[nt * 2 + 0];
@@ -809,14 +896,11 @@ void chunk_gated_delta_rule_fwd_intra_kernel_impl(
       int32_t seqlen = cu_seqlens[bs + 1] - cu_seqlens[bs];
       int64_t mb_start = chunk_indices[nt * 2 + 1] * CHUNK_SIZE;
       int64_t mb_size = std::min(seqlen - mb_start, int64_t(CHUNK_SIZE));
-
-      // mb_size` is K in 5.c, 5.g, pad to TILE_K;
       const int64_t padded_mb_size = div_up((int)mb_size, TILE_K) * TILE_K;
 
-      // step 0: wave-local l2norm(q, k) -> q_wave, k_wave (chunk-contiguous)
-      const int64_t qk_chunk_id = nt * H + h;
-      scalar_t* __restrict__ q_ptr = q_wave + qk_chunk_id * (CHUNK_SIZE * D);
-      scalar_t* __restrict__ k_ptr = k_wave + qk_chunk_id * (CHUNK_SIZE * D);
+      // step 0: L1d l2norm(q, k) -> qk_chunk = [q_chunk; k_chunk]
+      scalar_t* __restrict__ q_ptr = qk_chunk;
+      scalar_t* __restrict__ k_ptr = qk_chunk + mb_size * D;
       for (int64_t r = 0; r < mb_size; ++r) {
         const int64_t tok = batch_offset + mb_start + r;
         const scalar_t* __restrict__ q_in = q + tok * q_strideT + h * q_strideH;
@@ -832,14 +916,7 @@ void chunk_gated_delta_rule_fwd_intra_kernel_impl(
         }
       }
 
-      // step 1: decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
-      for (int64_t hv = h * HG; hv < h * HG + HG; ++hv) {
-        const float* __restrict__ g_ptr = g + nt * (Hv * CHUNK_SIZE) + hv * CHUNK_SIZE;
-        float* __restrict__ d_ptr = d + nt * (Hv * CHUNK_SIZE * CHUNK_SIZE) + hv * (CHUNK_SIZE * CHUNK_SIZE);
-        decay_mask_kernel<float, CHUNK_SIZE>::apply(d_ptr, g_ptr);
-      }
-
-      // step 2: attn = key @ key^T
+      // step 1: fused [q; k] @ k^T in one AMX BRGEMM (reads k_packed once)
       pack_vnni<scalar_t>(
           /*    dst */ k_packed,
           /*    src */ k_ptr,
@@ -849,90 +926,61 @@ void chunk_gated_delta_rule_fwd_intra_kernel_impl(
           /* ld_dst */ CHUNK_SIZE);
 
       at::native::cpublas::brgemm(
-          /*     M */ mb_size,
+          /*     M */ 2 * mb_size,
           /*     N */ mb_size,
           /*     K */ D,
           /*   lda */ D,
           /*   ldb */ CHUNK_SIZE,
           /*   ldc */ CHUNK_SIZE,
           /* add_C */ false,
-          /*     A */ k_ptr,
+          /*     A */ qk_chunk,
           /*     B */ k_packed,
-          /*     C */ attn);
+          /*     C */ attn_qk_kk);
+
+      const float* __restrict__ attn_qk = attn_qk_kk;
+      const float* __restrict__ attn_kk = attn_qk_kk + mb_size * CHUNK_SIZE;
 
       for (int64_t hv = h * HG; hv < h * HG + HG; ++hv) {
-        // step 3 & 4: L = -attn * beta * d (strict lower FP32), solve (I + L)^{-1} in FP32 -> BF16 attn2
-        const scalar_t* __restrict__ beta_ptr = beta + (batch_offset + mb_start) * Hv + hv;
-        const float* __restrict__ d_ptr = d + nt * (Hv * CHUNK_SIZE * CHUNK_SIZE) + hv * (CHUNK_SIZE * CHUNK_SIZE);
-        apply_mask_strict_lower_f32_kernel<scalar_t, CHUNK_SIZE>::apply(attn_tril, attn, beta_ptr, d_ptr, mb_size, Hv);
-        solve_tril_fp32_kernel<scalar_t, CHUNK_SIZE>::apply(attn2, attn_tril, mb_size);
-
-        // step 5: recompute_w_u
-        //   w = attn2 @ (k_beta * g.exp().unsqueeze(-1))
-        //   u = attn2 @ value * beta.unsqueeze(-1)
+        const int64_t chunk_id = nt * Hv + hv;
         const float* __restrict__ g_ptr = g + nt * (Hv * CHUNK_SIZE) + hv * CHUNK_SIZE;
+        const scalar_t* __restrict__ beta_ptr = beta + (batch_offset + mb_start) * Hv + hv;
         const scalar_t* __restrict__ v_ptr = v + (batch_offset + mb_start) * v_strideT + hv * v_strideH;
 
-        //  5.a key = key * beta * g.exp
-        apply_beta_kernel<scalar_t, CHUNK_SIZE, D, true, true>::apply(
-            k_beta, k_ptr, beta_ptr, g_ptr, mb_size, D, D, Hv);
+        // step 2: decay_mask in L1d + emit Aqk = (q @ k^T * d).tril()
+        decay_mask_kernel<float, CHUNK_SIZE>::apply(d_buf, g_ptr);
+        apply_mask_kernel<scalar_t, CHUNK_SIZE, false>::apply(
+            Aqk + chunk_id * (CHUNK_SIZE * CHUNK_SIZE), attn_qk, nullptr, d_buf, mb_size);
 
-        //  5.b pack key
-        pack_vnni2<scalar_t>(
-            /*    dst */ k_beta_packed,
-            /*    src */ k_beta,
-            /*     K  */ mb_size,
-            /*     N  */ D,
-            /* ld_src */ D,
-            /* ld_dst */ D);
+        // step 3 & 4: L = -attn_kk * beta * d (strict lower FP32), solve (I + L)^{-1} in FP32 -> BF16 attn2
+        apply_mask_strict_lower_f32_kernel<scalar_t, CHUNK_SIZE>::apply(
+            attn_tril, attn_kk, beta_ptr, d_buf, mb_size, Hv);
+        solve_tril_fp32_kernel<scalar_t, CHUNK_SIZE>::apply(attn2, attn_tril, mb_size);
 
-        // 5.c w = attn2 @ k_beta
+        // step 5: emit contiguous [w; qg], u, kg_T, g_last_exp
+        scalar_t* __restrict__ w_ptr = wqg + chunk_id * (2 * CHUNK_SIZE * D);
+        scalar_t* __restrict__ qg_ptr = w_ptr + mb_size * D;
+
+        // 5.a w = attn2 @ (k * beta * exp(g))
+        apply_beta_pack_vnni2_kernel<scalar_t, CHUNK_SIZE, D, true, true>::apply(
+            kv_beta_packed, k_ptr, beta_ptr, g_ptr, mb_size, padded_mb_size, D, Hv);
         at::native::cpublas::brgemm(
-            /*     M */ mb_size,
-            /*     N */ D,
-            /*     K */ padded_mb_size,  // mb_size
-            /*   lda */ CHUNK_SIZE,
-            /*   ldb */ D,
-            /*   ldc */ D,
-            /* add_C */ false,
-            /*     A */ attn2,
-            /*     B */ k_beta_packed,
-            /*     C */ k_updated);
+            mb_size, D, padded_mb_size, CHUNK_SIZE, D, D, false, attn2, kv_beta_packed, kv_updated);
+        update_kernel<scalar_t, D>::apply(w_ptr, kv_updated, mb_size, D, D);
 
-        // 5.d k_updated -> w (chunk-contiguous [NT, Hv, CHUNK_SIZE, D])
-        const int64_t chunk_id = nt * Hv + hv;
-        scalar_t* __restrict__ w_ptr = w + chunk_id * (CHUNK_SIZE * D);
-        update_kernel<scalar_t, D>::apply(w_ptr, k_updated, mb_size, D, D);
+        // 5.b qg = q * exp(g) (adjacent to w for fused [w; qg] @ S in inter)
+        apply_beta_kernel<scalar_t, CHUNK_SIZE, D, false, true>::apply(
+            qg_ptr, q_ptr, nullptr, g_ptr, mb_size, D, D, /*b_stride*/ 0);
 
-        // 5.e value = value * beta
-        apply_beta_kernel<scalar_t, CHUNK_SIZE, D, true, false>::apply(
-            v_beta, v_ptr, beta_ptr, nullptr, mb_size, v_strideT, D, Hv);
-
-        // 5.f pack value
-        pack_vnni2<scalar_t>(
-            /*    dst */ v_beta_packed,
-            /*    src */ v_beta,
-            /*     K  */ mb_size,
-            /*     N  */ D,
-            /* ld_src */ D,
-            /* ld_dst */ D);
-
-        // 5.g u = attn2 @ v_beta
+        // 5.c u = attn2 @ (v * beta)
+        apply_beta_pack_vnni2_kernel<scalar_t, CHUNK_SIZE, D, true, false>::apply(
+            kv_beta_packed, v_ptr, beta_ptr, nullptr, mb_size, padded_mb_size, v_strideT, Hv);
         at::native::cpublas::brgemm(
-            /*     M */ mb_size,
-            /*     N */ D,
-            /*     K */ padded_mb_size,  // mb_size
-            /*   lda */ CHUNK_SIZE,
-            /*   ldb */ D,
-            /*   ldc */ D,
-            /* add_C */ false,
-            /*     A */ attn2,
-            /*     B */ v_beta_packed,
-            /*     C */ v_updated);
+            mb_size, D, padded_mb_size, CHUNK_SIZE, D, D, false, attn2, kv_beta_packed, kv_updated);
+        update_kernel<scalar_t, D>::apply(u + chunk_id * (CHUNK_SIZE * D), kv_updated, mb_size, D, D);
 
-        // 5.h v_updated -> u (chunk-contiguous [NT, Hv, CHUNK_SIZE, D])
-        scalar_t* __restrict__ u_ptr = u + chunk_id * (CHUNK_SIZE * D);
-        update_kernel<scalar_t, D>::apply(u_ptr, v_updated, mb_size, D, D);
+        // 5.d kg_T = (k * exp(g_last - g))^T and g_last_exp = exp(g_last)
+        update_key_kernel<scalar_t, CHUNK_SIZE, D>::apply(kg_T + chunk_id * (D * CHUNK_SIZE), k_ptr, g_ptr, mb_size, D);
+        g_last_exp[chunk_id] = std::exp(g_ptr[mb_size - 1]);
       }
 
       // move to the next index
@@ -944,99 +992,51 @@ void chunk_gated_delta_rule_fwd_intra_kernel_impl(
 
 template <typename scalar_t, int D, int BV, int CHUNK_SIZE>
 struct chunk_inter_buf {
-  alignas(64) scalar_t tmp[CHUNK_SIZE * D];
   alignas(64) scalar_t s_packed[D * BV];
   alignas(64) float tmp_f32[2 * CHUNK_SIZE * BV];
-  alignas(64) scalar_t qg_exp[CHUNK_SIZE * D];
   alignas(64) scalar_t v_packed[CHUNK_SIZE * BV];
-  alignas(64) float attn[CHUNK_SIZE * CHUNK_SIZE];
-  alignas(64) scalar_t attn2[CHUNK_SIZE * CHUNK_SIZE];
   alignas(64) float local_state[D * BV];
 
   void zero_init() {
-    fill_stub<scalar_t, CHUNK_SIZE * D>(tmp, 0.f);
     fill_stub<scalar_t, D * BV>(s_packed, 0.f);
     fill_stub<float, 2 * CHUNK_SIZE * BV>(tmp_f32, 0.f);
-    fill_stub<scalar_t, CHUNK_SIZE * D>(qg_exp, 0.f);
     fill_stub<scalar_t, CHUNK_SIZE * BV>(v_packed, 0.f);
-    fill_stub<float, CHUNK_SIZE * CHUNK_SIZE>(attn, 0.f);
-    fill_stub<scalar_t, CHUNK_SIZE * CHUNK_SIZE>(attn2, 0.f);
   }
 };
 
 // Single-chunk inter-chunk step for a BV-wide Dv slice [v_start, v_start + BV).
-// Shared by GDN (IS_KDA = false) and KDA (IS_KDA = true), both fused and wave-tiled paths.
+// Unified pipeline shared by GDN (IS_KDA = false) and KDA (IS_KDA = true), both fused and wave-tiled paths.
+// Expects wqg_ptr to hold contiguous [w (mb_size x D); qg (mb_size x D)].
 template <typename scalar_t, int D, int BV, int CHUNK_SIZE, bool IS_KDA>
 inline void chunk_inter_single_chunk(
     scalar_t* __restrict__ out_slice,
     float* __restrict__ s_slice,
     int64_t s_ld,
-    const scalar_t* __restrict__ w_ptr,
+    const scalar_t* __restrict__ wqg_ptr,
     const scalar_t* __restrict__ u_slice,
     const scalar_t* __restrict__ Aqk_in,
-    const scalar_t* __restrict__ qg_in,
     const scalar_t* __restrict__ kg_T_in,
     const float* __restrict__ g_decay_in,
-    const scalar_t* __restrict__ q_ptr,
-    const scalar_t* __restrict__ k_ptr,
-    const float* __restrict__ g_ptr,
-    const float* __restrict__ d_ptr,
     int64_t mb_size,
     int64_t padded_mb_size,
     int64_t o_strideT,
     chunk_inter_buf<scalar_t, D, BV, CHUNK_SIZE>& buf) {
-  const scalar_t* __restrict__ Aqk_ptr = Aqk_in;
-  if constexpr (!IS_KDA) {
-    // step 1.a: attn = query @ key^T
-    pack_vnni<scalar_t>(buf.tmp, k_ptr, mb_size, D, D, CHUNK_SIZE);
-    at::native::cpublas::brgemm(mb_size, mb_size, D, D, CHUNK_SIZE, CHUNK_SIZE, false, q_ptr, buf.tmp, buf.attn);
-    // step 1.b: attn = attn * decay_mask.masked_fill_(mask, 0)
-    apply_mask_kernel<scalar_t, CHUNK_SIZE, false>::apply(buf.attn2, buf.attn, nullptr, d_ptr, mb_size);
-    Aqk_ptr = buf.attn2;
-  }
+  // step 1: pack S[:, v_start:v_start+BV] -> s_packed (VNNI2) and fuse S *= decay_last
+  pack_vnni2<scalar_t, D, BV, IS_KDA>(buf.s_packed, s_slice, g_decay_in, s_ld, BV);
 
-  // step 2.a: pack S[:, v_start:v_start+BV] -> s_packed (VNNI2) and fuse S *= decay_last
-  const float* __restrict__ g_decay_ptr = IS_KDA ? g_decay_in : (g_ptr + mb_size - 1);
-  pack_vnni2<scalar_t, D, BV, IS_KDA>(buf.s_packed, s_slice, g_decay_ptr, s_ld, BV);
+  // step 2: fused [w; qg] @ s_packed in a single AMX BRGEMM (reads s_packed once)
+  at::native::cpublas::brgemm(2 * mb_size, BV, D, D, BV, BV, false, wqg_ptr, buf.s_packed, buf.tmp_f32);
+  float* __restrict__ o_f32 = buf.tmp_f32 + mb_size * BV;
 
-  float* __restrict__ o_f32 = buf.tmp_f32;
-  if constexpr (IS_KDA) {
-    if (qg_in == w_ptr + mb_size * D) {
-      // Fused [w; qg] @ s_packed in a single AMX BRGEMM (reads s_packed once instead of twice)
-      at::native::cpublas::brgemm(2 * mb_size, BV, D, D, BV, BV, false, w_ptr, buf.s_packed, buf.tmp_f32);
-      o_f32 = buf.tmp_f32 + mb_size * BV;
-    } else {
-      at::native::cpublas::brgemm(mb_size, BV, D, D, BV, BV, false, w_ptr, buf.s_packed, buf.tmp_f32);
-      at::native::cpublas::brgemm(mb_size, BV, D, D, BV, BV, false, qg_in, buf.s_packed, buf.tmp_f32 + mb_size * BV);
-      o_f32 = buf.tmp_f32 + mb_size * BV;
-    }
-  } else {
-    at::native::cpublas::brgemm(mb_size, BV, D, D, BV, BV, false, w_ptr, buf.s_packed, buf.tmp_f32);
-  }
-
-  // step 2.c + 4.a prep: fuse v2' = u_slice - v' directly into VNNI2 buf.v_packed
+  // step 3: fuse v2' = u_slice - v' directly into VNNI2 buf.v_packed
   update_value_pack_vnni2_kernel<scalar_t, BV>::apply(buf.v_packed, u_slice, buf.tmp_f32, mb_size, padded_mb_size, D);
 
-  if constexpr (!IS_KDA) {
-    // step 3: attn_inter = qg @ s_packed
-    apply_beta_kernel<scalar_t, CHUNK_SIZE, D, false, true>::apply(
-        buf.qg_exp, q_ptr, nullptr, g_ptr, mb_size, D, D, /*b_stride*/ 0);
-    at::native::cpublas::brgemm(mb_size, BV, D, D, BV, BV, false, buf.qg_exp, buf.s_packed, buf.tmp_f32);
-  }
-
-  // step 4.a: attn_inter += Aqk @ v2'
-  at::native::cpublas::brgemm(mb_size, BV, padded_mb_size, CHUNK_SIZE, BV, BV, true, Aqk_ptr, buf.v_packed, o_f32);
-
-  // step 4.b: write attn_inter -> out_slice
+  // step 4: attn_inter += Aqk @ v2' and write -> out_slice
+  at::native::cpublas::brgemm(mb_size, BV, padded_mb_size, CHUNK_SIZE, BV, BV, true, Aqk_in, buf.v_packed, o_f32);
   update_kernel<scalar_t, BV>::apply(out_slice, o_f32, mb_size, BV, o_strideT);
 
   // step 5: s_slice += kg_T @ v2'
-  const scalar_t* __restrict__ kg_ptr = kg_T_in;
-  if constexpr (!IS_KDA) {
-    update_key_kernel<scalar_t, CHUNK_SIZE, D>::apply(buf.tmp, k_ptr, g_ptr, mb_size, D);
-    kg_ptr = buf.tmp;
-  }
-  at::native::cpublas::brgemm(D, BV, padded_mb_size, CHUNK_SIZE, BV, s_ld, true, kg_ptr, buf.v_packed, s_slice);
+  at::native::cpublas::brgemm(D, BV, padded_mb_size, CHUNK_SIZE, BV, s_ld, true, kg_T_in, buf.v_packed, s_slice);
 }
 
 // Unified wave inter-chunk kernel for GDN (IS_KDA = false) and KDA (IS_KDA = true).
@@ -1047,14 +1047,9 @@ void chunk_fwd_inter_wave_kernel_impl(
     float* __restrict__ state,
     int64_t state_slot_stride,
     const int32_t* __restrict__ indices,
-    const scalar_t* __restrict__ q,
-    const scalar_t* __restrict__ k,
-    const scalar_t* __restrict__ w,
+    const scalar_t* __restrict__ wqg,
     const scalar_t* __restrict__ u,
-    const float* __restrict__ g,
-    const float* __restrict__ d,
     const scalar_t* __restrict__ Aqk_in,
-    const scalar_t* __restrict__ qg_in,
     const scalar_t* __restrict__ kg_T_in,
     const float* __restrict__ g_last_exp_in,
     const int32_t* __restrict__ cu_seqlens,
@@ -1064,14 +1059,12 @@ void chunk_fwd_inter_wave_kernel_impl(
     float* __restrict__ track_state,
     int64_t track_slot_stride,
     const int32_t* __restrict__ track_chunk_idx,
-    int64_t H,
     int64_t Hv,
     int64_t num_seqs,
     int64_t o_strideT,
     int64_t o_strideH) {
   static_assert(D % BV == 0);
   constexpr int64_t NV = D / BV;
-  const int64_t HG = Hv / H;
 
   at::parallel_for(0, num_seqs * Hv * NV, 0, [&](int64_t begin, int64_t end) {
     int64_t bs{0}, hv{0}, iv{0};
@@ -1081,7 +1074,6 @@ void chunk_fwd_inter_wave_kernel_impl(
     buf.zero_init();
 
     for (int64_t i = begin; i < end; ++i) {
-      const int64_t h = hv / HG;
       const int64_t v_start = iv * BV;
       const int32_t batch_offset = cu_seqlens[bs];
       const int32_t seqlen = cu_seqlens[bs + 1] - cu_seqlens[bs];
@@ -1117,28 +1109,16 @@ void chunk_fwd_inter_wave_kernel_impl(
           const int64_t mb_size = std::min(seqlen - mb_start, int64_t(CHUNK_SIZE));
           const int64_t padded_mb_size = div_up((int)mb_size, TILE_K) * TILE_K;
           const int64_t chunk_id = nt * Hv + hv;
-          const int64_t qk_chunk_id = nt * H + h;
-
-          const scalar_t* __restrict__ q_ptr = IS_KDA ? nullptr : (q + qk_chunk_id * (CHUNK_SIZE * D));
-          const scalar_t* __restrict__ k_ptr = IS_KDA ? nullptr : (k + qk_chunk_id * (CHUNK_SIZE * D));
-          const float* __restrict__ g_ptr = IS_KDA ? nullptr : (g + nt * (Hv * CHUNK_SIZE) + hv * CHUNK_SIZE);
-          const float* __restrict__ d_ptr =
-              IS_KDA ? nullptr : (d + nt * (Hv * CHUNK_SIZE * CHUNK_SIZE) + hv * (CHUNK_SIZE * CHUNK_SIZE));
 
           chunk_inter_single_chunk<scalar_t, D, BV, CHUNK_SIZE, IS_KDA>(
               out + (batch_offset + mb_start) * o_strideT + hv * o_strideH + v_start,
               s_slice,
               s_ld,
-              w + chunk_id * (CHUNK_SIZE * D),
+              wqg + chunk_id * (2 * CHUNK_SIZE * D),
               u + chunk_id * (CHUNK_SIZE * D) + v_start,
-              IS_KDA ? (Aqk_in + chunk_id * (CHUNK_SIZE * CHUNK_SIZE)) : nullptr,
-              IS_KDA ? (qg_in + chunk_id * (CHUNK_SIZE * D)) : nullptr,
-              IS_KDA ? (kg_T_in + chunk_id * (D * CHUNK_SIZE)) : nullptr,
-              IS_KDA ? (g_last_exp_in + chunk_id * D) : nullptr,
-              q_ptr,
-              k_ptr,
-              g_ptr,
-              d_ptr,
+              Aqk_in + chunk_id * (CHUNK_SIZE * CHUNK_SIZE),
+              kg_T_in + chunk_id * (D * CHUNK_SIZE),
+              IS_KDA ? (g_last_exp_in + chunk_id * D) : (g_last_exp_in + chunk_id),
               mb_size,
               padded_mb_size,
               o_strideT,
@@ -1158,14 +1138,9 @@ void dispatch_chunk_fwd_inter_wave(
     float* __restrict__ state,
     int64_t state_slot_stride,
     const int32_t* __restrict__ indices,
-    const scalar_t* __restrict__ q,
-    const scalar_t* __restrict__ k,
-    const scalar_t* __restrict__ w,
+    const scalar_t* __restrict__ wqg,
     const scalar_t* __restrict__ u,
-    const float* __restrict__ g,
-    const float* __restrict__ d,
     const scalar_t* __restrict__ Aqk_in,
-    const scalar_t* __restrict__ qg_in,
     const scalar_t* __restrict__ kg_T_in,
     const float* __restrict__ g_last_exp_in,
     const int32_t* __restrict__ cu_seqlens,
@@ -1175,7 +1150,6 @@ void dispatch_chunk_fwd_inter_wave(
     float* __restrict__ track_state,
     int64_t track_slot_stride,
     const int32_t* __restrict__ track_chunk_idx,
-    int64_t H,
     int64_t Hv,
     int64_t num_seqs,
     int64_t o_strideT,
@@ -1189,14 +1163,9 @@ void dispatch_chunk_fwd_inter_wave(
         state,
         state_slot_stride,
         indices,
-        q,
-        k,
-        w,
+        wqg,
         u,
-        g,
-        d,
         Aqk_in,
-        qg_in,
         kg_T_in,
         g_last_exp_in,
         cu_seqlens,
@@ -1206,7 +1175,6 @@ void dispatch_chunk_fwd_inter_wave(
         track_state,
         track_slot_stride,
         track_chunk_idx,
-        H,
         Hv,
         num_seqs,
         o_strideT,
@@ -1703,7 +1671,9 @@ struct kda_intra_buf {
   alignas(64) scalar_t attn2[CHUNK_SIZE * CHUNK_SIZE];
   alignas(64) scalar_t B_tmp[CHUNK_SIZE * D];
   alignas(64) scalar_t B_packed[CHUNK_SIZE * D];
-  // Step 3 (off-diag/diag BRGEMM) and Steps 6-8 (exp_g, w/u GEMM) have disjoint lifetimes
+  // Per-sub-chunk exp(g[r] - g[s_i]) saved in Step 3 and reused in Steps 6 & 8
+  alignas(64) float d_sub[CHUNK_SIZE * D];
+  // Step 3 (off-diag/diag BRGEMM) and Steps 6-7 (w/u GEMM) have disjoint lifetimes
   union {
     struct {
       alignas(64) float B_f32[CHUNK_SIZE * D];
@@ -1711,7 +1681,6 @@ struct kda_intra_buf {
       alignas(64) float C_blk[2 * BC * CHUNK_SIZE];
     } s3;
     struct {
-      alignas(64) float exp_g[CHUNK_SIZE * D];
       alignas(64) float tmp_f32[CHUNK_SIZE * D];
     } s6;
   } u;
@@ -1916,8 +1885,11 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
     //     reusing B_diag values from iteration ci-1 when fast_diag held
     //   - For ci >= 1 with fast_diag, diagonal and off-diagonal share one fused BRGEMM (4 BRGEMMs total vs 7)
     constexpr float kMaxDiagSpan = 76.0f;
+    constexpr int NUM_SUB_MAX = CHUNK_SIZE / BC;
     const int64_t num_sub = div_up((int)mb_size, BC);
     bool prev_fast_diag = false;
+    bool sub_has_d[NUM_SUB_MAX] = {false};
+    bool sub_fast_diag[NUM_SUB_MAX] = {false};
 
     // 3.a Diagonal block c = 0
     {
@@ -1931,6 +1903,8 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
       });
       if (_mm512_reduce_max_ps(vmax) <= kMaxDiagSpan) {
         prev_fast_diag = true;
+        sub_has_d[0] = true;
+        sub_fast_diag[0] = true;
         for (int64_t r = 0; r < L_0; ++r) {
           const scalar_t* __restrict__ q_r = sc.q_chunk + r * D;
           const scalar_t* __restrict__ k_r = sc.k_chunk + r * D;
@@ -1939,12 +1913,15 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
           scalar_t* __restrict__ ka_dst = sc.u.s3.A_blk + (L_0 + r) * D;
           scalar_t* __restrict__ kb_dst = sc.B_tmp + r * D;
           float* __restrict__ bf = sc.u.s3.B_f32 + r * D;
+          float* __restrict__ ds = sc.d_sub + r * D;
 
           Unroll<COLS32>{}([&](auto col) {
             __m512 ep0 =
                 _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32), _mm512_loadu_ps(g_first + col * 32)));
             __m512 ep1 = _mm512_fexp_u20_ps(
                 _mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32 + 16), _mm512_loadu_ps(g_first + col * 32 + 16)));
+            _mm512_storeu_ps(ds + col * 32, ep0);
+            _mm512_storeu_ps(ds + col * 32 + 16, ep1);
             __m512 en0 = _mm512_rcp14_ps(ep0);
             __m512 en1 = _mm512_rcp14_ps(ep1);
 
@@ -1990,6 +1967,8 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
       });
       const bool fast_diag = _mm512_reduce_max_ps(vmax) <= kMaxDiagSpan;
       const bool need_save_bf = fast_diag && (ci + 1 < num_sub);
+      sub_has_d[ci] = true;
+      sub_fast_diag[ci] = fast_diag;
 
       // Update prior sub-chunks via recurrence before overwriting B_f32[s_i..s_i+L_i-1]
       const int64_t prev_end = (ci - 1) * BC;
@@ -2046,12 +2025,15 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
         scalar_t* __restrict__ ka_dst = sc.u.s3.A_blk + (L_i + r) * D;
         scalar_t* __restrict__ kb_dst = sc.B_tmp + (s_i + r) * D;
         float* __restrict__ bf = sc.u.s3.B_f32 + (s_i + r) * D;
+        float* __restrict__ ds = sc.d_sub + (s_i + r) * D;
 
         Unroll<COLS32>{}([&](auto col) {
           __m512 d0 =
               _mm512_fexp_u20_ps(_mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32), _mm512_loadu_ps(g_ref + col * 32)));
           __m512 d1 = _mm512_fexp_u20_ps(
               _mm512_sub_ps(_mm512_loadu_ps(g_r + col * 32 + 16), _mm512_loadu_ps(g_ref + col * 32 + 16)));
+          _mm512_storeu_ps(ds + col * 32, d0);
+          _mm512_storeu_ps(ds + col * 32 + 16, d1);
           __m512i q16 = _mm512_loadu_si512(q_r + col * 32);
           __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), d0);
           __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), d1);
@@ -2130,72 +2112,100 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
       solve_tril_fp32_kernel<scalar_t, CHUNK_SIZE>::apply(sc.attn2, sc.Akk_f32, mb_size);
     }
 
-    // Check if min(g_last) >= -76 so Step 8 can reuse exp(G) from Step 6 via gl_out * rcp(exp_g)
+    // Emit gl_out = exp(g_last) for inter-chunk state decay
     const float* __restrict__ g_last = sc.g_chunk + (mb_size - 1) * D;
-    __m512 vmin_gl = _mm512_setzero_ps();
-    Unroll<COLS16>{}([&](auto col) {
-      __m512 vgl = _mm512_loadu_ps(g_last + col * 16);
-      vmin_gl = _mm512_min_ps(vmin_gl, vgl);
-      _mm512_storeu_ps(gl_out + col * 16, _mm512_fexp_u20_ps(vgl));
-    });
-    const bool reuse_exp_g = _mm512_reduce_min_ps(vmin_gl) >= -76.0f;
+    Unroll<COLS16>{}(
+        [&](auto col) { _mm512_storeu_ps(gl_out + col * 16, _mm512_fexp_u20_ps(_mm512_loadu_ps(g_last + col * 16))); });
 
     // Step 6: Compute qg = q * exp(G) and k_beta_g = k * beta * exp(G) directly into VNNI2 sc.B_packed, then w = A @
-    // k_beta_g
+    // k_beta_g. Reuses d_sub[r] = exp(G[r] - G[s_i]) from Step 3: exp(G[r]) = exp(G[s_i]) * d_sub[r].
     {
       const __m512i vzero = _mm512_setzero_si512();
-      for (int64_t kb = 0; kb < padded_mb_size / 2; ++kb) {
-        const int64_t r0 = kb * 2;
-        const int64_t r1 = r0 + 1;
-        const bool valid0 = r0 < mb_size;
-        const bool valid1 = r1 < mb_size;
-        const __m512 vb0 = valid0 ? _mm512_set1_ps(sc.beta_chunk[r0]) : _mm512_setzero_ps();
-        const __m512 vb1 = valid1 ? _mm512_set1_ps(sc.beta_chunk[r1]) : _mm512_setzero_ps();
-        scalar_t* __restrict__ b_dst = sc.B_packed + kb * D * 2;
+      const int64_t num_sub_pad = padded_mb_size / BC;
+      for (int64_t ci = 0; ci < num_sub_pad; ++ci) {
+        const int64_t s_i = ci * BC;
+        const bool has_d = (s_i < mb_size) && sub_has_d[ci];
+        __m512 base_exp[COLS16];
+        bool all_zero = (s_i >= mb_size);
+        if (has_d) {
+          const float* __restrict__ g_ref = sc.g_chunk + s_i * D;
+          __m512 vmax_g = _mm512_set1_ps(-1e30f);
+          Unroll<COLS16>{}([&](auto c) {
+            __m512 vg = _mm512_loadu_ps(g_ref + c * 16);
+            vmax_g = _mm512_max_ps(vmax_g, vg);
+            base_exp[c] = _mm512_fexp_u20_ps(vg);
+          });
+          all_zero = (_mm512_reduce_max_ps(vmax_g) < -88.0f);
+        }
 
-        Unroll<COLS32>{}([&](auto col) {
-          __m512i kb_s0 = vzero;
-          __m512i kb_s1 = vzero;
-          if (valid0) {
-            const float* __restrict__ g_r = sc.g_chunk + r0 * D + col * 32;
-            __m512 eg0 = _mm512_fexp_u20_ps(_mm512_loadu_ps(g_r));
-            __m512 eg1 = _mm512_fexp_u20_ps(_mm512_loadu_ps(g_r + 16));
-            if (reuse_exp_g) {
-              _mm512_storeu_ps(sc.u.s6.exp_g + r0 * D + col * 32, eg0);
-              _mm512_storeu_ps(sc.u.s6.exp_g + r0 * D + col * 32 + 16, eg1);
-            }
-            __m512i q16 = _mm512_loadu_si512(sc.q_chunk + r0 * D + col * 32);
-            __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), eg0);
-            __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), eg1);
-            _mm512_storeu_si512(qg_out + r0 * D + col * 32, (__m512i)_mm512_cvtne2ps_pbh(q1, q0));
-
-            __m512i k16 = _mm512_loadu_si512(sc.k_chunk + r0 * D + col * 32);
-            __m512 k0 = _mm512_mul_ps(_mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0)), vb0), eg0);
-            __m512 k1 = _mm512_mul_ps(_mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1)), vb0), eg1);
-            kb_s0 = (__m512i)_mm512_cvtne2ps_pbh(k1, k0);
+        if (all_zero) {
+          for (int64_t kb = s_i / 2; kb < (s_i + BC) / 2; ++kb) {
+            const int64_t r0 = kb * 2;
+            const int64_t r1 = r0 + 1;
+            scalar_t* __restrict__ b_dst = sc.B_packed + kb * D * 2;
+            Unroll<COLS32>{}([&](auto col) {
+              if (r0 < mb_size) {
+                _mm512_storeu_si512(qg_out + r0 * D + col * 32, vzero);
+              }
+              if (r1 < mb_size) {
+                _mm512_storeu_si512(qg_out + r1 * D + col * 32, vzero);
+              }
+              _mm512_storeu_si512(b_dst + col * 64, vzero);
+              _mm512_storeu_si512(b_dst + col * 64 + 32, vzero);
+            });
           }
-          if (valid1) {
-            const float* __restrict__ g_r = sc.g_chunk + r1 * D + col * 32;
-            __m512 eg0 = _mm512_fexp_u20_ps(_mm512_loadu_ps(g_r));
-            __m512 eg1 = _mm512_fexp_u20_ps(_mm512_loadu_ps(g_r + 16));
-            if (reuse_exp_g) {
-              _mm512_storeu_ps(sc.u.s6.exp_g + r1 * D + col * 32, eg0);
-              _mm512_storeu_ps(sc.u.s6.exp_g + r1 * D + col * 32 + 16, eg1);
-            }
-            __m512i q16 = _mm512_loadu_si512(sc.q_chunk + r1 * D + col * 32);
-            __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), eg0);
-            __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), eg1);
-            _mm512_storeu_si512(qg_out + r1 * D + col * 32, (__m512i)_mm512_cvtne2ps_pbh(q1, q0));
+          continue;
+        }
 
-            __m512i k16 = _mm512_loadu_si512(sc.k_chunk + r1 * D + col * 32);
-            __m512 k0 = _mm512_mul_ps(_mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0)), vb1), eg0);
-            __m512 k1 = _mm512_mul_ps(_mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1)), vb1), eg1);
-            kb_s1 = (__m512i)_mm512_cvtne2ps_pbh(k1, k0);
-          }
-          auto [d0, d1] = transpose_2x32_16bit(kb_s0, kb_s1);
-          _mm512_storeu_si512(b_dst + col * 64, d0);
-          _mm512_storeu_si512(b_dst + col * 64 + 32, d1);
-        });
+        for (int64_t kb = s_i / 2; kb < (s_i + BC) / 2; ++kb) {
+          const int64_t r0 = kb * 2;
+          const int64_t r1 = r0 + 1;
+          const bool valid0 = r0 < mb_size;
+          const bool valid1 = r1 < mb_size;
+          const __m512 vb0 = valid0 ? _mm512_set1_ps(sc.beta_chunk[r0]) : _mm512_setzero_ps();
+          const __m512 vb1 = valid1 ? _mm512_set1_ps(sc.beta_chunk[r1]) : _mm512_setzero_ps();
+          scalar_t* __restrict__ b_dst = sc.B_packed + kb * D * 2;
+
+          Unroll<COLS32>{}([&](auto col) {
+            __m512i kb_s0 = vzero;
+            __m512i kb_s1 = vzero;
+            if (valid0) {
+              __m512 eg0 = has_d ? _mm512_mul_ps(base_exp[col * 2], _mm512_loadu_ps(sc.d_sub + r0 * D + col * 32))
+                                 : _mm512_fexp_u20_ps(_mm512_loadu_ps(sc.g_chunk + r0 * D + col * 32));
+              __m512 eg1 =
+                  has_d ? _mm512_mul_ps(base_exp[col * 2 + 1], _mm512_loadu_ps(sc.d_sub + r0 * D + col * 32 + 16))
+                        : _mm512_fexp_u20_ps(_mm512_loadu_ps(sc.g_chunk + r0 * D + col * 32 + 16));
+              __m512i q16 = _mm512_loadu_si512(sc.q_chunk + r0 * D + col * 32);
+              __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), eg0);
+              __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), eg1);
+              _mm512_storeu_si512(qg_out + r0 * D + col * 32, (__m512i)_mm512_cvtne2ps_pbh(q1, q0));
+
+              __m512i k16 = _mm512_loadu_si512(sc.k_chunk + r0 * D + col * 32);
+              __m512 k0 = _mm512_mul_ps(_mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0)), vb0), eg0);
+              __m512 k1 = _mm512_mul_ps(_mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1)), vb0), eg1);
+              kb_s0 = (__m512i)_mm512_cvtne2ps_pbh(k1, k0);
+            }
+            if (valid1) {
+              __m512 eg0 = has_d ? _mm512_mul_ps(base_exp[col * 2], _mm512_loadu_ps(sc.d_sub + r1 * D + col * 32))
+                                 : _mm512_fexp_u20_ps(_mm512_loadu_ps(sc.g_chunk + r1 * D + col * 32));
+              __m512 eg1 =
+                  has_d ? _mm512_mul_ps(base_exp[col * 2 + 1], _mm512_loadu_ps(sc.d_sub + r1 * D + col * 32 + 16))
+                        : _mm512_fexp_u20_ps(_mm512_loadu_ps(sc.g_chunk + r1 * D + col * 32 + 16));
+              __m512i q16 = _mm512_loadu_si512(sc.q_chunk + r1 * D + col * 32);
+              __m512 q0 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 0)), eg0);
+              __m512 q1 = _mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(q16, 1)), eg1);
+              _mm512_storeu_si512(qg_out + r1 * D + col * 32, (__m512i)_mm512_cvtne2ps_pbh(q1, q0));
+
+              __m512i k16 = _mm512_loadu_si512(sc.k_chunk + r1 * D + col * 32);
+              __m512 k0 = _mm512_mul_ps(_mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 0)), vb1), eg0);
+              __m512 k1 = _mm512_mul_ps(_mm512_mul_ps(CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(k16, 1)), vb1), eg1);
+              kb_s1 = (__m512i)_mm512_cvtne2ps_pbh(k1, k0);
+            }
+            auto [d0, d1] = transpose_2x32_16bit(kb_s0, kb_s1);
+            _mm512_storeu_si512(b_dst + col * 64, d0);
+            _mm512_storeu_si512(b_dst + col * 64 + 32, d1);
+          });
+        }
       }
     }
     at::native::cpublas::brgemm(
@@ -2243,23 +2253,54 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
         mb_size, D, padded_mb_size, CHUNK_SIZE, D, D, false, sc.attn2, sc.B_packed, sc.u.s6.tmp_f32);
     update_kernel<scalar_t, D>::apply(u_out, sc.u.s6.tmp_f32, mb_size, D, D);
 
-    // Step 8: Emit kg_T = (k * exp(G_last - G))^T [D, CHUNK_SIZE] (reusing gl_out * rcp14(exp_g) when safe)
+    // Step 8: Emit kg_T = (k * exp(G_last - G))^T [D, CHUNK_SIZE]
+    // Reuses d_sub[r] = exp(G[r] - G[s_i]) from Step 3: exp(G_last - G[r]) = exp(G_last - G[s_i]) / d_sub[r].
     const int MB_pad = padded_mb_size / 16;
     __m256i va[16];
+    const __m256i vzero256 = _mm256_setzero_si256();
     for (int mb = 0; mb < MB_pad; ++mb) {
+      const int64_t s_i = mb * 16;
+      if (s_i >= mb_size) {
+        for (int kb = 0; kb < COLS16; ++kb) {
+          scalar_t* __restrict__ kg_dst = kg_out + kb * 16 * CHUNK_SIZE + s_i;
+          Unroll<16>{}(
+              [&](auto k_i) { _mm256_storeu_si256(reinterpret_cast<__m256i*>(kg_dst + k_i * CHUNK_SIZE), vzero256); });
+        }
+        continue;
+      }
+      const int64_t end_r = std::min<int64_t>(s_i + 15, mb_size - 1);
+      __m512 vmax_end = _mm512_set1_ps(-1e30f);
+      __m512 vmin_start = _mm512_setzero_ps();
+      Unroll<COLS16>{}([&](auto kb) {
+        __m512 vgl = _mm512_loadu_ps(g_last + kb * 16);
+        vmax_end = _mm512_max_ps(vmax_end, _mm512_sub_ps(vgl, _mm512_loadu_ps(sc.g_chunk + end_r * D + kb * 16)));
+        vmin_start = _mm512_min_ps(vmin_start, _mm512_sub_ps(vgl, _mm512_loadu_ps(sc.g_chunk + s_i * D + kb * 16)));
+      });
+      if (_mm512_reduce_max_ps(vmax_end) < -88.0f) {
+        for (int kb = 0; kb < COLS16; ++kb) {
+          scalar_t* __restrict__ kg_dst = kg_out + kb * 16 * CHUNK_SIZE + s_i;
+          Unroll<16>{}(
+              [&](auto k_i) { _mm256_storeu_si256(reinterpret_cast<__m256i*>(kg_dst + k_i * CHUNK_SIZE), vzero256); });
+        }
+        continue;
+      }
+      const bool reuse_d = sub_fast_diag[mb] && (_mm512_reduce_min_ps(vmin_start) >= -kMaxDiagSpan);
       for (int kb = 0; kb < COLS16; ++kb) {
-        const __m512 vgl = _mm512_loadu_ps(reuse_exp_g ? (gl_out + kb * 16) : (g_last + kb * 16));
-        scalar_t* __restrict__ kg_dst = kg_out + kb * 16 * CHUNK_SIZE + mb * 16;
+        const __m512 vgl = _mm512_loadu_ps(g_last + kb * 16);
+        const __m512 vbase =
+            reuse_d ? _mm512_fexp_u20_ps(_mm512_sub_ps(vgl, _mm512_loadu_ps(sc.g_chunk + s_i * D + kb * 16)))
+                    : _mm512_setzero_ps();
+        scalar_t* __restrict__ kg_dst = kg_out + kb * 16 * CHUNK_SIZE + s_i;
         Unroll<16>{}([&](auto m) {
-          const int r = mb * 16 + m;
+          const int r = s_i + m;
           if (r < mb_size) {
             __m256i k16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sc.k_chunk + r * D + kb * 16));
-            __m512 dec = reuse_exp_g
-                             ? _mm512_mul_ps(vgl, _mm512_rcp14_ps(_mm512_loadu_ps(sc.u.s6.exp_g + r * D + kb * 16)))
+            __m512 dec = reuse_d
+                             ? _mm512_mul_ps(vbase, _mm512_rcp14_ps(_mm512_loadu_ps(sc.d_sub + r * D + kb * 16)))
                              : _mm512_fexp_u20_ps(_mm512_sub_ps(vgl, _mm512_loadu_ps(sc.g_chunk + r * D + kb * 16)));
             va[m] = (__m256i)_mm512_cvtneps_pbh(_mm512_mul_ps(CVT_BF16_TO_FP32(k16), dec));
           } else {
-            va[m] = _mm256_setzero_si256();
+            va[m] = vzero256;
           }
         });
         transpose_16x16_16bit(va);
@@ -2273,10 +2314,9 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
 
 template <typename scalar_t, typename g_t, int D, int CHUNK_SIZE>
 void chunk_kda_fwd_intra_kernel_impl(
-    scalar_t* __restrict__ w,
+    scalar_t* __restrict__ wqg,
     scalar_t* __restrict__ u,
     scalar_t* __restrict__ Aqk,
-    scalar_t* __restrict__ qg,
     scalar_t* __restrict__ kg_T,
     float* __restrict__ g_last_exp,
     const kda_params<scalar_t, g_t>& p,
@@ -2299,12 +2339,14 @@ void chunk_kda_fwd_intra_kernel_impl(
       const int64_t mb_size = std::min(seqlen - mb_start, int64_t(CHUNK_SIZE));
       const int64_t padded_mb_size = div_up((int)mb_size, TILE_K) * TILE_K;
       const int64_t chunk_id = nt * p.Hv + hv;
+      scalar_t* __restrict__ w_ptr = wqg + chunk_id * (2 * CHUNK_SIZE * D);
+      scalar_t* __restrict__ qg_ptr = w_ptr + mb_size * D;
 
       kda_intra_single_chunk_kernel<scalar_t, g_t, D, CHUNK_SIZE>::apply(
-          w + chunk_id * (CHUNK_SIZE * D),
+          w_ptr,
           u + chunk_id * (CHUNK_SIZE * D),
           Aqk + chunk_id * (CHUNK_SIZE * CHUNK_SIZE),
-          qg + chunk_id * (CHUNK_SIZE * D),
+          qg_ptr,
           kg_T + chunk_id * (D * CHUNK_SIZE),
           g_last_exp + chunk_id * D,
           p,
@@ -2399,16 +2441,11 @@ void chunk_kda_fwd_fused_kernel_impl(
             out + (batch_offset + mb_start) * o_strideT + hv * o_strideH,
             s_ptr,
             D,
-            w_buf,
+            wqg_buf,
             u_buf,
             Aqk_buf,
-            qg_buf,
             kg_T_buf,
             gl_buf,
-            nullptr,
-            nullptr,
-            nullptr,
-            nullptr,
             mb_size,
             padded_mb_size,
             o_strideT,
@@ -2481,11 +2518,11 @@ int64_t prepare_wave_chunk_indices(
 
 #define LAUNCH_CHUNK_GATED_DELTA_RULE_FWD_WAVE(HD)                        \
   chunk_gated_delta_rule_fwd_intra_kernel_impl<scalar_t, HD, CHUNK_SIZE>( \
-      q_wave.data_ptr<scalar_t>(),                                        \
-      k_wave.data_ptr<scalar_t>(),                                        \
-      w.data_ptr<scalar_t>(),                                             \
+      wqg.data_ptr<scalar_t>(),                                           \
       u.data_ptr<scalar_t>(),                                             \
-      decay_mask.data_ptr<float>(),                                       \
+      Aqk.data_ptr<scalar_t>(),                                           \
+      kg_T.data_ptr<scalar_t>(),                                          \
+      g_last_exp.data_ptr<float>(),                                       \
       query.data_ptr<scalar_t>(),                                         \
       key.data_ptr<scalar_t>(),                                           \
       value.data_ptr<scalar_t>(),                                         \
@@ -2509,16 +2546,11 @@ int64_t prepare_wave_chunk_indices(
       initial_state.data_ptr<float>(),                                    \
       initial_state.stride(0),                                            \
       initial_state_indices.data_ptr<int32_t>(),                          \
-      q_wave.data_ptr<scalar_t>(),                                        \
-      k_wave.data_ptr<scalar_t>(),                                        \
-      w.data_ptr<scalar_t>(),                                             \
+      wqg.data_ptr<scalar_t>(),                                           \
       u.data_ptr<scalar_t>(),                                             \
-      g_.data_ptr<float>(),                                               \
-      decay_mask.data_ptr<float>(),                                       \
-      nullptr,                                                            \
-      nullptr,                                                            \
-      nullptr,                                                            \
-      nullptr,                                                            \
+      Aqk.data_ptr<scalar_t>(),                                           \
+      kg_T.data_ptr<scalar_t>(),                                          \
+      g_last_exp.data_ptr<float>(),                                       \
       cu_seqlens_ptr,                                                     \
       wave_offsets.data(),                                                \
       w_start,                                                            \
@@ -2526,7 +2558,6 @@ int64_t prepare_wave_chunk_indices(
       nullptr,                                                            \
       0,                                                                  \
       nullptr,                                                            \
-      H,                                                                  \
       Hv,                                                                 \
       num_seqs,                                                           \
       o.stride(1),                                                        \
@@ -2604,12 +2635,12 @@ at::Tensor chunk_gated_delta_rule_cpu(
   std::vector<int32_t> wave_offsets;
   const int64_t first_wave_nt =
       prepare_wave_chunk_indices<CHUNK_SIZE>(cu_seqlens_ptr, num_seqs, 0, wave_chunks, wave_indices, wave_offsets);
-  at::Tensor q_wave = at::empty({first_wave_nt, H, CHUNK_SIZE, D}, query.options());
-  at::Tensor k_wave = at::empty({first_wave_nt, H, CHUNK_SIZE, D}, key.options());
   at::Tensor g_ = at::empty({first_wave_nt, Hv, CHUNK_SIZE}, g.options());
-  at::Tensor w = at::empty({first_wave_nt, Hv, CHUNK_SIZE, D}, query.options());
+  at::Tensor wqg = at::empty({first_wave_nt, Hv, 2 * CHUNK_SIZE, D}, query.options());
   at::Tensor u = at::empty({first_wave_nt, Hv, CHUNK_SIZE, Dv}, query.options());
-  at::Tensor decay_mask = at::empty({first_wave_nt, Hv, CHUNK_SIZE, CHUNK_SIZE}, g.options());
+  at::Tensor Aqk = at::empty({first_wave_nt, Hv, CHUNK_SIZE, CHUNK_SIZE}, query.options());
+  at::Tensor kg_T = at::empty({first_wave_nt, Hv, D, CHUNK_SIZE}, query.options());
+  at::Tensor g_last_exp = at::empty({first_wave_nt, Hv}, g.options());
 
   for (int32_t w_start = 0; w_start < max_chunks; w_start += wave_chunks) {
     const int64_t wave_nt = (w_start == 0)
@@ -2657,10 +2688,9 @@ at::Tensor chunk_gated_delta_rule_cpu(
 #define LAUNCH_CHUNK_KDA_FWD_WAVE_KERNEL(HD)                          \
   MAKE_KDA_PARAMS();                                                  \
   chunk_kda_fwd_intra_kernel_impl<scalar_t, param_t, HD, CHUNK_SIZE>( \
-      w.data_ptr<scalar_t>(),                                         \
+      wqg.data_ptr<scalar_t>(),                                       \
       u.data_ptr<scalar_t>(),                                         \
       Aqk.data_ptr<scalar_t>(),                                       \
-      qg.data_ptr<scalar_t>(),                                        \
       kg_T.data_ptr<scalar_t>(),                                      \
       g_last_exp.data_ptr<float>(),                                   \
       p,                                                              \
@@ -2671,14 +2701,9 @@ at::Tensor chunk_gated_delta_rule_cpu(
       initial_state.data_ptr<float>(),                                \
       initial_state.stride(0),                                        \
       initial_state_indices.data_ptr<int32_t>(),                      \
-      nullptr,                                                        \
-      nullptr,                                                        \
-      w.data_ptr<scalar_t>(),                                         \
+      wqg.data_ptr<scalar_t>(),                                       \
       u.data_ptr<scalar_t>(),                                         \
-      nullptr,                                                        \
-      nullptr,                                                        \
       Aqk.data_ptr<scalar_t>(),                                       \
-      qg.data_ptr<scalar_t>(),                                        \
       kg_T.data_ptr<scalar_t>(),                                      \
       g_last_exp.data_ptr<float>(),                                   \
       cu_seqlens_ptr,                                                 \
@@ -2688,7 +2713,6 @@ at::Tensor chunk_gated_delta_rule_cpu(
       track_state_ptr,                                                \
       track_slot_stride,                                              \
       track_chunk_idx_ptr,                                            \
-      H,                                                              \
       Hv,                                                             \
       num_seqs,                                                       \
       o.stride(1),                                                    \
@@ -2840,16 +2864,21 @@ at::Tensor chunk_kda_cpu(
     CPU_DISPATCH_REDUCED_FLOATING_TYPES_EXT(
         query.scalar_type(), g.scalar_type(), [&] { DISPATCH_HEAD_DIM(D, LAUNCH_CHUNK_KDA_FWD_FUSED_KERNEL); });
   } else {
-    const int32_t wave_chunks =
-        std::max<int32_t>(4, std::min<int32_t>(32, static_cast<int32_t>(320 / std::max<int64_t>(1, Hv))));
+    const int64_t h_step = num_threads / std::gcd(num_threads, Hv);
+    const int32_t target_chunks =
+        std::max<int32_t>(4, std::min<int32_t>(32, static_cast<int32_t>(512 / std::max<int64_t>(1, Hv))));
+    int32_t wave_chunks = target_chunks;
+    if (h_step <= 32) {
+      wave_chunks =
+          std::min<int32_t>(static_cast<int32_t>(div_up<int64_t>(target_chunks, h_step) * h_step), max_chunks);
+    }
     std::vector<int32_t> wave_indices;
     std::vector<int32_t> wave_offsets;
     const int64_t first_wave_nt =
         prepare_wave_chunk_indices<CHUNK_SIZE>(cu_seqlens_ptr, num_seqs, 0, wave_chunks, wave_indices, wave_offsets);
-    at::Tensor w = at::empty({first_wave_nt, Hv, CHUNK_SIZE, D}, query.options());
+    at::Tensor wqg = at::empty({first_wave_nt, Hv, 2 * CHUNK_SIZE, D}, query.options());
     at::Tensor u = at::empty({first_wave_nt, Hv, CHUNK_SIZE, Dv}, query.options());
     at::Tensor Aqk = at::empty({first_wave_nt, Hv, CHUNK_SIZE, CHUNK_SIZE}, query.options());
-    at::Tensor qg = at::empty({first_wave_nt, Hv, CHUNK_SIZE, D}, query.options());
     at::Tensor kg_T = at::empty({first_wave_nt, Hv, D, CHUNK_SIZE}, query.options());
     at::Tensor g_last_exp = at::empty({first_wave_nt, Hv, D}, query.options().dtype(at::kFloat));
 
