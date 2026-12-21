@@ -2463,6 +2463,14 @@ class Envs:
     SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION = EnvBool(False)
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.
     SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET = EnvBool(False)
+    # Per-rank prefill Indexer score budget in MiB for the DeepGEMM and torch
+    # paths; > 0 overrides their defaults (2 GiB / 1 GiB) and
+    # SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET, <= 0 keeps them. Lower it when
+    # long cold prompts ask for a score tile larger than the memory left outside
+    # --mem-fraction-static. DeepGEMM tiles are sized as fp32 logits, so bf16 tiles
+    # use about half; with bf16 logits, picks near the selection floor can differ
+    # across tile sizes.
+    SGLANG_OPT_DSV41_PREFILL_SCORE_BUDGET_MB = EnvInt(0)
     SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE = EnvBool(False)
     SGLANG_FP8_PAGED_MQA_LOGITS_TORCH = EnvBool(False)
     SGLANG_OPT_FLASHMLA_SPARSE_PREFILL = EnvBool(True)
