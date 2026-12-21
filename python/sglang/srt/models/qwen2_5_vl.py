@@ -23,6 +23,7 @@
 # limitations under the License.
 """Inference-only Qwen2-VL model compatible with HuggingFace weights."""
 
+import dataclasses
 import logging
 import re
 from array import array
@@ -67,7 +68,7 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-from sglang.srt.model_loader.auto_loader import WeightsMapper
+from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen2 import Qwen2Model
 from sglang.srt.models.utils import (
@@ -76,6 +77,10 @@ from sglang.srt.models.utils import (
     vision_window_index,
 )
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+from sglang.srt.multimodal.vision_geometry_cache import (
+    BoundedVisionGeometryCache,
+    tensor_version_token,
+)
 from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import (
@@ -89,6 +94,100 @@ _is_cuda = is_cuda()
 _is_cpu = is_cpu()
 
 logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Qwen2_5VisionGeometry:
+    window_index: torch.Tensor
+    reverse_indices: torch.Tensor
+    position_embeddings: Tuple[torch.Tensor, torch.Tensor]
+    cu_seqlens: torch.Tensor
+    cu_window_seqlens: torch.Tensor
+    full_layout: tuple[int, ...]
+    cu_window_layout: tuple[int, ...]
+    max_full_seqlen: int
+    max_window_seqlen: int
+
+
+def _resolve_qwen2_5_vision_geometry(
+    vision: "Qwen2_5_VisionTransformer",
+    grid_thw: torch.Tensor,
+    seq_len: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> _Qwen2_5VisionGeometry:
+    """compute or reuse invariant Qwen2.5-VL grid geometry with byte-bounded LRU caching"""
+    grid_thw_list = grid_thw.tolist()
+    grid_key = tuple((int(t), int(h), int(w)) for t, h, w in grid_thw_list)
+    cache = vision.__dict__.get("_geometry_cache")
+    use_cache = cache is not None and not torch.is_grad_enabled()
+
+    if use_cache:
+        generation_token = tensor_version_token(vision.rotary_pos_emb.inv_freq)
+        cache_key = (grid_key, dtype, device)
+        cached = cache.get(cache_key, generation_token=generation_token)
+        if cached is not None:
+            return cached
+
+    rotary_pos_emb = vision.rot_pos_emb(grid_thw)
+    window_index, cu_window_seqlens_list = vision_window_index(
+        grid_thw, vision.spatial_merge_size, vision.window_size, vision.patch_size
+    )
+    cu_window_layout = tuple(int(v) for v in cu_window_seqlens_list)
+    max_window_seqlen = max(
+        (b - a for a, b in zip(cu_window_layout[:-1], cu_window_layout[1:])),
+        default=0,
+    )
+
+    window_index = window_index.to(device=device, non_blocking=True)
+    reverse_indices = permute_inv(window_index)
+    rotary_pos_emb = rotary_pos_emb.to(device=device, dtype=dtype)
+    rotary_pos_emb = rotary_pos_emb.reshape(
+        seq_len // vision.spatial_merge_unit, vision.spatial_merge_unit, -1
+    )
+    rotary_pos_emb = rotary_pos_emb[window_index, :, :]
+    rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
+    emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
+    position_embeddings = (
+        emb.cos().to(device, dtype),
+        emb.sin().to(device, dtype),
+    )
+
+    # one full-attention segment per temporal step (h * w tokens), matching the
+    # leading [0, 0] boundary layout expected by Qwen2.5-VL graphs and attention
+    full_layout_list = [0, 0]
+    total_tokens = 0
+    max_full_seqlen = 0
+    for temporal, height, width in grid_thw_list:
+        hw = int(height) * int(width)
+        t_int = int(temporal)
+        if t_int > 0 and hw > max_full_seqlen:
+            max_full_seqlen = hw
+        for _ in range(t_int):
+            total_tokens += hw
+            full_layout_list.append(total_tokens)
+    full_layout = tuple(full_layout_list)
+
+    cu_seqlens = torch.tensor(full_layout_list, dtype=torch.int32)
+    cu_window_seqlens = torch.tensor(cu_window_seqlens_list, dtype=torch.int32)
+    if not is_npu():
+        cu_seqlens = cu_seqlens.to(device=device, non_blocking=True)
+        cu_window_seqlens = cu_window_seqlens.to(device=device, non_blocking=True)
+
+    geometry = _Qwen2_5VisionGeometry(
+        window_index=window_index,
+        reverse_indices=reverse_indices,
+        position_embeddings=position_embeddings,
+        cu_seqlens=cu_seqlens,
+        cu_window_seqlens=cu_window_seqlens,
+        full_layout=full_layout,
+        cu_window_layout=cu_window_layout,
+        max_full_seqlen=max_full_seqlen,
+        max_window_seqlen=max_window_seqlen,
+    )
+    if use_cache:
+        cache.put(cache_key, geometry, generation_token=generation_token)
+    return geometry
 
 
 class Qwen2_5_VisionPatchEmbed(nn.Module):
@@ -435,6 +534,13 @@ class Qwen2_5_VisionTransformer(nn.Module):
         self.cuda_graph_runner: Optional[ViTCudaGraphRunner] = None
         if self.enable_cg:
             self.cuda_graph_runner = ViTCudaGraphRunner(self)
+        self._geometry_cache = BoundedVisionGeometryCache()
+
+    def clear_geometry_cache(self) -> None:
+        if self._geometry_cache is not None:
+            self._geometry_cache.clear()
+
+    _refresh_after_direct_weight_update = clear_geometry_cache
 
     @property
     def dtype(self) -> torch.dtype:
@@ -466,63 +572,25 @@ class Qwen2_5_VisionTransformer(nn.Module):
         x = x.to(device=self.device, dtype=self.dtype)
         x = self.patch_embed(x)
 
-        # compute position embedding
-        rotary_pos_emb = self.rot_pos_emb(grid_thw)
-
-        window_index, cu_window_seqlens = vision_window_index(
-            grid_thw, self.spatial_merge_size, self.window_size, self.patch_size
-        )
-        cu_window_seqlens = torch.tensor(
-            cu_window_seqlens,
-            device=x.device,
-            dtype=torch.int32,
-        )
-
-        # Move window_index to the same device as x before using it to index x
-        window_index = window_index.to(device=x.device)
-        reverse_indices = permute_inv(window_index)
-
-        # Ensure rotary_pos_emb is on the same device/dtype as x
-        rotary_pos_emb = rotary_pos_emb.to(device=x.device, dtype=x.dtype)
-
         seq_len, _ = x.size()
+        geometry = _resolve_qwen2_5_vision_geometry(
+            self, grid_thw, seq_len, x.device, x.dtype
+        )
 
         x = x.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)
-        x = x[window_index, :, :]
+        x = x[geometry.window_index, :, :]
         x = x.reshape(seq_len, -1)
-        rotary_pos_emb = rotary_pos_emb.reshape(
-            seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1
-        )
-        rotary_pos_emb = rotary_pos_emb[window_index, :, :]
-        rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
-        emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
-        position_embeddings = (emb.cos(), emb.sin())
-        # After building position_embeddings, make sure both cos and sin are on the same device/dtype as the attention input
-        position_embeddings = (
-            position_embeddings[0].to(x.device, x.dtype),
-            position_embeddings[1].to(x.device, x.dtype),
-        )
-
-        # compute cu_seqlens - move cu_seqlens to GPU and make it int32
-        # one full-attention segment per temporal step (h * w tokens), as in HF
-        cu_seqlens = torch.cat(
-            [
-                torch.tensor([0], device=x.device, dtype=torch.int32),
-                torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
-                .cumsum(dim=0)
-                .to(device=x.device, dtype=torch.int32),
-            ]
-        )
-        cu_seqlens = torch.cat([cu_seqlens.new_zeros(1), cu_seqlens])
-        # cu_seqlens must be on cpu because of npu_flash_attention_unpad operator restriction
-        if is_npu():
-            cu_seqlens = cu_seqlens.to("cpu")
-            cu_window_seqlens = cu_window_seqlens.to("cpu")
 
         # pre-compute attention metadata once for all layers (two variants)
-        full_metadata = prepare_vision_attention_metadata(cu_seqlens, device=x.device)
+        full_metadata = prepare_vision_attention_metadata(
+            geometry.cu_seqlens,
+            device=x.device,
+            max_seqlen=geometry.max_full_seqlen,
+        )
         window_metadata = prepare_vision_attention_metadata(
-            cu_window_seqlens, device=x.device
+            geometry.cu_window_seqlens,
+            device=x.device,
+            max_seqlen=geometry.max_window_seqlen,
         )
 
         # transformers
@@ -532,21 +600,21 @@ class Qwen2_5_VisionTransformer(nn.Module):
             if isinstance(fullatt_indexes, torch.Tensor):
                 fullatt_indexes = fullatt_indexes.tolist()
             if layer_num in fullatt_indexes:
-                cu_seqlens_now = cu_seqlens
+                cu_seqlens_now = geometry.cu_seqlens
                 metadata_now = full_metadata
             else:
-                cu_seqlens_now = cu_window_seqlens
+                cu_seqlens_now = geometry.cu_window_seqlens
                 metadata_now = window_metadata
             x = blk(
                 x,
                 cu_seqlens=cu_seqlens_now,
-                position_embeddings=position_embeddings,
+                position_embeddings=geometry.position_embeddings,
                 forward_metadata=metadata_now,
             )
 
         # adapter
         x = self.merger(x)
-        x = x[reverse_indices, :]
+        x = x[geometry.reverse_indices, :]
 
         return x
 
@@ -559,70 +627,23 @@ class Qwen2_5_VisionTransformer(nn.Module):
         x = x.to(device=self.device, dtype=self.dtype)
         x = self.patch_embed(x)
 
-        # compute position embedding
-        rotary_pos_emb = self.rot_pos_emb(grid_thw)
-
-        window_index, cu_window_seqlens = vision_window_index(
-            grid_thw, self.spatial_merge_size, self.window_size, self.patch_size
-        )
-        cu_window_layout = tuple(cu_window_seqlens)
-        cu_window_seqlens = torch.tensor(
-            cu_window_seqlens,
-            device=x.device,
-            dtype=torch.int32,
-        )
-
-        window_index = window_index.to(device=x.device)
-        reverse_indices = permute_inv(window_index)
-        rotary_pos_emb = rotary_pos_emb.to(device=x.device, dtype=x.dtype)
-
-        # patch token num
         seq_len, _ = x.size()
+        geometry = _resolve_qwen2_5_vision_geometry(
+            self, grid_thw, seq_len, x.device, x.dtype
+        )
 
         # [G, M, hidden]
         x = x.reshape(seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1)
-        x = x[window_index, :, :]
+        x = x[geometry.window_index, :, :]
         x = x.reshape(seq_len, -1)
-
-        rotary_pos_emb = rotary_pos_emb.reshape(
-            seq_len // self.spatial_merge_unit, self.spatial_merge_unit, -1
-        )
-        rotary_pos_emb = rotary_pos_emb[window_index, :, :]
-        rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
-
-        emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
-        position_embeddings = (emb.cos(), emb.sin())
-        position_embeddings = (
-            position_embeddings[0].to(x.device, x.dtype),
-            position_embeddings[1].to(x.device, x.dtype),
-        )
-
-        # compute cu_seqlens - move cu_seqlens to GPU and make it int32
-        # one full-attention segment per temporal step (h * w tokens), as in HF
-        cu_seqlens = torch.cat(
-            [
-                torch.tensor([0], device=x.device, dtype=torch.int32),
-                torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0])
-                .cumsum(dim=0)
-                .to(device=x.device, dtype=torch.int32),
-            ]
-        )
-        cu_seqlens = torch.cat([cu_seqlens.new_zeros(1), cu_seqlens])
-        # graph key: must match the cu_seqlens boundaries above
-        full_layout = [0, 0]
-        total_tokens = 0
-        for temporal, height, width in grid_thw.tolist():
-            for _ in range(temporal):
-                total_tokens += height * width
-                full_layout.append(total_tokens)
 
         return self.cuda_graph_runner.run(
             x=x,
-            position_embeddings=position_embeddings,
-            cu_seqlens=cu_seqlens,
-            cu_window_seqlens=cu_window_seqlens,
-            output_indices=reverse_indices,
-            attention_layout_key=(tuple(full_layout), cu_window_layout),
+            position_embeddings=geometry.position_embeddings,
+            cu_seqlens=geometry.cu_seqlens,
+            cu_window_seqlens=geometry.cu_window_seqlens,
+            output_indices=geometry.reverse_indices,
+            attention_layout_key=(geometry.full_layout, geometry.cu_window_layout),
         )
 
 
@@ -866,14 +887,7 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
             return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            ("gate_up_proj", "up_proj", 1),
-            ("gate_up_proj", "gate_proj", 0),
-        ]
+        stacked_params_mapping = VL_STACKED_MAPPING.mappings
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:

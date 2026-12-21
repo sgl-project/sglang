@@ -49,13 +49,7 @@ from sglang.multimodal_gen.runtime.ipc_array import (
     spill_large_arrays_to_file_refs,
 )
 from sglang.multimodal_gen.runtime.managers.cpu_worker import CPUWorker
-from sglang.multimodal_gen.runtime.managers.dynamic_batch_admission import (
-    BatchAdmissionController,
-)
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
-from sglang.multimodal_gen.runtime.managers.pi05_segment_scheduler import (
-    Pi05SegmentSchedulerMixin,
-)
 from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     get_progress_reporter,
     init_progress_reporter,
@@ -64,8 +58,16 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import (
     init_request_cancel,
     poll_cancellations,
 )
-from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.scheduler_components.dynamic_batch_admission import (
+    BatchAdmissionController,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.pi05_segment_scheduler import (
+    Pi05SegmentSchedulerMixin,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+    request_gc,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     init_execution_reporter,
     install_stack_dump_handler,
 )

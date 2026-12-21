@@ -119,6 +119,43 @@ class Gemma4MultimodalEmbedder(nn.Module):
         return embs_proj
 
 
+def _checkpoint_tensors(model: nn.Module):
+    params_dict = dict(model.named_parameters())
+    params_dict.update(dict(model.named_buffers()))
+    non_persistent_buffers: Set[str] = set()
+    for mod_name, mod in model.named_modules():
+        for buf_name in getattr(mod, "_non_persistent_buffers_set", set()):
+            full = f"{mod_name}.{buf_name}" if mod_name else buf_name
+            non_persistent_buffers.add(full)
+    return params_dict, non_persistent_buffers
+
+
+def _log_unloaded_tensors(
+    model, params_dict, loaded_params, non_persistent_buffers, logger
+) -> None:
+    unloaded_params = params_dict.keys() - loaded_params
+    if unloaded_params:
+        param_names = set(dict(model.named_parameters()).keys())
+        buckets = {
+            logging.WARNING: (
+                "Some weights are not initialized from checkpoints",
+                lambda p: p in param_names,
+            ),
+            logging.INFO: (
+                "Persistent buffers not in checkpoint (using default init)",
+                lambda p: p not in param_names and p not in non_persistent_buffers,
+            ),
+            logging.DEBUG: (
+                "Non-persistent buffers not in checkpoint (expected)",
+                lambda p: p in non_persistent_buffers,
+            ),
+        }
+        for level, (msg, pred) in buckets.items():
+            names = sorted(p for p in unloaded_params if pred(p))
+            if names:
+                logger.log(level, "%s: %s", msg, names)
+
+
 class Gemma4ForConditionalGeneration(PreTrainedModel):
     _VISION_WEIGHT_PREFIXES = ("vision_tower.", "embed_vision.")
     _AUDIO_WEIGHT_PREFIXES = ("audio_tower.", "embed_audio.")
@@ -941,13 +978,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
             else []
         )
 
-        params_dict = dict(self.named_parameters())
-        params_dict.update(dict(self.named_buffers()))
-        non_persistent_buffers: Set[str] = set()
-        for mod_name, mod in self.named_modules():
-            for buf_name in getattr(mod, "_non_persistent_buffers_set", set()):
-                full = f"{mod_name}.{buf_name}" if mod_name else buf_name
-                non_persistent_buffers.add(full)
+        params_dict, non_persistent_buffers = _checkpoint_tensors(self)
 
         text_tie = getattr(self.config.text_config, "tie_word_embeddings", True)
         start_layer = self.language_model.start_layer
@@ -1110,27 +1141,9 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                                 loaded_params=loaded_params,
                             )
                         loaded_params.add(name)
-        unloaded_params = params_dict.keys() - loaded_params
-        if unloaded_params:
-            param_names = set(dict(self.named_parameters()).keys())
-            buckets = {
-                logging.WARNING: (
-                    "Some weights are not initialized from checkpoints",
-                    lambda p: p in param_names,
-                ),
-                logging.INFO: (
-                    "Persistent buffers not in checkpoint (using default init)",
-                    lambda p: p not in param_names and p not in non_persistent_buffers,
-                ),
-                logging.DEBUG: (
-                    "Non-persistent buffers not in checkpoint (expected)",
-                    lambda p: p in non_persistent_buffers,
-                ),
-            }
-            for level, (msg, pred) in buckets.items():
-                names = sorted(p for p in unloaded_params if pred(p))
-                if names:
-                    logger.log(level, "%s: %s", msg, names)
+        _log_unloaded_tensors(
+            self, params_dict, loaded_params, non_persistent_buffers, logger
+        )
         return loaded_params
 
     def should_apply_lora(self, module_name: str) -> bool:

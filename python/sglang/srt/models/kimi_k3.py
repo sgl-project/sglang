@@ -99,7 +99,7 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
@@ -923,14 +923,7 @@ class KimiK3MoE(nn.Module):
         self._hip = KimiK3MoEHip(self) if _is_gfx95 else None
 
     def get_moe_weights(self):
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def _merge_front_weights(self) -> None:
         """Merge shared gate_up + router gate + latent down_proj weights.
