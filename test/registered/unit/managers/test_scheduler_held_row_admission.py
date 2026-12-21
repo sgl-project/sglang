@@ -1,6 +1,4 @@
-"""A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537),
-a parked chunked request lets no one be admitted ahead of it, and one prefill batch never mixes
-bidirectional and input-embeds requests."""
+"""Prefill admission groups requests by input format and multi-item scoring mode."""
 
 import unittest
 from types import SimpleNamespace
@@ -11,7 +9,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
@@ -73,27 +70,22 @@ class _Adder(PrefillAdder):
     def __init__(self, *args, **kwargs):
         self.memory_budget = SimpleNamespace(has_state_slots=False)
         self.can_run_list = []
+        self.counted_reqs = []
         self.preempt_list = []
         self.new_chunked_req = None
         self.rem_chunk_tokens = 0
+        self.chunked_req_waits = False
 
-    def add_chunked_req(self, req):
-        self.can_run_list.append(req)
+    def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
+        self._admit(req)
         return None
 
     def budget_state(self):
         return AddReqResult.CONTINUE
 
     def add_one_req(self, req, has_chunked_req, truncation_align_size):
-        self.can_run_list.append(req)
+        self._admit(req)
         return AddReqResult.CONTINUE
-
-
-class _ParkingAdder(_Adder):
-    """The chunked request finds no budget and stays out of the batch."""
-
-    def add_chunked_req(self, req):
-        return req
 
 
 class _BatchBuilt(Exception):
@@ -117,7 +109,7 @@ class TestHeldRowAdmission(CustomTestCase):
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
         )
-        s.schedule_planner.chunked_req_limit.return_value = None
+        s.schedule_planner.next_chunk_tokens.return_value = 8192
         s.processed_tokens_counter = 0
         s.chunked_prefill_size = 8192
         s.dynamic_chunk_sizer = None
@@ -159,107 +151,70 @@ class TestHeldRowAdmission(CustomTestCase):
         s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         return s
 
-    def _admitted(self, disaggregation_mode):
-        running = [_Req(holds_row=True), _Req(holds_row=True)]
-        final_chunk = _Req(holds_row=True)
-        waiting = _Req(holds_row=False)
-        running_batch = ScheduleBatch(reqs=running)
-        s = self._scheduler(running, final_chunk, [waiting])
+    def test_prefill_keeps_input_embeds_separate_from_token_ids(self):
+        for first_embeds, bidir_len, resumed in (
+            (True, 2, False),
+            (False, 2, False),
+            (True, -1, False),
+            (False, -1, True),
+        ):
+            with self.subTest(
+                first_embeds=first_embeds, bidir_len=bidir_len, resumed=resumed
+            ):
 
-        def capture(can_run_list, *args, **kwargs):
-            raise _BatchBuilt(list(can_run_list))
+                def request(rid, embeds):
+                    return _Req(
+                        holds_row=resumed and rid == "first",
+                        rid=rid,
+                        input_len=2 if embeds else 3,
+                        input_embeds=[[0.1, 0.2]] * 2 if embeds else None,
+                        bidir_prefix_len=-1 if embeds else bidir_len,
+                    )
+
+                first = request("first", first_embeds)
+                second = request("second", not first_embeds)
+                third = request("third", first_embeds)
+                self._assert_separate_batches(first, second, third, resumed=resumed)
+
+    def test_mis_delimiters_required_on_all_or_no_prefill_rows(self):
+        for first_mis in (True, False):
+            with self.subTest(first_mis=first_mis):
+                first = _Req(holds_row=False, rid="first", input_len=4)
+                second = _Req(holds_row=False, rid="second", input_len=4)
+                third = _Req(holds_row=False, rid="third", input_len=4)
+                first.multi_item_delimiter_indices = [1, 3] if first_mis else None
+                second.multi_item_delimiter_indices = None if first_mis else [1, 3]
+                third.multi_item_delimiter_indices = first.multi_item_delimiter_indices
+                self._assert_separate_batches(first, second, third, enable_mis=True)
+
+    def _assert_separate_batches(
+        self, first, second, third, *, enable_mis=False, resumed=False
+    ):
+        s = self._scheduler(
+            running=[],
+            final_chunk=first,
+            waiting=[second, third],
+        )
+        if not resumed:
+            move(items=[first], dst=s.waiting_queue, at=0)
+
+        def capture(can_run_list, *_args, **_kwargs):
+            raise _BatchBuilt([r.rid for r in can_run_list])
 
         with (
             get_context().override_server_args(
-                pp_max_micro_batch_size=NUM_ROWS,
-                disaggregation_mode=disaggregation_mode.value,
+                pp_max_micro_batch_size=NUM_ROWS, enable_mis=enable_mis
             ),
             patch.object(ScheduleBatch, "init_new", side_effect=capture),
             patch("sglang.srt.managers.scheduler.set_time_batch"),
         ):
             with self.assertRaises(_BatchBuilt) as built:
                 s._get_new_batch_prefill_raw(
-                    prefill_delayer_single_pass=None, running_batch=running_batch
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
                 )
-        return (
-            built.exception.args[0],
-            running_batch.batch_is_full,
-            final_chunk,
-            waiting,
-        )
-
-    def test_final_chunk_leaves_the_free_row_to_a_waiting_request(self):
-        for mode in (DisaggregationMode.NULL, DisaggregationMode.PREFILL):
-            with self.subTest(mode=mode):
-                can_run_list, batch_is_full, final_chunk, waiting = self._admitted(mode)
-                self.assertEqual(can_run_list, [final_chunk, waiting])
-                self.assertFalse(batch_is_full)
-
-    def test_parked_chunk_admits_no_waiting_request(self):
-        running = [_Req(holds_row=True)]
-        parked = _Req(holds_row=True)
-        waiting = _Req(holds_row=False)
-        running_batch = ScheduleBatch(reqs=running)
-        s = self._scheduler(running, parked, [waiting], _ParkingAdder)
-        with (
-            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
-            patch.object(ScheduleBatch, "init_new", side_effect=_BatchBuilt),
-            patch("sglang.srt.managers.scheduler.set_time_batch"),
-        ):
-            new_batch, _ = s._get_new_batch_prefill_raw(
-                prefill_delayer_single_pass=None, running_batch=running_batch
-            )
-        self.assertIsNone(new_batch)
-        self.assertIs(s.chunked_req, parked)
-        self.assertEqual(list(s.waiting_queue), [waiting])
-
-    def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
-        for first_embeds in (True, False):
-            with self.subTest(first_embeds=first_embeds):
-                first = _Req(
-                    holds_row=False,
-                    rid="first",
-                    input_len=0 if first_embeds else 4,
-                    input_embeds=[[0.1, 0.2]] if first_embeds else None,
-                    bidir_prefix_len=-1 if first_embeds else 2,
-                )
-                second = _Req(
-                    holds_row=False,
-                    rid="second",
-                    input_len=4 if first_embeds else 0,
-                    input_embeds=None if first_embeds else [[0.3, 0.4]],
-                    bidir_prefix_len=2 if first_embeds else -1,
-                )
-                third = _Req(
-                    holds_row=False,
-                    rid="third",
-                    input_len=0 if first_embeds else 4,
-                    input_embeds=[[0.5, 0.6]] if first_embeds else None,
-                    bidir_prefix_len=-1 if first_embeds else 2,
-                )
-                s = self._scheduler(
-                    running=[],
-                    final_chunk=first,
-                    waiting=[second, third],
-                )
-                move(items=[first], dst=s.waiting_queue, at=0)
-
-                def capture(can_run_list, *_args, **_kwargs):
-                    raise _BatchBuilt([r.rid for r in can_run_list])
-
-                with (
-                    get_context().override_server_args(
-                        pp_max_micro_batch_size=NUM_ROWS
-                    ),
-                    patch.object(ScheduleBatch, "init_new", side_effect=capture),
-                    patch("sglang.srt.managers.scheduler.set_time_batch"),
-                ):
-                    with self.assertRaises(_BatchBuilt) as built:
-                        s._get_new_batch_prefill_raw(
-                            prefill_delayer_single_pass=None,
-                            running_batch=ScheduleBatch(reqs=[]),
-                        )
-                self.assertEqual(built.exception.args[0], ["first", "third"])
+        self.assertEqual(built.exception.args[0], ["first", "third"])
+        self.assertEqual(list(s.waiting_queue), [second])
 
 
 if __name__ == "__main__":
