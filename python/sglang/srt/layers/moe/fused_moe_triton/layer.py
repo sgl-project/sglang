@@ -162,6 +162,28 @@ def _copy_weight_view_before_h2d(loaded_weight: torch.Tensor) -> torch.Tensor:
 def _maybe_copy_weight_view_before_h2d(
     loaded_weight: torch.Tensor,
 ) -> torch.Tensor:
+
+    # Experimental pinned-memory staging for NVIDIA GH200.
+    import os
+
+    if (
+        os.environ.get("SGLANG_TEST_PINNED_H2D", "0") == "1"
+        and loaded_weight.device.type == "cpu"
+        and torch.version.cuda is not None
+    ):
+        if loaded_weight.is_pinned() and loaded_weight.is_contiguous():
+            return loaded_weight
+
+        staging = torch.empty(
+            loaded_weight.shape,
+            dtype=loaded_weight.dtype,
+            device="cpu",
+            pin_memory=True,
+        )
+
+        staging.copy_(loaded_weight)
+        return staging
+
     if not envs.SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D.get():
         return loaded_weight
     return _copy_weight_view_before_h2d(loaded_weight)

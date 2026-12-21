@@ -1579,7 +1579,59 @@ class EngramEmbedding(nn.Module):
             f"{dst.dtype} {tuple(dst.shape)}; an MXFP4 table needs "
             "quantization_config.engram_embed_quant = 'mxfp4'"
         )
-        if self.host_table is None or not _in_checkpoint_mapping(src):
+        mib = int(os.getenv("TEST_ENGRAM_CHUNK_MIB", "0"))
+        if (
+            mib > 0
+            and self.host_table is None
+            and src.device.type == "cpu"
+            and dst.is_cuda
+            and src.numel() > 0
+        ):
+            # Finish each H2D copy before reusing the pinned buffer.
+            start = time.perf_counter()
+            n, width = src.shape
+            row = width * src.element_size()
+            step = min(n, max(1, (mib << 20) // row))
+
+            tag = f"Engram pid={os.getpid()} {dst.device} row={self.row_start}"
+
+            print(
+                f"{tag} {src.dtype} {n}x{width} step={step}",
+                flush=True,
+            )
+
+            buf = torch.empty(
+                (step, width),
+                device="cpu",
+                dtype=src.dtype,
+                pin_memory=True,
+            )
+
+            pack = h2d = 0.0
+
+            for i in range(0, n, step):
+                j = min(i + step, n)
+                block = buf[: j - i]
+
+                t = time.perf_counter()
+                block.copy_(src[i:j])
+                u = time.perf_counter()
+
+                dst[i:j].copy_(block, non_blocking=False)
+                v = time.perf_counter()
+
+                pack += u - t
+                h2d += v - u
+
+                if i == 0 or j == n or (i // step + 1) % 16 == 0:
+                    print(
+                        f"{tag} {j}/{n} elapsed={v-start:.2f}s "
+                        f"pack={pack:.2f}s H2D={h2d:.2f}s",
+                        flush=True,
+                    )
+
+            del buf
+        elif self.host_table is None or not _in_checkpoint_mapping(src):
             dst.copy_(src)
         else:
             # A rank reads a quarter of a ~100 GB checkpoint tensor; its pages would
