@@ -135,7 +135,27 @@ class TestCompressedTensorsFP8LinearLayout(unittest.TestCase):
                         result, reference, atol=0.002, rtol=0.008
                     )
 
-    def _apply_and_check_kernel(self, scheme, layer, activation, preshuffled):
+            for input_kind, activation, dequantized in (
+                ("fp16", x.half(), bf16_reference),
+                ("fp8_scalar_fp16_out", (qx, scale, torch.float16), qx.float() * scale),
+                (
+                    "fp8_per_token_fp16_out",
+                    (qx_per_token.view(m, 1, k), token_scales, torch.float16),
+                    (qx_per_token.float() * token_scales).view(m, 1, k),
+                ),
+            ):
+                with self.subTest(m=m, input_kind=input_kind):
+                    result = self._apply_and_check_kernel(
+                        scheme, layer, activation, preshuffled, torch.float16
+                    )
+                    reference = (dequantized @ reference_weight.T).half()
+                    torch.testing.assert_close(
+                        result, reference, atol=0.002, rtol=0.008
+                    )
+
+    def _apply_and_check_kernel(
+        self, scheme, layer, activation, preshuffled, output_dtype=torch.bfloat16
+    ):
         with (
             patch.object(torch, "_scaled_mm", wraps=torch._scaled_mm) as torch_mm,
             patch.object(
@@ -155,7 +175,7 @@ class TestCompressedTensorsFP8LinearLayout(unittest.TestCase):
             result = scheme.apply_weights(layer, activation)
 
         self.assertEqual(torch_mm.call_count, int(not preshuffled))
-        if not preshuffled:
+        if not preshuffled and output_dtype == torch.bfloat16:
             qinput, _ = torch_mm.call_args.args
             kwargs = torch_mm.call_args.kwargs
             self.assertEqual(kwargs["out_dtype"], torch.bfloat16)
@@ -169,6 +189,8 @@ class TestCompressedTensorsFP8LinearLayout(unittest.TestCase):
                 torch.testing.assert_close(
                     kwargs["scale_a"], expected_scale.expand(qinput.shape[0], 1)
                 )
+        elif not preshuffled:
+            self.assertEqual(torch_mm.call_args.kwargs["out_dtype"], torch.float32)
         self.assertEqual(
             ptpc_mm.call_count, int(preshuffled and not isinstance(activation, tuple))
         )

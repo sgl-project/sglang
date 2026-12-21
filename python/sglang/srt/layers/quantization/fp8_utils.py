@@ -3310,12 +3310,12 @@ def _apply_fallback_scaled_mm(
         out_dtype=torch.float32,
     )
 
-    output = _process_scaled_mm_output(output, input_2d_shape, output_shape)
+    output = _process_scaled_mm_output(output, input_2d_shape, (-1, weight.shape[1]))
     # A single scale has no row dimension to trim, regardless of its shape.
     if x_scale.numel() > 1:
-        x_scale = torch.narrow(x_scale, 0, 0, input_2d_shape[0])
+        x_scale = x_scale.reshape(-1, 1)[: input_2d_shape[0]]
 
-    output = output * x_scale * weight_scale.t()
+    output = (output * x_scale * weight_scale.t()).view(*output_shape)
     if bias is not None:
         output = output + bias
     return output.to(dtype=input_dtype)
@@ -3627,8 +3627,13 @@ def apply_fp8_linear(
     # When the number of token is 1,
     # per-token scale has shape (1, 1), per-tensor scale has shape (1) or ().
     per_tensor_activations = (x_scale.numel() == 1) and x_scale.dim() < 2
+    # hipBLASLt's rowwise FP8 path only supports BF16 output.
+    rowwise_output_supported = output_dtype == torch.bfloat16 or not (
+        _is_hip and compressed_tensor_quant and not allow_aiter_preshuffle
+    )
     if (
         per_tensor_activations
+        and rowwise_output_supported
         and _use_aiter_ck
         and USE_ROWWISE_TORCH_SCALED_MM
         and compressed_tensor_quant
@@ -3652,7 +3657,8 @@ def apply_fp8_linear(
         and weight_scale.t().is_contiguous()
     )
     if (
-        use_per_token_if_dynamic
+        rowwise_output_supported
+        and use_per_token_if_dynamic
         and not per_tensor_weights
         and not per_tensor_activations
         and (
