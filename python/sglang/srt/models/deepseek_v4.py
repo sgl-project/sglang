@@ -177,6 +177,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.deepseek_v4_names import (
     remap_weight_name_to_dpsk_hf_format,
@@ -191,6 +194,11 @@ from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     is_cross_layer_mhc_fusion_enabled,
+)
+from sglang.srt.models.deepseek_common.amd.prefill_wo_a_graph import (
+    PrefillWoAGraphs,
+    prefill_wo_a_bucket,
+    single_rank_topology,
 )
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     enter_late_layer_dp,
@@ -1457,6 +1465,8 @@ class MqaAttentionBase(nn.Module):
 
 
 class MQALayer(MqaAttentionBase):
+    _prefill_wo_a_graphs: Optional[PrefillWoAGraphs] = None
+
     is_dsv41: bool = False
 
     def __init__(
@@ -3083,16 +3093,91 @@ class MQALayer(MqaAttentionBase):
                     **({} if q_rope_freqs is None else {"q_rope_freqs": q_rope_freqs}),
                 )
             o = o[:, tp_slice, :]
-        o = self._project_wo_a(
-            o,
-            positions=positions,
-            forward_batch=forward_batch,
-            inv_rope=inv_rope,
-            wo_a_quant_freqs=wo_a_quant_freqs,
-        )
-        return self._project_wo_b(o, defer_all_reduce)
+        projected = None
+        if (
+            self._prefill_wo_a_graphs is not None
+            and inv_rope is None
+            and wo_a_quant_freqs is None
+        ):
+            projected = self._try_prefill_wo_a_graph(o, positions, forward_batch)
+        if projected is None:
+            projected = self._project_wo_a(
+                o,
+                positions=positions,
+                forward_batch=forward_batch,
+                inv_rope=inv_rope,
+                wo_a_quant_freqs=wo_a_quant_freqs,
+            )
+        return self._project_wo_b(projected, defer_all_reduce)
 
-    def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
+    def _try_prefill_wo_a_graph(self, o, positions, forward_batch):
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        rows = o.shape[0]
+        mode = forward_batch.forward_mode
+        bucket = prefill_wo_a_bucket(mode, rows, forward_batch.input_ids.shape[0])
+        if (
+            bucket is None
+            or torch.compiler.is_compiling()
+            or is_in_prefill_graph_scope()
+            or get_is_capture_mode()
+            or get_forward().sp_active
+            or forward_batch.attn_tp_sequence_sharded
+            or forward_batch.attn_cp_metadata is not None
+            or is_batch_invariant_mode_enabled()
+            or not o.is_cuda
+            or o.dtype != torch.bfloat16
+            or o.shape != (rows, self.n_local_heads, self.head_dim)
+            or o.stride(-1) != 1
+            or positions.shape != (rows,)
+            or positions.dtype not in (torch.int32, torch.int64)
+            or positions.device != o.device
+            or not positions.is_contiguous()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+
+        weight = getattr(self.wo_a, "weight", None)
+        if weight is None or getattr(self.wo_a, "lora_active", False):
+            return None
+        fixed = (weight, self.freqs_cis)
+        if self.wo_a_fp8:
+            # Use only the already-selected ROCm FP8 projection, not a
+            # different GEMM or a prequantized handoff to/from attention.
+            if _wo_a_fp8_mxscale is None:
+                return None
+            fixed += (self.wo_a.weight_scale_inv,)
+        elif weight.dtype != torch.bfloat16 or self.use_flashinfer_mxfp8_wo_b:
+            return None
+
+        def compute(activation, pos):
+            # On gfx1250 these branches are row-local and use neither batch
+            # metadata nor row-dependent fused wo_a/wo_b selectors.
+            return self._project_wo_a(
+                activation,
+                positions=pos,
+                forward_batch=None,
+                forward_mode=mode,
+                inv_rope=None,
+                wo_a_quant_freqs=None,
+            )
+
+        return self._prefill_wo_a_graphs.run(
+            self.layer_id, bucket, o, positions, fixed, compute
+        )
+
+    def _project_wo_a(
+        self,
+        o,
+        *,
+        positions,
+        forward_batch,
+        inv_rope,
+        wo_a_quant_freqs,
+        forward_mode=None,
+    ):
+        if forward_mode is None:
+            forward_mode = forward_batch.forward_mode
         if wo_a_quant_freqs is not None:
             # the decode already returned the wo_a mxfp8 (codes, scales)
             G = self.n_local_groups
@@ -3240,7 +3325,7 @@ class MQALayer(MqaAttentionBase):
                 if wo_a_weight is not None:
                     if (
                         _NPU_BF16_WO_A_GEMM
-                        and forward_batch.forward_mode.is_decode()
+                        and forward_mode.is_decode()
                         and self.n_local_groups == 1
                         and o.dtype == wo_a_weight.dtype == torch.bfloat16
                         and wo_a_weight.is_contiguous()
@@ -3261,9 +3346,9 @@ class MQALayer(MqaAttentionBase):
                         o = _apply_wo_a_bf16_matmul(
                             o,
                             wo_a,
-                            is_decode=forward_batch.forward_mode.is_decode(),
-                            is_target_verify=forward_batch.forward_mode.is_target_verify(),
-                            is_prefill=forward_batch.forward_mode.is_extend_without_speculative(),
+                            is_decode=forward_mode.is_decode(),
+                            is_target_verify=forward_mode.is_target_verify(),
+                            is_prefill=forward_mode.is_extend_without_speculative(),
                             fast_path=self.is_dsv41,
                             fuse_mxfp8_quant=fuse_mxfp8_quant,
                             fp8_grid=_is_hip and _hip.wo_a_emits_fp8_grid(self),
@@ -4213,6 +4298,33 @@ class DeepseekV4Model(nn.Module):
         )
         if not self.lora_bounded_replay:
             self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+
+        self.prefill_wo_a_graphs = None
+        graph_mib = envs.SGLANG_DSV41_PREFILL_WO_A_GRAPH_MEMORY_MIB.get()
+        if (
+            graph_mib > 0
+            and _is_hip
+            and _is_gfx1250_supported
+            and not _is_gfx95_supported
+            and config.model_type == "deepseek_v41"
+            and config.kv_source_layer_ids
+            and single_rank_topology(get_parallel())
+            and not get_lora().enable_lora
+            and not get_exec().overlap.enable_two_batch_overlap
+        ):
+            from sglang.srt.platforms import current_platform
+
+            if (
+                current_platform.capabilities.graph_capture
+                and current_platform.capabilities.supports_triton
+            ):
+                # The last source layer is the handoff to the decoder tail,
+                # even if bounded replay is disabled.
+                encoder_end = min(self.end_layer, max(config.kv_source_layer_ids))
+                self.prefill_wo_a_graphs = PrefillWoAGraphs(graph_mib << 20)
+                for i in range(self.start_layer, encoder_end):
+                    attn = self.layers[i].self_attn
+                    attn._prefill_wo_a_graphs = self.prefill_wo_a_graphs
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -5563,6 +5675,10 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if not is_nextn:
+            graphs = getattr(self.model, "prefill_wo_a_graphs", None)
+            if graphs is not None:
+                graphs.clear()
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 

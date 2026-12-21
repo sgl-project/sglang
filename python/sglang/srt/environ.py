@@ -2350,6 +2350,8 @@ class Envs:
     # Decoder SWA bounded replay: eager prefill steps with up to this many tail rows
     # run the tail layers from CUDA graphs (buckets of 128 rows); 0 keeps them eager.
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS = EnvInt(2048)
+    # gfx1250 V4.1 encoder wo_a HIP graphs. 0 keeps the original eager path.
+    SGLANG_DSV41_PREFILL_WO_A_GRAPH_MEMORY_MIB = EnvInt(0)
     # Prefill-graph shapes of at least this many tokens run the tail from the tail
     # graphs in a break (measured crossover 1536-2048 tokens on GB300 TP4).
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS = EnvInt(2048)
