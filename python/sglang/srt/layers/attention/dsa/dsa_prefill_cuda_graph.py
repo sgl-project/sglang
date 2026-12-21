@@ -70,7 +70,12 @@ def pcg_dsa_indexer_prefill_split(
     # Empty buffer encodes return_indices=False for graph dispatch.
     return_indices = topk_result.numel() != 0
 
-    if _is_mlu and (forward_batch.forward_mode.is_idle() or x.numel() == 0):
+    # DP padding can turn an idle rank into a nonempty EXTEND batch.
+    if _is_mlu and (
+        forward_batch.forward_mode.is_idle()
+        or x.numel() == 0
+        or getattr(forward_batch, "global_num_token_non_padded_cpu", None) == 0
+    ):
         topk_result.fill_(-1)
         return
     metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
