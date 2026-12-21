@@ -258,6 +258,10 @@ def _maybe_select_splitk_fp8(
     ):
         return 1
     # Validate pre-quantized activation and scale layout.
+    # Static activation scales without pre-quantized a1_q (a1_q is None and
+    # a1_scale is not None) must not enter dynamic block-128 Split-K quant.
+    if a1_q is None and a1_scale is not None:
+        return 1
     if a1_q is not None:
         if not (
             a1_q.ndim == 2

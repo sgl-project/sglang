@@ -235,6 +235,9 @@ class TestTritonMoeSplitKFp8Gating(CustomTestCase):
                         _maybe_select_splitk_fp8(
                             **{
                                 **base_kwargs,
+                                "a1_q": torch.empty(
+                                    (1, 4096), device="cpu", dtype=torch.float8_e4m3fn
+                                ),
                                 "a1_scale": torch.empty(
                                     (1, 32), device="cpu", dtype=torch.float32
                                 ),
@@ -364,6 +367,13 @@ class TestTritonMoeSplitKFp8Gating(CustomTestCase):
                                 (16,), device="cpu", dtype=torch.float32
                             )
                         },
+                        # Static 2D a1_scale without pre-quantized a1_q must NOT be silently dropped
+                        {
+                            "a1_q": None,
+                            "a1_scale": torch.empty(
+                                (1, 32), device="cpu", dtype=torch.float32
+                            ),
+                        },
                         # Paged experts and LoRA hooks must fall back to SK=1
                         {"paged_expert_info": object()},
                         {"hooks": object()},
@@ -389,7 +399,6 @@ class TestTritonMoeSplitKFp8Gating(CustomTestCase):
 
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
         from sglang.srt.layers.moe.moe_runner.triton import (
-            TritonMoeQuantInfo,
             TritonRunnerCore,
             TritonRunnerInput,
             fused_experts_none_to_triton,
