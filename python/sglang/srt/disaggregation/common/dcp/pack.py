@@ -88,15 +88,18 @@ def try_pack_dcp_src(
     gather_stream = pack_buffer.get_gather_stream()
     skip_producer_wait = envs.SGLANG_DCP_PACK_SKIP_PRODUCER_WAIT.get()
     if not skip_producer_wait:
-        # The worker thread's current stream is the legacy default stream, whose
-        # event waits for every blocking stream's queued work, i.e. the running
-        # prefill forward. TransferKVChunk.wait_event already orders the gather.
         gather_stream.wait_stream(pack_buffer.producer_stream())
         row_indices = torch.as_tensor(
             src_token_indices, device=pack.device, dtype=torch.int64
         )
     with device_stream_context(gather_stream):
         if skip_producer_wait:
+            # The wait above is redundant: the worker thread's current stream is
+            # the legacy default stream, whose event waits for every blocking
+            # stream's queued work, i.e. the running prefill forward, and
+            # TransferKVChunk.wait_event already orders the gather. Skipping it
+            # puts the row-index copy on the gather stream, still before the
+            # gather it feeds.
             row_indices = torch.as_tensor(
                 src_token_indices, device=pack.device, dtype=torch.int64
             )

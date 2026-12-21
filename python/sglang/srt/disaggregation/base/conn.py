@@ -113,6 +113,8 @@ class KVArgs:
     # NIXL KV packing: an SWA hybrid of NHD MHA pools (see setup_state_kv_args).
     kv_packable: bool = False
     # PD sends a full copy of this Index-K state to each Decode DCP rank.
+    # Set locally by the sender's own pool (NPU), not announced by the peer.
+    # The decode announces its layout in `dsa_index_k_replicated` below.
     dsa_index_k_replicated_on_decode: bool = False
     dsa_index_k_token_bytes: Optional[Tuple[int, int]] = None
     ib_device: str
@@ -131,7 +133,9 @@ class KVArgs:
     page_size: int
     draft_rows_dcp_collapsed: bool = False
     # A DCP decode's DSA index-K holds every widened slot on every rank instead
-    # of only the rank's own tokens.
+    # of only the rank's own tokens. Set on the decode and announced to the
+    # prefill over the registration wire, unlike the sender-local
+    # `dsa_index_k_replicated_on_decode` above.
     dsa_index_k_replicated: bool = False
     draft_kv_ring_paged: bool = False
     # Per-rank KV heads of a paged draft KV ring; 0 without one.

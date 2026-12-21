@@ -51,6 +51,8 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "cross-check the prompt length, so the decode KV would be wrong."
         )
 
+    _validate_dcp_pack_stream_priority()
+
     if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
         _validate_prefill_complete(server_args)
         if (
@@ -228,6 +230,20 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                     + ", ".join(unsupported)
                     + ". Remove these options or drop --enable-pd-role-switch."
                 )
+
+
+def _validate_dcp_pack_stream_priority() -> None:
+    """A device stream's priority runs from 0 (default) down to negative, so a
+    positive value is rejected by torch. The gather stream is created lazily, on
+    the first PD DCP transfer, so without this the server starts and then fails
+    mid-request."""
+    priority = envs.SGLANG_DCP_PACK_STREAM_PRIORITY.get()
+    if priority > 0:
+        raise ValueError(
+            f"SGLANG_DCP_PACK_STREAM_PRIORITY={priority} is not a valid stream "
+            "priority: 0 keeps the default and negative values are higher "
+            "priority (we use -1)."
+        )
 
 
 def _validate_prefill_complete(server_args: ServerArgs) -> None:
