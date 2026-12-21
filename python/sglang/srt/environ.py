@@ -651,7 +651,10 @@ class Envs:
     SGLANG_DSPARK_SIMULATE_FOLD = EnvBool(False)
     SGLANG_SIMULATE_UNIFORM_EXPERTS = EnvBool(False)
     SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS = EnvBool(False)
-
+    # Opt-in deterministic real-token replay hook: allows per-request
+    # custom_params["forced_output_token_ids"] to override sampled tokens while
+    # executing real forward passes, grammar masks, and KV-exact SpecDec verify.
+    SGLANG_ENABLE_TEACHER_FORCING = EnvBool(False)
     # ===================================================================
     # DSpark speculative decoding
     # ===================================================================

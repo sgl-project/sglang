@@ -471,6 +471,25 @@ class Req(ReqDllmMixin):
                 "__req__": weakref.proxy(self)
             }
         self.sampling_params = sampling_params
+        self.forced_output_token_ids: Optional[List[int]] = None
+        self._forced_output_tokens_gpu: Optional[torch.Tensor] = None
+        if (
+            envs.SGLANG_ENABLE_TEACHER_FORCING.get()
+            and isinstance(sampling_params.custom_params, dict)
+        ):
+            raw_forced = sampling_params.custom_params.get("forced_output_token_ids")
+            if (
+                isinstance(raw_forced, list)
+                and raw_forced
+                and all(type(t) is int and t >= 0 for t in raw_forced)
+            ):
+                self.forced_output_token_ids = list(raw_forced)
+                forced_len = len(self.forced_output_token_ids)
+                sampling_params.max_new_tokens = forced_len
+                if sampling_params.min_new_tokens > forced_len:
+                    sampling_params.min_new_tokens = forced_len
+                if sampling_params.custom_params.get("forced_ignore_eos"):
+                    sampling_params.ignore_eos = True
         # Seed this row samples with in a seeded batch when it has no sampling_seed.
         self.filler_seed = filler_seed
         # Index in the sampling params pool's PenaltyStatePool, held while the
