@@ -270,6 +270,49 @@ class TestDecodeLoopTraceLimit(CustomTestCase):
                 self.assertEqual(stats.decode_ct, 12)
                 self.assertEqual(stats.last_decode_finish_time, 13.0)
 
+    def test_overlapped_decode_schedules_follow_their_completed_steps(self):
+        # A second schedule can arrive before the first result, and retraction
+        # can discard scheduled work before it yields a decode_loop.
+        for limit in (0, 1, 2):
+            with (
+                self.subTest(limit=limit),
+                mock.patch.object(rts, "SGLANG_TRACE_DECODE_MAX_STEPS", limit),
+            ):
+                stats = self._stats()
+                mode = rts.ForwardMode
+                stats.set_last_scheduled_time(mode.EXTEND, ts=1.0)
+                stats.set_last_scheduled_time(mode.DECODE, ts=2.0, attrs={"bid": "a"})
+                stats.set_last_scheduled_time(mode.DECODE, ts=3.0, attrs={"bid": "b"})
+                stats.set_last_decode_finish_time(ts=4.0)
+                stats.set_retract_time(ts=5.0)
+                stats.set_last_scheduled_time(mode.PREBUILT, ts=6.0)
+                stats.set_last_scheduled_time(mode.DECODE, ts=7.0, attrs={"bid": "c"})
+                stats.set_last_decode_finish_time(ts=8.0)
+
+                slices = self._decode_slices(stats)
+                self.assertEqual(len(slices), limit)
+                for span, (ts, bid) in zip(slices, [(2.0, "a"), (7.0, "c")]):
+                    (event,) = span.events
+                    self.assertEqual(event.event_name, "schedule")
+                    self.assertEqual(event.ts, rts.convert_time_to_realtime_ns(ts))
+                    self.assertEqual(event.attrs, {"bid": bid})
+                self.assertEqual(
+                    [
+                        (c.args[0], c.args[2])
+                        for c in stats.trace_ctx.trace_event.call_args_list
+                    ],
+                    [
+                        (name, rts.convert_time_to_realtime_ns(ts))
+                        for name, ts in [
+                            ("schedule", 1.0),
+                            ("retract", 5.0),
+                            ("schedule", 6.0),
+                        ]
+                    ],
+                )
+                self.assertEqual(stats.decode_ct, 2)
+                self.assertEqual(stats.last_decode_scheduled_time, 7.0)
+
     def test_requests_have_independent_limits(self):
         long_request = self._stats()
         short_request = self._stats()
@@ -415,7 +458,11 @@ class TestQueueTimeAcrossRetraction(CustomTestCase):
         with mock.patch.object(stats, "trace_slice") as trace_slice:
             stats.set_last_decode_finish_time(self.T0 + 1.30)
         trace_slice.assert_called_once_with(
-            rts.RequestStage.DECODE_LOOP, self.T0 + 1.25, self.T0 + 1.30, mock.ANY
+            rts.RequestStage.DECODE_LOOP,
+            self.T0 + 1.25,
+            self.T0 + 1.30,
+            mock.ANY,
+            events=None,
         )
 
     def test_prefill_retry_reset_discards_earlier_attempt_waits(self):

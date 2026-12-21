@@ -36,6 +36,7 @@ from sglang.srt.observability.metrics_collector import (
 )
 from sglang.srt.observability.trace import (
     SpanAttributes,
+    TraceEvent,
     TraceNullContext,
     TraceReqContext,
     TraceSliceContext,
@@ -362,6 +363,7 @@ class ReqTimeStatsBase:
         start_time: float,
         end_time: float,
         attrs: Optional[Dict] = None,
+        events: Optional[List[TraceEvent]] = None,
     ):
         if self.trace_ctx.tracing_enable:
             _slice = TraceSliceContext(
@@ -370,6 +372,7 @@ class ReqTimeStatsBase:
                 end_time_ns=convert_time_to_realtime_ns(end_time),
                 level=stage.level,
                 attrs=attrs,
+                events=events,
             )
             self.trace_ctx.trace_slice(_slice)
 
@@ -729,6 +732,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     last_chunked_prefill_finish_time: float = 0.0
     last_decode_finish_time: float = 0.0
     decode_ct: int = 0
+    _pending_decode_schedules: Optional[List[TraceEvent]] = None
     last_decode_scheduled_time: float = 0.0
     last_forward_entry_time: float = 0.0
     last_prefill_finished_time: float = 0.0
@@ -809,6 +813,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         self.last_chunked_prefill_finish_time = 0.0
         self.last_decode_finish_time = 0.0
         self.last_decode_scheduled_time = 0.0
+        self._pending_decode_schedules = None
 
         if self.trace_ctx.tracing_enable:
             self.trace_ctx.trace_event("retract", 1, convert_time_to_realtime_ns(ts))
@@ -1000,7 +1005,9 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
                 or self.decode_ct < SGLANG_TRACE_DECODE_MAX_STEPS
             ):
                 attrs = {"decode_ct": self.decode_ct}
-                self.trace_slice(stage, last_time, ts, attrs)
+                pending = self._pending_decode_schedules
+                events = [pending.pop(0)] if pending else None
+                self.trace_slice(stage, last_time, ts, attrs, events=events)
             self.decode_ct += 1
 
     def set_last_scheduled_time(self, forward_mode: ForwardMode, ts=None, attrs=None):
@@ -1023,9 +1030,25 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
                 )
                 self.last_decode_finish_time = ts
 
-            self.trace_ctx.trace_event(
-                "schedule", 3, convert_time_to_realtime_ns(ts), attrs
-            )
+            if SGLANG_TRACE_DECODE_MAX_STEPS < 0 or not forward_mode.is_decode():
+                self.trace_ctx.trace_event(
+                    "schedule", 3, convert_time_to_realtime_ns(ts), attrs
+                )
+            elif (
+                self.trace_ctx.trace_level >= 3
+                and self.decode_ct < SGLANG_TRACE_DECODE_MAX_STEPS
+            ):
+                # Overlap may schedule another step before the previous one finishes.
+                # Export the event with its completed loop, not with an enclosing span.
+                if self._pending_decode_schedules is None:
+                    self._pending_decode_schedules = []
+                pending = self._pending_decode_schedules
+                if self.decode_ct + len(pending) < SGLANG_TRACE_DECODE_MAX_STEPS:
+                    pending.append(
+                        TraceEvent(
+                            "schedule", convert_time_to_realtime_ns(ts), attrs or {}
+                        )
+                    )
 
         if forward_mode.is_decode():
             self.last_decode_scheduled_time = ts

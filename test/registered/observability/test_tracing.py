@@ -449,6 +449,23 @@ class TestTraceServer(CustomTestCase):
             else:
                 self.assertEqual(count, limit, trace_id)
 
+        if limit is not None:
+            for span in self.collector.get_spans():
+                if span.trace_id not in counts:
+                    continue
+                decode_schedules = [
+                    event
+                    for event in span.events
+                    if event["name"] == "schedule"
+                    and any(
+                        attr["key"] == "forward_mode"
+                        and attr["value"].get("string_value") == "decode"
+                        for attr in event["attributes"]
+                    )
+                ]
+                expected = 1 if span.name == RequestStage.DECODE_LOOP.stage_name else 0
+                self.assertEqual(len(decode_schedules), expected, span.name)
+
     def test_batch_request(self):
         """Test tracing with batch requests (multiple prompts in one request)."""
         response = requests.get(f"{DEFAULT_URL_FOR_TEST}/set_trace_level?level=1")
