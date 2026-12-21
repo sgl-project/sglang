@@ -85,6 +85,27 @@ class TestNpuDcpIndexK(unittest.TestCase):
         # The 11-token request uses three pages but occupies two full DCP cycles.
         self.assertEqual(table.tolist(), [[0, 0, 0, 0], [0, 1, 2, 0], [4, 0, 0, 0]])
 
+    def test_verify_restores_each_dcp_rank_after_overlapping_tp_slices(self):
+        parallel = SimpleNamespace(attn_tp_size=16, attn_dcp_size=2)
+        rows = torch.arange(20)
+        plans, parts = [], []
+        with patch.object(dsa_index_k, "get_parallel", return_value=parallel):
+            for rank in range(16):
+                parallel.attn_tp_rank = rank
+                parallel.attn_dcp_rank = rank % 2
+                plan = dsa_index_k.DcpVerify((None, None, None), len(rows), "cpu")
+                plans.append(plan)
+                # Encode row and DCP owner to catch cross-rank mixups.
+                parts.append(rows[plan.part] * 2 + rank % 2)
+            small = dsa_index_k.DcpVerify((None, None, None), 5, "cpu")
+            self.assertIsNone(small.part)
+
+        self.assertEqual({part.numel() for part in parts}, {3})
+        gathered = torch.cat(parts)
+        for rank, plan in enumerate(plans):
+            restored = gathered.index_select(0, plan.restore)
+            torch.testing.assert_close(restored, rows * 2 + rank % 2)
+
     def test_verify_preserves_fp32_scores_and_each_query_frontier(self):
         for arch35 in (False, True):
             with (

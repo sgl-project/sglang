@@ -426,6 +426,10 @@ def forward_dsa_prepare_npu(
         is_mla_preprocess_enabled()
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
     )
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+    use_dcp = backend.uses_dcp_partial_attention(forward_batch)
+    verify = backend.forward_metadata.dcp_verify if use_dcp else None
+    gather_done = None
     if mla_preprocess_used:
         (
             q_pe,
@@ -460,11 +464,24 @@ def forward_dsa_prepare_npu(
             q_lora = q.clone()  # required for topk_indices
 
             q_event = None
-            if m.alt_stream is not None:
-                m.alt_stream.wait_stream(torch.npu.current_stream())
-                with torch.npu.stream(m.alt_stream):
+            overlap_q = verify is not None and m.rotary_emb is None
+            stream = verify.stream if overlap_q else m.alt_stream
+            if stream is not None:
+                stream.wait_stream(torch.npu.current_stream())
+                with torch.npu.stream(stream):
                     q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
-                    q_event = m.alt_stream.record_event()
+                    if overlap_q:
+                        q_lora.record_stream(stream)
+                        raw, pos = q.split(
+                            [m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1
+                        )
+                        expanded = batch_matmul_transpose(raw, m.w_kc, impl="ascendc")
+                        q_nope_out, q_pe = verify.ops.dcp_aiv_gather_q(
+                            expanded, pos, verify.context
+                        )
+                        gather_done = stream.record_event()
+                    else:
+                        q_event = stream.record_event()
             else:
                 q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
 
@@ -508,9 +525,9 @@ def forward_dsa_prepare_npu(
                 k_nope = m.kv_a_layernorm(k_nope)
             q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
 
-        q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
-
-        q_nope_out = batch_matmul_transpose(q_nope, m.w_kc, impl="torch_npu")
+        if gather_done is None:
+            q_nope, q_pe = q.split([m.qk_nope_head_dim, m.qk_rope_head_dim], dim=-1)
+            q_nope_out = batch_matmul_transpose(q_nope, m.w_kc, impl="torch_npu")
 
         # NoPE layers (skip_rope=True, rotary_emb=None) skip rope entirely,
         # mirroring the None guard in forward_mla_prepare_npu.
@@ -537,7 +554,6 @@ def forward_dsa_prepare_npu(
                 latent_cache, forward_batch, k_nope, k_pe
             )
 
-    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
         topk_indices = m.indexer(
             hidden_states,
@@ -551,7 +567,7 @@ def forward_dsa_prepare_npu(
         # DSA layers that skip the indexer reuse ``prev_topk_indices``. Remap
         # only when a fresh global top-k is produced so shared-index layers do
         # not repeat the same DCP partitioning work.
-        if backend.uses_dcp_partial_attention(forward_batch):
+        if use_dcp and verify is None:
             parallel = runtime_context.get_parallel()
             topk_indices = dcp_layout.remap_dcp_sparse_indices(
                 topk_indices,
@@ -561,7 +577,12 @@ def forward_dsa_prepare_npu(
     else:
         topk_indices = prev_topk_indices
 
-    if backend.uses_dcp_partial_attention(forward_batch):
+    if gather_done is not None:
+        stream = torch.npu.current_stream()
+        stream.wait_event(gather_done)
+        q_nope_out.record_stream(stream)
+        q_pe.record_stream(stream)
+    elif use_dcp:
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
 
     topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
@@ -822,7 +843,10 @@ def forward_dsa_core_npu(
 
     # DCP may already have projected the partials to the narrower V dimension.
     if attn_output.shape[-1] == m.kv_lora_rank:
-        attn_output = batch_matmul_transpose(attn_output, m.w_vc, impl="torch_npu")
+        use_dcp = backend.uses_dcp_partial_attention(forward_batch)
+        verify = backend.forward_metadata.dcp_verify if use_dcp else None
+        impl = "ascendc" if verify else "torch_npu"
+        attn_output = batch_matmul_transpose(attn_output, m.w_vc, impl=impl)
     attn_bmm_output = attn_output.reshape(-1, m.num_local_heads * m.v_head_dim)
 
     if gate is not None:

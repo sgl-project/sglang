@@ -676,15 +676,28 @@ class DSANPUIndexerMixin:
                 else:
                     seq_lens = metadata.dcp_seq_lens
                     local_block_table = metadata.dcp_block_tables
-                return score_sharded_index_k(
-                    q.view(-1, self.n_heads, self.head_dim),
+                verify = getattr(metadata, "dcp_verify", None)
+                part = verify.part if verify and not input_on_attn_tp_slices else None
+                query = q.view(-1, self.n_heads, self.head_dim)
+                if part is not None:
+                    weights = weights.reshape(query.shape[:-1])[part]
+                    query = query[part]
+                    seq_lens = seq_lens[part]
+                    local_block_table = local_block_table[part]
+                result = score_sharded_index_k(
+                    query,
                     past_key_states,
                     weights,
                     self.index_topk,
                     seq_lens,
                     local_block_table,
                     parallel.dcp_group,
+                    local_only=verify is not None,
                 )
+                if part is not None:
+                    gathered = parallel.attn_tp_group.all_gather(result, dim=0)
+                    return gathered.index_select(0, verify.restore)
+                return result
             pages, block_table = metadata.index_k_prefill_gather_plan
             local_keys = past_key_states.index_select(0, pages)
             # Insert rank after the token axis to restore token order in each request.

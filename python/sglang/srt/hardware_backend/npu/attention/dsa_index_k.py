@@ -1,7 +1,68 @@
 import torch
 
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import async_h2d_tensor
+
+if is_npu():
+    import triton
+    import triton.language as tl
+    import triton.language.extra.cann.extension as ascend
+
+    @triton.jit
+    def _compact_local(best, indices, lens, out, rank: tl.constexpr, K: tl.constexpr):
+        row = tl.program_id(0)
+        col = tl.arange(0, K)
+        offset = row * K
+        slot = tl.load(best + offset + col).to(tl.int32) - rank * K
+        local = tl.load(indices + offset + col)
+        found = tl.gather(local, slot & (K - 1), axis=0)
+        keep = (slot >= 0) & (slot < K) & (found >= 0) & (found < tl.load(lens + row))
+        # Pack winners in score order, leaving -1 after the last local token.
+        order = ascend.sort(tl.where(keep, col, K).to(tl.float32), dim=-1).to(tl.int32)
+        packed = tl.gather(found, order & (K - 1), axis=0)
+        tl.store(out + offset + col, tl.where(order < K, packed, -1))
+
+
+class DcpVerify:
+    """Graph-local plan for a small Kimi target Verify batch."""
+
+    MAX_ROWS = 20  # Four concurrent DFlash requests with five queries each.
+
+    @staticmethod
+    def init_aiv(heads):
+        try:
+            import sgl_kernel_npu.operators.attention.dcp_aiv as ops
+        except ModuleNotFoundError:
+            return None  # Older sgl-kernel-npu releases use the standard DCP path.
+        group = get_parallel().dcp_group.device_group
+        context = ops.DcpAivContext(group, heads_per_rank=heads).initialize()
+        return ops, context, torch.npu.Stream()
+
+    def __init__(self, aiv, rows, device):
+        self.ops, self.context, self.stream = aiv
+        parallel = get_parallel()
+        dcp = parallel.attn_dcp_size
+        copies = parallel.attn_tp_size // dcp
+        self.part = self.restore = None
+        if rows <= copies:
+            return
+        # Equal widths keep the collectives matched. Adjacent groups can overlap
+        # by one row, so select only the owned rows of our DCP rank afterwards.
+        width = (rows + copies - 1) // copies
+        starts = [i * rows // copies for i in range(copies + 1)]
+        start = starts[parallel.attn_tp_rank // dcp]
+        self.part = slice(start, start + width)
+        self.restore = torch.tensor(
+            [
+                (i * dcp + parallel.attn_dcp_rank) * width + j
+                for i in range(copies)
+                for j in range(starts[i + 1] - starts[i])
+            ],
+            dtype=torch.int32,
+            device=device,
+        )
 
 
 def plan_index_k_prefill_gather(
@@ -38,6 +99,8 @@ def score_sharded_index_k(
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
     group,
+    *,
+    local_only: bool = False,
 ) -> torch.Tensor:
     if query.shape[0] == 0 or block_table.shape[1] == 0:
         return query.new_full((query.shape[0], topk), -1, dtype=torch.int32)
@@ -76,11 +139,22 @@ def score_sharded_index_k(
     )
     indices, scores = indices.squeeze(1), scores.squeeze(1)
     valid = (indices >= 0) & (indices < seq_lens[:, None])
+    scores = scores.masked_fill(~valid, -torch.inf)
+    if local_only:
+        # Candidate slots encode their source rank, so only scores cross ranks.
+        gathered = group.all_gather(scores.view(torch.int32), dim=-1)
+        best = gathered.view(torch.float32).topk(topk, dim=-1).indices
+        out = torch.empty_like(indices, memory_format=torch.contiguous_format)
+        rank = group.rank_in_group
+        _compact_local[(query.shape[0],)](
+            best.contiguous(), indices.contiguous(), seq_lens, out, rank, topk
+        )
+        return out
+
     global_indices = (indices * group.world_size + group.rank_in_group).masked_fill_(
         ~valid, -1
     )
     # One HCCL gather preserves the FP32 score bits and int32 positions.
-    scores = scores.masked_fill(~valid, -torch.inf)
     candidates = group.all_gather(
         torch.stack((scores.view(torch.int32), global_indices), dim=1), dim=-1
     )

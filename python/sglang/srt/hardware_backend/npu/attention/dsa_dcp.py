@@ -28,8 +28,8 @@ def forward_dcp_sparse_attention(
     speculative_num_draft_tokens: int | None,
     scaling: float,
     fp8_attention: Callable | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute one rank's sparse partial attention and natural-log LSE."""
+) -> tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
+    """Return local attention and either LSE or the raw statistics for AIV."""
 
     is_target_verify = forward_batch.forward_mode.is_target_verify()
     if is_target_verify:
@@ -103,6 +103,8 @@ def forward_dcp_sparse_attention(
             packed_kv=k_nope.view(torch.uint8),
             **kwargs,
         )
+    if getattr(forward_metadata, "dcp_verify", None) is not None:
+        return attn_out, (softmax_max, softmax_sum)
     lse = softmax_max.float() + torch.log(softmax_sum.float())
     lse = lse.permute(1, 0, 2).reshape(lse.shape[1], -1)
     if attn_out.shape[1] != num_heads:

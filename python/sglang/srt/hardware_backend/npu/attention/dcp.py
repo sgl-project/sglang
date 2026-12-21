@@ -53,6 +53,12 @@ def forward_mla_attention_npu(
             module.kv_lora_rank,
         )
         if backend.use_dsa:
+            if isinstance(lse, tuple):
+                verify = backend.forward_metadata.dcp_verify
+                maxima, sums = (x.transpose(0, 1).flatten(1).contiguous() for x in lse)
+                return verify.ops.dcp_aiv_output_reduce(
+                    attn_output.contiguous(), maxima, sums, verify.context
+                )
             group = get_parallel().dcp_group
             if (
                 attn_output.shape[0] >= 512

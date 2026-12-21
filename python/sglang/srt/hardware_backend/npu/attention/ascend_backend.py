@@ -24,6 +24,7 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
     is_deepseek_dsa,
     is_glm_moe_dsa,
+    is_kimi_k31,
 )
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
@@ -37,6 +38,7 @@ from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
     forward_dcp_sparse_attention,
 )
 from sglang.srt.hardware_backend.npu.attention.dsa_index_k import (
+    DcpVerify,
     plan_index_k_prefill_gather,
 )
 from sglang.srt.hardware_backend.npu.attention.mla_cache import (
@@ -56,7 +58,7 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
     get_sparse_kv_offload_mode,
     get_sparsity_driven_kv_offload_sparse_context_len,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_key_lens,
@@ -180,6 +182,7 @@ class ForwardMetadata:
     dcp_origin_out_cache_loc: Optional[torch.Tensor] = None
     # DCP target-verify inputs, expanded to one row per speculative query.
     dcp_spec_seq_lens: Optional[torch.Tensor] = None
+    dcp_verify: Optional[DcpVerify] = None
     dcp_spec_block_tables: Optional[torch.Tensor] = None
     index_k_prefill_gather_plan: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
@@ -430,7 +433,23 @@ class AscendAttnBackend(AttentionBackend):
         dense_mla = self.use_mla and not self.use_dsa
         self.dense_mla_dcp_target = dense_mla and self.dcp_size > 1
         self.dsa_dcp_target = self.use_dsa and self.dcp_size > 1
-        self.use_decode_indexer_request_shard = parallel.attn_tp_size > 1
+        self.dcp_aiv = None
+        shard_index_k = self.dsa_dcp_target and is_kimi_k31(
+            model_runner.model_config.hf_config
+        )
+        self.use_dcp_verify_aiv = (
+            shard_index_k
+            and self.dcp_size == 2
+            and parallel.attn_tp_size == 16
+            and self.model_dtype == self.kv_cache_dtype == torch.bfloat16
+            and model_runner.server_args.nnodes == 1
+            and is_npu_arch22()
+        )
+        # Request sharding assumes replicated Index-K. Each DCP pair instead
+        # needs matching query rows before either side scores its local keys.
+        self.use_decode_indexer_request_shard = (
+            parallel.attn_tp_size > 1 and not shard_index_k
+        )
         if self.use_mla:
             self.nope_padding_dtype = self.model_dtype or torch.bfloat16
             if (
@@ -1287,6 +1306,8 @@ class AscendAttnBackend(AttentionBackend):
                 device=self.device,
             )
             if self.speculative_num_draft_tokens is not None:
+                if self.use_dcp_verify_aiv and self.dcp_aiv is None:
+                    self.dcp_aiv = DcpVerify.init_aiv(self.tp_q_head_num)
                 self.graph_metadata["dcp_spec_block_tables"] = torch.zeros(
                     (
                         max_bs * self.speculative_num_draft_tokens,
@@ -1378,6 +1399,10 @@ class AscendAttnBackend(AttentionBackend):
             and forward_mode.is_target_verify()
         ):
             num_spec_rows = bs * self.speculative_num_draft_tokens
+            if self.dcp_aiv and num_spec_rows <= DcpVerify.MAX_ROWS:
+                metadata.dcp_verify = DcpVerify(
+                    self.dcp_aiv, num_spec_rows, self.device
+                )
             metadata.dcp_spec_block_tables = self.graph_metadata[
                 "dcp_spec_block_tables"
             ][:num_spec_rows]
