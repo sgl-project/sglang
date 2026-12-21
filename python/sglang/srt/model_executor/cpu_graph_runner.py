@@ -581,6 +581,7 @@ def register_fake_ops(tp_size: int):
         "fused_sigmoid_mul_cpu",
         "rotary_embedding_cpu",
         "apply_rotary_pos_emb_cpu",
+        "apply_rotary_emb_cpu",
         "multimodal_rotary_embedding_cpu",
         "apply_multidimensional_rope_cpu",
         "store_cache_cpu",
