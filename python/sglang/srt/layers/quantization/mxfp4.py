@@ -1241,27 +1241,45 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 torch.stack(gemm2_bias_shuffled).reshape(E, -1),
                 requires_grad=False,
             )
-            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
                 cuda_mxfp4_decode_moe_supported,
+                cuda_mxfp4_prefill_moe_supported,
+            )
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 reserve_trtllm_mxfp4_moe_workspace,
             )
 
-            layer.use_cuda_mxfp4_decode_moe = getattr(
-                runner_config, "is_gated", True
-            ) and cuda_mxfp4_decode_moe_supported(
-                layer,
-                "situ",
-                layer.w13_weight.shape[1] // 2,  # after the 128 padding
-                self.hidden_size,
-                self.with_bias,
-                self.flashinfer_mxfp4_moe_precision,
+            is_gated = getattr(runner_config, "is_gated", True)
+            padded_inter = layer.w13_weight.shape[1] // 2  # after the 128 padding
+            layer.use_cuda_mxfp4_decode_moe = (
+                is_gated
+                and cuda_mxfp4_decode_moe_supported(
+                    layer,
+                    "situ",
+                    padded_inter,
+                    self.hidden_size,
+                    self.with_bias,
+                    self.flashinfer_mxfp4_moe_precision,
+                )
             )
-            reserve_trtllm_mxfp4_moe_workspace(
-                layer=layer,
-                hidden_size=self.hidden_size,
-                intermediate_size=self.intermediate_size_per_partition,
-                precision=self.flashinfer_mxfp4_moe_precision,
+            layer.use_cuda_mxfp4_prefill_moe = (
+                is_gated
+                and cuda_mxfp4_prefill_moe_supported(
+                    layer,
+                    "situ",
+                    padded_inter,
+                    self.hidden_size,
+                    self.with_bias,
+                    self.flashinfer_mxfp4_moe_precision,
+                )
             )
+            if not layer.use_cuda_mxfp4_prefill_moe:
+                reserve_trtllm_mxfp4_moe_workspace(
+                    layer=layer,
+                    hidden_size=self.hidden_size,
+                    intermediate_size=self.intermediate_size_per_partition,
+                    precision=self.flashinfer_mxfp4_moe_precision,
+                )
             return
         if self.use_aiter_moe:
             if getattr(layer, "w13_weight_bias", None) is not None:
@@ -1990,6 +2008,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             hidden_size=self.hidden_size,
             flashinfer_mxfp4_moe_precision=self.flashinfer_mxfp4_moe_precision,
             use_cuda_mxfp4_decode_moe=layer.use_cuda_mxfp4_decode_moe,
+            use_cuda_mxfp4_prefill_moe=layer.use_cuda_mxfp4_prefill_moe,
         )
 
     def apply(
