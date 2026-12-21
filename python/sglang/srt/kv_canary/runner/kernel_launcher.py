@@ -78,6 +78,7 @@ def launch_endpoints_per_forward(
     violation_log: ViolationLog,
     real_kv_hash_mode: RealKvHashMode,
     enable_verify_token_assert: bool,
+    skip_unknown_stored_token: bool = False,
 ) -> None:
     if expected_inputs is not None and (
         expected_inputs.tokens.shape != inputs.input_ids.shape
@@ -107,6 +108,7 @@ def launch_endpoints_per_forward(
             expected_inputs=expected_inputs,
             violation_log=violation_log,
             real_kv_hash_mode=real_kv_hash_mode,
+            skip_unknown_stored_token=skip_unknown_stored_token,
         )
 
 

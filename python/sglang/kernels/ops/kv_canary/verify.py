@@ -306,6 +306,7 @@ def launch_canary_verify_kernel(
     plan: VerifyPlan | ForwardChecks,
     check_verify_expected_token: bool,
     check_fingerprint: bool = True,
+    skip_unknown_stored_token: bool = False,
 ) -> None:
     """Verify cached labels from a forward or an explicit tree sweep.
 
@@ -331,6 +332,9 @@ def launch_canary_verify_kernel(
         plan: A forward borrows stable attention storage. A sweep supplies explicit entries.
         check_fingerprint: Compare each row's real_kv_hash with its bytes. Off for the head pass: the
             rows a forward's head stamps carry no fingerprint until its tail seals them.
+        skip_unknown_stored_token: Do not compare a row whose stored token is ``UNKNOWN_TOKEN`` with
+            the request's: a draft step whose rows can hold its own guesses labels them so. Off, an
+            unknown stored token against a known expected one is a token mismatch.
 
     A forward skips inaccessible slots and reports them as unbound. A chain
     link requires an adjacent visible predecessor, except at position zero,
@@ -390,6 +394,7 @@ def launch_canary_verify_kernel(
             plan=plan,
             check_verify_expected_token=check_verify_expected_token,
             check_fingerprint=check_fingerprint,
+            skip_unknown_stored_token=skip_unknown_stored_token,
         )
         return
 
@@ -450,6 +455,7 @@ def launch_canary_verify_kernel(
         source_params,
         len(real_kv_sources),
         int(context.real_kv_hash_mode),
+        bool(check_verify_expected_token and skip_unknown_stored_token),
     )
 
 

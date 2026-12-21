@@ -72,6 +72,7 @@ class CanaryE2EBase(CapturedServerE2EBase):
             "swa",
             "dsv4",
             "eagle",
+            "eagle3",
         ]
     ]
     kv_canary_mode: ClassVar[CanaryMode]

@@ -52,7 +52,10 @@ class CanaryEndpoint:
         expected_inputs: ExpectedInputs | None,
         violation_log: ViolationLog,
         real_kv_hash_mode: RealKvHashMode,
+        skip_unknown_stored_token: bool = False,
     ) -> None:
+        """``skip_unknown_stored_token``: this forward's rows can hold its
+        draft's own guesses, labelled unknown; only they skip the token check."""
         if is_sweep_tag(self.kernel_kind):
             raise NotImplementedError(
                 f"kv-canary: launch_per_forward not supported on sweep endpoint {self.kernel_kind.name}"
@@ -67,6 +70,7 @@ class CanaryEndpoint:
             plan=verify_plan,
             check_verify_expected_token=enable_verify_token_assert,
             check_fingerprint=self._seals,
+            skip_unknown_stored_token=skip_unknown_stored_token,
         )
         self._launch_write(
             context=context,

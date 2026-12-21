@@ -214,6 +214,30 @@ class TestPrefix(CustomTestCase):
         for c in self.check.counters:
             self.assertEqual(c["mismatched"], 2)
 
+    def test_mixed_acceptance_and_terminal_cut(self):
+        # Width three. Each prior output is the root of this verify. The
+        # rejected suffix and the new bonus must not be counted as inputs.
+        reqs = []
+        observations = []
+        for i, (run, cut) in enumerate(
+            [([44], None), ([44, 55, 66], None), ([44, 55, 66], 3), ([44], 1)]
+        ):
+            req = NS(**vars(self.req))
+            req.output_ids = [33] + run
+            req.finished_len = cut
+            reqs.append(req)
+            ids = [11, 22, 33, 44, 55]
+            observations.append([5] + [pair(ids[:n])[1] for n in range(2, 6)])
+        step = PrefixStep(
+            1, 4, (-1,) * 4, (0,) * 4, speculative=True, output_starts=(1, 1, 1, 1)
+        )
+        payload = PrefixObservation(step, torch.tensor([observations, observations]))
+        self.check.consume(
+            NS(prefix_step=step, launched_reqs=reqs),
+            NS(prefix_observation=payload, accept_lens_cpu=[1, 3, 3, 1]),
+        )
+        self.assertEqual([r.canary_prefix.length for r in reqs], [3, 5, 4, 2])
+
     def test_cancel_and_rewind(self):
         self.req.retraction_count = 1
         self.consume([-2, 0])
@@ -335,6 +359,64 @@ class TestPrefix(CustomTestCase):
             observe_prefix=False,
         )
         self.assertEqual(target_bytes - draft_bytes, 2 * 2 * 4 * 8)
+
+    def test_prefix_result_gathers_candidate_hashes_across_all_label_layouts(self):
+        """Speculative candidate hash gather works on flat, strided S=1, packed
+        paged S=4, and gapped paged S=4 label views."""
+        from sglang.kernels.ops.kv_canary.consts import CANARY_FIELD_PREV_HASH
+        from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+        from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
+
+        # 8 logical slots across 4 distinct physical layouts.
+        base_vals = [100 + i for i in range(8)]
+        flat = torch.zeros((8, 32), dtype=torch.uint8)
+        flat.view(torch.int64)[:, CANARY_FIELD_PREV_HASH] = torch.tensor(base_vals)
+
+        strided_backing = torch.zeros((8, 64), dtype=torch.uint8)
+        strided = strided_backing[:, :32]
+        strided.view(torch.int64)[:, CANARY_FIELD_PREV_HASH] = torch.tensor(base_vals)
+
+        packed = torch.zeros((2, 4, 32), dtype=torch.uint8)
+        packed.view(torch.int64)[:, :, CANARY_FIELD_PREV_HASH] = torch.tensor(
+            base_vals
+        ).view(2, 4)
+
+        gapped_backing = torch.zeros((2, 4 * 32 + 32), dtype=torch.uint8)
+        gapped = gapped_backing[:, : 4 * 32].as_strided((2, 4, 32), (160, 32, 1))
+        gapped.view(torch.int64)[:, :, CANARY_FIELD_PREV_HASH] = torch.tensor(
+            base_vals
+        ).view(2, 4)
+
+        for name, labels in (
+            ("flat", flat),
+            ("strided_s1", strided),
+            ("packed_paged", packed),
+            ("gapped_paged", gapped),
+        ):
+            with self.subTest(layout=name):
+                mgr = NS(
+                    prefix_generation=5,
+                    _candidate_width=2,
+                    _bands=(
+                        CanaryBand(
+                            kind=PoolKind.FULL,
+                            labels=labels,
+                            real_kv_sources=(),
+                            kv_token_id_vs_position_offset=0,
+                        ),
+                    ),
+                    _workspace=NS(
+                        observations=torch.tensor(
+                            [[[4, 999], [6, 888]]], dtype=torch.int64
+                        ),
+                        write_rows=(torch.tensor([1, 5, 3, 7], dtype=torch.int64),),
+                    ),
+                )
+                out = CanaryManager.prefix_result(mgr, before=4, lanes=2)
+                self.assertEqual(
+                    out.tolist(),
+                    [[[4, 101, 105, 999], [6, 103, 107, 888]]],
+                )
 
 
 if __name__ == "__main__":

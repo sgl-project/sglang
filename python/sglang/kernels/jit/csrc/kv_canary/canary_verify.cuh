@@ -57,6 +57,7 @@ struct VerifyKernelParams {
   RealKvSourceHandle sources[kMaxRealKvSources];
   int32_t num_sources;
   RealKvHashMode real_kv_hash_mode;
+  bool skip_unknown_stored_token;
 };
 
 // Each lane borrows one packed row or one strided row of page numbers.
@@ -163,7 +164,8 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
       fail_reason_bits |= FailReason::kVerifyChainHashMismatch;
     }
     if constexpr (CHECK_VERIFY_EXPECTED_TOKEN) {
-      if (expected_input_id != -1 && stored_token != expected_input_id) {
+      const bool guessed = p.skip_unknown_stored_token && stored_token == kUnknownToken;
+      if (expected_input_id != kUnknownToken && !guessed && stored_token != expected_input_id) {
         fail_reason_bits |= FailReason::kVerifyTokenMismatch;
       }
     }
@@ -236,7 +238,8 @@ struct CanaryVerifyKernel {
       tvm::ffi::TensorView real_kv_buf_3,
       tvm::ffi::TensorView real_kv_source_params,
       int64_t num_sources,
-      int64_t real_kv_hash_mode) {
+      int64_t real_kv_hash_mode,
+      bool skip_unknown_stored_token) {
     using namespace host;
 
     SymbolicSize N_verify = {"verify_capacity"};
@@ -335,6 +338,7 @@ struct CanaryVerifyKernel {
         device_);
     p.num_sources = static_cast<int32_t>(num_sources);
     p.real_kv_hash_mode = static_cast<RealKvHashMode>(real_kv_hash_mode);
+    p.skip_unknown_stored_token = skip_unknown_stored_token;
 
     const uint32_t grid = kPersistentBlocks;
     LaunchKernel(grid, kVerifyBlockSize, device)(

@@ -1943,6 +1943,7 @@ class TestVerifyExpectedInputIds:
         stored_token: int,
         expected_input_id: int,
         check_verify_expected_token: bool = True,
+        skip_unknown_stored_token: bool = False,
     ) -> FakeViolationLog:
         buf_pair = _buf_pair()
         _stamp_head(buf_pair, slot_idx=1, token=stored_token)
@@ -1953,8 +1954,32 @@ class TestVerifyExpectedInputIds:
             buf_pair=buf_pair,
             plan_pair=plan_pair,
             check_verify_expected_token=check_verify_expected_token,
+            skip_unknown_stored_token=skip_unknown_stored_token,
         )
         return cuda_log
+
+    def test_an_unknown_stored_token_is_a_mismatch(self) -> None:
+        """A label recording its token as unknown, against a known expected token,
+        is reported unless the launch's rows can hold guesses."""
+        log = self._run(stored_token=consts.UNKNOWN_TOKEN, expected_input_id=17)
+        assert _n_violations(log) == 1
+        assert_only_bits_set(
+            _fail_bits(log), int(consts.FailReason.VERIFY_TOKEN_MISMATCH)
+        )
+
+    def test_a_launch_that_labels_guesses_skips_only_an_unknown_stored_token(
+        self,
+    ) -> None:
+        skipped = self._run(
+            stored_token=consts.UNKNOWN_TOKEN,
+            expected_input_id=17,
+            skip_unknown_stored_token=True,
+        )
+        assert _n_violations(skipped) == 0
+        wrong = self._run(
+            stored_token=16, expected_input_id=17, skip_unknown_stored_token=True
+        )
+        assert _n_violations(wrong) == 1
 
     def test_sentinel_skips_token_check(self) -> None:
         """``expected_input_id == -1`` must not fire even if stored token differs."""
