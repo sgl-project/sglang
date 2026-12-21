@@ -186,7 +186,7 @@ def test_model_mha_k_concat_fa3_fp8():
     )
 
 
-@pytest.mark.parametrize("num_tokens", NUM_TOKENS_LIST)
+@pytest.mark.parametrize("num_tokens", [0, *NUM_TOKENS_LIST])
 def test_concat_mla_k_jit_vs_torch(num_tokens: int) -> None:
     """Test JIT kernel against PyTorch reference."""
     k_jit = torch.empty(
@@ -234,7 +234,7 @@ DIM_1_LIST = [1, 2, 4, 8, 16, 128]
 
 @pytest.mark.parametrize(
     "dim_0,dim_1",
-    list(itertools.product(DIM_0_LIST, DIM_1_LIST)),
+    [(0, 8), (4, 0), *itertools.product(DIM_0_LIST, DIM_1_LIST)],
 )
 def test_concat_mla_absorb_q_jit_vs_torch(dim_0: int, dim_1: int) -> None:
     """Test JIT kernel against PyTorch reference."""

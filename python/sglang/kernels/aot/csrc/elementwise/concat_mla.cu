@@ -93,6 +93,7 @@ void concat_mla_k(at::Tensor k, at::Tensor k_nope, at::Tensor k_rope) {
   TORCH_CHECK_EQ(k.stride(2), 1);
   TORCH_CHECK_EQ(k_nope.stride(2), 1);
   TORCH_CHECK_EQ(k_rope.stride(2), 1);
+  if (k.numel() == 0) return;
 
   const auto stream = at::cuda::getCurrentCUDAStream().stream();
 
@@ -190,13 +191,14 @@ void concat_mla_absorb_q(at::Tensor a, at::Tensor b, at::Tensor out) {
   check_tensor_concat_mla_absorb_q(b, B_LAST_DIM);
   check_tensor_concat_mla_absorb_q(out, A_LAST_DIM + B_LAST_DIM);
 
-  const auto stream = at::cuda::getCurrentCUDAStream().stream();
-
   TORCH_CHECK_EQ(a.size(0) * a.size(1), b.size(0) * b.size(1));
   TORCH_CHECK_EQ(a.size(1), b.size(1));
-  const int num_items = a.size(0) * a.size(1);
+  if (a.numel() == 0) return;
+
+  const auto stream = at::cuda::getCurrentCUDAStream().stream();
 
   constexpr int num_warps_per_block = 32;
+  const int num_items = a.size(0) * a.size(1);
   const int grid_size = ceil_div(num_items, num_warps_per_block);
   const int block_size = num_warps_per_block * 32;
 
