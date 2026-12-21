@@ -1929,7 +1929,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         )
         # Pre-SM89 CUDA: block-wise FP8 experts can be requantized in place to
         # block-wise INT8 and run on the Triton INT8 W8A8 path (Ampere INT8
-        # tensor cores).
+        # tensor cores). Only activate when the resolved runner is Triton: if
+        # another pre-SM89 path (e.g. the Marlin W8A16 runner) is resolved for
+        # auto, leave the weights in FP8 for that runner; an explicit Triton
+        # backend still opts into this path.
         self.int8_block_fallback = False
         if _is_cuda and not cutlass_fp8_supported():
             major, minor = get_device_capability()
@@ -1939,6 +1942,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 and not self.convert_mxfp8_to_block
                 and not self.is_fp4_expert
                 and list(self.weight_block_size or []) == [128, 128]
+                and (
+                    self._configured_runner_backend.is_auto()
+                    or self._configured_runner_backend.is_triton()
+                )
+                and self._resolve_moe_runner_backend().is_triton()
             ):
                 self.int8_block_fallback = True
                 print_info_once(
