@@ -196,6 +196,24 @@ class TestFlashKDASoftplusCPU(CustomTestCase):
                     expected,
                 )
 
+    def test_capture_check_without_cuda_driver(self):
+        with (
+            patch.object(torch.cuda, "is_available", return_value=False),
+            patch.object(
+                torch.cuda,
+                "is_current_stream_capturing",
+                side_effect=AssertionError("capture query must not run without CUDA"),
+            ),
+        ):
+            self.assertFalse(
+                kda_flashkda.FlashKDAKernel._should_fall_back(
+                    lower_bound=-5.0,
+                    is_spec_decode=False,
+                    query_start_loc=torch.tensor([0, 128]),
+                    extend_seq_lens_cpu=[128],
+                )
+            )
+
     def test_softplus_schema_detection(self):
         schemas = (
             (
