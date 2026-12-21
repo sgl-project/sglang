@@ -73,7 +73,8 @@ def test_fused_kv_write_declines_translated_locs(monkeypatch):
 @pytest.mark.parametrize("rows", [1, 64, 128])
 def test_apply_wo_ud_matches_hipblaslt(rows):
     """Attention's wo_ud on ROCm at TP8 (K 768): aiter's Triton GEMM where it routes, up to
-    64 rows, is bitwise F.linear (hipBLASLt); larger batches keep the layer's own path."""
+    64 rows, is within fp32 summation error of the exact product, as F.linear (hipBLASLt) is;
+    larger batches keep the layer's own path."""
     from sglang.srt.models.inkling_common import inkling2_attn_hip
 
     if inkling2_attn_hip._aiter_a16w16 is None:
@@ -90,10 +91,19 @@ def test_apply_wo_ud_matches_hipblaslt(rows):
 
     torch.manual_seed(rows)
     wo_ud = OutProjection((torch.randn(4608, 768, device="cuda") * 0.03).bfloat16())
+    w = wo_ud.weight.double()
     for scale in (1, 3):
         x = (torch.randn(rows, 768, device="cuda") * scale).bfloat16()
         out = inkling2_attn_hip.apply_wo_ud(wo_ud, x)
-        assert torch.equal(out, torch.nn.functional.linear(x, wo_ud.weight))
+        if rows > 64:
+            assert torch.equal(out, torch.nn.functional.linear(x, wo_ud.weight))
+            continue
+        # Both GEMMs sum the exact bf16 products in fp32, in an order that depends on the
+        # kernel hipBLASLt picks, so they need not be bitwise equal. Bound the error against
+        # fp64: twice the worst case of an fp32 sum over K, plus one bf16 ulp.
+        ref = x.double() @ w.T
+        fp32_sum = (x.double().abs() @ w.abs().T) * (2 * 768 * 2.0**-24)
+        assert ((out.double() - ref).abs() <= fp32_sum + ref.abs() * 2.0**-7).all()
     assert wo_ud.calls == (0 if rows <= 64 else 2)
 
 
