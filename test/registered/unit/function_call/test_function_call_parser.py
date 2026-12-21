@@ -5354,6 +5354,29 @@ class TestGemma4Detector(CustomTestCase):
         self.assertIsInstance(result[3], dict)
         self.assertEqual(result[3]["key"], "val")
 
+    def test_parse_gemma4_nested_array_with_brackets_in_strings(self):
+        """Brackets inside delimited string elements must not corrupt nested
+        array depth tracking."""
+        result = _parse_gemma4_array(
+            '[<|"|>a]b<|"|>, <|"|>c[d<|"|>], [<|"|>e[f]g<|"|>], <|"|>tail<|"|>'
+        )
+        self.assertEqual(result, [["a]b", "c[d"], ["e[f]g"], "tail"])
+
+        text = (
+            '<|tool_call>call:matrix{rows:[[<|"|>x]y<|"|>, 1], [<|"|>z[w<|"|>, 2]]}'
+            "<tool_call|>"
+        )
+        tools = [
+            function_tool(
+                name="matrix", parameters={"type": "object", "properties": {}}
+            )
+        ]
+        parsed = self.detector.detect_and_parse(text, tools)
+        self.assertEqual(
+            json.loads(parsed.calls[0].parameters),
+            {"rows": [["x]y", 1], ["z[w", 2]]},
+        )
+
     def test_parse_gemma4_value_types(self):
         self.assertIs(_parse_gemma4_value("true"), True)
         self.assertIs(_parse_gemma4_value("false"), False)
