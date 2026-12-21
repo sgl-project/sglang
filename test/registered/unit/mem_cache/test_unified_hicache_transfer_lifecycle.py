@@ -754,6 +754,32 @@ class TestLoadBackAdmission(_LoadBackCase):
         self.assertEqual(self.allocator.verify_byte_accounting(), [])
         self.cache.sanity_check()
 
+    def test_a_drain_ends_a_queued_backup_and_an_unacknowledged_load_back(self):
+        """A paused scheduler polls no copy, so the drain must finish them itself."""
+        self._cache(write_policy="write_through", tokens=64)
+        tokens = list(range(1, 17))
+        self._insert(tokens, 100)
+        self.cache.flush_pending_backups()
+        self.cache.writing_check()
+        self.cache.evict(EvictParams(num_tokens=len(tokens)))
+        verdict = self._adder().add_one_req(
+            self._request(tokens + list(range(17, 25))),
+            has_chunked_req=False,
+            truncation_align_size=None,
+        )
+        self.assertIs(verdict, AddReqResult.CONTINUE)
+        self.cache.ready_to_load_host_cache()
+        self._insert(list(range(100, 108)), 200)
+        self.assertTrue(self.cache.ongoing_load_back)
+        self.assertTrue(self.cache.ongoing_write_through)
+
+        self.cache.drain_host_transfers()
+
+        self.assertFalse(self.cache.transfers_in_flight())
+        self.assertFalse(self.controller.ack_write_queue)
+        self.assertFalse(self.controller.ack_load_queue)
+        self.cache.sanity_check()
+
     # Window copies name their rows by the owner's token ids and translate them
     # when submitted, so page moves need no pin while copies are queued or
     # unacknowledged.

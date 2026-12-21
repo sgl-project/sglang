@@ -838,6 +838,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         they release when they end (a backup, a load-back, a prefetch)."""
         return False
 
+    def drain_host_transfers(self) -> None:
+        """Block until the device-host copies in flight have ended, and release
+        what they hold. Caches without such copies have nothing to drain."""
+        pass
+
     def flush_pending_backups(self) -> None:
         """
         Submit queued host backups.

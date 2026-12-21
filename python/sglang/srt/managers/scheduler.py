@@ -6765,6 +6765,9 @@ class Scheduler(
                 self.disagg_decode_prealloc_queue.hold_rebootstrap(req)
             else:
                 self._add_request_to_queue(req)
+        # The paused loop never polls HiCache copies; one left in flight keeps the
+        # engine from going idle, so the flush after a weight update is refused.
+        self.tree_cache.drain_host_transfers()
 
     def _publish_paused_state(self):
         # Surface the paused state to dashboards immediately. The scheduler

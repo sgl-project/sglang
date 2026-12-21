@@ -9,6 +9,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.io_struct import PauseGenerationReqInput
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -22,6 +23,8 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
+from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.server_args import ServerArgs
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -101,6 +104,35 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.gc_freezer.on_cache_reset.assert_called_once()
         scheduler.req_to_token_pool.clear.assert_called_once()
         scheduler.token_to_kv_pool_allocator.clear.assert_called_once()
+
+    def test_flush_cache_succeeds_after_a_retract_pause_with_hicache_copies_in_flight(
+        self,
+    ):
+        """A weight update pauses with retract and then flushes. Only the running
+        loop polls HiCache copies, so one still in flight when the pause arrives
+        must not leave the flush refused for the whole pause."""
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+        scheduler = self._new_scheduler()
+        scheduler.pause_state = PauseState()
+        scheduler.enable_overlap_mlx = False
+        scheduler.kv_events_publisher = MagicMock()
+        scheduler.running_batch.reqs = []
+        scheduler.enable_hierarchical_cache = True
+        tree_cache = scheduler.tree_cache
+        tree_cache.enable_storage = False
+        tree_cache.ongoing_write_through = {1: "backup"}
+        tree_cache.ongoing_load_back = {2: "load-back"}
+
+        def drain():
+            tree_cache.ongoing_write_through.clear()
+            tree_cache.ongoing_load_back.clear()
+
+        tree_cache.drain_host_transfers.side_effect = drain
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+
+        self.assertTrue(scheduler.flush_cache())
 
     def test_paused_flush_refuses_waiting_req_holding_kv(self):
         """A PD-decode request whose KV has arrived waits holding its request

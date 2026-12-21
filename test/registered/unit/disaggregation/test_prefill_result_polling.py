@@ -220,7 +220,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.copy_stream = Mock(spec=["wait_stream"])
         self.schedule_stream = object()
         self._relay_forward_payload = Mock()
-        self.tree_cache = Mock(spec=["flush_pending_backups", "finish"])
+        self.tree_cache = Mock(
+            spec=["flush_pending_backups", "finish", "drain_host_transfers"]
+        )
         self.batch_result_processor = Mock(
             spec=[
                 "snapshot_auxiliary_output_starts",
