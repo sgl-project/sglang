@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use super::glm53::valid_documents;
 use super::pydantic_dump::{
-    continues_final_message, engine_message, normalize_tools, pydantic_bool, split_continuation,
+    continues_final_message, engine_message, normalize_tools, parse_tool_argument_str,
+    pydantic_bool, split_continuation,
 };
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
@@ -244,7 +245,7 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
 /// `FunctionResponse.model_dump()`, after `normalize_assistant_tool_call_arguments(strict=True)`:
 /// each function as its name and arguments, null when unset, and string arguments
 /// parsed to a JSON object.
-fn dump_tool_calls(message: &mut Value) -> Result<(), String> {
+fn dump_tool_calls(message: &mut Value) -> Result<(), RenderError> {
     let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
     for function in calls
         .into_iter()
@@ -252,10 +253,7 @@ fn dump_tool_calls(message: &mut Value) -> Result<(), String> {
         .filter_map(|call| call.get_mut("function"))
     {
         let arguments = match &function["arguments"] {
-            Value::String(text) => serde_json::from_str::<Value>(text)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or("assistant tool arguments must be a JSON object")?,
+            Value::String(text) => parse_tool_argument_str(text)?,
             arguments => arguments.clone(),
         };
         *function = json!({"name": function["name"], "arguments": arguments});

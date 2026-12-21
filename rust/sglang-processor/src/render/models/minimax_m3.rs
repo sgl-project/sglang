@@ -358,9 +358,9 @@ fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut Value> {
         .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
 }
 
-/// The template prints argument scalars with `{{ val }}`, so floats (orjson reads
-/// integers beyond 64 bits as floats too) reach it as Python's `repr` of them.
-/// serde_json reads JSON `-0` as `-0.0` where orjson reads the integer `0`.
+/// The template prints argument scalars with `{{ val }}`, so floats reach it as
+/// Python's `repr` of them. serde_json reads JSON `-0` as `-0.0` where the
+/// engine reads the integer `0`.
 fn python_floats(value: &mut Value) -> Result<(), RenderError> {
     match value {
         Value::Number(number) if number.is_f64() => {
