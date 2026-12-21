@@ -1523,14 +1523,23 @@ class Cosmos3DenoisingStage(PipelineStage):
             ):
                 uncached_text_tokens += seq_len
         num_layers = int(getattr(self.transformer, "num_hidden_layers", 0))
+        num_attn_heads = int(getattr(self.transformer, "num_attention_heads", 0))
         num_kv_heads = int(getattr(self.transformer, "num_key_value_heads", 0))
         head_dim = int(getattr(self.transformer, "head_dim", 0))
+        # Each cached UND V is a slice of the full QKV projection
+        # (num_attn_heads + 2 * num_kv_heads) while K_gen is a separate
+        # num_kv_heads tensor, so caching (K_gen, V) retains
+        # num_attn_heads + 3 * num_kv_heads heads per layer.
+        retained_und_heads = (
+            num_attn_heads + 3 * num_kv_heads
+            if num_attn_heads > 0
+            else 2 * num_kv_heads
+        )
         und_kv_bytes = (
-            2
-            * num_layers
+            num_layers
             * max(1, branch_batch)
             * uncached_text_tokens
-            * num_kv_heads
+            * retained_und_heads
             * head_dim
             * dtype.itemsize
         )
@@ -1539,18 +1548,22 @@ class Cosmos3DenoisingStage(PipelineStage):
     @staticmethod
     def _batched_cfg_fits(need_bytes: int, device: torch.device) -> bool:
         """Return whether free device memory covers batched CFG activations plus margin."""
-        if need_bytes <= 0 or device.type != "cuda":
+        if need_bytes <= 0 or device.type in ("cpu", "meta"):
             return True
-        free_bytes = int(
-            current_platform.get_available_gpu_memory(
-                device_id=device.index or 0, empty_cache=False
+        try:
+            free_bytes = int(
+                current_platform.get_available_gpu_memory(
+                    device_id=device.index or 0, empty_cache=False
+                )
+                * 1024**3
             )
-            * 1024**3
-        )
-        # Unused cached blocks from earlier stages are reusable by the B=2 forward.
-        free_bytes += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
-            device
-        )
+        except NotImplementedError:
+            return True
+        if device.type == "cuda":
+            # Unused cached blocks from earlier stages are reusable by the B=2 forward.
+            free_bytes += torch.cuda.memory_reserved(
+                device
+            ) - torch.cuda.memory_allocated(device)
         if need_bytes + _BATCHED_CFG_MARGIN_BYTES <= free_bytes:
             return True
         logger.info_once(

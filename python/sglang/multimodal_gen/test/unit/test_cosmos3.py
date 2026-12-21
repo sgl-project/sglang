@@ -3018,8 +3018,12 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
             model = Cosmos3OmniTransformer(cfg, hf_config={}).to(torch.float32).eval()
         with torch.no_grad():
             for name, p in model.named_parameters():
-                if "norm" not in name and p.ndim >= 2:
+                if "norm" in name:
+                    continue
+                if p.ndim >= 2:
                     torch.nn.init.normal_(p, std=0.05)
+                else:
+                    torch.nn.init.zeros_(p)
         return model
 
     def test_ragged_batched_cfg_matches_serial_and_reuses_cond_cache(self):
@@ -3126,134 +3130,100 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
             self.assertIn("uncond", model.cached_kv)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_ragged_varlen_dispatch_passes_asymmetric_bounds(self):
-        """Asymmetric varlen backends pack [u_prefix, u_gen, c_prefix, c_gen] with exact bounds."""
+    def test_ragged_varlen_dispatch_matches_serial_bf16_gqa(self):
+        """Real asymmetric varlen backend matches two serial BF16 GQA attention calls."""
+        from sglang.multimodal_gen.runtime.layers.attention.selector import (
+            get_attn_backend,
+        )
+
+        num_heads, num_kv_heads, head_dim = 4, 2, 128
         model = self._tiny_transformer().to("cuda")
-        seen_calls = []
-
-        class _FakeVarlenImpl:
-            supports_asymmetric_varlen = True
-
-            def forward_varlen(
-                self,
-                q,
-                k,
-                v,
-                *,
-                cu_seqlens,
-                max_seqlen,
-                cu_seqlens_host=None,
-                cu_seqlens_k=None,
-                max_seqlen_k=None,
-                cu_seqlens_k_host=None,
-            ):
-                seen_calls.append(
-                    (
-                        tuple(q.shape),
-                        tuple(k.shape),
-                        tuple(cu_seqlens.tolist()),
-                        tuple(cu_seqlens_k.tolist()),
-                        max_seqlen,
-                        max_seqlen_k,
-                        cu_seqlens_host,
-                        cu_seqlens_k_host,
-                    )
-                )
-                outs = []
-                for b in range(len(cu_seqlens_host) - 1):
-                    qs, qe = cu_seqlens_host[b], cu_seqlens_host[b + 1]
-                    ks, ke = cu_seqlens_k_host[b], cu_seqlens_k_host[b + 1]
-                    out_b = torch.nn.functional.scaled_dot_product_attention(
-                        q[qs:qe].unsqueeze(0).transpose(1, 2),
-                        k[ks:ke].unsqueeze(0).transpose(1, 2),
-                        v[ks:ke].unsqueeze(0).transpose(1, 2),
-                        enable_gqa=True,
-                    ).transpose(1, 2)[0]
-                    outs.append(out_b)
-                return torch.cat(outs, dim=0)
+        backend_cls = get_attn_backend(
+            head_size=head_dim,
+            dtype=torch.bfloat16,
+            supported_attention_backends=model._supported_attention_backends,
+        )
+        impl = backend_cls.get_impl_cls()(
+            num_heads=num_heads,
+            head_size=head_dim,
+            causal=False,
+            softmax_scale=head_dim**-0.5,
+            num_kv_heads=num_kv_heads,
+        )
+        if not getattr(impl, "supports_asymmetric_varlen", False):
+            self.skipTest("asymmetric varlen backend unavailable on this GPU")
 
         cross_attn = model.gen_layers[0].cross_attention
-        q = torch.randn(2, 4, 4, 16, device="cuda")
-        k = torch.randn(2, 4, 2, 16, device="cuda")
-        v = torch.randn(2, 4, 2, 16, device="cuda")
-        k_u = torch.randn(1, 3, 2, 16, device="cuda")
-        v_u = torch.randn(1, 3, 2, 16, device="cuda")
-        k_c = torch.randn(1, 6, 2, 16, device="cuda")
-        v_c = torch.randn(1, 6, 2, 16, device="cuda")
+        cross_attn.local_num_attention_heads = num_heads
+        cross_attn.head_dim = head_dim
+        serial_impl = cross_attn.attn.attn_impl
 
-        ref = cross_attn._forward_ragged_prefix_attention(
-            q, k, v, (k_u, k_c), (v_u, v_c)
-        )
-        cross_attn.attn.attn_impl = _FakeVarlenImpl()
-        got = cross_attn._forward_ragged_prefix_attention(
-            q, k, v, (k_u, k_c), (v_u, v_c)
-        )
-
-        self.assertEqual(len(seen_calls), 1)
-        (
-            q_shape,
-            k_shape,
-            cu_q,
-            cu_k,
-            max_q,
-            max_k,
-            cu_q_host,
-            cu_k_host,
-        ) = seen_calls[0]
-        self.assertEqual(q_shape, (8, 4, 16))
-        self.assertEqual(k_shape, (17, 2, 16))
-        self.assertEqual(cu_q, (0, 4, 8))
-        self.assertEqual(cu_k, (0, 7, 17))
-        self.assertEqual(max_q, 4)
-        self.assertEqual(max_k, 10)
-        self.assertEqual(cu_q_host, (0, 4, 8))
-        self.assertEqual(cu_k_host, (0, 7, 17))
-        torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
-
-    def test_flash_attn_forward_varlen_passes_asymmetric_kv_bounds(self):
-        """FlashAttentionImpl.forward_varlen forwards distinct cu_seqlens_k and skips single-seq shortcut."""
-        from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
-
-        impl = flash_attn.FlashAttentionImpl(
-            num_heads=4, head_size=16, causal=False, softmax_scale=0.25, num_kv_heads=2
-        )
-        captured = {}
-
-        def fake_fa(*args, **kwargs):
-            captured["args"] = args
-            captured["kwargs"] = kwargs
-            return args[0]
-
-        q = torch.randn(8, 4, 16)
-        k = torch.randn(17, 2, 16)
-        v = torch.randn(17, 2, 16)
-        cu_q = torch.tensor([0, 4, 8], dtype=torch.int32)
-        cu_k = torch.tensor([0, 7, 17], dtype=torch.int32)
-        with (
-            mock.patch.object(
-                flash_attn, "flash_attn_varlen_func", side_effect=fake_fa
-            ),
-            mock.patch.object(flash_attn, "fa_ver", 3),
-            mock.patch.object(
-                impl, "_request_skip_softmax_threshold", return_value=(False, None)
-            ),
-        ):
-            out = impl.forward_varlen(
-                q,
-                k,
-                v,
-                cu_seqlens=cu_q,
-                max_seqlen=4,
-                cu_seqlens_host=(0, 8),
-                cu_seqlens_k=cu_k,
-                max_seqlen_k=10,
-                cu_seqlens_k_host=(0, 7, 17),
+        torch.manual_seed(17)
+        for branch_batch in (1, 2):
+            batch_size = 2 * branch_batch
+            q = torch.randn(
+                batch_size, 17, num_heads, head_dim, device="cuda", dtype=torch.bfloat16
             )
-        self.assertIs(out, q)
-        self.assertIs(captured["kwargs"]["cu_seqlens_q"], cu_q)
-        self.assertIs(captured["kwargs"]["cu_seqlens_k"], cu_k)
-        self.assertEqual(captured["kwargs"]["max_seqlen_q"], 4)
-        self.assertEqual(captured["kwargs"]["max_seqlen_k"], 10)
+            k = torch.randn(
+                batch_size,
+                17,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            v = torch.randn(
+                batch_size,
+                17,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            k_u = torch.randn(
+                branch_batch,
+                13,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            v_u = torch.randn(
+                branch_batch,
+                13,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            k_c = torch.randn(
+                branch_batch,
+                29,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+            v_c = torch.randn(
+                branch_batch,
+                29,
+                num_kv_heads,
+                head_dim,
+                device="cuda",
+                dtype=torch.bfloat16,
+            )
+
+            # Serial two-branch reference via _LocalUSPAttention (SDPA GQA).
+            cross_attn.attn.attn_impl = serial_impl
+            ref = cross_attn._forward_ragged_prefix_attention(
+                q, k, v, (k_u, k_c), (v_u, v_c)
+            )
+            # Packed asymmetric varlen execution via the real FlashAttentionImpl.
+            cross_attn.attn.attn_impl = impl
+            got = cross_attn._forward_ragged_prefix_attention(
+                q, k, v, (k_u, k_c), (v_u, v_c)
+            )
+            torch.testing.assert_close(got, ref, rtol=1e-2, atol=2e-2)
 
     def test_denoising_stage_batches_ragged_cfg_branches(self):
         """_predict_noise_cfg_batched passes cfg_text_branches when branch lengths differ."""
@@ -3301,6 +3271,7 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
             hidden_size=4096,
             intermediate_size=12288,
             num_hidden_layers=36,
+            num_attention_heads=32,
             num_key_value_heads=8,
             head_dim=128,
             cached_kv={},
@@ -3317,11 +3288,6 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
             )
 
         server_args = types.SimpleNamespace(use_fsdp_inference=False)
-        fake_cuda_latents = types.SimpleNamespace(
-            shape=(1, 48, 1, 30, 52),
-            dtype=torch.bfloat16,
-            device=torch.device("cuda", 0),
-        )
 
         def _run_gate(
             *,
@@ -3332,16 +3298,29 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
             world_size: int = 1,
             cond_text_seq_len: int = 21,
             uncond_text_seq_len: int = 10,
+            device=None,
         ) -> bool:
             server_args.use_fsdp_inference = use_fsdp
+            fake_latents = types.SimpleNamespace(
+                shape=(1, 48, 1, 30, 52),
+                dtype=torch.bfloat16,
+                device=device or torch.device("cuda", 0),
+            )
+            cuda_alloc_kwargs = (
+                {"return_value": 0}
+                if fake_latents.device.type == "cuda"
+                else {
+                    "side_effect": AssertionError("CUDA allocator queried on non-CUDA")
+                }
+            )
             with (
                 mock.patch.object(
                     cosmos3_stage.current_platform,
                     "get_available_gpu_memory",
                     return_value=free_gb,
                 ),
-                mock.patch.object(torch.cuda, "memory_reserved", return_value=0),
-                mock.patch.object(torch.cuda, "memory_allocated", return_value=0),
+                mock.patch.object(torch.cuda, "memory_reserved", **cuda_alloc_kwargs),
+                mock.patch.object(torch.cuda, "memory_allocated", **cuda_alloc_kwargs),
                 mock.patch.object(
                     cosmos3_stage, "get_world_size", return_value=world_size
                 ),
@@ -3352,7 +3331,7 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
                     video_shape=video_shape,
                     sound_latents=None,
                     action_latents=None,
-                    latents=fake_cuda_latents,
+                    latents=fake_latents,
                     cond_text_seq_len=cond_text_seq_len,
                     uncond_text_seq_len=uncond_text_seq_len,
                 )
@@ -3371,8 +3350,28 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
         self.assertTrue(
             _run_gate(quality="lossless", video_shape=(48, 45, 80), free_gb=12.0)
         )
-        # Uncached long text branches (4096 vs 4095 -> +1.13 GiB UND KV) are
-        # accounted for, rejecting 9.9 GiB free while allowing 11.5 GiB free.
+        # Non-CUDA accelerator devices (e.g. Ascend NPU) also enforce the memory gate
+        # via current_platform.get_available_gpu_memory without calling CUDA allocator APIs.
+        npu_device = types.SimpleNamespace(type="npu", index=0)
+        self.assertFalse(
+            _run_gate(
+                quality="lossless",
+                video_shape=(48, 45, 80),
+                free_gb=6.0,
+                device=npu_device,
+            )
+        )
+        self.assertTrue(
+            _run_gate(
+                quality="lossless",
+                video_shape=(48, 45, 80),
+                free_gb=12.0,
+                device=npu_device,
+            )
+        )
+        # Uncached long text branches (4096 vs 4095 -> +3.94 GiB retained UND
+        # QKV+K_gen storage -> ~13.70 GiB with margin) reject 9.9 and 11.5 GiB
+        # free while allowing 14.0 GiB free.
         self.assertFalse(
             _run_gate(
                 quality="lossless",
@@ -3382,11 +3381,20 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
                 uncond_text_seq_len=4095,
             )
         )
-        self.assertTrue(
+        self.assertFalse(
             _run_gate(
                 quality="lossless",
                 video_shape=(48, 45, 80),
                 free_gb=11.5,
+                cond_text_seq_len=4096,
+                uncond_text_seq_len=4095,
+            )
+        )
+        self.assertTrue(
+            _run_gate(
+                quality="lossless",
+                video_shape=(48, 45, 80),
+                free_gb=14.0,
                 cond_text_seq_len=4096,
                 uncond_text_seq_len=4095,
             )
