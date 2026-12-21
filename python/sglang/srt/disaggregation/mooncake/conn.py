@@ -4575,6 +4575,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
+            if self.kv_args.dsa_index_k_replicated:
+                raise ValueError(
+                    "a DCP decode that replicates its DSA index-K cannot register "
+                    "over the legacy Mooncake wire: a prefill that predates the "
+                    "layout frame ignores it and sends each rank only the tokens "
+                    "that rank owns, which the indexer then scores against slots "
+                    "nothing wrote. The answers are wrong past the DSA top-k and "
+                    "nothing reports it. Run a prefill that speaks the versioned "
+                    "control plane."
+                )
             return self.build_receiver_registration_message()
         body, blobs = mooncake_v1.encode_register(self._registration())
         return self.wire_codec.encode(body, version=version, blobs=blobs)

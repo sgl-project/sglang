@@ -3413,6 +3413,19 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
             mooncake_legacy.parse_register(sharding_msg).dst_dsa_index_k_replicated
         )
 
+    def test_a_replicating_decode_refuses_the_legacy_wire(self):
+        """The legacy wire carries no version, so a prefill that predates the
+        layout frame drops it and token-shards anyway. That is a wrong answer
+        nothing reports, so the registration fails instead."""
+        replicating = self._manager(0, dsa_index_k_replicated=True)
+
+        with self.assertRaisesRegex(ValueError, "legacy Mooncake wire"):
+            replicating.build_registration_frames(version=LEGACY_WIRE)
+
+        # tv1 carries the field, so only the legacy wire is refused; a decode
+        # that token-shards registers over it as before.
+        self.assertTrue(self._manager(0).build_registration_frames(version=LEGACY_WIRE))
+
     def test_a_decode_predating_the_field_parses_as_token_sharding(self):
         """The frame is appended, so an older peer's shorter message still
         parses, and to the layout it used before."""
