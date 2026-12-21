@@ -63,17 +63,18 @@ def tp_group():
 def _make_weights():
     gen = torch.Generator(device="cpu").manual_seed(0)
     in_features = len(_CAPTURE) * _HIDDEN
-    fc_weight = (
-        torch.randn(_HIDDEN, in_features, generator=gen, dtype=torch.bfloat16)
-        * (in_features**-0.5)
-    )
+    fc_weight = torch.randn(
+        _HIDDEN, in_features, generator=gen, dtype=torch.bfloat16
+    ) * (in_features**-0.5)
     norm_weight = torch.empty(_HIDDEN, dtype=torch.bfloat16).uniform_(
         0.5, 1.5, generator=gen
     )
     return fc_weight, norm_weight
 
 
-def _build_draft(*, sp_enabled: bool, fc_weight: torch.Tensor, norm_weight: torch.Tensor):
+def _build_draft(
+    *, sp_enabled: bool, fc_weight: torch.Tensor, norm_weight: torch.Tensor
+):
     config = PretrainedConfig(
         hidden_size=_HIDDEN,
         num_hidden_layers=1,
@@ -85,7 +86,9 @@ def _build_draft(*, sp_enabled: bool, fc_weight: torch.Tensor, norm_weight: torc
     )
     with (
         mock.patch.object(DFlash2DraftModel, "decoder_layer_cls") as layer_cls,
-        mock.patch.object(layernorm_sp, "layernorm_sp_enabled", return_value=sp_enabled),
+        mock.patch.object(
+            layernorm_sp, "layernorm_sp_enabled", return_value=sp_enabled
+        ),
         mock.patch.object(dflash, "_is_muse_spark_target", return_value=True),
         envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(True),
     ):
@@ -100,7 +103,9 @@ def _build_draft(*, sp_enabled: bool, fc_weight: torch.Tensor, norm_weight: torc
 @torch.inference_mode()
 def test_fc_replicated_for_sp_weight_loading(tp_group):
     fc_weight, norm_weight = _make_weights()
-    sp_draft = _build_draft(sp_enabled=True, fc_weight=fc_weight, norm_weight=norm_weight)
+    sp_draft = _build_draft(
+        sp_enabled=True, fc_weight=fc_weight, norm_weight=norm_weight
+    )
     split_draft = _build_draft(
         sp_enabled=False, fc_weight=fc_weight, norm_weight=norm_weight
     )
@@ -113,9 +118,7 @@ def test_fc_replicated_for_sp_weight_loading(tp_group):
     assert sp_draft.supports_row_local_target_projection()
     assert sp_draft.fc_tp_columns == expected_cols
     assert sp_draft.fc.weight.shape == (_HIDDEN, len(_CAPTURE) * _HIDDEN)
-    torch.testing.assert_close(
-        sp_draft.fc.weight, fc_weight.cuda(), atol=0, rtol=0
-    )
+    torch.testing.assert_close(sp_draft.fc.weight, fc_weight.cuda(), atol=0, rtol=0)
 
     assert not split_draft._fc_replicated_for_sp
     assert not split_draft.supports_row_local_target_projection()
@@ -131,7 +134,9 @@ def test_fc_replicated_for_sp_weight_loading(tp_group):
 @torch.inference_mode()
 def test_row_local_sp_projection_matches_unsharded(tp_group, tokens):
     fc_weight, norm_weight = _make_weights()
-    sp_draft = _build_draft(sp_enabled=True, fc_weight=fc_weight, norm_weight=norm_weight)
+    sp_draft = _build_draft(
+        sp_enabled=True, fc_weight=fc_weight, norm_weight=norm_weight
+    )
 
     gen = torch.Generator(device="cpu").manual_seed(tokens)
     full_aux = torch.randn(
@@ -163,7 +168,9 @@ def test_row_local_sp_projection_matches_unsharded(tp_group, tokens):
 @torch.inference_mode()
 def test_sliced_decode_projection_matches_split_fc(tp_group, tokens):
     fc_weight, norm_weight = _make_weights()
-    sp_draft = _build_draft(sp_enabled=True, fc_weight=fc_weight, norm_weight=norm_weight)
+    sp_draft = _build_draft(
+        sp_enabled=True, fc_weight=fc_weight, norm_weight=norm_weight
+    )
     split_draft = _build_draft(
         sp_enabled=False, fc_weight=fc_weight, norm_weight=norm_weight
     )
