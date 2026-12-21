@@ -524,10 +524,7 @@ class TestAiterMegaMoEPrefillGraphBucket(CustomTestCase):
         runner.attn_backend.late_layer_num_tokens.return_value = None
         runner.is_draft_worker = False
         runner.attn_tp_sequence_sharded.return_value = False
-        group = GroupCoordinator.__new__(GroupCoordinator)
-        group.world_size = 1
-        group.rank_in_group = 0
-        group.ca_comm = None
+        group = SimpleNamespace(world_size=1, rank_in_group=0, ca_comm=None)
         with (
             get_flags().dp.override(
                 enabled=True, buffer_hidden_size=8, buffer_dtype=torch.bfloat16
