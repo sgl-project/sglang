@@ -7,7 +7,7 @@ import torch
 from triton.runtime.autotuner import Autotuner
 
 from sglang.kernels.ops.attention.minimax_sparse.prefill import topk_sparse
-from sglang.srt.utils import is_gfx942_supported
+from sglang.srt.utils import is_gfx942_supported, is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
@@ -17,7 +17,8 @@ BLOCK = 128
 TOPK = 8
 
 pytestmark = pytest.mark.skipif(
-    not topk_sparse._SPARSE_SUBTILE_ARCH, reason="SUB_K tiling is gfx942 / gfx950 only"
+    not (is_gfx942_supported() or is_gfx95_supported()),
+    reason="SUB_K tiling is gfx942 / gfx950 only",
 )
 
 
