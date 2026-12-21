@@ -566,8 +566,12 @@ class _SpecRequest:
         return states
 
 
-def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop_at):
-    req = _SpecRequest(level, strategy, overlap, prompt_len)
+def _spec_request_states(
+    level, strategy, overlap, prompt_len, accept_lens, stop_at, *, strip_thinking=False
+):
+    case = _SpecRequest(level, strategy, overlap, prompt_len)
+    if strip_thinking:
+        case.req.reasoning_tokens = 1
     with get_context().override_server_args(
         mamba_radix_cache_strategy=strategy,
         mamba_track_interval=SPEC_GRID,
@@ -576,9 +580,10 @@ def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop
         speculative_num_draft_tokens=SPEC_DRAFT,
         disable_overlap_schedule=not overlap,
         hybrid_cache_checkpoints_level=level,
+        strip_thinking_cache=strip_thinking,
     ):
-        req.run(accept_lens, stop_at)
-    return req.tree_states()
+        case.run(accept_lens, stop_at)
+    return case.tree_states()
 
 
 class TestSpecDecodeRequestEndState(CustomTestCase):
@@ -663,6 +668,14 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                         # Lazy finish donates the previous, unmodified keep slot.
                         expected -= SPEC_GRID
                     self.assertEqual(states, [(expected, expected)])
+
+    def test_in_flight_verify_preserves_the_prompt_checkpoint(self):
+        # 11 -> 15 -> 19 publishes 16 after the prompt checkpoint at 8.
+        # While processing the stop at 20, the next verify can already write 24.
+        states = _spec_request_states(
+            2, "extra_buffer", True, 11, (4, 4, 1), 0, strip_thinking=True
+        )
+        self.assertEqual(states, [(8, 8)])
 
     def test_every_kept_state_holds_its_key(self):
         for level, strategy, overlap in SPEC_CONFIGS:
