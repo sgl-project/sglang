@@ -26,6 +26,7 @@ from sglang.srt.layers.moe.utils import (
 )
 from sglang.srt.layers.quantization import fp8 as fp8_module
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+from sglang.srt.layers.quantization.fp8_utils import can_use_xpu_fp8_moe
 from sglang.srt.runtime_context import get_flags
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -633,6 +634,31 @@ class TestBlockFp8MoeMarlinBeforeSm89(CustomTestCase):
         self.assertEqual(quant_info.quant_type_id, 1234)
         self.assertIs(quant_info.w13_scales, layer.w13_weight_scale)
         self.assertIs(quant_info.w2_scales, layer.w2_weight_scale)
+
+
+class TestXpuFp8MoeClampGate(CustomTestCase):
+    """Fp8MoEMethod.apply, the TP block refinement at weight creation and the
+    compressed-tensors FP8 MoE all ask can_use_xpu_fp8_moe whether sgl-kernel-xpu's
+    fused_experts may run a layer, so a layer it rejects is refined for and runs on
+    the triton runner everywhere."""
+
+    @staticmethod
+    def _native(**kwargs) -> bool:
+        config = MoeRunnerConfig(params_dtype=torch.bfloat16, **kwargs)
+        return can_use_xpu_fp8_moe(config, [128, 128])
+
+    def test_clamp_without_alpha_is_not_native(self):
+        """Ling-3.0-flash-fp8 (limit 4, layers 35-41) and Step-3.5-Flash-FP8 (limit 7,
+        layers 43-44) clamp the routed SwiGLU after SiLU with no GPT-OSS alpha. Without
+        EP these layers reached sgl-kernel-xpu, which asserts that a clamp limit comes
+        with the alpha; its alpha-free clamp op also clamps before SiLU."""
+        for limit in (4.0, 7.0):
+            with self.subTest(gemm1_clamp_limit=limit):
+                self.assertFalse(self._native(gemm1_clamp_limit=limit))
+
+    def test_unclamped_and_gpt_oss_layers_stay_native(self):
+        self.assertTrue(self._native())
+        self.assertTrue(self._native(gemm1_alpha=1.702, gemm1_clamp_limit=7.0))
 
 
 if __name__ == "__main__":

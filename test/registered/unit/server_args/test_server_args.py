@@ -28,6 +28,7 @@ from sglang.srt.arg_groups.attention_hook import (
     handle_attention_backend_compatibility,
     handle_deterministic_inference,
 )
+from sglang.srt.arg_groups.auto_kv_sizing import AutoKVSizingDecision
 from sglang.srt.arg_groups.choices import (
     KV_CACHE_DTYPE_CHOICES,
     WATERMARK_ALGORITHM_CHOICES,
@@ -70,6 +71,7 @@ from sglang.srt.arg_groups.mamba_hook import (
     handle_mamba_backend,
 )
 from sglang.srt.arg_groups.memory_hook import (
+    adjust_mem_fraction_for_vlm,
     finalize_prefill_token_budget,
     handle_gpu_memory_settings,
 )
@@ -84,7 +86,6 @@ from sglang.srt.arg_groups.moe_hook import (
 from sglang.srt.arg_groups.overrides import (
     declare_resolution,
     max_speculative_num_draft_tokens,
-    post_capture_kv_sizing_planned,
     resolution_result,
 )
 from sglang.srt.arg_groups.parallel_hook import (
@@ -398,8 +399,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     tempfile.TemporaryDirectory() as folder,
                     patch.dict(os.environ),
                 ):
-                    # The hook only defaults these when unset, and either one set by
-                    # the caller's shell would turn post-capture sizing off.
+                    # Either one set by the caller's shell would change the KV sizing decision.
                     os.environ.pop("SGLANG_ENABLE_POST_CAPTURE_KV_SIZING", None)
                     os.environ.pop("SGLANG_MOONCAKE_CUSTOM_MEM_POOL", None)
                     target, draft = Path(folder) / "target", Path(folder) / "draft"
@@ -461,14 +461,15 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                             if platform == "blackwell"
                             else "marlin",
                         )
-                        # handle_mem_fraction_static under post-capture sizing (the
-                        # hook enables it): the 1536 MiB floor plus TP4 slack, then the
-                        # fixed 8 GiB VLM reserve, on the patched 183000 MiB device.
-                        self.assertAlmostEqual(
-                            resolution_result(args, "mem_fraction_static"),
-                            round((183000 - (1536 + 4 / 8 * 1024)) / 183000, 3)
-                            - 8 * 1024 / 183000,
-                        )
+                        decision = args._auto_kv_sizing_decision
+                        self.assertEqual(decision.active, platform == "blackwell")
+                        if decision.active:
+                            # The 1536 MiB floor plus TP4 slack, then the 8 GiB VLM reserve.
+                            self.assertAlmostEqual(
+                                resolution_result(args, "mem_fraction_static"),
+                                round((183000 - (1536 + 4 / 8 * 1024)) / 183000, 3)
+                                - 8 * 1024 / 183000,
+                            )
                         self.assertEqual(
                             resolution_result(
                                 args, "speculative_draft_attention_backend"
@@ -716,6 +717,23 @@ class TestPrepareServerArgs(CustomTestCase):
                     device=device,
                     load_format="instanttensor",
                     chunked_prefill_size=-1,
+                ).check_server_args()
+
+    def test_gc_freeze_batch_trigger_rejects_invalid_values(self):
+        for kwargs, message in (
+            (dict(gc_freeze_after_batches=-1), "must be >= 0"),
+            (dict(gc_freeze_every_batches=-1), "must be >= 0"),
+            (dict(gc_freeze_every_batches=70), "requires --gc-freeze-after-batches"),
+        ):
+            with (
+                self.subTest(**kwargs),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dummy",
+                    chunked_prefill_size=-1,
+                    **kwargs,
                 ).check_server_args()
 
     def test_disable_multimodal_rejects_enable_multimodal(self):
@@ -1031,6 +1049,22 @@ class TestPrepareServerArgs(CustomTestCase):
                 moe_a2a_backend="megamoe",
                 disaggregation_mode="decode",
             )
+
+        # A Hopper MXFP4 worker can verify 64 requests eagerly even when its
+        # largest graph captures only 32. Each request contributes six rows.
+        with (
+            override_platform(is_hip=False, is_sm90=True),
+            patch(
+                "sglang.srt.arg_groups.mega_moe_hook.resolving_view",
+                return_value=view(8, 8, 512, 32),
+            ),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(256),
+        ):
+            validate_mega_moe_token_budget(None, "DeepseekV4ForCausalLM")
+            with self.assertRaisesRegex(ValueError, "384"):
+                validate_mega_moe_token_budget(
+                    None, "DeepseekV4ForCausalLM", sm90_mxfp4=True
+                )
 
         self.assertEqual(
             mega_moe_decode_tokens_per_rank(view(16, 16, 4096, 4096)), 1536
@@ -1459,6 +1493,25 @@ class TestTokenSpaceProcessorArgs(CustomTestCase):
 
                 with self.assertRaisesRegex(ValueError, "encoder disaggregation"):
                     pd_disaggregation_hook.handle_encoder_disaggregation(server_args)
+
+
+class TestLanguageModelOnlyArchitectures(CustomTestCase):
+    @staticmethod
+    def _handle(architecture):
+        from sglang.srt.arg_groups.model_hook import handle_language_model_only
+
+        server_args = ServerArgs(model_path="dummy", language_model_only=True)
+        server_args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[architecture])
+        )
+        handle_language_model_only(server_args)
+
+    def test_accepts_qwen4_exp(self):
+        self._handle("Qwen4ExpForConditionalGeneration")
+
+    def test_rejects_an_unlisted_architecture(self):
+        with self.assertRaisesRegex(ValueError, "does not support"):
+            self._handle("LlamaForCausalLM")
 
 
 class TestMultimodalFeatureTransport(CustomTestCase):
@@ -4459,6 +4512,7 @@ class TestMlaPrefillCudaGraphDefault(CustomTestCase):
             chunked_prefill_size=16384,
             cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig()),
         )
+        candidate = AutoKVSizingDecision(post_capture, "test")
         with (
             patch(
                 "sglang.srt.arg_groups.memory_hook.use_mla_backend",
@@ -4468,7 +4522,10 @@ class TestMlaPrefillCudaGraphDefault(CustomTestCase):
                 "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
                 return_value=180 * 1024,
             ),
-            envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.override(post_capture),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.auto_kv_sizing_candidate",
+                return_value=candidate,
+            ),
         ):
             handle_gpu_memory_settings(args)
         return resolution_result(args, "cuda_graph_config").prefill.max_bs
@@ -5803,64 +5860,6 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                             resolution_result(args, "chunked_prefill_size"), 2112
                         )
 
-    def test_post_capture_kv_sizing_keeps_eager_prefill_headroom(self):
-        prefill_graph = SimpleNamespace(backend=Backend.BREAKABLE, bs=[4096])
-        args = ServerArgs(
-            model_path="dummy",
-            enable_kv_cache_sharding=True,
-            device="cuda",
-            dcp_size=1,
-            kv_cache_dtype="auto",
-            prefill_only_disable_kv_cache=False,
-            enable_memory_saver=False,
-            disaggregation_mode="prefill",
-            cuda_graph_config=CudaGraphConfig(prefill=prefill_graph),
-            chunked_prefill_size=4096,
-        )
-        with (
-            patch(
-                "sglang.srt.arg_groups.overrides.use_mla_backend",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.arg_groups.overrides.max_prefill_buffer_tokens",
-                return_value=4096,
-            ),
-            patch(
-                "sglang.srt.arg_groups.overrides.model_config_of",
-                return_value=SimpleNamespace(
-                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
-                ),
-            ),
-            patch.object(
-                envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING,
-                "get",
-                return_value=True,
-            ),
-            patch.object(
-                envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL,
-                "get",
-                return_value=None,
-            ),
-        ):
-            self.assertFalse(post_capture_kv_sizing_planned(args))
-            args.enable_kv_cache_sharding = False
-            self.assertTrue(post_capture_kv_sizing_planned(args))
-            args.disaggregation_transfer_backend = "nixl"
-            for mode in ("prefill", "decode"):
-                args.disaggregation_mode = mode
-                args.enable_unified_memory = False
-                self.assertTrue(post_capture_kv_sizing_planned(args))
-                args.enable_unified_memory = True
-                self.assertFalse(post_capture_kv_sizing_planned(args))
-            args.disaggregation_mode = "null"
-            self.assertTrue(post_capture_kv_sizing_planned(args))
-            args.cuda_graph_config.decode.max_bs = 8
-            args.max_running_requests = 9
-            self.assertFalse(post_capture_kv_sizing_planned(args))
-            args.max_running_requests = 8
-            self.assertTrue(post_capture_kv_sizing_planned(args))
-
     def test_chunk_rounding_expands_automatic_activation_headroom(self):
         args = self._rounding_args(raw_mem_fraction=None, resolved_mem_fraction=0.9)
         gpu_mem = 80 * 1024
@@ -5915,6 +5914,41 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
 
                     with self.assertRaisesRegex(ValueError, error):
                         handle_kv_cache_sharding(args, 80 * 1024)
+
+
+class TestVlmMemFractionReserve(CustomTestCase):
+    """Without post-capture sizing, a VLM's fraction reserves memory for its
+    vision tower; one whose config the estimate cannot read gets nothing."""
+
+    GPU_MEM = 275040  # B300, MiB
+
+    def _adjust(self, hf_config, post_capture=False):
+        return adjust_mem_fraction_for_vlm(
+            0.905,
+            SimpleNamespace(hf_config=hf_config),
+            post_capture,
+            self.GPU_MEM,
+        )
+
+    def test_flattened_vision_tower_gets_the_fixed_reserve(self):
+        # DeepSeek-V4.1 keeps its vision tower in top-level fields, with no
+        # vision_config; it used to keep the text-only fraction.
+        dsv41 = SimpleNamespace(vision_n_layers=32, vision_dim=1024)
+        self.assertAlmostEqual(self._adjust(dsv41), 0.905 - 8 * 1024 / self.GPU_MEM)
+        self.assertAlmostEqual(
+            self._adjust(dsv41, post_capture=True), 0.905 - 8 * 1024 / self.GPU_MEM
+        )
+
+    def test_unchanged_without_a_vision_tower(self):
+        self.assertEqual(self._adjust(SimpleNamespace(vision_n_layers=0)), 0.905)
+        self.assertEqual(self._adjust(SimpleNamespace()), 0.905)
+
+    def test_vision_config_keeps_the_size_based_estimate(self):
+        vision_config = SimpleNamespace(num_hidden_layers=32, hidden_size=1024)
+        self.assertAlmostEqual(
+            self._adjust(SimpleNamespace(vision_config=vision_config)),
+            0.905 * 0.95 * (1.0 - 0.1 * (32 / 24 - 1.0)),
+        )
 
 
 class TestDcpKvEventContract(CustomTestCase):
