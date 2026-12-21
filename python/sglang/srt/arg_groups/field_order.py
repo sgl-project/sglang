@@ -617,5 +617,6 @@ POSITIONAL_FIELD_ORDER = (
     "kv_cache_dtype_skip_layers",
     "enable_xpu_monokernel",
     "mm_decode_slots",
+    "hicache_storage_state_partition",
 )
 # fmt: on

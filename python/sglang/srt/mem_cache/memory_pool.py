@@ -648,6 +648,10 @@ class MambaPool:
     # Upstream states use (dim, K-1); subclasses may preserve another layout.
     conv_window_axis = -1
 
+    # Unsharded conv defaults for pools that skip MambaPool.__init__.
+    conv_shard_groups: Optional[List[int]] = None
+    conv_slice_axis: int = 0
+
     # Slot-lifecycle side states (see ple_state_pool.SlotIndexedState);
     # class-level default for subclasses that skip MambaPool.__init__.
     _slot_siblings: Tuple = ()
@@ -1382,6 +1386,8 @@ class MambaPool:
                         for sibling in self._slot_siblings
                         for _, buffer, _, _ in sibling.iter_transfer_state_entries()
                     ),
+                    conv_shard_groups=tuple(self.conv_shard_groups or ()),
+                    conv_slice_axis=self.conv_slice_axis,
                 ),
             ),
         )
@@ -4808,7 +4814,7 @@ class HybridLinearKVPool(KVCache):
                 **({"use_combined_kv_buffer": True} if use_combined_kv_buffer else {}),
                 **post_capture_kwargs,
             )
-        if isinstance(self.full_kv_pool, MHATokenToKVPool):
+        if isinstance(self.full_kv_pool, (MHATokenToKVPool, MLATokenToKVPool)):
             # Only the hybrid root knows the model IDs of its compact child.
             self.full_kv_pool.model_layer_ids = tuple(full_attention_layer_ids)
         self.full_attention_layer_id_mapping = {
