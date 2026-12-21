@@ -395,7 +395,20 @@ def _init_parallel_groups(
 
 
 def init_layer_runtime(*, model_config: ModelConfig) -> None:
-    """Size the DP gathered buffer and resolve layernorm SP from the model."""
+    """Validate EP settings and initialize layer communication."""
+    parallel = get_parallel()
+    if (
+        get_exec().moe.moe_a2a_backend == "flashinfer_megamoe"
+        and parallel.moe_ep_size > 1
+    ):
+        share_scratch = envs.SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH.get()
+        if any(
+            peer != share_scratch
+            for peer in parallel.moe_ep_group.all_gather_object(share_scratch)
+        ):
+            raise ValueError(
+                "SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH must match across EP ranks"
+            )
     init_dp_gathered_buffer(model_config)
     initialize_layernorm_sp(model_config=model_config)
     initialize_attn_tp_push_comm(

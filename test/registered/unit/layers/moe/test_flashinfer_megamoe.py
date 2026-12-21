@@ -52,6 +52,9 @@ def _load_megamoe_module(monkeypatch):
         SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK=types.SimpleNamespace(
             get=lambda: 0
         ),
+        SGLANG_FLASHINFER_MEGAMOE_SHARE_SCRATCH=types.SimpleNamespace(
+            get=lambda: False
+        ),
         SGLANG_FLASHINFER_MEGAMOE_COMBINE_DTYPE=types.SimpleNamespace(
             get=lambda: "bf16"
         ),
@@ -114,7 +117,7 @@ def _load_weight_binding(monkeypatch, adapter):
     spec.loader.exec_module(common)
 
 
-def _profile_fixture(monkeypatch, world_size=1, num_tokens=3):
+def _profile_fixture(monkeypatch, *, num_tokens, world_size=1, **settings):
     import enum
     from dataclasses import dataclass
 
@@ -176,6 +179,7 @@ def _profile_fixture(monkeypatch, world_size=1, num_tokens=3):
         types.SimpleNamespace(world_size=world_size, rank=0, process_group=None),
         Fleet(),
         Backend(Config(), object()),
+        **settings,
     )
     calls = []
 
@@ -187,6 +191,95 @@ def _profile_fixture(monkeypatch, world_size=1, num_tokens=3):
             return inputs.hidden_states
 
     return module, forward, tensors, Mega(), calls
+
+
+@pytest.mark.parametrize("share,limit", [(False, 4), (True, 4), (True, 1)])
+def test_tuned_scratch_profiles(monkeypatch, share, limit):
+    module, forward, tensors, mega, calls = _profile_fixture(
+        monkeypatch, num_tokens=1, share_scratch=share
+    )
+    capacities = [1, 2, 4] if limit == 4 else [1]
+    events = []
+
+    def tune(inputs, capacity):
+        assert inputs.num_tokens == capacity
+        events.append(("tune", capacity))
+        return {"tile": [capacity, 64]}
+
+    def group(profiles):
+        assert profiles == [
+            {"max_tokens_per_rank": n, "knobs": {"tile": (n, 64)}} for n in capacities
+        ]
+        assert events == [("tune", n) for n in capacities]
+        events.append(("group", len(profiles)))
+        return tuple(capacities)
+
+    def separate(capacity, *, knobs):
+        assert knobs == {"tile": (capacity, 64)}
+        return capacity
+
+    forward._tune = tune
+    if share and limit > 1:
+        mega.create_workspace_group = group
+    else:
+        mega.create_workspace = separate
+    mega.warmup = lambda inputs, workspace: events.append(
+        (inputs.num_tokens, workspace)
+    )
+    with module.megamoe_autotune_context(limit, limit, managed=False):
+        forward(mega, tensors)
+    assert [e for e in events if isinstance(e[0], int)] == [(n, n) for n in capacities]
+    assert forward._profile_capacities == tuple(capacities)
+    assert calls[0][1] == 1
+
+
+def test_group_warmup_failure_releases_all_handles(monkeypatch):
+    module, forward, tensors, mega, _ = _profile_fixture(
+        monkeypatch, num_tokens=1, share_scratch=True
+    )
+    released = []
+    handles = [
+        types.SimpleNamespace(destroy=lambda n=n: released.append(n)) for n in (1, 2)
+    ]
+    forward._tune = lambda *_: {"tile_n": 64}
+    mega.create_workspace_group = lambda _: handles
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("warmup failed")
+
+    mega.warmup = fail
+    with module.megamoe_autotune_context(1, 2, managed=False):
+        with pytest.raises(RuntimeError, match="warmup failed"):
+            forward(mega, tensors)
+    assert released == [2, 1]
+    assert not forward.workspaces
+    assert not forward._profile_capacities
+
+
+def test_untuned_decode_and_main_handles_can_share_scratch(monkeypatch):
+    _, forward, tensors, mega, calls = _profile_fixture(
+        monkeypatch,
+        num_tokens=2,
+        decode_max_tokens_per_rank=2,
+        share_scratch=True,
+    )
+    group_args = []
+    handles = (object(), object())
+
+    def create_workspace_group(profiles):
+        group_args.append(profiles)
+        return handles
+
+    mega.create_workspace_group = create_workspace_group
+    dp = types.ModuleType("sglang.srt.layers.dp_attention")
+    dp.get_is_extend_in_batch = lambda: False
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.dp_attention", dp)
+    forward(mega, tensors)
+    dp.get_is_extend_in_batch = lambda: True
+    forward(mega, tensors)
+
+    assert group_args == [[{"max_tokens_per_rank": 2}, {"max_tokens_per_rank": 4}]]
+    assert [workspace for _, workspace in calls] == list(handles)
 
 
 @pytest.mark.parametrize("failure", ["warmup", "get_tuned_knobs"])
