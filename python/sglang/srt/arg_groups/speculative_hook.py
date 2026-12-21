@@ -361,8 +361,10 @@ def _handle_dflash(server_args: ServerArgs) -> None:
     if current_platform.is_out_of_tree():
         is_supported = current_platform.supports_speculative_algorithm(algorithm)
     else:
-        is_supported = (
-            cfg.device.startswith("cuda") or cfg.device == "npu" or cfg.device == "xpu"
+        is_supported = cfg.device.startswith("cuda") or cfg.device in (
+            "npu",
+            "xpu",
+            "cpu",
         )
     if not is_supported:
         raise ValueError(
@@ -385,6 +387,8 @@ def _handle_dflash(server_args: ServerArgs) -> None:
                 "DFLASH with dp attention requires "
                 "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0."
             )
+
+    _disable_overlap_schedule_for_cpu(server_args)
 
     if cfg.pp_size != 1 and cfg.disaggregation_mode != "prefill":
         raise ValueError(
@@ -1262,6 +1266,8 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
                     "get_default_speculative_draft_attention_backend()."
                 )
             return fallback_backend
+        if cfg.device == "cpu":
+            return "intel_amx"
         # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
         return (
             "triton"

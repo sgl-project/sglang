@@ -3823,10 +3823,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 return result
 
         # `seq_lens` is carried over from the previous overlap iteration and may have been
-        # produced on another stream.
-        batch.seq_lens.record_stream(
-            torch.get_device_module(self.device).current_stream()
-        )
+        # produced on another stream. CPU tensors have no streams.
+        if batch.seq_lens.device.type != "cpu":
+            batch.seq_lens.record_stream(
+                torch.get_device_module(self.device).current_stream()
+            )
 
         bs = len(batch.seq_lens)
         device = self.device

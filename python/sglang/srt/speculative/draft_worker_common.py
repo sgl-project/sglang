@@ -19,6 +19,7 @@ from sglang.srt.runtime_context import attention_backends, get_platform, get_spe
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.utils import is_cpu
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -46,9 +47,12 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     caller.
     """
     # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
-    platform_fallback = (
-        "triton" if (get_platform().is_xpu or torch.version.hip) else "flashinfer"
-    )
+    if is_cpu():
+        platform_fallback = "intel_amx"
+    elif get_platform().is_xpu or torch.version.hip:
+        platform_fallback = "triton"
+    else:
+        platform_fallback = "flashinfer"
     draft_backend = get_spec().speculative_draft_attention_backend
     if draft_backend is None:
         draft_backend, _ = attention_backends()

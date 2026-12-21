@@ -2385,15 +2385,14 @@ def _lm_head_uses_mm_out_dtype(
 
 
 def should_apply_lm_head_quant_method(lm_head, quant_method) -> bool:
-    if (
-        quant_method is None
-        or not hasattr(lm_head, "weight")
-        or not callable(getattr(quant_method, "apply", None))
-    ):
+    if quant_method is None or not callable(getattr(quant_method, "apply", None)):
         return False
 
     method_name = type(quant_method).__name__
-    if method_name in _UNQUANTIZED_LM_HEAD_METHODS:
+    if method_name == "FractionalQ4LinearMethod":
+        # Packed head without a dense `weight`; its logits always come from apply().
+        return True
+    if not hasattr(lm_head, "weight") or method_name in _UNQUANTIZED_LM_HEAD_METHODS:
         return False
 
     # Some draft models share an unquantized target lm_head tensor while still

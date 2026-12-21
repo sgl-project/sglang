@@ -63,6 +63,11 @@ class DFlashVerifyInput(SpecInput):
             self.num_tokens_per_req = int(self.draft_token_num)
         self.num_tokens_for_logprob_per_req = int(self.draft_token_num)
 
+    @property
+    def tree_topk(self) -> int:
+        # One linear chain per request; intel_amx skips the tree mask when this is 1.
+        return 1
+
     def prepare_for_verify(
         self,
         batch: ScheduleBatch,
