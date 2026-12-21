@@ -102,9 +102,6 @@ class TestTreeSamplingMask(CustomTestCase):
                 False
             ),
             spec_sampling_mask.envs.SGLANG_SIMULATE_ACC_LEN.override(0),
-            spec_sampling_mask.envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.override(
-                False
-            ),
         ):
             for name in ("EAGLE", "EAGLE3", "NEXTN", "NGRAM", "FROZEN_KV_MTP"):
                 with self.subTest(name=name):
@@ -125,10 +122,6 @@ class TestTreeSamplingMask(CustomTestCase):
             for member in (alg.EAGLE, alg.EAGLE3, alg.NGRAM):
                 self.assertIn("threshold", validate(req, member))
             spec.speculative_accept_threshold_acc = 1.0
-            with spec_sampling_mask.envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.override(
-                True
-            ):
-                self.assertIsNone(validate(req, alg.EAGLE3))
             with patch.object(spec_sampling_mask, "is_cuda", return_value=False):
                 for member in (alg.EAGLE, alg.EAGLE3, alg.NGRAM):
                     self.assertIn("CUDA", validate(req, member))
