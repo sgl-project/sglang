@@ -73,8 +73,10 @@ class _Adder(PrefillAdder):
         self.counted_reqs = []
         self.preempt_list = []
         self.new_chunked_req = None
+        self.rem_input_tokens = 0
         self.rem_chunk_tokens = 0
         self.chunked_req_waits = False
+        self.kv_shard_granule = 0
 
     def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
         self._admit(req)

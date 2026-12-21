@@ -5627,7 +5627,7 @@ class Scheduler(
         resumed_req = self.chunked_req
         if resumed_req is not None:
             resumed_req.init_next_round_input()
-            chunk_tokens = adder.chunk_budget(resumed_req)
+            chunk_tokens = adder.chunk_reservation_budget(resumed_req)
             if adder.has_chunk_budget:
                 chunk_tokens = self.schedule_planner.next_chunk_tokens(
                     resumed_req,
