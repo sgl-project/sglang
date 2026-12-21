@@ -93,23 +93,11 @@ def _project_candidate_logits(
             and weight.dtype == torch.bfloat16
         ):
             return bf16_gemm_dispatch(h, weight[:num_org], None)
-        if _is_npu:
-            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
-                npu_arch35_maybe_project_mxfp8_lm_head,
-            )
-
-            mxfp8_logits = npu_arch35_maybe_project_mxfp8_lm_head(
-                h, lm_head, is_draft=True
-            )
-            if mxfp8_logits is not None:
-                if not skip_tail_mask and mxfp8_logits.shape[-1] > num_org:
-                    mxfp8_logits[:, num_org:] = float("-inf")
-                return mxfp8_logits
         return torch.matmul(h, weight[:num_org].T)
     # A packed weight cannot be row-sliced to the org vocab, and the radix top-k
     # would copy a crop view, so mask the padded tail out instead.
     logits = lm_head.quant_method.apply(lm_head, hidden, None).contiguous()
-    if logits.shape[-1] > num_org:
+    if not skip_tail_mask and logits.shape[-1] > num_org:
         logits[:, num_org:] = float("-inf")
     return logits
 
@@ -255,9 +243,7 @@ def candidate_topk(
     if with_partition:
         vals, ids, lse = lilicorr_topk_lse(logits, k)
     else:
-        tl_res = (
-            _tl_bf16_topk16(logits, k, num_org) if may_use_tl_topk else None
-        )
+        tl_res = _tl_bf16_topk16(logits, k, num_org) if may_use_tl_topk else None
         if tl_res is not None:
             vals, ids = tl_res
         else:

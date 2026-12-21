@@ -1809,6 +1809,8 @@ class LogitsProcessor(nn.Module):
             return True
         return (
             _is_npu
+            and _tl_bf16_argmax is not None
+            and _tl_scale_softcap_to_fp32 is not None
             and not self.do_tensor_parallel_all_gather
             and not self.do_tensor_parallel_all_gather_dp_attn
             and bool(self.final_logit_softcapping)
@@ -1821,16 +1823,23 @@ class LogitsProcessor(nn.Module):
             and not self.do_tensor_parallel_all_gather
             and self.final_logit_softcapping
             and logits.dtype == torch.bfloat16
-            and _tl_scale_softcap_to_fp32 is not None
         ):
-            tl_logits = _tl_scale_softcap_to_fp32(
-                logits,
-                self.vocab_size,
-                self.logit_scale,
-                self.final_logit_softcapping,
+            if _tl_scale_softcap_to_fp32 is not None:
+                tl_logits = _tl_scale_softcap_to_fp32(
+                    logits,
+                    self.vocab_size,
+                    self.logit_scale,
+                    self.final_logit_softcapping,
+                )
+                if tl_logits is not None:
+                    return self._mask_invalid_vocab_columns(tl_logits)
+            scaled = logits[:, : self.vocab_size]
+            if self.logit_scale is not None and self.logit_scale != 1.0:
+                scaled = apply_logit_scale(scaled.clone(), self.logit_scale)
+            full = self.final_logit_softcapping * torch.tanh(
+                scaled.float() / self.final_logit_softcapping
             )
-            if tl_logits is not None:
-                return self._mask_invalid_vocab_columns(tl_logits)
+            return self._mask_invalid_vocab_columns(full)
         if self.final_logit_softcapping:
             return self._gather_softcap_fused(logits, None, use_buffer=False)
         # The undeferred gather; its symmetric buffer is sized by the first eager
@@ -1854,16 +1863,25 @@ class LogitsProcessor(nn.Module):
             _is_npu
             and not self.do_tensor_parallel_all_gather
             and logits.dtype == torch.bfloat16
-            and _tl_bf16_argmax is not None
         ):
-            tl_ids = _tl_bf16_argmax(
-                logits,
-                self.valid_vocab_limit,
-                logit_scale=self.logit_scale,
-                softcap=self.final_logit_softcapping,
-            )
-            if tl_ids is not None:
-                return tl_ids
+            if _tl_bf16_argmax is not None:
+                tl_ids = _tl_bf16_argmax(
+                    logits,
+                    self.valid_vocab_limit,
+                    logit_scale=self.logit_scale,
+                    softcap=self.final_logit_softcapping,
+                )
+                if tl_ids is not None:
+                    return tl_ids
+            scaled = logits[:, : self.valid_vocab_limit]
+            if self.logit_scale is not None and self.logit_scale != 1.0:
+                scaled = apply_logit_scale(scaled.clone(), self.logit_scale)
+            if self.final_logit_softcapping:
+                vals = self.final_logit_softcapping * torch.tanh(
+                    scaled.float() / self.final_logit_softcapping
+                )
+                return vals.argmax(dim=-1).long()
+            return scaled.argmax(dim=-1).long()
         group = get_parallel().tp_group
         num_tokens = logits.shape[0]
         local = self.deferred_local_argmax(logits)
@@ -2033,18 +2051,7 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
-                mxfp8_logits = None
-                if _is_npu and embedding_bias is None:
-                    from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
-                        npu_arch35_maybe_project_mxfp8_lm_head,
-                    )
-
-                    mxfp8_logits = npu_arch35_maybe_project_mxfp8_lm_head(
-                        lhs, lm_head, is_draft=False
-                    )
-                if mxfp8_logits is not None:
-                    logits = mxfp8_logits
-                elif out is not None and out.dtype == lm_head.weight.dtype:
+                if out is not None and out.dtype == lm_head.weight.dtype:
                     logits = torch.matmul(lhs, lm_head.weight.T, out=out)
                 else:
                     logits = torch.matmul(lhs, lm_head.weight.T)
