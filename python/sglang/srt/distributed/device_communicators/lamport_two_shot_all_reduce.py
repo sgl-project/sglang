@@ -15,7 +15,7 @@ from sglang.kernels.ops.communication.lamport_two_shot import (
     lamport_two_shot_all_reduce,
 )
 
-from .configs.custom_all_reduce_v2 import AllReduceConfig, Heuristic, Range
+from .configs.custom_all_reduce_v2 import OFF, AllReduceConfig, Range, Route
 from .symm_workspace import SymmetricBuffer
 
 logger = logging.getLogger(__name__)
@@ -61,31 +61,12 @@ def agree_on_build(
     return min(blocks for blocks, _ in results), None
 
 
-def clear_lamport_ranges(config: AllReduceConfig) -> AllReduceConfig:
-    return config._replace(
-        graph=config.graph._replace(lamport_two_shot=Range(0, 0)),
-        eager=config.eager._replace(lamport_two_shot=Range(0, 0)),
-    )
-
-
-def _served_range(config: AllReduceConfig) -> Range:
-    ranges = [
-        h.lamport_two_shot
-        for h in (config.graph, config.eager)
-        if h.lamport_two_shot.max_bytes > 0
-    ]
-    if not ranges:
-        return Range(0, 0)
-    return Range(min(r.min_bytes for r in ranges), max(r.max_bytes for r in ranges))
-
-
-def _cap_lamport_range(heuristic: Heuristic, max_size: int) -> Heuristic:
-    r = heuristic.lamport_two_shot
-    if r.max_bytes <= max_size:
-        return heuristic
-    if r.min_bytes > max_size:
-        return heuristic._replace(lamport_two_shot=Range(0, 0))
-    return heuristic._replace(lamport_two_shot=Range(r.min_bytes, max_size))
+def _capped(size_range: Range, max_size: int) -> Range:
+    if size_range.max_bytes <= max_size:
+        return size_range
+    if size_range.min_bytes > max_size:
+        return OFF
+    return Range(size_range.min_bytes, max_size)
 
 
 def _launch_blocks(nbytes: int, max_blocks: int) -> int:
@@ -101,7 +82,7 @@ class LamportTwoShotAllReduce:
         config: AllReduceConfig, world_size: int, max_size: int
     ) -> Tuple[AllReduceConfig, Range, Optional[str]]:
         # The reason is None when the table has no range at all.
-        served = _served_range(config)
+        served = config.served(Route.LAMPORT_TWO_SHOT)
         if served.max_bytes == 0:
             return config, served, None
         reason = None
@@ -112,13 +93,18 @@ class LamportTwoShotAllReduce:
         elif max_size < served.min_bytes:
             reason = f"max size {max_size} B is below its range"
         if reason is not None:
-            return clear_lamport_ranges(config), Range(0, 0), reason
+            return config.replace_ranges({Route.LAMPORT_TWO_SHOT: OFF}), OFF, reason
         # its buffer counts against max_size like the push and pull workspaces
-        config = config._replace(
-            graph=_cap_lamport_range(config.graph, max_size),
-            eager=_cap_lamport_range(config.eager, max_size),
+        config = config.map_tables(
+            lambda table: table.replace(
+                {
+                    Route.LAMPORT_TWO_SHOT: _capped(
+                        table[Route.LAMPORT_TWO_SHOT], max_size
+                    )
+                }
+            )
         )
-        return config, _served_range(config), None
+        return config, config.served(Route.LAMPORT_TWO_SHOT), None
 
     def __init__(
         self,

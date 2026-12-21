@@ -42,10 +42,12 @@ from sglang.kernels.ops.communication.lamport_two_shot import (
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
     Range,
+    Route,
+    RouteTable,
 )
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
-    choose_algo,
+    choose_route,
 )
 from sglang.srt.distributed.device_communicators.lamport_two_shot_all_reduce import (
     LamportTwoShotAllReduce,
@@ -380,10 +382,7 @@ def _init_hier_comm_once() -> CustomAllReduceV2 | None:
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     base = v2.get_all_reduce_config(world_size)
     hier = Range(256 * 1024, HIER_MAX_BYTES)
-    config = base._replace(
-        graph=base.graph._replace(hier_2shot_push=hier),
-        eager=base.eager._replace(hier_2shot_push=hier),
-    )
+    config = base.replace_ranges({Route.HIER_2SHOT_PUSH: hier})
     get_config = v2.get_all_reduce_config
     v2.get_all_reduce_config = lambda ws, **kwargs: (
         config if ws == world_size else get_config(ws, **kwargs)
@@ -492,7 +491,7 @@ def test_custom_all_reduce_tuned_eager(size: int, dtype: torch.dtype) -> None:
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
     inp = torch.randint(0, 16, (TEST_LAYERS, size), dtype=dtype, device=device)
     nbytes = inp[0].numel() * inp.element_size()
-    tuned = choose_algo(comm.config, nbytes, can_use_graph=False) is not None
+    tuned = choose_route(comm.config, nbytes, can_use_graph=False) is not None
     assert comm.should_custom_ar(inp[0]) == tuned
     if not tuned:
         return
@@ -510,8 +509,11 @@ def test_custom_all_reduce_tuned_ring() -> None:
     comm = _init_comm_once()
     comm.forced_algo = None
     nbytes = 64 * 1024 * 1024
-    config = choose_algo(comm.config, nbytes, can_use_graph=False)
-    if config is None or not config.use_ring:
+    choice = choose_route(comm.config, nbytes, can_use_graph=False)
+    if choice is None or choice.route not in (
+        Route.RING_SIMPLE,
+        Route.HIER_RING_SIMPLE,
+    ):
         pytest.skip("the tuned table does not pick ring_simple on this system")
     device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
 
@@ -627,10 +629,7 @@ def _init_lamport_comm_once() -> CustomAllReduceV2:
     if torch.version.hip or world_size not in LAMPORT_WORLD_SIZES:
         pytest.skip(f"lamport_two_shot runs on CUDA with {LAMPORT_WORLD_SIZES} ranks")
     base = v2.get_all_reduce_config(world_size)
-    config = base._replace(
-        graph=base.graph._replace(lamport_two_shot=LAMPORT_SERVED),
-        eager=base.eager._replace(lamport_two_shot=LAMPORT_SERVED),
-    )
+    config = base.replace_ranges({Route.LAMPORT_TWO_SHOT: LAMPORT_SERVED})
     get_config = v2.get_all_reduce_config
     v2.get_all_reduce_config = lambda ws, **kwargs: (
         config if ws == world_size else get_config(ws, **kwargs)
@@ -881,14 +880,7 @@ def test_custom_all_reduce_eager_plan_follows_config() -> None:
     assert comm.should_custom_ar(inp[0])  # cached under the tuned config
     tuned = comm.config
     try:
-        eager = tuned.eager._replace(
-            one_shot_push_threshold=0,
-            one_shot_pull_threshold=0,
-            two_shot_pull_threshold=0,
-            mc=tuned.eager.mc._replace(min_bytes=0, max_bytes=0),
-            two_shot_push_threshold=0,
-        )
-        comm.config = tuned._replace(eager=eager)
+        comm.config = tuned._replace(eager=RouteTable.of({}))
         assert not comm.should_custom_ar(inp[0])
     finally:
         comm.config = tuned

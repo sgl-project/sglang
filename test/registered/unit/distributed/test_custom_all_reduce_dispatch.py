@@ -17,7 +17,9 @@ from sglang.srt.distributed.device_communicators.configs import (
 from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
     KB,
     MB,
+    OFF,
     Range,
+    Route,
 )
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -186,12 +188,12 @@ class TestSm103Table(CustomTestCase):
         clipped = _sm103(16).clip(
             max_push_bytes=64 * KB, max_pull_bytes=0, world_size=16
         )
-        self.assertEqual(clipped.graph.lamport_two_shot, LAMPORT)
-        self.assertEqual(clipped.eager.lamport_two_shot, LAMPORT)
+        self.assertEqual(clipped.graph[Route.LAMPORT_TWO_SHOT], LAMPORT)
+        self.assertEqual(clipped.eager[Route.LAMPORT_TWO_SHOT], LAMPORT)
 
     def test_arch_picks_table(self):
         props = SimpleNamespace(multi_processor_count=NUM_SM, gcnArchName="")
-        for minor, expected in ((3, LAMPORT), (0, Range(0, 0))):
+        for minor, expected in ((3, LAMPORT), (0, OFF)):
             with (
                 patch.object(torch.version, "hip", None),
                 patch.object(torch.cuda, "get_device_properties", return_value=props),
@@ -200,39 +202,39 @@ class TestSm103Table(CustomTestCase):
                 ),
             ):
                 table = configs._get_all_reduce_configs.__wrapped__()
-            self.assertEqual(table[16].graph.lamport_two_shot, expected)
+            self.assertEqual(table[16].graph[Route.LAMPORT_TWO_SHOT], expected)
             self.assertEqual(table[8], _sm100(8))
 
 
-class TestChooseAlgo(CustomTestCase):
-    def choose(self, config, nbytes, eligible=True, graph=False):
-        return car_v2.choose_algo(
+class TestChooseRoute(CustomTestCase):
+    def route(self, config, nbytes, eligible=True, graph=False):
+        return car_v2.choose_route(
             config, nbytes, can_use_graph=graph, lamport_eligible=eligible
-        )
+        ).route
 
     def test_range_bounds(self):
         config = _sm103(16)
         for graph in (False, True):
             for nbytes in (96 * KB, 1 * MB, 2 * MB):
-                self.assertTrue(self.choose(config, nbytes, graph=graph).use_lamport)
-            below = self.choose(config, 96 * KB - 256, graph=graph)
-            self.assertFalse(below.use_lamport)
-            self.assertEqual(below.algo, car_v2.AllReduceAlgo.ONE_SHOT_PUSH)
-            above = self.choose(config, 2 * MB + 256, graph=graph)
-            self.assertFalse(above.use_lamport)
+                self.assertIs(
+                    self.route(config, nbytes, graph=graph), Route.LAMPORT_TWO_SHOT
+                )
+            below = self.route(config, 96 * KB - 256, graph=graph)
+            self.assertIs(below, Route.ONE_SHOT_PUSH)
+            above = self.route(config, 2 * MB + 256, graph=graph)
+            self.assertIsNot(above, Route.LAMPORT_TWO_SHOT)
 
     def test_ineligible_falls_back_to_push(self):
         config = _sm103(16)
-        choice = self.choose(config, 1 * MB, eligible=False)
-        self.assertFalse(choice.use_lamport)
-        self.assertEqual(choice.algo, car_v2.AllReduceAlgo.TWO_SHOT_PUSH)
-        choice = self.choose(config, 128 * KB, eligible=False)
-        self.assertEqual(choice.algo, car_v2.AllReduceAlgo.ONE_SHOT_PUSH)
+        self.assertIs(self.route(config, 1 * MB, eligible=False), Route.TWO_SHOT_PUSH)
+        self.assertIs(self.route(config, 128 * KB, eligible=False), Route.ONE_SHOT_PUSH)
 
     def test_no_range_never_lamport(self):
         for world_size in (8, 16):
             for nbytes in (96 * KB, 1 * MB, 2 * MB):
-                self.assertFalse(self.choose(_sm100(world_size), nbytes).use_lamport)
+                self.assertIsNot(
+                    self.route(_sm100(world_size), nbytes), Route.LAMPORT_TWO_SHOT
+                )
 
 
 class TestPlan(CustomTestCase):
@@ -248,7 +250,7 @@ class TestPlan(CustomTestCase):
         config, served, reason = lamport.LamportTwoShotAllReduce.plan(
             _sm100(16), 16, 32 * MB
         )
-        self.assertEqual((config, served, reason), (_sm100(16), Range(0, 0), None))
+        self.assertEqual((config, served, reason), (_sm100(16), OFF, None))
 
     def test_unsupported_clears_range(self):
         for world_size, hip in ((12, None), (16, "7.0")):
@@ -256,10 +258,9 @@ class TestPlan(CustomTestCase):
                 config, served, reason = lamport.LamportTwoShotAllReduce.plan(
                     _sm103(16), world_size, 32 * MB
                 )
-            self.assertEqual(served, Range(0, 0))
+            self.assertEqual(served, OFF)
             self.assertIsNotNone(reason)
-            self.assertEqual(config.graph.lamport_two_shot, Range(0, 0))
-            self.assertEqual(config.eager.lamport_two_shot, Range(0, 0))
+            self.assertEqual(config.served(Route.LAMPORT_TWO_SHOT), OFF)
 
     def test_max_size_caps_range(self):
         config, served, reason = lamport.LamportTwoShotAllReduce.plan(
@@ -267,14 +268,14 @@ class TestPlan(CustomTestCase):
         )
         self.assertEqual(served, Range(96 * KB, 1 * MB))
         self.assertIsNone(reason)
-        self.assertEqual(config.graph.lamport_two_shot, Range(96 * KB, 1 * MB))
-        self.assertEqual(config.eager.lamport_two_shot, Range(96 * KB, 1 * MB))
+        self.assertEqual(config.graph[Route.LAMPORT_TWO_SHOT], Range(96 * KB, 1 * MB))
+        self.assertEqual(config.eager[Route.LAMPORT_TWO_SHOT], Range(96 * KB, 1 * MB))
         config, served, reason = lamport.LamportTwoShotAllReduce.plan(
             _sm103(16), 16, 64 * KB
         )
-        self.assertEqual(served, Range(0, 0))
+        self.assertEqual(served, OFF)
         self.assertIsNotNone(reason)
-        self.assertEqual(config.eager.lamport_two_shot, Range(0, 0))
+        self.assertEqual(config.served(Route.LAMPORT_TWO_SHOT), OFF)
 
     def test_slot_bytes(self):
         self.assertEqual(
@@ -330,7 +331,7 @@ class TestCommunicatorApi(CustomTestCase):
             )
         assert not comm.disabled and build.call_count == 1
         assert comm._lamport is plane.return_value
-        assert comm.config.eager.lamport_two_shot == LAMPORT
+        assert comm.config.eager[Route.LAMPORT_TWO_SHOT] == LAMPORT
         if config is not None:
             comm.config = config
         if not built:
@@ -355,6 +356,13 @@ class TestCommunicatorApi(CustomTestCase):
             out = comm.custom_all_reduce(inp)
         comm._lamport.all_reduce.assert_called_once_with(inp)
         self.assertIs(out, comm._lamport.all_reduce.return_value)
+
+    def test_every_route_has_a_runner(self):
+        """A route added to ``Route`` must also get a kernel or a backend."""
+        comm = self.comm()
+        for route in configs.Route:
+            if route not in car_v2._KERNEL_ROUTES:
+                comm._own_buffer_backend(route)
 
     @staticmethod
     def init_lamport(comm, results):
@@ -392,7 +400,7 @@ class TestCommunicatorApi(CustomTestCase):
                 self.assertEqual(plane.call_args.kwargs["served"], LAMPORT)
                 self.assertEqual(plane.call_args.kwargs["max_blocks"], 132)
             else:
-                self.assertEqual(comm.config.eager.lamport_two_shot, Range(0, 0))
+                self.assertEqual(comm.config.served(Route.LAMPORT_TWO_SHOT), OFF)
 
     def test_a_failed_build_on_one_rank_turns_it_off_on_all(self):
         """A rank that runs lamport_two_shot waits on peers that do not: one
@@ -408,7 +416,9 @@ class TestCommunicatorApi(CustomTestCase):
                 result, plane, _ = self.init_lamport(comm, results=results)
             self.assertIsNone(result)
             self.assertEqual(plane.call_count, 0)
-            self.assertEqual(comm.config, lamport.clear_lamport_ranges(planned))
+            self.assertEqual(
+                comm.config, planned.replace_ranges({Route.LAMPORT_TWO_SHOT: OFF})
+            )
             self.assertFalse(comm.disabled)
             self.assertEqual(info.call_count, int(rank == 0))
             if rank == 0:
