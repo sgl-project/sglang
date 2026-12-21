@@ -6,15 +6,11 @@ contract and cleanly declines to SGLang's fallback when the plugin op is unavail
 """
 
 import logging
-import os
 
 import torch
 
 from sglang.kernels.plugin_kernels.amd.ops import find_op as _find_amd_op
 
-_ENABLE = os.getenv("M31_V1_DRAFT_PREFIX", "1") != "0"
-_SPLIT1 = os.getenv("M31_V17_DRAFT_PREFIX_SPLIT1", "1") != "0"
-_STAGE2_FLYDSL = os.getenv("M31_V23_DRAFT_STAGE2", "1") != "0"
 _LOGGED = set()
 _PLUGIN_OP = None
 _PLUGIN_CHECKED = False
@@ -45,8 +41,6 @@ def can_run(
     v_scale,
     sliding_window_size,
 ):
-    if not _ENABLE:
-        return False
     plugin_op = _get_plugin_op()
     if plugin_op is None:
         return False
@@ -78,14 +72,12 @@ def can_run(
 
 def choose_splits(bs: int, max_n_splits: int, target_programs: int) -> int:
     plugin_op = _get_plugin_op()
-    if _STAGE2_FLYDSL and plugin_op is not None and hasattr(plugin_op, "choose_splits"):
+    if plugin_op is not None and hasattr(plugin_op, "choose_splits"):
         return min(max_n_splits, int(plugin_op.choose_splits(bs)))
     return max(1, min(max_n_splits, target_programs // max(1, bs)))
 
 
 def use_flydsl_stage2() -> bool:
-    if not (_ENABLE and _STAGE2_FLYDSL):
-        return False
     plugin_op = _get_plugin_op()
     return plugin_op is not None and hasattr(plugin_op, "draft_prefix_stage2")
 

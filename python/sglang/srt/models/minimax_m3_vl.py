@@ -173,8 +173,6 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         self._dspark_num_context_features = 0
 
     def set_dspark_target_hidden_projector(self, projector, *, num_context_features: int) -> bool:
-        if os.getenv("M31_V16_PRE_PROJECT_TAPS", "1") == "0":
-            return False
         self._dspark_target_hidden_projector = projector
         self._dspark_num_context_features = int(num_context_features)
         self.model._m31_dspark_projector = projector

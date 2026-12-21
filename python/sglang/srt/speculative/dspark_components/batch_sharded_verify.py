@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import os
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -100,18 +99,7 @@ def supports_batch_sharded_verify(
     """Eligibility must be the same on every TP rank, even with padded vocabs."""
     facts = sampling_info.facts
     if (
-        # At 24 x 3 rows, the saved normalization work only just pays
-        # for the extra collectives on MI355X. Leave small batches alone
-        # unless TP4 AKR owner logits (M31_V23_OWNER_LOGITS_BS1) is active.
-        not (
-            bs >= 13
-            or (bs in (4, 8, 12) and gamma in (3, 7))
-            or (
-                1 <= bs <= 12
-                and gamma in (3, 7)
-                and os.getenv("M31_V23_OWNER_LOGITS_BS1", "1") != "0"
-            )
-        )
+        bs < 1
         or gamma not in (3, 7)
         or not facts.need_top_p
         or facts.need_top_k

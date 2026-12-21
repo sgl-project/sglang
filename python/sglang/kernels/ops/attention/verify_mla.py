@@ -650,7 +650,7 @@ class VerifyMLA:
         bs = qo_indptr.shape[0] - 1
         # One split count for both stages (they must agree on the active count).
         from sglang.kernels.ops.attention import m31_prefix_live
-        can_fly_prefix = m31_prefix_live._SPLIT1 and m31_prefix_live.can_run(
+        can_fly_prefix = m31_prefix_live.can_run(
             self, bs, q_extend, k_buffer, v_buffer, qo_indptr, kv_indptr, kv_indices,
             k_scale, v_scale, sliding_window_size,
         )

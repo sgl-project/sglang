@@ -8,7 +8,6 @@ Split only the token-local part from attention's output to the next QKV. This
 keeps chronology intact even when a chunk straddles a single long sequence.
 """
 import logging
-import os
 import threading
 
 _IN_SP_DBO = threading.local()
@@ -17,18 +16,12 @@ _SP_DBO_HOOKED = False
 
 def _ensure_sp_dbo_query():
     global _SP_DBO_HOOKED
-    if _SP_DBO_HOOKED or os.getenv("M31_V3_SP_DBO_QUERY", "1") == "0":
+    if _SP_DBO_HOOKED:
         return
     try:
         from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
         _moe = _require_amd_op("moe.minimax_m31.mxfp4.h6144_i768_e128_top4")
-        _q = lambda: getattr(_IN_SP_DBO, "on", False)
-        _moe.set_dbo_query(_q)
-        if os.getenv("M31_V11_GEMM_DBO_QUERY", "0") != "0":
-            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-            _gemm = _require_amd_op("gemm.common.mxfp8")
-            if hasattr(_gemm, "set_dbo_query"):
-                _gemm.set_dbo_query(_q)
+        _moe.set_dbo_query(lambda: getattr(_IN_SP_DBO, "on", False))
         _SP_DBO_HOOKED = True
     except Exception:
         pass
@@ -78,7 +71,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.runtime_context import get_parallel
 
-from .minimax_m3_sp_pair import MAX_BATCH, QUAD_MAX_LANE, TRI_MAX_LANE, Pair, partitions, sp_lane_mode
+from .minimax_m3_sp_pair import MAX_BATCH, Pair, partitions
 
 logger = logging.getLogger(__name__)
 
@@ -133,8 +126,8 @@ class _SubForwardBatch:
 
 
 def _build_sub_forward_batches(fb, cuts, n_tokens: int):
-    """Build N (2 or 3) causally-ordered _SubForwardBatch views for Full-Layer SP DBO, or None."""
-    if len(cuts) not in (2, 3, 4):
+    """Build 2 causally-ordered _SubForwardBatch views for Full-Layer SP DBO, or None."""
+    if len(cuts) != 2:
         return None
     ext_cpu = getattr(fb, "extend_seq_lens_cpu", None)
     seq_cpu = getattr(fb, "seq_lens_cpu", None)
@@ -305,7 +298,7 @@ def pack_before_quant(model):
         _is_decode_only = get_disagg().disaggregation_mode == "decode"
     except Exception:
         pass
-    use_local_shared = (os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0") and not _is_decode_only
+    use_local_shared = not _is_decode_only
     for layer in model.layers:
         a = layer.self_attn
         _require(
@@ -340,7 +333,7 @@ def _project(codes, scales, weights):
     )
 
 
-def _dense(mlp, q, s, between=None):
+def _dense(mlp, q, s):
     from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
     mxfp8_linear = _require_amd_op("gemm.common.mxfp8").mxfp8_linear
 
@@ -351,8 +344,6 @@ def _dense(mlp, q, s, between=None):
     x = swiglu_no_interleaved_with_alpha_and_limit(
         _project(q, s, mlp._m31_sp_up), mlp.swiglu_alpha, mlp.swiglu_limit
     )
-    if between is not None:
-        between()
     return mxfp8_linear(x, *mlp._m31_sp_down)
 
 
@@ -424,8 +415,6 @@ class Prefill:
         self.rank = tp.rank_in_group
         self.seen = set()
         moe = None
-        self._use_qkv_a2a = os.getenv("M31_V21_QKV_A2A", "1") != "0"
-        self._use_local_shared = os.getenv("M31_V33_SP_LOCAL_SHARED", "1") != "0"
         for layer in model.layers:
             a = layer.self_attn
             proj = a._fused_qkv_index
@@ -434,16 +423,15 @@ class Prefill:
                 and proj.weight.shape == (2560, 6144),
                 "AKR fused QKV and index weights",
             )
-            if self._use_qkv_a2a:
-                w_full = torch.empty((4 * 2560, 6144), dtype=torch.uint8, device=proj.weight.device)
-                dist.all_gather_into_tensor(
-                    w_full, proj.weight.detach().contiguous().view(torch.uint8), group=tp.device_group
-                )
-                s_full = torch.empty((4 * 2560, 192), dtype=torch.uint8, device=proj.weight_scale_inv.device)
-                dist.all_gather_into_tensor(
-                    s_full, proj.weight_scale_inv.detach().contiguous().view(torch.uint8), group=tp.device_group
-                )
-                a._m31_sp_qkv_full = (w_full.view(torch.float8_e4m3fn), s_full)
+            w_full = torch.empty((4 * 2560, 6144), dtype=torch.uint8, device=proj.weight.device)
+            dist.all_gather_into_tensor(
+                w_full, proj.weight.detach().contiguous().view(torch.uint8), group=tp.device_group
+            )
+            s_full = torch.empty((4 * 2560, 192), dtype=torch.uint8, device=proj.weight_scale_inv.device)
+            dist.all_gather_into_tensor(
+                s_full, proj.weight_scale_inv.detach().contiguous().view(torch.uint8), group=tp.device_group
+            )
+            a._m31_sp_qkv_full = (w_full.view(torch.float8_e4m3fn), s_full)
             if layer.is_layer_sparse:
                 moe = getattr(layer.mlp, "_mxfp4_weights", None)
                 _require(
@@ -463,45 +451,22 @@ class Prefill:
         args = (self.rank, tp.cpu_group, device)
         ph = lib.SeqParallelHandoffs(*args, MAX_BATCH)
         ph.warm_up(*first._m31_sp_o, moe)
-        if self._use_qkv_a2a:
-            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-            warmup_qkv_peer_slab = _require_amd_op("gemm.minimax_m31.mxfp8.qkv_peer_slab_n10240_k6144").warmup_qkv_peer_slab
-            warmup_qkv_peer_slab(device)
-        if self._use_local_shared:
-            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-            _moe_op = _require_amd_op("moe.minimax_m31.mxfp4.h6144_i768_e128_top4")
-            _moe_op.warm_up_shared_dense_full(device)
-            logger.info("M31_V33_SP_LOCAL_SHARED warmed replicated TP1 shared expert (I=3072)")
+        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+        warmup_qkv_peer_slab = _require_amd_op("gemm.minimax_m31.mxfp8.qkv_peer_slab_n10240_k6144").warmup_qkv_peer_slab
+        warmup_qkv_peer_slab(device)
+        _moe_op = _require_amd_op("moe.minimax_m31.mxfp4.h6144_i768_e128_top4")
+        _moe_op.warm_up_shared_dense_full(device)
+        logger.info("M31_V33_SP_LOCAL_SHARED warmed replicated TP1 shared expert (I=3072)")
         self.single = (ph,)
         self.pair = None
         self.dual = ()
-        self.tri = ()
-        self.quad = ()
         if paired:
-            _same_eng = os.getenv("M31_V5_SP_SAME_ENGINES", "0") != "0"
-            _engs = ((2, 4, 6),) * 4 if _same_eng else ((2, 4, 6), (3, 5, 7), (8, 10, 12), (9, 11, 13))
-            _mode = sp_lane_mode()
-            if _mode >= 4:
-                self.quad = tuple(
-                    lib.SdmaSeqParallelHandoffs(*args, QUAD_MAX_LANE, preferred_engines=_engs[i])
-                    for i in range(4)
-                )
-                self.tri = self.quad[:3]
-                self.dual = self.quad[:2]
-                self.pair = Pair(max_lanes=4)
-            elif _mode >= 3:
-                self.tri = tuple(
-                    lib.SdmaSeqParallelHandoffs(*args, TRI_MAX_LANE, preferred_engines=_engs[i])
-                    for i in range(3)
-                )
-                self.dual = self.tri[:2]
-                self.pair = Pair(max_lanes=3)
-            else:
-                self.dual = tuple(
-                    lib.SdmaSeqParallelHandoffs(*args, MAX_BATCH // 2, preferred_engines=_engs[i])
-                    for i in range(2)
-                )
-                self.pair = Pair(max_lanes=2)
+            _engs = ((2, 4, 6), (3, 5, 7))
+            self.dual = tuple(
+                lib.SdmaSeqParallelHandoffs(*args, MAX_BATCH // 2, preferred_engines=_engs[i])
+                for i in range(2)
+            )
+            self.pair = Pair(max_lanes=2)
         logger.info("MiniMax TP4 SP ready, SDMA enabled=%s", paired)
 
     def lanes(self, fb, x):
@@ -519,11 +484,11 @@ class Prefill:
 
     def run(self, model, x, positions, fb, cuts):
         _ensure_sp_dbo_query()
-        if len(cuts) in (2, 3, 4) and os.getenv("M31_V4_SP_FULL_DBO", "1") != "0":
+        if len(cuts) == 2:
             sub_fbs = _build_sub_forward_batches(fb, cuts, len(x))
             if sub_fbs is not None:
                 return self._run_full_dbo(model, x, positions, sub_fbs, cuts, fb=fb)
-        lanes = self.single if len(cuts) == 1 else (self.quad if len(cuts) == 4 else (self.tri if len(cuts) == 3 else self.dual))
+        lanes = self.single if len(cuts) == 1 else self.dual
         if len(cuts) not in self.seen:
             logger.info("MiniMax TP4 SP executing lanes=%d, tokens=%d", len(cuts), len(x))
             self.seen.add(len(cuts))
@@ -533,8 +498,7 @@ class Prefill:
         _proj_fn = getattr(model, '_m31_dspark_projector', None)
         _draft_owner = getattr(_proj_fn, '__self__', None)
         _use_local_fc = (
-            os.getenv('M31_V16_SP_LOCAL_FC', '1') != '0'
-            and fb.forward_mode.is_extend()
+            fb.forward_mode.is_extend()
             and fb.capture_hidden_mode.is_full()
             and _draft_owner is not None
             and getattr(_draft_owner, '_m31_fc_full_w', None) is not None
@@ -542,11 +506,7 @@ class Prefill:
         )
         residuals = [self.lib.shard(x[s], self.rank) for s in cuts]
         local_taps = [[residuals[i]] if (0 in captures) else [] for i in range(len(cuts))] if _use_local_fc else None
-        regions = (
-            _sp_qkv_spans(len(x), cuts[0].stop)
-            if (len(cuts) == 2 and os.getenv("M31_V3_SP_DIRECT_QKV", "1") != "0")
-            else None
-        )
+        regions = _sp_qkv_spans(len(x), cuts[0].stop) if len(cuts) == 2 else None
         direct = regions is not None
         arena = None
 
@@ -578,7 +538,7 @@ class Prefill:
 
             return self.pair.run(run, n_lanes=len(cuts), shift=0)
 
-        use_qkv_a2a = self._use_qkv_a2a and len(cuts) == 1 and os.getenv("M31_V21_QKV_A2A_SINGLE", "1") != "0"
+        use_qkv_a2a = len(cuts) == 1
 
         def initial(i, ph, kw):
             if use_qkv_a2a:
@@ -626,11 +586,7 @@ class Prefill:
                 shared_local = None
                 if layer.is_layer_sparse:
                     weights = mlp._mxfp4_weights
-                    sf = (
-                        None
-                        if (last or os.getenv("M31_V33_SP_LOCAL_SHARED", "1") == "0")
-                        else getattr(mlp, "_m31_sp_shared_full", None)
-                    )
+                    sf = None if last else getattr(mlp, "_m31_sp_shared_full", None)
                     if sf is not None:
                         features, res, shared_local = ph.attention_moe(
                             *args, weights, shared_full=sf, **kw
@@ -696,35 +652,21 @@ class Prefill:
         from sglang.kernels.ops.attention.minimax_sparse.prefill import m31_batch_packed
 
         n_lanes = len(cuts)
-        lanes = self.quad if n_lanes == 4 else (self.tri if n_lanes == 3 else self.dual)
-        dbo6 = (
-            os.getenv("M31_V18_SP_DBO6", "0") != "0"
-            and n_lanes == 2
-            and all((s.stop - s.start) > 4096 for s in cuts)
-        )
-        dbo6_attn = dbo6 and (os.getenv("M31_V18_SP_DBO6_ATTN", "0") != "0")
-        dbo6_moe = dbo6 and (os.getenv("M31_V18_SP_DBO6_MOE", "1") != "0")
-        default_shift = (
-            "4" if (dbo6_attn and dbo6_moe)
-            else ("3" if (dbo6_attn or dbo6_moe)
-            else ("2" if (n_lanes == 2 and self._use_local_shared) else "1"))
-        )
-        shift = max(0, min(5, int(os.getenv("M31_V5_SP_SHIFT", os.getenv("M31_V4_SP_PHASE_SHIFT", default_shift)))))
-        use_pack_out = os.getenv("M31_V6_SP_PACK_OUT", "1") != "0"
-        if ("full_dbo", n_lanes, shift, use_pack_out, dbo6) not in self.seen:
+        lanes = self.dual
+        shift = 2
+        if ("full_dbo", n_lanes) not in self.seen:
             logger.info(
-                "M31_V6_SP_FULL_DBO active lanes=%d tokens=%d cuts=%s shift=%d pack_out=%s dbo6=%s",
-                n_lanes, len(x), tuple(s.stop - s.start for s in cuts), shift, use_pack_out, dbo6,
+                "M31_V6_SP_FULL_DBO active lanes=%d tokens=%d cuts=%s shift=%d",
+                n_lanes, len(x), tuple(s.stop - s.start for s in cuts), shift,
             )
-            self.seen.add(("full_dbo", n_lanes, shift, use_pack_out, dbo6))
+            self.seen.add(("full_dbo", n_lanes))
         stream = torch.cuda.current_stream(x.device)
         aux = AuxHiddenStateList()
         captures = set(model.layers_to_capture)
         _proj_fn = getattr(model, '_m31_dspark_projector', None)
         _draft_owner = getattr(_proj_fn, '__self__', None)
         _use_local_fc = (
-            os.getenv('M31_V16_SP_LOCAL_FC', '1') != '0'
-            and fb is not None
+            fb is not None
             and fb.forward_mode.is_extend()
             and fb.capture_hidden_mode.is_full()
             and _draft_owner is not None
@@ -740,8 +682,6 @@ class Prefill:
         if 0 in captures and not _use_local_fc:
             aux.capture(x)
 
-        use_qkv_a2a = self._use_qkv_a2a and os.getenv("M31_V21_QKV_A2A_DBO", "1") != "0"
-
         def lane_run(i, switch):
             ph = lanes[i]
             res = residuals[i]
@@ -754,28 +694,17 @@ class Prefill:
             with torch.cuda.device(x.device), torch.cuda.stream(stream), torch.inference_mode():
                 _IN_SP_DBO.on = True
                 try:
-                    if use_qkv_a2a:
-                        proj_full = ph.input_gather_qkv(
-                            model.layers[0].input_layernorm(res),
-                            *model.layers[0].self_attn._m31_sp_qkv_full,
-                            **kw,
-                        )
-                        pair = None
-                    else:
-                        pair = ph.input_gather(model.layers[0].input_layernorm(res), **kw)
-                        proj_full = None
+                    proj_full = ph.input_gather_qkv(
+                        model.layers[0].input_layernorm(res),
+                        *model.layers[0].self_attn._m31_sp_qkv_full,
+                        **kw,
+                    )
                     for li, layer in enumerate(model.layers):
                         attn = layer.self_attn
-                        if use_qkv_a2a:
-                            projected = proj_full[:n_i]
-                        else:
-                            qkv = attn._fused_qkv_index
-                            projected = _project(*pair, (qkv.weight, qkv.weight_scale_inv))[:n_i]
+                        projected = proj_full[:n_i]
                         prepared = attn.forward_prepare(pos_i, None, fb_i, sp_qkv=projected)
-                        if dbo6_attn:
-                            switch()
                         send_buf = None
-                        if use_pack_out and n_i >= 1024:
+                        if n_i >= 1024:
                             send_buf = torch.empty((padded_i, 2112), dtype=torch.uint8, device=x.device)
                             if n_i < padded_i:
                                 send_buf[n_i:].zero_()
@@ -785,7 +714,7 @@ class Prefill:
                         finally:
                             if send_buf is not None:
                                 m31_batch_packed.clear_pack_out()
-                        del projected, prepared, pair, proj_full
+                        del projected, prepared, proj_full
                         if send_buf is not None and out_i.dtype == torch.uint8 and out_i.shape == (n_i, 2112):
                             handoff_in = send_buf
                         else:
@@ -801,34 +730,26 @@ class Prefill:
                         shared_local = None
                         if layer.is_layer_sparse:
                             weights = mlp._mxfp4_weights
-                            sf = (
-                                getattr(mlp, "_m31_sp_shared_full", None)
-                                if (self._use_local_shared and not last)
-                                else None
-                            )
+                            sf = None if last else getattr(mlp, "_m31_sp_shared_full", None)
                             if sf is not None:
                                 features, res, shared_local = ph.attention_moe(
                                     *args, weights, shared_full=sf, **kw
                                 )
                             else:
                                 features, res = ph.attention_moe(*args, weights, **kw)
-                            partial = mlp._mxfp4_moe(
-                                features, weights, return_partials=True,
-                                between=(switch if dbo6_moe else None),
-                            )
+                            partial = mlp._mxfp4_moe(features, weights, return_partials=True)
                             del features
                         else:
                             q, s, res = ph.attention_dense(*args, **kw)
-                            partial = _dense(mlp, q, s, between=(switch if dbo6_moe else None))
+                            partial = _dense(mlp, q, s)
                             del q, s
                         del out_i, handoff_in, send_buf
                         if last:
                             normed, res = model.norm(ph.ffn_reduce_scatter(partial, **kw), res)
                             ph.gather(normed, out=hidden_buf[cuts[i]], **kw)
                             value = None
-                            pair = None
                             proj_full = None
-                        elif use_qkv_a2a:
+                        else:
                             nxt_layer = model.layers[li + 1]
                             nxt = nxt_layer.input_layernorm
                             proj_full, res = ph.ffn_norm_qkv_a2a(
@@ -836,15 +757,6 @@ class Prefill:
                                 *nxt_layer.self_attn._m31_sp_qkv_full,
                                 shared_local=shared_local, **kw,
                             )
-                            pair = None
-                        else:
-                            nxt = model.layers[li + 1].input_layernorm
-                            q, s, res = ph.ffn_norm_gather(
-                                partial, res, nxt.weight, nxt.variance_epsilon,
-                                shared_local=shared_local, **kw,
-                            )
-                            pair = (q, s)
-                            proj_full = None
                         del shared_local
                         if _use_local_fc:
                             if li + 1 in captures:

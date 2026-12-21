@@ -5,13 +5,10 @@ import torch
 from sglang.srt.layers.attention.m31_window_fill import fill_draft_verify_metadata
 
 logger = logging.getLogger(__name__)
-_ENABLE = os.getenv("M31_V8_DRAFT_META", "1") != "0"
 _VERIFY = os.getenv("M31_V8_DRAFT_META_CHECK", "0") != "0"
 
 
 def run(backend, plan, n, lens, info, rows, name, num_tokens_per_req):
-    if not _ENABLE:
-        return backend._m31_stock_verify_buffers(plan, n, lens, info, rows)
     runner = backend.runner_ids
     table = runner.req_to_token
     if (

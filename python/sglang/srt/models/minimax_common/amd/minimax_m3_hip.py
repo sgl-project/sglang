@@ -7,7 +7,6 @@ minimax_m3_hip_moe."""
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-import os
 import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
@@ -64,17 +63,16 @@ def prepare_lm_head(lm_head) -> None:
     else:
         prev.copy_(packed)
 
-    if os.getenv("M31_V20_MXFP8_DRAFT_LM_HEAD", "1") != "0":
-        _mx_mod = _require_amd_op("gemm.minimax_m31.mxfp8.n50016_k6144")
-        wq, ws = _mx_mod.pack_mxfp8_weight(weight.detach())
-        prev_q = getattr(lm_head, "_minimax_gfx950_mxfp8_q", None)
-        if prev_q is None:
-            lm_head.register_buffer("_minimax_gfx950_mxfp8_q", wq, persistent=False)
-            lm_head.register_buffer("_minimax_gfx950_mxfp8_s", ws, persistent=False)
-            _mx_mod.preallocate_workspace(1024, weight.device)
-        else:
-            prev_q.copy_(wq)
-            lm_head._minimax_gfx950_mxfp8_s.copy_(ws)
+    _mx_mod = _require_amd_op("gemm.minimax_m31.mxfp8.n50016_k6144")
+    wq, ws = _mx_mod.pack_mxfp8_weight(weight.detach())
+    prev_q = getattr(lm_head, "_minimax_gfx950_mxfp8_q", None)
+    if prev_q is None:
+        lm_head.register_buffer("_minimax_gfx950_mxfp8_q", wq, persistent=False)
+        lm_head.register_buffer("_minimax_gfx950_mxfp8_s", ws, persistent=False)
+        _mx_mod.preallocate_workspace(1024, weight.device)
+    else:
+        prev_q.copy_(wq)
+        lm_head._minimax_gfx950_mxfp8_s.copy_(ws)
 
 
 def init_attention(attn) -> None:
@@ -369,7 +367,7 @@ def o_proj_input_quant_format(o_proj, forward_batch, num_tokens: int) -> str:
     if (
         getattr(o_proj, "_m31_mxfp8_decode", False)
         # Small tile merges cost more than a separate MXFP8 quantizer on gfx950.
-        and num_tokens >= int(os.getenv("M31_V5B_MXFP8_O_MIN_ROWS", "32"))
+        and num_tokens >= 32
         and (mode.is_decode() or mode.is_target_verify())
     ):
         return "mxfp8_o"

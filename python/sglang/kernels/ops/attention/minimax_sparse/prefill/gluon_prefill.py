@@ -23,7 +23,6 @@ from itertools import accumulate
 from types import ModuleType
 from typing import Optional, Union
 
-import os
 import torch
 import triton
 import triton.language as tl
@@ -574,8 +573,7 @@ def _gluon_sparse_prefill_group(
         scratch_dtype = torch.float16
         _report_fp16_dot(pair is not None)
     if (
-        os.getenv("M31_V3_PREFILL_PACKED", "1") != "0"
-        and 1024 <= total_q <= 32768 and batch >= 1 and seq_lens_cpu.device.type == "cpu"
+        1024 <= total_q <= 32768 and batch >= 1 and seq_lens_cpu.device.type == "cpu"
         and nvfp4 and fp16_dot and pair is not None and not out_quant
         and block_size_k == 128 and sm_scale == 128 ** -0.5
         and _unit_or_none(k_scale) and _unit_or_none(v_scale)

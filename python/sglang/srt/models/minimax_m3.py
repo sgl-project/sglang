@@ -467,7 +467,6 @@ class MiniMaxM3MLP(nn.Module):
             and x[0].shape == (16, 6144)
             and getattr(self.down_proj, "_m31_target_swiglu", False)
             and not get_forward().sp_active
-            and os.getenv("M31_V14_TARGET_SWIGLU_SMALL", "1") != "0"
         ):
             from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
             mxfp8_gateup_swiglu_bf16 = _require_amd_op("gemm.minimax_m31.mxfp8.gateup_swiglu_n6144_k6144_i3072").mxfp8_gateup_swiglu_bf16
@@ -2502,7 +2501,6 @@ class MiniMaxM3Model(nn.Module):
                 and not is_in_breakable_cuda_graph()
                 and not get_forward().sp_active
                 and not getattr(self.layers[0], "_is_layer_to_capture", False)
-                and os.getenv("M31_V15_TARGET_VG_NORM", "1") != "0"
             ):
                 _embeds = self.get_input_embeddings()
                 _vg = getattr(_embeds, "_m31_vocab_gather", None)
@@ -2679,8 +2677,6 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         self._dspark_num_context_features = 0
 
     def set_dspark_target_hidden_projector(self, projector, *, num_context_features: int) -> bool:
-        if os.getenv("M31_V16_PRE_PROJECT_TAPS", "1") == "0":
-            return False
         self._dspark_target_hidden_projector = projector
         self._dspark_num_context_features = int(num_context_features)
         self.model._m31_dspark_projector = projector

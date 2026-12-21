@@ -1278,8 +1278,6 @@ def build_speculative_verify_target_probs(
         and next_token_logits.shape[-1] == 200064
         and next_token_logits.shape[0] <= 128
         and sampling_info.request_filtered_rows is None
-        and os.getenv("M31_V1_AKR_TOP_P", "1") != "0"
-        and os.getenv("M31_V20_FUSED_TOP_P_SOFTMAX", "1") != "0"
     ):
         from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
         _op_mod = _require_amd_op("sampling.minimax_m31.f32.top_p_mask_v200064")
@@ -1366,14 +1364,12 @@ def build_speculative_verify_target_probs(
             and next_token_logits.dtype in (torch.float32, torch.bfloat16)
             and next_token_logits.shape[-1] == 200064
             and sampling_info.request_filtered_rows is None
-            and os.getenv("M31_V1_AKR_TOP_P", "1") != "0"
         ):
             from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
             _op_mod = _require_amd_op("sampling.minimax_m31.f32.top_p_mask_v200064")
             _n = next_token_logits.shape[0]
             if (
-                os.getenv("M31_V20_FUSED_TOP_P_SOFTMAX", "1") != "0"
-                and _n <= 128
+                _n <= 128
                 and hasattr(_op_mod, "fused_temp_top_p_softmax")
                 and _op_mod.top_p_blocker(200064, float("-inf")) is None
             ):
@@ -1470,7 +1466,7 @@ _AKR_ONES_VEC: dict = {}
 
 def preallocate_akr_top_p_workspace(max_rows: int, device: torch.device) -> None:
     """Warm up AKR top_p_mask (split + >64 rows) and allocate persistent buffers outside graph capture."""
-    if torch.version.hip is None or os.getenv("M31_V1_AKR_TOP_P", "1") == "0":
+    if torch.version.hip is None:
         return
     from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
     _op_mod = _require_amd_op("sampling.minimax_m31.f32.top_p_mask_v200064")

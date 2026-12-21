@@ -211,8 +211,7 @@ def install(target):
         moe=target.model.layers[3].mlp._mxfp4_weights if ffn_norm else None,
     )
     target._m31_post_norm_capture = partial(_capture, decoder)
-    if os.getenv("M31_V1_VOCAB_GATHER", "1") != "0":
-        _install_vocab_gather(target.model, rank, tp.cpu_group)
+    _install_vocab_gather(target.model, rank, tp.cpu_group)
     for layer in target.model.layers:
         layer.post_attention_layernorm._m31_post_norm = decoder
         if ffn_norm:
@@ -356,9 +355,8 @@ def _install_vocab_gather(model, rank, cpu_group):
     vg = VocabGather(embed.weight.data, rank, cpu_group)
     vg.warm_up()
     embed._m31_vocab_gather = vg
-    if os.getenv("M31_V15_TARGET_VG_NORM", "1") != "0":
-        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-        warmup_vocab_gather_gemma_mxfp8 = _require_amd_op("embedding.minimax_m31.mxfp8.vocab_gather_gemma_h6144").warmup_vocab_gather_gemma_mxfp8
-        warmup_vocab_gather_gemma_mxfp8(vg, model.layers[0].input_layernorm.weight.data)
-        embed._m31_vocab_gather_norm_warmed = True
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    warmup_vocab_gather_gemma_mxfp8 = _require_amd_op("embedding.minimax_m31.mxfp8.vocab_gather_gemma_h6144").warmup_vocab_gather_gemma_mxfp8
+    warmup_vocab_gather_gemma_mxfp8(vg, model.layers[0].input_layernorm.weight.data)
+    embed._m31_vocab_gather_norm_warmed = True
     logger.info("M31 installed shared AKR VocabGather (+L0 norm) on TP%d", rank)

@@ -75,19 +75,16 @@ def install_o(attn):
 
 @functools.cache
 def _warm_target_swiglu(device):
-    import os as _v14_os
     from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
     warmup_swiglu_oai_mxfp8 = _require_amd_op("activation.minimax_m31.mxfp8.swiglu_oai_i3072").warmup_swiglu_oai_mxfp8
 
     warmup_swiglu_oai_mxfp8(device=device, forms=("fp32",))
-    if _v14_os.getenv("M31_V14_TARGET_SWIGLU_SMALL", "1") != "0":
-        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-        warmup_mxfp8_gateup_swiglu_bf16 = _require_amd_op("gemm.minimax_m31.mxfp8.gateup_swiglu_n6144_k6144_i3072").warmup_mxfp8_gateup_swiglu_bf16
-        q16 = torch.zeros((16, 6144), dtype=torch.float8_e4m3fn, device=device)
-        s32 = torch.full((32, 192), 127, dtype=torch.uint8, device=device)
-        w = torch.zeros((6144, 6144), dtype=torch.float8_e4m3fn, device=device)
-        ws = torch.full((6144, 192), 127, dtype=torch.uint8, device=device)
-        warmup_mxfp8_gateup_swiglu_bf16(q16, s32, w, ws, forms=("fp32",))
+    warmup_mxfp8_gateup_swiglu_bf16 = _require_amd_op("gemm.minimax_m31.mxfp8.gateup_swiglu_n6144_k6144_i3072").warmup_mxfp8_gateup_swiglu_bf16
+    q16 = torch.zeros((16, 6144), dtype=torch.float8_e4m3fn, device=device)
+    s32 = torch.full((32, 192), 127, dtype=torch.uint8, device=device)
+    w = torch.zeros((6144, 6144), dtype=torch.float8_e4m3fn, device=device)
+    ws = torch.full((6144, 192), 127, dtype=torch.uint8, device=device)
+    warmup_mxfp8_gateup_swiglu_bf16(q16, s32, w, ws, forms=("fp32",))
 
 
 def install_dense(mlp, *, target_swiglu=False):

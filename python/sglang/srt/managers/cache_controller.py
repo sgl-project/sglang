@@ -15,7 +15,6 @@ limitations under the License.
 
 
 import logging
-import os
 import threading
 import time
 from dataclasses import dataclass
@@ -67,9 +66,6 @@ logger = logging.getLogger(__name__)
 
 device_module = get_device_module()
 
-_M31_V17_PDI_PRELOAD = os.getenv("M31_V17_PDI_PRELOAD", "0") != "0"
-_M31_V17_FREE_PAGE_NO_FENCE = os.getenv("M31_V17_FREE_PAGE_NO_FENCE", "0") != "0"
-
 
 def storage_model_name(
     model_name: Optional[str],
@@ -111,8 +107,8 @@ class LayerLoadingEvent:
 class LayerDoneCounter:
     def __init__(self, num_layers: int):
         self.num_layers = num_layers
-        # extra producer and consumer counters for overlap mode (+1 for PDI preload)
-        self.num_counters = 4 if _M31_V17_PDI_PRELOAD else 3
+        # extra producer and consumer counters for overlap mode
+        self.num_counters = 3
         self.events = [LayerLoadingEvent(num_layers) for _ in range(self.num_counters)]
         self.producer_index = -1
         self.consumer_index = -1
@@ -477,8 +473,6 @@ class HiCacheController:
         self.load_fence_stream = None
         self.write_fence_stream = None
         self.forward_on_fence_stream = False
-        self._load_queue_needs_fence = False
-        self._last_write_finish_event = None
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
@@ -1150,8 +1144,6 @@ class HiCacheController:
 
         self.write_queue.clear()
         self.load_queue.clear()
-        self._load_queue_needs_fence = False
-        self._last_write_finish_event = None
         self.ack_write_queue.clear()
         self.ack_load_queue.clear()
         if self.enable_storage:
@@ -1210,7 +1202,6 @@ class HiCacheController:
 
         transfers = self._l2_transfers(host_indices, device_indices, pool_transfers)
         completion = self.l2_transfer_engine.submit_device_to_host(transfers)
-        self._last_write_finish_event = completion.finish_event
 
         if self.kv_storage is not None:
             self.kv_storage.record_host_transfer(
@@ -1247,10 +1238,6 @@ class HiCacheController:
         device_indices = self.mem_pool_device_allocator.alloc(len(host_indices))
         if device_indices is None:
             return None
-        self._load_queue_needs_fence |= (
-            not _M31_V17_FREE_PAGE_NO_FENCE
-            or getattr(self.mem_pool_device_allocator, "last_alloc_used_dirty", True)
-        )
         self.load_queue.append(
             CacheOperation(host_indices, device_indices, node_id, priority)
         )
@@ -1347,28 +1334,15 @@ class HiCacheController:
         op = CacheOperation.merge_ops(self.load_queue)
         host_indices, device_indices, pool_transfers = self._move_op_indices(op)
         self.load_queue.clear()
-        needs_fence = self._load_queue_needs_fence
-        self._load_queue_needs_fence = False
         producer_event = self.layer_done_counter.events[producer_id]
         producer_event.start_event.record()
 
-        if self.load_fence_stream is not None and (
-            not _M31_V17_FREE_PAGE_NO_FENCE or needs_fence
-        ):
+        if self.load_fence_stream is not None:
             # in overlap scheduling, reclaimed pages might still be written by the forward thread
             # therefore a fence is needed for loading thread to prevent memory corruption
             # todo: it's possible to use a finer-grained fence
             self.l2_transfer_engine.host_to_device_stream.wait_stream(
                 self.load_fence_stream
-            )
-        elif (
-            _M31_V17_FREE_PAGE_NO_FENCE
-            and self._last_write_finish_event is not None
-        ):
-            # Order H2D behind any in-flight D2H write-back on write_stream
-            # without stalling behind the forward/decode compute stream.
-            self.l2_transfer_engine.host_to_device_stream.wait_event(
-                self._last_write_finish_event
             )
 
         transfers = self._l2_load_transfers(

@@ -69,17 +69,16 @@ from sglang.srt.mem_cache.storage.fast_file.lru_file_evictor import (
     LRUFileEvictor,
     setting,
 )
+from sglang.srt.utils import is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
 logger = logging.getLogger(__name__)
 
-_M31_V17_SSD_PARALLEL_WRITES = os.getenv("M31_V17_SSD_PARALLEL_WRITES", "1") != "0"
-_M31_V17_SSD_WRITE_WORKERS = max(1, int(os.getenv("M31_V17_SSD_WRITE_WORKERS", "8")))
-
 _DEFAULT_STORAGE_DIR = "/tmp/hicache"
 _DEFAULT_READ_WORKERS = 1
+_DEFAULT_WRITE_WORKERS = 8
 _DEFAULT_METADATA_TTL_S = 5.0
 
 
@@ -127,6 +126,13 @@ class HiCacheFastFile(HiCacheFile):
             raise ValueError(
                 f"HiCacheFastFile read_workers must be at least 1, got {self.read_workers}."
             )
+        self.write_workers = int(
+            setting(extra_config, "write_workers", _DEFAULT_WRITE_WORKERS)
+        )
+        if self.write_workers < 1:
+            raise ValueError(
+                f"HiCacheFastFile write_workers must be at least 1, got {self.write_workers}."
+            )
         self.enable_metadata_cache = bool(
             setting(extra_config, "enable_metadata_cache", False)
         )
@@ -170,9 +176,9 @@ class HiCacheFastFile(HiCacheFile):
                 thread_name_prefix=f"HiCacheFastFileRead-{storage_config.tp_rank}",
             )
         self._write_executor: Optional[ThreadPoolExecutor] = None
-        if _M31_V17_SSD_PARALLEL_WRITES and _M31_V17_SSD_WRITE_WORKERS > 1:
+        if self.write_workers > 1:
             self._write_executor = ThreadPoolExecutor(
-                max_workers=_M31_V17_SSD_WRITE_WORKERS,
+                max_workers=self.write_workers,
                 thread_name_prefix=f"HiCacheFastFileWrite-{storage_config.tp_rank}",
             )
         if not self._vector_io_supported:
@@ -277,7 +283,7 @@ class HiCacheFastFile(HiCacheFile):
             )
 
     def _supports_direct_io(self, host_pool: HostKVCache) -> bool:
-        if os.getenv("M31_FAST_FILE_DIRECT_IO", "0") == "0":
+        if is_hip():
             return False
         if (
             not self._vector_io_supported

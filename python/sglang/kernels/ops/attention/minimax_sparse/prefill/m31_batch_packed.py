@@ -1,5 +1,3 @@
-import os
-_LAZY_RESCALE = os.getenv('M31_V3_PREFILL_LAZY', '1') != '0'
 """Vectorized SGLang -> temporary AKR NVFP4 pages. One token span per workgroup."""
 import threading
 import torch
@@ -102,11 +100,11 @@ def apply(q,src,slots,which,seq,top,meta,packed,table,scale,*,convert=True):
         _PACK_OUT.buf = None
         nvfp4_sparse_prefill(
             q, packed, top, table, ids, positions, 1, scale, q,
-            pack_out=pack_buf, compute_dtype="fp16", lazy_rescale=_LAZY_RESCALE,
+            pack_out=pack_buf, compute_dtype="fp16", lazy_rescale=True,
         )
         return pack_buf
     out=torch.empty_like(q)
-    nvfp4_sparse_prefill(q,packed,top,table,ids,positions,1,scale,out,compute_dtype="fp16",lazy_rescale=_LAZY_RESCALE)
+    nvfp4_sparse_prefill(q,packed,top,table,ids,positions,1,scale,out,compute_dtype="fp16",lazy_rescale=True)
     return out
 
 ROW = 18432

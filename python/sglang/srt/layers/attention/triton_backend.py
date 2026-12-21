@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import os as _v9_os
 import sys
-_V9_SKIP_TEMP_DRAFT_KV = _v9_os.getenv("M31_V9_SKIP_TEMP_DRAFT_KV", "1") != "0"
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Tuple
@@ -2046,8 +2044,7 @@ class TritonAttnBackend(AttentionBackend):
                     )
                 else:
                     _v9_skip_temp_kv = (
-                        _V9_SKIP_TEMP_DRAFT_KV
-                        and self.is_gfx950_m31_draft
+                        self.is_gfx950_m31_draft
                         and forward_batch.forward_mode.is_target_verify()
                         and self.verify_reads_window_kv_only
                         and self.use_verify_shared_kv

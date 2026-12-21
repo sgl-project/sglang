@@ -267,41 +267,38 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
         if envs.SGLANG_MINIMAX_M3_AMD_MXFP8_DRAFT.get():
             from sglang.srt.models.minimax_common.amd import m31_akr_draft
             m31_akr_draft.install_fused_runtime(self)
-        if os.getenv("M31_V7_CONCAT_FC", "1") != "0":
-            w = getattr(self.fc, "weight", None)
-            if (
-                w is not None
-                and w.is_cuda
-                and w.dtype == torch.bfloat16
-                and tuple(w.shape) == (1536, 30720)
-            ):
+        w = getattr(self.fc, "weight", None)
+        if (
+            w is not None
+            and w.is_cuda
+            and w.dtype == torch.bfloat16
+            and tuple(w.shape) == (1536, 30720)
+        ):
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            _op_mod = _require_amd_op("gemm.minimax_m31.bf16.concat_n1536_k30720.host")
+            pack_weight = _op_mod.pack_weight
+            warmup_concat_linear = _op_mod.warmup_concat_linear
+            self._m31_fc_packed = pack_weight(w.detach().contiguous())
+            from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
+            self._m31_fc_full_w = tensor_model_parallel_all_gather(w.detach().contiguous(), dim=0).contiguous()
+            import logging as _logging_spfc
+            _logging_spfc.getLogger(__name__).info("M31_V16_SP_LOCAL_FC full fc weight ready shape=%s", tuple(self._m31_fc_full_w.shape))
+            dummy = torch.empty((2048, 30720), dtype=torch.bfloat16, device=w.device)
+            taps = [dummy[:, i * 6144 : (i + 1) * 6144] for i in range(5)]
+            warmup_concat_linear(taps, self._m31_fc_packed, max_rows=2048)
+            del dummy, taps
+            import logging as _logging
+            _logging.getLogger(__name__).info("M31_V7_CONCAT_FC packed & warmed bf16_concat_linear_n1536_k30720")
+            from sglang.srt.models.minimax_common.amd import m31_akr_post_norm as _pn
+            from sglang.srt.runtime_context import get_parallel as _gp
+            _p = _gp()
+            if _pn._supported(_p):
                 from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-                _op_mod = _require_amd_op("gemm.minimax_m31.bf16.concat_n1536_k30720.host")
-                pack_weight = _op_mod.pack_weight
-                warmup_concat_linear = _op_mod.warmup_concat_linear
-                self._m31_fc_packed = pack_weight(w.detach().contiguous())
-                if os.getenv("M31_V16_SP_LOCAL_FC", "1") != "0":
-                    from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
-                    self._m31_fc_full_w = tensor_model_parallel_all_gather(w.detach().contiguous(), dim=0).contiguous()
-                    import logging as _logging_spfc
-                    _logging_spfc.getLogger(__name__).info("M31_V16_SP_LOCAL_FC full fc weight ready shape=%s", tuple(self._m31_fc_full_w.shape))
-                dummy = torch.empty((2048, 30720), dtype=torch.bfloat16, device=w.device)
-                taps = [dummy[:, i * 6144 : (i + 1) * 6144] for i in range(5)]
-                warmup_concat_linear(taps, self._m31_fc_packed, max_rows=2048)
-                del dummy, taps
-                import logging as _logging
-                _logging.getLogger(__name__).info("M31_V7_CONCAT_FC packed & warmed bf16_concat_linear_n1536_k30720")
-                if os.getenv("M31_V15_CONCAT_FC_COMM", "1") != "0":
-                    from sglang.srt.models.minimax_common.amd import m31_akr_post_norm as _pn
-                    from sglang.srt.runtime_context import get_parallel as _gp
-                    _p = _gp()
-                    if _pn._supported(_p):
-                        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-                        ConcatLinearComm = _require_amd_op("gemm.minimax_m31.bf16.concat_n1536_k30720.comm").ConcatLinearComm
-                        _tp = _p.tp_group
-                        self._m31_fc_comm = ConcatLinearComm(self._m31_fc_packed, _tp.rank_in_group, _tp.cpu_group, max_rows=2048)
-                        self._m31_fc_comm.warm_up()
-                        _logging.getLogger(__name__).info("M31_V15_CONCAT_FC_COMM ready on TP%d", _tp.rank_in_group)
+                ConcatLinearComm = _require_amd_op("gemm.minimax_m31.bf16.concat_n1536_k30720.comm").ConcatLinearComm
+                _tp = _p.tp_group
+                self._m31_fc_comm = ConcatLinearComm(self._m31_fc_packed, _tp.rank_in_group, _tp.cpu_group, max_rows=2048)
+                self._m31_fc_comm.warm_up()
+                _logging.getLogger(__name__).info("M31_V15_CONCAT_FC_COMM ready on TP%d", _tp.rank_in_group)
 
     def attach_shared_modules(self, *, embed_tokens, lm_head) -> None:
         super().attach_shared_modules(embed_tokens=embed_tokens, lm_head=lm_head)

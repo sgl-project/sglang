@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from types import SimpleNamespace
 
 import torch
@@ -57,15 +56,10 @@ class LocalVerifyGraphs:
             logger.info("M31_V15 LocalVerifyGraphs zero-copy aliased draft buffer (%s)", tuple(self.draft.shape))
         else:
             self.draft = torch.zeros((m * self.gamma, self.vocab), device=device, dtype=torch.bfloat16)
-        self._target_bf16 = (
-            os.getenv("M31_V19_TARGET_BF16", "1") != "0"
-            and os.getenv("M31_V19_FUSED_TOP_P_SOFTMAX", "1") != "0"
-            and os.getenv("M31_V12_REUSE_PROBS", "1") != "0"
-        )
         self.target = torch.zeros(
             (m * self.stride, self.vocab),
             device=device,
-            dtype=torch.bfloat16 if self._target_bf16 else torch.float32,
+            dtype=torch.bfloat16,
         )
         self.temps = torch.ones(m, device=device, dtype=torch.float32)
         self.draft_temps = torch.ones(m, device=device, dtype=torch.float32)
@@ -74,17 +68,8 @@ class LocalVerifyGraphs:
         self.final = torch.full_like(self.temps, 0.5)
         self.lens = torch.zeros(m, device=device, dtype=torch.int32)
         self.bonus = torch.zeros(m, device=device, dtype=torch.int64)
-        self._expose_probs = os.getenv("M31_V12_REUSE_PROBS", "1") != "0"
-        self._zero_copy_tp = os.getenv("M31_V18_ZERO_COPY_TP", "1") != "0"
         self._tp_views: dict[tuple[int, int], torch.Tensor] = {}
-        self.target_probs = (
-            None
-            if self._zero_copy_tp
-            else (
-                torch.zeros((m, self.stride, self.vocab), device=device, dtype=torch.float32)
-                if self._expose_probs else None
-            )
-        )
+        self.target_probs = None
 
     def split_key(self, bs: int) -> int:
         return softmax_temp_split_count(self.gamma * bs)
@@ -111,19 +96,15 @@ class LocalVerifyGraphs:
             top_ps=self.top_ps[:nb],
             facts=SamplingFacts(need_top_p=True),
         )
-        prepared_tp = None
-        if self._expose_probs:
-            from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
-            prepared_tp = build_speculative_verify_target_probs(
-                next_token_logits=self.target[: nb * self.stride],
-                sampling_info=info,
-                draft_token_num=self.stride,
-                bs=nb,
-                max_top_k=None,
-                uniform_top_k_value=None,
-            )
-            if (not self._zero_copy_tp) and self.target_probs is not None:
-                self.target_probs[:nb].copy_(prepared_tp)
+        from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
+        prepared_tp = build_speculative_verify_target_probs(
+            next_token_logits=self.target[: nb * self.stride],
+            sampling_info=info,
+            draft_token_num=self.stride,
+            bs=nb,
+            max_top_k=None,
+            uniform_top_k_value=None,
+        )
         lengths, bonus, _ = accept_sampling_triton(
             candidates=self.ids[:nb],
             target_logits=self.target[: nb * self.stride],
@@ -159,7 +140,7 @@ class LocalVerifyGraphs:
                 tp_out = self._local(bs, nb)
             current.wait_stream(stream)
             self.graphs[key] = graph
-            if self._zero_copy_tp and tp_out is not None:
+            if tp_out is not None:
                 self._tp_views[key] = tp_out
 
     def can_run(self, *, candidates, target_logits, draft_block, sampling_info, gamma, target_shard=False):
@@ -173,7 +154,7 @@ class LocalVerifyGraphs:
             and candidates.device == self.device
             and draft_block.corrected_logits.device == self.device
             and target_logits.shape == (bs * self.stride, 50016 if target_shard else self.vocab)
-            and target_logits.dtype == (torch.bfloat16 if (target_shard or self._target_bf16) else torch.float32)
+            and target_logits.dtype == torch.bfloat16
             and target_logits.device == self.device
             and sampling_info.temperatures is not None
             and sampling_info.top_ps is not None
@@ -229,7 +210,6 @@ class LocalVerifyGraphs:
             ],
         )
         key = self.bucket_key(bs)
-        if self._zero_copy_tp:
-            self.target_probs = self._tp_views.get(key)
+        self.target_probs = self._tp_views.get(key)
         self.graphs[key].replay()
         return self.lens[:n], self.bonus[:n]

@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from functools import partial
 import logging
-import os
 from types import SimpleNamespace
 
 import torch
@@ -21,7 +20,6 @@ from sglang.srt.utils import is_gfx95_supported
 
 QKV = (2304, 6144)
 KV = (1280, 6144)
-_ENABLE_FUSED_DRAFT = os.getenv("M31_V1_DRAFT_FUSED", "1") != "0"
 logger = logging.getLogger(__name__)
 
 
@@ -67,15 +65,12 @@ def prepare(model):
         model._mxfp8_ctx_kv_cache = stacked_kv(
             [layer.self_attn.qkv_proj for layer in layers]
         )
-    fly_qknr = os.getenv("M31_V23_FLY_DRAFT_QKNR", "1") != "0"
-    fly_qknr_fn = None
-    if fly_qknr:
-        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-        _qknr_host = _require_amd_op("attention.minimax_m31.fp8.norm_rope_insert_d128_rot64.qkv_host")
-        fly_qknr_fn = _qknr_host.qkv_norm_rope_inplace
-        _qknr_host.warmup_qkv_norm_rope_inplace(
-            16, 1, layers[0].self_attn.q_norm.weight.device
-        )
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    _qknr_host = _require_amd_op("attention.minimax_m31.fp8.norm_rope_insert_d128_rot64.qkv_host")
+    fly_qknr_fn = _qknr_host.qkv_norm_rope_inplace
+    _qknr_host.warmup_qkv_norm_rope_inplace(
+        16, 1, layers[0].self_attn.q_norm.weight.device
+    )
     for layer in layers:
         attn = layer.self_attn
         akr._install(attn.qkv_proj, QKV)
@@ -85,8 +80,7 @@ def prepare(model):
         layer.decoder_layer.mlp.gate_up_proj._m31_accepts_prequant = True
         layer.decoder_layer.mlp.down_proj._m31_accepts_prequant = True
         if (
-            fly_qknr_fn is not None
-            and isinstance(attn.q_norm, GemmaRMSNorm)
+            isinstance(attn.q_norm, GemmaRMSNorm)
             and isinstance(attn.k_norm, GemmaRMSNorm)
             and attn.rotary_emb.is_neox_style
             and attn.rotary_emb.rotary_dim == 64
@@ -109,7 +103,7 @@ def _capture_draft(comm):
 
 def install_fused_runtime(model):
     """Install & warm up Bf16ArNormComm + swiglu_oai_mxfp8 + mxfp8_gateup_swiglu_bf16 before graph capture."""
-    if not _ENABLE_FUSED_DRAFT or not getattr(model, "_m31_draft_ready", False):
+    if not getattr(model, "_m31_draft_ready", False):
         return
     if getattr(model, "_m31_draft_comm", None) is not None:
         return
@@ -183,8 +177,6 @@ def install_fused_runtime(model):
 
 
 def warmup_vocab_gather_norm(model):
-    if not _ENABLE_FUSED_DRAFT:
-        return
     embed = getattr(model, "embed_tokens", None)
     vg = getattr(embed, "_m31_vocab_gather", None)
     if vg is None or getattr(model, "_m31_vg_norm_warmed", False):

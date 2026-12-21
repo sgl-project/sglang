@@ -389,7 +389,7 @@ def draft_markov_block(
             device=base_logits.device,
         )
     cached = None
-    if os.getenv("M31_V14_MARKOV_FUSE_EMBED", "1") != "0" and bs >= 1:
+    if bs >= 1:
         from sglang.srt.models.dspark import VanillaMarkov
         if (
             type(markov_head) is VanillaMarkov

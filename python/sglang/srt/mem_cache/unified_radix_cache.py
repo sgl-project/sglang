@@ -3,7 +3,6 @@ from __future__ import annotations
 import atexit
 import json
 import logging
-import os
 import threading
 import time
 import zlib
@@ -196,8 +195,6 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 logger = logging.getLogger(__name__)
 
-_M31_V17_SSD_ASYNC_FENCE = os.getenv("M31_V17_SSD_ASYNC_FENCE", "1") != "0"
-_M31_V17_SSD_MAX_BACKUP_QUEUE = max(0, int(os.getenv("M31_V17_SSD_MAX_BACKUP_QUEUE", "0")))
 device_module = get_device_module()
 
 # A drain is an object gather over the attention groups whatever its size,
@@ -3193,11 +3190,6 @@ class UnifiedRadixCache(BasePrefixCache):
     def write_backup_storage(self, node_id: NodeId) -> None:
         if not self.enable_storage or self.cache_controller is None:
             return
-        if (
-            _M31_V17_SSD_MAX_BACKUP_QUEUE > 0
-            and len(self.ongoing_backup) >= _M31_V17_SSD_MAX_BACKUP_QUEUE
-        ):
-            return
         spec = self.tree_core.build_storage_backup_spec(
             node_id, self.hicache_storage_pass_prefix_keys
         )
@@ -5316,7 +5308,6 @@ class UnifiedRadixCache(BasePrefixCache):
             cc is not None
             and cc.write_fence_stream is not None
             and cc.load_fence_stream is cc.write_fence_stream
-            and (_M31_V17_SSD_ASYNC_FENCE or not self.enable_storage)
             and self.buffer_pipeline is None
             and self.linker is None
             and not get_memory().enable_unified_memory
@@ -5344,7 +5335,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 if ack_id in self.ongoing_write_through:
                     self._finish_write_through_ack(
                         ack_id,
-                        d2h_event=ack.finish_event if _M31_V17_SSD_ASYNC_FENCE else None,
+                        d2h_event=ack.finish_event,
                     )
             self._fenced_write_acks.append(ack)
         cc.ack_write_queue.clear()

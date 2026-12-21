@@ -2,14 +2,11 @@
 """Mega-Stack V1 BF16-input bit-exact ordered QKV + NVFP4 KV writer (ALL M >= 1, layers 1..59)."""
 import functools
 import logging
-import os
 
 import torch
 from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
 gemm = _require_amd_op("gemm.common.mxfp8")
 from sglang.srt.environ import envs
-from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-m31_live_kernel = _require_amd_op("attention.minimax_m31.nvfp4.live_qkv_insert")
 m31_wr3_kernel = _require_amd_op("attention.minimax_m31.nvfp4.wr3_qkv_insert")
 m31_qkv_fused_pkg = _require_amd_op(
     "attention.minimax_m31.nvfp4.mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128"
@@ -19,7 +16,6 @@ from sglang.srt.models.minimax_common.amd.minimax_m3_hip import (
     MiniMaxM3Nvfp4KVPool, get_forward_context, nvfp4_layer_caches,
 )
 
-_ENABLE = os.getenv("M31_V1_ORDERED_QKV", "1") != "0"
 BF = torch.bfloat16
 ROW = 18432
 logger = logging.getLogger(__name__)
@@ -61,18 +57,13 @@ def index_pages(index, main):
 def constants(cs):
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Missing BF16 rotary warmup")
-    if os.getenv("M31_V23_FUSED_QKV_INSERT", "1") != "0":
-        m31_qkv_fused_pkg.host.warmup_sglang(cs.device)
-    if os.getenv("M31_V7_WR3", "1") != "0":
-        m31_wr3_kernel.get_scratch(cs.device)
-        m31_wr3_kernel.compile_ks4_qkv()
-        m31_wr3_kernel.compile_neon_writer_v3(q_hpw=2, nw=2, vec_kv_store=True, kv_first=True)
+    m31_qkv_fused_pkg.host.warmup_sglang(cs.device)
+    m31_wr3_kernel.get_scratch(cs.device)
+    m31_wr3_kernel.compile_neon_writer_v3(q_hpw=2, nw=2, vec_kv_store=True, kv_first=True)
     return cs.to(BF), torch.ones(1, device=cs.device, dtype=torch.float32)
 
 
 def try_prepare(attn, x, pos, batch):
-    if not _ENABLE:
-        return None
     if isinstance(x, AkrQkvInput):
         n = x.rows
     elif isinstance(x, torch.Tensor) and x.ndim == 2 and x.dtype == BF:
@@ -128,8 +119,7 @@ def try_prepare(attn, x, pos, batch):
     pos64 = pos if pos.dtype == torch.int64 else pos.to(torch.int64)
     iq = torch.empty((n, 128), device=device, dtype=torch.float8_e4m3fn)
     if (
-        os.getenv("M31_V23_FUSED_QKV_INSERT", "1") != "0"
-        and isinstance(x, AkrQkvInput)
+        isinstance(x, AkrQkvInput)
         and 1 <= n <= 1152
         and x.codes.shape[0] >= 16
         and x.codes.is_contiguous() and x.scales.is_contiguous()
@@ -155,42 +145,16 @@ def try_prepare(attn, x, pos, batch):
     slab = torch.empty(n * 2432, dtype=BF, device=device)
     q = slab[:n * 2048].view(n, 2048)
     k, v, ik = slab[n * 2048:].view(3, n, 128).unbind(0)
-    use_wr3 = os.getenv("M31_V7_WR3", "1") != "0"
-    _ks4_min_rows = ((n + 63) // 64) * 64
-    _used_ks4 = False
-    if (
-        use_wr3
-        and os.getenv("M31_V8_WR3_KS4", "0") != "0"
-        and isinstance(x, AkrQkvInput)
-        and n in (240, 256)
-        and x.codes.shape[0] >= _ks4_min_rows
-        and x.codes.is_contiguous() and x.scales.is_contiguous()
-        and proj.weight.shape == (2560, 6144)
-        and proj.weight_scale_inv.shape == (2560, 192)
-        and proj.weight.is_contiguous() and proj.weight_scale_inv.is_contiguous()
-        and proj.weight.element_size() == 1 and proj.weight_scale_inv.element_size() == 1
-        and proj.weight.device == proj.weight_scale_inv.device == device
-        and device in m31_wr3_kernel._CNT_CACHE
-    ):
-        raw = m31_wr3_kernel.run_ks4_qkv(x.codes, x.scales, proj.weight, proj.weight_scale_inv, n)
-        _used_ks4 = True
-    else:
-        raw = attn.fused_qkv_index_proj(x)
+    raw = attn.fused_qkv_index_proj(x)
     if raw.shape != (n, 2560) or raw.dtype != BF or not raw.is_contiguous():
         raise RuntimeError("Expected contiguous BF16 projection")
-    if use_wr3:
-        m31_wr3_kernel.run_neon_writer_v3(
-            raw, (*weights, trig, pos64, slots64, slots64, main, index, unit, unit, q, iq),
-            attn.q_norm.variance_epsilon,
-            q_hpw=2, nw=2, vec_kv_store=True, kv_first=True,
-        )
-    else:
-        m31_live_kernel._reduce(
-            raw, (*weights, trig, pos64, slots64, slots64, main, index, unit, unit, q, iq),
-            attn.q_norm.variance_epsilon,
-        )
+    m31_wr3_kernel.run_neon_writer_v3(
+        raw, (*weights, trig, pos64, slots64, slots64, main, index, unit, unit, q, iq),
+        attn.q_norm.variance_epsilon,
+        q_hpw=2, nw=2, vec_kv_store=True, kv_first=True,
+    )
     attn._mark_sparse_kv_cached_by_fusion(batch, lid)
     if lid == 1 and n not in _LOGGED:
         _LOGGED.add(n)
-        logger.info("M31_V8_QKV_WRITER active rows=%d wr3=%s ks4=%s", n, use_wr3, _used_ks4)
+        logger.info("M31_V8_QKV_WRITER active rows=%d", n)
     return q, k, v, iq, ik

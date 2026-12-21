@@ -11,7 +11,7 @@ import torch
 WORLD = 4
 VOCAB = 200064
 WIDTH = 50016
-MIN_BS = 1 if os.getenv("M31_V23_OWNER_LOGITS_BS1", "1") != "0" else 4
+MIN_BS = 1
 MAX_BS = 128
 
 logger = logging.getLogger(__name__)
@@ -28,7 +28,6 @@ _PUBLISH_ENABLED: bool = False
 _SAMPLER_GATHER_ENABLED: bool = False
 _DRAFT_MARKOV_ENABLED: bool = False
 _DRAFT_MARKOV_MIN_BS: int = 16
-_DRAFT_MARKOV_REAL_MIN_BS: int = 13
 _DRAFT_MARKOV_MAX_BS: int = 0
 _DRAFT_MARKOV_GAMMA: int = 0
 _LAST_TARGET_GRAPH_BS: int | None = None
@@ -64,9 +63,7 @@ _LOCAL_SEEDS_I64: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
 def _supported_bs(bs: int, max_bs: int = MAX_BS) -> bool:
-    if MIN_BS == 1:
-        return 1 <= bs <= max_bs
-    return _DRAFT_MARKOV_REAL_MIN_BS <= bs <= max_bs or bs in (4, 8, 12)
+    return MIN_BS <= bs <= max_bs
 
 
 def _use_cyclic(bs: int) -> bool:
@@ -212,30 +209,21 @@ def setup_comm(worker) -> None:
     _COMM = RowAllToAll(rank, group.cpu_group, device, max_rows=max_rows)
     _COMM.warmup()
     _TARGET_PULL_BUF = torch.empty((max_cap * stride, VOCAB), dtype=torch.bfloat16, device=device)
-    _PUBLISH_ENABLED = (
-        os.getenv("M31_V13_PUBLISH_LM_HEAD", "1") != "0"
-        and os.getenv("M31_V6_OWNED_SIM_BONUS", "1") != "0"
-    )
-    if _PUBLISH_ENABLED:
-        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-        warmup_bf16_gemm_n50016_k6144 = _require_amd_op("gemm.minimax_m31.bf16.n50016_k6144.host").warmup_bf16_gemm_n50016_k6144
+    _PUBLISH_ENABLED = True
+    warmup_bf16_gemm_n50016_k6144 = _require_amd_op("gemm.minimax_m31.bf16.n50016_k6144.host").warmup_bf16_gemm_n50016_k6144
+    warmup_bf16_gemm_n50016_k6144(device, shuffled=True, mode="publish")
+    _IDENTITY_IDX = torch.arange(max_rows, dtype=torch.int64, device=device)
+    _SENTINEL_BASE = _COMM.pool[: max_rows * WIDTH * 2].view(torch.bfloat16).view(max_rows, WIDTH)
 
-        warmup_bf16_gemm_n50016_k6144(device, shuffled=True, mode="publish")
-        _IDENTITY_IDX = torch.arange(max_rows, dtype=torch.int64, device=device)
-        _SENTINEL_BASE = _COMM.pool[: max_rows * WIDTH * 2].view(torch.bfloat16).view(max_rows, WIDTH)
-
-    if os.getenv("M31_V15_SAMPLER_GATHER", "1") != "0":
-        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-        SamplerAllGather = _require_amd_op("comm.minimax_m31.i64.all_gather_sampler_c8_ranks4").SamplerAllGather
-
-        _SAMPLER_GATHER = SamplerAllGather(rank, group.cpu_group, device)
-        _SAMPLER_GATHER.warmup()
-        _SAMPLER_GATHER_ENABLED = True
-        _SG_ZEROS_I32 = torch.zeros(MAX_BS + 2, dtype=torch.int32, device=device)
-        _SG_ARANGE_I32 = torch.arange(MAX_BS + 2, dtype=torch.int32, device=device)
-        _SG_OUT_TOK = torch.empty((MAX_BS, 8), dtype=torch.int64, device=device)
-        _SG_OUT_NS = torch.empty(MAX_BS, dtype=torch.int32, device=device)
-        _SG_OUT_NR = torch.empty(MAX_BS, dtype=torch.int32, device=device)
+    SamplerAllGather = _require_amd_op("comm.minimax_m31.i64.all_gather_sampler_c8_ranks4").SamplerAllGather
+    _SAMPLER_GATHER = SamplerAllGather(rank, group.cpu_group, device)
+    _SAMPLER_GATHER.warmup()
+    _SAMPLER_GATHER_ENABLED = True
+    _SG_ZEROS_I32 = torch.zeros(MAX_BS + 2, dtype=torch.int32, device=device)
+    _SG_ARANGE_I32 = torch.arange(MAX_BS + 2, dtype=torch.int32, device=device)
+    _SG_OUT_TOK = torch.empty((MAX_BS, 8), dtype=torch.int64, device=device)
+    _SG_OUT_NS = torch.empty(MAX_BS, dtype=torch.int32, device=device)
+    _SG_OUT_NR = torch.empty(MAX_BS, dtype=torch.int32, device=device)
 
     for bs in range(MIN_BS, max_bs + 1):
         if not _supported_bs(bs, max_bs):
@@ -258,8 +246,6 @@ def setup_comm(worker) -> None:
 
 def _maybe_arm_cyclic_flag(worker, max_bs: int) -> None:
     global _DRAFT_MARKOV_ENABLED, _DRAFT_MARKOV_MAX_BS, _DRAFT_MARKOV_GAMMA
-    if os.getenv("M31_V15_BATCH_MARKOV", "1") == "0":
-        return
     if not _PUBLISH_ENABLED or _COMM is None:
         return
     from sglang.srt.models.dspark import VanillaMarkov
@@ -333,17 +319,15 @@ def setup_draft_markov(worker) -> None:
     warmup_bf16_gemm_packed_rows(device)
     warmup_gumbel_partials_bias(device)
     warmup_gumbel_combine_markov_embed(device)
-    if os.getenv("M31_V20_MXFP8_DRAFT_LM_HEAD", "1") != "0":
-        _mx_mod = _require_amd_op("gemm.minimax_m31.mxfp8.n50016_k6144")
-        _mx_mod.warmup_mxfp8_gemm_n50016_k6144(device, publish=True)
-        _mx_mod.warmup_mxfp8_gemm_n50016_k6144(device, publish=False)
-    if os.getenv("M31_V22_MARKOV_FUSED", "1") != "0":
-        _mw_mod = _require_amd_op("sampling.minimax_m31.bf16.markov_w2_gumbel_argmax")
-        _head = worker.draft_model.markov_head
-        _DRAFT_SMALL_W1 = _head.markov_w1.weight
-        _DRAFT_SMALL_W2_SHARD = _head.markov_w2.weight[rank * WIDTH : (rank + 1) * WIDTH].contiguous()
-        _DRAFT_SMALL_WALKER = _mw_mod.MarkovTP4Walker(rank, group.cpu_group, device)
-        _DRAFT_SMALL_WALKER.warmup(_DRAFT_SMALL_W1, _DRAFT_SMALL_W2_SHARD, gamma=gamma)
+    _mx_mod = _require_amd_op("gemm.minimax_m31.mxfp8.n50016_k6144")
+    _mx_mod.warmup_mxfp8_gemm_n50016_k6144(device, publish=True)
+    _mx_mod.warmup_mxfp8_gemm_n50016_k6144(device, publish=False)
+    _mw_mod = _require_amd_op("sampling.minimax_m31.bf16.markov_w2_gumbel_argmax")
+    _head = worker.draft_model.markov_head
+    _DRAFT_SMALL_W1 = _head.markov_w1.weight
+    _DRAFT_SMALL_W2_SHARD = _head.markov_w2.weight[rank * WIDTH : (rank + 1) * WIDTH].contiguous()
+    _DRAFT_SMALL_WALKER = _mw_mod.MarkovTP4Walker(rank, group.cpu_group, device)
+    _DRAFT_SMALL_WALKER.warmup(_DRAFT_SMALL_W1, _DRAFT_SMALL_W2_SHARD, gamma=gamma)
 
     _DM_OWNED_CACHE = torch.empty((max_cap, gamma, VOCAB), dtype=torch.bfloat16, device=device)
     _DM_BASE_BUF = torch.empty((max_cap * gamma, VOCAB), dtype=torch.bfloat16, device=device)
@@ -386,7 +370,6 @@ def can_run_small_draft_markov(bs: int, gamma: int, sharded_accept: bool) -> boo
         and sharded_accept
         and gamma == _DRAFT_MARKOV_GAMMA
         and 1 <= bs <= 12
-        and os.getenv("M31_V22_MARKOV_FUSED", "1") != "0"
     )
 
 
@@ -474,7 +457,7 @@ def run_draft_markov(
 
     # 1. Draft lm_head publishes directly into _DRAFT_A2A in cyclic owner order
     _mx_q = getattr(lm_head, "_minimax_gfx950_mxfp8_q", None)
-    if _mx_q is not None and os.getenv("M31_V20_MXFP8_DRAFT_LM_HEAD", "1") != "0":
+    if _mx_q is not None:
         mxfp8_gemm_n50016_k6144 = _require_amd_op("gemm.minimax_m31.mxfp8.n50016_k6144").mxfp8_gemm_n50016_k6144
         mxfp8_gemm_n50016_k6144(
             model_hidden, (_mx_q, lm_head._minimax_gfx950_mxfp8_s),
@@ -714,36 +697,17 @@ def _gather_decisions_akr(group, bs: int, cap: int, lengths: torch.Tensor, bonus
     return out_lens, gathered[:, 1].contiguous(), torch.zeros_like(out_lens)
 
 
-def selected_target(group, local: torch.Tensor, bs: int, correct_len: torch.Tensor, stride: int) -> torch.Tensor:
-    from sglang.kernels.ops.activation.softcap import gathered_softcap_logits
-    from sglang.srt.speculative.dspark_components.dspark_verify import _simulated_rows
-
-    rows = local.index_select(0, _simulated_rows(correct_len, stride))
-    stacked = torch.empty((WORLD, bs, WIDTH), dtype=local.dtype, device=local.device)
-    group.all_gather_into_tensor(stacked.view(-1), rows.view(-1))
-    out = torch.empty((bs, VOCAB), dtype=torch.float32, device=local.device)
-    return gathered_softcap_logits(stacked, None, out)
-
-
 def accept_owned(group, target: torch.Tensor, bs: int, gamma: int, ids, draft, info, graph, *, gather: bool = True):
-    import sglang.srt.speculative.dspark_components.batch_sharded_verify as verifier
-
     owned, local_bs, cap = owner_slice_and_count(bs, group.rank_in_group)
     if _draft_markov_owned_ready(bs):
         logits = _DM_OWNED_CACHE[:local_bs].view(local_bs * gamma, VOCAB)
     else:
         draft_dst = graph.draft[: local_bs * gamma] if graph is not None else None
         logits = exchange_draft_logits(group, draft.corrected_logits, bs, gamma, cap, out=draft_dst)
-    if os.getenv("M31_V19_LOCAL_COINS", "1") != "0":
-        if local_bs > 0:
-            _coins = torch.rand((local_bs * (gamma + 1),), dtype=torch.float32, device=logits.device)
-            accept_local = _coins[: local_bs * gamma].view(local_bs, gamma)
-            final_local = _coins[local_bs * gamma :]
-    else:
-        accept_all, final_all = verifier._accept_coins(group, bs, gamma, logits.device)
-        accept_local = accept_all[owned]
-        final_local = final_all[owned]
     if local_bs > 0:
+        _coins = torch.rand((local_bs * (gamma + 1),), dtype=torch.float32, device=logits.device)
+        accept_local = _coins[: local_bs * gamma].view(local_bs, gamma)
+        final_local = _coins[local_bs * gamma :]
         lengths, bonus = graph.replay(
             bs=bs,
             candidates=ids[owned],
@@ -779,21 +743,6 @@ class _OwnedSamplingInfo:
         return val
 
 
-_BONUS_GENS: dict[int, torch.Generator] = {}
-
-
-def _isolated_multinomial(probs: torch.Tensor, seed: int, rank: int = 0) -> torch.Tensor:
-    if torch.cuda.is_current_stream_capturing():
-        return torch.multinomial(probs, num_samples=1)
-    idx = probs.device.index if probs.device.index is not None else torch.cuda.current_device()
-    gen = _BONUS_GENS.get(idx)
-    if gen is None:
-        gen = torch.Generator(device=probs.device)
-        _BONUS_GENS[idx] = gen
-    gen.manual_seed((int(seed) * 1000003 + int(rank) * 97 + 1) & 0x7FFFFFFF)
-    return torch.multinomial(probs, num_samples=1, generator=gen)
-
-
 def simulated_bonus_owned(group, current: torch.Tensor, bs: int, stride: int, lengths: torch.Tensor, bonus: torch.Tensor, info, seed: int, graph=None) -> torch.Tensor:
     from sglang.srt.speculative.dspark_components.dspark_verify import sample_simulated_bonus
 
@@ -805,18 +754,12 @@ def simulated_bonus_owned(group, current: torch.Tensor, bs: int, stride: int, le
             and info.facts.truncates
             and not info.facts.need_top_k
             and not info.facts.need_min_p
-            and os.getenv("M31_V12_REUSE_PROBS", "1") != "0"
         ):
-            if os.getenv("M31_V23_FLY_MULTINOMIAL", "1") != "0":
-                from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-                _mn = _require_amd_op("sampling.minimax_m31.f32.multinomial_indexed_v200064").multinomial_indexed
-                _mn_seed = (int(seed) * 1000003 + int(group.rank_in_group) * 97 + 1) & 0x7FFFFFFF
-                _ridx = lengths[owned].contiguous()
-                local_bonus = _mn(graph.target_probs[:local_bs], _ridx, _mn_seed).to(bonus.dtype).view(local_bs)
-            else:
-                idx = torch.arange(local_bs, device=bonus.device)
-                probs = graph.target_probs[idx, lengths[owned].long()]
-                local_bonus = _isolated_multinomial(probs, seed, group.rank_in_group).to(bonus.dtype).view(local_bs)
+            from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+            _mn = _require_amd_op("sampling.minimax_m31.f32.multinomial_indexed_v200064").multinomial_indexed
+            _mn_seed = (int(seed) * 1000003 + int(group.rank_in_group) * 97 + 1) & 0x7FFFFFFF
+            _ridx = lengths[owned].contiguous()
+            local_bonus = _mn(graph.target_probs[:local_bs], _ridx, _mn_seed).to(bonus.dtype).view(local_bs)
         else:
             sub_info = _OwnedSamplingInfo(info, owned, bs)
             local_bonus = sample_simulated_bonus(
@@ -853,24 +796,7 @@ def simulated_bonus_owned(group, current: torch.Tensor, bs: int, stride: int, le
     return gathered[:bs]
 
 
-def simulated_bonus(group, local, bs, stride, lengths, bonus, info, seed):
-    from sglang.srt.speculative.dspark_components.dspark_verify import sample_simulated_bonus
-
-    chosen = selected_target(group, local, bs, lengths, stride)
-    return sample_simulated_bonus(
-        target_logits=chosen,
-        correct_len=torch.zeros_like(lengths),
-        greedy_bonus=bonus,
-        sampling_info=info,
-        bs=bs,
-        verify_num_draft_tokens=1,
-        seed=seed,
-    )
-
-
 def enable(worker, parallel, envs) -> bool:
-    if os.getenv("M31_OWNER_LOGITS", "1") == "0":
-        return False
     model = worker.model_runner.model
     proc = model.logits_processor
     gamma = worker.gamma
@@ -909,9 +835,8 @@ def enable(worker, parallel, envs) -> bool:
     proc._m31_owner_min_rows = MIN_BS * stride
     proc._m31_owner_max_rows = max_bs * stride
     proc._m31_owner_stride = stride
-    if os.getenv("M31_V23_FLY_MULTINOMIAL", "1") != "0":
-        from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
-        _require_amd_op("sampling.minimax_m31.f32.multinomial_indexed_v200064").warmup_multinomial_indexed(worker.device)
+    from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
+    _require_amd_op("sampling.minimax_m31.f32.multinomial_indexed_v200064").warmup_multinomial_indexed(worker.device)
     logger.info("M31_V15_OWNER_LOGITS enabled for TP4 graphs BS=%d..%d gamma=%d", MIN_BS, max_bs, gamma)
     return True
 
@@ -971,7 +896,6 @@ def route(worker, output, *, bs, batch, info, draft, ids, layout, folded, compac
 
 def finalize(worker, *, bs, ids, target, draft, info, prefix_lens, draft_tokens):
     from sglang.srt.speculative.dspark_components.dspark_verify import build_block_accept
-    from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 
     gamma = worker.gamma
     stride = gamma + 1
@@ -982,8 +906,7 @@ def finalize(worker, *, bs, ids, target, draft, info, prefix_lens, draft_tokens)
     _tdst = _g.target[: _lbs * stride] if _g is not None else None
     current = owned_target(group, target, bs, stride, out=_tdst)
     forced = worker._simulated_num_correct_drafts
-    use_owned_sim = forced is not None and os.getenv("M31_V6_OWNED_SIM_BONUS", "1") != "0"
-    if use_owned_sim:
+    if forced is not None:
         seed = executor._simulated_bonus_seed
         if seed is None:
             raise RuntimeError("Missing DSpark simulated bonus seed")
@@ -1005,21 +928,13 @@ def finalize(worker, *, bs, ids, target, draft, info, prefix_lens, draft_tokens)
         bonus = simulated_bonus_owned(
             group, current, bs, stride, lengths, bonus_stub, info, seed, graph=_g
         )
-        sync_site = None
     else:
         lengths, bonus, trim = accept_owned(group, current, bs, gamma, ids, draft, info, _g)
-        sync_site = None
-        if forced is not None:
-            seed = executor._simulated_bonus_seed
-            if seed is None:
-                raise RuntimeError("Missing DSpark simulated bonus seed")
-            bonus = simulated_bonus(group, target, bs, stride, forced.expand(bs), bonus, info, seed)
-            sync_site = SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE
     return build_block_accept(
         correct_len=lengths, bonus=bonus, cap_trim_lens=trim, prefix_lens=prefix_lens,
         draft_tokens=draft_tokens, gamma=gamma, verify_num_draft_tokens=stride,
-        tp_sync=worker._tp_sync, sync_site=sync_site,
-        simulated_num_correct_drafts=None if use_owned_sim else forced, target_logits=None,
+        tp_sync=worker._tp_sync, sync_site=None,
+        simulated_num_correct_drafts=None, target_logits=None,
         simulate_bonus_sampling_info=None, simulated_bonus_seed=executor._simulated_bonus_seed,
         sync_cap_trim=False,
     )

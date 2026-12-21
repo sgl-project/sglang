@@ -1698,8 +1698,6 @@ class LogitsProcessor(nn.Module):
                     and self.valid_vocab_limit == 200064
                     and self.vocab_size == 200064
                     and self.final_logit_softcapping is None
-                    and os.getenv("M31_V19_TARGET_BF16", "1") != "0"
-                    and os.getenv("M31_V20_FUSED_TOP_P_SOFTMAX", "1") != "0"
                 ):
                     _buf = logits_metadata.next_token_logits_buffer
                     _nr, _sw = logits.shape

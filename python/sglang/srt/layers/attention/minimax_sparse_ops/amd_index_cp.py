@@ -9,7 +9,6 @@ linear verification lookahead. No host reads of sequence lengths.
 from __future__ import annotations
 
 import functools
-import os
 import logging
 
 import torch
@@ -183,7 +182,7 @@ class IndexPool:
             table = torch.zeros((1, self.bound), device=dev, dtype=torch.int32)
             step = IndexStep(self, table, req_ids, lengths, self.bound)
             step.select(query, pages, 0, 1)
-        if os.getenv("M31_V19_PROLOGUE_SELECT16", "1") != "0" and self.draft_rows == 8:
+        if self.draft_rows == 8:
             from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
             fused = _require_amd_op("attention.minimax_m31.nvfp4.sparse_decode_fused")
             _raw = torch.zeros((2, 18432), dtype=torch.uint8, device=dev)
@@ -251,8 +250,7 @@ class IndexStep:
         index_topk_decode_indices = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.topk").index_topk_decode_indices
 
         if (
-            os.getenv("M31_SMALL_SCORES", "1") != "0"
-            and self.cp.query_len == 8
+            self.cp.query_len == 8
             and self.rows in (8, 16)
             and self._m31_local is not None
             and init_blocks == 0
@@ -269,7 +267,7 @@ class IndexStep:
                 query_len=8, max_seq_len=self._m31_bound,
             )
             top = torch.empty((1, self.rows, 16), dtype=torch.int32, device=iq.device)
-            if defer_top16 and self.extra == 0 and os.getenv("M31_V19_PROLOGUE_SELECT16", "1") != "0":
+            if defer_top16 and self.extra == 0:
                 top._m31_prologue = (scores, self.final, self._m31_bound)
                 _report_local_small(self.rows // 8, self.cp.rank)
                 return top
@@ -284,13 +282,10 @@ class IndexStep:
                 )
             _report_local_small(self.rows // 8, self.cp.rank)
             return top
-        _fused_v17 = os.getenv("M31_V18_FUSED_V17_TOPK", "1") != "0"
-        _tk_max = 1024 if _fused_v17 else int(os.getenv("M31_V16_TK_MAX_ROWS", "0"))
         if (
-            os.getenv("M31_SEVEN_TOPK", "1") != "0"
-            and (
-                (self.cp.query_len == 8 and 8 <= self.rows <= _tk_max)
-                or (self.cp.query_len == 4 and 4 <= self.rows <= _tk_max)
+            (
+                (self.cp.query_len == 8 and 8 <= self.rows <= 1024)
+                or (self.cp.query_len == 4 and 4 <= self.rows <= 1024)
             )
             and 0 < self.width <= self.cp.max_width
             and self.width <= 16384
@@ -300,10 +295,8 @@ class IndexStep:
             host = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.split4_host")
 
             top = torch.empty((1, self.rows, 16), dtype=torch.int32, device=iq.device)
-            _d_ptrs = self.cp.ping_ptrs if _fused_v17 else self.cp.mark_ptrs
-            _d_bytes = self.cp.ping_slot_bytes if _fused_v17 else self.rows * self.width * 4
             host.nvfp4_index_score_decode_rank_owned_push(
-                iq, pages, _d_ptrs, self.width, _d_bytes,
+                iq, pages, self.cp.ping_ptrs, self.width, self.cp.ping_slot_bytes,
                 self.table, self.final, init_blocks, local_blocks, self.cp.rank,
                 self.cp.counts, self.cp.flag_ptrs, self.cp.iq_ptrs, self.cp.max_rows,
                 query_len=self.cp.query_len, sharded=False,
@@ -315,11 +308,7 @@ class IndexStep:
             self.width, sharded=False,
         )
         top = torch.empty((1, self.rows, 16), dtype=torch.int32, device=iq.device)
-        if (
-            os.getenv("M31_V6_ADAPT_TOP16", "1") != "0"
-            and 0 < self.width <= 16384
-            and self.width % 64 == 0
-        ):
+        if 0 < self.width <= 16384 and self.width % 64 == 0:
             from sglang.kernels.plugin_kernels.amd.ops import require_op as _require_amd_op
             m31_wide_top16 = _require_amd_op("indexer.minimax_m31.nvfp4.d128_p128_top16.wide_top16")
             m31_wide_top16.run_wide_top16(

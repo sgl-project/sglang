@@ -156,7 +156,6 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     weight = lm_head.weight
     if (
         torch.version.hip is not None
-        and os.getenv("M31_V20_MXFP8_DRAFT_LM_HEAD", "1") != "0"
         and hidden.shape[0] > 0
         and hidden.ndim == 2
         and hidden.shape[1] == 6144
