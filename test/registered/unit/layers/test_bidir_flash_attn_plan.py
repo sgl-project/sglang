@@ -146,39 +146,41 @@ class TestBidirFlashAttnPlan(CustomTestCase):
         from sglang.srt.layers.radix_attention import AttentionType
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
-        backend = TritonAttnBackend.__new__(TritonAttnBackend)
-        backend.use_dense_fp8_chunked_prefill = False
-        backend.is_gfx950_m31_draft = False
-        backend.allow_bidirectional_attention_in_extend = False
-        backend.dcp_size = 1
-        backend.enable_deterministic = False
-        backend._use_dflash_draft_verify = False
-        backend.use_verify_gfx115 = False
-        backend.verify_mla_draft_fwd = None
-        backend.use_verify_shared_kv = False
-        backend.use_verify_splitkv = False
-        backend.dllm_attention = None
-        backend.use_mla = False
-        backend._bidir_fa_varlen = Mock()
-        backend._bidir_fa_ver = 4
-        backend.page_size = 1
-        backend.draft_bf16_dot = False
-        backend._window_write_locs = lambda: None
-        backend._set_kv_buffer = Mock()
-        backend._custom_mask_for_layer = lambda _layer: (None, None)
-        backend._forward_extend_kernel = Mock(
-            side_effect=AssertionError("expected FA fast path, not Triton kernel")
-        )
         k_buf = torch.zeros((16, 2, 8), dtype=torch.bfloat16)
         v_buf = torch.zeros((16, 2, 8), dtype=torch.bfloat16)
-        backend.token_to_kv_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(
-                read=lambda _lid: SimpleNamespace(
-                    kv=lambda: (k_buf, v_buf),
-                    key=lambda: k_buf,
-                    value=lambda: v_buf,
-                )
+        kv_layers = SimpleNamespace(
+            read=lambda _lid: SimpleNamespace(
+                kv=lambda: (k_buf, v_buf),
+                key=lambda: k_buf,
+                value=lambda: v_buf,
             )
+        )
+        backend = SimpleNamespace(
+            use_dense_fp8_chunked_prefill=False,
+            is_gfx950_m31_draft=False,
+            allow_bidirectional_attention_in_extend=False,
+            dcp_size=1,
+            enable_deterministic=False,
+            _use_dflash_draft_verify=False,
+            use_verify_gfx115=False,
+            verify_mla_draft_fwd=None,
+            use_verify_shared_kv=False,
+            use_verify_splitkv=False,
+            dllm_attention=None,
+            use_mla=False,
+            _bidir_fa_varlen=Mock(),
+            _bidir_fa_ver=4,
+            page_size=1,
+            draft_bf16_dot=False,
+            _window_write_locs=lambda: None,
+            _can_run_dense_fp8_chunked_mha=lambda *_: False,
+            _set_kv_buffer=Mock(),
+            _custom_mask_for_layer=lambda _layer: (None, None),
+            _forward_extend_kernel=Mock(
+                side_effect=AssertionError("expected FA fast path, not Triton kernel")
+            ),
+            token_to_kv_pool=SimpleNamespace(layer_router=kv_layers),
+            kv_layers=kv_layers,
         )
         plan = plan_bidir_flash_extend(
             bidir_blocks=[(4, 4)],
@@ -236,8 +238,8 @@ class TestBidirFlashAttnPlan(CustomTestCase):
             "sglang.srt.layers.attention.triton_backend.forward_bidir_flash_extend",
             return_value=sentinel,
         ) as mock_fa:
-            out = backend.forward_extend(
-                q, k, v, layer, forward_batch, save_kv_cache=False
+            out = TritonAttnBackend.forward_extend(
+                backend, q, k, v, layer, forward_batch, save_kv_cache=False
             )
         mock_fa.assert_called_once()
         self.assertIs(out, sentinel)
@@ -252,37 +254,39 @@ class TestBidirFlashAttnPlan(CustomTestCase):
         from sglang.srt.layers.radix_attention import AttentionType
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
-        backend = TritonAttnBackend.__new__(TritonAttnBackend)
-        backend.use_dense_fp8_chunked_prefill = False
-        backend.is_gfx950_m31_draft = False
-        backend.allow_bidirectional_attention_in_extend = False
-        backend.dcp_size = 1
-        backend.enable_deterministic = False
-        backend._use_dflash_draft_verify = False
-        backend.use_verify_gfx115 = False
-        backend.verify_mla_draft_fwd = None
-        backend.use_verify_shared_kv = False
-        backend.use_verify_splitkv = False
-        backend.dllm_attention = None
-        backend.use_mla = False
-        backend._bidir_fa_varlen = Mock()
-        backend._bidir_fa_ver = 4
-        backend.page_size = 1
-        backend.draft_bf16_dot = False
-        backend._window_write_locs = lambda: None
-        backend._set_kv_buffer = Mock()
-        backend._custom_mask_for_layer = lambda _layer: (None, None)
-        backend._forward_extend_kernel = Mock()
         k_buf = torch.zeros((16, 2, 8), dtype=torch.float32)
         v_buf = torch.zeros((16, 2, 8), dtype=torch.float32)
-        backend.token_to_kv_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(
-                read=lambda _lid: SimpleNamespace(
-                    kv=lambda: (k_buf, v_buf),
-                    key=lambda: k_buf,
-                    value=lambda: v_buf,
-                )
+        kv_layers = SimpleNamespace(
+            read=lambda _lid: SimpleNamespace(
+                kv=lambda: (k_buf, v_buf),
+                key=lambda: k_buf,
+                value=lambda: v_buf,
             )
+        )
+        backend = SimpleNamespace(
+            use_dense_fp8_chunked_prefill=False,
+            is_gfx950_m31_draft=False,
+            allow_bidirectional_attention_in_extend=False,
+            dcp_size=1,
+            enable_deterministic=False,
+            _use_dflash_draft_verify=False,
+            use_verify_gfx115=False,
+            verify_mla_draft_fwd=None,
+            use_verify_shared_kv=False,
+            use_verify_splitkv=False,
+            dllm_attention=None,
+            use_mla=False,
+            _bidir_fa_varlen=Mock(),
+            _bidir_fa_ver=4,
+            page_size=1,
+            draft_bf16_dot=False,
+            _window_write_locs=lambda: None,
+            _can_run_dense_fp8_chunked_mha=lambda *_: False,
+            _set_kv_buffer=Mock(),
+            _custom_mask_for_layer=lambda _layer: (None, None),
+            _forward_extend_kernel=Mock(),
+            token_to_kv_pool=SimpleNamespace(layer_router=kv_layers),
+            kv_layers=kv_layers,
         )
         plan = plan_bidir_flash_extend(
             bidir_blocks=[(4, 4)],
@@ -339,8 +343,8 @@ class TestBidirFlashAttnPlan(CustomTestCase):
         with patch(
             "sglang.srt.layers.attention.triton_backend.forward_bidir_flash_extend"
         ) as mock_fa:
-            out = backend.forward_extend(
-                q, k, v, layer, forward_batch, save_kv_cache=False
+            out = TritonAttnBackend.forward_extend(
+                backend, q, k, v, layer, forward_batch, save_kv_cache=False
             )
         mock_fa.assert_not_called()
         backend._forward_extend_kernel.assert_called_once()
