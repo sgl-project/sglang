@@ -342,7 +342,9 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
     elif _is_xpu:
         from sgl_kernel import hadamard_transform
     elif _is_mlu:
-        return x @ get_token_to_kv_pool().indexer_hadamard_matrix
+        pool = get_token_to_kv_pool()
+        full_pool = getattr(pool, "full_kv_pool", pool)
+        return x @ full_pool.indexer_hadamard_matrix
     else:
         from sglang.kernels.ops.quantization.hadamard import hadamard_transform
 
