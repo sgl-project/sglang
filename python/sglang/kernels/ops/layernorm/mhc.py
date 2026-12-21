@@ -2191,7 +2191,7 @@ def _mhc_combine_kernel(
     HC: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
+    pid_m = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1)
     offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
     mask = offs_h < H

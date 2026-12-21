@@ -55,5 +55,17 @@ def test_mhc_combine_strided_pre():
     assert (got.float() - ref.float()).abs().max() / scale < 5e-2
 
 
+def test_mhc_combine_large_row_offset():
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 6 * 1024**3:
+        pytest.skip("requires at least 6 GiB free CUDA memory")
+    # 74899 * (4 * 7168) = 2,147,504,128 > INT32_MAX
+    m, hc, h = 74900, 4, 7168
+    x_flat = torch.ones((m, hc * h), device="cuda", dtype=torch.bfloat16)
+    pre = torch.full((m, hc), 0.25, device="cuda", dtype=torch.float32)
+    got = mhc_combine(x_flat, pre, hc, torch.bfloat16)
+    assert got[-1, 0].item() == 1.0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
