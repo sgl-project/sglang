@@ -145,6 +145,7 @@ class TestAcceptSamplingPrimitives(CustomTestCase):
             top_ps=torch.full((BS,), 0.9),
             top_ks=torch.zeros(BS, dtype=torch.int32),
             min_ps=None,
+            sampling_mask_batch_indices=None,
             facts=SamplingFacts(need_top_p=True),
         )
         # Non-contiguous slice from a combined (BS, GAMMA + 1) coin buffer.

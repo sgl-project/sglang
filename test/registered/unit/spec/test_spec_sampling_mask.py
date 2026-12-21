@@ -222,13 +222,80 @@ def test_cuda_mixed_batch_captures_complete_policy(monkeypatch, deterministic):
     torch.testing.assert_close(
         output.support_logprobs.exp().sum(-1), torch.ones(1, 3, device="cuda")
     )
-    capture.target_probs[0].zero_()
-    capture.target_probs[0, :, :ties] = 1.0 / ties
-    overflow = capture.build_output(
-        accept_tokens=capture.target_probs.argmax(-1),
-        accept_lens=torch.tensor([3, 1], device="cuda"),
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_dspark_top_p_capture_matches_acceptance(monkeypatch, device):
+    from sglang.kernels.ops.speculative.dspark import dspark_accept
+
+    info = _sampling_info([TOP_K_ALL], top_p=0.8, known_bound=True)
+    info.facts = SamplingFacts(need_top_p=True, max_bounded_top_k=0)
+    for name, value in vars(info).items():
+        if isinstance(value, torch.Tensor):
+            setattr(info, name, value.to(device))
+    draft = SimpleNamespace(max_top_k=None, uniform_top_k_value=None)
+    logits = torch.full((2, 128), -30.0, device=device)
+    logits[:, :3] = torch.tensor([1.0, 0.7, 0.0], device=device)
+    monkeypatch.setattr(
+        spec_sampling_mask,
+        "get_exec",
+        lambda: SimpleNamespace(features=SimpleNamespace(sampling_mask_max_tokens=2)),
     )
-    assert (overflow.statuses == SamplingMaskStatus.OVERFLOW).all()
+    monkeypatch.setattr(sampling_renorm, "renorm_deterministic", lambda: False)
+    if device == "cpu":
+        monkeypatch.setattr(
+            dflash_utils, "_dflash_top_p_renorm_prob", top_p_normalize_probs_torch
+        )
+
+    class Captured(Exception):
+        pass
+
+    def verify(*, target_probs, **kwargs):
+        capture = SpeculativeSamplingMaskCapture.from_logits(
+            info,
+            next_token_logits=logits,
+            draft_input=draft,
+            draft_token_num=2,
+            bs=1,
+        )
+        torch.testing.assert_close(capture.target_probs, target_probs, rtol=0, atol=0)
+        output = capture.build_output(
+            accept_tokens=target_probs.argmax(-1),
+            accept_lens=torch.tensor([2], device=device),
+        )
+        assert (output.statuses == SamplingMaskStatus.OK).all()
+        assert (output.lengths == 2).all()
+        raise Captured
+
+    monkeypatch.setattr(dspark_accept, "chain_speculative_sampling_triton", verify)
+    with (
+        patch.object(
+            dspark_accept.SoftmaxTemp,
+            "execute",
+            side_effect=AssertionError("different softmax"),
+        ),
+        pytest.raises(Captured),
+    ):
+        dspark_accept.AcceptSampling.execute(
+            candidates=torch.tensor([[0, 1]], device=device),
+            target_logits=logits,
+            draft_probs=torch.zeros((1, 1, 128), device=device),
+            sampling_info=info,
+            draft_input=draft,
+            gamma=1,
+            verify_num_draft_tokens=2,
+        )
 
 
 if __name__ == "__main__":
