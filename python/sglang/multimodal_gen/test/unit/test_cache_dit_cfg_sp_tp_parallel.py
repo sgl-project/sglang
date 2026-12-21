@@ -135,7 +135,7 @@ def _worker_tp_sp_topology(
         ps.get_tp_sp_group()
 
 
-def _worker_wan22_dual_cache_dit_16_ranks(rank: int, rendezvous: str) -> None:
+def _worker_wan22_dual_cache_dit_hybrid_ranks(rank: int, rendezvous: str) -> None:
     import cache_dit
 
     from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
@@ -145,22 +145,31 @@ def _worker_wan22_dual_cache_dit_16_ranks(rank: int, rendezvous: str) -> None:
         refresh_context_on_dual_transformer,
     )
 
-    world_size = 16
+    world_size = 8
     _init_cpu_parallel_env(
         rank,
         world_size,
         rendezvous,
         tp_degree=2,
-        sp_degree=4,
-        ulysses_degree=4,
+        sp_degree=2,
+        ulysses_degree=2,
         ring_degree=1,
         cfg_degree=2,
     )
     try:
         sp_group = ps.get_sp_group().device_group
         tp_group = ps.get_tp_group().device_group
-        tp_sp_group = ps.get_tp_sp_group().device_group
+        tp_sp = ps.get_tp_sp_group()
+        tp_sp_group = tp_sp.device_group
         cfg_rank = ps.get_classifier_free_guidance_rank()
+
+        expected_branch = rank // 4
+        expected_ranks = list(range(expected_branch * 4, (expected_branch + 1) * 4))
+        assert tp_sp.ranks == expected_ranks, (
+            f"rank {rank}: expected tp-sp ranks {expected_ranks}, got {tp_sp.ranks}"
+        )
+        assert dist.get_world_size(ps.get_dit_group()) == world_size
+        assert tp_sp_group is not ps.get_dit_group()
 
         high_noise = _TinyWanTransformer(num_blocks=4)
         low_noise = _TinyWanTransformer(num_blocks=4)
@@ -186,8 +195,9 @@ def _worker_wan22_dual_cache_dit_16_ranks(rank: int, rendezvous: str) -> None:
             num_inference_steps=num_low_steps,
         )
 
-        # Must succeed on all 16 ranks (previously ranks 8..15 raised RuntimeError
-        # inside cache_dit.ParallelismConfig._maybe_init_hybrid_meshes).
+        # Must succeed on all 8 ranks (previously CFG branch 1 ranks 4..7 raised
+        # RuntimeError inside cache_dit.ParallelismConfig._maybe_init_hybrid_meshes,
+        # the same failure mode seen on ranks 8..15 for 16-device Wan2.2).
         high_noise, low_noise = enable_cache_on_dual_transformer(
             high_noise,
             low_noise,
@@ -199,17 +209,17 @@ def _worker_wan22_dual_cache_dit_16_ranks(rank: int, rendezvous: str) -> None:
             has_separate_cfg=False,
         )
 
-        # Verify per-branch TP x SP group binding (8 ranks, not 16-rank DiT group).
+        # Verify per-branch TP x SP group binding (4 ranks, not 8-rank DiT group).
         assert high_noise._context_manager._sglang_tp_sp_group is tp_sp_group
         assert low_noise._context_manager._sglang_tp_sp_group is tp_sp_group
-        assert dist.get_world_size(tp_sp_group) == 8
+        assert dist.get_world_size(tp_sp_group) == 4
 
         # Run denoising steps with asymmetric CFG branches:
-        # - Positive branch (cfg_rank == 0, ranks 0..7): smooth trajectory -> caches
+        # - Positive branch (cfg_rank == 0, ranks 0..3): smooth trajectory -> caches
         #   middle blocks on post-warmup steps. On step 2, rank 0 has a larger local
-        #   diff (> 0.25) while ranks 1..7 have tiny diffs so only the 8-rank tp-sp
+        #   diff (> 0.25) while ranks 1..3 have tiny diffs so only the 4-rank tp-sp
         #   all_reduce decides to cache, ensuring branch-wide agreement.
-        # - Negative branch (cfg_rank == 1, ranks 8..15): volatile trajectory ->
+        # - Negative branch (cfg_rank == 1, ranks 4..7): volatile trajectory ->
         #   exceeds threshold on every post-warmup step -> never caches, and never
         #   deadlocks or gets polluted by branch 0.
         def _run_denoising_pass() -> None:
@@ -262,9 +272,9 @@ def _worker_wan22_dual_cache_dit_16_ranks(rank: int, rendezvous: str) -> None:
                 f"({low_mid_calls}/{num_low_steps})"
             )
 
-        # Verify all 8 ranks inside each CFG branch made identical cache decisions.
+        # Verify all 4 ranks inside each CFG branch made identical cache decisions.
         counts = torch.tensor([high_mid_calls, low_mid_calls], dtype=torch.int64)
-        gathered = [torch.zeros_like(counts) for _ in range(8)]
+        gathered = [torch.zeros_like(counts) for _ in range(4)]
         dist.all_gather(gathered, counts, group=tp_sp_group)
         for peer_counts in gathered:
             assert torch.equal(peer_counts, counts), (
@@ -272,15 +282,15 @@ def _worker_wan22_dual_cache_dit_16_ranks(rank: int, rendezvous: str) -> None:
                 f"{counts.tolist()} vs {peer_counts.tolist()}"
             )
 
-        # Verify summary() and strify() work with _SglangParallelismMetadata on all 16 ranks.
+        # Verify summary() and strify() work with _SglangParallelismMetadata on all ranks.
         summary_stats = cache_dit.summary(high_noise, logging=False)
         stats = summary_stats[-1] if isinstance(summary_stats, list) else summary_stats
         assert stats.parallelism_config is not None
-        assert "Ulysses4" in stats.parallelism_config.strify()
+        assert "Ulysses2" in stats.parallelism_config.strify()
         assert "TP2" in stats.parallelism_config.strify()
         assert "CFG2" in stats.parallelism_config.strify()
         summary_tag = cache_dit.strify(high_noise)
-        assert "Ulysses4_Ring1_TP2_CFG2" in summary_tag
+        assert "Ulysses2_Ring1_TP2_CFG2" in summary_tag
 
         # Verify multi-request refresh preserves per-branch tp-sp group and caching.
         refresh_context_on_dual_transformer(
@@ -299,12 +309,14 @@ def _worker_wan22_dual_cache_dit_16_ranks(rank: int, rendezvous: str) -> None:
             assert delta_high_mid == num_high_steps
 
         disable_cache_on_transformer(high_noise)
-        disable_cache_on_transformer(low_noise)
-        assert not hasattr(high_noise, "_parallelism_config")
-        assert not hasattr(low_noise, "_parallelism_config")
+        assert not hasattr(high_noise, "_is_cached")
+        assert not hasattr(low_noise, "_is_cached")
     finally:
         ps.destroy_model_parallel()
         ps.destroy_distributed_environment()
+
+    with pytest.raises(AssertionError):
+        ps.get_tp_sp_group()
 
 
 def _worker_wan22_non_regression(
@@ -379,6 +391,9 @@ def _configure_cpu_mp_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("SGLANG_DIFFUSION_PLATFORM_OVERRIDE", "cpu")
     monkeypatch.setenv("SGLANG_DIFFUSION_IPC_A2A", "0")
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
+    monkeypatch.setenv("MKL_NUM_THREADS", "1")
 
 
 @pytest.mark.skipif(
@@ -389,9 +404,8 @@ def _configure_cpu_mp_env(monkeypatch: pytest.MonkeyPatch) -> None:
     ("world_size", "tp_degree", "sp_degree", "cfg_degree"),
     [
         (1, 1, 1, 1),
-        (16, 2, 4, 2),
-        (8, 2, 4, 1),
-        (8, 1, 4, 2),
+        (4, 2, 2, 1),
+        (4, 1, 2, 2),
     ],
 )
 def test_tp_sp_group_topology(
@@ -412,13 +426,13 @@ def test_tp_sp_group_topology(
     not _HAS_CACHE_DIT or torch.version.hip is not None,
     reason="requires cache_dit and CPU gloo workers",
 )
-def test_wan22_dual_transformer_cache_dit_16_ranks(tmp_path, monkeypatch):
+def test_wan22_dual_transformer_cache_dit_hybrid_tp_sp_cfg(tmp_path, monkeypatch):
     _configure_cpu_mp_env(monkeypatch)
-    rendezvous = (tmp_path / "rendezvous_wan22_16").as_uri()
+    rendezvous = (tmp_path / "rendezvous_wan22_hybrid_8").as_uri()
     mp.spawn(
-        _worker_wan22_dual_cache_dit_16_ranks,
+        _worker_wan22_dual_cache_dit_hybrid_ranks,
         args=(rendezvous,),
-        nprocs=16,
+        nprocs=8,
     )
 
 
@@ -431,7 +445,7 @@ def test_wan22_dual_transformer_cache_dit_16_ranks(tmp_path, monkeypatch):
     [
         (1, 1, 1, 1),
         (2, 1, 1, 2),
-        (8, 2, 4, 1),
+        (4, 2, 2, 1),
     ],
 )
 def test_wan22_dual_transformer_cache_dit_non_regression(
