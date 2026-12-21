@@ -180,8 +180,10 @@ class TlxAttnBackend(AiterAttnBackend):
             self._tlx_fallback_reasons.add(reason)
 
     def _config_key(self, kwargs):
-        # The kernel specializes on these, so a build failure repeats for the same key.
-        q, k = kwargs["q"], kwargs["k"]
+        # Everything the uTLX kernels compile on, so a build failure repeats for an equal
+        # key and no other layout inherits it: the launch config, every constexpr, the
+        # dtypes, and the 16-byte alignment Triton specializes Q and output pointers on.
+        q, k, v, out = kwargs["q"], kwargs["k"], kwargs["v"], kwargs["out"]
         block_m, block_n, splits, num_warps = self._tlx_launch_config(
             q,
             k,
@@ -190,10 +192,19 @@ class TlxAttnBackend(AiterAttnBackend):
             kwargs["max_seqlen_k"],
             kwargs["window_size"][0],
         )
+        descales = tuple(
+            kwargs.get(name) is not None
+            for name in ("q_descale", "k_descale", "v_descale")
+        )
         return (
             f"block_m={block_m} block_n={block_n} splits={splits} "
             f"num_warps={num_warps} window={tuple(kwargs['window_size'])} "
-            f"q={q.dtype}{tuple(q.shape[1:])} kv={k.dtype}{tuple(k.shape)}"
+            f"causal={bool(kwargs['causal'])} scale={kwargs['softmax_scale']} "
+            f"descales={descales} "
+            f"q={q.dtype}{tuple(q.shape[1:])}/{tuple(q.stride()[:2])}/{q.data_ptr() % 16 == 0} "
+            f"k={k.dtype}{tuple(k.shape)}/{tuple(k.stride()[1:3])} "
+            f"v={v.dtype}{tuple(v.shape)}/{tuple(v.stride()[1:3])} "
+            f"out={out.dtype}/{tuple(out.stride()[:2])}/{out.data_ptr() % 16 == 0}"
         )
 
     @staticmethod

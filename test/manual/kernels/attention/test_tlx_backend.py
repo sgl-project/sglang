@@ -372,6 +372,52 @@ class TestTlxBackend(CustomTestCase):
         )
         self.assertFalse(backend._tlx_dispatched)
 
+    def test_build_failure_keeps_other_layouts_on_utlx(self):
+        from aiter.ops.triton.attention.unified_attention import (
+            unified_attention as aiter_attention,
+        )
+
+        backend, _, _, args, _ = self.case((17, 129), (17, 2063))
+        args["softcap"] = 0.0
+        args["q_descale"] = None
+        q = args["q"]
+        # Q as a slice of a fused QKV projection: same shape, token stride 1280, not 1024.
+        fused = torch.zeros(
+            (q.shape[0], (q.shape[1] + 2 * args["k"].shape[2]) * q.shape[2]),
+            device="cuda",
+            dtype=q.dtype,
+        )
+        strided = fused[:, : q.shape[1] * q.shape[2]].view(q.shape)
+        strided.copy_(q)
+        self.assertNotEqual(strided.stride(0), q.stride(0))
+        expected = torch.empty_like(args["out"])
+        aiter_attention(**(args | {"out": expected}))
+        build = backend._tlx_attention
+
+        def fails_for_strided_q(**kwargs):
+            if not kwargs["q"].is_contiguous():
+                raise OutOfResources(2**20, 2**18, "shared memory")
+            return build(**kwargs)
+
+        with patch.object(
+            backend, "_tlx_attention", side_effect=fails_for_strided_q
+        ) as tlx_attention:
+            for _ in range(2):
+                args["out"].zero_()
+                backend._run_unified_attention(
+                    forward_mode=ForwardMode.EXTEND, **(args | {"q": strided})
+                )
+                torch.testing.assert_close(args["out"], expected)
+            self.assertEqual(tlx_attention.call_count, 1)
+            self.assertFalse(backend._tlx_dispatched)
+            args["out"].zero_()
+            backend._run_unified_attention(forward_mode=ForwardMode.EXTEND, **args)
+            self.assertEqual(tlx_attention.call_count, 2)
+        self.assertEqual(len(backend._tlx_failed_configs), 1)
+        self.assertTrue(backend._tlx_dispatched)
+        self.assertTrue(torch.isfinite(args["out"]).all().item())
+        self.assertTrue(args["out"].abs().sum().item() > 0)
+
 
 if __name__ == "__main__":
     unittest.main()

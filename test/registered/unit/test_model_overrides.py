@@ -1831,6 +1831,35 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )
                 self.assertEqual(_tlx_page_constraint(view), expected)
 
+    def test_tlx_rejects_branching_target_verify(self):
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.speculative_hook import _tlx_tree_verify_reason
+
+        # (base, prefill, decode, verify mode, topk, rejected): verify runs on the
+        # decode backend in "decode" mode and on the prefill backend otherwise.
+        for base, prefill, decode, mode, topk, rejected in (
+            ("triton", None, "tlx", "decode", 2, True),
+            ("triton", "tlx", None, "prefill", 2, True),
+            ("tlx", None, None, "prefill", 2, True),
+            ("triton", None, "tlx", "prefill", 2, False),
+            ("triton", "tlx", None, "decode", 2, False),
+            ("triton", None, "tlx", "decode", 1, False),
+            ("triton", "tlx", None, "prefill", 1, False),
+        ):
+            with self.subTest(prefill=prefill, decode=decode, mode=mode, topk=topk):
+                view = ResolvedView(
+                    SimpleNamespace(
+                        attention_backend=base,
+                        prefill_attention_backend=prefill,
+                        decode_attention_backend=decode,
+                        speculative_attention_mode=mode,
+                    )
+                )
+                reason = _tlx_tree_verify_reason(view, topk)
+                self.assertEqual(reason is not None, rejected)
+                if rejected:
+                    self.assertIn("tree-masked target verify", reason)
+
 
 class TestDeclarationValidation(CustomTestCase):
     def test_declarations_never_mutate_server_args(self):

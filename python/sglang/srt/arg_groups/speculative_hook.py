@@ -1720,6 +1720,28 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             f"{_PAGE_TREE_SPEC_BACKENDS}; got attention_backend="
             f"{view.attention_backend!r}. Use page_size == 1 or one of those backends."
         )
+    # The guard above reads the base backend; a split backend can still put tlx on verify.
+    reason = _tlx_tree_verify_reason(view, cfg.speculative_eagle_topk)
+    if reason is not None:
+        raise ValueError(reason)
+
+
+def _tlx_tree_verify_reason(view, topk: int) -> Optional[str]:
+    """Why target verify cannot run a branching EAGLE draft on tlx, or None. tlx runs
+    verify through unified attention, which applies no tree mask, so sibling draft
+    tokens would attend to each other."""
+    if topk <= 1:
+        return None
+    prefill_backend, decode_backend = attention_backends_of(view)
+    mode = view.speculative_attention_mode
+    if (decode_backend if mode == "decode" else prefill_backend) != "tlx":
+        return None
+    return (
+        f"speculative_eagle_topk={topk} needs a tree-masked target verify, which the "
+        f"tlx attention backend does not implement; with speculative_attention_mode="
+        f"{mode!r} target verify runs on tlx. Use --speculative-eagle-topk 1 or run "
+        "target verify on another backend."
+    )
 
 
 def _handle_ngram(server_args: ServerArgs) -> None:
