@@ -78,6 +78,9 @@ def _convert_param_value(
             return param_value
     elif param_type.startswith("num") or param_type.startswith("float"):
         try:
+            # Avoid rounding integer literals above 2**53 through binary64.
+            if re.fullmatch(r"[+-]?\d+", param_value.strip()):
+                return int(param_value)
             float_param_value = float(param_value)
             return (
                 float_param_value
