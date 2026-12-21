@@ -329,39 +329,15 @@ def flash_mla_with_kvcache_sm120(**kwargs):
                 extra_indices,
                 extra_topk_length,
             )
-        return _flash_mla_flashinfer(
-            q,
-            k_cache,
-            indices,
-            topk_length,
-            attn_sink,
-            head_dim_v,
-            softmax_scale,
-            extra_k_cache,
-            extra_indices,
-            extra_topk_length,
-        )
-
-    if _sm120_default_backend == "triton":
+        decode = _flash_mla_flashinfer
+    elif _sm120_default_backend == "triton":
         from sglang.kernels.ops.attention.flash_mla_sm120_triton import (
-            flash_mla_sparse_decode_triton,
+            flash_mla_sparse_decode_triton as decode,
         )
+    else:
+        decode = _sm120_sparse_decode_fwd
 
-        out, lse = flash_mla_sparse_decode_triton(
-            q,
-            k_cache,
-            indices,
-            topk_length,
-            attn_sink,
-            head_dim_v,
-            softmax_scale,
-            extra_k_cache,
-            extra_indices,
-            extra_topk_length,
-        )
-        return (out, lse)
-
-    out, lse = _sm120_sparse_decode_fwd(
+    return decode(
         q,
         k_cache,
         indices,
@@ -373,7 +349,6 @@ def flash_mla_with_kvcache_sm120(**kwargs):
         extra_indices,
         extra_topk_length,
     )
-    return (out, lse)
 
 
 # --- Page-split utilities: pbs=256 → pbs=64 ---

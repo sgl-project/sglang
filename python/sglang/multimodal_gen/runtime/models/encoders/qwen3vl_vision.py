@@ -84,6 +84,7 @@ class Qwen3VLVisionBlock(nn.Module):
             prefix=f"{prefix}.blocks.{layer_idx}.attn",
             model_name="Qwen3-VL",
             allow_fa3=allow_fa3,
+            allow_autotune=allow_fa3,
             quant_config=quant_config,
             replicated=parallel_group == "replicated",
         )
