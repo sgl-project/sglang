@@ -179,6 +179,7 @@ class Qwen3NextConfig(PretrainedConfig):
 
     model_type = "qwen3_next"
     keys_to_ignore_at_inference = ["past_key_values"]
+    supports_int8_state_quant: bool = True
 
     def __init__(
         self,
@@ -309,5 +310,8 @@ class Qwen3NextConfig(PretrainedConfig):
         )
 
         return Mamba2CacheParams(
-            shape=shape, layers=self.linear_layer_ids, dtype=mamba2_state_dtype(self)
+            shape=shape,
+            layers=self.linear_layer_ids,
+            dtype=mamba2_state_dtype(self),
+            supports_int8_state_quant=self.supports_int8_state_quant,
         )
