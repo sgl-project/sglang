@@ -1741,6 +1741,50 @@ def _attention_backend_fa3_fp8_fallback(view: Any) -> dict:
 
 
 @register_post_process
+def _attention_backend_flashinfer_unsupported_head_dim_fallback(view: Any) -> dict:
+    """Fall back to triton when flashinfer cannot serve the model's head dims.
+
+    FlashInfer's FA2 tensor-core prefill and decode kernels do not support
+    head dims outside the 64-multiple range (e.g. 80 or 96 on sm_89), silently
+    producing NaN/garbage instead of failing. The default selector already
+    guards this; explicit --attention-backend/--*-attention-backend
+    flashinfer requests must be guarded too.
+    """
+    prefill_backend, decode_backend = attention_backends_of(view)
+    if "flashinfer" not in (prefill_backend, decode_backend):
+        return {}
+    if _deterministic_flashinfer_serves_head_dims(view):
+        return {}
+    model_config = model_config_of(view)
+    phases = [
+        phase
+        for phase, backend in (
+            ("prefill", prefill_backend),
+            ("decode", decode_backend),
+        )
+        if backend == "flashinfer"
+    ]
+    logger.warning(
+        "FlashInfer FA2 does not support head_dim=%s "
+        "(v_head_dim=%s, swa_head_dim=%s, swa_v_head_dim=%s); "
+        "falling back to triton for %s.",
+        model_config.head_dim,
+        model_config.v_head_dim,
+        model_config.swa_head_dim,
+        model_config.swa_v_head_dim,
+        " and ".join(phases),
+    )
+    overrides: Dict[str, Any] = {}
+    if prefill_backend == "flashinfer":
+        overrides["prefill_attention_backend"] = "triton"
+    if decode_backend == "flashinfer":
+        overrides["decode_attention_backend"] = "triton"
+    if view.attention_backend == "flashinfer":
+        overrides["attention_backend"] = "triton"
+    return overrides
+
+
+@register_post_process
 def _fa4_page_constraint(view: Any) -> dict:
     if (
         (
