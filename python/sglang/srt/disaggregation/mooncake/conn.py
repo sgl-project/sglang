@@ -8,7 +8,7 @@ import os
 import threading
 import time
 import weakref
-from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 import msgspec
 import numpy as np
@@ -1477,9 +1477,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             return kv_units, device_kv_units
 
-        # Build both transfer plans once, then select per destination buffer.
-        units = units_for(slice(None))
-
         # Skipped once registration has cleared this peer's layout.
         if dst_item_lens is not None and not peer.state_strides_validated:
             mismatch = self._state_stride_mismatch(
@@ -1513,76 +1510,62 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         if layers_params is None:
             return -1
-        # A negative page id would wrap to a huge uint64 offset.
+        # Validate the entire input before the first bounded write. Slicing
+        # could otherwise hide a trailing mismatch or submit a valid prefix.
         for dst_indices in (dst_data_indices, dst_device_data_indices):
             if (
-                dst_indices is not None
-                and prefill_data_indices.size
-                and dst_indices.size
-                and min(prefill_data_indices.min(), dst_indices.min()) < 0
+                dst_indices is None
+                or not prefill_data_indices.size
+                or not dst_indices.size
             ):
+                continue
+            if prefill_data_indices.size != dst_indices.size:
+                raise ValueError(
+                    "contiguous_runs requires equal-length src/dst index arrays, "
+                    f"got {prefill_data_indices.size} and {dst_indices.size}"
+                )
+            if min(prefill_data_indices.min(), dst_indices.min()) < 0:
                 raise OverflowError("negative page index in a KV transfer")
 
-        def make_layer_copy(
-            src_entry: int, dst_entry: int, item_len: int, units: tuple
-        ) -> Copy:
-            kv_units, device_kv_units = units
-            if dst_device_entries and dst_entry in dst_device_entries:
-                assert device_kv_units is not None
-                kv_units = device_kv_units
-            return Copy(
-                src=src_keys[src_entry],
-                dst=dst_keys[dst_entry],
-                ranges=kv_units * item_len,
-            )
-
-        # Worker function for processing a single layer
-        def process_layer(
-            src_entry: int, dst_entry: int, item_len: int, units: tuple
-        ) -> int:
-            return self._transfer_copies(
-                peer,
-                [make_layer_copy(src_entry, dst_entry, item_len, units)],
-            )
-
-        # Worker function for processing all layers in a batch
-        def process_layers(
-            layers_params: List[Tuple[int, int, int]], units: tuple
-        ) -> int:
-            return self._transfer_copies(
-                peer,
-                [make_layer_copy(*params, units) for params in layers_params],
-            )
+        def layer_copies(index_slice: slice) -> Iterator[Copy]:
+            units, device_units = units_for(index_slice)
+            # Relative byte ranges are identical across layers of the same
+            # width and page space. Only the transport adds buffer bases.
+            ranges_by_layout = {}
+            for src_entry, dst_entry, item_len in layers_params:
+                device = bool(dst_device_entries and dst_entry in dst_device_entries)
+                key = (device, item_len)
+                if key not in ranges_by_layout:
+                    selected = device_units if device else units
+                    assert selected is not None
+                    ranges_by_layout[key] = selected * item_len
+                yield Copy(
+                    src=src_keys[src_entry],
+                    dst=dst_keys[dst_entry],
+                    ranges=ranges_by_layout[key],
+                )
 
         if (
             self.enable_custom_mem_pool
             and self.custom_mem_pool_type != "INTRA_NODE_NVLINK"
         ):
+            # Finish planning before submitting any writes to worker threads.
+            copies = list(layer_copies(slice(None)))
             futures = [
-                executor.submit(process_layer, *params, units)
-                for params in layers_params
+                executor.submit(self._transfer_copies, peer, [copy]) for copy in copies
             ]
             return self._await_transfer_futures(futures)
-        else:
-            # Combining all layers' params in one batch transfer is more efficient
-            # compared to using multiple threads. Preserve this legacy path unless
-            # users explicitly opt in to bounded index batches.
-            max_batch_indices = self.max_transfer_batch_indices
-            if max_batch_indices <= 0 or prefill_data_indices.size <= max_batch_indices:
-                return process_layers(layers_params, units)
 
-            for start in range(
-                0,
-                prefill_data_indices.size,
-                max_batch_indices,
-            ):
-                ret = process_layers(
-                    layers_params,
-                    units_for(slice(start, start + max_batch_indices)),
-                )
-                if ret != 0:
-                    return ret
-            return 0
+        # Build only the slices we submit, never an extra full-size plan.
+        step = self.max_transfer_batch_indices
+        if step <= 0 or prefill_data_indices.size <= step:
+            return self._transfer_copies(peer, list(layer_copies(slice(None))))
+        for start in range(0, prefill_data_indices.size, step):
+            copies = list(layer_copies(slice(start, start + step)))
+            ret = self._transfer_copies(peer, copies)
+            if ret != 0:
+                return ret
+        return 0
 
     def _generic_entry_pairs(
         self,
