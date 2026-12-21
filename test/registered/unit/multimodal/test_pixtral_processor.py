@@ -25,12 +25,12 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
-from sglang.srt.multimodal.processors.nemotron35_reranker import (
-    Nemotron35RerankerProcessor,
-)
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultiModalProcessorOutput,
     MultimodalSpecialTokens,
+)
+from sglang.srt.multimodal.processors.nemotron35_reranker import (
+    Nemotron35RerankerProcessor,
 )
 from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
 from sglang.srt.multimodal.transport.feature_transport import (
@@ -282,7 +282,7 @@ class TestPixtralProcessor(CustomTestCase):
         processor.hf_config.architectures = ["PixtralVisionModel"]
         self.assertFalse(processor.supports_causal_media_prefix)
 
-def test_precomputed_embedding_reaches_pixtral_scheduler(self) -> None:
+    def test_precomputed_embedding_reaches_pixtral_scheduler(self) -> None:
         processor = self._make_processor()
         processor._processor = MagicMock()
         processor._tokenizer = MagicMock()
@@ -291,7 +291,7 @@ def test_precomputed_embedding_reaches_pixtral_scheduler(self) -> None:
         items, _, _ = processor.process_and_combine_mm_data(
             base_output=BaseMultiModalProcessorOutput(
                 input_text="",
-                input_ids=[7, 7],
+                input_ids=[7, 7, 0],
                 images=[
                     {
                         "feature": embedding,
