@@ -2066,6 +2066,11 @@ def _set_envs_and_config(server_args: ServerArgs):
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
     )
+    if cfg.device == "xpu":
+        # Workaround: the torch XPU static Triton launcher segfaults loading inductor kernels
+        # (compiled repetition penalty); likely pytorch/pytorch#199511, drop once the XPU torch
+        # pin includes that fix. Must be set before workers spawn.
+        os.environ.setdefault("TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER", "0")
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
@@ -2096,7 +2101,7 @@ def _set_envs_and_config(server_args: ServerArgs):
         ):
             assert_pkg_version(
                 "flashinfer_python",
-                "0.7.7",
+                "0.7.8",
                 "Please uninstall the old version and "
                 "reinstall the latest version by following the instructions "
                 "at https://docs.flashinfer.ai/installation.html.",
