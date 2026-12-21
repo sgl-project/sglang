@@ -614,7 +614,7 @@ FROM scratch AS mega_source_0
 WORKDIR /src
 
 FROM scratch AS mega_source_1
-ARG SGL_NVIDIA_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
+ARG SGL_NVIDIA_MEGA_REPO="https://github.com/trevor-m/sgl-nvidia-mega.git"
 # Keep the legacy commit argument as a fallback for existing build scripts.
 ARG SGL_NVIDIA_MEGA_COMMIT
 # Explicit REF takes precedence; otherwise use the legacy commit or main.
