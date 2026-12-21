@@ -207,10 +207,8 @@ class TestDSAMXFP4Resolution(CustomTestCase):
         prefill="mxfp4_ds_mla",
         decode="mxfp4_ds_mla",
     ):
-        from sglang.srt.arg_groups.overrides import (
-            ResolvedView,
-            _dsa_kv_cache_dtype_default,
-        )
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _dsa_kv_cache_dtype_default
 
         hf = NS(architectures=[arch], learnable_sink=sink)
         view = ResolvedView(

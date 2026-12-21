@@ -32,6 +32,21 @@ def mxfp4_pool():
     )
 
 
+class UnwiredBackend(backend.DeepseekSparseAttnBackend):
+    """The DSA backend without its model-runner wiring; make_backend sets the fields
+    the MXFP4 lane and the forward paths read."""
+
+    def __init__(self):
+        pass
+
+
+class UnwiredMultiStepBackend(DeepseekSparseAttnMultiStepBackend):
+    """The multi-step wrapper without its model runner; the test sets the step backends."""
+
+    def __init__(self):
+        pass
+
+
 class Mode:
     def __init__(self, name):
         self.name = name
@@ -55,7 +70,7 @@ class Mode:
 def make_backend(
     *, mxfp4=True, heads=32, tp=2, initialize=True, two_batch_overlap=False
 ):
-    obj = backend.DeepseekSparseAttnBackend.__new__(backend.DeepseekSparseAttnBackend)
+    obj = UnwiredBackend()
     obj.device = torch.device("cpu")
     obj.num_q_heads = heads
     obj.kv_lora_rank = 512
@@ -395,10 +410,7 @@ class TestDSAMXFP4MHAOneShotPrefill(CustomTestCase):
     def test_backend_and_pool_default_to_no_mxfp4(self):
         from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
 
-        bare = backend.DeepseekSparseAttnBackend.__new__(
-            backend.DeepseekSparseAttnBackend
-        )
-        self.assertIsNone(bare.mxfp4_lane)
+        self.assertIsNone(backend.DeepseekSparseAttnBackend.mxfp4_lane)
         self.assertFalse(RoutedKVCache.dsa_kv_cache_store_mxfp4)
 
 
@@ -532,9 +544,7 @@ class TestModelBridge(CustomTestCase):
             self.assertTrue(args.kwargs.get("save_kv_cache", True))
 
     def test_multistep_graph_init_allocates_independent_step_buffers(self):
-        multi = DeepseekSparseAttnMultiStepBackend.__new__(
-            DeepseekSparseAttnMultiStepBackend
-        )
+        multi = UnwiredMultiStepBackend()
         multi.speculative_num_steps = 4
         multi.attn_backends = [make_backend() for _ in range(3)]
         multi.init_cuda_graph_state(2, 6)

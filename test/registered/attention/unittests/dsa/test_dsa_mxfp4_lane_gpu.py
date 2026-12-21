@@ -91,9 +91,14 @@ class TestDSAMXFP4LaneGPU(CustomTestCase):
             override_kv_cache_dim=400,
         )
         self.assertTrue(self.pool.dsa_kv_cache_store_mxfp4)
-        backend = dsa_backend.DeepseekSparseAttnBackend.__new__(
-            dsa_backend.DeepseekSparseAttnBackend
-        )
+
+        class UnwiredBackend(dsa_backend.DeepseekSparseAttnBackend):
+            """The backend without its model runner; only the fields the lane reads."""
+
+            def __init__(self):
+                pass
+
+        backend = UnwiredBackend()
         backend.__dict__.update(
             device=torch.device("cuda"),
             num_q_heads=self.HEADS,

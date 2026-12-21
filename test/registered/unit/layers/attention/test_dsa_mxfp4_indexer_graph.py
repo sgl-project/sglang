@@ -50,8 +50,15 @@ def data():
     return logits, lengths, out, meta
 
 
+class UnwiredIndexer(indexer.Indexer):
+    """The indexer without its weights; make_indexer sets the fields the top-k path reads."""
+
+    def __init__(self):
+        pass
+
+
 def make_indexer():
-    obj = indexer.Indexer.__new__(indexer.Indexer)
+    obj = UnwiredIndexer()
     obj.index_topk = 2048
     obj.use_aiter_fused_fp8_writer = True
     # The tests below exercise the standard static top-k path by default.

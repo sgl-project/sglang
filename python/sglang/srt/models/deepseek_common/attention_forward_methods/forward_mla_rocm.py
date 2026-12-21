@@ -498,7 +498,8 @@ def _fused_rope_cat_and_cache(
     else:
         cos, sin = attn.rotary_emb.cos_cache, attn.rotary_emb.sin_cache
     kv_pool = get_token_to_kv_pool()
-    if kv_pool.dsa_kv_cache_store_mxfp4:
+    # Only an mxfp4_ds_mla pool sets the flag; other pools may not define it.
+    if getattr(kv_pool, "dsa_kv_cache_store_mxfp4", False):
         raise RuntimeError("mxfp4_ds_mla cannot use the AITER FP8/BF16 KV writer")
     if isinstance(kv_pool, HiSparseDSATokenToKVPool):
         # The fused write bypasses set_mla_kv_buffer()'s logical-to-device mapping.
@@ -723,7 +724,7 @@ def _fused_bmm_rope_cat_and_cache(
     Takes q_nope un-absorbed: the BMM ``rocm_absorb_q_bmm`` would have done is
     the first half of this kernel's grid.
     """
-    if get_token_to_kv_pool().dsa_kv_cache_store_mxfp4:
+    if getattr(get_token_to_kv_pool(), "dsa_kv_cache_store_mxfp4", False):
         raise RuntimeError("mxfp4_ds_mla cannot use the AITER fused BMM/RoPE KV writer")
     kv_cache_dtype = fp8_dtype if attn.kv_cache_dtype == "fp8_e4m3" else q_nope.dtype
     # Same weights and group size the fp8 branch of rocm_absorb_q_bmm passes to

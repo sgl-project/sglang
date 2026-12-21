@@ -6,7 +6,7 @@ from typing import Any
 
 import msgspec
 
-from sglang.srt.arg_groups.overrides import (
+from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     model_config_of,
     resolved_view,
