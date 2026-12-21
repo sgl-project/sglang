@@ -122,7 +122,11 @@ ChatFormatter::encode_multimodal_request(serde_json::Value, &default_kwargs) -> 
 ChatFormatter::adds_special_tokens_on_encode() -> bool
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>
 ChatFormatter::stop_strs() -> Option<OneOrMany<String>>
+ChatFormatter::{is_unverified_native, owns_tokenizer, is_kimi_k3, is_minimax_m31}() -> bool
+ChatFormatter::forwarding_scope() -> ChatForwardingScope
+ChatFormatter::compatible_with_parsers(reasoning_parser, tool_call_parser, has_prompt_affixes) -> bool
 ChatPrepareOptions { allow_unverified_schema_regex: bool }
+kimi_k3_chunks(segments) -> Vec<EncodeSegment>  // feature = "render" + "tokenizer"
 requested_effort(&body) -> Option<&Value>
 requested_thinking(&body) -> Option<bool>
 extract_images(&messages) -> Result<Vec<String>, String>
