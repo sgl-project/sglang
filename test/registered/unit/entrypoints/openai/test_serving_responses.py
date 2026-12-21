@@ -725,6 +725,20 @@ class InputMessageConstructionTestCase(CustomTestCase):
             eq((res.message.content, seen_ids[-1][-len(tail) :]), ("ok", tail))
 
 
+class Hy4DFlyResponsesSamplingTestCase(CustomTestCase):
+    def test_hy4_dfly_sampling_defaults_and_explicit_policy(self):
+        serving = make_serving()
+        serving.default_sampling_params = {"temperature": 0.9, "top_k": -1}
+        serving.tokenizer_manager.model_config.hf_config.architectures = [
+            "HYV4VLForConditionalGeneration"
+        ]
+        with get_context().override_server_args(speculative_algorithm="DFLY"):
+            for options, expected in [({}, (0, 1)), ({"temperature": 0.9}, (0.9, -1))]:
+                request = ResponsesRequest(model="x", input="answer", **options)
+                params = serving._turn_sampling_params(request, None)
+                self.assertEqual((params["temperature"], params["top_k"]), expected)
+
+
 class ResponseTemplateRequiredToolTestCase(CustomTestCase):
     # Every field is delimited, so the template gives no field to the JSON.
     TEMPLATE = {
@@ -1287,9 +1301,8 @@ class OutputItemsTestCase(CustomTestCase):
         serving.template_manager.chat_template_name = None
         tokenizer = serving.tokenizer_manager.tokenizer
         tokenizer.apply_chat_template.return_value = [4, 5, 6]
-        tokenize = OpenAIServingTokenize.__new__(OpenAIServingTokenize)
+        tokenize = OpenAIServingTokenize(serving.tokenizer_manager)
         tokenize.chat_serving = serving
-        tokenize.tokenizer_manager = serving.tokenizer_manager
 
         low = {"reasoning_effort": "low"}
         for defaults, template_kwargs, native_effort in (
@@ -1745,13 +1758,14 @@ def _browsing_serving(browser, *turns, stream=False):
     serving.use_harmony = True
     serving.supports_browsing = True
     serving.tool_server = _FakeToolServer(browser)
+    serving.tokenizer_manager.preferred_sampling_params = None
     remaining = list(turns)
 
     async def generate_request(adapted_request, raw_request=None):
         for chunk in _harmony_turn_chunks(remaining.pop(0), stream=stream):
             yield chunk
 
-    serving.tokenizer_manager.generate_request = generate_request
+    serving.tokenizer_manager.generate_request = Mock(side_effect=generate_request)
     return serving
 
 
@@ -1839,6 +1853,24 @@ def test_an_undispatched_tool_call_is_not_reported_as_completed():
         assert browser.calls == [], fields
 
 
+def test_harmony_continuation_spends_only_the_remaining_output_budget():
+    browser = _FakeBrowserTool()
+    call = _browser_call_ids("browser.search", {"query": "sglang"})
+    serving = _browsing_serving(browser, call, call)
+    serving.tokenizer_manager.preferred_sampling_params = {"min_new_tokens": len(call)}
+    request = _browse_request(max_output_tokens=2 * len(call))
+
+    response = asyncio.run(serving.create_responses(request))
+
+    assert response.status == "incomplete"
+    assert response.incomplete_details == {"reason": "max_output_tokens"}
+    continuation = serving.tokenizer_manager.generate_request.call_args.args[0]
+    assert continuation.sampling_params["max_new_tokens"] == len(call)
+    assert continuation.sampling_params["min_new_tokens"] == 0
+    assert response.output[-1].status == "failed"
+    assert browser.calls == ["browser.search"]
+
+
 def test_streaming_stops_at_max_tool_calls_without_claiming_completion():
     """max_tool_calls=1 against a model that searches and then opens a page:
     the second call never runs, so the stream must not report it completed."""
@@ -1869,13 +1901,13 @@ def test_streaming_stops_at_max_tool_calls_without_claiming_completion():
     assert browser.calls == ["browser.search"]
 
 
-def test_web_search_filters_are_rejected_instead_of_dropped():
-    """The built-in browser cannot honor filters.allowed_domains, so a request
-    carrying one must fail instead of searching the whole web."""
+@pytest.mark.parametrize(
+    "option, value",
+    [("filters", {"allowed_domains": ["sglang.io"]}), ("external_web_access", False)],
+)
+def test_harmony_rejects_unsupported_web_search_options(option, value):
     serving = _browsing_serving(_FakeBrowserTool())
-    request = _browse_request(
-        tools=[{"type": "web_search", "filters": {"allowed_domains": ["sglang.io"]}}]
-    )
+    request = _browse_request(tools=[{"type": "web_search", option: value}])
 
     response = asyncio.run(serving.create_responses(request))
 
@@ -1883,7 +1915,124 @@ def test_web_search_filters_are_rejected_instead_of_dropped():
     assert response.status_code == 400
     error = meteorjson.loads(response.body)["error"]
     assert error["param"] == "tools"
-    assert "filters" in error["message"]
+    assert option in error["message"]
+
+
+def test_responses_auto_tools_with_json_schema_composes_or_tag_and_guards_quoted_markers():
+    tools = [
+        {
+            "type": "function",
+            "name": "list_files",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        }
+    ]
+    text_cfg = {
+        "format": {
+            "type": "json_schema",
+            "name": "files",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "count": {"type": "integer"},
+                    "note": {"type": "string"},
+                },
+                "required": ["count"],
+                "additionalProperties": False,
+            },
+        }
+    }
+    for parser_name in ("kimi_k3", "glm47", "deepseekv41"):
+        serving = make_serving()
+        serving.reasoning_parser = None
+        serving.tool_call_parser = parser_name
+        serving.template_manager.chat_template_name = None
+        serving.tokenizer_manager.tokenizer.apply_chat_template = Mock(
+            return_value="prompt"
+        )
+        serving.tokenizer_manager.server_args.grammar_backend = "xgrammar"
+        serving.tokenizer_manager.config_value = (
+            lambda k, _orig=serving.tokenizer_manager.config_value: (
+                "xgrammar" if k == "grammar_backend" else _orig(k)
+            )
+        )
+        request = ResponsesRequest(
+            model="x",
+            input="list /tmp",
+            tools=tools,
+            tool_choice="auto",
+            text=text_cfg,
+            store=False,
+        )
+        _, _, _, processed = asyncio.run(
+            serving._make_request(request, None, serving.tokenizer_manager.tokenizer)
+        )
+        assert processed.tool_call_constraint_covers_answer is True, parser_name
+        assert request._answer_or_tools_constrained is True, parser_name
+        sampling_params = serving._turn_sampling_params(request, processed)
+        assert "json_schema" not in sampling_params, parser_name
+        tag = meteorjson.loads(sampling_params["structural_tag"])
+        assert tag["format"]["type"] == "or", parser_name
+
+        if parser_name == "glm47":
+            payload = '{"count": 1, "note": "<tool_call>list_files<arg_key>path</arg_key><arg_value>/tmp</arg_value></tool_call>"}'
+            chat_tools = serving._response_tools_to_chat_tools(request)
+            _, content, calls, _ = serving._parse_text_output(
+                request,
+                payload,
+                chat_tools,
+                require_reasoning=False,
+                finish_reason={"type": "stop", "matched": None},
+            )
+            assert calls == []
+            assert content == payload
+
+    # Exhausted hidden built-in web tools must not be offered in the OR grammar.
+    serving = make_serving()
+    serving.reasoning_parser = None
+    serving.tool_call_parser = "hermes"
+    serving.template_manager.chat_template_name = None
+    serving.tokenizer_manager.tokenizer.apply_chat_template = Mock(
+        return_value="prompt"
+    )
+    serving.tokenizer_manager.server_args.grammar_backend = "xgrammar"
+    serving.tokenizer_manager.config_value = (
+        lambda k, _orig=serving.tokenizer_manager.config_value: (
+            "xgrammar" if k == "grammar_backend" else _orig(k)
+        )
+    )
+    hidden_req = ResponsesRequest(
+        model="x",
+        input="summarize",
+        tools=[
+            {
+                "type": "function",
+                "name": "web_search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
+            }
+        ],
+        tool_choice="auto",
+        text=text_cfg,
+        store=False,
+    )
+    _, _, _, hidden_processed = asyncio.run(
+        serving._make_request(
+            hidden_req,
+            None,
+            serving.tokenizer_manager.tokenizer,
+            hidden_tool_names={"web_search"},
+        )
+    )
+    assert hidden_processed.tool_call_constraint_covers_answer is False
+    hidden_sp = serving._turn_sampling_params(hidden_req, hidden_processed)
+    assert "json_schema" in hidden_sp
+    assert "structural_tag" not in hidden_sp
 
 
 def _web_tool_serving(*calls, backend, tool_call_parser="beam"):
@@ -1895,7 +2044,9 @@ def _web_tool_serving(*calls, backend, tool_call_parser="beam"):
     serving.template_manager.chat_template_name = None
     rendered, remaining = [], list(calls)
 
-    def process_messages(chat_request, is_multimodal, output_constrained=False):
+    def process_messages(
+        chat_request, is_multimodal, output_constrained=False, answer_json_schema=None
+    ):
         rendered.append(str(chat_request.messages[-1]))
         return MessageProcessingResult("", [1, 2, 3], None, None, None, [], [])
 
@@ -1964,6 +2115,32 @@ def test_web_tools_run_on_the_server_but_namespaced_calls_go_to_the_client(strea
     assert (call.name, call.model_extra["namespace"]) == ("web_search", "local")
     # Each tool result reaches the turn after it.
     assert "Hit" in rendered[1] and "Body" in rendered[2]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_serial_web_search_retry_completes(response_serving, stream):
+    """A second search refused for one turn can succeed on the next turn."""
+    serving = response_serving()
+    serving.tool_call_parser = "qwen"
+    search = AsyncMock(return_value={"results": []})
+    serving.web_search_backend = Mock(search=search)
+    call = '<tool_call>\n{"name":"web_search","arguments":{"query":"%s"}}\n</tool_call>'
+    # Three calls exceed the request budget of two, but only one runs this turn.
+    turns = iter(["\n".join(call % q for q in "abc"), call % "b", "done"])
+
+    async def generate(*args, **kwargs):
+        yield engine_chunk(next(turns), finish=True)
+
+    serving.tokenizer_manager.generate_request = generate
+    request = _browse_request(
+        stream=stream, parallel_tool_calls=False, max_tool_calls=2
+    )
+    response = asyncio.run(create_response_result(serving, request))
+
+    assert response.status == "completed"
+    assert [c.args[0] for c in search.await_args_list] == ["a", "b"]
+    assert response.output[1].status == "failed"
+    assert response.output[-1].content[0].text == "done"
 
 
 def test_unservable_web_tool_requests_fail_before_any_turn():
