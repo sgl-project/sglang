@@ -4269,19 +4269,10 @@ class KimiK3LinearForCausalLM(nn.Module):
             _EXPERT_WEIGHT_NAME.fullmatch(key) for key in expert_params_lookup
         ), "ckpt expert names diverged from _EXPERT_WEIGHT_NAME; no expert would load"
 
-        # compressed-tensors MXFP4 stores as weight_packed; Mxfp4MoEMethod uses weight
-        # (NPU keeps weight_packed for NPUCompressedTensorsW4A8mxfp4MoE).
-        remap_weight_packed = not _is_npu
-        if _is_sail:
-            # SAIL also serves WNA16, which keeps weight_packed, so only MXFP4 is
-            # remapped. compressed-tensors reports its own name, so ask it to
-            # detect MXFP4 from the format or the resolved target scheme -- a
-            # mixed-precision checkpoint puts neither in quant_format.
-            detect_mxfp4 = getattr(self.quant_config, "_is_mxfp4_moe", None)
-            remap_weight_packed = self.quant_config is not None and (
-                self.quant_config.get_name() == "mxfp4"
-                or (detect_mxfp4 is not None and detect_mxfp4(layer_name=""))
-            )
+        # SAIL resolves packed expert names after fusion, since WNA16 and
+        # MXFP4 can share a compressed-tensors config but register different
+        # parameters. NPU consumes weight_packed directly.
+        remap_weight_packed = not (_is_npu or _is_sail)
 
         num_hidden_layers = self.config.num_hidden_layers
         for args in weights:
@@ -4383,6 +4374,16 @@ class KimiK3LinearForCausalLM(nn.Module):
                 if expert_entry is not None:
                     param_name, weight_name, expert_id, shard_id = expert_entry
                     name = name.replace(weight_name, param_name)
+                    if (
+                        _is_sail
+                        and name.endswith("_weight_packed")
+                        and name not in params_dict
+                    ):
+                        # Mxfp4MoEMethod registers w13_weight and w2_weight.
+                        # Prefer an exact packed parameter when one exists.
+                        fused = name.removesuffix("_packed")
+                        if fused in params_dict:
+                            name = fused
                     # Skip experts of layers outside a truncated config (e.g.
                     # num_hidden_layers override), mirroring the non-expert
                     # `name not in params_dict` guard below.
