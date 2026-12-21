@@ -26,6 +26,7 @@ PIPELINES_BY_MODULE = {
     "joy_image": ["JoyImageEditPipeline"],
     "kandinsky6_pipeline": ["Kandinsky6TI2VAPipeline"],
     "kandinsky6_sr_pipeline": ["Kandinsky6SRPipeline"],
+    "kandinsky_image_sr_pipeline": ["KandinskyImageSRPipeline"],
     "krea2": ["Krea2Pipeline"],
     "lingbot_video_moe": ["LingBotVideoPipeline", "LingBotVideoRefinerPipeline"],
     "lingbot_vla_v2": ["LingBotVLA2Pipeline"],

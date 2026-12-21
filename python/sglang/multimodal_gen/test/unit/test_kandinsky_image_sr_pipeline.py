@@ -9,13 +9,13 @@ import pytest
 import torch
 from huggingface_hub.utils import filter_repo_objects
 from PIL import Image
+from safetensors.torch import save_file
 
 from sglang.cli.main import main
 from sglang.multimodal_gen.configs.models.vaes.flux import FluxVAEConfig
 from sglang.multimodal_gen.configs.pipeline_configs.kandinsky_image_sr import (
     IMAGE_SR_FLASH_MODEL_ID,
     IMAGE_SR_MODEL_ID,
-    IMAGE_SR_PIPELINE_NAME,
     KandinskyImageSRPipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.kandinsky_image_sr import (
@@ -28,6 +28,7 @@ from sglang.multimodal_gen.runtime.models.vaes.autoencoder import AutoencoderKL
 from sglang.multimodal_gen.runtime.pipelines.kandinsky_image_sr_pipeline import (
     KandinskyImageSRPipeline,
     _configure_tiled_vae,
+    _validate_flash_weights,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
@@ -50,7 +51,10 @@ def test_image_sr_generate_preserves_config_values(
     (model_path / "vae").mkdir()
     (model_path / "model_index.json").write_text(
         json.dumps(
-            {"_class_name": IMAGE_SR_PIPELINE_NAME, "_diffusers_version": "0.38.0"}
+            {
+                "_class_name": KandinskyImageSRPipeline.pipeline_name,
+                "_diffusers_version": "0.38.0",
+            }
         )
     )
     image_path = tmp_path / "input.png"
@@ -339,3 +343,21 @@ def test_flash_vae_overlap_preserves_rectangular_latent_and_image() -> None:
         output * 0.5, output * 0.5 + 0.25
     )
     torch.testing.assert_close(restored, output * 0.5 + 0.25)
+
+
+def test_flash_rejects_mismatched_quantized_layout(tmp_path: Path) -> None:
+    path = tmp_path / "flash.safetensors"
+    config = {"flash_layout": [[12, 1280]] * 47}
+    save_file(
+        {"bridge_bias": torch.zeros(1)},
+        str(path),
+        metadata={"kandinsky-imagesr.transformer_config": json.dumps(config)},
+    )
+    quant = SimpleNamespace(
+        get_name=lambda: "convrot_int8", layer_markers={"projection": {}}
+    )
+    _validate_flash_weights(
+        quant, [str(path)], {**config, "_diffusers_version": "0.41.0"}
+    )
+    with pytest.raises(ValueError, match="do not match"):
+        _validate_flash_weights(quant, [str(path)], {"flash_layout": [[10, 1280]] * 47})

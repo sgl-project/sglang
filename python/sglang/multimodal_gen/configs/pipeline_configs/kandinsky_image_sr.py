@@ -20,7 +20,6 @@ from sglang.multimodal_gen.runtime.utils.precision import resolve_decode_precisi
 IMAGE_SR_LATENT_SCALE = 0.3611
 IMAGE_SR_MODEL_ID = "kandinskylab/Kandinsky-ImageSR-2.0"
 IMAGE_SR_FLASH_MODEL_ID = f"{IMAGE_SR_MODEL_ID}-Flash"
-IMAGE_SR_PIPELINE_NAME = "KandinskyImageSRPipeline"
 
 
 @dataclass

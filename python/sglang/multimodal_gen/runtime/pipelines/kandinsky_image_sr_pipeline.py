@@ -13,7 +13,6 @@ from sglang.multimodal_gen.configs.models.vaes.base import (
 )
 from sglang.multimodal_gen.configs.pipeline_configs.kandinsky_image_sr import (
     IMAGE_SR_LATENT_SCALE,
-    IMAGE_SR_PIPELINE_NAME,
     KandinskyImageSRPipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.kandinsky_image_sr import (
@@ -139,7 +138,7 @@ class _ImageSRTransformerLoader(TransformerLoader):
 
 
 class KandinskyImageSRPipeline(ComposedPipelineBase):
-    pipeline_name = IMAGE_SR_PIPELINE_NAME
+    pipeline_name = "KandinskyImageSRPipeline"
     pipeline_config_cls = KandinskyImageSRPipelineConfig
     sampling_params_cls = KandinskyImageSRSamplingParams
     _required_config_modules: ClassVar[list[str]] = ["transformer", "vae"]
