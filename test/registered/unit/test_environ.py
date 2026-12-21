@@ -110,6 +110,19 @@ class TestEnvField(unittest.TestCase):
             self.assertFalse(sync.set_if_unset("rng"))
             self.assertEqual(sync.get(), "")
 
+    def test_lora_overrides_only_apply_behind_the_experimental_gate(self):
+        from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
+
+        with patch.dict(
+            os.environ, SGLANG_OPT_LORA_CUBLAS="yes", SGLANG_TWO_STREAM_MAX_TOKENS="17"
+        ):
+            with envs.SGLANG_EXPERIMENTAL_LORA_OPTI.override(False):
+                self.assertFalse(lora_envs.SGLANG_OPT_LORA_CUBLAS.get())
+                self.assertEqual(lora_envs.SGLANG_TWO_STREAM_MAX_TOKENS.get(), 256)
+            with envs.SGLANG_EXPERIMENTAL_LORA_OPTI.override(True):
+                self.assertTrue(lora_envs.SGLANG_OPT_LORA_CUBLAS.get())
+                self.assertEqual(lora_envs.SGLANG_TWO_STREAM_MAX_TOKENS.get(), 17)
+
     def test_override_restores_previous_state(self):
         envs.SGLANG_TEST_RETRACT.set(True)
         with envs.SGLANG_TEST_RETRACT.override(None):
