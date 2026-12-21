@@ -1,9 +1,11 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from compressed_tensors.quantization import QuantizationStrategy
 
+from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW8A8Fp8,
 )
@@ -30,11 +32,16 @@ class TestCompressedTensorsFP8LinearLayout(unittest.TestCase):
             ServerArgs(model_path="dummy", cuda_graph_config=CudaGraphConfig()),
             role="test",
         )
-        for n, k, static in ((128, 272, False), (512, 256, False), (512, 256, True)):
+        for n, k, static, preshuffled in (
+            (128, 272, False, False),
+            (96, 256, False, False),
+            (512, 256, False, True),
+            (512, 256, True, False),
+        ):
             with self.subTest(n=n, k=k, static=static):
-                self._check_forward(n, k, static)
+                self._check_forward(n, k, static, preshuffled)
 
-    def _check_forward(self, n, k, static):
+    def _check_forward(self, n, k, static, preshuffled):
         scheme = CompressedTensorsW8A8Fp8(
             SimpleNamespace(
                 strategy=QuantizationStrategy.CHANNEL, block_structure=None
@@ -66,7 +73,7 @@ class TestCompressedTensorsFP8LinearLayout(unittest.TestCase):
             default_weight_loader(layer.input_scale, scale)
         scheme.process_weights_after_loading(layer)
 
-        preshuffled = k == 256 and not static
+        self.assertEqual(layer.aiter_fp8_preshuffled, preshuffled)
         self.assertEqual(layer.weight.dtype, expected_weight.dtype)
         torch.testing.assert_close(layer.weight_scale, expected_scale)
         if preshuffled:
@@ -79,16 +86,80 @@ class TestCompressedTensorsFP8LinearLayout(unittest.TestCase):
             layer.weight.view(torch.uint8), expected_weight.view(torch.uint8)
         )
 
-        x = torch.randint(-1, 2, (32, k), device="cuda", generator=rng).bfloat16()
-        qx = (x.float() / scale).to(expected_weight.dtype)
-        token_scales = scale * (torch.arange(x.shape[0], device="cuda") % 2 + 1).view(
-            -1, 1
-        )
-        qx_per_token = (x.float() / token_scales).to(expected_weight.dtype)
-        reference = (x.float() @ reference_weight.T).bfloat16()
-        for activation in (x, (qx, scale), (qx_per_token, token_scales)):
+        for m in (1, 32):
+            x = torch.randint(-1, 2, (m, k), device="cuda", generator=rng).bfloat16()
+            token_scales = scale * (torch.arange(m, device="cuda") % 2 + 1)[:, None]
+            qx = (x.float() / scale).to(expected_weight.dtype)
+            qx_per_token = (x.float() / token_scales).to(expected_weight.dtype)
+
+            bf16_reference = x.float()
+            if static:
+                # Force saturation under the calibrated scale while dynamic
+                # quantization can preserve the largest input in each row.
+                x[:, 0] = 128
+                calibrated_scale = scale * (2 if is_gfx942_supported() else 1)
+                torch.testing.assert_close(
+                    layer.input_scale, calibrated_scale.squeeze()
+                )
+                limit = torch.finfo(expected_weight.dtype).max
+                q_static = (x.float() / calibrated_scale).clamp(-limit, limit)
+                bf16_reference = (
+                    q_static.to(expected_weight.dtype).float() * calibrated_scale
+                )
+                q_dynamic, dynamic_scale = fp8_utils.scaled_fp8_quant(
+                    x, use_per_token_if_dynamic=True
+                )
+                separation = (
+                    bf16_reference - q_dynamic.float() * dynamic_scale
+                ) @ reference_weight.T
+                self.assertGreater(separation.abs().max().item(), 1.0)
+
+            for input_kind, activation, dequantized in (
+                ("bf16", x, bf16_reference),
+                ("fp8_scalar", (qx, scale), qx.float() * scale),
+                (
+                    "fp8_per_token",
+                    (qx_per_token, token_scales),
+                    qx_per_token.float() * token_scales,
+                ),
+            ):
+                with self.subTest(m=m, input_kind=input_kind):
+                    result = self._apply_and_check_kernel(
+                        scheme, layer, activation, preshuffled
+                    )
+                    reference = (dequantized @ reference_weight.T).bfloat16()
+                    torch.testing.assert_close(
+                        result, reference, atol=0.002, rtol=0.008
+                    )
+
+    def _apply_and_check_kernel(self, scheme, layer, activation, preshuffled):
+        with (
+            patch.object(torch, "_scaled_mm", wraps=torch._scaled_mm) as torch_mm,
+            patch.object(
+                fp8_utils.aiter,
+                "gemm_a8w8_bpreshuffle",
+                wraps=fp8_utils.aiter.gemm_a8w8_bpreshuffle,
+            ) as ptpc_mm,
+            patch.object(
+                fp8_utils,
+                "gemm_a8w8_bpreshuffle",
+                wraps=fp8_utils.gemm_a8w8_bpreshuffle,
+            ) as shared_mm,
+            patch.object(
+                fp8_utils, "smallm_fp8_gemm", wraps=fp8_utils.smallm_fp8_gemm
+            ) as smallm_mm,
+        ):
             result = scheme.apply_weights(layer, activation)
-            torch.testing.assert_close(result, reference, atol=0.002, rtol=0.008)
+
+        self.assertEqual(torch_mm.call_count, int(not preshuffled))
+        self.assertEqual(
+            ptpc_mm.call_count, int(preshuffled and not isinstance(activation, tuple))
+        )
+        self.assertEqual(
+            shared_mm.call_count + smallm_mm.call_count,
+            int(preshuffled and isinstance(activation, tuple)),
+        )
+        return result
 
 
 if __name__ == "__main__":
