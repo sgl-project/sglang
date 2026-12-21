@@ -232,6 +232,7 @@ def test_selector_rejects_a_quantized_target_lm_head():
         lm_head=SimpleNamespace(weight=torch.empty(8, 4, dtype=torch.int8)),
         candidate_selector=SimpleNamespace(top_k=4),
         merge_candidates_fused=False,
+        draft_lm_head_cache=None,
         hot_head_weight=None,
     )
     with pytest.raises(RuntimeError, match="requires a dense"):
@@ -286,6 +287,7 @@ def test_selector_projects_a_quantized_target_lm_head_through_its_quant_method(
         candidate_selector=SimpleNamespace(top_k=4),
         _transform_unary_logits=lambda logits: logits.float(),
         merge_candidates_fused=False,
+        draft_lm_head_cache=None,
         hot_head_weight=None,
     )
     monkeypatch.setattr(
@@ -329,6 +331,7 @@ def test_selector_gathers_global_candidates_across_vocab_shards(monkeypatch):
         candidate_selector=SimpleNamespace(top_k=k),
         _transform_unary_logits=lambda logits: logits.float(),
         merge_candidates_fused=False,
+        draft_lm_head_cache=None,
         hot_head_weight=None,
     )
 

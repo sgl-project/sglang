@@ -97,6 +97,9 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.device import get_compiler_backend
 
+if TYPE_CHECKING:
+    from sglang.srt.speculative.dflash_lm_head_quant import DFlashDraftLmHeadCache
+
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 if _is_npu:
@@ -2425,6 +2428,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
+        self.draft_lm_head_cache: Optional[DFlashDraftLmHeadCache] = None
         # --speculative-token-map: the target head rows of the hot ids, so the
         # draft proposes only hot tokens; the target still verifies over the full vocab.
         self.hot_token_ids: Optional[torch.Tensor] = None
@@ -2558,10 +2562,14 @@ class DFlash2DraftModel(DFlashDraftModel):
                     self.draft_config.output_multiplier,
                     self.draft_config.final_logit_softcapping,
                 ),
+                quant_cache=self.draft_lm_head_cache,
             )
             return ids, vals
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            hidden,
+            self.lm_head,
+            self.candidate_selector.top_k,
+            quant_cache=self.draft_lm_head_cache,
         )
         return ids, self._transform_unary_logits(vals)
 
