@@ -1251,6 +1251,7 @@ class TestHeldSendRebase(CustomTestCase):
             "send_record",
             "_hold_until_transfer_info",
             "_queue_held_sends",
+            "_queue_held_sends_locked",
             "_rebase_held_chunk",
         ):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
