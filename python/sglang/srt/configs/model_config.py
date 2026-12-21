@@ -857,6 +857,7 @@ class ModelConfig:
         # Parse args
         self.model_path = model_path
         self.revision = revision
+        self.trust_remote_code = trust_remote_code
         self.quantization = quantization
         self.is_draft_model = is_draft_model
         self.is_draft_quantization_explicit = is_draft_quantization_explicit
