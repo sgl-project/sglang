@@ -24,6 +24,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_offload_compatibility",
         "validate_prefill_decode_interval",
         "default_unset_prefill_decode_interval",
+        "validate_prefill_max_requests",
         "validate_response_store",
         "validate_uocr_document_config",
         "validate_training_free_loop",
