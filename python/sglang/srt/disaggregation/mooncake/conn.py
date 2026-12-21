@@ -276,6 +276,18 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
     return (1 if mla_backend else 2) * num_layers
 
 
+def _has_kv_layer_ids(
+    kv_args: KVArgs, dst_kv_ptrs: list[int], dst_layer_ids: Optional[List[int]]
+) -> bool:
+    # A source suffix starts at index zero after slicing, but its destination
+    # is still the full table. Positional pairing would overwrite target KV.
+    return (
+        len(kv_args.kv_layer_ids) == len(kv_args.kv_data_ptrs) > 0
+        and dst_layer_ids is not None
+        and len(dst_layer_ids) == len(dst_kv_ptrs) > 0
+    )
+
+
 def _kv_head_width(item_len: int, page_size: int, heads_per_rank: int) -> int:
     """Bytes of one KV head in a token slot, or 0 if the page does not split
     evenly into tokens and heads."""
@@ -1221,6 +1233,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         match; the draft K/V is head-sliced, so one head's width must match.
         """
         kv_args = self.kv_args
+        if not _has_kv_layer_ids(kv_args, info.dst_kv_ptrs, info.dst_kv_layer_ids):
+            return "sliced draft KV transfer requires layer IDs on both peers"
         num_target = len(kv_args.kv_data_ptrs) - kv_args.num_draft_entries
         mismatch = self._state_stride_mismatch(
             num_src_entries=num_target,
@@ -1236,10 +1250,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_heads = max(1, kv_args.draft_total_kv_head_num // info.dst_attn_tp_size)
         for i, j in build_transfer_entry_pairs(
             kv_args.kv_layer_ids[num_target:],
-            info.dst_kv_layer_ids or [],
+            info.dst_kv_layer_ids,
             kv_args.num_draft_entries,
             len(info.dst_kv_ptrs),
-            allow_positional_fallback=self.pp_size == 1,
         ):
             src_len = kv_args.kv_item_lens[num_target + i]
             dst_len = info.dst_kv_item_lens[j]
@@ -1807,6 +1820,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if dst_tp_rank is None or dst_kv_item_len is None or not dst_kv_item_lens:
                 logger.error("Hybrid draft TP slicing requires destination layout")
                 return -1
+            # Reject before pairing or sending even the target prefix.
+            if not _has_kv_layer_ids(self.kv_args, dst_kv_ptrs, dst_layer_ids):
+                logger.error(
+                    "Sliced draft KV transfer requires layer IDs on both peers"
+                )
+                return -1
             draft_total_kv_heads = self.kv_args.draft_total_kv_head_num
             num_target -= self.kv_args.num_draft_entries
             if num_target < 0:
@@ -2357,6 +2376,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             compute_head_slice_params,
         )
 
+        if src_entry_start and not _has_kv_layer_ids(
+            self.kv_args, dst_kv_ptrs, dst_layer_ids
+        ):
+            logger.error("Explicit KV entry ranges require layer IDs on both peers")
+            return -1
         src_data_ptrs = self.kv_args.kv_data_ptrs[src_entry_start:]
         src_item_lens = self.kv_args.kv_item_lens[src_entry_start:]
         src_layer_ids = self.kv_args.kv_layer_ids[src_entry_start:]
@@ -2402,12 +2426,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     dst_layer_ids or [],
                     len(src_data_ptrs),
                     len(dst_kv_ptrs),
-                    allow_positional_fallback=self.pp_size == 1,
+                    allow_positional_fallback=(
+                        self.pp_size == 1 and src_entry_start == 0
+                    ),
                 )
             ]
-        elif src_entry_start:
-            logger.error("Explicit KV entry ranges require layer IDs")
-            return -1
         else:
             src_k_ptrs, src_v_ptrs, dst_k_ptrs, dst_v_ptrs, layers_current_pp_stage = (
                 self.get_mha_kv_ptrs_with_pp(

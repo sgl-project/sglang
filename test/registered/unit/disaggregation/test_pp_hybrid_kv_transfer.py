@@ -341,6 +341,52 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
                 self.assertEqual(rc, -1)
                 self.assertEqual(manager.blocks, [])
 
+    def test_sliced_draft_requires_layer_ids_before_any_transfer(self):
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.addCleanup(reset_context)
+        for pp_size in (1, 4):
+            manager = _tp2_hybrid_sender(hybrid=True)
+            manager.pp_size = pp_size
+            manager._validate_envelope_kv_layout = lambda *args: None
+            manager._send_kvcache_generic = (
+                MooncakeKVManager._send_kvcache_generic.__get__(manager)
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                kwargs = _decode_tp8_rank2_kwargs(executor)
+                kwargs["dst_kv_item_lens"] = [64] * 4
+                for src_ids, dst_ids in (
+                    (_HYBRID_LAYER_IDS, []),
+                    ([], _HYBRID_LAYER_IDS),
+                    ([], []),
+                    (_HYBRID_LAYER_IDS[:2], _HYBRID_LAYER_IDS),
+                    (_HYBRID_LAYER_IDS, _HYBRID_LAYER_IDS[:2]),
+                ):
+                    with self.subTest(pp=pp_size, src=src_ids, dst=dst_ids):
+                        manager.kv_args.kv_layer_ids = src_ids
+                        info = SimpleNamespace(
+                            mooncake_session_id="session",
+                            requires_dcp_relayout=False,
+                            dst_attn_tp_size=8,
+                            dst_kv_ptrs=_DECODE_TP8_PTRS,
+                            dst_kv_item_lens=kwargs["dst_kv_item_lens"],
+                            dst_kv_layer_ids=dst_ids,
+                        )
+                        reason = MooncakeKVManager._kv_layout_mismatch(manager, info)
+                        self.assertIn("layer IDs on both peers", reason)
+                        kwargs["dst_layer_ids"] = dst_ids
+                        self.assertEqual(
+                            MooncakeKVManager.send_kvcache(manager, **kwargs), -1
+                        )
+                        if not dst_ids:
+                            del kwargs["dst_layer_ids"]
+                        self.assertEqual(
+                            manager.send_kvcache_slice(
+                                **kwargs, src_entry_start=2, total_kv_heads=8
+                            ),
+                            -1,
+                        )
+                        self.assertEqual(manager.blocks, [])
+
     def test_invalid_draft_layout_returns_failure_from_futures(self):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
         self.addCleanup(reset_context)
@@ -528,7 +574,7 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
         )
         manager.attach(kv=[3000, 4000], peer_kv=[7000, 8000])
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            rc = MooncakeKVManager.send_kvcache_slice(
+            args = (
                 manager,
                 "session",
                 np.array([1], dtype=np.int32),
@@ -539,8 +585,14 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
                 64,
                 executor,
             )
-        self.assertEqual(rc, 0)
-        self.assertEqual(manager.blocks, _DRAFT_BLOCKS)
+            for dst_ids in (None, [93, 93]):
+                with self.subTest(dst_ids=dst_ids):
+                    manager.blocks.clear()
+                    rc = MooncakeKVManager.send_kvcache_slice(
+                        *args, dst_layer_ids=dst_ids
+                    )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(manager.blocks, _DRAFT_BLOCKS)
 
     def test_registration_compares_draft_head_width_across_tp(self):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
