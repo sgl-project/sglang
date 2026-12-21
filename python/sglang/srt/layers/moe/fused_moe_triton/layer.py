@@ -1377,6 +1377,12 @@ class FusedMoE(torch.nn.Module):
                 expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
                 if expert_id == -1:
                     return
+            if isinstance(self.quant_method, KTEPWrapperMethod):
+                if (
+                    self.quant_method.num_gpu_experts != -1
+                    and expert_id >= self.quant_method.num_gpu_experts
+                ):
+                    return
             yield expert_id
             return
 

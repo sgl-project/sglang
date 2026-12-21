@@ -1684,9 +1684,9 @@ class ModelConfig:
             self.hf_config.architectures[0] = "ExaoneMoEForCausalLMMTP"
             self.hf_config.num_nextn_predict_layers = 1
 
-        if (
-            is_draft_model
-            and self.hf_config.architectures[0] == "Nemotron4ForConditionalGeneration"
+        if is_draft_model and self.hf_config.architectures[0] in (
+            "Nemotron4ForConditionalGeneration",
+            "MistralLarge5ForConditionalGeneration",
         ):
             # Deep-copy: the target's ModelConfig may share this hf_config object.
             self.hf_config = copy.deepcopy(self.hf_config)
@@ -3132,6 +3132,7 @@ multimodal_model_archs = [
     "NemotronH_Nano_Omni_Reasoning_V3",
     "NemotronH_Omni_Reasoning_V3",
     "Nemotron4ForConditionalGeneration",
+    "MistralLarge5ForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "PixtralForConditionalGeneration",

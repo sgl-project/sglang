@@ -563,6 +563,115 @@ def _loading_presharded() -> bool:
     )
 
 
+
+_MXFP8_DECODE_GEMV_KERNEL = None
+
+
+def _get_mxfp8_decode_gemv_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _mxfp8_decode_gemv_kernel(
+        X_ptr,
+        W_ptr,
+        S_ptr,
+        Bias_ptr,
+        Out_ptr,
+        stride_xm,
+        stride_wn,
+        stride_sn,
+        stride_om,
+        N,
+        K: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        offs_n = pid_n * BN + tl.arange(0, BN)
+        mask_n = offs_n < N
+        acc = tl.zeros((BN,), dtype=tl.float32)
+        n_groups_per_bk: tl.constexpr = BK // 32
+        offs_g = tl.arange(0, n_groups_per_bk)
+        offs_k = tl.arange(0, BK)
+
+        for k0 in range(0, K, BK):
+            x_val = tl.load(X_ptr + pid_m * stride_xm + k0 + offs_k).to(tl.float32)
+            w_val = tl.load(
+                W_ptr + offs_n[:, None] * stride_wn + k0 + offs_k[None, :],
+                mask=mask_n[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            s_u8 = tl.load(
+                S_ptr + offs_n[:, None] * stride_sn + (k0 // 32) + offs_g[None, :],
+                mask=mask_n[:, None],
+                other=0,
+            ).to(tl.int32)
+            sc = (s_u8 << 23).to(tl.float32, bitcast=True)
+            w3 = tl.reshape(w_val, (BN, n_groups_per_bk, 32))
+            x3 = tl.reshape(x_val, (1, n_groups_per_bk, 32))
+            gdot = tl.sum(w3 * x3, axis=2)
+            acc += tl.sum(gdot * sc, axis=1)
+
+        if HAS_BIAS:
+            acc += tl.load(Bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        tl.store(
+            Out_ptr + pid_m * stride_om + offs_n,
+            acc.to(Out_ptr.dtype.element_ty),
+            mask=mask_n,
+        )
+
+    return _mxfp8_decode_gemv_kernel
+
+
+def _mxfp8_decode_gemv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    global _MXFP8_DECODE_GEMV_KERNEL
+    if _MXFP8_DECODE_GEMV_KERNEL is None:
+        _MXFP8_DECODE_GEMV_KERNEL = _get_mxfp8_decode_gemv_kernel()
+    orig_shape = x.shape
+    K = orig_shape[-1]
+    N = weight.shape[0]
+    x_2d = x.reshape(-1, K).contiguous()
+    M = x_2d.shape[0]
+    s_u8 = weight_scale_inv.view(torch.uint8)
+    out = torch.empty((M, N), dtype=x.dtype, device=x.device)
+    if K % 256 == 0:
+        BK = 256
+    elif K % 128 == 0:
+        BK = 128
+    elif K % 64 == 0:
+        BK = 64
+    else:
+        BK = 32
+    BN = 16
+    bias_ptr = bias if bias is not None else x_2d
+    _MXFP8_DECODE_GEMV_KERNEL[( (N + BN - 1) // BN, M )](
+        x_2d,
+        weight,
+        s_u8,
+        bias_ptr,
+        out,
+        x_2d.stride(0),
+        weight.stride(0),
+        s_u8.stride(0),
+        out.stride(0),
+        N,
+        K=K,
+        HAS_BIAS=bias is not None,
+        BN=BN,
+        BK=BK,
+        num_warps=4,
+    )
+    return out.reshape(*orig_shape[:-1], N)
+
+
 class Fp8LinearMethod(LinearMethodBase):
     """Linear method for FP8.
 
@@ -1582,6 +1691,20 @@ class Fp8LinearMethod(LinearMethodBase):
             # A legacy (q, scale) block-fp8 pair keeps the block kernel.
             mxfp8_view = False
         if mxfp8_view:
+            if (
+                not isinstance(x, (tuple, Mxfp8SwizzledInput))
+                and x.is_cuda
+                and x.dtype in (torch.bfloat16, torch.float16)
+                and (x.numel() // x.shape[-1]) <= 8
+                and layer.weight.dim() == 2
+                and layer.weight.shape[1] % 32 == 0
+                and layer.weight_scale_inv is not None
+                and layer.weight_scale_inv.dim() == 2
+                and layer.weight_scale_inv.element_size() == 1
+                and layer.weight_scale_inv.shape[0] == layer.weight.shape[0]
+                and layer.weight_scale_inv.shape[1] == layer.weight.shape[1] // 32
+            ):
+                return _mxfp8_decode_gemv(x, layer.weight, layer.weight_scale_inv, bias)
             backend = self.mxfp8_dense_backend
             extra_kwargs = {}
             if self.mxfp8_prefill_autotune_min_tokens is not None:
