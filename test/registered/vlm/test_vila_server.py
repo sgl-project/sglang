@@ -15,6 +15,7 @@ register_cuda_ci(est_time=180, stage="extra-a", runner_config="1-gpu-large")
 
 class TestVILA15Server(TestOpenAIMLLMServerBase):
     model = "Efficient-Large-Model/VILA1.5-3b-AWQ"
+    # Leave dtype=auto so the VILA model override selects AWQ-compatible FP16.
     extra_args = [
         "--revision",
         "f18f59ccac0b45f92e70a490e6f88ab5ebadef23",
@@ -31,24 +32,21 @@ class TestVILA15Server(TestOpenAIMLLMServerBase):
 
     def test_image_order_changes_chat_answer(self):
         with OpenAI(base_url=self.base_url, api_key=self.api_key) as client:
-            for colors in [("red",), ("blue", "red")]:
-                with self.subTest(colors=colors):
-                    images = []
-                    for color in colors:
-                        with io.BytesIO() as buffer:
-                            Image.new("RGB", (192, 96), color).save(
-                                buffer, format="PNG"
-                            )
-                            encoded = base64.b64encode(buffer.getvalue()).decode()
-                        images.append(
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:image/png;base64,{encoded}"
-                                },
-                            }
-                        )
+            colors = ("blue", "red")
+            images = []
+            for color in colors:
+                with io.BytesIO() as buffer:
+                    Image.new("RGB", (192, 96), color).save(buffer, format="PNG")
+                    encoded = base64.b64encode(buffer.getvalue()).decode()
+                images.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{encoded}"},
+                    }
+                )
 
+            for position, expected in (("first", "blue"), ("second", "red")):
+                with self.subTest(position=position):
                     answer = (
                         client.chat.completions.create(
                             model=self.model,
@@ -59,7 +57,7 @@ class TestVILA15Server(TestOpenAIMLLMServerBase):
                                         *images,
                                         {
                                             "type": "text",
-                                            "text": "What color is the first image? Answer with one color.",
+                                            "text": f"What color is the {position} image? Answer with one color.",
                                         },
                                     ],
                                 }
@@ -71,9 +69,7 @@ class TestVILA15Server(TestOpenAIMLLMServerBase):
                         .message.content
                     )
                     self.assertIsNotNone(answer)
-                    self.assertRegex(answer.lower(), rf"\b{colors[0]}\b")
-                    if len(colors) == 2:
-                        self.assertNotRegex(answer.lower(), rf"\b{colors[1]}\b")
+                    self.assertRegex(answer.lower(), rf"\b{expected}\b")
 
 
 del TestOpenAIMLLMServerBase

@@ -57,13 +57,14 @@ def _unpack_awq_codes(packed: torch.Tensor) -> torch.Tensor:
 
 class TestVILATinyChatAWQ(unittest.TestCase):
     def test_conversion_preserves_codes_zeros_and_trims_padded_groups(self):
-        codes = (torch.arange(8 * 128).reshape(8, 128) * 7 % 16).to(torch.int32)
+        generator = torch.Generator().manual_seed(20261221)
+        codes = torch.randint(0, 16, (8, 256), generator=generator, dtype=torch.int32)
         qweight = _pack_tinychat_qweight(codes)
-        scales = torch.tensor(
-            [[0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25], [0.0] * 8],
-            dtype=torch.float16,
+        base_scales = torch.tensor(
+            [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25], dtype=torch.float16
         )
-        zero_points = torch.tensor([[0, 2, 4, 6, 8, 10, 12, 14], [0] * 8])
+        scales = torch.stack([base_scales, base_scales.flip(0), base_scales.roll(2)])
+        zero_points = torch.randint(0, 16, (3, 8), generator=generator)
         scaled_zeros = -(scales * zero_points.to(scales.dtype))
 
         converted = dict(
@@ -85,9 +86,9 @@ class TestVILATinyChatAWQ(unittest.TestCase):
             torch.equal(_unpack_awq_codes(converted["layer.qweight"]), codes.T)
         )
         self.assertTrue(
-            torch.equal(_unpack_awq_codes(converted["layer.qzeros"]), zero_points[:1])
+            torch.equal(_unpack_awq_codes(converted["layer.qzeros"]), zero_points[:2])
         )
-        self.assertTrue(torch.equal(converted["layer.scales"], scales[:1]))
+        self.assertTrue(torch.equal(converted["layer.scales"], scales[:2]))
 
     def test_vila_awq_without_generic_quant_config_uses_known_export_metadata(self):
         hf_config = SimpleNamespace(
@@ -124,10 +125,15 @@ class TestVILATinyChatAWQ(unittest.TestCase):
     def test_default_tokenizer_and_chat_template_are_resolved_for_detokenizer(self):
         server_args = SimpleNamespace(
             chat_template=None,
+            dtype="auto",
+            quantization="awq",
             skip_tokenizer_init=False,
             tokenizer_path="Efficient-Large-Model/VILA1.5-3b-AWQ",
             model_path="Efficient-Large-Model/VILA1.5-3b-AWQ",
             revision="pinned-revision",
+        )
+        hf_config = SimpleNamespace(
+            text_config=SimpleNamespace(hidden_size=2560, num_hidden_layers=32)
         )
         with (
             patch(
@@ -139,21 +145,43 @@ class TestVILATinyChatAWQ(unittest.TestCase):
                 return_value="local-model/llm",
             ),
         ):
-            overrides = _vila_overrides(server_args, hf_config=None)
+            overrides = _vila_overrides(server_args, hf_config=hf_config)
 
         self.assertEqual(overrides["tokenizer_path"], "local-model/llm")
         self.assertEqual(overrides["chat_template"], "vicuna_v1.1")
+        self.assertEqual(overrides["dtype"], "float16")
 
     def test_explicit_tokenizer_and_chat_template_are_preserved(self):
         server_args = SimpleNamespace(
             chat_template="custom-template",
+            dtype="float16",
+            quantization="awq",
             skip_tokenizer_init=False,
             tokenizer_path="custom-tokenizer",
             model_path="Efficient-Large-Model/VILA1.5-3b-AWQ",
             revision=None,
         )
 
-        self.assertEqual(_vila_overrides(server_args, hf_config=None), {})
+        hf_config = SimpleNamespace(
+            text_config=SimpleNamespace(hidden_size=2560, num_hidden_layers=32)
+        )
+        self.assertEqual(_vila_overrides(server_args, hf_config=hf_config), {})
+
+    def test_non_3b_vila_configs_are_rejected(self):
+        server_args = SimpleNamespace(
+            chat_template=None,
+            dtype="auto",
+            quantization="awq",
+            skip_tokenizer_init=True,
+            tokenizer_path="model",
+            model_path="model",
+        )
+        hf_config = SimpleNamespace(
+            text_config=SimpleNamespace(hidden_size=4096, num_hidden_layers=32)
+        )
+
+        with self.assertRaisesRegex(ValueError, "VILA1.5-3B only"):
+            _vila_overrides(server_args, hf_config=hf_config)
 
     def test_non_square_image_is_resized_to_the_checkpoint_square(self):
         class FakeImageProcessor:

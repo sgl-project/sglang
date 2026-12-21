@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Inference for single-scale VILA1.5 dense and TinyChat AWQ checkpoints.
+"""Inference for single-scale VILA1.5-3B dense and TinyChat AWQ checkpoints.
 
 VILA is a LLaVA-derived model with two differences that matter here:
 
@@ -105,7 +105,12 @@ def _pack_awq_codes(codes: torch.Tensor) -> torch.Tensor:
 def _convert_tinychat_awq_weights(
     weights: Iterable[Tuple[str, torch.Tensor]], group_size: int
 ) -> Iterable[Tuple[str, torch.Tensor]]:
-    """Convert TinyChat VILA W4 groups to standard AWQ tensors as they are read."""
+    """Convert TinyChat VILA W4 groups to standard AWQ tensors as they are read.
+
+    This streaming converter expects each TinyChat projection's state-dict
+    entries in ``qweight``, ``scales``, ``scaled_zeros`` order. Other tensor
+    orders are rejected rather than buffered and reordered.
+    """
     iterator = iter(weights)
     for name, tensor in iterator:
         if not name.endswith(".qweight"):
