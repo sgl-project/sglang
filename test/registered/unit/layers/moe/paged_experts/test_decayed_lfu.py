@@ -1649,6 +1649,69 @@ class TestDecayedLFUCudaKernels(CustomTestCase):
         self.assertEqual(int(counts[1].item()), 1)
         self.assertEqual(int(counts[2].item()), 0)
 
+        # 5. LRU precopy tally across step clock renormalization: LRU shifts old
+        # timestamps to <= kLruRenormTargetStep - 1 (not 0), so an UNUSED precopied
+        # expert (expert 1, stamped at STEP_RENORM_THRESHOLD - 1 -> shifted to
+        # kLruRenormTargetStep - 1) must be tallied as wasted, while a USED one
+        # (expert 0 -> stamped at kLruRenormTargetStep) must be tallied as used.
+        from sglang.kernels.ops.moe.paged_experts import paged_experts_precopy_plan
+
+        lru_pc_state = DeviceResidency(
+            num_experts=16,
+            num_slots=4,
+            device="cuda",
+            replacement_policy="lru",
+        )
+        lru_then = STEP_RENORM_THRESHOLD - 1
+        lru_pc_state.step.fill_(lru_then)
+        lru_pc_state.slot_lastuse.copy_(
+            torch.tensor(
+                [lru_then, lru_then, lru_then - 2, lru_then - 3],
+                dtype=torch.int32,
+                device="cuda",
+            )
+        )
+        lru_last = torch.tensor([0, 1, -1, -1], dtype=torch.int32, device="cuda")
+        lru_last_stamp = torch.tensor([lru_then], dtype=torch.int32, device="cuda")
+        lru_counts = torch.zeros(4, dtype=torch.int32, device="cuda")
+        paged_experts_decide(
+            topk0,
+            w0,
+            lru_pc_state.step,
+            lru_pc_state.slot_expert,
+            lru_pc_state.expert_slot,
+            lru_pc_state.slot_lastuse,
+            lru_pc_state.src,
+            lru_pc_state.dst,
+            lru_pc_state.count,
+            r_ids,
+            r_w,
+        )
+        lru_target_step = 1 << 28
+        self.assertEqual(int(lru_pc_state.step.item()), lru_target_step)
+        self.assertEqual(int(lru_pc_state.slot_lastuse[0].item()), lru_target_step)
+        self.assertEqual(int(lru_pc_state.slot_lastuse[1].item()), lru_target_step - 1)
+
+        paged_experts_precopy_plan(
+            logits,
+            1,
+            0.5,
+            1,
+            lru_pc_state.step,
+            lru_pc_state.slot_expert,
+            lru_pc_state.expert_slot,
+            lru_pc_state.slot_lastuse,
+            lru_pc_state.src,
+            lru_pc_state.dst,
+            lru_pc_state.count,
+            lru_last,
+            lru_last_stamp,
+            lru_counts,
+        )
+        # Expert 0 was used (1) and expert 1 was unused/wasted (1).
+        self.assertEqual(int(lru_counts[1].item()), 1)
+        self.assertEqual(int(lru_counts[2].item()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

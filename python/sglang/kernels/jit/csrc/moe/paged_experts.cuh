@@ -372,13 +372,15 @@ __global__ void paged_experts_precopy_plan_kernel(
   __syncthreads();
   // Tally the previous plan (the next layer's decide ran since: used ones were stamped after it).
   // When decide() renormalized the step clock across kStepRenormThreshold between then and now,
-  // now < then and post-renormalization accesses were stamped with step >= 1 (while older slots
-  // were clamped to <= 0).
+  // now < then; post-renormalization accesses were stamped at >= renorm_threshold (1 for
+  // Decayed-LFU where older slots reset to 0, or kLruRenormTargetStep for LRU where older slots
+  // shifted to <= kLruRenormTargetStep - 1).
+  const int renorm_threshold = kDecayedLfu ? 1 : kLruRenormTargetStep;
   for (int t = i; t < K; t += blockDim.x) {
     const int e = last[t];
     if (e < 0) continue;
     const int sl = (e < E) ? expert_slot[e] : -1;
-    const bool was_used = sl >= 0 && (then > now ? s_lastuse[sl] > 0 : s_lastuse[sl] > then);
+    const bool was_used = sl >= 0 && (then > now ? s_lastuse[sl] >= renorm_threshold : s_lastuse[sl] > then);
     atomicAdd(&tally[was_used ? 0 : 1], 1);
     last[t] = -1;
   }
