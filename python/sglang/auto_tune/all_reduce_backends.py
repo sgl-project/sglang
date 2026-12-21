@@ -8,13 +8,22 @@ names.
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 import contextlib
 import functools
 import importlib
 import inspect
 import os
-from typing import Any, Callable, ContextManager, Dict, Iterator, Optional, Sequence, Tuple
+from abc import ABC, abstractmethod
+from typing import (
+    Any,
+    Callable,
+    ContextManager,
+    Dict,
+    Iterator,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import torch
 import torch.distributed as dist
@@ -104,7 +113,9 @@ class AllReduceBackend(ABC):
 
     def capture(self) -> ContextManager[None]:
         """The class's own graph capture scope, or a no-op context when it brings none."""
-        return self._capture() if self._capture is not None else contextlib.nullcontext()
+        return (
+            self._capture() if self._capture is not None else contextlib.nullcontext()
+        )
 
     def scope(self) -> ContextManager[None]:
         """The scope that enables the collective (e.g. ``change_state(enable=True)``)."""
