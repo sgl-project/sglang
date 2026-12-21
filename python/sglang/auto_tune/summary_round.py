@@ -41,9 +41,11 @@ the missing places empty.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import json
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import pandas as pd
 
@@ -76,10 +78,12 @@ def _last_arrival(csv: Path, mode: str) -> pd.DataFrame:
     grouped = raw.groupby(["size", "iter"])
     timing = (grouped["t1"].max() - grouped["t0"].max()) * 1e6 / calls
     worst = raw.groupby("size")["precision_error"].max()
+    median_err = raw.groupby("size")["precision_error"].median().rename("median_error")
     return (
         timing.rename("timing")
         .reset_index()
         .join(worst, on="size")
+        .join(median_err, on="size")
         .assign(run=str(csv))
     )
 
@@ -105,6 +109,7 @@ def summarize(
                 "n_rounds": by_row["run"].nunique(),
                 "n_calls": by_row["timing"].size(),
                 "precision_error": by_row["precision_error"].max(),
+                "median_error": by_row["median_error"].median(),
             }
         ).reset_index()
         table["lossy"] = table["precision_error"] > max_precision_error
@@ -145,31 +150,105 @@ def _notes_table(raw_dirs: Sequence[str | Path]) -> pd.DataFrame:
 
 
 def _champions(summary: pd.DataFrame, allow_lossy: bool) -> pd.DataFrame:
-    """Per size the champion, the runner-up and the third by ``timing``, sizes ascending. See the module docstring."""
+    """Per size the champion and runner-up by ``timing``, sizes ascending. See the module docstring."""
     places = (
-        ("champion", "timing_champion"),
-        ("runner_up", "timing_runner_up"),
-        ("third", "timing_third"),
+        ("champion", "timing_champion", "median_error_champion"),
+        ("runner_up", "timing_runner_up", "median_error_runner_up"),
     )
     candidates = summary if allow_lossy else summary[~summary["lossy"]]
     rows = []
     for size, group in candidates.groupby("size"):
         ranked = group.sort_values(["timing", "backend"]).reset_index(drop=True)
         placed = [row for _, row in ranked.iterrows()]
-        champion = placed[0]
-        row = {"size": size}
-        for (name, timing), backend in zip(places, placed + [None] * len(places)):
-            row[name] = None if backend is None else backend["backend"]
-            row[timing] = None if backend is None else backend["timing"]
+        row: Dict[str, Any] = {"size": int(size)}
+        for (name, timing, err), backend in zip(places, placed + [None] * len(places)):
+            row[name] = None if backend is None else str(backend["backend"])
+            row[timing] = None if backend is None else float(backend["timing"])
+            row[err] = None if backend is None else float(backend["median_error"])
         second = row["timing_runner_up"]
         row["gain_pct"] = (
-            float("nan")
+            None
             if second is None
-            else (second - champion["timing"]) / second * 100
+            else (second - row["timing_champion"]) / second * 100
         )
         rows.append(row)
-    columns = ["size", *(column for place in places for column in place), "gain_pct"]
+    columns = [
+        "size",
+        "champion",
+        "runner_up",
+        "timing_champion",
+        "timing_runner_up",
+        "median_error_champion",
+        "median_error_runner_up",
+        "gain_pct",
+    ]
     return pd.DataFrame(rows, columns=columns)
+
+
+def _summary_json(
+    mode: str,
+    champions: pd.DataFrame,
+    setup: Dict[str, str],
+    allow_lossy: bool,
+    notes: pd.DataFrame,
+    timestamp: str,
+) -> Dict[str, Any]:
+    """One JSON payload per mode: metadata, per-size champion/runner-up records, and notes."""
+    mode_notes = (
+        notes[(notes["mode"] == "") | (notes["mode"] == mode)]
+        if not notes.empty
+        else notes
+    )
+    return {
+        "metadata": {
+            "timestamp": timestamp,
+            "mode": mode,
+            "architecture": setup.get("gfx", ""),
+            "partition": setup.get("partition", ""),
+            "tp_size": setup.get("tp_size", ""),
+            "aiter_pin": setup.get("aiter_pin", ""),
+            "sglang_pin": setup.get("sglang_pin", ""),
+            "qr_env": {
+                "qr_quant": setup.get("qr_quant", ""),
+                "qr_cast_bf16_to_fp16": setup.get("qr_cast_bf16_to_fp16", ""),
+            },
+            "allow_lossy": allow_lossy,
+        },
+        "champions_by_size": [
+            {
+                "size": int(row["size"]),
+                "champion": None if pd.isna(row["champion"]) else str(row["champion"]),
+                "runner_up": (
+                    None if pd.isna(row["runner_up"]) else str(row["runner_up"])
+                ),
+                "timing_champion": (
+                    None
+                    if pd.isna(row["timing_champion"])
+                    else float(row["timing_champion"])
+                ),
+                "timing_runner_up": (
+                    None
+                    if pd.isna(row["timing_runner_up"])
+                    else float(row["timing_runner_up"])
+                ),
+                "median_error_champion": (
+                    None
+                    if pd.isna(row["median_error_champion"])
+                    else float(row["median_error_champion"])
+                ),
+                "median_error_runner_up": (
+                    None
+                    if pd.isna(row["median_error_runner_up"])
+                    else float(row["median_error_runner_up"])
+                ),
+                "gain_pct": (
+                    None if pd.isna(row["gain_pct"]) else float(row["gain_pct"])
+                ),
+            }
+            for _, row in champions.iterrows()
+        ],
+        "notes": mode_notes.to_dict(orient="records") if not mode_notes.empty else [],
+    }
 
 
 def _excluded(summary: pd.DataFrame, champions: pd.DataFrame) -> pd.DataFrame:
@@ -243,6 +322,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             print(f"  {csv}", file=sys.stderr)
     out = Path(args.output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for mode, summary in summaries.items():
         table = _champions(summary, args.allow_lossy)
         excluded = pd.DataFrame() if args.allow_lossy else _excluded(summary, table)
@@ -251,12 +331,19 @@ def main(argv: Optional[List[str]] = None) -> None:
                 f"{mode}: no champion at {size} bytes, every backend there is lossy (--allow-lossy)",
                 file=sys.stderr,
             )
-        for key in META_KEYS:
-            table[key] = modes_setup.get(mode, {}).get(key, "")
         summary.to_csv(out / f"summary_{mode}.csv", index=False)
-        table.to_csv(out / f"champions_{mode}.csv", index=False)
-        print(f"\n{mode}: champion, runner-up and third (microseconds per call)")
-        print(table.drop(columns=list(META_KEYS)).to_string(index=False))
+        payload = _summary_json(
+            mode,
+            table,
+            modes_setup.get(mode, {}),
+            args.allow_lossy,
+            notes,
+            timestamp,
+        )
+        json_path = out / f"summary_{mode}.json"
+        json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(f"\n{mode}: champion and runner-up (microseconds per call)")
+        print(table.to_string(index=False))
         if not excluded.empty:
             print(
                 f"\n{mode}: left out of that table as lossy, precision_error above {args.max_precision_error}. "
@@ -264,16 +351,12 @@ def main(argv: Optional[List[str]] = None) -> None:
                 f"largest lead there, and --allow-lossy lets them compete."
             )
             print(excluded.to_string(index=False))
-        print(
-            f"wrote {out / f'summary_{mode}.csv'} and {out / f'champions_{mode}.csv'}"
-        )
+        print(f"wrote {out / f'summary_{mode}.csv'} and {json_path}")
     if not notes.empty:
-        notes.to_csv(out / "notes.csv", index=False)
         print(
             "\nWhy backends are missing or ran with defaults (notes.jsonl of the raw results):"
         )
         print(notes.to_string(index=False))
-        print(f"wrote {out / 'notes.csv'}")
 
 
 if __name__ == "__main__":

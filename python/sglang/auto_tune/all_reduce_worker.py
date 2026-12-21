@@ -61,7 +61,7 @@ import torch.distributed as dist
 from torch.cuda import CUDAGraph
 from torch.distributed import ProcessGroup
 
-from sglang.auto_tune.aiter_comms import ScannedParams, unscanned_source
+from sglang.auto_tune.scan_comms import ScannedParams, unscanned_source
 from sglang.auto_tune.round import (
     MODES,
     add_note,

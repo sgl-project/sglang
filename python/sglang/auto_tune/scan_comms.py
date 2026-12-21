@@ -11,7 +11,7 @@ worker builds a class as the scanned source declares it, so a run against
 source the scan did not read is refused.
 
 Nothing here imports torch or touches a GPU, so the scan runs on its own:
-``python3 aiter_comms.py``.
+``python3 scan_comms.py``.
 """
 
 from __future__ import annotations
@@ -39,25 +39,27 @@ import msgspec
 # older trees such as 90596736. The scan reads the files that exist.
 SCAN_DIRS: Tuple[str, ...] = (
     "aiter/dist/device_communicators",
-    "aiter/ops/flydsl/quick_allreduce*.py",
+    "aiter/ops/flydsl",
     "sglang/srt/distributed/device_communicators",
 )
 
-_COMM_METHODS = {
-    "all_reduce",
-    "allreduce",
-    "outplace_all_reduce",
-    "custom_all_reduce",
-    "quick_all_reduce",
-    "pcie_ipc_all_reduce",
-    "fly_ar",
-}
+_AR_METHOD = re.compile(r"(all_?reduce|fly_ar)", re.IGNORECASE)
+_EXCLUDE_PREFIXES = ("_", "should", "init", "uses", "supports")
+_EXCLUDE_SUBSTRINGS = ("fused", "rmsnorm")
+_EXCLUDE_SUFFIXES = ("rms", "residual", "add")
+_SKIP_DIR_PARTS = frozenset({"__pycache__", "kernels"})
+_SKIP_CLASSES = frozenset(
+    {
+        "FlyDSLQuickAllReduce",  # wrapper around ops.flydsl.quick_allreduce.FlyQuickAllReduce
+        "DeviceCommunicatorBase",  # abstract base class
+    }
+)
 
 # The constructor keyword a class takes its quantization regime from, whose default is the
 # regime it runs when the tuner does not pass one.
 _QUANT_PARAMETER = "quantization"
 
-DEFAULT_OUTPUT_NAME = "aiter_comms.csv"
+DEFAULT_OUTPUT_NAME = "scan_comms.csv"
 
 _COMM_NAME = re.compile(r"(AllReduce|Allreduce|Communicator|All2AllManager)$")
 
@@ -470,7 +472,11 @@ def _scan_files(
         if target.is_file():
             files = (target,)
         elif target.is_dir():
-            files = sorted(target.rglob("*.py"))
+            files = sorted(
+                p
+                for p in target.rglob("*.py")
+                if not any(part in _SKIP_DIR_PARTS for part in p.parts)
+            )
         else:
             continue
         found_any = True
@@ -586,28 +592,59 @@ def _constructor_quant(node: ast.ClassDef) -> str:
     return ""
 
 
+def _is_excluded_method(name: str) -> bool:
+    low = name.lower()
+    return (
+        low.startswith(_EXCLUDE_PREFIXES)
+        or any(s in low for s in _EXCLUDE_SUBSTRINGS)
+        or low.endswith(_EXCLUDE_SUFFIXES)
+    )
+
+
+def _select_methods(methods: Sequence[str]) -> Tuple[str, ...]:
+    """Select the competition method(s) for a class.
+
+    - If an ``outplace*`` method exists alongside others, pick it.
+    - Keep ``lamport_all_reduce`` as a separate gfx1250 entry when present.
+    - When both ``all_reduce`` and ``custom_all_reduce`` survive, prefer ``all_reduce``.
+    """
+    out: List[str] = []
+    lamport = [m for m in methods if m == "lamport_all_reduce"]
+    rest = [m for m in methods if m != "lamport_all_reduce"]
+    if rest:
+        if len(rest) > 1:
+            outplace = [m for m in rest if m.lower().startswith("outplace")]
+            if outplace:
+                out.append(outplace[0])
+            elif "all_reduce" in rest:
+                out.append("all_reduce")
+            else:
+                out.append(rest[0])
+        else:
+            out.append(rest[0])
+    out.extend(lamport)
+    return tuple(out)
+
+
 def _comm_methods(node: ast.ClassDef) -> Tuple[str, ...]:
     names: List[str] = []
     for child in node.body:
         if (
             isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and child.name in _COMM_METHODS
+            and not _is_excluded_method(child.name)
+            and _AR_METHOD.search(child.name)
             and child.name not in names
         ):
             names.append(child.name)
-    return tuple(names)
+    return _select_methods(names)
 
 
 def _is_communicator(node: ast.ClassDef) -> bool:
-    if node.name.startswith("_"):
+    if node.name.startswith("_") or node.name in _SKIP_CLASSES:
         return False
-    if _COMM_NAME.search(node.name) or _QUANT_CLASS.search(node.name):
+    if _comm_methods(node):
         return True
-    return any(
-        isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and child.name in _COMM_METHODS
-        for child in node.body
-    )
+    return bool(_COMM_NAME.search(node.name) or _QUANT_CLASS.search(node.name))
 
 
 def _enum_members(node: ast.ClassDef) -> Sequence[str]:
@@ -726,7 +763,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """Scan the AITER and SGLang trees and write the communicator classes to a CSV file.
 
     Reads source files only: no GPU, no torch, no import of ``sglang``. The file runs by
-    path, ``python3 aiter_comms.py``, or as ``python3 -m sglang.auto_tune.aiter_comms``.
+    path, ``python3 scan_comms.py``, or as ``python3 -m sglang.auto_tune.scan_comms``.
     """
     parser = argparse.ArgumentParser(
         description="List the communicator classes found in the AITER and SGLang source trees as CSV."

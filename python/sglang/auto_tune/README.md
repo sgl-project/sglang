@@ -4,7 +4,7 @@ The tuner times every all-reduce backend it can build, a communicator class from
 
 | Module | What it does |
 | --- | --- |
-| `aiter_comms.py` | Reads the AITER and SGLang source trees and lists the communicator classes, the collective each one offers and the quantization regimes it declares. Source only: no import, no torch, no GPU. Both a standalone script and the library the other modules get their competitor list from. |
+| `scan_comms.py` | Reads the AITER and SGLang source trees and lists the communicator classes, the collective each one offers and the quantization regimes it declares. Source only: no import, no torch, no GPU. Both a standalone script and the library the other modules get their competitor list from. |
 | `all_reduce_tuner.py` | The top-level command. Makes the directory of the sweep, `--output-dir` with the time it started, then runs `round.py` `--n-rounds` times, each with its own seed, and `summary_round.py`. Everything the sweep writes goes inside that one directory. |
 | `round.py` | One round: every backend in every mode, once, each in its own `torchrun`, in a random order. It also owns what the others share: the common options, the layout of the raw results, the `.meta.json` and `notes.jsonl`. |
 | `all_reduce_worker.py` | One `torchrun`, one rank per GPU. Opens one backend, times it at every size, measures its precision and writes one CSV. |
@@ -29,7 +29,7 @@ How they interact:
 
 ```mermaid
 flowchart TD
-    trees[("the AITER and SGLang source trees")] --> scan["aiter_comms.py: which classes exist, which can compete and at which regime"]
+    trees[("the AITER and SGLang source trees")] --> scan["scan_comms.py: which classes exist, which can compete and at which regime"]
     scan --> tuner["all_reduce_tuner.py: --n-rounds rounds, one seed each"]
     tuner --> round["round.py: one round, every backend in every mode, shuffled, one torchrun each"]
     round --> worker["all_reduce_worker.py: one backend, one mode, every size, one rank per GPU"]
@@ -47,7 +47,7 @@ Scan lists the communicator classes in the AITER and SGLang source trees, and sa
 Run it inside the container:
 
 ```bash
-python3 /sgl-workspace/sglang/python/sglang/auto_tune/aiter_comms.py \
+python3 /sgl-workspace/sglang/python/sglang/auto_tune/scan_comms.py \
   --aiter-dir /sgl-workspace/aiter \
   --sglang-dir /sgl-workspace/sglang/python \
   --qr-quant INT4 \
@@ -62,7 +62,7 @@ Options:
 | `--sglang-dir` | Directory that contains the `sglang` package to parse, for example `/sgl-workspace/sglang/python`. Without it SGLang is not parsed. |
 | `--qr-quant` | Regime to ask for, any name: `FP` (default), `FP8`, `INT8`, `INT6`, `INT4`, `INT3`, ... See "Who competes at `--qr-quant`" below. The `regime` column says what each class runs. |
 | `--skip` | Class names to mark as skipped, as a full name or the class name alone.  |
-| `--output` | CSV file to write, or a directory to write `aiter_comms.csv` into; a missing directory is created. Default `aiter_comms.csv` in the current directory. |
+| `--output` | CSV file to write, or a directory to write `scan_comms.csv` into; a missing directory is created. Default `scan_comms.csv` in the current directory. |
 
 A tree is parsed only when its option names it, so the example above, which names both, lists the classes of AITER and SGLang together. Drop `--aiter-dir` and only the SGLang classes are listed; giving neither option is refused, because there is nothing to scan. In each tree the scan reads the same fixed places, `aiter/dist/device_communicators`, `aiter/ops/flydsl/quick_allreduce*.py` and `sglang/srt/distributed/device_communicators`, and ignores the ones that tree does not have. The rest of both trees is kernels.
 
@@ -72,7 +72,7 @@ The script prints the scan (the communicators of each tree with the commit that 
 
 ```mermaid
 flowchart TD
-    args(["python3 aiter_comms.py --qr-quant INT4 ..."]) --> files["_sources: the files of SCAN_DIRS that each named tree has"]
+    args(["python3 scan_comms.py --qr-quant INT4 ..."]) --> files["_sources: the files of SCAN_DIRS that each named tree has"]
     files --> parse["parse every file with ast: no import, no torch, no GPU"]
     parse --> found["one FoundComm per communicator class: qualname, the collective methods it defines, the quantization in its name, the regimes it declares, the environment names its own module reads"]
     found --> commit["tree_commit of each tree, and unscanned_source: do the installed aiter and sglang come from these trees?"]
@@ -92,7 +92,7 @@ flowchart TD
     skipped --> out
     notopened --> out
     leftout --> out
-    out["print the scan and the table, write aiter_comms.csv, warn about any source the scan did not read"]
+    out["print the scan and the table, write scan_comms.csv, warn about any source the scan did not read"]
 ```
 
 
@@ -282,7 +282,7 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
 | `--calibration-time` | Milliseconds the process spends once, before the first size, measuring how fast the spin clock of its GPU ticks, so that `--spin-time` can be given in microseconds. Default 10. |
 | `--warmup` | Untimed calls or replays per size before the timed ones. Default 20. |
 | `--ingraph-calls` | Graph mode: all-reduces captured back to back in one graph. Default 10. |
-| `--qr-quant`, `--skip`, `--aiter-dir`, `--sglang-dir` | The scan options of the scan step. At least one tree is required, and only a named tree competes. The launcher runs the same scan itself, so `aiter_comms.py` does not need to be run first, and `aiter_comms.csv` is not read. The scan decides which backends are timed and at which regime. `--qr-quant` takes any regime name and follows "Who competes at `--qr-quant`" above. A class that declares it but cannot run it in this setup (for example `INT3` above TP2) is skipped, see below. |
+| `--qr-quant`, `--skip`, `--aiter-dir`, `--sglang-dir` | The scan options of the scan step. At least one tree is required, and only a named tree competes. The launcher runs the same scan itself, so `scan_comms.py` does not need to be run first, and `scan_comms.csv` is not read. The scan decides which backends are timed and at which regime. `--qr-quant` takes any regime name and follows "Who competes at `--qr-quant`" above. A class that declares it but cannot run it in this setup (for example `INT3` above TP2) is skipped, see below. |
 | `--ignore-acr-max-size`, `--ignore-scr-max-size` | Time a custom all-reduce past its cap, see "Past the size cap" above. Both default `1`. |
 | `--output-dir` | The directory of this sweep, with the time it started added to the name: `--output-dir /workspace/tune_tp8` writes `/workspace/tune_tp8_20261215T104500`. It must not exist yet. Default `all_reduce_tune` in the current directory. |
 | `--raw-results-dir`, `--stack-dir` | Names inside `--output-dir`, defaults `raw_results` and `raw_results/stacks`. An absolute path is refused, because it would scatter the sweep; say where the sweep goes with `--output-dir`. |
