@@ -2336,7 +2336,6 @@ class AscendAttnBackend(AttentionBackend):
         *,
         block_table,
         tile_size=None,
-        forward_batch: Optional[ForwardBatch] = None,
     ):
         if self.qk_rope_head_dim == 0 and (
             packed_kv.dtype == torch.int8 or is_npu_arch35()
@@ -2366,29 +2365,6 @@ class AscendAttnBackend(AttentionBackend):
                 return_softmax_lse=False,
             )
             return output
-
-        if (
-            forward_batch is not None
-            and forward_batch.forward_mode.is_decode()
-            and self.is_draft_worker
-            and forward_batch.reuse_dsa_topk_indices
-            and self.qk_rope_head_dim == 64
-            and packed_kv.dtype == torch.float8_e4m3fn
-            and is_npu_arch35()
-        ):
-            # Bound CANN reads by the length that produced the shared indices.
-            # Only a seed computed at step zero includes the first draft token.
-            spec_info = forward_batch.spec_info
-            if self.speculative_step_id == 0:
-                seed_lens = (
-                    forward_batch.seq_lens
-                    if spec_info.dsa_topk_indices is not None
-                    else actual_seq_lengths_kv
-                )
-                spec_info.npu_indexshare_seed_lens = seed_lens.to(
-                    device=q_nope.device, dtype=torch.int32
-                )
-            actual_seq_lengths_kv = spec_info.npu_indexshare_seed_lens
 
         assert q_nope.dtype == q_pe.dtype == torch.bfloat16
         query = torch.cat((q_nope, q_pe), dim=-1).contiguous()
@@ -2665,6 +2641,28 @@ class AscendAttnBackend(AttentionBackend):
                 )
             # The pool decides the layout: k_nope is then the packed record.
             if self.token_to_kv_pool.dsa_kv_cache_store_fp8:
+                if (
+                    self.is_draft_worker
+                    and forward_batch.forward_mode.is_decode()
+                    and forward_batch.reuse_dsa_topk_indices
+                    and self.qk_rope_head_dim == 64
+                    and k_nope.dtype == torch.float8_e4m3fn
+                    and is_npu_arch35()
+                ):
+                    # Bound CANN reads by the length that produced the shared indices.
+                    # Only a seed computed at step zero includes the first draft token.
+                    spec_info = forward_batch.spec_info
+                    if self.speculative_step_id == 0:
+                        seed_lens = (
+                            forward_batch.seq_lens
+                            if spec_info.dsa_topk_indices is not None
+                            else actual_seq_lengths_kv
+                        )
+                        spec_info.npu_indexshare_seed_lens = seed_lens.to(
+                            device=q_nope.device, dtype=torch.int32
+                        )
+                    actual_seq_lengths_kv = spec_info.npu_indexshare_seed_lens
+
                 attn_out = self._forward_fp8_sparse(
                     q_nope,
                     q_pe,
@@ -2674,7 +2672,6 @@ class AscendAttnBackend(AttentionBackend):
                     actual_seq_qlen,
                     actual_seq_lengths_kv,
                     block_table=self.forward_metadata.block_tables,
-                    forward_batch=forward_batch,
                 )
             else:
                 attn_out = self._forward_unquantized_sparse(

@@ -169,16 +169,30 @@ class TestForwardFp8Sparse(CustomTestCase):
         if indices is None:
             indices = torch.tensor([[0, 1, -1, -1], [2, 4, 6, 7], [-1] * 4])
         rope_dim = backend.qk_rope_head_dim
-        return backend._forward_fp8_sparse(
-            torch.zeros(3, 1, 512, dtype=torch.bfloat16),
-            torch.zeros(3, 1, rope_dim, dtype=torch.bfloat16),
-            torch.empty(1, 128, 1, 528 + 2 * rope_dim, dtype=backend.kv_cache_dtype),
-            indices.to(torch.int32).unsqueeze(1),
-            SimpleNamespace(scaling=0.1),
-            torch.arange(1, 4),
-            live_lens,
-            block_table=torch.zeros(3, 1, dtype=torch.int32),
+        packed_kv = torch.empty(
+            1, 128, 1, 528 + 2 * rope_dim, dtype=backend.kv_cache_dtype
+        )
+        backend.token_to_kv_pool = SimpleNamespace(
+            dsa_kv_cache_store_fp8=True,
+            get_kv_buffer=lambda layer_id: (packed_kv, None),
+        )
+        backend.dsa_dcp_target = False
+        backend.forward_metadata = _meta(
+            actual_seq_lengths_q=torch.arange(1, 4),
+            actual_seq_lengths_kv=live_lens,
+            block_tables=torch.zeros(3, 1, dtype=torch.int32),
+        )
+        batch.attn_dcp_metadata = None
+        batch.npu_dsa_token_shard_plan = None
+        return backend.forward_sparse(
+            q=torch.zeros(3, 1, 512, dtype=torch.bfloat16),
+            k=None,
+            v=None,
+            layer=SimpleNamespace(layer_id=0, scaling=0.1),
             forward_batch=batch,
+            save_kv_cache=False,
+            q_rope=torch.zeros(3, 1, rope_dim, dtype=torch.bfloat16),
+            topk_indices=indices.to(torch.int32),
         )
 
     @patch.object(ab, "is_npu_arch35", return_value=True)
@@ -203,7 +217,6 @@ class TestForwardFp8Sparse(CustomTestCase):
                     speculative_step_id=step,
                     qk_rope_head_dim=64,
                     kv_cache_dtype=torch.float8_e4m3fn,
-                    token_to_kv_pool=SimpleNamespace(),
                 )
                 live = torch.tensor([3 + step, 9 + step, 0], dtype=torch.int32)
                 # EagerRunner.load_batch returns a shallow copy for each step.
@@ -220,19 +233,17 @@ class TestForwardFp8Sparse(CustomTestCase):
     def test_cann_keeps_live_lengths_outside_fp8_indexshare_draft(self, cann, _arch):
         live = torch.tensor([3, 9, 0], dtype=torch.int32)
         cases = (
-            (True, torch.float8_e4m3fn, False),
-            (True, torch.int8, True),
-            (False, torch.float8_e4m3fn, True),
+            (ForwardMode.DECODE, True, torch.float8_e4m3fn, False),
+            (ForwardMode.DECODE, True, torch.int8, True),
+            (ForwardMode.DECODE, False, torch.float8_e4m3fn, True),
+            (ForwardMode.DRAFT_EXTEND_V2, True, torch.float8_e4m3fn, True),
         )
-        for draft, dtype, share in cases:
-            batch = SimpleNamespace(
-                forward_mode=ForwardMode.DECODE, reuse_dsa_topk_indices=share
-            )
+        for mode, draft, dtype, share in cases:
+            batch = SimpleNamespace(forward_mode=mode, reuse_dsa_topk_indices=share)
             backend = _bare(
                 is_draft_worker=draft,
                 qk_rope_head_dim=64,
                 kv_cache_dtype=dtype,
-                token_to_kv_pool=SimpleNamespace(),
             )
             self._draft_attention(backend, batch, live)
             self.assertIs(cann.call_args.kwargs["actual_seq_lengths_kv"], live)
@@ -429,6 +440,7 @@ class TestForwardSparse(CustomTestCase):
             qk_rope_head_dim=4,
             kv_lora_rank=8,
             kv_cache_dtype=torch.bfloat16,
+            is_draft_worker=False,
             dsa_dcp_target=False,
             dcp_fp8_sparse_attention=MagicMock(),
             speculative_num_draft_tokens=1,
