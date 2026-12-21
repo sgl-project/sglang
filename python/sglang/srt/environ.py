@@ -1580,6 +1580,11 @@ class Envs:
     # Enable only on CANN 9.2.x with an sgl-kernel-npu build that provides
     # flash_attn and flash_attn_metadata. Leave disabled on other CANN versions.
     SGLANG_NPU_USE_CANN_FLASH_ATTN = EnvBool(False)
+    # DeepSeek-V4.1 DSpark commit inject (SWA ring): build the per-request ring
+    # rows and positions with one Triton launch instead of the
+    # arange/broadcast/where/mul/mod/add chain rebuilt every verify step.
+    # Off by default until validated on the target NPU.
+    SGLANG_NPU_DSV41_FUSED_RING_COMMIT_INJECT = EnvBool(False)
 
     # ===================================================================
     # Quantization
