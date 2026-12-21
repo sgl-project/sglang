@@ -48,7 +48,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 # One host-eviction heap per device-eviction walk instead of one rebuild per call.
 _WALK_HEAP = os.environ.get("SGLANG_HICACHE_HOST_EVICT_WALK_HEAP", "0") == "1"
-_WALK_HEAP_VERIFY = os.environ.get("SGLANG_HICACHE_HOST_EVICT_WALK_HEAP_VERIFY", "0") == "1"
+_WALK_HEAP_VERIFY = (
+    os.environ.get("SGLANG_HICACHE_HOST_EVICT_WALK_HEAP_VERIFY", "0") == "1"
+)
 _walk_heap_logged = [False]
 
 
@@ -335,7 +337,9 @@ class FullComponent(TreeComponent):
         self._hw_live = set()
         self._hw_on = True
         if not hasattr(self, "_hw_stats"):
-            self._hw_stats = dict(walks=0, calls=0, victims=0, keys=0, stale=0, bad=0, ties=0)
+            self._hw_stats = dict(
+                walks=0, calls=0, victims=0, keys=0, stale=0, bad=0, ties=0
+            )
         self._hw_stats["walks"] += 1
         if not _walk_heap_logged[0]:
             _walk_heap_logged[0] = True
@@ -353,7 +357,13 @@ class FullComponent(TreeComponent):
         if _WALK_HEAP_VERIFY and st["walks"] % 200 == 0:
             (logger.error if st["bad"] else logger.info)(
                 "HOST_EVICT_WALK_HEAP_VERIFY walks=%d calls=%d victims=%d keys=%d stale=%d bad=%d ties=%d",
-                st["walks"], st["calls"], st["victims"], st["keys"], st["stale"], st["bad"], st["ties"],
+                st["walks"],
+                st["calls"],
+                st["victims"],
+                st["keys"],
+                st["stale"],
+                st["bad"],
+                st["ties"],
             )
 
     def _drive_host_eviction_walk_heap(
@@ -422,8 +432,10 @@ class FullComponent(TreeComponent):
             if st["bad"] <= 5:
                 logger.error(
                     "HOST_EVICT_WALK_HEAP_VERIFY_FAIL victim=%s key=%r expected=%s key=%r",
-                    getattr(x, "id", x), key,
-                    getattr(best[1], "id", None) if best else None, best[0] if best else None,
+                    getattr(x, "id", x),
+                    key,
+                    getattr(best[1], "id", None) if best else None,
+                    best[0] if best else None,
                 )
 
     def peek_host_eviction_candidates(

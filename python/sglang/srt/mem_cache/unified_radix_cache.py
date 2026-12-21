@@ -35,8 +35,6 @@ from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     fold_u64,
     get_shm_exchange,
 )
-from sglang.srt.mem_cache.events import PMICRO, PMICRO_HOST_REMOVED
-from sglang.srt.mem_cache.prefetch_timing import PrefetchTiming, prefetch_timing
 from sglang.srt.mem_cache.allocator.page_interleave import (
     page_interleave_shard_size,
 )
@@ -65,6 +63,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     default_belief_policy,
 )
 from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.events import PMICRO, PMICRO_HOST_REMOVED
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -80,6 +79,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.plan import TREE_BLOCK, TREE_STATE, TREE_TOKEN, TREE_WINDOW
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.prefetch_timing import PrefetchTiming, prefetch_timing
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.cache_action import (
@@ -220,7 +220,15 @@ class PPLaggedDrain:
         self.mark: Optional[list[int]] = None  # last stage: [epoch, *ring min]
         self.agreed: list[int] = []
         self.drain_base: list[int] = []
-        self.stats = dict(drains=0, consumed=0, empty_gets=0, i1_checks=0, i1_skipped=0, marks=0, held=0)
+        self.stats = dict(
+            drains=0,
+            consumed=0,
+            empty_gets=0,
+            i1_checks=0,
+            i1_skipped=0,
+            marks=0,
+            held=0,
+        )
         self.engaged = False
         self.last_log = 0.0
         self.last_mark_t = time.monotonic()
@@ -257,18 +265,28 @@ class PPLaggedDrain:
         want = [id(cc.ack_backup_queue)]
         if self.mode == "all":
             extra = getattr(cc, "extra_host_mem_release_queues", {})
-            want += [id(cc.host_mem_release_queue)] + [id(extra[n]) for n in extra_pool_names]
+            want += [id(cc.host_mem_release_queue)] + [
+                id(extra[n]) for n in extra_pool_names
+            ]
         if want != self.ids or write_back is not self.write_back:
             # Swaps come from replicated actions (reset, attach), so every rank re-binds at the same point.
             if self.ids:
                 self.epoch += 1
-                logger.warning("HICACHE_PP_LAGGED_DRAIN new epoch %d (queues re-bound)", self.epoch)
+                logger.warning(
+                    "HICACHE_PP_LAGGED_DRAIN new epoch %d (queues re-bound)", self.epoch
+                )
             self._reset(cc, extra_pool_names, write_back)
             return
         now = [self.produced(i) for i in range(len(self.qs))]
-        if any(a < b for a, b in zip(now, self.last_produced)) and not self.stats.get("non_monotone"):
+        if any(a < b for a, b in zip(now, self.last_produced)) and not self.stats.get(
+            "non_monotone"
+        ):
             self.stats["non_monotone"] = 1
-            logger.warning("HICACHE_PP_LAGGED_DRAIN produced count went down: %s -> %s", self.last_produced, now)
+            logger.warning(
+                "HICACHE_PP_LAGGED_DRAIN produced count went down: %s -> %s",
+                self.last_produced,
+                now,
+            )
         self.last_produced = now
 
     def request_reset(self) -> None:
@@ -292,12 +310,16 @@ class PPLaggedDrain:
             target = min(self.produced(i), ring)
             n = max(0, target - total)
             # I2: PP0 never drains past what every other stage had produced.
-            assert total + n <= max(ring, total), "HICACHE_PP_LAGGED_DRAIN I2: PP0 ahead of the ring"
+            assert total + n <= max(ring, total), (
+                "HICACHE_PP_LAGGED_DRAIN I2: PP0 ahead of the ring"
+            )
             held += self.produced(i) - total - n
             sizes[pos] = n
         self.stats["held"] = held
         consumed, digest = self.prev
-        slots = [_PP_LAG_INF] * len(self.qs) + list(consumed) + list(digest) + [self.epoch]
+        slots = (
+            [_PP_LAG_INF] * len(self.qs) + list(consumed) + list(digest) + [self.epoch]
+        )
         return tuple(sizes), slots
 
     def placeholder(self) -> list[int]:
@@ -315,14 +337,26 @@ class PPLaggedDrain:
         self.agreed = [int(sizes[p]) for p in self.positions]
         if self.pp_rank == 0:
             return
-        ring, consumed, digest, epoch = slots[:k], slots[k : 2 * k], slots[2 * k : 3 * k], slots[3 * k]
+        ring, consumed, digest, epoch = (
+            slots[:k],
+            slots[k : 2 * k],
+            slots[2 * k : 3 * k],
+            slots[3 * k],
+        )
         if epoch == self.epoch:
             self.stats["i1_checks"] += 1
             mine = self.prev
             if list(consumed) != mine[0] or list(digest) != mine[1]:
                 raise RuntimeError(
                     "HICACHE_PP_LAGGED_DRAIN I1: stage %d drained %s digest %s, PP0 %s digest %s (queues %s)"
-                    % (self.pp_rank, mine[0], mine[1], list(consumed), list(digest), self.names)
+                    % (
+                        self.pp_rank,
+                        mine[0],
+                        mine[1],
+                        list(consumed),
+                        list(digest),
+                        self.names,
+                    )
                 )
         else:
             self.stats["i1_skipped"] += 1
@@ -341,13 +375,20 @@ class PPLaggedDrain:
     def empty_get(self, i: int) -> None:
         self.stats["empty_gets"] += 1
         if self.stats["empty_gets"] == 1:
-            logger.warning("HICACHE_PP_LAGGED_DRAIN I3: %s was empty at its lagged count", self.names[i])
+            logger.warning(
+                "HICACHE_PP_LAGGED_DRAIN I3: %s was empty at its lagged count",
+                self.names[i],
+            )
 
     def after_drain(self) -> None:
         for i in range(len(self.qs)):
             # The drain takes at most the agreed n; a write-back wait inside it may take fewer.
-            assert self.consumed_n[i] - self.drain_base[i] <= self.agreed[i], "HICACHE_PP_LAGGED_DRAIN over-drain"
-        self.stats["consumed"] += sum(c - b for c, b in zip(self.consumed_n, self.drain_base))
+            assert self.consumed_n[i] - self.drain_base[i] <= self.agreed[i], (
+                "HICACHE_PP_LAGGED_DRAIN over-drain"
+            )
+        self.stats["consumed"] += sum(
+            c - b for c, b in zip(self.consumed_n, self.drain_base)
+        )
         self.prev = (list(self.consumed_n), list(self.digest))
         self.stats["drains"] += 1
         now = time.monotonic()
@@ -356,26 +397,56 @@ class PPLaggedDrain:
             self.last_log = now
             logger.info(
                 "HICACHE_PP_LAGGED_DRAIN_ENGAGED %s",
-                json.dumps(dict(pp_rank=self.pp_rank, pp_size=self.pp_size, mode=self.mode, queues=self.names, epoch=self.epoch)),
+                json.dumps(
+                    dict(
+                        pp_rank=self.pp_rank,
+                        pp_size=self.pp_size,
+                        mode=self.mode,
+                        queues=self.names,
+                        epoch=self.epoch,
+                    )
+                ),
             )
         elif now - self.last_log >= 60.0:
             self.last_log = now
-            stats = dict(self.stats, pp_rank=self.pp_rank, epoch=self.epoch, consumed_total=self.consumed_n,
-                         pending=[q.qsize() for q in self.qs], since_mark_s=round(now - self.last_mark_t, 1))
+            stats = dict(
+                self.stats,
+                pp_rank=self.pp_rank,
+                epoch=self.epoch,
+                consumed_total=self.consumed_n,
+                pending=[q.qsize() for q in self.qs],
+                since_mark_s=round(now - self.last_mark_t, 1),
+            )
             logger.info("HICACHE_PP_LAGGED_DRAIN_STATS %s", json.dumps(stats))
-            if self.pp_rank == 0 and stats["since_mark_s"] > 30.0 and self.stats["held"] > 0:
-                logger.warning("HICACHE_PP_LAGGED_DRAIN no ring mark for %.0f s, %d items held", now - self.last_mark_t, self.stats["held"])
+            if (
+                self.pp_rank == 0
+                and stats["since_mark_s"] > 30.0
+                and self.stats["held"] > 0
+            ):
+                logger.warning(
+                    "HICACHE_PP_LAGGED_DRAIN no ring mark for %.0f s, %d items held",
+                    now - self.last_mark_t,
+                    self.stats["held"],
+                )
 
     def note_mark(self, mark: list) -> None:
         """PP0: the ring min the last stage returned with its release consensus."""
         if not mark or mark[0] != self.epoch or len(mark) != len(self.qs) + 1:
             return
         ring = [int(x) for x in mark[1:]]
-        self.m_latest = ring if self.m_latest is None else [max(a, b) for a, b in zip(self.m_latest, ring)]
+        self.m_latest = (
+            ring
+            if self.m_latest is None
+            else [max(a, b) for a, b in zip(self.m_latest, ring)]
+        )
         self.stats["marks"] += 1
         self.last_mark_t = time.monotonic()
         if self.stats["marks"] == 1:
-            logger.info("HICACHE_PP_LAGGED_DRAIN_FIRST_MARK %s", json.dumps(dict(pp_rank=self.pp_rank, epoch=self.epoch, ring_min=ring)))
+            logger.info(
+                "HICACHE_PP_LAGGED_DRAIN_FIRST_MARK %s",
+                json.dumps(dict(pp_rank=self.pp_rank, epoch=self.epoch, ring_min=ring)),
+            )
+
 
 # PP0's prefetch stop verdict under the timeout policy (MAX-reduced: a miss is final).
 _STOP_WAIT, _STOP_DEADLINE, _STOP_LOCAL_MISS = 0, 1, 2
@@ -691,7 +762,9 @@ class UnifiedRadixCache(BasePrefixCache):
             work.wait()
         self.work_list.clear()
 
-    def _all_reduce(self, data: torch.Tensor, tp_reduce_op: torch.distributed.ReduceOp, fold=None):
+    def _all_reduce(
+        self, data: torch.Tensor, tp_reduce_op: torch.distributed.ReduceOp, fold=None
+    ):
         """
         Synchronize data across all TP and PP ranks.
 
@@ -2822,7 +2895,15 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @staticmethod
     def _lever_band(tokens: int) -> str:
-        return "lt2k" if tokens < 2048 else "2k-4k" if tokens < 4096 else "4k-8k" if tokens < 8192 else "ge8k"
+        return (
+            "lt2k"
+            if tokens < 2048
+            else "2k-4k"
+            if tokens < 4096
+            else "4k-8k"
+            if tokens < 8192
+            else "ge8k"
+        )
 
     def _log_lever_stats(self) -> None:
         o = self._prefetch_outcome_stats
@@ -2836,7 +2917,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self.prefetch_threshold,
             self.storage_existence_cache.expiry_stats(),
             self._lever_bands,
-            o["attempts"], o["issued"], o["declined_too_short"], o["declined_rate_limited"],
+            o["attempts"],
+            o["issued"],
+            o["declined_too_short"],
+            o["declined_rate_limited"],
             self._lever_query_rate_limited,
         )
 
@@ -2981,7 +3065,9 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         self._lever_bands[self._lever_band(prefetch_length)][0] += 1
         if self._prefetch_timing is not None:
-            self._prefetch_timing.record("issue_len", req_id, query_tokens=prefetch_length)
+            self._prefetch_timing.record(
+                "issue_len", req_id, query_tokens=prefetch_length
+            )
 
         # Buffer mode holds no tree state during the fetch: buffers are
         # operation-owned, so the anchor needs no pin.
@@ -3150,10 +3236,13 @@ class UnifiedRadixCache(BasePrefixCache):
             if self.pp_rank + 1 < self.pp_size:
                 self.pp_verdicts_out.append(int(verdict.item()))
         if self._prefetch_timing is not None:
-            self._prefetch_timing.record("verdict_exchange", None,
-                                         dur_s=time.monotonic() - started,
-                                         relay=self.prefetch_verdict_relay,
-                                         verdict=int(verdict.item()))
+            self._prefetch_timing.record(
+                "verdict_exchange",
+                None,
+                dur_s=time.monotonic() - started,
+                relay=self.prefetch_verdict_relay,
+                verdict=int(verdict.item()),
+            )
 
     @rank_consensus(same_results=True)
     def _prefetch_stop_verdict(self, operation: PrefetchOperation) -> int:
@@ -3264,16 +3353,23 @@ class UnifiedRadixCache(BasePrefixCache):
         if not operation.is_terminated():
             started = time.monotonic()
             local_miss = False
-            if self.prefetch_pp0_miss_shortcut and self.prefetch_stop_policy == "timeout":
+            if (
+                self.prefetch_pp0_miss_shortcut
+                and self.prefetch_stop_policy == "timeout"
+            ):
                 verdict = self._prefetch_stop_verdict(operation)
                 terminate = verdict != _STOP_WAIT
                 local_miss = verdict == _STOP_LOCAL_MISS
             else:
                 terminate = self._can_terminate_prefetch(operation)
             if self._prefetch_timing is not None:
-                self._prefetch_timing.record("check", request.rid,
-                                             dur_s=time.monotonic() - started,
-                                             terminate=terminate, local_miss=local_miss)
+                self._prefetch_timing.record(
+                    "check",
+                    request.rid,
+                    dur_s=time.monotonic() - started,
+                    terminate=terminate,
+                    local_miss=local_miss,
+                )
             if not terminate:
                 self._start_storage_prefetch_wait(operation)
                 return False
@@ -4089,10 +4185,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 hit_tokens = operation.storage_hit_count
                 info = self.ongoing_prefetch.get(request)
                 if self._prefetch_timing is not None:
-                    self._prefetch_timing.record("hit_drain", request.rid,
-                                                 agreed_tokens=hit_tokens,
-                                                 retired=info is None,
-                                                 local_miss=operation.local_miss_terminated)
+                    self._prefetch_timing.record(
+                        "hit_drain",
+                        request.rid,
+                        agreed_tokens=hit_tokens,
+                        retired=info is None,
+                        local_miss=operation.local_miss_terminated,
+                    )
                 if info is None:
                     if hit_tokens > 0:
                         self.discard_storage_prefetch_accounting(request)
@@ -4423,7 +4522,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
         lag = self._pp_lag
         lag_slots: list[int] = []
-        if lag is not None and self.enable_storage and cc is not None and cc.ack_backup_queue is not None:
+        if (
+            lag is not None
+            and self.enable_storage
+            and cc is not None
+            and cc.ack_backup_queue is not None
+        ):
             lag.begin(cc, extra_pool_names, self._storage_write_back)
             if self.pp_rank == 0:
                 storage_queue_sizes, lag_slots = lag.pp0_counts(storage_queue_sizes)
@@ -4487,7 +4591,9 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_pool_names,
         )
 
-    def _piggyback_ready_counts(self, ready_counts: torch.Tensor, fold=None) -> torch.Tensor:
+    def _piggyback_ready_counts(
+        self, ready_counts: torch.Tensor, fold=None
+    ) -> torch.Tensor:
         """Same values as _all_reduce: PP0 reduces over its attention TP/CP ranks
         and every later stage adopts PP0's result, here taken from the request
         relay received earlier in the same loop iteration."""
@@ -4550,7 +4656,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self._async_wb_ack = True
             self.cache_controller.async_wb_ack = True
             self.cache_controller.deferred_wb_acks = []
-            logger.info("HiCache write_back eviction: async ack on (SGLANG_HICACHE_ASYNC_WB_ACK)")
+            logger.info(
+                "HiCache write_back eviction: async ack on (SGLANG_HICACHE_ASYNC_WB_ACK)"
+            )
         logger.info(
             "HiCache write_back eviction: relaxed D2H fence on "
             "(SGLANG_ENABLE_HICACHE_WB_EVICT_RELAXED_FENCE)"

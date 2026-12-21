@@ -8,7 +8,6 @@ import torch
 
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.environ import envs
-from sglang.srt.model_executor.runner.replay_prep_warmup import warm_replay_prep
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
@@ -37,6 +36,7 @@ from sglang.srt.model_executor.runner import (
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
     maybe_flashinfer_autotune_speculative_draft,
 )
+from sglang.srt.model_executor.runner.replay_prep_warmup import warm_replay_prep
 from sglang.srt.model_executor.runner_backend.utils import resolve_decode_backend
 from sglang.srt.model_executor.runner_backend_utils import (
     CUDA_GRAPH_CAPTURE_FAILED_MSG,
@@ -617,7 +617,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 "draft extend",
                 bs,
                 lambda: self.draft_extend_attn_backend.init_forward_metadata_out_graph(
-                    self._replay_fb_view(forward_batch, bs=bs, raw_bs=bs, num_tokens=num_tokens)
+                    self._replay_fb_view(
+                        forward_batch, bs=bs, raw_bs=bs, num_tokens=num_tokens
+                    )
                 ),
             ):
                 self._warmed_replay_bs.add(bs)

@@ -162,10 +162,17 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             and cu_seqlens_q is not None
             and topk_indices_offset_override is None
             and self.topk_backend.hcb_port_handles(
-                logits, topk, self.topk_transform_method, ks, batch_idx_list, self.force_unfused_topk
+                logits,
+                topk,
+                self.topk_transform_method,
+                ks,
+                batch_idx_list,
+                self.force_unfused_topk,
             )
         ):
-            seq_lens_topk = ke_offset if ke_offset is not None else self.get_seqlens_expanded()
+            seq_lens_topk = (
+                ke_offset if ke_offset is not None else self.get_seqlens_expanded()
+            )
 
             def _skipped(dst):
                 return self.topk_backend.topk_transform(
@@ -186,7 +193,13 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             if mode == "1":
                 return _skipped(out)
             ref = self._topk_transform_compute(
-                logits, topk, ks, cu_seqlens_q, ke_offset, batch_idx_list, topk_indices_offset_override
+                logits,
+                topk,
+                ks,
+                cu_seqlens_q,
+                ke_offset,
+                batch_idx_list,
+                topk_indices_offset_override,
             )
             got = _skipped(None)
             ok = torch.equal(ref, got)
@@ -200,7 +213,13 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
                 )
             return ref
         return self._topk_transform_compute(
-            logits, topk, ks, cu_seqlens_q, ke_offset, batch_idx_list, topk_indices_offset_override
+            logits,
+            topk,
+            ks,
+            cu_seqlens_q,
+            ke_offset,
+            batch_idx_list,
+            topk_indices_offset_override,
         )
 
     def _topk_transform_compute(

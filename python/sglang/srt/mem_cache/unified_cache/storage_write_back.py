@@ -121,7 +121,9 @@ class _CleanerLimits(msgspec.Struct, frozen=True):
 
         return cls(
             host_tokens=host_tokens,
-            start_tokens=tokens(envs.SGLANG_HICACHE_STORAGE_WRITE_BACK_DIRTY_START_FRACTION),
+            start_tokens=tokens(
+                envs.SGLANG_HICACHE_STORAGE_WRITE_BACK_DIRTY_START_FRACTION
+            ),
             floor_tokens=host_tokens
             - tokens(envs.SGLANG_HICACHE_STORAGE_WRITE_BACK_MIN_CLEAN_FRACTION),
             budget_tokens=tokens(
@@ -395,8 +397,7 @@ class StorageWriteBack:
         oks = None
         if self._cleaner is not None:
             oks = [
-                op.id not in self._inflight
-                or self._write_ok(op, self._inflight[op.id])
+                op.id not in self._inflight or self._write_ok(op, self._inflight[op.id])
                 for op in operations
             ]
             if synced:
@@ -629,7 +630,9 @@ class StorageWriteBack:
             self._inflight_tokens += tokens
             self._writes[operation_id] = _Write(node_id, span.path_start, now)
             issued += tokens
-        stats["demand_issued_tokens" if shortfall else "cleaner_issued_tokens"] += issued
+        stats["demand_issued_tokens" if shortfall else "cleaner_issued_tokens"] += (
+            issued
+        )
         return issued
 
     def _evict_host_cleaner(self, num_tokens: int, evicted: int) -> int:
@@ -800,7 +803,9 @@ class StorageWriteBack:
             "failed_write_pages": stats["failed_write_tokens"] // page_size,
             "dirty_reclaimed_pages": dirty_reclaimed // page_size,
             "acks": acks,
-            "ack_latency_mean_s": round(stats["ack_latency_s"] / acks, 4) if acks else 0,
+            "ack_latency_mean_s": round(stats["ack_latency_s"] / acks, 4)
+            if acks
+            else 0,
             "ack_latency_max_s": round(stats["ack_latency_max_s"], 4),
             "floor_breaches": stats["floor_breaches"],
             "time_below_floor_s": round(below_floor_s, 3),
@@ -888,9 +893,7 @@ class StorageWriteBack:
                 - unwritten
                 + counts["read_dropped_tokens"]
             )
-            final["identity"] = (
-                "exact" if lhs == rhs else f"off_by_{lhs - rhs}_tokens"
-            )
+            final["identity"] = "exact" if lhs == rhs else f"off_by_{lhs - rhs}_tokens"
         logger.info(
             "HiCache L3 write-back final stats: %s",
             " ".join(f"{key}={value}" for key, value in final.items()),

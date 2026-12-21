@@ -96,11 +96,33 @@ def refuse_d576(what: str) -> None:
 
 # Proof-only (SGLANG_DSA_D576_CHECK=N): the first N eager writer / attention calls are checked on live data and logged
 # (DSA_D576_CHECK write / read lines); host syncs, never inside CUDA graph capture.
-_check_left = {"write": int(os.environ.get("SGLANG_DSA_D576_CHECK", "0")), "read": int(os.environ.get("SGLANG_DSA_D576_CHECK", "0"))}
-_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+_check_left = {
+    "write": int(os.environ.get("SGLANG_DSA_D576_CHECK", "0")),
+    "read": int(os.environ.get("SGLANG_DSA_D576_CHECK", "0")),
+}
+_E2M1 = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
 
 
-def picks_to_slots(picks, req_pool_indices, req_to_token, rows_per_req: int, row_len) -> torch.Tensor:
+def picks_to_slots(
+    picks, req_pool_indices, req_to_token, rows_per_req: int, row_len
+) -> torch.Tensor:
     """Request-local top-k picks [R, K] -> pool slots [R, K] (int32, -1 = hole), the dedup gather's valid_pick rule:
     a pick maps only if 0 <= v < its row's KV length and < req_to_token width; rows past the batch map to -1.
     row_len: int32 [R] per row, or [num_reqs] per request (expanded by rows_per_req)."""
@@ -111,10 +133,23 @@ def picks_to_slots(picks, req_pool_indices, req_to_token, rows_per_req: int, row
     row_ids = torch.arange(rows, device=picks.device)
     req_of_row = torch.div(row_ids, rows_per_req, rounding_mode="floor")
     has_req = req_of_row < nreq
-    req = req_pool_indices[req_of_row.clamp(max=max(nreq - 1, 0))].long() if nreq else torch.zeros_like(row_ids)
-    lens = row_len if row_len.shape[0] == rows else row_len[req_of_row.clamp(max=max(row_len.shape[0] - 1, 0))]
+    req = (
+        req_pool_indices[req_of_row.clamp(max=max(nreq - 1, 0))].long()
+        if nreq
+        else torch.zeros_like(row_ids)
+    )
+    lens = (
+        row_len
+        if row_len.shape[0] == rows
+        else row_len[req_of_row.clamp(max=max(row_len.shape[0] - 1, 0))]
+    )
     p = picks.long()
-    valid = (p >= 0) & (p < lens[:, None].long()) & (p < req_to_token.shape[1]) & has_req[:, None]
+    valid = (
+        (p >= 0)
+        & (p < lens[:, None].long())
+        & (p < req_to_token.shape[1])
+        & has_req[:, None]
+    )
     slot = req_to_token[req[:, None], torch.where(valid, p, 0)]
     return torch.where(valid, slot, -1).to(torch.int32)
 
@@ -124,8 +159,22 @@ import triton.language as tl
 
 
 @triton.jit
-def _picks_to_slots_kernel(picks_ptr, picks_stride, out_ptr, out_stride, rpi_ptr, nreq, r2t_ptr, r2t_stride, width,
-                           len_ptr, len_per_row: tl.constexpr, rows_per_req, K, BLOCK: tl.constexpr):
+def _picks_to_slots_kernel(
+    picks_ptr,
+    picks_stride,
+    out_ptr,
+    out_stride,
+    rpi_ptr,
+    nreq,
+    r2t_ptr,
+    r2t_stride,
+    width,
+    len_ptr,
+    len_per_row: tl.constexpr,
+    rows_per_req,
+    K,
+    BLOCK: tl.constexpr,
+):
     row = tl.program_id(0)
     q = row // rows_per_req
     has_req = q < nreq
@@ -138,13 +187,23 @@ def _picks_to_slots_kernel(picks_ptr, picks_stride, out_ptr, out_stride, rpi_ptr
     for k0 in range(0, K, BLOCK):
         offs = k0 + tl.arange(0, BLOCK)
         m = offs < K
-        p = tl.load(picks_ptr + row * picks_stride + offs, mask=m, other=-1).to(tl.int64)
+        p = tl.load(picks_ptr + row * picks_stride + offs, mask=m, other=-1).to(
+            tl.int64
+        )
         valid = m & has_req & (p >= 0) & (p < L) & (p < width)
-        slot = tl.load(r2t_ptr + req * r2t_stride + tl.where(valid, p, 0), mask=valid, other=-1)
-        tl.store(out_ptr + row * out_stride + offs, tl.where(valid, slot, -1).to(tl.int32), mask=m)
+        slot = tl.load(
+            r2t_ptr + req * r2t_stride + tl.where(valid, p, 0), mask=valid, other=-1
+        )
+        tl.store(
+            out_ptr + row * out_stride + offs,
+            tl.where(valid, slot, -1).to(tl.int32),
+            mask=m,
+        )
 
 
-def picks_to_slots_fused(picks, req_pool_indices, req_to_token, rows_per_req: int, row_len) -> torch.Tensor:
+def picks_to_slots_fused(
+    picks, req_pool_indices, req_to_token, rows_per_req: int, row_len
+) -> torch.Tensor:
     """One-launch picks_to_slots (same rule); row_len per row or per request."""
     rows, k = picks.shape
     out = torch.empty((rows, k), dtype=torch.int32, device=picks.device)
@@ -154,8 +213,20 @@ def picks_to_slots_fused(picks, req_pool_indices, req_to_token, rows_per_req: in
     if nreq == 0:
         return out.fill_(-1)
     _picks_to_slots_kernel[(rows,)](
-        picks, picks.stride(0), out, out.stride(0), req_pool_indices, nreq, req_to_token, req_to_token.stride(0),
-        req_to_token.shape[1], row_len, row_len.shape[0] == rows, rows_per_req, k, BLOCK=1024,
+        picks,
+        picks.stride(0),
+        out,
+        out.stride(0),
+        req_pool_indices,
+        nreq,
+        req_to_token,
+        req_to_token.stride(0),
+        req_to_token.shape[1],
+        row_len,
+        row_len.shape[0] == rows,
+        rows_per_req,
+        k,
+        BLOCK=1024,
     )
     return out
 
@@ -166,7 +237,11 @@ _xfer_left = [int(os.environ.get("SGLANG_DSA_D576_XFER_CHECK", "0"))]
 def page_hash(pages_u8: torch.Tensor) -> list:
     """[n, page_bytes] uint8 (page_bytes % 8 == 0) -> n position-weighted int64 word sums (same on P staging and D pool)."""
     w = pages_u8.contiguous().view(torch.int64)
-    return (w * torch.arange(1, w.shape[1] + 1, device=w.device, dtype=torch.int64)).sum(1).tolist()
+    return (
+        (w * torch.arange(1, w.shape[1] + 1, device=w.device, dtype=torch.int64))
+        .sum(1)
+        .tolist()
+    )
 
 
 def record_stats(rec: torch.Tensor) -> str:
@@ -177,8 +252,10 @@ def record_stats(rec: torch.Tensor) -> str:
     nr, rr = dq[:, :512].pow(2).mean(1).sqrt(), dq[:, 512:].pow(2).mean(1).sqrt()
     q = torch.tensor([0.5, 0.99], device=rec.device)
     n50, n99 = torch.quantile(nr, q).tolist()
-    return (f"tokens={rec.shape[0]} nope_rms_p50={n50:.4g} nope_rms_p99={n99:.4g} rope_rms_p50={rr.median().item():.4g} "
-            f"zero_rows={(rec == 0).all(1).float().mean().item():.4f}")
+    return (
+        f"tokens={rec.shape[0]} nope_rms_p50={n50:.4g} nope_rms_p99={n99:.4g} rope_rms_p50={rr.median().item():.4g} "
+        f"zero_rows={(rec == 0).all(1).float().mean().item():.4f}"
+    )
 
 
 def check_transferred(pool, req_to_token_pool, req, room) -> None:
@@ -195,8 +272,14 @@ def check_transferred(pool, req_to_token_pool, req, room) -> None:
         rows, _ = pool.get_nvfp4_mla_buffers(layer_id)
         rows = rows.view(rows.shape[0], -1)
         ph = page_hash(rows.view(-1, page * rows.shape[1])[pages])
-        logger.info("DSA_D576_XFER D room=%s layer=%d prefix=%d %s pages=%s", room, layer_id, n,
-                    record_stats(rows[slots]), ",".join(f"{p}:{h}" for p, h in zip(pages.tolist(), ph)))
+        logger.info(
+            "DSA_D576_XFER D room=%s layer=%d prefix=%d %s pages=%s",
+            room,
+            layer_id,
+            n,
+            record_stats(rows[slots]),
+            ",".join(f"{p}:{h}" for p, h in zip(pages.tolist(), ph)),
+        )
 
 
 def check_active(side: str) -> bool:
@@ -209,16 +292,26 @@ def _dequant_records(rec: torch.Tensor) -> torch.Tensor:
     lut = torch.tensor(_E2M1, device=rec.device)
     codes = torch.stack([rec[:, :256] & 15, rec[:, :256] >> 4], -1).view(n, 512).long()
     b = torch.arange(32, device=rec.device)
-    sc = rec[:, 320 + 8 * (b % 4) + b // 4].contiguous().view(torch.float8_e4m3fn).float()
+    sc = (
+        rec[:, 320 + 8 * (b % 4) + b // 4]
+        .contiguous()
+        .view(torch.float8_e4m3fn)
+        .float()
+    )
     nope = (lut[codes].view(n, 32, 16) * sc[..., None]).view(n, 512)
-    return torch.cat([nope, rec[:, 256:320].contiguous().view(torch.float8_e4m3fn).float()], 1)
+    return torch.cat(
+        [nope, rec[:, 256:320].contiguous().view(torch.float8_e4m3fn).float()], 1
+    )
 
 
 def _q(x: torch.Tensor, qs=(0.01, 0.5, 0.99)) -> str:
     x = x.flatten().float()
     if x.numel() > 1_000_000:
         x = x[torch.randperm(x.numel(), device=x.device)[:1_000_000]]
-    return "/".join(f"{v:.3g}" for v in torch.quantile(x, torch.tensor(qs, device=x.device)).tolist())
+    return "/".join(
+        f"{v:.3g}"
+        for v in torch.quantile(x, torch.tensor(qs, device=x.device)).tolist()
+    )
 
 
 def check_write(kv_rows, loc, k_nope, k_pe_rot, layer_id, mode) -> None:
@@ -226,20 +319,36 @@ def check_write(kv_rows, loc, k_nope, k_pe_rot, layer_id, mode) -> None:
     _check_left["write"] -= 1
     rows = kv_rows.view(kv_rows.shape[0], -1)
     keep = loc != 0
-    loc, kn, kp = loc[keep], k_nope.reshape(k_nope.shape[0], -1)[keep, :512].float(), k_pe_rot[keep].float()
+    loc, kn, kp = (
+        loc[keep],
+        k_nope.reshape(k_nope.shape[0], -1)[keep, :512].float(),
+        k_pe_rot[keep].float(),
+    )
     if loc.numel() == 0:
         return
     rec = rows[loc.long()]
     dq = _dequant_records(rec)
     b = torch.arange(32, device=rec.device)
-    sc = rec[:, 320 + 8 * (b % 4) + b // 4].contiguous().view(torch.float8_e4m3fn).float()
+    sc = (
+        rec[:, 320 + 8 * (b % 4) + b // 4]
+        .contiguous()
+        .view(torch.float8_e4m3fn)
+        .float()
+    )
     amax = kn.view(-1, 32, 16).abs().amax(-1)
     rel = lambda a, r: ((a - r).norm() / r.norm().clamp(min=1e-30)).item()
     logger.info(
         "DSA_D576_CHECK write layer=%s mode=%s tokens=%d nope_rel=%.4f rope_rel=%.4f scale_zero_frac=%.4f "
         "scale_subnormal_frac=%.4f block_amax_p1/p50/p99=%s kpe_abs_p1/p50/p99=%s",
-        layer_id, mode, loc.numel(), rel(dq[:, :512], kn), rel(dq[:, 512:], kp), (sc == 0).float().mean().item(),
-        ((sc > 0) & (sc < 2.0 ** -6)).float().mean().item(), _q(amax), _q(kp.abs()),
+        layer_id,
+        mode,
+        loc.numel(),
+        rel(dq[:, :512], kn),
+        rel(dq[:, 512:], kp),
+        (sc == 0).float().mean().item(),
+        ((sc > 0) & (sc < 2.0**-6)).float().mean().item(),
+        _q(amax),
+        _q(kp.abs()),
     )
 
 
@@ -254,20 +363,37 @@ def stash_q(q_nope, q_pe, positions, cos_sin_cache) -> None:
 def _q_from_bf16(r):
     """BF16 q of the first r rows: [q_nope_out | GPT-J RoPE(q_pe)] in FP32, independent of the writer's FP8 q_out."""
     q_nope, q_pe, pos, cs = _qref.pop("q")
-    c, s = cs[pos[:r].long(), :32].float()[:, None], cs[pos[:r].long(), 32:].float()[:, None]
+    c, s = (
+        cs[pos[:r].long(), :32].float()[:, None],
+        cs[pos[:r].long(), 32:].float()[:, None],
+    )
     x0, x1 = q_pe[:r, :, 0::2].float(), q_pe[:r, :, 1::2].float()
     rot = torch.stack([x0 * c - x1 * s, x0 * s + x1 * c], -1).flatten(-2)
     return torch.cat([q_nope[:r].float(), rot], -1)
 
 
-def check_read(q_all, records, page_table, lengths, softmax_scale, out, layer_id, mode, max_rows: int = 16) -> None:
+def check_read(
+    q_all,
+    records,
+    page_table,
+    lengths,
+    softmax_scale,
+    out,
+    layer_id,
+    mode,
+    max_rows: int = 16,
+) -> None:
     """PrimTS output vs a torch gather + dequant reference on the live call-site inputs (q = the FP8 q PrimTS got, and,
     when the writer stashed it, the BF16 q before RoPE / quantization)."""
     _check_left["read"] -= 1
     r = min(q_all.shape[0], max_rows)
     idx = page_table[:r].long()
-    live = (idx >= 0) & (torch.arange(idx.shape[1], device=idx.device)[None] < lengths[:r, None].long())
-    k = _dequant_records(records.view(-1, FP8ROPE_RECORD_BYTES)[idx.clamp(min=0).flatten()]).view(r, idx.shape[1], 576)
+    live = (idx >= 0) & (
+        torch.arange(idx.shape[1], device=idx.device)[None] < lengths[:r, None].long()
+    )
+    k = _dequant_records(
+        records.view(-1, FP8ROPE_RECORD_BYTES)[idx.clamp(min=0).flatten()]
+    ).view(r, idx.shape[1], 576)
     s = torch.einsum("rhd,rkd->rhk", q_all[:r].float(), k) * float(softmax_scale)
     s = s.masked_fill(~live[:, None, :], float("-inf"))
     ref = torch.einsum("rhk,rkd->rhd", torch.nan_to_num(s.softmax(-1)), k[..., :512])
@@ -275,17 +401,37 @@ def check_read(q_all, records, page_table, lengths, softmax_scale, out, layer_id
     cos = torch.nn.functional.cosine_similarity(o.flatten(2), ref.flatten(2), dim=-1)
     if "q" in _qref:
         qb = _q_from_bf16(r)
-        sb = (torch.einsum("rhd,rkd->rhk", qb[:, : q_all.shape[1]], k) * float(softmax_scale)).masked_fill(~live[:, None, :], float("-inf"))
-        refb = torch.einsum("rhk,rkd->rhd", torch.nan_to_num(sb.softmax(-1)), k[..., :512])
-        cb = torch.nn.functional.cosine_similarity(o.flatten(2), refb.flatten(2), dim=-1)
-        logger.info("DSA_D576_CHECK readq layer=%s mode=%s rows=%d rel_vs_bf16q=%.4f cos_min_vs_bf16q=%.4f q8_vs_bf16q_rel=%.4f",
-                    layer_id, mode, r, ((o - refb).norm() / refb.norm().clamp(min=1e-30)).item(), cb.min().item(),
-                    ((q_all[:r].float() - qb[:, : q_all.shape[1]]).norm() / qb.norm()).item())
+        sb = (
+            torch.einsum("rhd,rkd->rhk", qb[:, : q_all.shape[1]], k)
+            * float(softmax_scale)
+        ).masked_fill(~live[:, None, :], float("-inf"))
+        refb = torch.einsum(
+            "rhk,rkd->rhd", torch.nan_to_num(sb.softmax(-1)), k[..., :512]
+        )
+        cb = torch.nn.functional.cosine_similarity(
+            o.flatten(2), refb.flatten(2), dim=-1
+        )
+        logger.info(
+            "DSA_D576_CHECK readq layer=%s mode=%s rows=%d rel_vs_bf16q=%.4f cos_min_vs_bf16q=%.4f q8_vs_bf16q_rel=%.4f",
+            layer_id,
+            mode,
+            r,
+            ((o - refb).norm() / refb.norm().clamp(min=1e-30)).item(),
+            cb.min().item(),
+            ((q_all[:r].float() - qb[:, : q_all.shape[1]]).norm() / qb.norm()).item(),
+        )
     logger.info(
         "DSA_D576_CHECK read layer=%s mode=%s rows=%d live_per_row_min/max=%d/%d rel=%.4f cos_min=%.4f "
         "out_abs_max=%.3g ref_abs_max=%.3g",
-        layer_id, mode, r, int(live.sum(1).min()), int(live.sum(1).max()),
-        ((o - ref).norm() / ref.norm().clamp(min=1e-30)).item(), cos.min().item(), o.abs().max().item(), ref.abs().max().item(),
+        layer_id,
+        mode,
+        r,
+        int(live.sum(1).min()),
+        int(live.sum(1).max()),
+        ((o - ref).norm() / ref.norm().clamp(min=1e-30)).item(),
+        cos.min().item(),
+        o.abs().max().item(),
+        ref.abs().max().item(),
     )
 
 
@@ -346,7 +492,12 @@ def primts_plan(device, rows: int, heads: int, topk: int, qk_rope_head_dim: int)
 
 def unsupported_modes(kv_cache_dtype_str: str) -> list[str]:
     """Modes the TRT-row decode pool does not handle; empty when the setup is supported."""
-    from sglang.srt.runtime_context import get_disagg, get_exec, get_memory, get_parallel
+    from sglang.srt.runtime_context import (
+        get_disagg,
+        get_exec,
+        get_memory,
+        get_parallel,
+    )
 
     exec_config = get_exec()
     memory = get_memory()
@@ -354,19 +505,34 @@ def unsupported_modes(kv_cache_dtype_str: str) -> list[str]:
     return [
         option
         for bad, option in (
-            (get_disagg().disaggregation_mode != "decode", "a role other than PD decode"),
-            (exec_config.kernel.dsa_decode_backend != "trtllm", "--dsa-decode-backend != trtllm"),
-            (kv_cache_dtype_str not in ("fp8_e4m3", "fp8_e4m3fn"), "--kv-cache-dtype != fp8_e4m3"),
+            (
+                get_disagg().disaggregation_mode != "decode",
+                "a role other than PD decode",
+            ),
+            (
+                exec_config.kernel.dsa_decode_backend != "trtllm",
+                "--dsa-decode-backend != trtllm",
+            ),
+            (
+                kv_cache_dtype_str not in ("fp8_e4m3", "fp8_e4m3fn"),
+                "--kv-cache-dtype != fp8_e4m3",
+            ),
             (exec_config.kernel.enable_fp4_indexer, "--enable-fp4-indexer"),
             (memory.enable_hisparse, "--enable-hisparse"),
             (memory.enable_hierarchical_cache, "--enable-hierarchical-cache"),
             (memory.enable_unified_memory, "--enable-unified-memory"),
-            (memory.enable_unified_cache_external_linker, "--enable-unified-cache-external-linker"),
+            (
+                memory.enable_unified_cache_external_linker,
+                "--enable-unified-cache-external-linker",
+            ),
             (parallel.attn_dcp_size > 1, "--dcp-size > 1"),
             (parallel.attn_cp_size > 1, "--attn-cp-size > 1"),
             (parallel.enable_dsa_cache_layer_split, "--enable-dsa-cache-layer-split"),
             (parallel.enable_kv_cache_sharding, "--enable-kv-cache-sharding"),
-            (exec_config.overlap.enable_two_batch_overlap, "--enable-two-batch-overlap"),
+            (
+                exec_config.overlap.enable_two_batch_overlap,
+                "--enable-two-batch-overlap",
+            ),
         )
         if bad
     ]
@@ -430,7 +596,10 @@ def stats(device) -> torch.Tensor | None:
     if current is None:
         current = _stats[device] = torch.zeros(4, dtype=torch.int64, device=device)
         threading.Thread(
-            target=_log_union_stats, args=(current,), name="d-nvfp4-union-f", daemon=True
+            target=_log_union_stats,
+            args=(current,),
+            name="d-nvfp4-union-f",
+            daemon=True,
         ).start()
     return current
 
@@ -450,7 +619,9 @@ def _log_union_stats(device_stats: torch.Tensor) -> None:
             event.record(side)
         try:
             event.synchronize()
-        except Exception:  # a capture on another thread rejected the read: skip this window
+        except (
+            Exception
+        ):  # a capture on another thread rejected the read: skip this window
             continue
         current = host.tolist()
         delta = [c - p for c, p in zip(current, previous)]
@@ -470,11 +641,18 @@ def shadow(device, query_rows: int, topk: int, page_size: int):
     """GROUP_VERIFY: (ulist, remap, counters) for the shadow union + int64 [3] (layers checked, picks checked, bad picks)."""
     current = _shadow.get(device)
     if current is None or current[1].shape[0] < query_rows:
-        assert not torch.cuda.is_current_stream_capturing(), "verify shadow buffers must exist before graph capture"
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "verify shadow buffers must exist before graph capture"
+        )
         _, ulist, remap, counters = _alloc(device, query_rows, topk, page_size)
         if current is None:
             vstats = torch.zeros(3, dtype=torch.int64, device=device)
-            threading.Thread(target=_log_group_verify, args=(vstats,), name="d-nvfp4-group-verify", daemon=True).start()
+            threading.Thread(
+                target=_log_group_verify,
+                args=(vstats,),
+                name="d-nvfp4-group-verify",
+                daemon=True,
+            ).start()
         else:
             vstats = current[3]
         current = _shadow[device] = (ulist, remap, counters, vstats)

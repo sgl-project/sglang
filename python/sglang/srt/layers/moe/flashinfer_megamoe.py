@@ -564,12 +564,16 @@ def _install_sm107_fc1_kblock_wait(sm107_variant: str | None) -> str | None:
         install_sm107_megamoe_fc1_kblock_wait,
     )
 
-    acquire_v8 = envs.SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_FC1_KBLOCK_WAIT_ACQUIRE_V8.get()
+    acquire_v8 = (
+        envs.SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_FC1_KBLOCK_WAIT_ACQUIRE_V8.get()
+    )
     install_sm107_megamoe_fc1_kblock_wait(acquire_v8=acquire_v8)
     global _fc1_kblock_wait_logged
     if not _fc1_kblock_wait_logged:
         # Engagement gate line: printed once per process after the patched methods are installed.
-        logger.info(f"MEGAMOE_D3B engaged mode={'acquire_v8' if acquire_v8 else 'fence'}")
+        logger.info(
+            f"MEGAMOE_D3B engaged mode={'acquire_v8' if acquire_v8 else 'fence'}"
+        )
         _fc1_kblock_wait_logged = True
     print_info_once(
         "FlashInfer MegaMOE SM107 kernel options: fc1_kblock_wait=True"

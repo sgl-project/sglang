@@ -107,14 +107,18 @@ def _reused_zero_draft_probs(target_probs: torch.Tensor) -> torch.Tensor:
     if buf is None or buf.numel() < numel:
         if not DRAFT_PROBS_STATS["logged"]:
             DRAFT_PROBS_STATS["logged"] = True
-            logger.info("SPEC_DRAFT_PROBS_REUSE engaged (%s)", tuple(target_probs.shape))
+            logger.info(
+                "SPEC_DRAFT_PROBS_REUSE engaged (%s)", tuple(target_probs.shape)
+            )
         buf = torch.zeros(numel, dtype=target_probs.dtype, device=target_probs.device)
         _zero_draft_probs[key] = buf
     return buf[:numel].view(target_probs.shape)
 
 
 @triton.jit
-def _rezero_draft_probs_kernel(draft_probs, candidates, vocab, N: tl.constexpr, BLOCK: tl.constexpr):
+def _rezero_draft_probs_kernel(
+    draft_probs, candidates, vocab, N: tl.constexpr, BLOCK: tl.constexpr
+):
     b = tl.program_id(0)
     offs = tl.arange(0, BLOCK)
     mask = offs < N * N
@@ -641,7 +645,9 @@ def _can_use_sparse_uno_tree_target_sampling(
     )
 
 
-def _verify_top_p_renorm_prob(probs: torch.Tensor, top_ps: torch.Tensor) -> torch.Tensor:
+def _verify_top_p_renorm_prob(
+    probs: torch.Tensor, top_ps: torch.Tensor
+) -> torch.Tensor:
     # Target verify opts in to the flag-gated parallel AIR kernel; other callers keep flashinfer.
     return top_p_renorm_prob(probs, top_ps, parallel=True)
 

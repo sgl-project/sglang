@@ -39,7 +39,6 @@ from sglang.srt.mem_cache.pool_host.pagewise_l2 import (
     copy_page_runs_to_stage,
     copy_stage_to_host_pages,
     layer_runs,
-    pagewise_enabled,
     register_splits,
 )
 from sglang.srt.utils import is_cuda
@@ -264,7 +263,9 @@ class MLATokenToKVPoolNVFP4Host(MLATokenToKVPoolHost):
                         self._codec.decode_rows(
                             stage[:, k].reshape(n * units, row_bytes), d, dst
                         )
-                del stage  # free before the next chunk's stage, so the peak stays one stage
+                del (
+                    stage
+                )  # free before the next chunk's stage, so the peak stays one stage
 
 
 class MLATokenToKVPoolDeviceNVFP4Host(MLATokenToKVPoolHost):
@@ -300,7 +301,6 @@ class MLATokenToKVPoolDeviceNVFP4Host(MLATokenToKVPoolHost):
         dcp_size: int = 1,
         **kwargs,
     ):
-        from sglang.kernels.ops.attention.dsa import nvfp4_mla_row360_layout as row360
 
         device_stride = buffer_info.kv_cache_dim
         if (
@@ -429,8 +429,12 @@ class MLATokenToKVPoolDeviceNVFP4Host(MLATokenToKVPoolHost):
                     (n, nseg, units, row), dtype=torch.uint8, device=d.device
                 )
                 copy_page_runs_to_stage(self.kv_buffer, pages, first, nseg, stage)
-                unpack_layers(stage, self._device_layer_ptrs, d, first, self._device_row_stride)
-                del stage  # free before the next chunk's stage, so the peak stays one stage
+                unpack_layers(
+                    stage, self._device_layer_ptrs, d, first, self._device_row_stride
+                )
+                del (
+                    stage
+                )  # free before the next chunk's stage, so the peak stays one stage
 
 
 _HR_SHADOW = os.environ.get("SGLANG_NVFP4_HOST_ROUNDTRIP_SHADOW", "0") == "1"
@@ -439,7 +443,9 @@ _HR_SHADOW = os.environ.get("SGLANG_NVFP4_HOST_ROUNDTRIP_SHADOW", "0") == "1"
 def _row_hash(rows: torch.Tensor) -> torch.Tensor:
     """[..., nbytes] uint8 (nbytes % 8 == 0) -> [..., 2] int64: wrapping sum and position-weighted sum of the int64 words."""
     words = rows.contiguous().view(torch.int64)
-    weights = torch.arange(1, 2 * words.shape[-1], 2, dtype=torch.int64, device=words.device)
+    weights = torch.arange(
+        1, 2 * words.shape[-1], 2, dtype=torch.int64, device=words.device
+    )
     return torch.stack((words.sum(-1), (words * weights).sum(-1)), -1)
 
 
@@ -466,7 +472,9 @@ class MLATokenToKVPoolDeviceNVFP4FullRowHost(MLATokenToKVPoolDeviceNVFP4Host):
         self, device_pool, host_indices, device_indices, io_backend
     ):
         """Gather whole device rows of every layer of each page into the stage, copy whole pages."""
-        from sglang.kernels.ops.attention.dsa.nvfp4_mla_fullrow_stage import copy_layers_to_stage
+        from sglang.kernels.ops.attention.dsa.nvfp4_mla_fullrow_stage import (
+            copy_layers_to_stage,
+        )
 
         _require_direct_io(io_backend)
         if host_indices.numel() == 0:
@@ -482,7 +490,9 @@ class MLATokenToKVPoolDeviceNVFP4FullRowHost(MLATokenToKVPoolDeviceNVFP4Host):
             stage = torch.empty(
                 (n, self.layer_num, units, row), dtype=torch.uint8, device=d.device
             )
-            copy_layers_to_stage(self._device_layer_ptrs, d, stage, self._device_row_stride)
+            copy_layers_to_stage(
+                self._device_layer_ptrs, d, stage, self._device_row_stride
+            )
             if self._hr_on:
                 self._hr_record(stage, pages)
             copy_stage_to_host_pages(stage, self.kv_buffer, pages)
@@ -493,7 +503,9 @@ class MLATokenToKVPoolDeviceNVFP4FullRowHost(MLATokenToKVPoolDeviceNVFP4Host):
     ):
         """One copy entry per page per run of consecutive host layers into the stage, then one kernel writes the
         run's whole rows to the device."""
-        from sglang.kernels.ops.attention.dsa.nvfp4_mla_fullrow_stage import copy_layers_from_stage
+        from sglang.kernels.ops.attention.dsa.nvfp4_mla_fullrow_stage import (
+            copy_layers_from_stage,
+        )
 
         ids = [l for l in layer_ids if is_draft or l in self._target_layer_indices]
         if not ids or host_indices.numel() == 0:
@@ -512,10 +524,14 @@ class MLATokenToKVPoolDeviceNVFP4FullRowHost(MLATokenToKVPoolDeviceNVFP4Host):
                     (n, nseg, units, row), dtype=torch.uint8, device=d.device
                 )
                 copy_page_runs_to_stage(self.kv_buffer, pages, first, nseg, stage)
-                copy_layers_from_stage(stage, self._device_layer_ptrs, d, first, self._device_row_stride)
+                copy_layers_from_stage(
+                    stage, self._device_layer_ptrs, d, first, self._device_row_stride
+                )
                 if self._hr_on:
                     self._hr_check(pages, d, first, nseg)
-                del stage  # free before the next chunk's stage, so the peak stays one stage
+                del (
+                    stage
+                )  # free before the next chunk's stage, so the peak stays one stage
 
     def free(self, indices: torch.Tensor) -> int:
         if self._hr_on and self._hr_seen is not None and indices.numel():
@@ -533,8 +549,12 @@ class MLATokenToKVPoolDeviceNVFP4FullRowHost(MLATokenToKVPoolDeviceNVFP4Host):
 
     def _hr_tables(self, device):
         if self._hr_hash is None:
-            self._hr_hash = torch.zeros((self.page_num, self.layer_num, 2), dtype=torch.int64, device=device)
-            self._hr_seen = torch.zeros((self.page_num, self.layer_num), dtype=torch.bool, device=device)
+            self._hr_hash = torch.zeros(
+                (self.page_num, self.layer_num, 2), dtype=torch.int64, device=device
+            )
+            self._hr_seen = torch.zeros(
+                (self.page_num, self.layer_num), dtype=torch.bool, device=device
+            )
         return self._hr_hash, self._hr_seen
 
     def _hr_record(self, stage, pages) -> None:
@@ -550,15 +570,24 @@ class MLATokenToKVPoolDeviceNVFP4FullRowHost(MLATokenToKVPoolDeviceNVFP4Host):
     def _hr_check(self, pages, d, first, nseg) -> None:
         try:
             table, seen = self._hr_tables(d.device)
-            from sglang.kernels.ops.attention.dsa.nvfp4_mla_fullrow_stage import copy_layers_to_stage
+            from sglang.kernels.ops.attention.dsa.nvfp4_mla_fullrow_stage import (
+                copy_layers_to_stage,
+            )
 
             n = pages.numel()
             units, row = self.page_size, self.kv_cache_dim
-            back = torch.empty((n, self.layer_num, units, row), dtype=torch.uint8, device=d.device)
-            copy_layers_to_stage(self._device_layer_ptrs, d, back, self._device_row_stride)
+            back = torch.empty(
+                (n, self.layer_num, units, row), dtype=torch.uint8, device=d.device
+            )
+            copy_layers_to_stage(
+                self._device_layer_ptrs, d, back, self._device_row_stride
+            )
             got = _row_hash(back[:, first : first + nseg].reshape(n, nseg, -1))
             p = pages.to(d.device, non_blocking=True)
-            want, ok_rows = table[p, first : first + nseg], seen[p, first : first + nseg]
+            want, ok_rows = (
+                table[p, first : first + nseg],
+                seen[p, first : first + nseg],
+            )
             bad_pages = int((((got != want).any(-1)) & ok_rows).any(-1).sum())
             unseen = int((~ok_rows).all(-1).sum())
             st = self._hr_stats
@@ -569,10 +598,21 @@ class MLATokenToKVPoolDeviceNVFP4FullRowHost(MLATokenToKVPoolDeviceNVFP4Host):
             st["cmp"] += n - unseen  # pages with at least one layer compared
             if bad_pages or st["calls"] % 50 == 1:
                 d_ = torch.distributed
-                rank = d_.get_rank() if d_.is_available() and d_.is_initialized() else -1
+                rank = (
+                    d_.get_rank() if d_.is_available() and d_.is_initialized() else -1
+                )
                 logger.info(
                     "[nvfp4_host shadow] rank=%d t=%.3f pages=%d calls=%d bad=%d equal=%s unseen=%d cmp=%d layers=%d+%d",
-                    rank, __import__("time").time(), n, st["calls"], st["bad"], bad_pages == 0, unseen, st["cmp"], first, nseg,
+                    rank,
+                    __import__("time").time(),
+                    n,
+                    st["calls"],
+                    st["bad"],
+                    bad_pages == 0,
+                    unseen,
+                    st["cmp"],
+                    first,
+                    nseg,
                 )
         except Exception as e:
             self._hr_fail(e)
@@ -581,7 +621,11 @@ class MLATokenToKVPoolDeviceNVFP4FullRowHost(MLATokenToKVPoolDeviceNVFP4Host):
 def record_storage_format_tag(latent_scale: str | None = None) -> str:
     """L3 key tag of P's 352 B record pages: names the record format and the SGLANG_MLA_LATENT_SCALE setting the
     records were written under, so a row-format P (no tag) or a differently scaled P never reads them."""
-    mode = os.environ.get("SGLANG_MLA_LATENT_SCALE", "off") if latent_scale is None else latent_scale
+    mode = (
+        os.environ.get("SGLANG_MLA_LATENT_SCALE", "off")
+        if latent_scale is None
+        else latent_scale
+    )
     mode = mode.strip()
     if mode not in ("off", "auto"):
         try:
@@ -600,14 +644,18 @@ class MLATokenToKVPoolDeviceRecordHost(MLATokenToKVPoolDeviceNVFP4FullRowHost):
     _ROW_NOTE = "nvfp4.fp8rope records, raw"
 
     def _supported_row_strides(self) -> tuple:
-        from sglang.kernels.ops.attention.dsa.nvfp4_mla_fullrow_stage import RECORD_ROW_BYTES
+        from sglang.kernels.ops.attention.dsa.nvfp4_mla_fullrow_stage import (
+            RECORD_ROW_BYTES,
+        )
 
         return (RECORD_ROW_BYTES,)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.storage_format_tag = record_storage_format_tag()
-        logger.info("HiCache host KV: P records, L3 key tag %r.", self.storage_format_tag)
+        logger.info(
+            "HiCache host KV: P records, L3 key tag %r.", self.storage_format_tag
+        )
 
 
 class DSAIndexerPoolNVFP4Host(DSAIndexerPoolHost):

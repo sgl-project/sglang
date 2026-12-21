@@ -125,11 +125,15 @@ _DSA_STATE_ASYNC = os.environ.get("SGLANG_PD_DSA_STATE_ASYNC_INDICES", "0") == "
 # Validation: [sends left, checked, mismatches]; compares the first N sends per rank
 # with the blocking copy, then stops so later sends add no sync.
 _DSA_STATE_ASYNC_VALIDATE = [
-    int(os.environ.get("SGLANG_PD_DSA_STATE_ASYNC_VALIDATE_SENDS", "0")), 0, 0
+    int(os.environ.get("SGLANG_PD_DSA_STATE_ASYNC_VALIDATE_SENDS", "0")),
+    0,
+    0,
 ]
 
 
-def _validate_dsa_state_pages(pages: np.ndarray, kv_indices: torch.Tensor, page_size: int) -> None:
+def _validate_dsa_state_pages(
+    pages: np.ndarray, kv_indices: torch.Tensor, page_size: int
+) -> None:
     # The blocking copy syncs the stream, so the earlier async copy behind `pages` has landed.
     expected = kv_to_page_indices(kv_indices, page_size)
     state = _DSA_STATE_ASYNC_VALIDATE
@@ -139,8 +143,12 @@ def _validate_dsa_state_pages(pages: np.ndarray, kv_indices: torch.Tensor, page_
     if state[1] % 100 == 0 or state[0] == 0:
         logger.info(
             "DSA_STATE_ASYNC_VALIDATE pp_rank=%d checked=%d mismatches=%d%s",
-            get_parallel().pp_rank, state[1], state[2], " done" if state[0] == 0 else "",
+            get_parallel().pp_rank,
+            state[1],
+            state[2],
+            " done" if state[0] == 0 else "",
         )
+
 
 # The default window of a window payload: the scheduler's sliding window.
 _SCHEDULER_WINDOW = object()
@@ -426,11 +434,19 @@ class PrefillBootstrapQueue:
 
         if self.transfer_backend == TransferBackend.MOONCAKE:
             from sglang.srt.disaggregation.nvfp4_pd import bind_source
+
             if get_parallel().attn_cp_size != 1 or get_parallel().attn_dcp_size != 1:
-                if hasattr(self.token_to_kv_pool, "get_nvfp4_mla_buffers") or envs.SGLANG_DSA_P_RECORDS.get():
+                if (
+                    hasattr(self.token_to_kv_pool, "get_nvfp4_mla_buffers")
+                    or envs.SGLANG_DSA_P_RECORDS.get()
+                ):
                     raise ValueError("H28 mixed PD currently supports CP1/DCP1 only")
-            bind_source(kv_args, self.token_to_kv_pool, draft_kv_pool,
-                        self.scheduler.model_config.num_hidden_layers)
+            bind_source(
+                kv_args,
+                self.token_to_kv_pool,
+                draft_kv_pool,
+                self.scheduler.model_config.num_hidden_layers,
+            )
 
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager_kwargs = (

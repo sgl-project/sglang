@@ -40,15 +40,31 @@ def _module() -> Module:
 
 
 def load_records_to_rows(
-    src_bases, dst_bases, src_pages, dst_pages, *, row_global_scale: float,
-    src_page_stride: int = 64 * 352, dst_page_stride: int = 64 * 368, rows_per_page: int = 64,
-    max_ctas: int = 0, saturated: torch.Tensor | None = None,
+    src_bases,
+    dst_bases,
+    src_pages,
+    dst_pages,
+    *,
+    row_global_scale: float,
+    src_page_stride: int = 64 * 352,
+    dst_page_stride: int = 64 * 368,
+    rows_per_page: int = 64,
+    max_ctas: int = 0,
+    saturated: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launches on the current stream, no host sync. Returns the int32 [1] saturation counter (accumulated, not reset)."""
     if saturated is None:
         saturated = torch.zeros(1, dtype=torch.int32, device=src_pages.device)
     _module().rload(
-        src_bases, dst_bases, src_pages, dst_pages, saturated,
-        src_page_stride, dst_page_stride, rows_per_page, max_ctas, float(row_global_scale),
+        src_bases,
+        dst_bases,
+        src_pages,
+        dst_pages,
+        saturated,
+        src_page_stride,
+        dst_page_stride,
+        rows_per_page,
+        max_ctas,
+        float(row_global_scale),
     )
     return saturated

@@ -297,7 +297,10 @@ def _resolve_bf16_splitk_heuristic_route(
             )
         except ValueError:
             route = None
-    if route is not None and (n, k, route.kernel, route.tactic) not in _bf16_splitk_heuristic_logged:
+    if (
+        route is not None
+        and (n, k, route.kernel, route.tactic) not in _bf16_splitk_heuristic_logged
+    ):
         _bf16_splitk_heuristic_logged.add((n, k, route.kernel, route.tactic))
         logger.info(f"BF16 split-K heuristic: M={m} N={n} K={k} -> {route}")
     return route

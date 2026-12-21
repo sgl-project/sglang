@@ -474,7 +474,6 @@ class MultimemAllGatherer:
                 get_tp_group,
                 in_the_same_node_as,
             )
-
             from sglang.srt.environ import envs
 
             tp_group = get_tp_group()

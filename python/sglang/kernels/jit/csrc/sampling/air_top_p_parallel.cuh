@@ -30,19 +30,19 @@
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/once.h>
 #include <sgl_kernel/tensor.h>
+
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/utils.cuh>
 
-#include <dlpack/dlpack.h>
-#include <tvm/ffi/object.h>
-
-#include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <cuda/atomic>
+#include <dlpack/dlpack.h>
+#include <tvm/ffi/object.h>
 
 #include <algorithm>
+#include <cooperative_groups.h>
 #include <cstdint>
 #include <utility>
 
@@ -59,7 +59,7 @@ inline constexpr int NUM_PASSES = 3;
 
 // ---- Tier 1 layout ----
 inline constexpr int kHistThreads = 512;
-inline constexpr int kElemsPerThread = 8;  // two float4, index-contiguous per thread
+inline constexpr int kElemsPerThread = 8;                         // two float4, index-contiguous per thread
 inline constexpr int kSegElems = kHistThreads * kElemsPerThread;  // 4096 = 4 rows of 1024; one loop unit
 inline constexpr int kNormThreads = 1024;                         // AIR Apply block size
 inline constexpr int kSlotRows = kSegElems / kNormThreads;        // 4
@@ -93,11 +93,11 @@ struct Params {
   int num_segs;
   int rows;
   RowState* states;
-  unsigned long long* hist_sum;  // [rows][NUM_BUCKETS]
-  IdxT* hist_cnt;                // [rows][NUM_BUCKETS]
-  int2* seg_table;               // [rows][kMaxSegs]: (offset, count) in the row's list
-  int2* list;                    // [rows][kListCap]: (index, value bits)
-  uint8_t* fallback;             // [rows]
+  unsigned long long* hist_sum;        // [rows][NUM_BUCKETS]
+  IdxT* hist_cnt;                      // [rows][NUM_BUCKETS]
+  int2* seg_table;                     // [rows][kMaxSegs]: (offset, count) in the row's list
+  int2* list;                          // [rows][kListCap]: (index, value bits)
+  uint8_t* fallback;                   // [rows]
   unsigned long long* fallback_total;  // cumulative fallback rows on this device, never reset by a call
 };
 
@@ -190,11 +190,13 @@ inline constexpr int kSegCountShift = 18;
 inline constexpr uint32_t kSegLoMask = (1u << kSegLoBits) - 1;
 inline constexpr uint32_t kSegHiMask = (1u << kSegCountShift) - 1;
 inline constexpr uint64_t kMantMax = (uint64_t{1} << 23) - 1;
-static_assert(static_cast<uint64_t>(kFlushElems) * (kMantMax >> kSegLoBits) < (uint64_t{1} << kSegCountShift),
-              "hi sum must stay below the count field");
-static_assert((static_cast<uint64_t>(kFlushElems) << kSegCountShift) + kFlushElems * (kMantMax >> kSegLoBits) <
-                  (uint64_t{1} << 32),
-              "count field");
+static_assert(
+    static_cast<uint64_t>(kFlushElems) * (kMantMax >> kSegLoBits) < (uint64_t{1} << kSegCountShift),
+    "hi sum must stay below the count field");
+static_assert(
+    (static_cast<uint64_t>(kFlushElems) << kSegCountShift) + kFlushElems * (kMantMax >> kSegLoBits) <
+        (uint64_t{1} << 32),
+    "count field");
 static_assert(static_cast<uint64_t>(kFlushElems) * kSegLoMask < (uint64_t{1} << 32), "lo field");
 
 struct SegHist {
@@ -259,14 +261,22 @@ __device__ __forceinline__ void cta_units(const Params& P, int& begin, int& end)
 struct GlobalHist {
   const unsigned long long* sum;
   const IdxT* cnt;
-  __device__ __forceinline__ uint64_t value(int i) const { return __ldcg(sum + i); }
-  __device__ __forceinline__ IdxT count(int i) const { return __ldcg(cnt + i); }
+  __device__ __forceinline__ uint64_t value(int i) const {
+    return __ldcg(sum + i);
+  }
+  __device__ __forceinline__ IdxT count(int i) const {
+    return __ldcg(cnt + i);
+  }
 };
 
 struct PackedSmemHist {
   const unsigned long long* packed;
-  __device__ __forceinline__ uint64_t value(int i) const { return packed[i] & kSumMask; }
-  __device__ __forceinline__ IdxT count(int i) const { return static_cast<IdxT>(packed[i] >> kCountShift); }
+  __device__ __forceinline__ uint64_t value(int i) const {
+    return packed[i] & kSumMask;
+  }
+  __device__ __forceinline__ IdxT count(int i) const {
+    return static_cast<IdxT>(packed[i] >> kCountShift);
+  }
 };
 
 // AIR's last-block bucket selection (AirTopPRenormRadixKernel, air_top_p.cuh:328-389), verbatim
@@ -275,8 +285,8 @@ struct PackedSmemHist {
 // loop restricted to the first BLOCK_SIZE threads (whole warps) when the block is larger.
 // Called by every thread of the block; returns nothing, updates *counter from thread 0.
 template <class Hist>
-__device__ void air_select(
-    const Hist histogram, int pass, RowState* counter, AccT* histValueSmem, AccT currentSum, float p) {
+__device__ void
+air_select(const Hist histogram, int pass, RowState* counter, AccT* histValueSmem, AccT currentSum, float p) {
   for (int i = threadIdx.x; i < NUM_BUCKETS; i += blockDim.x) {
     uint64_t value = histogram.value(i);
     IdxT count = histogram.count(i);
@@ -337,8 +347,8 @@ __device__ void air_select(
 
 // Loads the 8 index-contiguous elements of thread `tid` in segment `seg` (callers test
 // `base + k < vocab`; vocab % 4 == 0, so a float4 is either whole or absent).
-__device__ __forceinline__ void load_segment(
-    const float* row, int vocab, int seg, int tid, float (&v)[kElemsPerThread], int& base) {
+__device__ __forceinline__ void
+load_segment(const float* row, int vocab, int seg, int tid, float (&v)[kElemsPerThread], int& base) {
   base = seg * kSegElems + tid * kElemsPerThread;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
@@ -354,7 +364,8 @@ __device__ __forceinline__ void load_segment(
 }
 
 __device__ __forceinline__ void zero_smem_hist(unsigned long long* hist) {
-  for (int i = threadIdx.x; i < NUM_BUCKETS; i += blockDim.x) hist[i] = 0;
+  for (int i = threadIdx.x; i < NUM_BUCKETS; i += blockDim.x)
+    hist[i] = 0;
   __syncthreads();
 }
 
@@ -398,13 +409,16 @@ __global__ void __launch_bounds__(kHistThreads, 2) AirTier1Pass0Kernel(const Par
     ++pending;
     if (pending == kUnitsPerFlush || u + 1 == end || (u + 1) / P.num_segs != row) {
       __syncthreads();
-      flush_seg_hist(hist[buf], P.hist_sum + static_cast<int64_t>(row) * NUM_BUCKETS,
-                     P.hist_cnt + static_cast<int64_t>(row) * NUM_BUCKETS);
+      flush_seg_hist(
+          hist[buf],
+          P.hist_sum + static_cast<int64_t>(row) * NUM_BUCKETS,
+          P.hist_cnt + static_cast<int64_t>(row) * NUM_BUCKETS);
       buf ^= 1;
       pending = 0;
     }
 #pragma unroll
-    for (int k = 0; k < kElemsPerThread; ++k) v[k] = next[k];
+    for (int k = 0; k < kElemsPerThread; ++k)
+      v[k] = next[k];
     base = next_base;
   }
 }
@@ -424,7 +438,8 @@ __global__ void __launch_bounds__(kHistThreads) AirTier1Select0Kernel(const Para
   using BlockReduceInt = cub::BlockReduce<int, kHistThreads>;
   __shared__ typename BlockReduceInt::TempStorage reduce_tmp;
   int mine = 0;
-  for (int i = threadIdx.x; i <= b0; i += blockDim.x) mine += __ldcg(gcnt + i);
+  for (int i = threadIdx.x; i <= b0; i += blockDim.x)
+    mine += __ldcg(gcnt + i);
   const int listed = BlockReduceInt(reduce_tmp).Sum(mine);
   if (threadIdx.x == 0) {
     st->sparse = (b0 >= kSparseMinBucket && b0 <= kSparseMaxBucket && listed <= kListCap) ? 1 : 0;
@@ -491,13 +506,16 @@ __global__ void __launch_bounds__(kHistThreads, 2) AirTier1Pass1Kernel(const Par
     }
     if (pending != 0 && (pending == kUnitsPerFlush || u + 1 == end || (u + 1) / P.num_segs != row)) {
       __syncthreads();
-      flush_seg_hist(hist[buf], P.hist_sum + static_cast<int64_t>(row) * NUM_BUCKETS,
-                     P.hist_cnt + static_cast<int64_t>(row) * NUM_BUCKETS);
+      flush_seg_hist(
+          hist[buf],
+          P.hist_sum + static_cast<int64_t>(row) * NUM_BUCKETS,
+          P.hist_cnt + static_cast<int64_t>(row) * NUM_BUCKETS);
       buf ^= 1;
       pending = 0;
     }
 #pragma unroll
-    for (int k = 0; k < kElemsPerThread; ++k) v[k] = next[k];
+    for (int k = 0; k < kElemsPerThread; ++k)
+      v[k] = next[k];
     base = next_base;
   }
 }
@@ -551,7 +569,8 @@ __global__ void __launch_bounds__(kNormThreads) AirTier1NormKernel(const Params 
   if (sparse) {
     // A segment is 4 rows of 1024 indices: scatter its kept list entries into slots, then each
     // thread adds its 4 slots in row order. Kept values are > 0, so an empty slot (0) is skipped.
-    for (int r = 0; r < kSlotRows; ++r) slots[r][tid] = 0.0f;
+    for (int r = 0; r < kSlotRows; ++r)
+      slots[r][tid] = 0.0f;
     __syncthreads();
     const int2* table = P.seg_table + static_cast<int64_t>(row) * kMaxSegs;
     for (int s = 0; s < P.num_segs; ++s) {
@@ -661,10 +680,18 @@ struct AirTopPParallel {
     auto R = SymbolicSize{"rows"};
     auto V = SymbolicSize{"vocab"};
     auto device_ = SymbolicDevice{};
-    TensorMatcher({R, V}).with_strides({V, 1}).with_device<kDLCUDA>(device_).with_dtype<float>().ensure_alignment(16).verify(
-        probs);
-    TensorMatcher({R, V}).with_strides({V, 1}).with_device<kDLCUDA>(device_).with_dtype<float>().ensure_alignment(16).verify(
-        out);
+    TensorMatcher({R, V})
+        .with_strides({V, 1})
+        .with_device<kDLCUDA>(device_)
+        .with_dtype<float>()
+        .ensure_alignment(16)
+        .verify(probs);
+    TensorMatcher({R, V})
+        .with_strides({V, 1})
+        .with_device<kDLCUDA>(device_)
+        .with_dtype<float>()
+        .ensure_alignment(16)
+        .verify(out);
     if (top_p_arr.has_value()) {
       TensorMatcher({R}).with_strides({1}).with_device<kDLCUDA>(device_).with_dtype<float>().verify(top_p_arr.value());
     }
@@ -682,7 +709,8 @@ struct AirTopPParallel {
     CHECK_HOST(grid_limit >= 0) << "air_top_p_parallel: grid_limit " << grid_limit << " < 0";
     CHECK_HOST(vocab >= NUM_BUCKETS && vocab < (int64_t{1} << 20) && vocab % 4 == 0)
         << "air_top_p_parallel: vocab " << vocab << " must be in [2048, 2^20) and a multiple of 4";
-    CHECK_HOST(rows <= capacity_rows) << "air_top_p_parallel: rows " << rows << " > workspace capacity " << capacity_rows;
+    CHECK_HOST(rows <= capacity_rows) << "air_top_p_parallel: rows " << rows << " > workspace capacity "
+                                      << capacity_rows;
     const auto layout = WorkspaceLayout(capacity_rows);
     CHECK_HOST(W.unwrap() >= layout.total)
         << "air_top_p_parallel: workspace " << W.unwrap() << " bytes, need " << layout.total;

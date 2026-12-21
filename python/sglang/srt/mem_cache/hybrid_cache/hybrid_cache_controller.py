@@ -42,11 +42,11 @@ from sglang.srt.mem_cache.hicache_storage import (
     merge_source_transfers,
 )
 from sglang.srt.mem_cache.l2_transfer import L2Transfer
-from sglang.srt.mem_cache.pool_host.pagewise_l2 import pagewise_enabled
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
+from sglang.srt.mem_cache.pool_host.pagewise_l2 import pagewise_enabled
 from sglang.srt.mem_cache.pool_host.unified import UnifiedPageEnvelopeHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.observability.trace import (
@@ -1697,7 +1697,11 @@ class HybridCacheController(BaseHiCacheController):
                 host_indices = host_indices.cpu()
             return host_indices, device_indices
         pagewise_ok = getattr(host_pool, "pagewise_load_ok", None)
-        if pagewise_enabled() and pagewise_ok is not None and pagewise_ok(self.io_backend):
+        if (
+            pagewise_enabled()
+            and pagewise_ok is not None
+            and pagewise_ok(self.io_backend)
+        ):
             # The page-wise path places rows with device-side indices: no blocking .cpu().
             if host_indices.is_cuda:
                 host_indices = host_indices.cpu()

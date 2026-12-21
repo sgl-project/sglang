@@ -56,9 +56,9 @@ class SplitKSumHandoff(DeferredFinalize, frozen=True):
         return out
 
 
-def splitk_sum_handoff(o_proj, x: torch.Tensor, forward_batch) -> Optional[
-    SplitKSumHandoff
-]:
+def splitk_sum_handoff(
+    o_proj, x: torch.Tensor, forward_batch
+) -> Optional[SplitKSumHandoff]:
     """The handoff for ``o_proj(x)`` at decode, verify and draft extend, when the
     knob is on and the projection takes the TGV split-K route; else None (the
     caller runs ``o_proj`` as usual)."""

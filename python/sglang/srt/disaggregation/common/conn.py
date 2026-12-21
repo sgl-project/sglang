@@ -1446,7 +1446,9 @@ class CommonKVManager(BaseKVManager):
                 "DSA_D576_INPLACE prefill %s/%s accepted: %s",
                 info.kv_row_capability,
                 info.kv_transfer_converter,
-                FP8ROPE_PREFILL_PAIRS[(info.kv_row_capability, info.kv_transfer_converter)],
+                FP8ROPE_PREFILL_PAIRS[
+                    (info.kv_row_capability, info.kv_transfer_converter)
+                ],
             )
         if (
             info.kv_cache_dtype is not None
@@ -1707,8 +1709,8 @@ class CommonKVManager(BaseKVManager):
     def _kv_transfer_converter(self) -> Optional[str]:
         """The P-side page conversion this prefill offers its decode peers."""
         row_capability = getattr(self.kv_args, "kv_row_capability", None)
+        from sglang.srt.disaggregation.nvfp4_pd import FP8ROPE_CAPABILITY as _RECORDS
         from sglang.srt.disaggregation.nvfp4_pd import (
-            FP8ROPE_CAPABILITY as _RECORDS,
             FP8ROPE_NATIVE_CAPABILITY,
         )
 
@@ -3372,12 +3374,19 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         page_size = int(data["page_size"])
         kv_cache_dtype = data["kv_cache_dtype"]
         kv_transfer_converter = data.get("kv_transfer_converter")
-        if self._registered_count and self.kv_transfer_converter != kv_transfer_converter:
-            return web.Response(text="H28 mixed PD capability differs across prefill ranks", status=400)
+        if (
+            self._registered_count
+            and self.kv_transfer_converter != kv_transfer_converter
+        ):
+            return web.Response(
+                text="H28 mixed PD capability differs across prefill ranks", status=400
+            )
         self.kv_transfer_converter = kv_transfer_converter
         kv_row_capability = data.get("kv_row_capability")
         if self._registered_count and self.kv_row_capability != kv_row_capability:
-            return web.Response(text="KV row capability differs across prefill ranks", status=400)
+            return web.Response(
+                text="KV row capability differs across prefill ranks", status=400
+            )
         self.kv_row_capability = kv_row_capability
         kv_layout = data.get("kv_layout")
         prefill_http_port = data.get("prefill_http_port")

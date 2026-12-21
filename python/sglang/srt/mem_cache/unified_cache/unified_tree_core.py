@@ -2559,7 +2559,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Verify mode (logs only): replay the published stream into a two-index router
         model and compare it with the tree every N takes."""
         if self._kve_model is None:
-            self._kve_model = (set(), set(), {}, [0])  # device, host, parent, orphan stores
+            self._kve_model = (
+                set(),
+                set(),
+                {},
+                [0],
+            )  # device, host, parent, orphan stores
         dev, host, parent, orphans = self._kve_model
         for ev in events:
             if isinstance(ev, BlockStored):

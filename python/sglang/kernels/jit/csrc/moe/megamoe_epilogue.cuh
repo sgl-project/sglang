@@ -47,7 +47,8 @@ SGL_DEVICE T* assume_global(T* ptr) {
  * warp sum, in-order cross-warp sum and rounding, so both outputs equal the unfused chain's.
  */
 template <int64_t kDim, bool kUsePDL, bool kEarlyPDL = false>
-__global__ __launch_bounds__(kDim / 16) void megamoe_epilogue_kernel(const MegaMoeEpilogueParams __grid_constant__ params) {
+__global__
+__launch_bounds__(kDim / 16) void megamoe_epilogue_kernel(const MegaMoeEpilogueParams __grid_constant__ params) {
   using namespace device;
   using T2 = packed_t<bf16_t>;
   constexpr uint32_t kPacks = 8;

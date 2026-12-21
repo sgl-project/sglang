@@ -32,7 +32,11 @@ def _xfer_page_hash(pages_u8):
     import torch
 
     w = pages_u8.contiguous().view(torch.int64)
-    return (w * torch.arange(1, w.shape[1] + 1, device=w.device, dtype=torch.int64)).sum(1).tolist()
+    return (
+        (w * torch.arange(1, w.shape[1] + 1, device=w.device, dtype=torch.int64))
+        .sum(1)
+        .tolist()
+    )
 
 
 def _xfer_record_stats(rec):
@@ -42,13 +46,22 @@ def _xfer_record_stats(rec):
     lut = torch.tensor(_E2M1, device=rec.device)
     codes = torch.stack([rec[:, :256] & 15, rec[:, :256] >> 4], -1).view(t, 512).long()
     b = torch.arange(32, device=rec.device)
-    sc = rec[:, 320 + 8 * (b % 4) + b // 4].contiguous().view(torch.float8_e4m3fn).float()
+    sc = (
+        rec[:, 320 + 8 * (b % 4) + b // 4]
+        .contiguous()
+        .view(torch.float8_e4m3fn)
+        .float()
+    )
     nope = (lut[codes].view(t, 32, 16) * sc[..., None]).view(t, 512)
     rope = rec[:, 256:320].contiguous().view(torch.float8_e4m3fn).float()
     nr, rr = nope.pow(2).mean(1).sqrt(), rope.pow(2).mean(1).sqrt()
     n50, n99 = torch.quantile(nr, torch.tensor([0.5, 0.99], device=rec.device)).tolist()
-    return (f"tokens={t} nope_rms_p50={n50:.4g} nope_rms_p99={n99:.4g} rope_rms_p50={rr.median().item():.4g} "
-            f"zero_rows={(rec == 0).all(1).float().mean().item():.4f}")
+    return (
+        f"tokens={t} nope_rms_p50={n50:.4g} nope_rms_p99={n99:.4g} rope_rms_p50={rr.median().item():.4g} "
+        f"zero_rows={(rec == 0).all(1).float().mean().item():.4f}"
+    )
+
+
 CAPABILITY = "dsa_nvfp4_to_fp8_unit_v1"
 # Both ends store TensorRT-LLM NVFP4 rows at a 368-byte stride: pages move as plain bytes.
 TRTROW_CAPABILITY = "dsa_nvfp4_trtrow368_v1"
@@ -75,7 +88,10 @@ FP8ROPE_STATS_EVERY = 64
 # Keep allocation/pool ownership until process exit; never recycle these buffers.
 _QUARANTINED_SENDERS = []
 PAGE_SIZE = 64
-PACKED_ROWS = (360, 368)  # NVFP4 MLA row strides (nvfp4_mla_row360_layout.SUPPORTED_ROW_STRIDES)
+PACKED_ROWS = (
+    360,
+    368,
+)  # NVFP4 MLA row strides (nvfp4_mla_row360_layout.SUPPORTED_ROW_STRIDES)
 FP8_ROW = 576
 
 
@@ -117,7 +133,9 @@ def _pool_entries(target, draft, total_layers, pointers, *, nvfp4, rows=PACKED_R
         ):
             row = pool.kv_cache_dim if nvfp4 else FP8_ROW
             if nvfp4 and row not in rows:
-                raise ValueError(f"NVFP4 MLA PD row stride must be one of {rows}, got {row}")
+                raise ValueError(
+                    f"NVFP4 MLA PD row stride must be one of {rows}, got {row}"
+                )
             expected = PAGE_SIZE * row
             if ptr != tensor.data_ptr() or stride != expected or length % expected:
                 raise ValueError("H28 mixed PD KV pointer/stride layout mismatch")
@@ -249,7 +267,9 @@ def fp8rope_native_peer_mismatch(manager, info):
         validate_fp8rope_native_peer(
             manager.kv_args.kv_item_lens, info.kv_row_capability, info.dst_kv_item_lens
         )
-        pairs = fp8rope_entry_pairs(manager, info.dst_kv_layer_ids, len(info.dst_kv_ptrs))
+        pairs = fp8rope_entry_pairs(
+            manager, info.dst_kv_layer_ids, len(info.dst_kv_ptrs)
+        )
         validate_fp8rope_native_peer(
             manager.kv_args.kv_item_lens,
             info.kv_row_capability,
@@ -300,11 +320,15 @@ class WireLog:
         self.page_size = kv_args.page_size
         self.layers = len(kv_args.kv_data_ptrs)
         self.row_stride = kv_args.kv_item_lens[0] // kv_args.page_size
-        other = [(-1, 0, 0)] + [
-            (p, n, 1)
-            for ptrs, lens in zip(kv_args.state_data_ptrs, kv_args.state_data_lens)
-            for p, n in zip(ptrs, lens)
-        ] + [(p, n, 2) for p, n in zip(kv_args.aux_data_ptrs, kv_args.aux_data_lens)]
+        other = (
+            [(-1, 0, 0)]
+            + [
+                (p, n, 1)
+                for ptrs, lens in zip(kv_args.state_data_ptrs, kv_args.state_data_lens)
+                for p, n in zip(ptrs, lens)
+            ]
+            + [(p, n, 2) for p, n in zip(kv_args.aux_data_ptrs, kv_args.aux_data_lens)]
+        )
         other.sort()
         self.starts = np.array([o[0] for o in other], dtype=np.int64)
         self.ends = np.array([o[0] + o[1] for o in other], dtype=np.int64)
@@ -334,7 +358,10 @@ class WireLog:
             return "fp8rope352_native_copy"
         if info.kv_row_capability == FP8ROPE_CAPABILITY and fp8rope_psend_enabled():
             return "fp8rope352_convert"
-        if getattr(kv_args, "nvfp4_pd_sources", None) is not None and info.nvfp4_pd is not None:
+        if (
+            getattr(kv_args, "nvfp4_pd_sources", None) is not None
+            and info.nvfp4_pd is not None
+        ):
             return "fp8_bridge"
         row_capability = getattr(kv_args, "kv_row_capability", None)
         if row_capability is not None and info.kv_row_capability == row_capability:
@@ -342,7 +369,11 @@ class WireLog:
         return "plain"
 
     def negotiated(self, session, kv_args, info, mismatch):
-        peer_caps = [c for c in (info.kv_row_capability, (info.nvfp4_pd or {}).get("capability")) if c]
+        peer_caps = [
+            c
+            for c in (info.kv_row_capability, (info.nvfp4_pd or {}).get("capability"))
+            if c
+        ]
         logger.info(
             "NVFP4_PD_CAPABILITY peer=%s mode=%s peer_caps=%s row_stride_bytes=%d "
             "dst_row_stride_bytes=%s mismatch=%s",
@@ -350,7 +381,9 @@ class WireLog:
             self.mode(kv_args, info),
             ",".join(peer_caps) or "none",
             self.row_stride,
-            info.dst_kv_item_lens[0] // self.page_size if info.dst_kv_item_lens else "unknown",
+            info.dst_kv_item_lens[0] // self.page_size
+            if info.dst_kv_item_lens
+            else "unknown",
             mismatch,
         )
 
@@ -363,7 +396,11 @@ class WireLog:
             self.modes.add(self.mode(kv_args, info))
             if self.sends % self.every:
                 return
-            (main, state, aux), tokens, modes = self.bytes, self.pages * self.page_size, self.modes
+            (main, state, aux), tokens, modes = (
+                self.bytes,
+                self.pages * self.page_size,
+                self.modes,
+            )
             self.bytes, self.pages, self.modes = [0, 0, 0], 0, set()
         logger.info(
             "NVFP4_PD_WIRE sends=%d tokens=%d main_bytes=%d bytes_per_token_layer=%.1f "
@@ -387,7 +424,11 @@ def bind_source(args, target, draft, total_layers):
         # Records P: no H28 FP8 bridge and no PSEND; a D576 decode takes the pages as bytes.
         args.kv_row_capability = record_capability(target, draft)
         args.p_record_sources = _pool_entries(
-            target, draft, total_layers, args.kv_data_ptrs, nvfp4=True,
+            target,
+            draft,
+            total_layers,
+            args.kv_data_ptrs,
+            nvfp4=True,
             rows=(FP8ROPE_RECORD,),
         )
         logger.info(
@@ -543,6 +584,7 @@ class NVFP4PDSender:
 
     def __init__(self, manager):
         import torch
+
         from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
         from sglang.srt.disaggregation.common.staging_handler import (
             _get_custom_mem_pool,
@@ -579,12 +621,25 @@ class NVFP4PDSender:
         self.poisoned = False
         self._logged_send = False
         self._check_left = int(os.environ.get("SGLANG_NVFP4_PD_BRIDGE_CHECK", "0"))
-        self._check_min_room = int(os.environ.get("SGLANG_NVFP4_PD_BRIDGE_CHECK_MIN_ROOM", "65536"))
-        self._check_totals = [0, 0, 0]  # sends, mismatch bytes, reference mismatch bytes
-        self._timing = _BridgeTiming() if os.environ.get("SGLANG_NVFP4_PD_BRIDGE_TIMING", "0") == "1" else None
+        self._check_min_room = int(
+            os.environ.get("SGLANG_NVFP4_PD_BRIDGE_CHECK_MIN_ROOM", "65536")
+        )
+        self._check_totals = [
+            0,
+            0,
+            0,
+        ]  # sends, mismatch bytes, reference mismatch bytes
+        self._timing = (
+            _BridgeTiming()
+            if os.environ.get("SGLANG_NVFP4_PD_BRIDGE_TIMING", "0") == "1"
+            else None
+        )
         self._amax = None
         if os.environ.get("SGLANG_NVFP4_AMAX_SAT_COUNT", "0") == "1":
-            self._amax = [_AmaxSat.install(pool) for pool in {id(s[0]): s[0] for s in self.sources}.values()]
+            self._amax = [
+                _AmaxSat.install(pool)
+                for pool in {id(s[0]): s[0] for s in self.sources}.values()
+            ]
         if self._timing is not None:
             self._timing.amax = self._amax
         if (
@@ -613,6 +668,7 @@ class NVFP4PDSender:
         bootstrap_room,
     ):
         import torch
+
         from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360 import gather_dequant
 
         if self.poisoned:
@@ -628,14 +684,22 @@ class NVFP4PDSender:
         )
         if len(source_pages) != len(destination_pages):
             raise ValueError("H28 mixed PD source/destination vector length mismatch")
-        real = bootstrap_room is not None and int(bootstrap_room) >= self._check_min_room and len(source_pages) > 0
+        real = (
+            bootstrap_room is not None
+            and int(bootstrap_room) >= self._check_min_room
+            and len(source_pages) > 0
+        )
         check = self._check_left > 0 and real
         if real and self._amax is not None:
             for stats in self._amax:
                 stats.armed = True
         timing = self._timing
         if check:
-            check_counts = [0, 0, 0]  # mismatch bytes, reference mismatch bytes, host-loaded rows
+            check_counts = [
+                0,
+                0,
+                0,
+            ]  # mismatch bytes, reference mismatch bytes, host-loaded rows
         if timing is not None:
             convert_ms = transfer_ms = 0.0
             chunks = 0
@@ -655,7 +719,10 @@ class NVFP4PDSender:
                     plans.append((i, j, blocks))
                 rows = page_count * PAGE_SIZE
                 if timing is not None:
-                    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                    start, end = (
+                        torch.cuda.Event(enable_timing=True),
+                        torch.cuda.Event(enable_timing=True),
+                    )
                     start.record(self.stream)
                 with torch.cuda.stream(self.stream):
                     pages = torch.as_tensor(
@@ -681,7 +748,9 @@ class NVFP4PDSender:
                         for i, _, _ in plans:
                             pool, layer_id, _, _ = self.sources[i]
                             counts = _bridge_check_layer(
-                                pool.get_nvfp4_mla_buffers(layer_id)[0], src_pages, self.output[i, :rows]
+                                pool.get_nvfp4_mla_buffers(layer_id)[0],
+                                src_pages,
+                                self.output[i, :rows],
                             )
                             check_counts[0] += counts[0]
                             check_counts[1] += counts[1]
@@ -754,7 +823,14 @@ class NVFP4PDSender:
                     totals[2],
                 )
         if timing is not None:
-            timing.add(bootstrap_room, len(source_pages) * PAGE_SIZE, len(pairs), chunks, convert_ms, transfer_ms)
+            timing.add(
+                bootstrap_room,
+                len(source_pages) * PAGE_SIZE,
+                len(pairs),
+                chunks,
+                convert_ms,
+                transfer_ms,
+            )
         return 0
 
     def _quarantine(self, bootstrap_room):
@@ -785,7 +861,10 @@ def fp8rope_entry_pairs(manager, dst_layer_ids, num_dst_entries):
     n_src = len(kv_args.kv_data_ptrs)
     if src_layer_ids or dst_layer_ids:
         return build_transfer_entry_pairs(
-            src_layer_ids, dst_layer_ids, n_src, num_dst_entries,
+            src_layer_ids,
+            dst_layer_ids,
+            n_src,
+            num_dst_entries,
             allow_positional_fallback=manager.pp_size == 1,
         )
     if n_src == num_dst_entries:
@@ -804,7 +883,12 @@ def fp8rope_entry_pairs(manager, dst_layer_ids, num_dst_entries):
 
 
 def xfer_check_records(
-    manager, room, source_pages, destination_pages, destination_layer_ids, num_dst_entries
+    manager,
+    room,
+    source_pages,
+    destination_pages,
+    destination_layer_ids,
+    num_dst_entries,
 ):
     """Proof-only (SGLANG_DSA_D576_XFER_CHECK=N rooms), SGLANG_DSA_P_RECORDS: hashes of the pool
     record pages a plain page copy sends (no staging), in FP8RopeSender._xfer_check's line format."""
@@ -831,7 +915,10 @@ def xfer_check_records(
         sent = flat.view(capacity, FP8ROPE_PAGE_BYTES)[pages]
         logger.info(
             "DSA_D576_XFER P room=%s entry=%d d_layer=%d chunk_page0=%d %s pages=%s",
-            room, i, j, 0,
+            room,
+            i,
+            j,
+            0,
             _xfer_record_stats(sent.view(-1, FP8ROPE_RECORD)),
             ",".join(f"{p}:{h}" for p, h in zip(dst, _xfer_page_hash(sent))),
         )
@@ -851,6 +938,7 @@ class FP8RopeSender:
     def __init__(self, manager):
         import numpy as np
         import torch
+
         from sglang.kernels.ops.attention.dsa.nvfp4_fp8rope_pconvert import (
             convert_rows_to_records_bulk,
         )
@@ -884,7 +972,9 @@ class FP8RopeSender:
         device = f"cuda:{kv_args.gpu_id}"
         pool, pool_type = _get_custom_mem_pool(device)
         if pool is None or pool_type != "NVLINK":
-            raise ValueError("DSA_D576_PSEND requires the configured NVLINK custom pool")
+            raise ValueError(
+                "DSA_D576_PSEND requires the configured NVLINK custom pool"
+            )
         self.buffer = StagingBuffer(
             self.entries * self.max_pages * FP8ROPE_PAGE_BYTES,
             device,
@@ -895,7 +985,9 @@ class FP8RopeSender:
         self.src_ptrs = torch.tensor(
             kv_args.kv_data_ptrs, dtype=torch.int64, device=device
         )
-        self.pages_host = torch.empty(self.max_pages, dtype=torch.int64, pin_memory=True)
+        self.pages_host = torch.empty(
+            self.max_pages, dtype=torch.int64, pin_memory=True
+        )
         self.pages_host_np = self.pages_host.numpy()
         self.pages_dev = torch.empty(self.max_pages, dtype=torch.int64, device=device)
         self.entry_index = np.arange(self.entries, dtype=np.int64)[:, None]
@@ -942,7 +1034,12 @@ class FP8RopeSender:
             bases[i, 0] = destination_ptrs[j]
             dst_entry[i] = j
         # Holding the lists keeps their identity valid for the `is` check above.
-        self._dst_cache[session] = (destination_ptrs, destination_layer_ids, bases, dst_entry)
+        self._dst_cache[session] = (
+            destination_ptrs,
+            destination_layer_ids,
+            bases,
+            dst_entry,
+        )
         self._dst_entry = dst_entry
         return bases
 
@@ -970,7 +1067,9 @@ class FP8RopeSender:
         if total == 0:
             return 0
         if src_all.min() < 0 or src_all.max() >= self.src_capacity or dst_all.min() < 0:
-            raise ValueError("DSA_D576_PSEND page vector exceeds the registered KV buffer")
+            raise ValueError(
+                "DSA_D576_PSEND page vector exceeds the registered KV buffer"
+            )
         dst_bases = self._destination_bases(
             session, destination_ptrs, destination_layer_ids
         )
@@ -1061,8 +1160,13 @@ class FP8RopeSender:
             ph = _xfer_page_hash(staging[i])
             logger.info(
                 "DSA_D576_XFER P room=%s entry=%d d_layer=%d chunk_page0=%d %s pages=%s",
-                room, i, self._dst_entry[i], begin,
-                _xfer_record_stats(staging[i].view(-1, FP8ROPE_PAGE_BYTES // PAGE_SIZE)),
+                room,
+                i,
+                self._dst_entry[i],
+                begin,
+                _xfer_record_stats(
+                    staging[i].view(-1, FP8ROPE_PAGE_BYTES // PAGE_SIZE)
+                ),
                 ",".join(f"{p}:{h}" for p, h in zip(dst.tolist(), ph)),
             )
 
@@ -1112,7 +1216,24 @@ class FP8RopeSender:
 
 
 # ---- Proof-only bridge check and timing (env-gated; see the module docstring) ----
-_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+_E2M1 = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
 
 
 def _bridge_check_layer(packed, source_pages, scratch):
@@ -1125,6 +1246,7 @@ def _bridge_check_layer(packed, source_pages, scratch):
     accepted), so a kernel fault the core gather shares with the bridge still shows.
     """
     import torch
+
     from sglang.kernels.ops.attention.dsa import nvfp4_mla_row360_layout as row360
     from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360 import gather_dequant
 
@@ -1132,12 +1254,20 @@ def _bridge_check_layer(packed, source_pages, scratch):
     stride = packed.shape[-1]
     rows = scratch.shape[0]
     slots = torch.tensor(
-        [p * PAGE_SIZE + o for p in (int(p) for p in source_pages) for o in range(PAGE_SIZE)],
+        [
+            p * PAGE_SIZE + o
+            for p in (int(p) for p in source_pages)
+            for o in range(PAGE_SIZE)
+        ],
         dtype=torch.int32,
         device=device,
     )
-    g32 = torch.tensor([row360.GLOBAL_DEQUANT_SCALE], dtype=torch.float32, device=device)
-    expected = torch.empty((rows, row360.HEAD_DIM), dtype=torch.float8_e4m3fn, device=device)
+    g32 = torch.tensor(
+        [row360.GLOBAL_DEQUANT_SCALE], dtype=torch.float32, device=device
+    )
+    expected = torch.empty(
+        (rows, row360.HEAD_DIM), dtype=torch.float8_e4m3fn, device=device
+    )
     gather_dequant(packed, slots, g32, expected)
     got = scratch.reshape(rows, row360.HEAD_DIM).view(torch.uint8)
     mismatch = int((got != expected.view(torch.uint8)).sum())
@@ -1158,22 +1288,50 @@ def _bridge_check_layer(packed, source_pages, scratch):
 
     main_groups = row360.MAIN_GROUPS
     nope_codes = codes(slice(0, row360.main_data_offset(main_groups)))  # [rows, 512]
-    nope_scale = (scales(slice(row360.SCALE_OFFSET, row360.SCALE_OFFSET + main_groups)) * g).half()
+    nope_scale = (
+        scales(slice(row360.SCALE_OFFSET, row360.SCALE_OFFSET + main_groups)) * g
+    ).half()
     nope = fp8(lut[nope_codes].half() * nope_scale.repeat_interleave(16, dim=1))
     ref_bad = int((got[:, : main_groups * 16] != nope).sum())
     groups = range(row360.RESIDUAL_GROUPS)
-    m = lut[codes([o + k for r in groups for o in (row360.residual_main_data_offset(r),) for k in range(8)])]
-    r_ = lut[codes([o + k for r in groups for o in (row360.residual_res_data_offset(r),) for k in range(8)])]
-    mc = (scales([row360.residual_main_scale_offset(r) for r in groups]) * g).repeat_interleave(16, dim=1)
-    rc = (scales([row360.residual_res_scale_offset(r) for r in groups]) * g).repeat_interleave(16, dim=1)
+    m = lut[
+        codes(
+            [
+                o + k
+                for r in groups
+                for o in (row360.residual_main_data_offset(r),)
+                for k in range(8)
+            ]
+        )
+    ]
+    r_ = lut[
+        codes(
+            [
+                o + k
+                for r in groups
+                for o in (row360.residual_res_data_offset(r),)
+                for k in range(8)
+            ]
+        )
+    ]
+    mc = (
+        scales([row360.residual_main_scale_offset(r) for r in groups]) * g
+    ).repeat_interleave(16, dim=1)
+    rc = (
+        scales([row360.residual_res_scale_offset(r) for r in groups]) * g
+    ).repeat_interleave(16, dim=1)
     a, b = m * mc, r_ * rc
     rope = got[:, main_groups * 16 :]
-    ok = (rope == fp8(a + b)) | (rope == fp8((m.double() * mc.double() + b.double()).float()))
+    ok = (rope == fp8(a + b)) | (
+        rope == fp8((m.double() * mc.double() + b.double()).float())
+    )
     ok |= rope == fp8((r_.double() * rc.double() + a.double()).float())
     ref_bad += int((~ok).sum())
     res_scales = src[:, [row360.residual_res_scale_offset(r) for r in groups]]
     main_scales = src[:, [row360.residual_main_scale_offset(r) for r in groups]]
-    host_loaded = int(((res_scales == 0).all(dim=1) & (main_scales != 0).any(dim=1)).sum())
+    host_loaded = int(
+        ((res_scales == 0).all(dim=1) & (main_scales != 0).any(dim=1)).sum()
+    )
     return mismatch, ref_bad, host_loaded
 
 
@@ -1246,8 +1404,12 @@ class _AmaxSat:
 
         self.pool = pool
         self.armed = False
-        self.counts = torch.zeros((pool.layer_num, 5), dtype=torch.int64, device=pool.device)
-        self.amax = torch.zeros((pool.layer_num,), dtype=torch.float32, device=pool.device)
+        self.counts = torch.zeros(
+            (pool.layer_num, 5), dtype=torch.int64, device=pool.device
+        )
+        self.amax = torch.zeros(
+            (pool.layer_num,), dtype=torch.float32, device=pool.device
+        )
         self.original = pool.set_mla_kv_buffer
 
     @classmethod
@@ -1257,11 +1419,24 @@ class _AmaxSat:
             stats = pool._nvfp4_amax_sat = cls(pool)
             original = stats.original
 
-            def set_mla_kv_buffer(layer, loc_info, cache_k_nope, cache_k_rope, layer_id_override=None):
-                original(layer, loc_info, cache_k_nope, cache_k_rope, layer_id_override=layer_id_override)
+            def set_mla_kv_buffer(
+                layer, loc_info, cache_k_nope, cache_k_rope, layer_id_override=None
+            ):
+                original(
+                    layer,
+                    loc_info,
+                    cache_k_nope,
+                    cache_k_rope,
+                    layer_id_override=layer_id_override,
+                )
                 if stats.armed:
-                    stats.add(layer_id_override if layer_id_override is not None else layer.layer_id,
-                              cache_k_nope, cache_k_rope)
+                    stats.add(
+                        layer_id_override
+                        if layer_id_override is not None
+                        else layer.layer_id,
+                        cache_k_nope,
+                        cache_k_rope,
+                    )
 
             pool.set_mla_kv_buffer = set_mla_kv_buffer
         return stats
@@ -1287,8 +1462,10 @@ class _AmaxSat:
             )
         )
         self.counts[idx].add_(row)
-        top = torch.maximum(nope_abs.amax() if nope.numel() else nope_abs.new_zeros(()),
-                            rope_abs.amax() if rope.numel() else rope_abs.new_zeros(()))
+        top = torch.maximum(
+            nope_abs.amax() if nope.numel() else nope_abs.new_zeros(()),
+            rope_abs.amax() if rope.numel() else rope_abs.new_zeros(()),
+        )
         torch.maximum(self.amax[idx], top, out=self.amax[idx])
 
     def log(self, when):

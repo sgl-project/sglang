@@ -42,7 +42,8 @@ SGL_DEVICE T* assume_global(T* ptr) {
  * out = T(residual * w * rstd), so both outputs equal the unfused _splitk_sum + fused_add_rmsnorm chain's.
  */
 template <int64_t kDim, int64_t kSplit, bool kUsePDL>
-__global__ __launch_bounds__(kDim / 16) void splitk_add_rmsnorm_kernel(const SplitKAddRMSNormParams __grid_constant__ params) {
+__global__
+__launch_bounds__(kDim / 16) void splitk_add_rmsnorm_kernel(const SplitKAddRMSNormParams __grid_constant__ params) {
   using namespace device;
   using T2 = packed_t<bf16_t>;
   constexpr uint32_t kPacks = 8;
@@ -94,7 +95,8 @@ __global__ __launch_bounds__(kDim / 16) void splitk_add_rmsnorm_kernel(const Spl
   const auto residual_ptr = assume_global(pointer::offset<bf16_t>(params.residual, row * params.residual_stride));
   res.load(residual_ptr, tid);
 #pragma unroll
-  for (uint32_t j = 0; j < kPacks; ++j) x[j] = SumOp::reduce(x[j], res[j]);
+  for (uint32_t j = 0; j < kPacks; ++j)
+    x[j] = SumOp::reduce(x[j], res[j]);
   x.store(residual_ptr, tid);
 
   float acc0 = 0.0f, acc1 = 0.0f;
@@ -115,7 +117,8 @@ __global__ __launch_bounds__(kDim / 16) void splitk_add_rmsnorm_kernel(const Spl
   __syncthreads();
   sum = 0.0f;
 #pragma unroll
-  for (uint32_t w = 0; w < kWarps; ++w) sum += s_partial[w];
+  for (uint32_t w = 0; w < kWarps; ++w)
+    sum += s_partial[w];
   const float r = math::rsqrt(sum * kInvDim + params.eps);
 
   vec_t out;

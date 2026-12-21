@@ -68,7 +68,9 @@ def nvfp4_mla_row_bytes(head_dim: int, records: bool | None = None) -> int:
     """Row stride of the pool's packed rows: 352 for records (``records`` None: SGLANG_DSA_P_RECORDS),
     else 360 content bytes at stride 368 or 360."""
     if head_dim != row360.HEAD_DIM:
-        raise ValueError(f"the NVFP4 MLA row needs head_dim {row360.HEAD_DIM}, got {head_dim}")
+        raise ValueError(
+            f"the NVFP4 MLA row needs head_dim {row360.HEAD_DIM}, got {head_dim}"
+        )
     if records if records is not None else _records_enabled():
         return RECORD_ROW_STRIDE
     return row360.row_stride()
@@ -126,7 +128,11 @@ def _cuda_gather_module(records: bool = False) -> Module:
     cold build may run inside CUDA Graph capture; neither format has a portable
     fallback (its writer is JIT too)."""
     try:
-        return _jit_nvfp4_fp8rope_gather_module() if records else _jit_nvfp4_mla_gather_module()
+        return (
+            _jit_nvfp4_fp8rope_gather_module()
+            if records
+            else _jit_nvfp4_mla_gather_module()
+        )
     except Exception as error:
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
@@ -146,7 +152,9 @@ def preload_nvfp4_mla_gather(device: torch.device, head_dim: int) -> None:
     gather when SGLANG_DSA_P_RECORDS is on: callers do not pass the row width)."""
     del device
     if head_dim != row360.HEAD_DIM:
-        raise ValueError(f"the NVFP4 MLA row needs head_dim {row360.HEAD_DIM}, got {head_dim}")
+        raise ValueError(
+            f"the NVFP4 MLA row needs head_dim {row360.HEAD_DIM}, got {head_dim}"
+        )
     _cuda_gather_module()
     _log_gather_path_once("CUDA")
     if _records_enabled():
@@ -169,7 +177,11 @@ def gather_records_paged(
     if page_stride_bytes is None:
         page_stride_bytes = page_size * rows.stride(0)
     _cuda_gather_module(records=True).gather_paged(
-        rows, indices.reshape(-1), output.view(output.shape[0], row360.HEAD_DIM), page_size, page_stride_bytes
+        rows,
+        indices.reshape(-1),
+        output.view(output.shape[0], row360.HEAD_DIM),
+        page_size,
+        page_stride_bytes,
     )
     return output
 
@@ -237,7 +249,9 @@ def gather_dequant_nvfp4_mla_cache_generation(
         return compact_kv, compact_indices
 
     if _is_records(kv_cache):
-        _cuda_gather_module(records=True).gather(kv_cache, physical_indices, output, compact_indices)
+        _cuda_gather_module(records=True).gather(
+            kv_cache, physical_indices, output, compact_indices
+        )
         _log_gather_path_once("CUDA records")
         return compact_kv, compact_indices
     _cuda_gather_module().gather(
@@ -250,7 +264,9 @@ def gather_dequant_nvfp4_mla_cache_generation(
     _log_gather_path_once("CUDA")
     ctx = _shadow_context_tokens(seq_lens_cpu) if shadow else None
     if ctx is not None and not torch.cuda.is_current_stream_capturing():
-        _shadow_generation(kv_cache, physical_indices, global_scale, output, compact_indices, ctx)
+        _shadow_generation(
+            kv_cache, physical_indices, global_scale, output, compact_indices, ctx
+        )
     return compact_kv, compact_indices
 
 
@@ -327,7 +343,9 @@ def gather_dequant_nvfp4_mla_cache(
         result = compact_kv, compact_indices
     ctx = None if _is_records(kv_cache) else _shadow_context_tokens(seq_lens_cpu)
     if ctx is not None:
-        _shadow_context(kv_cache, physical_indices, global_scale, compaction, result[0], ctx)
+        _shadow_context(
+            kv_cache, physical_indices, global_scale, compaction, result[0], ctx
+        )
     return result
 
 
@@ -363,7 +381,9 @@ def _gather_counted_rows(
             kv_cache, rows, output, torch.empty_like(rows), global_scale, count
         )
         _log_gather_path_once("context-device")
-    return output.view(padded_rows // page_size, 1, page_size, head_dim), compact_indices
+    return output.view(
+        padded_rows // page_size, 1, page_size, head_dim
+    ), compact_indices
 
 
 @triton.jit
@@ -390,10 +410,16 @@ def _shadow_tag() -> str:
     import time
 
     d = torch.distributed
-    return "pid=%d rank=%d t=%.3f" % (os.getpid(), d.get_rank() if d.is_available() and d.is_initialized() else -1, time.time())
+    return "pid=%d rank=%d t=%.3f" % (
+        os.getpid(),
+        d.get_rank() if d.is_available() and d.is_initialized() else -1,
+        time.time(),
+    )
 
 
-def _maybe_dump_compact_input(physical_indices: torch.Tensor, num_slots: int, capacity: int) -> None:
+def _maybe_dump_compact_input(
+    physical_indices: torch.Tensor, num_slots: int, capacity: int
+) -> None:
     if _compact_dump_state["done"] or physical_indices.numel() < 16384 * 2048:
         return
     device = torch.cuda.current_device()
@@ -417,7 +443,12 @@ def _maybe_dump_compact_input(physical_indices: torch.Tensor, num_slots: int, ca
             },
             path,
         )
-        logger.info("[nvfp4_compact_dump] wrote %s numel=%d num_slots=%d", path, physical_indices.numel(), num_slots)
+        logger.info(
+            "[nvfp4_compact_dump] wrote %s numel=%d num_slots=%d",
+            path,
+            physical_indices.numel(),
+            num_slots,
+        )
     except Exception as e:  # micro-only diagnostic: never take the rank down
         logger.warning("[nvfp4_compact_dump] failed: %r", e)
 
@@ -431,7 +462,9 @@ def compact_selected_slots_device(
         _maybe_dump_compact_input(physical_indices, num_slots, capacity)
     mode = _FUSED_SLOT_COMPACTION
     if mode == "0" or _fused_slot_failed:
-        return _compact_selected_slots_device_stock(physical_indices, num_slots=num_slots, capacity=capacity)
+        return _compact_selected_slots_device_stock(
+            physical_indices, num_slots=num_slots, capacity=capacity
+        )
     try:
         from sglang.kernels.ops.attention.dsa.slot_compact import (
             compact_selected_slots_device_fused,
@@ -439,15 +472,28 @@ def compact_selected_slots_device(
         )
 
         if not fused_slot_compaction_applies(physical_indices):
-            return _compact_selected_slots_device_stock(physical_indices, num_slots=num_slots, capacity=capacity)
-        fused = compact_selected_slots_device_fused(physical_indices, num_slots=num_slots, capacity=capacity)
-    except Exception as e:  # build failure: fall back for the life of the process (eager prefill only)
+            return _compact_selected_slots_device_stock(
+                physical_indices, num_slots=num_slots, capacity=capacity
+            )
+        fused = compact_selected_slots_device_fused(
+            physical_indices, num_slots=num_slots, capacity=capacity
+        )
+    except (
+        Exception
+    ) as e:  # build failure: fall back for the life of the process (eager prefill only)
         _fused_slot_failed = True
-        logger.warning("The fused NVFP4 slot compaction is disabled; falling back to the stock path: %r", e)
-        return _compact_selected_slots_device_stock(physical_indices, num_slots=num_slots, capacity=capacity)
+        logger.warning(
+            "The fused NVFP4 slot compaction is disabled; falling back to the stock path: %r",
+            e,
+        )
+        return _compact_selected_slots_device_stock(
+            physical_indices, num_slots=num_slots, capacity=capacity
+        )
     if mode != "shadow":
         return fused
-    stock = _compact_selected_slots_device_stock(physical_indices, num_slots=num_slots, capacity=capacity)
+    stock = _compact_selected_slots_device_stock(
+        physical_indices, num_slots=num_slots, capacity=capacity
+    )
     count = int(stock[2].item())
     ok = (
         int(fused[2].item()) == count
@@ -460,7 +506,12 @@ def compact_selected_slots_device(
     if not ok or stats["calls"] % 50 == 1:
         logger.info(
             "[nvfp4_compact shadow] %s numel=%d distinct=%d equal=%s calls=%d bad=%d",
-            _shadow_tag(), physical_indices.numel(), count, ok, stats["calls"], stats["bad"],
+            _shadow_tag(),
+            physical_indices.numel(),
+            count,
+            ok,
+            stats["calls"],
+            stats["bad"],
         )
     return stock
 
@@ -589,7 +640,24 @@ _shadow_calls = 0
 _shadow_totals: dict[str, int] = {}
 _shadow_coverage = {"max_ctx": 0, "max_rows": 0, "host_gathers": 0}
 _shadow_layer_ids: dict[int, int] = {}
-_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+_E2M1_VALUES = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
 
 
 def _shadow_calls_left() -> int:
@@ -661,31 +729,56 @@ def shadow_counts(
     rope = row360.HEAD_DIM - row360.RESIDUAL_DIM
     lut = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=new_rows.device)
     g = global_scale.reshape(()).float()
-    res_data = [row360.residual_res_data_offset(r) for r in range(row360.RESIDUAL_GROUPS)]
-    res_scales = [row360.residual_res_scale_offset(r) for r in range(row360.RESIDUAL_GROUPS)]
-    main = lut[_nibbles(host_rows[:, row360.HOST_ROPE_MAIN_OFFSET : row360.HOST_SCALE_OFFSET])]
+    res_data = [
+        row360.residual_res_data_offset(r) for r in range(row360.RESIDUAL_GROUPS)
+    ]
+    res_scales = [
+        row360.residual_res_scale_offset(r) for r in range(row360.RESIDUAL_GROUPS)
+    ]
+    main = lut[
+        _nibbles(host_rows[:, row360.HOST_ROPE_MAIN_OFFSET : row360.HOST_SCALE_OFFSET])
+    ]
     main_combined = (
-        _e4m3_values(host_rows[:, row360.HOST_ROPE_SCALE_OFFSET : row360.HOST_ROW_BYTES]) * g
+        _e4m3_values(
+            host_rows[:, row360.HOST_ROPE_SCALE_OFFSET : row360.HOST_ROW_BYTES]
+        )
+        * g
     ).repeat_interleave(16, dim=1)
-    residual = lut[_nibbles(torch.cat([device_rows[:, o : o + 8] for o in res_data], dim=1))]
-    residual_combined = (_e4m3_values(device_rows[:, res_scales]) * g).repeat_interleave(16, dim=1)
+    residual = lut[
+        _nibbles(torch.cat([device_rows[:, o : o + 8] for o in res_data], dim=1))
+    ]
+    residual_combined = (
+        _e4m3_values(device_rows[:, res_scales]) * g
+    ).repeat_interleave(16, dim=1)
     main_term = main * main_combined
     residual_term = residual * residual_combined
     unfused = _to_e4m3_bytes(main_term + residual_term)
     # An E2M1 value times an FP32 scale is exact in FP64, so these are single roundings.
-    fma_main = _to_e4m3_bytes((main.double() * main_combined.double() + residual_term.double()).float())
-    fma_residual = _to_e4m3_bytes((residual.double() * residual_combined.double() + main_term.double()).float())
+    fma_main = _to_e4m3_bytes(
+        (main.double() * main_combined.double() + residual_term.double()).float()
+    )
+    fma_residual = _to_e4m3_bytes(
+        (residual.double() * residual_combined.double() + main_term.double()).float()
+    )
     new_rope, old_rope = new_rows[:, rope:], old_rows[:, rope:]
     # Host-loaded rows: RoPE residual scales 0 but main scales set (the writer stores both >= 2^-9).
-    rope_main_scales = [row360.residual_main_scale_offset(r) for r in range(row360.RESIDUAL_GROUPS)]
-    host_loaded = (device_rows[:, res_scales] == 0).all(dim=1) & (device_rows[:, rope_main_scales] != 0).any(dim=1)
+    rope_main_scales = [
+        row360.residual_main_scale_offset(r) for r in range(row360.RESIDUAL_GROUPS)
+    ]
+    host_loaded = (device_rows[:, res_scales] == 0).all(dim=1) & (
+        device_rows[:, rope_main_scales] != 0
+    ).any(dim=1)
     split = (unfused != fma_main) | (unfused != fma_residual)
     return {
         "nope_mismatch": int((new_rows[:, :rope] != old_rows[:, :rope]).sum()),
         "core_mismatch": int((new_rows != core_rows).sum()),
         "rope_main_mismatch": int((old_rope != _to_e4m3_bytes(main_term)).sum()),
         "rope_residual_mismatch": int(
-            ((new_rope != unfused) & (new_rope != fma_main) & (new_rope != fma_residual)).sum()
+            (
+                (new_rope != unfused)
+                & (new_rope != fma_main)
+                & (new_rope != fma_residual)
+            ).sum()
         ),
         "rope_changed": int((new_rope != old_rope).sum()),
         "fma_split": int(split.sum()),
@@ -697,10 +790,16 @@ def shadow_counts(
 
 
 def _shadow_rows(
-    kv_cache: torch.Tensor, slots: torch.Tensor, new_rows: torch.Tensor, global_scale: torch.Tensor
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    new_rows: torch.Tensor,
+    global_scale: torch.Tensor,
 ) -> dict[str, int]:
     """shadow_counts for staged rows ``new_rows`` [v, 576] uint8 of pool slots ``slots`` [v]."""
-    from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360 import gather_dequant, pack_layers
+    from sglang.kernels.ops.attention.dsa.nvfp4_mla_row360 import (
+        gather_dequant,
+        pack_layers,
+    )
 
     device = kv_cache.device
     num_slots, stride = kv_cache.shape[0], kv_cache.shape[2]
@@ -710,10 +809,14 @@ def _shadow_rows(
     for start in range(0, slots.numel(), _SHADOW_CHUNK_ROWS):
         chunk = slots[start : start + _SHADOW_CHUNK_ROWS].to(torch.int32)
         n = chunk.numel()
-        stage = torch.empty((n, 1, 1, row360.HOST_ROW_BYTES), dtype=torch.uint8, device=device)
+        stage = torch.empty(
+            (n, 1, 1, row360.HOST_ROW_BYTES), dtype=torch.uint8, device=device
+        )
         pack_layers(layer_ptrs, chunk, stage, stride)
         host = stage.view(n, row360.HOST_ROW_BYTES)
-        old = torch.empty((n, 1, row360.HEAD_DIM), dtype=torch.float8_e4m3fn, device=device)
+        old = torch.empty(
+            (n, 1, row360.HEAD_DIM), dtype=torch.float8_e4m3fn, device=device
+        )
         _jit_h28_gather_module().gather(
             host.view(n, 1, row360.HOST_ROW_BYTES),
             torch.arange(n, dtype=torch.int32, device=device).view(1, n),
@@ -721,7 +824,9 @@ def _shadow_rows(
             torch.empty((1, n), dtype=torch.int32, device=device),
             global_scale,
         )
-        core = torch.empty((n, row360.HEAD_DIM), dtype=torch.float8_e4m3fn, device=device)
+        core = torch.empty(
+            (n, row360.HEAD_DIM), dtype=torch.float8_e4m3fn, device=device
+        )
         gather_dequant(kv_cache, chunk, global_scale, core)
         counts = shadow_counts(
             new_rows[start : start + n],
@@ -757,7 +862,11 @@ def _shadow_context(
         count = unique_slots.numel()
     live = min(n, count, unique_slots.numel())
     # The production path the env selects (dsa_backend: SGLANG_NVFP4_DEVICE_COMPACTION=1 -> device compaction).
-    expect = "context-device" if os.environ.get("SGLANG_NVFP4_DEVICE_COMPACTION", "0") == "1" else "context-nonzero"
+    expect = (
+        "context-device"
+        if os.environ.get("SGLANG_NVFP4_DEVICE_COMPACTION", "0") == "1"
+        else "context-nonzero"
+    )
     counts = {
         "path_mismatch": int(path != expect),
         "count_mismatch": int(count != n),
@@ -773,7 +882,9 @@ def _shadow_context(
             global_scale,
         )
     )
-    _shadow_log(f"{path} expect={expect}", kv_cache, physical_indices.numel(), n, ctx, counts)
+    _shadow_log(
+        f"{path} expect={expect}", kv_cache, physical_indices.numel(), n, ctx, counts
+    )
 
 
 def _shadow_generation(
@@ -787,7 +898,9 @@ def _shadow_generation(
     flat = physical_indices.reshape(-1)
     total = flat.numel()
     valid = (flat >= 0) & (flat < kv_cache.shape[0])
-    expected = torch.where(valid, torch.arange(total, dtype=torch.int32, device=flat.device), -1)
+    expected = torch.where(
+        valid, torch.arange(total, dtype=torch.int32, device=flat.device), -1
+    )
     counts = {"compact_mismatch": int((compact_indices.reshape(-1) != expected).sum())}
     counts.update(
         _shadow_rows(
@@ -801,7 +914,12 @@ def _shadow_generation(
 
 
 def _shadow_log(
-    path: str, kv_cache: torch.Tensor, pairs: int, rows: int, ctx: int, counts: dict[str, int]
+    path: str,
+    kv_cache: torch.Tensor,
+    pairs: int,
+    rows: int,
+    ctx: int,
+    counts: dict[str, int],
 ) -> None:
     global _shadow_remaining, _shadow_calls
     layer = _shadow_layer_ids.get(kv_cache.data_ptr(), f"?{kv_cache.data_ptr():#x}")

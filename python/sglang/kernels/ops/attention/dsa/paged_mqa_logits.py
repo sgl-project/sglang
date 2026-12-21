@@ -6,13 +6,27 @@ from collections.abc import Callable
 
 import torch
 
-
-CAP8_ROWS = (6, 7, 8)  # N = 32 * rows must fit the 256-column single-MMA TMEM accumulator
+CAP8_ROWS = (
+    6,
+    7,
+    8,
+)  # N = 32 * rows must fit the 256-column single-MMA TMEM accumulator
 
 
 def can_use_cutedsl_cap8(
-    q, kv, weights, context_lens, schedule, block_tables, max_seq_len,
-    *, B, next_n, q_offset, extend_lens, graph_query_group_size=None,
+    q,
+    kv,
+    weights,
+    context_lens,
+    schedule,
+    block_tables,
+    max_seq_len,
+    *,
+    B,
+    next_n,
+    q_offset,
+    extend_lens,
+    graph_query_group_size=None,
 ) -> bool:
     """The 32-head FP8 ABI with next_n verify rows per request (next_n in CAP8_ROWS); no tensor-value/host reads."""
     return (
@@ -59,16 +73,31 @@ def can_use_cutedsl_cap8(
 
 
 def cutedsl_paged_mqa_logits_cap8(
-    q, kv, weights, context_lens, block_tables, schedule, max_seq_len, *, B, next_n=8,
+    q,
+    kv,
+    weights,
+    context_lens,
+    block_tables,
+    schedule,
+    max_seq_len,
+    *,
+    B,
+    next_n=8,
 ):
     from sglang.kernels.ops.attention.dsa.cutedsl_paged_mqa_logits import (
         CuteDSLPagedMQALogitsRunner,
     )
 
     return CuteDSLPagedMQALogitsRunner.forward(
-        q.view(B, next_n, 32, 128), kv, weights, context_lens,
-        block_tables[::next_n], schedule, max_seq_len,
-        num_epi_subtiles=1, pipeline_flags={"max_w_in_reg": 8},
+        q.view(B, next_n, 32, 128),
+        kv,
+        weights,
+        context_lens,
+        block_tables[::next_n],
+        schedule,
+        max_seq_len,
+        num_epi_subtiles=1,
+        pipeline_flags={"max_w_in_reg": 8},
         block_table_strided=True,
     )
 

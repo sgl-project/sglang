@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
+from sglang.srt.mem_cache.events import PMICRO, pmicro_host_runs
 from sglang.srt.mem_cache.hicache_key_scheme import (
     UnifiedKVPlan,
     namespace_digest,
@@ -48,7 +49,6 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
-from sglang.srt.mem_cache.events import PMICRO, pmicro_host_runs
 from sglang.srt.mem_cache.prefetch_timing import prefetch_timing
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_memory, get_parallel
@@ -1577,8 +1577,11 @@ class HiCacheController:
                     continue
                 self._on_prefetch_dequeue(operation)
                 if timing is not None:
-                    timing.record("dequeue", operation.request_id,
-                                  queued_s=time.monotonic() - operation.start_time)
+                    timing.record(
+                        "dequeue",
+                        operation.request_id,
+                        queued_s=time.monotonic() - operation.start_time,
+                    )
                 query_start = time.monotonic()
                 try:
                     if operation.is_terminated():
@@ -1596,18 +1599,24 @@ class HiCacheController:
                     )
                     hash_value, storage_hit_count = [], 0
                 if timing is not None:
-                    timing.record("query", operation.request_id,
-                                  dur_s=time.monotonic() - query_start,
-                                  local_tokens=operation.local_query_tokens)
+                    timing.record(
+                        "query",
+                        operation.request_id,
+                        dur_s=time.monotonic() - query_start,
+                        local_tokens=operation.local_query_tokens,
+                    )
 
                 min_start = time.monotonic()
                 storage_hit_count = self._sync_prefetch_hit_query(
                     operation, storage_hit_count
                 )
                 if timing is not None:
-                    timing.record("min", operation.request_id,
-                                  dur_s=time.monotonic() - min_start,
-                                  agreed_tokens=storage_hit_count)
+                    timing.record(
+                        "min",
+                        operation.request_id,
+                        dur_s=time.monotonic() - min_start,
+                        agreed_tokens=storage_hit_count,
+                    )
 
                 # Record the TP-synced hit count; the scheduler thread decides
                 # at drain time whether to revoke (below threshold) or allocate.

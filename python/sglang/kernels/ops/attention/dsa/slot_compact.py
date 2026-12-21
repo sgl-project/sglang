@@ -19,9 +19,15 @@ def _module():
             ("scatter_remap", "sglang::slot_compact::SlotCompact::scatter_remap"),
             ("mark_bits", "sglang::slot_compact::SlotCompact::mark_bits"),
             ("popc", "sglang::slot_compact::SlotCompact::popc"),
-            ("scatter_remap_bits", "sglang::slot_compact::SlotCompact::scatter_remap_bits"),
+            (
+                "scatter_remap_bits",
+                "sglang::slot_compact::SlotCompact::scatter_remap_bits",
+            ),
             ("pack", "sglang::slot_compact::SlotCompact::pack"),
-            ("scatter_remap_packed", "sglang::slot_compact::SlotCompact::scatter_remap_packed"),
+            (
+                "scatter_remap_packed",
+                "sglang::slot_compact::SlotCompact::scatter_remap_packed",
+            ),
         ],
         extra_cuda_cflags=["-O3", "-DNDEBUG"],
     )
@@ -45,9 +51,13 @@ def compact_selected_slots_device_v1(
     marks = torch.zeros(num_slots, dtype=torch.int32, device=physical_indices.device)
     module.mark(physical_indices, marks)
     inclusive = torch.cumsum(marks, 0, dtype=torch.int32)
-    unique_slots = torch.empty(capacity, dtype=torch.int32, device=physical_indices.device)
+    unique_slots = torch.empty(
+        capacity, dtype=torch.int32, device=physical_indices.device
+    )
     compact_indices = torch.empty_like(physical_indices)
-    module.scatter_remap(physical_indices, compact_indices, marks, inclusive, unique_slots, capacity)
+    module.scatter_remap(
+        physical_indices, compact_indices, marks, inclusive, unique_slots, capacity
+    )
     return unique_slots, compact_indices, inclusive[-1:]
 
 
@@ -62,9 +72,13 @@ def compact_selected_slots_device_bits(
     counts = torch.empty_like(bits)
     module.popc(bits, counts)
     incl = torch.cumsum(counts, 0, dtype=torch.int32)
-    unique_slots = torch.empty(capacity, dtype=torch.int32, device=physical_indices.device)
+    unique_slots = torch.empty(
+        capacity, dtype=torch.int32, device=physical_indices.device
+    )
     compact_indices = torch.empty_like(physical_indices)
-    module.scatter_remap_bits(physical_indices, compact_indices, bits, incl, unique_slots, capacity)
+    module.scatter_remap_bits(
+        physical_indices, compact_indices, bits, incl, unique_slots, capacity
+    )
     return unique_slots, compact_indices, incl[-1:]
 
 
@@ -81,9 +95,13 @@ def compact_selected_slots_device_packed(
     incl = torch.cumsum(counts, 0, dtype=torch.int32)
     table = torch.empty(2 * words, dtype=torch.int32, device=physical_indices.device)
     module.pack(bits, incl, table)
-    unique_slots = torch.empty(capacity, dtype=torch.int32, device=physical_indices.device)
+    unique_slots = torch.empty(
+        capacity, dtype=torch.int32, device=physical_indices.device
+    )
     compact_indices = torch.empty_like(physical_indices)
-    module.scatter_remap_packed(physical_indices, compact_indices, table, unique_slots, capacity)
+    module.scatter_remap_packed(
+        physical_indices, compact_indices, table, unique_slots, capacity
+    )
     return unique_slots, compact_indices, incl[-1:]
 
 

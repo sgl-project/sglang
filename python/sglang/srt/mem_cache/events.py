@@ -23,15 +23,14 @@ from __future__ import annotations
 import logging
 import os
 import time
-from types import SimpleNamespace
 from array import array
 from itertools import pairwise
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 import msgspec
 import numpy as np
 
-from sglang.srt.environ import envs
 from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
@@ -40,6 +39,7 @@ from sglang.srt.disaggregation.kv_events import (
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.utils import (
     compute_node_event_hash_values,
     compute_node_hash_values,
@@ -75,7 +75,9 @@ def _uint_msgpack_rows(v):
     v = v.astype(np.uint64)
     length = np.where(v < 128, 1, np.where(v < 256, 2, np.where(v < 65536, 3, 5)))
     cols = np.empty((v.size, 5), np.uint8)
-    cols[:, 0] = np.where(length == 1, v, np.where(length == 2, 0xCC, np.where(length == 3, 0xCD, 0xCE)))
+    cols[:, 0] = np.where(
+        length == 1, v, np.where(length == 2, 0xCC, np.where(length == 3, 0xCD, 0xCE))
+    )
     cols[:, 1] = np.where(length == 2, v, np.where(length == 3, v >> 8, v >> 24)) & 255
     cols[:, 2] = np.where(length == 3, v, v >> 16) & 255
     cols[:, 3] = (v >> 8) & 255
@@ -111,8 +113,17 @@ def _bigram_pairs_body(ids, start: int, end: int) -> Optional[bytes]:
 
 
 # p-micro v4 (SGLANG_PMICRO_HOSTSTATS): per-process counters, flushed by the scheduler's PMICRO_HOSTSTAT line.
-PMICRO = dict(on=envs.SGLANG_PMICRO_HOSTSTATS.get(), d2h_subs=0, d2h_tokens=0, d2h_runs=0, rebacked=0,
-              kv_events=0, kv_blocks=0, kv_bytes=0, stat_ns=0)
+PMICRO = dict(
+    on=envs.SGLANG_PMICRO_HOSTSTATS.get(),
+    d2h_subs=0,
+    d2h_tokens=0,
+    d2h_runs=0,
+    rebacked=0,
+    kv_events=0,
+    kv_blocks=0,
+    kv_bytes=0,
+    stat_ns=0,
+)
 # Node ids whose host copy was removed (record_remove with medium CPU); a later backup of one is a re-backup.
 PMICRO_HOST_REMOVED: set = set()
 
@@ -142,7 +153,7 @@ class _RawTokenParts:
         self.count, self.parts = count, parts
 
     @classmethod
-    def of(cls, tokens) -> "_RawTokenParts":
+    def of(cls, tokens) -> _RawTokenParts:
         if isinstance(tokens, cls):
             return tokens
         if isinstance(tokens, msgspec.Raw):
@@ -261,8 +272,15 @@ class KVCacheEventRecorder:
         self._raw_tokens = self._batch_events and envs.SGLANG_KV_EVENTS_RAW_TOKENS.get()
         self._has_raw_parts = False
         # First N Raw runs are also built as tuples and byte-compared (a mismatch raises).
-        self._raw_verify_left = envs.SGLANG_KV_EVENTS_RAW_TOKENS_VERIFY.get() if self._raw_tokens else 0
-        self._raw_stats = [0, 0, 0, 0]  # raw runs, raw tokens, list runs, list tokens (bigram)
+        self._raw_verify_left = (
+            envs.SGLANG_KV_EVENTS_RAW_TOKENS_VERIFY.get() if self._raw_tokens else 0
+        )
+        self._raw_stats = [
+            0,
+            0,
+            0,
+            0,
+        ]  # raw runs, raw tokens, list runs, list tokens (bigram)
         self._raw_stats_t = time.monotonic()
         self.page_size = page_size
         self.dynamo_format = dynamo_format
@@ -274,15 +292,21 @@ class KVCacheEventRecorder:
         self._lazy_verify_left = _KVEV_LAZY_VERIFY if self._lazy else 0
         self._shadow: list = []
         if self._lazy:
-            logger.info("KV events lazy on (SGLANG_KV_EVENTS_LAZY): built in take(), verify %d takes", self._lazy_verify_left)
+            logger.info(
+                "KV events lazy on (SGLANG_KV_EVENTS_LAZY): built in take(), verify %d takes",
+                self._lazy_verify_left,
+            )
         if self._batch_events:
             self.record_store = self._record_store_fast
             if self.enabled:
-                logger.info("KV event batching on (SGLANG_HICACHE_BATCH_EVENTS): one BlockStored per page run")
+                logger.info(
+                    "KV event batching on (SGLANG_HICACHE_BATCH_EVENTS): one BlockStored per page run"
+                )
                 if self._raw_tokens:
                     logger.info(
                         "KV event Raw token_ids on (SGLANG_KV_EVENTS_RAW_TOKENS): bigram runs >= %d tokens, verify %d runs",
-                        _RAW_MIN_TOKENS, self._raw_verify_left,
+                        _RAW_MIN_TOKENS,
+                        self._raw_verify_left,
                     )
 
     def enqueue(self, event) -> None:
@@ -449,9 +473,18 @@ class KVCacheEventRecorder:
         )
 
         if self._lazy:
-            args = (SimpleNamespace(key=node.key), medium, session_id, event_hash_values,
-                    namespace_seed, parent_block_hash, lora_name)
-            self._lazy_record(0, args, node.key.extra_key is None and node.key.cache_salt is None)
+            args = (
+                SimpleNamespace(key=node.key),
+                medium,
+                session_id,
+                event_hash_values,
+                namespace_seed,
+                parent_block_hash,
+                lora_name,
+            )
+            self._lazy_record(
+                0, args, node.key.extra_key is None and node.key.cache_salt is None
+            )
             return
         self._record_store_batched(
             node,
@@ -488,7 +521,9 @@ class KVCacheEventRecorder:
                 continue
             body = (
                 _bigram_pairs_body(raw, start, end)
-                if self._raw_tokens and node.key.is_bigram and end - start >= _RAW_MIN_TOKENS
+                if self._raw_tokens
+                and node.key.is_bigram
+                and end - start >= _RAW_MIN_TOKENS
                 else None
             )
             if body is not None:
@@ -533,10 +568,15 @@ class KVCacheEventRecorder:
     def _verify_raw(self, page_tokens, raw, start: int, end: int) -> None:
         want = msgspec.msgpack.encode(list(pairwise(raw[start : end + 1])))
         if bytes(page_tokens) != want:
-            raise RuntimeError(f"KV event Raw token_ids differ from the tuple encoding: tokens {start}-{end}")
+            raise RuntimeError(
+                f"KV event Raw token_ids differ from the tuple encoding: tokens {start}-{end}"
+            )
         self._raw_verify_left -= 1
         logger.info(
-            "KV_EVENTS_RAW_VERIFY_OK tokens %d, %d bytes, %d runs left", end - start, len(want), self._raw_verify_left
+            "KV_EVENTS_RAW_VERIFY_OK tokens %d, %d bytes, %d runs left",
+            end - start,
+            len(want),
+            self._raw_verify_left,
         )
 
     def record_remove(self, node: Any, medium=None) -> None:
@@ -555,11 +595,15 @@ class KVCacheEventRecorder:
         namespace_seed = self._namespace_seed(node)
         if self._lazy:
             args = (event_hash_values, namespace_seed, len(node.key), medium)
-            self._lazy_record(1, args, node.key.extra_key is None and node.key.cache_salt is None)
+            self._lazy_record(
+                1, args, node.key.extra_key is None and node.key.cache_salt is None
+            )
             return
         self._build_remove(event_hash_values, namespace_seed, len(node.key), medium)
 
-    def _build_remove(self, event_hash_values, namespace_seed, logical_len, medium) -> None:
+    def _build_remove(
+        self, event_hash_values, namespace_seed, logical_len, medium
+    ) -> None:
         block_hashes = []
         page_index = 0
         for start in range(0, logical_len, self.page_size):
@@ -618,7 +662,9 @@ class KVCacheEventRecorder:
     @staticmethod
     def _finalize_raw(events) -> None:
         for event in events:
-            if isinstance(event, BlockStored) and isinstance(event.token_ids, _RawTokenParts):
+            if isinstance(event, BlockStored) and isinstance(
+                event.token_ids, _RawTokenParts
+            ):
                 event.token_ids = event.token_ids.raw()
 
     def _verify_lazy(self, events) -> None:
@@ -626,9 +672,16 @@ class KVCacheEventRecorder:
         self._finalize_raw(shadow)
         got, want = msgspec.msgpack.encode(events), msgspec.msgpack.encode(shadow)
         if got != want:
-            raise RuntimeError(f"KV events lazy != eager: {len(events)} vs {len(shadow)} events, {len(got)} vs {len(want)} bytes")
+            raise RuntimeError(
+                f"KV events lazy != eager: {len(events)} vs {len(shadow)} events, {len(got)} vs {len(want)} bytes"
+            )
         self._lazy_verify_left -= 1
-        logger.info("KV_EVENTS_LAZY_VERIFY_OK events %d, %d bytes, %d takes left", len(events), len(got), self._lazy_verify_left)
+        logger.info(
+            "KV_EVENTS_LAZY_VERIFY_OK events %d, %d bytes, %d takes left",
+            len(events),
+            len(got),
+            self._lazy_verify_left,
+        )
 
     def take(self) -> list:
         """Atomically takes all events and clears the queue.
@@ -646,7 +699,8 @@ class KVCacheEventRecorder:
             st, self._raw_stats = self._raw_stats, [0, 0, 0, 0]
             self._raw_stats_t = time.monotonic()
             logger.info(
-                "KV_EVENTS_RAW_STATS raw_runs=%d raw_tokens=%d list_runs=%d list_tokens=%d", *st
+                "KV_EVENTS_RAW_STATS raw_runs=%d raw_tokens=%d list_runs=%d list_tokens=%d",
+                *st,
             )
         if self._has_raw_parts:
             self._has_raw_parts = False
@@ -656,7 +710,11 @@ class KVCacheEventRecorder:
         if PMICRO["on"] and events:
             t0 = time.perf_counter_ns()
             PMICRO["kv_events"] += len(events)
-            PMICRO["kv_blocks"] += sum(len(e.block_hashes) for e in events if isinstance(e, (BlockStored, BlockRemoved)))
+            PMICRO["kv_blocks"] += sum(
+                len(e.block_hashes)
+                for e in events
+                if isinstance(e, (BlockStored, BlockRemoved))
+            )
             PMICRO["kv_bytes"] += len(msgspec.msgpack.encode(events))
             PMICRO["stat_ns"] += time.perf_counter_ns() - t0
         return events

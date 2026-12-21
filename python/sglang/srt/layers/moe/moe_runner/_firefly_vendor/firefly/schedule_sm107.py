@@ -423,9 +423,10 @@ class Rules(schedule.Rules):
         """The unit direct path's limits (``direct_unit``; with the split layout as the only copy also ``split_direct``)."""
         if not split:
             return direct_unit
-        return lambda m, n, topk, k, sms, sm_smem: direct_unit(
-            m, n, topk, k, sms, sm_smem
-        ) and split_direct(m, n, topk, k, sms, sm_smem)
+        return lambda m, n, topk, k, sms, sm_smem: (
+            direct_unit(m, n, topk, k, sms, sm_smem)
+            and split_direct(m, n, topk, k, sms, sm_smem)
+        )
 
     def down_pairs(self, m, topk, h, i, total_experts, fused):
         """``schedule.down_pairs``, and also where this module's ``down_pairs`` holds."""

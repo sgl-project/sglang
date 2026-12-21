@@ -45,6 +45,7 @@ def _async_logprob_d2h(tensor, copy_stream):
         copy_stream.wait_event(copied)
     return host
 
+
 if TYPE_CHECKING:
     from sglang.srt.managers.async_d2h_copy_worker import HostCopyDone
     from sglang.srt.managers.auxiliary_output import (

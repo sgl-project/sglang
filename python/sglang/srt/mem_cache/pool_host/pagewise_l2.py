@@ -41,7 +41,9 @@ def pagewise_groups() -> int:
 
 
 def pagewise_scratch_bytes() -> int:
-    return max(1, int(os.environ.get("SGLANG_HICACHE_PAGEWISE_SCRATCH_MIB", "256"))) << 20
+    return (
+        max(1, int(os.environ.get("SGLANG_HICACHE_PAGEWISE_SCRATCH_MIB", "256"))) << 20
+    )
 
 
 def layer_runs(host_layers: Iterable[int]) -> List[Tuple[int, int, List[int]]]:
@@ -59,7 +61,11 @@ def layer_runs(host_layers: Iterable[int]) -> List[Tuple[int, int, List[int]]]:
 def _segment_view(host_buffer: torch.Tensor, nseg: int) -> torch.Tensor:
     """[pages, layers - nseg + 1, 1, nseg * layer_bytes] uint8 view: element [p, l] is
     layers l .. l + nseg - 1 of page p, which are contiguous in a page-first buffer."""
-    flat = host_buffer.view(torch.uint8) if host_buffer.dtype != torch.uint8 else host_buffer
+    flat = (
+        host_buffer.view(torch.uint8)
+        if host_buffer.dtype != torch.uint8
+        else host_buffer
+    )
     pages, layers = host_buffer.shape[0], host_buffer.shape[1]
     page_bytes = host_buffer.stride(0) * host_buffer.element_size()
     layer_bytes = host_buffer.stride(1) * host_buffer.element_size()
@@ -79,7 +85,9 @@ def register_splits(host_buffer: torch.Tensor) -> np.ndarray:
         return splits
     ranges = getattr(host_buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None) or []
     page_bytes = host_buffer.stride(0) * host_buffer.element_size()
-    offsets = np.array([ptr - host_buffer.data_ptr() for ptr, _ in ranges[1:]], dtype=np.int64)
+    offsets = np.array(
+        [ptr - host_buffer.data_ptr() for ptr, _ in ranges[1:]], dtype=np.int64
+    )
     # The pools register whole host pages, so one page never straddles two ranges.
     assert not (offsets % page_bytes).any(), (offsets.tolist(), page_bytes)
     splits = offsets // page_bytes
@@ -122,7 +130,11 @@ def copy_page_runs_to_stage(
 def _copy_whole_page_runs(host_buffer, host_pages_cpu, stage) -> None:
     """Whole-page group: one copy range per run of consecutive host pages in one registration."""
     n = host_pages_cpu.numel()
-    flat = host_buffer.view(torch.uint8) if host_buffer.dtype != torch.uint8 else host_buffer
+    flat = (
+        host_buffer.view(torch.uint8)
+        if host_buffer.dtype != torch.uint8
+        else host_buffer
+    )
     page_bytes = host_buffer.stride(0) * host_buffer.element_size()
     src = flat.view(host_buffer.shape[0], page_bytes)
     dst = (stage.view(torch.uint8) if stage.dtype != torch.uint8 else stage).view(n, -1)
@@ -138,9 +150,12 @@ def _copy_whole_page_runs(host_buffer, host_pages_cpu, stage) -> None:
         _merge_logged[0] = True
         logging.getLogger(__name__).info(
             "HiCache page-wise load: merged page runs on (SGLANG_HICACHE_PAGEWISE_MERGE_RUNS), first load %d pages in %d runs",
-            n, len(starts),
+            n,
+            len(starts),
         )
-    transfer_embedding_ranges_direct(src, dst, hp[starts].tolist(), starts.tolist(), lengths.tolist())
+    transfer_embedding_ranges_direct(
+        src, dst, hp[starts].tolist(), starts.tolist(), lengths.tolist()
+    )
 
 
 def copy_stage_to_host_pages(
@@ -148,7 +163,11 @@ def copy_stage_to_host_pages(
 ) -> None:
     """Whole host pages host_pages_cpu[i] = stage[i]: one entry per page."""
     n = host_pages_cpu.numel()
-    host_u8 = host_buffer.view(torch.uint8) if host_buffer.dtype != torch.uint8 else host_buffer
+    host_u8 = (
+        host_buffer.view(torch.uint8)
+        if host_buffer.dtype != torch.uint8
+        else host_buffer
+    )
     transfer_kv_all_layer_direct_lf_pf(
         src_ptrs=[stage.view(n, -1)],
         dst_ptrs=[host_u8.view(host_buffer.shape[0], 1, 1, -1)],

@@ -7,7 +7,10 @@ import torch
 
 from sglang.srt.environ import envs
 
-if envs.SGLANG_DSA_TOPK_OVERFLOW_PREFIX.get() or envs.SGLANG_DSA_TOPK_ACTIVATION_LOG.get():
+if (
+    envs.SGLANG_DSA_TOPK_OVERFLOW_PREFIX.get()
+    or envs.SGLANG_DSA_TOPK_ACTIVATION_LOG.get()
+):
     from .topk_activation import load_native
 
     load_native()  # P-only source; both experiment arms load the same frozen DSO.
@@ -67,7 +70,11 @@ class DSATopKBackend(Enum):
         force_unfused_topk: bool = False,
     ) -> bool:
         """True when topk_transform sends this call to the hcb prefill port (single source of the condition)."""
-        if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk or not self.is_sgl_kernel():
+        if (
+            not envs.SGLANG_DSA_FUSE_TOPK.get()
+            or force_unfused_topk
+            or not self.is_sgl_kernel()
+        ):
             return False
         from sglang.srt.layers.attention.dsa.hcb_prefill_port import enabled
 
@@ -92,10 +99,16 @@ class DSATopKBackend(Enum):
             from sgl_kernel import fast_topk_v2
 
             if row_starts is not None and topk == 2048 and score.dtype == torch.float32:
-                from sglang.srt.layers.attention.dsa.hcb_prefill_port import fi_positions
+                from sglang.srt.layers.attention.dsa.hcb_prefill_port import (
+                    fi_positions,
+                )
 
-                pos = fi_positions(score, lengths, row_starts,
-                                   lambda: fast_topk_v2(score, lengths, topk, row_starts=row_starts))
+                pos = fi_positions(
+                    score,
+                    lengths,
+                    row_starts,
+                    lambda: fast_topk_v2(score, lengths, topk, row_starts=row_starts),
+                )
                 if pos is not None:
                     return pos
             return fast_topk_v2(score, lengths, topk, row_starts=row_starts)
@@ -232,16 +245,37 @@ class DSATopKBackend(Enum):
             )
 
             if topk_transform_method == TopkTransformMethod.PAGED:
-                from sglang.srt.layers.attention.dsa.hcb_prefill_port import enabled, topk_paged
+                from sglang.srt.layers.attention.dsa.hcb_prefill_port import (
+                    enabled,
+                    topk_paged,
+                )
 
-                if (enabled() and topk == 2048 and row_starts is not None
-                        and logits.is_cuda and logits.dtype == torch.float32
-                        and isinstance(batch_idx_list, torch.Tensor)):
+                if (
+                    enabled()
+                    and topk == 2048
+                    and row_starts is not None
+                    and logits.is_cuda
+                    and logits.dtype == torch.float32
+                    and isinstance(batch_idx_list, torch.Tensor)
+                ):
                     if out is not None:
-                        return topk_paged(logits, lengths, attn_metadata.page_table_1,
-                                          cu_seqlens_q_topk, row_starts, batch_idx_list, out=out)
-                    return topk_paged(logits, lengths, attn_metadata.page_table_1,
-                                      cu_seqlens_q_topk, row_starts, batch_idx_list)
+                        return topk_paged(
+                            logits,
+                            lengths,
+                            attn_metadata.page_table_1,
+                            cu_seqlens_q_topk,
+                            row_starts,
+                            batch_idx_list,
+                            out=out,
+                        )
+                    return topk_paged(
+                        logits,
+                        lengths,
+                        attn_metadata.page_table_1,
+                        cu_seqlens_q_topk,
+                        row_starts,
+                        batch_idx_list,
+                    )
                 page_table_size_1 = (
                     attn_metadata.page_table_1[batch_idx_list]
                     if batch_idx_list is not None
@@ -276,7 +310,7 @@ class DSATopKBackend(Enum):
                     if envs.SGLANG_DSA_TOPK_ACTIVATION_LOG.get():
                         from .topk_activation import note_dispatch
 
-                        note_dispatch('candidate', logits)
+                        note_dispatch("candidate", logits)
                     return result
                 result = fast_topk_transform_fused(
                     score=logits,
@@ -289,7 +323,7 @@ class DSATopKBackend(Enum):
                 if envs.SGLANG_DSA_TOPK_ACTIVATION_LOG.get():
                     from .topk_activation import note_dispatch
 
-                    note_dispatch('legacy', logits)
+                    note_dispatch("legacy", logits)
                 return result
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 if topk_indices_offset is None:

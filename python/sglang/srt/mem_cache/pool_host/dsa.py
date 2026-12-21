@@ -414,7 +414,9 @@ class DSAIndexerPoolHost(HostKVCache):
         """load_to_device_per_layer for several layers: one copy entry per page per
         run of consecutive host layers, then one device-side row copy per layer."""
         ids = [
-            l for l in layer_ids if is_draft or self._is_device_layer_owned(device_pool, l)
+            l
+            for l in layer_ids
+            if is_draft or self._is_device_layer_owned(device_pool, l)
         ]
         if not ids:
             return
@@ -444,7 +446,9 @@ class DSAIndexerPoolHost(HostKVCache):
                     self._device_rows_u8(
                         self.packed_device_index_buffers[first + k]
                     ).index_copy_(0, dst_pages, stage[:, k])
-                del stage  # free before the next chunk's stage, so the peak stays one stage
+                del (
+                    stage
+                )  # free before the next chunk's stage, so the peak stays one stage
 
     def _backup_pagewise(self, host_indices, device_indices) -> None:
         """Gather every layer of each page on the device, then copy whole pages."""

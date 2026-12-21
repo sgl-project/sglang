@@ -57,16 +57,16 @@ from sglang.srt.disaggregation.checksum import (
     state_indices_for_request,
 )
 from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
-from sglang.srt.disaggregation.late_binding import (
-    DecodeLateBinding,
-    LateBindingHandoff,
-)
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCachePreallocMixin,
     DecodeHiCacheTransferMixin,
     DecodePrefixMatch,
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
+)
+from sglang.srt.disaggregation.late_binding import (
+    DecodeLateBinding,
+    LateBindingHandoff,
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -95,7 +95,6 @@ from sglang.srt.disaggregation.utils import (
     setup_state_kv_args,
 )
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache import dsa_trtrow_d
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
@@ -112,6 +111,7 @@ from sglang.srt.managers.utils import (
     GenerationBatchResult,
     is_war_barrier_enabled,
 )
+from sglang.srt.mem_cache import dsa_trtrow_d
 from sglang.srt.mem_cache.allocation import ensure_mamba_capacity
 from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -588,7 +588,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         if enable_kv_checksum and dsa_trtrow_d.d576_enabled():
             # The checksum hashes pool pages as the wire layout; D's 352-byte records differ from P's 368-byte rows.
-            logger.info("DSA_D576_INPLACE kv checksum disabled: decode pages hold records, not wire rows")
+            logger.info(
+                "DSA_D576_INPLACE kv checksum disabled: decode pages hold records, not wire rows"
+            )
             enable_kv_checksum = False
         if enable_kv_checksum:
             kv_args = self.kv_manager.kv_args
@@ -619,7 +621,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     "attention TP*CP 1 per DP rank",
                     parallel.attn_tp_size * parallel.attn_cp_size != 1,
                 ),
-                ("mooncake transfer backend", self.transfer_backend != TransferBackend.MOONCAKE),
+                (
+                    "mooncake transfer backend",
+                    self.transfer_backend != TransferBackend.MOONCAKE,
+                ),
             )
             if bad
         ]
@@ -675,7 +680,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             + sum(1 for d in self.queue.items() if d.late_binding_hops)
         )
 
-    def _late_binding_ineligible_reason(self, decode_req: DecodeRequest) -> Optional[str]:
+    def _late_binding_ineligible_reason(
+        self, decode_req: DecodeRequest
+    ) -> Optional[str]:
         req = decode_req.req
         if decode_req.is_rebootstrap:
             return "rebootstrap"
@@ -1082,7 +1089,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = get_device().gpu_id
         if dsa_trtrow_d.d576_enabled() and (
-            self.transfer_backend not in (TransferBackend.MOONCAKE, TransferBackend.FAKE)
+            self.transfer_backend
+            not in (TransferBackend.MOONCAKE, TransferBackend.FAKE)
             or get_parallel().attn_cp_size != 1
             or get_parallel().attn_dcp_size != 1
         ):
@@ -1092,12 +1100,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         if self.transfer_backend == TransferBackend.MOONCAKE:
             from sglang.srt.disaggregation.nvfp4_pd import bind_destination
+
             if get_parallel().attn_cp_size == 1 and get_parallel().attn_dcp_size == 1:
                 models = [self.scheduler.tp_worker.model_runner.model]
                 if self.scheduler.draft_worker is not None:
-                    models.extend(runner.model for runner in self.scheduler.draft_worker._draft_model_runners())
-                bind_destination(kv_args, self.token_to_kv_pool, self.draft_token_to_kv_pool,
-                                 self.scheduler.model_config.num_hidden_layers, models)
+                    models.extend(
+                        runner.model
+                        for runner in self.scheduler.draft_worker._draft_model_runners()
+                    )
+                bind_destination(
+                    kv_args,
+                    self.token_to_kv_pool,
+                    self.draft_token_to_kv_pool,
+                    self.scheduler.model_config.num_hidden_layers,
+                    models,
+                )
 
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager = kv_manager_class(
@@ -3394,7 +3411,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if dsa_trtrow_d.d576_enabled() and not _is_fake_transfer(decode_req.req):
             dsa_trtrow_d.check_transferred(
                 self.scheduler.token_to_kv_pool_allocator.get_kvcache(),
-                self.scheduler.req_to_token_pool, decode_req.req, expected_room,
+                self.scheduler.req_to_token_pool,
+                decode_req.req,
+                expected_room,
             )
 
         # Case 3: Success - commit the transfer

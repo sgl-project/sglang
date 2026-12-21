@@ -47,7 +47,9 @@ CUDA_FILE = "sampling/air_top_p_parallel.cuh"
 _EXTRA_CUDA_CFLAGS = ["-use_fast_math"]
 
 # Mirrors the checks in `AirTopPParallel::run`.
-_MIN_VOCAB = 2048  # flashinfer uses a different (ternary-search) kernel below NUM_BUCKETS
+_MIN_VOCAB = (
+    2048  # flashinfer uses a different (ternary-search) kernel below NUM_BUCKETS
+)
 _MAX_VOCAB = 1 << 20
 _MAX_ROWS = 65535
 _MIN_RESERVED_ROWS = 128
@@ -113,7 +115,9 @@ def _module_identity(cuda_file: str) -> Dict[str, Any]:
         "nvcc_sha256": _sha256(nvcc) if os.path.isfile(nvcc) else None,
         "nvcc_version": subprocess.run(
             [nvcc, "--version"], capture_output=True, text=True
-        ).stdout.strip() if os.path.isfile(nvcc) else None,
+        ).stdout.strip()
+        if os.path.isfile(nvcc)
+        else None,
     }
 
 
@@ -162,7 +166,9 @@ def air_top_p_reject_reason(
     return "top_p_type"
 
 
-def can_air_top_p_parallel(probs: torch.Tensor, top_p: Union[torch.Tensor, float]) -> bool:
+def can_air_top_p_parallel(
+    probs: torch.Tensor, top_p: Union[torch.Tensor, float]
+) -> bool:
     """Whether ``air_top_p_renorm_parallel`` accepts these inputs (else use flashinfer)."""
     return air_top_p_reject_reason(probs, top_p) is None
 
@@ -179,7 +185,9 @@ def _device_index(device: Optional[torch.device]) -> int:
     return torch.cuda.current_device() if index is None else index
 
 
-def reserve_air_top_p_workspace(rows: int, device: torch.device) -> Tuple[torch.Tensor, int]:
+def reserve_air_top_p_workspace(
+    rows: int, device: torch.device
+) -> Tuple[torch.Tensor, int]:
     """The device's (workspace, row capacity), grown (zeroed) to hold ``rows``; growing is not capturable."""
     index = _device_index(device)
     entry = _workspaces.get(index)
@@ -207,8 +215,12 @@ def _counters(index: int) -> Tuple[torch.Tensor, List[int]]:
     t = _fallback_totals.get(index)
     if t is None:
         if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("air_top_p_renorm_parallel: first call must be eager (fallback counter)")
-        t = _fallback_totals[index] = torch.zeros(1, dtype=torch.int64, device=torch.device("cuda", index))
+            raise RuntimeError(
+                "air_top_p_renorm_parallel: first call must be eager (fallback counter)"
+            )
+        t = _fallback_totals[index] = torch.zeros(
+            1, dtype=torch.int64, device=torch.device("cuda", index)
+        )
         _generations[index] = uuid.uuid4().hex
         _host_totals[index] = [0, 0]
     return t, _host_totals[index]
@@ -241,10 +253,14 @@ def air_top_p_worker_record(device_index: int) -> Dict[str, Any]:
         "module_status": "LOADED" if _loaded else "NOT_LOADED",
         "module": dict(_loaded) if _loaded else None,
         "bypass_generation": _BYPASS_GENERATION,
-        "bypass": {reason: {"calls": c, "rows": r} for reason, (c, r) in _bypass_totals.items()},
+        "bypass": {
+            reason: {"calls": c, "rows": r} for reason, (c, r) in _bypass_totals.items()
+        },
     }
     if device_index not in _fallback_totals:
-        record.update(counter_generation=None, calls=0, total_rows=0, kernel_fallback_rows=0)
+        record.update(
+            counter_generation=None, calls=0, total_rows=0, kernel_fallback_rows=0
+        )
     else:
         calls, total_rows = _host_totals[device_index]
         record.update(
@@ -285,7 +301,15 @@ def air_top_p_renorm_parallel(
     ws, capacity = reserve_air_top_p_workspace(rows, probs.device)
     counter, totals = _counters(_device_index(probs.device))
     _jit_module(CUDA_FILE).run(
-        probs, out, top_p_arr, top_p_val, ws, capacity, counter, fallback_rows, int(grid_limit)
+        probs,
+        out,
+        top_p_arr,
+        top_p_val,
+        ws,
+        capacity,
+        counter,
+        fallback_rows,
+        int(grid_limit),
     )
     totals[0] += 1
     totals[1] += rows

@@ -69,7 +69,9 @@ _ENABLE_DSA_Q8KV8_QPREP_OVERLAP = envs.SGLANG_ENABLE_DSA_Q8KV8_QPREP_OVERLAP.get
 _ENABLE_FUSED_MLA_QKV_A_NORM = envs.SGLANG_OPT_FUSED_MLA_QKV_A_NORM.get()
 # NVFP4 DSA cache: Q takes the FP8 path's fused RoPE + quantize in the backend; K is still RoPE'd here in BF16.
 _NVFP4_FUSED_Q_ROPE = os.environ.get("SGLANG_NVFP4_FUSED_Q_ROPE", "0") == "1"
-_P_RECORDS_FUSED_Q = envs.SGLANG_DSA_P_RECORDS.get() and envs.SGLANG_DSA_P_RECORDS_FUSED_Q.get()
+_P_RECORDS_FUSED_Q = (
+    envs.SGLANG_DSA_P_RECORDS.get() and envs.SGLANG_DSA_P_RECORDS_FUSED_Q.get()
+)
 # TARGET_VERIFY under CUDA graph capture: absorbed bmm + FP8 RoPE/quantize + KV store on a
 # side stream, concurrent with the DSA indexer; joined before attention.
 _ENABLE_VERIFY_QPREP_SIDE_STREAM = (
@@ -93,6 +95,7 @@ def _qprep_side_stream(device: torch.device) -> torch.cuda.Stream:
     if stream is None:
         stream = _QPREP_SIDE_STREAMS[device.index] = torch.cuda.Stream(device=device)
     return stream
+
 
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -817,7 +820,11 @@ class DeepseekMLAForwardMixin:
             q_nope_out, q_pe, k_nope, k_pe = self.prepare_mla_qkv(
                 positions, q_nope_out, q_pe, k_nope, k_pe, forward_batch
             )
-        elif fuse_rope_for_trtllm_mla and self._nvfp4_fused_q_rope() and not _P_RECORDS_FUSED_Q:
+        elif (
+            fuse_rope_for_trtllm_mla
+            and self._nvfp4_fused_q_rope()
+            and not _P_RECORDS_FUSED_Q
+        ):
             # (SGLANG_DSA_P_RECORDS_FUSED_Q: k_pe stays raw too; the backend's K2 launch RoPEs both.)
             # The NVFP4 pool writer takes BF16 K: RoPE k_pe with the same rotary call as prepare_mla_qkv
             # (a one-head scratch stands in for q); q_pe stays raw for the backend's fused RoPE + FP8 quantize.
@@ -1260,7 +1267,7 @@ class DeepseekMLAForwardMixin:
         fuse_bmm_attention: bool,
         llama_4_scaling: Optional[torch.Tensor],
     ) -> bool:
-        from sglang.srt.layers.attention.dsa_backend import dsa_use_prefill_cp
+        from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
         from sglang.srt.model_executor.runner import get_is_capture_mode
 
         if not (
@@ -1272,8 +1279,14 @@ class DeepseekMLAForwardMixin:
         # Evaluated in order, first failure wins (later checks may assume earlier ones).
         for name, ok in (
             ("use_dsa", lambda: self.use_dsa),
-            ("attention_backend", lambda: self.current_attention_backend in ("dsa", "nsa")),
-            ("dsa_decode_backend", lambda: get_exec().kernel.dsa_decode_backend == "trtllm"),
+            (
+                "attention_backend",
+                lambda: self.current_attention_backend in ("dsa", "nsa"),
+            ),
+            (
+                "dsa_decode_backend",
+                lambda: get_exec().kernel.dsa_decode_backend == "trtllm",
+            ),
             ("fused_rope_fp8", lambda: self._fuse_rope_for_trtllm_mla(forward_batch)),
             ("cp_overlap", lambda: cp_overlap is None),
             ("prefill_cp", lambda: not dsa_use_prefill_cp(forward_batch)),
@@ -1288,12 +1301,13 @@ class DeepseekMLAForwardMixin:
             ("lora_opti", lambda: not _SGLANG_EXPERIMENTAL_LORA_OPTI),
             ("kv_b_lora", lambda: not kv_b_lora_correction(self)),
             ("kimi_gguf", lambda: not getattr(self, "_kimi_split_gguf_kv_b", False)),
-            ("learnable_sink", lambda: getattr(self, "learnable_sink_param", None) is None),
+            (
+                "learnable_sink",
+                lambda: getattr(self, "learnable_sink_param", None) is None,
+            ),
         ):
             if not ok():
-                _log_verify_qprep_once(
-                    "inactive", f"gate={name} layer={self.layer_id}"
-                )
+                _log_verify_qprep_once("inactive", f"gate={name} layer={self.layer_id}")
                 return False
         return True
 
@@ -1377,7 +1391,8 @@ class DeepseekMLAForwardMixin:
         return (
             (_NVFP4_FUSED_Q_ROPE or _P_RECORDS_FUSED_Q)
             and self.current_attention_backend in ("dsa", "nsa")
-            and get_attn_backend().kv_cache_dtype == getattr(torch, "float4_e2m1fn_x2", None)
+            and get_attn_backend().kv_cache_dtype
+            == getattr(torch, "float4_e2m1fn_x2", None)
         )
 
     @eager_on_graph

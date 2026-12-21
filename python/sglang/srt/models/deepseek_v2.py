@@ -21,6 +21,10 @@
 from __future__ import annotations
 
 import logging
+
+# SGLANG_MOE_FOLD_SHARED=1 (default off): offer the shared-expert output to the CuTe-DSL MoE finalize overlay so the
+# routed + shared add happens inside the finalize kernel (bitwise equal to the separate bf16 add). No-op without the overlay.
+import os as _os_fold
 from contextlib import contextmanager, nullcontext
 from functools import cached_property
 from typing import (
@@ -38,10 +42,6 @@ from typing import (
 import torch
 import torch.nn.functional as F
 
-# SGLANG_MOE_FOLD_SHARED=1 (default off): offer the shared-expert output to the CuTe-DSL MoE finalize overlay so the
-# routed + shared add happens inside the finalize kernel (bitwise equal to the separate bf16 add). No-op without the overlay.
-import os as _os_fold
-
 _MOE_FOLD_SHARED = _os_fold.environ.get("SGLANG_MOE_FOLD_SHARED", "0") == "1"
 # proof-only: SGLANG_MOE_FOLD_VERIFY=1 compares the carried-forward result with the unfused path (needs triton + fold)
 _MOE_FOLD_VERIFY = _os_fold.environ.get("SGLANG_MOE_FOLD_VERIFY", "0") == "1"
@@ -58,6 +58,8 @@ def _moe_fold_module():
         except ImportError:
             _moe_fold_mod = False
     return _moe_fold_mod
+
+
 from torch import nn
 from transformers import PretrainedConfig
 

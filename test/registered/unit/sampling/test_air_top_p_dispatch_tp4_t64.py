@@ -37,7 +37,9 @@ class TestAirTopPDispatchTP4(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
         self.fi = mock.patch.object(
-            sampling_renorm._flashinfer_sampling, "top_p_renorm_probs", return_value="fi"
+            sampling_renorm._flashinfer_sampling,
+            "top_p_renorm_probs",
+            return_value="fi",
         ).start()
         self.par = mock.patch.object(
             sampling_renorm, "air_top_p_renorm_parallel", return_value="parallel"
@@ -57,7 +59,10 @@ class TestAirTopPDispatchTP4(CustomTestCase):
             self.assertEqual(envs.SGLANG_AIR_TOP_P_REQUIRED_TARGET.get(), "")
             with get_context().override_server_args(**_TP4):
                 probs, top_p = _CudaProbs(rows=24), torch.full((24,), 0.95)
-                self.assertEqual(sampling_renorm._top_p_renorm_prob(probs, top_p, parallel=True), "fi")
+                self.assertEqual(
+                    sampling_renorm._top_p_renorm_prob(probs, top_p, parallel=True),
+                    "fi",
+                )
         self.par.assert_not_called()
 
     def test_tp4_verify_rows_take_parallel(self):
@@ -65,17 +70,25 @@ class TestAirTopPDispatchTP4(CustomTestCase):
         for bs in (1, 2, 3, 4):
             self.par.reset_mock()
             info = SimpleNamespace(
-                need_top_p_sampling=True, need_top_k_sampling=False, top_ps=torch.full((bs,), 0.95)
+                need_top_p_sampling=True,
+                need_top_k_sampling=False,
+                top_ps=torch.full((bs,), 0.95),
             )
             probs = _CudaProbs(rows=bs * DRAFT)
-            with mock.patch.object(eagle_utils, "top_p_renorm_prob", sampling_renorm._top_p_renorm_prob):
+            with mock.patch.object(
+                eagle_utils, "top_p_renorm_prob", sampling_renorm._top_p_renorm_prob
+            ):
                 with envs.SGLANG_OPT_AIR_TOP_P_PARALLEL.override(True):
                     with get_context().override_server_args(**_TP4):
                         self.assertEqual(get_parallel().tp_size, 4)
                         self.assertEqual(get_parallel().attn_tp_size, 4)
                         self.assertTrue(sampling_renorm.renorm_deterministic())
                         out = eagle_utils._apply_joint_top_k_top_p(
-                            probs, info, DRAFT, None, eagle_utils._verify_top_p_renorm_prob
+                            probs,
+                            info,
+                            DRAFT,
+                            None,
+                            eagle_utils._verify_top_p_renorm_prob,
                         )
             self.assertEqual(out, "parallel")
             (got_probs, got_top_p), _ = self.par.call_args

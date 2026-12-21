@@ -18,40 +18,127 @@ import triton.language as tl
 # shadow: serve flashinfer, compare the Triton result on the same inputs (torch.equal on the FP8 bytes), log mismatches and every 200th call
 _ROPEQUANT_STATS = {"calls": 0, "bad": 0}
 
+
 @triton.jit
-def _mla_rq_kernel(nope, rope, cache, pos, o_nope, o_rope,
-        s_n_t, s_n_h, s_r_t, s_r_h, s_on_t, s_on_h, s_or_t, s_or_h, H, scale,
-        HB: tl.constexpr, NOPE: tl.constexpr, ROPE: tl.constexpr):
+def _mla_rq_kernel(
+    nope,
+    rope,
+    cache,
+    pos,
+    o_nope,
+    o_rope,
+    s_n_t,
+    s_n_h,
+    s_r_t,
+    s_r_h,
+    s_on_t,
+    s_on_h,
+    s_or_t,
+    s_or_h,
+    H,
+    scale,
+    HB: tl.constexpr,
+    NOPE: tl.constexpr,
+    ROPE: tl.constexpr,
+):
     t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1) * HB + tl.arange(0, HB)
     hm = h < H
     d = tl.arange(0, NOPE)
-    xn = tl.load(nope + t * s_n_t + h[:, None] * s_n_h + d[None, :], mask=hm[:, None], other=0.0).to(tl.float32)
-    tl.store(o_nope + t * s_on_t + h[:, None] * s_on_h + d[None, :], (xn * scale).to(tl.float8e4nv), mask=hm[:, None])
+    xn = tl.load(
+        nope + t * s_n_t + h[:, None] * s_n_h + d[None, :], mask=hm[:, None], other=0.0
+    ).to(tl.float32)
+    tl.store(
+        o_nope + t * s_on_t + h[:, None] * s_on_h + d[None, :],
+        (xn * scale).to(tl.float8e4nv),
+        mask=hm[:, None],
+    )
     p = tl.arange(0, ROPE // 2)
     j = tl.arange(0, 2)
-    x = tl.load(rope + t * s_r_t + h[:, None, None] * s_r_h + p[None, :, None] * 2 + j[None, None, :], mask=hm[:, None, None], other=0.0).to(tl.float32)
+    x = tl.load(
+        rope
+        + t * s_r_t
+        + h[:, None, None] * s_r_h
+        + p[None, :, None] * 2
+        + j[None, None, :],
+        mask=hm[:, None, None],
+        other=0.0,
+    ).to(tl.float32)
     x0, x1 = tl.split(x)
     pp = tl.load(pos + t).to(tl.int64)
     c = tl.load(cache + pp * ROPE + p)[None, :]
     s = tl.load(cache + pp * ROPE + ROPE // 2 + p)[None, :]
     # fma(x, cos, y*sin): matches the flashinfer kernel's nvcc contraction bit for bit (tested against variants without it)
-    o0 = tl.fma(x0, c, (-x1) * s); o1 = tl.fma(x1, c, x0 * s)
+    o0 = tl.fma(x0, c, (-x1) * s)
+    o1 = tl.fma(x1, c, x0 * s)
     o = tl.reshape(tl.join(o0 * scale, o1 * scale), [HB, ROPE])
     r = tl.arange(0, ROPE)
-    tl.store(o_rope + t * s_or_t + h[:, None] * s_or_h + r[None, :], o.to(tl.float8e4nv), mask=hm[:, None])
+    tl.store(
+        o_rope + t * s_or_t + h[:, None] * s_or_h + r[None, :],
+        o.to(tl.float8e4nv),
+        mask=hm[:, None],
+    )
 
-def _rope_quant_triton(q_nope, q_rope, k_nope, k_rope, cache, pos, q_out, k_nope_out, k_rope_out, HB=32, nw=4):
+
+def _rope_quant_triton(
+    q_nope,
+    q_rope,
+    k_nope,
+    k_rope,
+    cache,
+    pos,
+    q_out,
+    k_nope_out,
+    k_rope_out,
+    HB=32,
+    nw=4,
+):
     T, H = q_nope.shape[0], q_nope.shape[1]
     qn_o, qr_o = q_out[..., :512], q_out[..., 512:]
-    _mla_rq_kernel[(T, triton.cdiv(H, HB))](q_nope, q_rope, cache, pos, qn_o, qr_o,
-        q_nope.stride(0), q_nope.stride(1), q_rope.stride(0), q_rope.stride(1), qn_o.stride(0), qn_o.stride(1), qr_o.stride(0), qr_o.stride(1), H, 1.0,
-        HB=HB, NOPE=512, ROPE=64, num_warps=nw)
-    _mla_rq_kernel[(T, 1)](k_nope, k_rope, cache, pos, k_nope_out, k_rope_out,
-        k_nope.stride(0), 0, k_rope.stride(0), 0, k_nope_out.stride(0), 0, k_rope_out.stride(0), 0, 1, 1.0,
-        HB=1, NOPE=512, ROPE=64, num_warps=1)
-
-
+    _mla_rq_kernel[(T, triton.cdiv(H, HB))](
+        q_nope,
+        q_rope,
+        cache,
+        pos,
+        qn_o,
+        qr_o,
+        q_nope.stride(0),
+        q_nope.stride(1),
+        q_rope.stride(0),
+        q_rope.stride(1),
+        qn_o.stride(0),
+        qn_o.stride(1),
+        qr_o.stride(0),
+        qr_o.stride(1),
+        H,
+        1.0,
+        HB=HB,
+        NOPE=512,
+        ROPE=64,
+        num_warps=nw,
+    )
+    _mla_rq_kernel[(T, 1)](
+        k_nope,
+        k_rope,
+        cache,
+        pos,
+        k_nope_out,
+        k_rope_out,
+        k_nope.stride(0),
+        0,
+        k_rope.stride(0),
+        0,
+        k_nope_out.stride(0),
+        0,
+        k_rope_out.stride(0),
+        0,
+        1,
+        1.0,
+        HB=1,
+        NOPE=512,
+        ROPE=64,
+        num_warps=1,
+    )
 
 
 # When num_kv_heads=1, we have tensors with degenerate strides,
@@ -179,11 +266,27 @@ def mla_quantize_and_rope_for_fp8(
     if not triton_ok:
         _flashinfer_call(q_out, k_nope_out, k_rope_out)
     elif impl == "triton":
-        _rope_quant_triton(q_nope, q_rope, k_nope, k_rope, cos_sin_cache, pos_ids, q_out, k_nope_out, k_rope_out)
+        _rope_quant_triton(
+            q_nope,
+            q_rope,
+            k_nope,
+            k_rope,
+            cos_sin_cache,
+            pos_ids,
+            q_out,
+            k_nope_out,
+            k_rope_out,
+        )
     else:
         _flashinfer_call(q_out, k_nope_out, k_rope_out)
-        q2, kn2, kr2 = torch.empty_like(q_out), torch.empty_like(k_nope_out), torch.empty_like(k_rope_out)
-        _rope_quant_triton(q_nope, q_rope, k_nope, k_rope, cos_sin_cache, pos_ids, q2, kn2, kr2)
+        q2, kn2, kr2 = (
+            torch.empty_like(q_out),
+            torch.empty_like(k_nope_out),
+            torch.empty_like(k_rope_out),
+        )
+        _rope_quant_triton(
+            q_nope, q_rope, k_nope, k_rope, cos_sin_cache, pos_ids, q2, kn2, kr2
+        )
         ok = all(
             torch.equal(a.view(torch.uint8), b.view(torch.uint8))
             for a, b in ((q_out, q2), (k_nope_out, kn2), (k_rope_out, kr2))

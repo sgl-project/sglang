@@ -30,7 +30,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 GIB, MIB = 1 << 30, 1 << 20
 FABRIC_HANDLE_BYTES = 64
-HOST_GRANULARITY = 2 * MIB  # granularity of host-NUMA allocations on this driver (checked at create)
+HOST_GRANULARITY = (
+    2 * MIB
+)  # granularity of host-NUMA allocations on this driver (checked at create)
 CUDA_NOT_READY = 600  # cudaErrorNotReady
 CUDA_ALREADY_REGISTERED = 712  # cudaErrorHostMemoryAlreadyRegistered
 DEFAULT_COPY_STREAMS = 8
@@ -105,7 +107,9 @@ def gpus_by_numa() -> List[Tuple[int, int]]:
     out = []
     for i in range(n):
         dev = d.cuDeviceGet(i)[1]
-        numa = d.cuDeviceGetAttribute(d.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, dev)[1]
+        numa = d.cuDeviceGetAttribute(
+            d.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, dev
+        )[1]
         out.append((i, int(numa)))
     return out
 
@@ -128,13 +132,23 @@ def page_nodes(ptr: int, size: int, samples: int = 64) -> List[int]:
     page = os.sysconf("SC_PAGE_SIZE")
     first, last = ptr // page, (ptr + size - 1) // page
     n = max(1, min(samples, last - first + 1))
-    pages = (ctypes.c_void_p * n)(*[(first + (last - first) * i // max(1, n - 1)) * page for i in range(n)])
+    pages = (ctypes.c_void_p * n)(
+        *[(first + (last - first) * i // max(1, n - 1)) * page for i in range(n)]
+    )
     status = (ctypes.c_int * n)(*([-1] * n))
     if nr is None:
         return list(status)
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
-    rc = libc.syscall(ctypes.c_long(nr), ctypes.c_int(0), ctypes.c_ulong(n), pages, None, status, ctypes.c_int(0))
+    rc = libc.syscall(
+        ctypes.c_long(nr),
+        ctypes.c_int(0),
+        ctypes.c_ulong(n),
+        pages,
+        None,
+        status,
+        ctypes.c_int(0),
+    )
     return [-1] * n if rc != 0 else list(status)
 
 
@@ -155,7 +169,9 @@ class OwnerPool:
     def __init__(self, nbytes: int, numa: int, chunk_bytes: int, export: bool = True):
         d = drv()
         if nbytes % HOST_GRANULARITY or chunk_bytes % HOST_GRANULARITY:
-            raise VmmError(f"pool ({nbytes} B) and chunk ({chunk_bytes} B) must be multiples of {HOST_GRANULARITY} B")
+            raise VmmError(
+                f"pool ({nbytes} B) and chunk ({chunk_bytes} B) must be multiples of {HOST_GRANULARITY} B"
+            )
         self.nbytes, self.numa, self.chunk_bytes = nbytes, numa, chunk_bytes
         self.handles, self.fabric, self.chunks = [], [], []
         self.host_addr = None
@@ -163,7 +179,8 @@ class OwnerPool:
         try:
             g = int(
                 d.cuMemGetAllocationGranularity(
-                    prop, d.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+                    prop,
+                    d.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM,
                 )[1]
             )
         except Exception:
@@ -187,7 +204,9 @@ class OwnerPool:
                         h, d.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC, 0
                     )
                     _ok(d, err, "cuMemExportToShareableHandle (fabric)")
-                    self.fabric.append(ctypes.string_at(x.getPtr(), FABRIC_HANDLE_BYTES))
+                    self.fabric.append(
+                        ctypes.string_at(x.getPtr(), FABRIC_HANDLE_BYTES)
+                    )
                 off += n
         except BaseException:
             self.free()
@@ -205,7 +224,11 @@ class OwnerPool:
                 for (off, n), h in zip(self.chunks, self.handles):
                     _ok(d, d.cuMemMap(addr + off, n, 0, h, 0)[0], "cuMemMap")
                 host = _access(d, d.CUmemLocationType.CU_MEM_LOCATION_TYPE_HOST, 0)
-                _ok(d, d.cuMemSetAccess(addr, self.nbytes, [host], 1)[0], "cuMemSetAccess (host)")
+                _ok(
+                    d,
+                    d.cuMemSetAccess(addr, self.nbytes, [host], 1)[0],
+                    "cuMemSetAccess (host)",
+                )
             except BaseException:
                 d.cuMemUnmap(addr, self.nbytes)
                 d.cuMemAddressFree(addr, self.nbytes)
@@ -224,7 +247,9 @@ class OwnerPool:
         self.handles, self.fabric, self.chunks = [], [], []
         bad = [e for e in errs if e != "CUDA_SUCCESS"]
         if bad:
-            raise VmmError(f"cuMemRelease: {bad[:3]} ({len(bad)} of {len(errs)} chunks)")
+            raise VmmError(
+                f"cuMemRelease: {bad[:3]} ({len(bad)} of {len(errs)} chunks)"
+            )
         return time.monotonic() - t0
 
 
@@ -252,7 +277,12 @@ class _Loc(ctypes.Structure):
 
 
 class _Attr(ctypes.Structure):
-    _fields_ = [("srcAccessOrder", ctypes.c_int), ("srcLocHint", _Loc), ("dstLocHint", _Loc), ("flags", ctypes.c_uint)]
+    _fields_ = [
+        ("srcAccessOrder", ctypes.c_int),
+        ("srcLocHint", _Loc),
+        ("dstLocHint", _Loc),
+        ("flags", ctypes.c_uint),
+    ]
 
 
 _rt = None
@@ -267,7 +297,9 @@ def _cudart_names() -> List[str]:
     except Exception:
         roots = []
     for root in roots:
-        names += sorted(glob.glob(os.path.join(root, "nvidia", "*", "lib", "libcudart.so*")))
+        names += sorted(
+            glob.glob(os.path.join(root, "nvidia", "*", "lib", "libcudart.so*"))
+        )
     return names
 
 
@@ -282,23 +314,48 @@ def cudart():
             except (OSError, AttributeError) as e:
                 last = e
                 continue
-            v, p, z, i = ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_int
-            fn.restype, fn.argtypes = i, [v, v, v, z, v, v, z, v]  # dsts, srcs, sizes, count, attrs, attrIdxs, numAttrs, stream
-            lib.cudaGetErrorString.restype, lib.cudaGetErrorString.argtypes = ctypes.c_char_p, [i]
+            v, p, z, i = (
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_size_t,
+                ctypes.c_int,
+            )
+            fn.restype, fn.argtypes = (
+                i,
+                [v, v, v, z, v, v, z, v],
+            )  # dsts, srcs, sizes, count, attrs, attrIdxs, numAttrs, stream
+            lib.cudaGetErrorString.restype, lib.cudaGetErrorString.argtypes = (
+                ctypes.c_char_p,
+                [i],
+            )
             lib.cudaGetLastError.restype = i
             lib.cudaSetDevice.restype, lib.cudaSetDevice.argtypes = i, [i]
-            lib.cudaGetDevice.restype, lib.cudaGetDevice.argtypes = i, [ctypes.POINTER(i)]
+            lib.cudaGetDevice.restype, lib.cudaGetDevice.argtypes = (
+                i,
+                [ctypes.POINTER(i)],
+            )
             lib.cudaDeviceSynchronize.restype = i
-            lib.cudaStreamCreateWithFlags.restype, lib.cudaStreamCreateWithFlags.argtypes = i, [p, ctypes.c_uint]
+            (
+                lib.cudaStreamCreateWithFlags.restype,
+                lib.cudaStreamCreateWithFlags.argtypes,
+            ) = i, [p, ctypes.c_uint]
             lib.cudaStreamDestroy.restype, lib.cudaStreamDestroy.argtypes = i, [v]
             lib.cudaStreamQuery.restype, lib.cudaStreamQuery.argtypes = i, [v]
-            lib.cudaStreamSynchronize.restype, lib.cudaStreamSynchronize.argtypes = i, [v]
-            lib.cudaHostRegister.restype, lib.cudaHostRegister.argtypes = i, [v, z, ctypes.c_uint]
+            lib.cudaStreamSynchronize.restype, lib.cudaStreamSynchronize.argtypes = (
+                i,
+                [v],
+            )
+            lib.cudaHostRegister.restype, lib.cudaHostRegister.argtypes = (
+                i,
+                [v, z, ctypes.c_uint],
+            )
             lib.cudaHostUnregister.restype, lib.cudaHostUnregister.argtypes = i, [v]
             _rt = lib
             break
         if _rt is None:
-            raise VmmError(f"libcudart with cudaMemcpyBatchAsync is not available: {last}")
+            raise VmmError(
+                f"libcudart with cudaMemcpyBatchAsync is not available: {last}"
+            )
     return _rt
 
 
@@ -311,7 +368,9 @@ def _rt_err(rc: int) -> str:
     return f"rc={rc} {msg}"
 
 
-def host_register(ptr: int, size: int, chunk_bytes: int = 256 * GIB) -> List[Tuple[int, int]]:
+def host_register(
+    ptr: int, size: int, chunk_bytes: int = 256 * GIB
+) -> List[Tuple[int, int]]:
     """cudaHostRegister [ptr, ptr + size) in pieces of at most chunk_bytes, as SGLang's host pools do; returns the
     pieces registered here. A piece that is already registered (the host cache pins its own pools) is left alone."""
     lib, done, off = cudart(), [], 0
@@ -343,7 +402,13 @@ class Mapping:
     __slots__ = ("addr", "nbytes", "handles", "chunks", "map_s")
 
     def __init__(self, addr, nbytes, handles, chunks, map_s):
-        self.addr, self.nbytes, self.handles, self.chunks, self.map_s = addr, nbytes, handles, chunks, map_s
+        self.addr, self.nbytes, self.handles, self.chunks, self.map_s = (
+            addr,
+            nbytes,
+            handles,
+            chunks,
+            map_s,
+        )
 
 
 class Importer:
@@ -375,11 +440,15 @@ class Importer:
             )
         self.num_copy_streams = resolve_copy_streams(copy_streams)
         if blocking_sync is None:
-            blocking_sync = os.environ.get("SGLANG_HICACHE_NVL3_BLOCKING_SYNC", "0") == "1"
+            blocking_sync = (
+                os.environ.get("SGLANG_HICACHE_NVL3_BLOCKING_SYNC", "0") == "1"
+            )
         self.blocking_sync = bool(blocking_sync)
         self.lib = cudart()
         self.tls = threading.local()
-        self.attr = _Attr(1, _Loc(0, 0), _Loc(0, 0), 0)  # source read in stream order; no location hints
+        self.attr = _Attr(
+            1, _Loc(0, 0), _Loc(0, 0), 0
+        )  # source read in stream order; no location hints
         self.attr_index = (ctypes.c_size_t * 1)(0)
         self.streams: List[ctypes.c_void_p] = []
         self.lock = threading.Lock()
@@ -402,7 +471,11 @@ class Importer:
             err, cur = d.cuCtxGetCurrent()
             _ok(d, err, "cuCtxGetCurrent")
             if cur != self._primary_ctx:
-                _ok(d, d.cuCtxSetCurrent(self._primary_ctx)[0], f"cuCtxSetCurrent(device {self.device})")
+                _ok(
+                    d,
+                    d.cuCtxSetCurrent(self._primary_ctx)[0],
+                    f"cuCtxSetCurrent(device {self.device})",
+                )
         if not getattr(self.tls, "device_bound", False):
             rc = self.lib.cudaSetDevice(self.device)
             if rc:
@@ -412,14 +485,20 @@ class Importer:
     def _stream_for(self, shard_idx: Optional[int] = None) -> ctypes.c_void_p:
         """Bind context on this thread and return the CUDA stream for ``shard_idx`` (slot 0 when single-stream)."""
         self._ensure_ctx()
-        slot = 0 if (self.num_copy_streams <= 1 or shard_idx is None) else (int(shard_idx) % self.num_copy_streams)
+        slot = (
+            0
+            if (self.num_copy_streams <= 1 or shard_idx is None)
+            else (int(shard_idx) % self.num_copy_streams)
+        )
         pool = getattr(self.tls, "stream_pool", None)
         if pool is None:
             pool = self.tls.stream_pool = {}
         s = pool.get(slot)
         if s is None:
             s = ctypes.c_void_p()
-            rc = self.lib.cudaStreamCreateWithFlags(ctypes.byref(s), 1)  # cudaStreamNonBlocking
+            rc = self.lib.cudaStreamCreateWithFlags(
+                ctypes.byref(s), 1
+            )  # cudaStreamNonBlocking
             if rc:
                 raise VmmError(f"cudaStreamCreateWithFlags(slot={slot}): {_rt_err(rc)}")
             pool[slot] = s
@@ -433,7 +512,13 @@ class Importer:
         """Backward-compatible helper: bind device/context on this thread and return slot-0 stream."""
         return self._stream_for(0)
 
-    def map(self, fabric: Sequence[bytes], chunks: Sequence[Tuple[int, int]], nbytes: int, granularity: int) -> Mapping:
+    def map(
+        self,
+        fabric: Sequence[bytes],
+        chunks: Sequence[Tuple[int, int]],
+        nbytes: int,
+        granularity: int,
+    ) -> Mapping:
         """Import the chunks' fabric handles, map them back to back, give this device access."""
         d = drv()
         self._thread()
@@ -446,15 +531,31 @@ class Importer:
                 err, h = d.cuMemImportFromShareableHandle(
                     bytes(blob), d.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
                 )
-                _ok(d, err, f"cuMemImportFromShareableHandle (chunk {i} of {len(fabric)})")
+                _ok(
+                    d,
+                    err,
+                    f"cuMemImportFromShareableHandle (chunk {i} of {len(fabric)})",
+                )
                 handles.append(h)
-            err, a = d.cuMemAddressReserve(nbytes, max(granularity, HOST_GRANULARITY), 0, 0)
+            err, a = d.cuMemAddressReserve(
+                nbytes, max(granularity, HOST_GRANULARITY), 0, 0
+            )
             _ok(d, err, f"cuMemAddressReserve of {nbytes} B")
             addr = int(a)
             for (off, n), h in zip(chunks, handles):
-                _ok(d, d.cuMemMap(addr + off, n, 0, h, 0)[0], f"cuMemMap at offset {off}")
-            acc = _access(d, d.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE, self.device)
-            _ok(d, d.cuMemSetAccess(addr, nbytes, [acc], 1)[0], f"cuMemSetAccess (device {self.device})")
+                _ok(
+                    d,
+                    d.cuMemMap(addr + off, n, 0, h, 0)[0],
+                    f"cuMemMap at offset {off}",
+                )
+            acc = _access(
+                d, d.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE, self.device
+            )
+            _ok(
+                d,
+                d.cuMemSetAccess(addr, nbytes, [acc], 1)[0],
+                f"cuMemSetAccess (device {self.device})",
+            )
         except BaseException:
             if addr is not None:
                 d.cuMemUnmap(addr, nbytes)
@@ -469,12 +570,17 @@ class Importer:
         address range back)."""
         d = drv()
         self._thread()
-        out = [_name(d.cuMemUnmap(m.addr, m.nbytes)[0]), _name(d.cuMemAddressFree(m.addr, m.nbytes)[0])]
+        out = [
+            _name(d.cuMemUnmap(m.addr, m.nbytes)[0]),
+            _name(d.cuMemAddressFree(m.addr, m.nbytes)[0]),
+        ]
         out += sorted({_name(d.cuMemRelease(h)[0]) for h in m.handles})
         m.handles = []
         return out
 
-    def post(self, dsts, srcs, sizes, shard_idx: Optional[int] = None) -> ctypes.c_void_p:
+    def post(
+        self, dsts, srcs, sizes, shard_idx: Optional[int] = None
+    ) -> ctypes.c_void_p:
         """One cudaMemcpyBatchAsync of len(sizes) copies (numpy uint64 arrays) on the shard's stream."""
         s = self._stream_for(shard_idx)
         rc = self.lib.cudaMemcpyBatchAsync(
@@ -490,7 +596,9 @@ class Importer:
         if rc:
             msg = _rt_err(rc)
             self.last_error = msg
-            raise VmmError(f"cudaMemcpyBatchAsync of {int(sizes.size)} copies (shard={shard_idx}): {msg}")
+            raise VmmError(
+                f"cudaMemcpyBatchAsync of {int(sizes.size)} copies (shard={shard_idx}): {msg}"
+            )
         return s
 
     def sync_stream(self, stream) -> str:
@@ -521,7 +629,9 @@ class Importer:
             if now >= spin_until:
                 time.sleep(0.0001)
 
-    def wait_many(self, streams_by_key: Dict[Any, Any], deadline: Optional[float] = None) -> Dict[Any, str]:
+    def wait_many(
+        self, streams_by_key: Dict[Any, Any], deadline: Optional[float] = None
+    ) -> Dict[Any, str]:
         """Single batch synchronization over multiple concurrent shard streams.
 
         All shard copies are already in flight on their dedicated streams before this call.

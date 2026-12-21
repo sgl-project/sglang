@@ -14,13 +14,12 @@ Built on the stage-2 NVLink fabric-exported pool service + Wave 4A-Evict ``two_c
 
 Stdlib + pyzmq (+ optional msgspec for binary framing); nixl only for the nixl transport.
 """
+
 import argparse
 import collections
 import concurrent.futures
 import ctypes
-import functools
 import gc
-from hashlib import blake2b as _blake2b
 import json
 import mmap
 import os
@@ -35,10 +34,16 @@ import time
 import traceback
 import uuid
 from collections import OrderedDict
+from hashlib import blake2b as _blake2b
 
 try:
     import msgspec as _msgspec
-    if not (hasattr(_msgspec, "msgpack") and hasattr(_msgspec.msgpack, "Encoder") and hasattr(_msgspec.msgpack, "Decoder")):
+
+    if not (
+        hasattr(_msgspec, "msgpack")
+        and hasattr(_msgspec.msgpack, "Encoder")
+        and hasattr(_msgspec.msgpack, "Decoder")
+    ):
         _msgspec = None
 except Exception:
     _msgspec = None
@@ -53,19 +58,44 @@ GIB, MIB = 1 << 30, 1 << 20
 
 SYSFS_NODE = "/sys/devices/system/node"
 SYSFS_IB = "/sys/class/infiniband"
-RDMA_LINKS = ("InfiniBand", "Ethernet")  # IB or RoCE, never both in one list; InfiniBand wins a tie (pick_layer)
+RDMA_LINKS = (
+    "InfiniBand",
+    "Ethernet",
+)  # IB or RoCE, never both in one list; InfiniBand wins a tie (pick_layer)
 BITS = 1024
-NR = {"aarch64": {"mbind": 235, "get_mempolicy": 236, "set_mempolicy": 237},
-      "x86_64": {"mbind": 237, "set_mempolicy": 238, "get_mempolicy": 239}}
-MPOL_MODES = {0: "default", 1: "preferred", 2: "bind", 3: "interleave", 4: "local", 5: "preferred_many",
-              6: "weighted_interleave"}
+NR = {
+    "aarch64": {"mbind": 235, "get_mempolicy": 236, "set_mempolicy": 237},
+    "x86_64": {"mbind": 237, "set_mempolicy": 238, "get_mempolicy": 239},
+}
+MPOL_MODES = {
+    0: "default",
+    1: "preferred",
+    2: "bind",
+    3: "interleave",
+    4: "local",
+    5: "preferred_many",
+    6: "weighted_interleave",
+}
 MPOL_BIND, MPOL_MF_STRICT, MPOL_MF_MOVE = 2, 1, 2
-PROT_RW, MAP_SHARED, MAP_PRIVATE, MAP_ANONYMOUS, MAP_NORESERVE = 3, 0x01, 0x02, 0x20, 0x4000
+PROT_RW, MAP_SHARED, MAP_PRIVATE, MAP_ANONYMOUS, MAP_NORESERVE = (
+    3,
+    0x01,
+    0x02,
+    0x20,
+    0x4000,
+)
 MADV_DONTNEED, MADV_HUGEPAGE = 4, 14
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.mmap.restype = ctypes.c_void_p
-libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.mmap.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_long,
+]
 libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
 libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
 libc.syscall.restype = ctypes.c_long
@@ -110,11 +140,20 @@ def meminfo(sysfs=SYSFS_NODE):
 
 def available_kb(m):
     """What a node can still hand out: free pages, clean file LRU and reclaimable slab (the NUMA guard's measure)."""
-    cache = m.get("Active(file)", 0) + m.get("Inactive(file)", 0) - m.get("Dirty", 0) - m.get("Writeback", 0)
+    cache = (
+        m.get("Active(file)", 0)
+        + m.get("Inactive(file)", 0)
+        - m.get("Dirty", 0)
+        - m.get("Writeback", 0)
+    )
     # stage 2: KReclaimable instead of SReclaimable. The driver keeps the pages of a released cuMemCreate pool in a
     # kernel-reclaimable cache (not MemFree, not SReclaimable) and hands them to the next cuMemCreate; without this a
     # service restarted after an nvlink pool of its size fails its own preflight and teardown checks.
-    return m.get("MemFree", 0) + max(cache, 0) + max(m.get("KReclaimable", 0), m.get("SReclaimable", 0))
+    return (
+        m.get("MemFree", 0)
+        + max(cache, 0)
+        + max(m.get("KReclaimable", 0), m.get("SReclaimable", 0))
+    )
 
 
 def _nodemask(node):
@@ -125,17 +164,29 @@ def _nodemask(node):
 
 def get_mempolicy():
     mode, mask = ctypes.c_int(0), (ctypes.c_ulong * (BITS // 64))()
-    if libc.syscall(ctypes.c_long(NR[platform.machine()]["get_mempolicy"]), ctypes.byref(mode), mask,
-                    ctypes.c_ulong(BITS + 1), None, ctypes.c_ulong(0)):
+    if libc.syscall(
+        ctypes.c_long(NR[platform.machine()]["get_mempolicy"]),
+        ctypes.byref(mode),
+        mask,
+        ctypes.c_ulong(BITS + 1),
+        None,
+        ctypes.c_ulong(0),
+    ):
         raise OSError(ctypes.get_errno(), "get_mempolicy")
-    return MPOL_MODES.get(mode.value, str(mode.value)), [i for i in range(BITS) if mask[i // 64] >> (i % 64) & 1]
+    return MPOL_MODES.get(mode.value, str(mode.value)), [
+        i for i in range(BITS) if mask[i // 64] >> (i % 64) & 1
+    ]
 
 
 def bind_to(node, sysfs=SYSFS_NODE):
     """MPOL_BIND this process to node (srun --mem-bind should already have) and its CPUs to the node's; returns the
     policy read back."""
-    if libc.syscall(ctypes.c_long(NR[platform.machine()]["set_mempolicy"]), ctypes.c_int(MPOL_BIND), _nodemask(node),
-                    ctypes.c_ulong(BITS + 1)):
+    if libc.syscall(
+        ctypes.c_long(NR[platform.machine()]["set_mempolicy"]),
+        ctypes.c_int(MPOL_BIND),
+        _nodemask(node),
+        ctypes.c_ulong(BITS + 1),
+    ):
         raise OSError(ctypes.get_errno(), "set_mempolicy")
     cpus = set()
     try:
@@ -151,9 +202,15 @@ def bind_to(node, sysfs=SYSFS_NODE):
 
 
 def mbind(addr, length, node):
-    if libc.syscall(ctypes.c_long(NR[platform.machine()]["mbind"]), ctypes.c_void_p(addr), ctypes.c_ulong(length),
-                    ctypes.c_int(MPOL_BIND), _nodemask(node), ctypes.c_ulong(BITS + 1),
-                    ctypes.c_uint(MPOL_MF_STRICT | MPOL_MF_MOVE)):
+    if libc.syscall(
+        ctypes.c_long(NR[platform.machine()]["mbind"]),
+        ctypes.c_void_p(addr),
+        ctypes.c_ulong(length),
+        ctypes.c_int(MPOL_BIND),
+        _nodemask(node),
+        ctypes.c_ulong(BITS + 1),
+        ctypes.c_uint(MPOL_MF_STRICT | MPOL_MF_MOVE),
+    ):
         raise OSError(ctypes.get_errno(), "mbind")
 
 
@@ -189,13 +246,26 @@ class Pool:
     """One NUMA-bound, prefaulted DRAM region: anonymous memory, or a /dev/shm file for the shm test transport."""
 
     def __init__(self, nbytes, node, threads, shm_path=None, hugepage=True, stop=None):
-        self.nbytes, self.node, self.threads, self.shm_path, self.fd = nbytes, node, threads, shm_path, -1
+        self.nbytes, self.node, self.threads, self.shm_path, self.fd = (
+            nbytes,
+            node,
+            threads,
+            shm_path,
+            -1,
+        )
         if shm_path:
             self.fd = os.open(shm_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
             os.ftruncate(self.fd, nbytes)
             addr = libc.mmap(None, nbytes, PROT_RW, MAP_SHARED, self.fd, 0)
         else:
-            addr = libc.mmap(None, nbytes, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+            addr = libc.mmap(
+                None,
+                nbytes,
+                PROT_RW,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                -1,
+                0,
+            )
         if addr in (None, ctypes.c_void_p(-1).value):
             err = ctypes.get_errno()
             self._close_file(unlink=True)
@@ -203,10 +273,14 @@ class Pool:
         self.base = addr
         try:
             if hugepage and not shm_path:
-                libc.madvise(ctypes.c_void_p(addr), nbytes, MADV_HUGEPAGE)  # best effort: THP off is not an error
+                libc.madvise(
+                    ctypes.c_void_p(addr), nbytes, MADV_HUGEPAGE
+                )  # best effort: THP off is not an error
             mbind(addr, nbytes, node)
             t0 = time.monotonic()
-            _parallel_chunks(addr, nbytes, GIB, threads, lambda a, n: ctypes.memset(a, 0, n), stop)
+            _parallel_chunks(
+                addr, nbytes, GIB, threads, lambda a, n: ctypes.memset(a, 0, n), stop
+            )
             self.prefault_s = time.monotonic() - t0
         except BaseException:
             self.free()
@@ -226,12 +300,19 @@ class Pool:
             return 0.0
         t0 = time.monotonic()
         if not self.shm_path:
-            _parallel_chunks(self.base, self.nbytes, GIB, self.threads,
-                             lambda a, n: libc.madvise(ctypes.c_void_p(a), n, MADV_DONTNEED))
+            _parallel_chunks(
+                self.base,
+                self.nbytes,
+                GIB,
+                self.threads,
+                lambda a, n: libc.madvise(ctypes.c_void_p(a), n, MADV_DONTNEED),
+            )
         if libc.munmap(ctypes.c_void_p(self.base), self.nbytes):
             raise OSError(ctypes.get_errno(), "munmap")
         self.base = None
-        self._close_file(unlink=False)  # a shm pool's pages go once its name is removed too (remove_own_shm)
+        self._close_file(
+            unlink=False
+        )  # a shm pool's pages go once its name is removed too (remove_own_shm)
         return time.monotonic() - t0
 
 
@@ -246,18 +327,42 @@ FREEZE_CONTAINERS = False  # --gc-freeze-containers: gc.freeze() when the index'
 # two_class eviction tiers (atomic ints so _Entry stays cycle-free under --gc-untrack-entries)
 TIER_NONE = -1
 TIER_SECONDARY = 0  # served == 1 under --demote-on-promote (promoted to L2; survives in free space, evicted first)
-TIER_ONESHOT = 1    # served == 0 (newly committed, not yet read back)
-TIER_WARM = 2       # served >= 1 (without --demote-on-promote) or served >= 2 / refreshed prefix head
+TIER_ONESHOT = 1  # served == 0 (newly committed, not yet read back)
+TIER_WARM = 2  # served >= 1 (without --demote-on-promote) or served >= 2 / refreshed prefix head
 
 
 class _Entry:
-    __slots__ = ("key", "slot_size", "slab", "slot", "size", "committed", "pins", "token", "last", "crc", "promoted",
-                 "served", "tier")
+    __slots__ = (
+        "key",
+        "slot_size",
+        "slab",
+        "slot",
+        "size",
+        "committed",
+        "pins",
+        "token",
+        "last",
+        "crc",
+        "promoted",
+        "served",
+        "tier",
+    )
 
     def __init__(self, key, slot_size, slab, slot, size, token, now):
-        self.key, self.slot_size, self.slab, self.slot, self.size = key, slot_size, slab, slot, size
+        self.key, self.slot_size, self.slab, self.slot, self.size = (
+            key,
+            slot_size,
+            slab,
+            slot,
+            size,
+        )
         self.committed, self.pins, self.token, self.last = False, 0, token, now
-        self.crc, self.promoted, self.served, self.tier = None, False, 0, TIER_NONE  # CRC32 from writer's commit
+        self.crc, self.promoted, self.served, self.tier = (
+            None,
+            False,
+            0,
+            TIER_NONE,
+        )  # CRC32 from writer's commit
         if UNTRACK_ENTRIES:
             _gc_untrack(self)
 
@@ -267,12 +372,20 @@ class _Class:
 
     def __init__(self):
         self.partial = OrderedDict()  # slabs of this class with a free slot
-        self.lru = OrderedDict()  # committed keys, least recently used first (evict_policy == "lru")
+        self.lru = (
+            OrderedDict()
+        )  # committed keys, least recently used first (evict_policy == "lru")
         # two_class: per-tier LRU queues (0=secondary, 1=oneshot, 2=warm), each in strict e.last order
         self.tiers = (OrderedDict(), OrderedDict(), OrderedDict())
         # two_class: per-class slab orderings for O(#classes) cross-class slab takeover
-        self.slab_lru = OrderedDict()  # assigned slabs of this class, strict slab_last order
-        self.slab_tiers = (OrderedDict(), OrderedDict(), OrderedDict())  # 0=empty/secondary, 1=oneshot, 2=warm
+        self.slab_lru = (
+            OrderedDict()
+        )  # assigned slabs of this class, strict slab_last order
+        self.slab_tiers = (
+            OrderedDict(),
+            OrderedDict(),
+            OrderedDict(),
+        )  # 0=empty/secondary, 1=oneshot, 2=warm
         self.slabs = 0
 
 
@@ -288,18 +401,43 @@ class SlabIndex:
     Reserved (being written) and pinned (being read) objects are never evicted, nor is a slab holding one.
     """
 
-    def __init__(self, base, pool_bytes, slab_bytes, align=4096, clock=time.monotonic,
-                 evict_policy="lru", idle_ttl_s=330.0, oneshot_ttl_s=45.0, demote_on_promote=False,
-                 max_ghosts=None, touch_prefix=False, touch_gate="evict"):
+    def __init__(
+        self,
+        base,
+        pool_bytes,
+        slab_bytes,
+        align=4096,
+        clock=time.monotonic,
+        evict_policy="lru",
+        idle_ttl_s=330.0,
+        oneshot_ttl_s=45.0,
+        demote_on_promote=False,
+        max_ghosts=None,
+        touch_prefix=False,
+        touch_gate="evict",
+    ):
         if slab_bytes <= 0 or slab_bytes % align or pool_bytes < slab_bytes:
-            raise ValueError(f"slab {slab_bytes} B must be a positive multiple of align {align} and fit the pool")
+            raise ValueError(
+                f"slab {slab_bytes} B must be a positive multiple of align {align} and fit the pool"
+            )
         if evict_policy not in ("lru", "two_class"):
-            raise ValueError(f"unknown evict_policy {evict_policy!r} (expected 'lru' or 'two_class')")
+            raise ValueError(
+                f"unknown evict_policy {evict_policy!r} (expected 'lru' or 'two_class')"
+            )
         if idle_ttl_s < 0.0 or oneshot_ttl_s < 0.0:
-            raise ValueError(f"idle_ttl_s ({idle_ttl_s}) and oneshot_ttl_s ({oneshot_ttl_s}) must be >= 0")
+            raise ValueError(
+                f"idle_ttl_s ({idle_ttl_s}) and oneshot_ttl_s ({oneshot_ttl_s}) must be >= 0"
+            )
         if touch_gate not in ("evict", "pressure", "always"):
-            raise ValueError(f"unknown touch_gate {touch_gate!r} (expected 'evict', 'pressure', or 'always')")
-        self.base, self.slab_bytes, self.align, self.clock = base, slab_bytes, align, clock
+            raise ValueError(
+                f"unknown touch_gate {touch_gate!r} (expected 'evict', 'pressure', or 'always')"
+            )
+        self.base, self.slab_bytes, self.align, self.clock = (
+            base,
+            slab_bytes,
+            align,
+            clock,
+        )
         self.evict_policy = evict_policy
         self._two_class = evict_policy == "two_class"
         self.idle_ttl_s = float(idle_ttl_s)
@@ -310,16 +448,30 @@ class SlabIndex:
         self.nslabs = pool_bytes // slab_bytes
         self.pool_bytes = self.nslabs * slab_bytes
         self._last_evict_t = -1.0
-        self.max_ghosts = int(max_ghosts) if max_ghosts is not None else min(1 << 19, max(65536, self.nslabs * 64))
-        self.ghosts = OrderedDict()  # keys evicted from TIER_SECONDARY (bounded O(1) LRU)
+        self.max_ghosts = (
+            int(max_ghosts)
+            if max_ghosts is not None
+            else min(1 << 19, max(65536, self.nslabs * 64))
+        )
+        self.ghosts = (
+            OrderedDict()
+        )  # keys evicted from TIER_SECONDARY (bounded O(1) LRU)
         self.slab_size = [0] * self.nslabs  # slot size the slab serves, 0 if unassigned
         self.slab_free = [None] * self.nslabs  # free slot numbers
         self.slab_keys = [None] * self.nslabs  # slot -> key
         self.slab_busy = [0] * self.nslabs  # entries reserved or pinned
-        self.slab_last = [0.0] * self.nslabs  # last write commit or read lookup in the slab
-        self.slab_oneshot = [0] * self.nslabs  # committed TIER_ONESHOT count in slab (two_class)
-        self.slab_warm = [0] * self.nslabs  # committed TIER_WARM count in slab (two_class)
-        self.slab_tier = [0] * self.nslabs  # highest live tier in slab: 0, 1, or 2 (two_class)
+        self.slab_last = [
+            0.0
+        ] * self.nslabs  # last write commit or read lookup in the slab
+        self.slab_oneshot = [
+            0
+        ] * self.nslabs  # committed TIER_ONESHOT count in slab (two_class)
+        self.slab_warm = [
+            0
+        ] * self.nslabs  # committed TIER_WARM count in slab (two_class)
+        self.slab_tier = [
+            0
+        ] * self.nslabs  # highest live tier in slab: 0, 1, or 2 (two_class)
         self.slab_lru = OrderedDict()  # assigned slabs, least recently used first
         self.unassigned = list(range(self.nslabs - 1, -1, -1))
         self.classes = {}
@@ -328,11 +480,32 @@ class SlabIndex:
         self.write_tokens = {}  # token -> (deadline, [key])
         self.last_crcs = []  # per key of the last lookup/exists_and_pin: the CRC its writer committed, or None
         self.read_tokens = {}  # token -> (deadline, [key])
-        self.stats = dict(puts=0, put_bytes=0, exists_hits=0, exists_pinned=0, busy=0, no_space=0, too_big=0,
-                          lookups=0, hits=0, misses=0, evicted=0, evicted_expired=0, evicted_secondary=0,
-                          evicted_oneshot=0, evicted_warm=0, demoted_secondary=0, promoted_warm=0, slab_moves=0,
-                          aborted=0, expired_writes=0, expired_pins=0, touch_prefix_calls=0, touch_prefix_hits=0,
-                          touch_prefix_skipped=0)
+        self.stats = dict(
+            puts=0,
+            put_bytes=0,
+            exists_hits=0,
+            exists_pinned=0,
+            busy=0,
+            no_space=0,
+            too_big=0,
+            lookups=0,
+            hits=0,
+            misses=0,
+            evicted=0,
+            evicted_expired=0,
+            evicted_secondary=0,
+            evicted_oneshot=0,
+            evicted_warm=0,
+            demoted_secondary=0,
+            promoted_warm=0,
+            slab_moves=0,
+            aborted=0,
+            expired_writes=0,
+            expired_pins=0,
+            touch_prefix_calls=0,
+            touch_prefix_hits=0,
+            touch_prefix_skipped=0,
+        )
 
     # -- eviction gate for prefix-head refresh
     def is_evicting(self) -> bool:
@@ -342,13 +515,18 @@ class SlabIndex:
         if self.touch_gate == "always":
             return True
         if self.touch_gate == "pressure":
-            return (self.used > 0 and self.stats["evicted"] > 0) or self.used >= int(self.pool_bytes * 0.85)
+            return (self.used > 0 and self.stats["evicted"] > 0) or self.used >= int(
+                self.pool_bytes * 0.85
+            )
         # touch_gate == "evict": strictly gated on active eviction (resets when pool drains/clears)
         if self.stats["evicted"] == 0 or self.used == 0:
             return False
         if self.used >= int(self.pool_bytes * 0.90):
             return True
-        return self._last_evict_t >= 0.0 and (self.clock() - self._last_evict_t) <= self.idle_ttl_s
+        return (
+            self._last_evict_t >= 0.0
+            and (self.clock() - self._last_evict_t) <= self.idle_ttl_s
+        )
 
     # -- slots
     def addr(self, e):
@@ -361,7 +539,11 @@ class SlabIndex:
             if FREEZE_CONTAINERS:  # a new class's lru / partial / tier dicts join the frozen (never scanned) set
                 gc.freeze()
         n = self.slab_bytes // slot_size
-        self.slab_size[slab], self.slab_free[slab], self.slab_keys[slab] = slot_size, list(range(n - 1, -1, -1)), {}
+        self.slab_size[slab], self.slab_free[slab], self.slab_keys[slab] = (
+            slot_size,
+            list(range(n - 1, -1, -1)),
+            {},
+        )
         self.slab_last[slab] = now
         self.slab_oneshot[slab] = 0
         self.slab_warm[slab] = 0
@@ -381,7 +563,9 @@ class SlabIndex:
         return slab, slot
 
     def _set_slab_tier(self, slab, c):
-        new_st = 2 if self.slab_warm[slab] > 0 else (1 if self.slab_oneshot[slab] > 0 else 0)
+        new_st = (
+            2 if self.slab_warm[slab] > 0 else (1 if self.slab_oneshot[slab] > 0 else 0)
+        )
         old_st = self.slab_tier[slab]
         if new_st != old_st:
             c.slab_tiers[old_st].pop(slab, None)
@@ -470,7 +654,12 @@ class SlabIndex:
                     else:
                         reason = "evicted_warm"
                 self.stats[reason] += 1
-                if self.demote_on_promote and old_tier == TIER_SECONDARY and reason != "evicted_expired" and self.max_ghosts > 0:
+                if (
+                    self.demote_on_promote
+                    and old_tier == TIER_SECONDARY
+                    and reason != "evicted_expired"
+                    and self.max_ghosts > 0
+                ):
                     self.ghosts[e.key] = None
                     if len(self.ghosts) > self.max_ghosts:
                         self.ghosts.popitem(last=False)
@@ -639,7 +828,9 @@ class SlabIndex:
             if self.entries[key].pins == 0:
                 victim = self.entries[key]
                 break
-        cold = self._coldest_slab(slot_size, float("inf") if victim is None else victim.last)
+        cold = self._coldest_slab(
+            slot_size, float("inf") if victim is None else victim.last
+        )
         if cold is not None:
             self._move_slab(cold, slot_size, now)
             return self._pop_slot(self.classes[slot_size])
@@ -865,7 +1056,10 @@ class SlabIndex:
             if self._two_class:
                 assert not c.lru, key
                 if e.committed:
-                    assert e.tier in (TIER_SECONDARY, TIER_ONESHOT, TIER_WARM), (key, e.tier)
+                    assert e.tier in (TIER_SECONDARY, TIER_ONESHOT, TIER_WARM), (
+                        key,
+                        e.tier,
+                    )
                     for t in (TIER_SECONDARY, TIER_ONESHOT, TIER_WARM):
                         assert (key in c.tiers[t]) == (e.tier == t), (key, e.tier, t)
                     if e.tier == TIER_ONESHOT:
@@ -888,7 +1082,9 @@ class SlabIndex:
         for s in assigned:
             n = self.slab_bytes // self.slab_size[s]
             assert len(self.slab_keys[s]) + len(self.slab_free[s]) == n, s
-            assert (s in self.classes[self.slab_size[s]].partial) == bool(self.slab_free[s]), s
+            assert (s in self.classes[self.slab_size[s]].partial) == bool(
+                self.slab_free[s]
+            ), s
         if self._two_class:
             assert oneshot == self.slab_oneshot, (oneshot, self.slab_oneshot)
             assert warm == self.slab_warm, (warm, self.slab_warm)
@@ -897,7 +1093,10 @@ class SlabIndex:
                     tlasts = [self.entries[k].last for k in c.tiers[t]]
                     assert tlasts == sorted(tlasts), (sz, t, "tier out of e.last order")
                 clasts = [self.slab_last[s] for s in c.slab_lru]
-                assert clasts == sorted(clasts), (sz, "class slab_lru out of slab_last order")
+                assert clasts == sorted(clasts), (
+                    sz,
+                    "class slab_lru out of slab_last order",
+                )
                 c_slabs = [s for s in assigned if self.slab_size[s] == sz]
                 assert sorted(c.slab_lru) == c_slabs, sz
                 assert sum(len(st) for st in c.slab_tiers) == len(c_slabs), sz
@@ -905,11 +1104,22 @@ class SlabIndex:
                     exp_st = 2 if warm[s] > 0 else (1 if oneshot[s] > 0 else 0)
                     assert self.slab_tier[s] == exp_st, (s, self.slab_tier[s], exp_st)
                     for st in (0, 1, 2):
-                        assert (s in c.slab_tiers[st]) == (exp_st == st), (s, st, exp_st)
+                        assert (s in c.slab_tiers[st]) == (exp_st == st), (
+                            s,
+                            st,
+                            exp_st,
+                        )
             st = self.stats
-            assert st["evicted"] == (st["evicted_expired"] + st["evicted_secondary"]
-                                     + st["evicted_oneshot"] + st["evicted_warm"]), st
-        assert sum(c.slabs for c in self.classes.values()) + len(self.unassigned) == self.nslabs
+            assert st["evicted"] == (
+                st["evicted_expired"]
+                + st["evicted_secondary"]
+                + st["evicted_oneshot"]
+                + st["evicted_warm"]
+            ), st
+        assert (
+            sum(c.slabs for c in self.classes.values()) + len(self.unassigned)
+            == self.nslabs
+        )
 
 
 # --------------------------------------------------------------------------------------------- L4 (NVMe)
@@ -929,13 +1139,19 @@ class GcClock:
             return
         ms = (time.monotonic() - self.t0) * 1e3
         if info["generation"] == 2:
-            self.n2, self.max2, self.sum2 = self.n2 + 1, max(self.max2, ms), self.sum2 + ms
+            self.n2, self.max2, self.sum2 = (
+                self.n2 + 1,
+                max(self.max2, ms),
+                self.sum2 + ms,
+            )
         else:
             self.max01 = max(self.max01, ms)
 
     def line(self):
-        out = (f"L3B_GC gen2={self.n2} gen2_max_ms={self.max2:.1f} gen2_sum_ms={self.sum2:.0f} "
-               f"gen01_max_ms={self.max01:.1f} counts={gc.get_count()} frozen={gc.get_freeze_count()}")
+        out = (
+            f"L3B_GC gen2={self.n2} gen2_max_ms={self.max2:.1f} gen2_sum_ms={self.sum2:.0f} "
+            f"gen01_max_ms={self.max01:.1f} counts={gc.get_count()} frozen={gc.get_freeze_count()}"
+        )
         self.n2, self.max2, self.sum2, self.max01 = 0, 0.0, 0.0, 0.0
         return out
 
@@ -956,21 +1172,51 @@ def _buf(addr, n):
 class L4File:
     """One preallocated file; a SlabIndex over its byte range (base 0) places objects at file offsets."""
 
-    def __init__(self, path, nbytes, slab_bytes, align, threads, direct, stage_bytes=4 * GIB, cell_bytes=256 * 1024,
-                 write_threads=64, prespawn=True):
-        self.path, self.nbytes, self.direct, self.fd, self.stage = path, nbytes, direct, -1, None
+    def __init__(
+        self,
+        path,
+        nbytes,
+        slab_bytes,
+        align,
+        threads,
+        direct,
+        stage_bytes=4 * GIB,
+        cell_bytes=256 * 1024,
+        write_threads=64,
+        prespawn=True,
+    ):
+        self.path, self.nbytes, self.direct, self.fd, self.stage = (
+            path,
+            nbytes,
+            direct,
+            -1,
+            None,
+        )
         self.io = self.wio = self.sio = None
-        self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | (os.O_DIRECT if direct else 0), 0o600)
+        self.fd = os.open(
+            path,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | (os.O_DIRECT if direct else 0),
+            0o600,
+        )
         try:
             t0 = time.monotonic()
             os.posix_fallocate(self.fd, 0, nbytes)
             self.fallocate_s = time.monotonic() - t0
             self.cell_bytes = cell_bytes
-            self.stage = mmap.mmap(-1, max(cell_bytes, stage_bytes // cell_bytes * cell_bytes))
+            self.stage = mmap.mmap(
+                -1, max(cell_bytes, stage_bytes // cell_bytes * cell_bytes)
+            )
             self.stage_base = ctypes.addressof(ctypes.c_char.from_buffer(self.stage))
-            t0 = time.monotonic()  # prefault: first-touch page faults must not land inside a flush
-            _parallel_chunks(self.stage_base, len(self.stage), GIB, max(1, threads),
-                             lambda a, n: ctypes.memset(a, 0, n))
+            t0 = (
+                time.monotonic()
+            )  # prefault: first-touch page faults must not land inside a flush
+            _parallel_chunks(
+                self.stage_base,
+                len(self.stage),
+                GIB,
+                max(1, threads),
+                lambda a, n: ctypes.memset(a, 0, n),
+            )
             self.stage_prefault_s = time.monotonic() - t0
             self.free_cells = list(range(len(self.stage) // cell_bytes - 1, -1, -1))
         except BaseException:
@@ -978,12 +1224,19 @@ class L4File:
             raise
         self.index = SlabIndex(0, nbytes, slab_bytes, align)
         self.io = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, threads))
-        self.wio = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, write_threads))
+        self.wio = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, write_threads)
+        )
         self.sio = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, threads))
         self.cio = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, threads))
         self.done = queue.SimpleQueue()
         if prespawn:
-            for pool, k in ((self.io, threads), (self.wio, write_threads), (self.sio, threads), (self.cio, threads)):
+            for pool, k in (
+                (self.io, threads),
+                (self.wio, write_threads),
+                (self.sio, threads),
+                (self.cio, threads),
+            ):
                 _prespawn(pool, max(1, k))
 
     def _rw(self, fn, addr, off, n):
@@ -1006,6 +1259,7 @@ class L4File:
             t0 = time.monotonic()
             ok = self._rw(fn, addr, off, n)
             self.done.put((kind, key, ok, time.monotonic() - t0))
+
         (self.wio if kind == "w" else self.io).submit(run)
 
     def copy_many(self, jobs):
@@ -1017,10 +1271,13 @@ class L4File:
             out = []
             for key, addr, off, n in batch:
                 t0 = time.monotonic()
-                out.append((key, self._rw(os.pwritev, addr, off, n), time.monotonic() - t0))
+                out.append(
+                    (key, self._rw(os.pwritev, addr, off, n), time.monotonic() - t0)
+                )
             self.done.put(("wb", out, 0.0, 0.0))
+
         for i in range(0, len(jobs), per_task):
-            self.wio.submit(run, jobs[i:i + per_task])
+            self.wio.submit(run, jobs[i : i + per_task])
 
     def close(self):
         for name in ("io", "wio", "sio", "cio"):
@@ -1067,13 +1324,41 @@ class _L4Index(SlabIndex):
 class TieredIndex(SlabIndex):
     """SlabIndex with an L4File behind it."""
 
-    def __init__(self, base, pool_bytes, slab_bytes, l4, align=4096, clock=time.monotonic, max_inflight_bytes=1 * GIB,
-                 max_promote_burst_bytes=256 * MIB, evict_policy="lru", idle_ttl_s=330.0, oneshot_ttl_s=45.0,
-                 demote_on_promote=False, touch_prefix=False, touch_gate="evict"):
-        super().__init__(base, pool_bytes, slab_bytes, align, clock, evict_policy=evict_policy,
-                         idle_ttl_s=idle_ttl_s, oneshot_ttl_s=oneshot_ttl_s, demote_on_promote=demote_on_promote,
-                         touch_prefix=touch_prefix, touch_gate=touch_gate)
-        self.l4, self.max_inflight_bytes, self.max_promote_burst_bytes = l4, max_inflight_bytes, max_promote_burst_bytes
+    def __init__(
+        self,
+        base,
+        pool_bytes,
+        slab_bytes,
+        l4,
+        align=4096,
+        clock=time.monotonic,
+        max_inflight_bytes=1 * GIB,
+        max_promote_burst_bytes=256 * MIB,
+        evict_policy="lru",
+        idle_ttl_s=330.0,
+        oneshot_ttl_s=45.0,
+        demote_on_promote=False,
+        touch_prefix=False,
+        touch_gate="evict",
+    ):
+        super().__init__(
+            base,
+            pool_bytes,
+            slab_bytes,
+            align,
+            clock,
+            evict_policy=evict_policy,
+            idle_ttl_s=idle_ttl_s,
+            oneshot_ttl_s=oneshot_ttl_s,
+            demote_on_promote=demote_on_promote,
+            touch_prefix=touch_prefix,
+            touch_gate=touch_gate,
+        )
+        self.l4, self.max_inflight_bytes, self.max_promote_burst_bytes = (
+            l4,
+            max_inflight_bytes,
+            max_promote_burst_bytes,
+        )
         l4.index = _L4Index(0, l4.nbytes, slab_bytes, align, on_evict=self._l4_evicted)
         self._spill = []
         self._spill_keys = set()
@@ -1082,12 +1367,31 @@ class TieredIndex(SlabIndex):
         self.dup = {}
         self.dup_bytes = self.dup_peak_bytes = 0
         self.inflight_bytes = 0
-        self.stats.update(l4_spills=0, l4_spill_bytes=0, l4_spill_drops=0, l4_spill_fail=0, l4_spill_sync=0,
-                          l4_write_s=0.0, l4_promote_start=0, l4_promote_by_exists=0, l4_promote_by_lookup=0,
-                          l4_promotes=0, l4_promote_bytes=0, l4_promote_fail=0, l4_promote_no_slot=0,
-                          l4_promote_throttled=0, l4_promote_late=0, l4_read_s=0.0, l4_respills=0,
-                          l4_promote_unused=0, l4_promote_served=0, l4_alloc_exists=0, evicted_never_promoted=0,
-                          exists_for_write_keys=0, l4_spill_late=0)
+        self.stats.update(
+            l4_spills=0,
+            l4_spill_bytes=0,
+            l4_spill_drops=0,
+            l4_spill_fail=0,
+            l4_spill_sync=0,
+            l4_write_s=0.0,
+            l4_promote_start=0,
+            l4_promote_by_exists=0,
+            l4_promote_by_lookup=0,
+            l4_promotes=0,
+            l4_promote_bytes=0,
+            l4_promote_fail=0,
+            l4_promote_no_slot=0,
+            l4_promote_throttled=0,
+            l4_promote_late=0,
+            l4_read_s=0.0,
+            l4_respills=0,
+            l4_promote_unused=0,
+            l4_promote_served=0,
+            l4_alloc_exists=0,
+            evicted_never_promoted=0,
+            exists_for_write_keys=0,
+            l4_spill_late=0,
+        )
         self.flush_ms = collections.deque(maxlen=8192)
         self.write_ms = collections.deque(maxlen=8192)
         self.flush_t0, self.loop_tid = None, None
@@ -1160,9 +1464,11 @@ class TieredIndex(SlabIndex):
         ms = 1000.0 * (t_e - t_flush)
         self.flush_ms.append(ms)
         if ms > 20.0:
-            say(f"L3B_STALL t={time.time():.3f} ms={ms:.1f} kind={'inline' if inline else 'flush'} n={len(items)} "
+            say(
+                f"L3B_STALL t={time.time():.3f} ms={ms:.1f} kind={'inline' if inline else 'flush'} n={len(items)} "
                 f"staged={len(staged)} alloc_ms={1e3 * (t_a - t_flush):.1f} copy_ms={1e3 * (t_c - t_a):.1f} "
-                f"submit_ms={1e3 * (t_s - t_c):.1f} inline_ms={1e3 * (t_e - t_s):.1f} q_wio={qs[0]} q_io={qs[1]} q_cio={qs[2]}")
+                f"submit_ms={1e3 * (t_s - t_c):.1f} inline_ms={1e3 * (t_e - t_s):.1f} q_wio={qs[0]} q_io={qs[1]} q_cio={qs[2]}"
+            )
 
     def stall_watch(self, stop, thresh_ms, trigger):
         seen, lag_max, n, next_rep = None, 0.0, 0, time.monotonic() + 60
@@ -1175,9 +1481,17 @@ class TieredIndex(SlabIndex):
             if f0 is not None and f0 != seen and (now - f0) * 1e3 > thresh_ms:
                 seen = f0
                 fr = sys._current_frames().get(self.loop_tid)
-                st = " < ".join(f"{os.path.basename(x.filename)}:{x.lineno}:{x.name}"
-                                for x in reversed(traceback.extract_stack(fr)[-8:])) if fr else "?"
-                say(f"L3B_INFLUSH t={time.time():.3f} in_ms={(now - f0) * 1e3:.0f} lag_ms={(now - t0 - 0.02) * 1e3:.1f} stack {st}")
+                st = (
+                    " < ".join(
+                        f"{os.path.basename(x.filename)}:{x.lineno}:{x.name}"
+                        for x in reversed(traceback.extract_stack(fr)[-8:])
+                    )
+                    if fr
+                    else "?"
+                )
+                say(
+                    f"L3B_INFLUSH t={time.time():.3f} in_ms={(now - f0) * 1e3:.0f} lag_ms={(now - t0 - 0.02) * 1e3:.1f} stack {st}"
+                )
                 if trigger:
                     with open(trigger, "a") as fh:
                         fh.write(f"{time.time():.3f} {os.getpid()}\n")
@@ -1191,8 +1505,10 @@ class TieredIndex(SlabIndex):
             if key in self.entries or key in self.promoting or not self._in_l4(key):
                 continue
             le = ix.entries[key]
-            if (self.inflight_bytes + le.slot_size > self.max_inflight_bytes
-                    or burst + le.slot_size > self.max_promote_burst_bytes):
+            if (
+                self.inflight_bytes + le.slot_size > self.max_inflight_bytes
+                or burst + le.slot_size > self.max_promote_burst_bytes
+            ):
                 self.stats["l4_promote_throttled"] += 1
                 continue
             loc = self._take_slot(le.slot_size, now)
@@ -1227,7 +1543,7 @@ class TieredIndex(SlabIndex):
                 return n
             n += 1
             if kind in ("w", "wb"):
-                for wkey, wok, wsecs in (key if kind == "wb" else [(key, ok, secs)]):
+                for wkey, wok, wsecs in key if kind == "wb" else [(key, ok, secs)]:
                     cell, tok, crc, nb = self.spilling.pop(wkey)
                     self.l4.free_cells.append(cell)
                     ix.commit(tok, [wkey], [wok], [crc])
@@ -1258,12 +1574,16 @@ class TieredIndex(SlabIndex):
 
     def exists(self, keys, for_write=False):
         self.poll()
-        out = [p or int(self._in_l4(k) or k in self.promoting or k in self.spilling)
-               for k, p in zip(keys, super().exists(keys))]
+        out = [
+            p or int(self._in_l4(k) or k in self.promoting or k in self.spilling)
+            for k, p in zip(keys, super().exists(keys))
+        ]
         if for_write:
             self.stats["exists_for_write_keys"] += len(keys)
         else:
-            self._start_promotes([k for k, p in zip(keys, out) if p and k not in self.entries], "exists")
+            self._start_promotes(
+                [k for k, p in zip(keys, out) if p and k not in self.entries], "exists"
+            )
         return out
 
     def exists_and_pin(self, keys, token, lease_s):
@@ -1296,14 +1616,25 @@ class TieredIndex(SlabIndex):
         self.poll()
         out, todo = [], []
         for i, k in enumerate(keys):
-            if self._in_l4(k) or k in self._spill_keys or k in self.promoting or k in self.spilling:
+            if (
+                self._in_l4(k)
+                or k in self._spill_keys
+                or k in self.promoting
+                or k in self.spilling
+            ):
                 out.append(EXISTS)
                 self.stats["exists_hits"] += 1
                 self.stats["l4_alloc_exists"] += 1
             else:
                 out.append(None)
                 todo.append(i)
-        got = super().alloc([keys[i] for i in todo], [sizes[i] for i in todo], token, lease_s) if todo else []
+        got = (
+            super().alloc(
+                [keys[i] for i in todo], [sizes[i] for i in todo], token, lease_s
+            )
+            if todo
+            else []
+        )
         for i, a in zip(todo, got):
             out[i] = a
         self.flush()
@@ -1339,11 +1670,18 @@ class TieredIndex(SlabIndex):
         super().check()
         self.l4.index.check()
         both = set(self.entries) & set(self.l4.index.entries)
-        assert both <= set(self.promoting) | set(self.dup), "an object is in the pool and L4 outside a promote / dup"
+        assert both <= set(self.promoting) | set(self.dup), (
+            "an object is in the pool and L4 outside a promote / dup"
+        )
         assert set(self.dup) <= set(self.entries), "a dup that is not in the pool"
         assert self.dup_bytes == sum(self.dup.values())
-        assert not (set(self.spilling) & set(self.entries)), "a spilling object is also in the pool"
-        assert len(self.l4.free_cells) + len(self.spilling) == len(self.l4.stage) // self.l4.cell_bytes
+        assert not (set(self.spilling) & set(self.entries)), (
+            "a spilling object is also in the pool"
+        )
+        assert (
+            len(self.l4.free_cells) + len(self.spilling)
+            == len(self.l4.stage) // self.l4.cell_bytes
+        )
 
 
 # --------------------------------------------------------------------------------------------- export (data plane)
@@ -1358,8 +1696,12 @@ class NixlExport:
         from nixl._api import nixl_agent, nixl_agent_config
 
         t0 = time.monotonic()
-        self.agent = nixl_agent(name, nixl_agent_config(enable_prog_thread=True, enable_listen_thread=False,
-                                                        backends=[]))
+        self.agent = nixl_agent(
+            name,
+            nixl_agent_config(
+                enable_prog_thread=True, enable_listen_thread=False, backends=[]
+            ),
+        )
         params = {"num_workers": str(num_workers)}
         if devices:
             params["device_list"] = ", ".join(devices)
@@ -1367,8 +1709,10 @@ class NixlExport:
             params["engine_config"] = engine_config
         self.agent.create_backend("UCX", params)
         self.params = params
-        descs = [(pool.base + off, min(chunk_bytes, pool.nbytes - off), 0, "")
-                 for off in range(0, pool.nbytes, chunk_bytes)]
+        descs = [
+            (pool.base + off, min(chunk_bytes, pool.nbytes - off), 0, "")
+            for off in range(0, pool.nbytes, chunk_bytes)
+        ]
         self.reg = self.agent.register_memory(descs, "DRAM")
         self.chunks = len(descs)
         self.metadata = self.agent.get_agent_metadata()
@@ -1417,7 +1761,11 @@ class NvlPool:
         self.owner = nvlink_vmm.OwnerPool(nbytes, node, chunk_bytes)
         self.prefault_s = self.owner.create_s
         after = meminfo()
-        self.where = {n: max(0, before[n]["MemFree"] - after[n]["MemFree"]) * 1024 for n in before if n in after}
+        self.where = {
+            n: max(0, before[n]["MemFree"] - after[n]["MemFree"]) * 1024
+            for n in before
+            if n in after
+        }
         self.base = self.owner.map_host() if host_map else self.FAKE_BASE
         self.host_mapped = host_map
 
@@ -1431,7 +1779,12 @@ class NvlExport:
     kind = "nvlink"
 
     def __init__(self, pool, numa, route_context):
-        self.pool, self.chunks, self.reg_s, self.params = pool, len(pool.owner.chunks), 0.0, {}
+        self.pool, self.chunks, self.reg_s, self.params = (
+            pool,
+            len(pool.owner.chunks),
+            0.0,
+            {},
+        )
         self.route_gpu = pool.vmm.route_gpu(numa)
         self.ctx = None
         if route_context == "hold" and self.route_gpu is not None:
@@ -1439,9 +1792,16 @@ class NvlExport:
 
     def hello(self):
         o = self.pool.owner
-        return ({"nvl_chunks": [[off, n] for off, n in o.chunks], "nvl_granularity": o.granularity,
-                 "nvl_numa": o.numa, "nvl_route_gpu": self.route_gpu, "nvl_route_context": self.ctx is not None},
-                b"".join(o.fabric))
+        return (
+            {
+                "nvl_chunks": [[off, n] for off, n in o.chunks],
+                "nvl_granularity": o.granularity,
+                "nvl_numa": o.numa,
+                "nvl_route_gpu": self.route_gpu,
+                "nvl_route_context": self.ctx is not None,
+            },
+            b"".join(o.fabric),
+        )
 
     def close(self):
         if self.ctx is not None:
@@ -1460,7 +1820,12 @@ def hold_until_memory(args, need_kb, stop):
     poller = zmq.Poller()
     poller.register(sock, zmq.POLLIN)
     t0, answered, avail = time.monotonic(), 0, 0
-    reply = json.dumps({"ok": 0, "error": "pool not ready: the service waits for the previous pool's memory"}).encode()
+    reply = json.dumps(
+        {
+            "ok": 0,
+            "error": "pool not ready: the service waits for the previous pool's memory",
+        }
+    ).encode()
     try:
         while not stop.is_set() and time.monotonic() - t0 < args.nvl_wait_memory_s:
             if poller.poll(200):
@@ -1473,8 +1838,10 @@ def hold_until_memory(args, need_kb, stop):
     finally:
         sock.close(0)
         ctx.term()
-    say(f"L3B_NVL_WAIT {'ok' if avail >= need_kb else 'FAIL'} numa {args.numa} waited_s {time.monotonic() - t0:.1f} "
-        f"requests_refused {answered} avail_kb {avail} need_kb {need_kb}")
+    say(
+        f"L3B_NVL_WAIT {'ok' if avail >= need_kb else 'FAIL'} numa {args.numa} waited_s {time.monotonic() - t0:.1f} "
+        f"requests_refused {answered} avail_kb {avail} need_kb {need_kb}"
+    )
 
 
 # --------------------------------------------------------------------------------------------- service
@@ -1484,7 +1851,13 @@ class Service:
     def __init__(self, args, index, export, pool, host, ip, stop):
         import zmq
 
-        self.zmq, self.args, self.index, self.export, self.pool = zmq, args, index, export, pool
+        self.zmq, self.args, self.index, self.export, self.pool = (
+            zmq,
+            args,
+            index,
+            export,
+            pool,
+        )
         self.host, self.ip, self.stop = host, ip, stop
         self.compact_keys = bool(getattr(args, "compact_keys", False))
         self.rpc_codec = getattr(args, "rpc_codec", "auto")
@@ -1504,24 +1877,40 @@ class Service:
         else:
             self.port = self.sock.bind_to_random_port(f"tcp://{args.bind}")
         self.service_id = f"{host}.numa{args.numa}.p{self.port}"
-        self.epoch = uuid.uuid4().hex[:16]  # this process's pool; a restarted service answers with another one
+        self.epoch = uuid.uuid4().hex[
+            :16
+        ]  # this process's pool; a restarted service answers with another one
         self.clients = set()
         self.registry_file = None
 
     def _norm_keys(self, keys):
         if not self.compact_keys:
             return keys
-        return [k if (type(k) is bytes and len(k) == COMPACT_KEY_BYTES) else compact_key(k) for k in keys]
+        return [
+            k if (type(k) is bytes and len(k) == COMPACT_KEY_BYTES) else compact_key(k)
+            for k in keys
+        ]
 
     def publish(self):
         if not self.args.registry_dir:
             return
         os.makedirs(self.args.registry_dir, exist_ok=True)
-        rec = {"proto": PROTO, "service": self.service_id, "host": self.host, "ip": self.ip, "port": self.port,
-               "endpoint": f"{self.ip}:{self.port}", "numa": self.args.numa, "pid": os.getpid(),
-               "pool_bytes": self.pool.nbytes, "transport": self.export.kind}
+        rec = {
+            "proto": PROTO,
+            "service": self.service_id,
+            "host": self.host,
+            "ip": self.ip,
+            "port": self.port,
+            "endpoint": f"{self.ip}:{self.port}",
+            "numa": self.args.numa,
+            "pid": os.getpid(),
+            "pool_bytes": self.pool.nbytes,
+            "transport": self.export.kind,
+        }
         path = os.path.join(self.args.registry_dir, f"{self.service_id}.json")
-        tmp = os.path.join(self.args.registry_dir, f".{self.service_id}.{os.getpid()}.tmp")
+        tmp = os.path.join(
+            self.args.registry_dir, f".{self.service_id}.{os.getpid()}.tmp"
+        )
         with open(tmp, "w") as f:
             json.dump(rec, f)
         os.replace(tmp, path)
@@ -1543,24 +1932,48 @@ class Service:
             keys = self._norm_keys(req["keys"])
             for_write = bool(req.get("for_write"))
             if req.get("pin") and not for_write:
-                present, addrs, sizes = ix.exists_and_pin(keys, req["token"], float(req["lease_s"]))
+                present, addrs, sizes = ix.exists_and_pin(
+                    keys, req["token"], float(req["lease_s"])
+                )
                 if req.get("touch_keys") and any(a >= 0 for a in addrs):
                     ix.touch_prefix(self._norm_keys(req["touch_keys"]))
-                crcs = {"crcs": ix.last_crcs} if any(c is not None for c in ix.last_crcs) else {}
-                return {"ok": 1, "present": present, "addrs": addrs, "sizes": sizes, **crcs}, None
+                crcs = (
+                    {"crcs": ix.last_crcs}
+                    if any(c is not None for c in ix.last_crcs)
+                    else {}
+                )
+                return {
+                    "ok": 1,
+                    "present": present,
+                    "addrs": addrs,
+                    "sizes": sizes,
+                    **crcs,
+                }, None
             return {"ok": 1, "present": ix.exists(keys, for_write)}, None
         if op == "alloc":
             keys = self._norm_keys(req["keys"])
-            return {"ok": 1, "addrs": ix.alloc(keys, req["sizes"], req["token"], float(req["lease_s"]))}, None
+            return {
+                "ok": 1,
+                "addrs": ix.alloc(
+                    keys, req["sizes"], req["token"], float(req["lease_s"])
+                ),
+            }, None
         if op == "commit":
             keys = self._norm_keys(req["keys"])
-            return {"ok": 1, "done": ix.commit(req["token"], keys, req["ok"], req.get("crcs"))}, None
+            return {
+                "ok": 1,
+                "done": ix.commit(req["token"], keys, req["ok"], req.get("crcs")),
+            }, None
         if op == "lookup":
             keys = self._norm_keys(req["keys"])
             addrs, sizes = ix.lookup(keys, req["token"], float(req["lease_s"]))
             if req.get("touch_keys") and any(a >= 0 for a in addrs):
                 ix.touch_prefix(self._norm_keys(req["touch_keys"]))
-            crcs = {"crcs": ix.last_crcs} if any(c is not None for c in ix.last_crcs) else {}
+            crcs = (
+                {"crcs": ix.last_crcs}
+                if any(c is not None for c in ix.last_crcs)
+                else {}
+            )
             return {"ok": 1, "addrs": addrs, "sizes": sizes, **crcs}, None
         if op == "release":
             released = ix.release(req["token"])
@@ -1574,7 +1987,10 @@ class Service:
             return {"ok": 1, "touched": ix.touch_prefix(keys)}, None
         if op == "hello":
             if req.get("proto") != PROTO:
-                return {"ok": 0, "error": f"protocol {req.get('proto')} != service protocol {PROTO}"}, None
+                return {
+                    "ok": 0,
+                    "error": f"protocol {req.get('proto')} != service protocol {PROTO}",
+                }, None
             self.clients.add(req.get("client", "?"))
             extra, md = self.export.hello()
             client_codecs = req.get("codecs") or ["json"]
@@ -1586,13 +2002,27 @@ class Service:
                 features.append("compact_keys")
             if ix.touch_prefix_enabled:
                 features.append("touch_prefix")
-            return {"ok": 1, "proto": PROTO, "service": self.service_id, "host": self.host, "numa": self.args.numa,
-                    "pid": os.getpid(), "transport": self.export.kind, "pool_base": self.pool.base,
-                    "pool_bytes": self.pool.nbytes, "slab_bytes": ix.slab_bytes, "align": ix.align,
-                    "codec": "msgpack" if use_mp else "json", "compact_keys": self.compact_keys,
-                    "key_hash_bytes": COMPACT_KEY_BYTES if self.compact_keys else 0,
-                    "touch_prefix": ix.touch_prefix_enabled, "touch_gate": ix.touch_gate,
-                    "evicting": 1 if ix.is_evicting() else 0, "features": features, **extra}, md
+            return {
+                "ok": 1,
+                "proto": PROTO,
+                "service": self.service_id,
+                "host": self.host,
+                "numa": self.args.numa,
+                "pid": os.getpid(),
+                "transport": self.export.kind,
+                "pool_base": self.pool.base,
+                "pool_bytes": self.pool.nbytes,
+                "slab_bytes": ix.slab_bytes,
+                "align": ix.align,
+                "codec": "msgpack" if use_mp else "json",
+                "compact_keys": self.compact_keys,
+                "key_hash_bytes": COMPACT_KEY_BYTES if self.compact_keys else 0,
+                "touch_prefix": ix.touch_prefix_enabled,
+                "touch_gate": ix.touch_gate,
+                "evicting": 1 if ix.is_evicting() else 0,
+                "features": features,
+                **extra,
+            }, md
         if op == "clear":
             return {"ok": 1, "removed": ix.clear()}, None
         if op == "stats":
@@ -1604,20 +2034,44 @@ class Service:
         l4 = {}
         if isinstance(ix, TieredIndex):
             f = sorted(ix.flush_ms)
-            q = (lambda x: round(f[min(len(f) - 1, int(x * len(f)))], 2)) if f else (lambda x: 0)
-            l4 = {"l4_entries": len(ix.l4.index.entries), "l4_used_bytes": ix.l4.index.used_bytes(),
-                  "l4_bytes": ix.l4.nbytes, "l4_evicted": ix.l4.index.stats["evicted"],
-                  "l4_inflight_bytes": ix.inflight_bytes, "l4_flush_ms_p50": q(0.5), "l4_flush_ms_p99": q(0.99),
-                  "l4_flush_ms_max": round(f[-1], 2) if f else 0, "l4_dup_bytes": ix.dup_bytes,
-                  "l4_dup_peak_bytes": ix.dup_peak_bytes, "l4_spilling": len(ix.spilling),
-                  "l4_free_cells": len(ix.l4.free_cells)}
+            q = (
+                (lambda x: round(f[min(len(f) - 1, int(x * len(f)))], 2))
+                if f
+                else (lambda x: 0)
+            )
+            l4 = {
+                "l4_entries": len(ix.l4.index.entries),
+                "l4_used_bytes": ix.l4.index.used_bytes(),
+                "l4_bytes": ix.l4.nbytes,
+                "l4_evicted": ix.l4.index.stats["evicted"],
+                "l4_inflight_bytes": ix.inflight_bytes,
+                "l4_flush_ms_p50": q(0.5),
+                "l4_flush_ms_p99": q(0.99),
+                "l4_flush_ms_max": round(f[-1], 2) if f else 0,
+                "l4_dup_bytes": ix.dup_bytes,
+                "l4_dup_peak_bytes": ix.dup_peak_bytes,
+                "l4_spilling": len(ix.spilling),
+                "l4_free_cells": len(ix.l4.free_cells),
+            }
             w = sorted(ix.write_ms)
-            l4["l4_write_ms_p99"] = round(w[min(len(w) - 1, int(0.99 * len(w)))], 2) if w else 0
-        return {"t": round(time.time(), 1), "entries": len(ix.entries), "used_bytes": ix.used_bytes(),
-                "pool_bytes": self.pool.nbytes, "classes": len(ix.classes), "free_slabs": len(ix.unassigned),
-                "clients": len(self.clients), "compact_keys": int(self.compact_keys),
-                "evicting": int(ix.is_evicting()), "codec_msgpack_reqs": self._codec_msgpack_reqs,
-                "codec_json_reqs": self._codec_json_reqs, **ix.stats, **l4}
+            l4["l4_write_ms_p99"] = (
+                round(w[min(len(w) - 1, int(0.99 * len(w)))], 2) if w else 0
+            )
+        return {
+            "t": round(time.time(), 1),
+            "entries": len(ix.entries),
+            "used_bytes": ix.used_bytes(),
+            "pool_bytes": self.pool.nbytes,
+            "classes": len(ix.classes),
+            "free_slabs": len(ix.unassigned),
+            "clients": len(self.clients),
+            "compact_keys": int(self.compact_keys),
+            "evicting": int(ix.is_evicting()),
+            "codec_msgpack_reqs": self._codec_msgpack_reqs,
+            "codec_json_reqs": self._codec_json_reqs,
+            **ix.stats,
+            **l4,
+        }
 
     def _decode_frame(self, raw: bytes):
         """Decode one request frame: JSON if starting with '{', else msgspec.msgpack. Returns (req, is_json)."""
@@ -1625,7 +2079,9 @@ class Service:
             self._codec_json_reqs += 1
             return json.loads(raw), True
         if self._mp_dec is None:
-            raise RuntimeError("msgpack frame received but server has msgspec disabled/unavailable")
+            raise RuntimeError(
+                "msgpack frame received but server has msgspec disabled/unavailable"
+            )
         self._codec_msgpack_reqs += 1
         return self._mp_dec.decode(raw), False
 
@@ -1641,13 +2097,20 @@ class Service:
         next_expire = next_stats = next_gc = next_freeze = time.monotonic()
         tiered = isinstance(self.index, TieredIndex)
         gcc, freeze_s = GcClock(), self.args.gc_freeze_s
-        freeze_once = time.monotonic() + self.args.gc_freeze_once_s if self.args.gc_freeze_once_s > 0 else None
+        freeze_once = (
+            time.monotonic() + self.args.gc_freeze_once_s
+            if self.args.gc_freeze_once_s > 0
+            else None
+        )
         while not self.stop.is_set():
             if tiered:
                 self.index.poll()
             if poller.poll(2 if tiered and self.index.promoting else 200):
                 frames = self.sock.recv_multipart()
-                ident, body = frames[0], frames[2:]  # REQ envelope: identity, empty delimiter, header[, payload]
+                ident, body = (
+                    frames[0],
+                    frames[2:],
+                )  # REQ envelope: identity, empty delimiter, header[, payload]
                 is_json = True
                 try:
                     req, is_json = self._decode_frame(body[0])
@@ -1666,11 +2129,15 @@ class Service:
             now = time.monotonic()
             if now >= next_expire:
                 if self.args.stop_file and os.path.exists(self.args.stop_file):
-                    say(f"L3B_SIGNAL stop file {self.args.stop_file}: stopping, then teardown")
+                    say(
+                        f"L3B_SIGNAL stop file {self.args.stop_file}: stopping, then teardown"
+                    )
                     self.stop.set()
                 freed, dropped = self.index.expire()
                 if freed or dropped:
-                    say(f"L3B_WARN lease expired: {freed} reserved slot(s) freed, {dropped} read pin(s) dropped")
+                    say(
+                        f"L3B_WARN lease expired: {freed} reserved slot(s) freed, {dropped} read pin(s) dropped"
+                    )
                 next_expire = now + 1.0
             if freeze_once is not None and now >= freeze_once:
                 gc.freeze()
@@ -1725,25 +2192,41 @@ def remove_own_shm(shm_dir, before, pid):
                 say(f"L3B_TEARDOWN FAIL could not remove {shm_dir}/{name}: {e}")
         elif before.get(name) != ident:
             others.append(name)
-    say(f"L3B_SHM removed {len(removed)} own file(s) {removed}; left {len(others)} other new file(s) of this user "
-        f"{others[:8]}")
+    say(
+        f"L3B_SHM removed {len(removed)} own file(s) {removed}; left {len(others)} other new file(s) of this user "
+        f"{others[:8]}"
+    )
     return removed
 
 
-def teardown_check(host, baseline, pct, timeout_s, sysfs=SYSFS_NODE, interval_s=1.0, clock=time.monotonic,
-                   sleep=time.sleep):
+def teardown_check(
+    host,
+    baseline,
+    pct,
+    timeout_s,
+    sysfs=SYSFS_NODE,
+    interval_s=1.0,
+    clock=time.monotonic,
+    sleep=time.sleep,
+):
     """Poll until every baseline NUMA node's available memory is >= pct % of its start value (or the deadline);
     print one L3B_TEARDOWN line per node; 0 if all are back, else 1."""
     deadline = clock() + timeout_s
     while True:
         now = meminfo(sysfs)
-        low = [n for n, b in baseline.items() if n in now and available_kb(now[n]) < pct / 100.0 * b]
+        low = [
+            n
+            for n, b in baseline.items()
+            if n in now and available_kb(now[n]) < pct / 100.0 * b
+        ]
         if not low or clock() >= deadline:
             break
         sleep(interval_s)
     for n in sorted(baseline):
         a = available_kb(now[n]) if n in now else 0
-        say(f"L3B_TEARDOWN {'FAIL' if n in low else 'ok'} host {host} numa {n} avail_kb {a} base_kb {baseline[n]}")
+        say(
+            f"L3B_TEARDOWN {'FAIL' if n in low else 'ok'} host {host} numa {n} avail_kb {a} base_kb {baseline[n]}"
+        )
     return 1 if low else 0
 
 
@@ -1755,15 +2238,26 @@ def node_ip():
     if ip.startswith("127."):
         import subprocess
 
-        ip = next((a for a in subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
-                   if not a.startswith("127.")), ip)
+        ip = next(
+            (
+                a
+                for a in subprocess.run(
+                    ["hostname", "-I"], capture_output=True, text=True
+                ).stdout.split()
+                if not a.startswith("127.")
+            ),
+            ip,
+        )
     return ip
 
 
 def port1(d, ib_sysfs=SYSFS_IB):
     """(link layer, state, NUMA node) of an RDMA device's port 1."""
     p = f"{ib_sysfs}/{d}"
-    link, state = open(f"{p}/ports/1/link_layer").read().strip(), open(f"{p}/ports/1/state").read().strip()
+    link, state = (
+        open(f"{p}/ports/1/link_layer").read().strip(),
+        open(f"{p}/ports/1/state").read().strip(),
+    )
     try:
         numa = open(f"{p}/device/numa_node").read().strip()
     except OSError:
@@ -1778,8 +2272,10 @@ def usable(link, state):
 
 def discover_devices(ib_sysfs=SYSFS_IB):
     """(every RDMA device as 'name link state numaN', [(name, link)] of the ACTIVE IB/RoCE ones), in name order."""
-    names = sorted(os.listdir(ib_sysfs) if os.path.isdir(ib_sysfs) else [],
-                   key=lambda d: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", d)])
+    names = sorted(
+        os.listdir(ib_sysfs) if os.path.isdir(ib_sysfs) else [],
+        key=lambda d: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", d)],
+    )
     seen, active = [], []
     for d in names:
         try:
@@ -1813,42 +2309,90 @@ def check_devices(devices, ib_sysfs=SYSFS_IB, link_layer="auto"):
         if not usable(link, state):
             bad.append(f"{d}: {link} {state}")
     if len(set(links.values()) | ({link_layer} if link_layer != "auto" else set())) > 1:
-        bad.append(f"not one link layer{'' if link_layer == 'auto' else ' (--link-layer ' + link_layer + ')'}: "
-                   + ", ".join(f"{d} {l}" for d, l in links.items()))
+        bad.append(
+            f"not one link layer{'' if link_layer == 'auto' else ' (--link-layer ' + link_layer + ')'}: "
+            + ", ".join(f"{d} {l}" for d, l in links.items())
+        )
     return bad
 
 
-def select_devices(spec, link_layer="auto", expect=0, ib_sysfs=SYSFS_IB, skip_check=False):
+def select_devices(
+    spec, link_layer="auto", expect=0, ib_sysfs=SYSFS_IB, skip_check=False
+):
     seen, active = discover_devices(ib_sysfs)
     names = [d.strip() for d in spec.split(",") if d.strip()]
     if names == ["auto"]:
         layer = pick_layer(active, link_layer)
         devices = [d for d, link in active if link == layer]
-        bad = [] if devices else [f"auto found no ACTIVE {layer or 'InfiniBand or RoCE'} port"]
+        bad = (
+            []
+            if devices
+            else [f"auto found no ACTIVE {layer or 'InfiniBand or RoCE'} port"]
+        )
     else:
-        devices, bad = names, [] if skip_check or not names else check_devices(names, ib_sysfs, link_layer)
+        devices, bad = (
+            names,
+            []
+            if skip_check or not names
+            else check_devices(names, ib_sysfs, link_layer),
+        )
     if names and not bad and len(devices) < expect:
-        bad.append(f"{len(devices)} port(s) {','.join(devices)}, --expect-ports {expect}")
+        bad.append(
+            f"{len(devices)} port(s) {','.join(devices)}, --expect-ports {expect}"
+        )
     return devices, seen, bad
 
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--numa", type=int, required=True, help="NUMA node that holds the pool (MPOL_BIND)")
+    p.add_argument(
+        "--numa",
+        type=int,
+        required=True,
+        help="NUMA node that holds the pool (MPOL_BIND)",
+    )
     p.add_argument("--segment-gib", type=int, required=True, help="pool size, GiB")
-    p.add_argument("--segment-mib", type=int, default=0, help="pool size in MiB instead (tests)")
-    p.add_argument("--port", type=int, default=18800, help="ZMQ control port; 0: any free port")
+    p.add_argument(
+        "--segment-mib", type=int, default=0, help="pool size in MiB instead (tests)"
+    )
+    p.add_argument(
+        "--port", type=int, default=18800, help="ZMQ control port; 0: any free port"
+    )
     p.add_argument("--bind", default="*", help="ZMQ bind address")
-    p.add_argument("--advertise-host", default="", help="address clients reach this service at (default: node IP)")
-    p.add_argument("--registry-dir", default="", help="shared directory the prefill side discovers services in")
+    p.add_argument(
+        "--advertise-host",
+        default="",
+        help="address clients reach this service at (default: node IP)",
+    )
+    p.add_argument(
+        "--registry-dir",
+        default="",
+        help="shared directory the prefill side discovers services in",
+    )
     p.add_argument("--transport", choices=("nixl", "shm", "nvlink"), default="nixl")
-    p.add_argument("--nvl-chunk-gib", type=int, default=32,
-                   help="nvlink: the pool is created as cuMemCreate allocations of this size (a multiple of the slab)")
-    p.add_argument("--nvl-route-context", choices=("none", "hold"), default="none",
-                   help="nvlink: hold a CUDA context on the first GPU of the pool's NUMA node (0.57 GiB of its memory)")
-    p.add_argument("--nvl-host-map", action="store_true", help="nvlink: also map the pool for this process's CPU")
-    p.add_argument("--nvl-wait-memory-s", type=float, default=0.0,
-                   help="nvlink restart: answer 'pool not ready' while waiting for previous pool memory")
+    p.add_argument(
+        "--nvl-chunk-gib",
+        type=int,
+        default=32,
+        help="nvlink: the pool is created as cuMemCreate allocations of this size (a multiple of the slab)",
+    )
+    p.add_argument(
+        "--nvl-route-context",
+        choices=("none", "hold"),
+        default="none",
+        help="nvlink: hold a CUDA context on the first GPU of the pool's NUMA node (0.57 GiB of its memory)",
+    )
+    p.add_argument(
+        "--nvl-host-map",
+        action="store_true",
+        help="nvlink: also map the pool for this process's CPU",
+    )
+    p.add_argument(
+        "--nvl-wait-memory-s",
+        type=float,
+        default=0.0,
+        help="nvlink restart: answer 'pool not ready' while waiting for previous pool memory",
+    )
     p.add_argument("--ucx-devices", default="mlx5_0,mlx5_1,mlx5_2,mlx5_5")
     p.add_argument("--link-layer", choices=("auto",) + RDMA_LINKS, default="auto")
     p.add_argument("--expect-ports", type=int, default=0)
@@ -1883,22 +2427,51 @@ def parse_args(argv=None):
     p.add_argument("--l4-stage-mib", type=int, default=4096)
     p.add_argument("--l4-stage-cell-kib", type=int, default=1024)
     p.add_argument("--l4-no-direct", action="store_true")
-    p.add_argument("--evict-policy", choices=("lru", "two_class"), default="lru",
-                   help="eviction policy: lru (stock) or two_class (idle-TTL + 3-tier secondary/oneshot/warm)")
-    p.add_argument("--idle-ttl-s", type=float, default=330.0,
-                   help="two_class: idle seconds after which entries are treated as dead/expired (default: 330.0)")
-    p.add_argument("--oneshot-ttl-s", type=float, default=45.0,
-                   help="two_class: idle seconds after which never-served oneshots go ahead of fresh ones (default: 45.0)")
-    p.add_argument("--demote-on-promote", action="store_true",
-                   help="two_class: demote entries to Tier 0 (secondary) on first read (OFF by default per 247336)")
-    p.add_argument("--compact-keys", action="store_true",
-                   help="store 16-byte blake2b(digest_size=16) binary keys in the index and wire protocol")
-    p.add_argument("--rpc-codec", choices=("auto", "msgpack", "json"), default="auto",
-                   help="control-plane codec: auto (negotiate msgspec.msgpack with JSON fallback), msgpack, or json")
-    p.add_argument("--touch-prefix", action="store_true",
-                   help="refresh upstream prefix-head pages on downstream tail hits")
-    p.add_argument("--touch-gate", choices=("evict", "pressure", "always"), default="evict",
-                   help="gate for --touch-prefix: evict (only when store is actively evicting; 0%% overhead under capacity), pressure (>=85%% full), or always")
+    p.add_argument(
+        "--evict-policy",
+        choices=("lru", "two_class"),
+        default="lru",
+        help="eviction policy: lru (stock) or two_class (idle-TTL + 3-tier secondary/oneshot/warm)",
+    )
+    p.add_argument(
+        "--idle-ttl-s",
+        type=float,
+        default=330.0,
+        help="two_class: idle seconds after which entries are treated as dead/expired (default: 330.0)",
+    )
+    p.add_argument(
+        "--oneshot-ttl-s",
+        type=float,
+        default=45.0,
+        help="two_class: idle seconds after which never-served oneshots go ahead of fresh ones (default: 45.0)",
+    )
+    p.add_argument(
+        "--demote-on-promote",
+        action="store_true",
+        help="two_class: demote entries to Tier 0 (secondary) on first read (OFF by default per 247336)",
+    )
+    p.add_argument(
+        "--compact-keys",
+        action="store_true",
+        help="store 16-byte blake2b(digest_size=16) binary keys in the index and wire protocol",
+    )
+    p.add_argument(
+        "--rpc-codec",
+        choices=("auto", "msgpack", "json"),
+        default="auto",
+        help="control-plane codec: auto (negotiate msgspec.msgpack with JSON fallback), msgpack, or json",
+    )
+    p.add_argument(
+        "--touch-prefix",
+        action="store_true",
+        help="refresh upstream prefix-head pages on downstream tail hits",
+    )
+    p.add_argument(
+        "--touch-gate",
+        choices=("evict", "pressure", "always"),
+        default="evict",
+        help="gate for --touch-prefix: evict (only when store is actively evicting; 0%% overhead under capacity), pressure (>=85%% full), or always",
+    )
     p.add_argument("--sysfs", default=SYSFS_NODE)
     p.add_argument("--shm-dir", default="/dev/shm")
     return p.parse_args(argv)
@@ -1907,7 +2480,10 @@ def parse_args(argv=None):
 def main(argv=None):
     global UNTRACK_ENTRIES, FREEZE_CONTAINERS
     args = parse_args(argv)
-    UNTRACK_ENTRIES, FREEZE_CONTAINERS = args.gc_untrack_entries, args.gc_freeze_containers
+    UNTRACK_ENTRIES, FREEZE_CONTAINERS = (
+        args.gc_untrack_entries,
+        args.gc_freeze_containers,
+    )
     if args.gc_threshold2:
         g0, g1, _ = gc.get_threshold()
         gc.set_threshold(g0, g1, args.gc_threshold2)
@@ -1922,8 +2498,10 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     nbytes = args.segment_mib * MIB if args.segment_mib else args.segment_gib * GIB
-    say(f"L3B_SERVICE pid {pid} host {host} numa {args.numa} port {args.port} segment_bytes {nbytes} "
-        f"transport {args.transport}")
+    say(
+        f"L3B_SERVICE pid {pid} host {host} numa {args.numa} port {args.port} segment_bytes {nbytes} "
+        f"transport {args.transport}"
+    )
     shm_before = shm_files(args.shm_dir)
     baseline = {n: available_kb(m) for n, m in meminfo(args.sysfs).items()}
     for n in sorted(baseline):
@@ -1934,7 +2512,9 @@ def main(argv=None):
     except OSError as e:
         say(f"L3B_BIND FAIL numa {args.numa}: {e}")
         return 3
-    say(f"L3B_BIND policy {mode} nodes {nodes} {open('/proc/self/status').read().split('Mems_allowed_list:')[1].split()[0]}")
+    say(
+        f"L3B_BIND policy {mode} nodes {nodes} {open('/proc/self/status').read().split('Mems_allowed_list:')[1].split()[0]}"
+    )
     if (mode, nodes) != ("bind", [args.numa]):
         say(f"L3B_BIND FAIL numa {args.numa}: memory policy is {mode} {nodes}")
         return 3
@@ -1943,96 +2523,181 @@ def main(argv=None):
         say(f"L3B_PREFLIGHT FAIL numa {args.numa} has no memory")
         return 1
     need_kb = nbytes // 1024 + int(m["MemTotal"] * args.headroom_pct / 100)
-    if available_kb(m) < need_kb and args.transport == "nvlink" and args.nvl_wait_memory_s > 0 and args.port:
+    if (
+        available_kb(m) < need_kb
+        and args.transport == "nvlink"
+        and args.nvl_wait_memory_s > 0
+        and args.port
+    ):
         hold_until_memory(args, need_kb, stop)
         m = meminfo(args.sysfs).get(args.numa)
     if available_kb(m) < need_kb:
-        say(f"L3B_PREFLIGHT FAIL numa {args.numa} avail_kb {available_kb(m)} need_kb {need_kb}")
+        say(
+            f"L3B_PREFLIGHT FAIL numa {args.numa} avail_kb {available_kb(m)} need_kb {need_kb}"
+        )
         return 1
     devices = []
     if args.transport == "nixl":
-        devices, seen, bad = select_devices(args.ucx_devices, args.link_layer, args.expect_ports, args.ib_sysfs,
-                                            args.skip_device_check)
-        say(f"L3B_NICS host {host} seen {'; '.join(seen) or 'none'} | {args.ucx_devices} link {args.link_layer} "
-            f"expect {args.expect_ports} -> {','.join(devices) or 'UCX picks'}")
+        devices, seen, bad = select_devices(
+            args.ucx_devices,
+            args.link_layer,
+            args.expect_ports,
+            args.ib_sysfs,
+            args.skip_device_check,
+        )
+        say(
+            f"L3B_NICS host {host} seen {'; '.join(seen) or 'none'} | {args.ucx_devices} link {args.link_layer} "
+            f"expect {args.expect_ports} -> {','.join(devices) or 'UCX picks'}"
+        )
         if bad:
-            say(f"L3B_PREFLIGHT FAIL devices: {'; '.join(bad)} | ports: {'; '.join(seen) or 'none'}")
+            say(
+                f"L3B_PREFLIGHT FAIL devices: {'; '.join(bad)} | ports: {'; '.join(seen) or 'none'}"
+            )
             return 1
-    say(f"L3B_PREFLIGHT ok numa {args.numa} avail_kb {available_kb(m)} need_kb {need_kb} devices "
-        f"{(devices or 'any') if args.transport == 'nixl' else f'none ({args.transport} transport)'}")
+    say(
+        f"L3B_PREFLIGHT ok numa {args.numa} avail_kb {available_kb(m)} need_kb {need_kb} devices "
+        f"{(devices or 'any') if args.transport == 'nixl' else f'none ({args.transport} transport)'}"
+    )
 
     slab = args.slab_mib * MIB
-    chunk = (args.nvl_chunk_gib if args.transport == "nvlink" else args.reg_chunk_gib) * GIB
+    chunk = (
+        args.nvl_chunk_gib if args.transport == "nvlink" else args.reg_chunk_gib
+    ) * GIB
     if args.transport == "nvlink" and args.l4_dir and not args.nvl_host_map:
-        say("L3B_ERROR the L4 tier reads the pool with the CPU: --transport nvlink needs --nvl-host-map for it")
+        say(
+            "L3B_ERROR the L4 tier reads the pool with the CPU: --transport nvlink needs --nvl-host-map for it"
+        )
         return 1
     if chunk % slab or nbytes % slab:
-        say(f"L3B_ERROR the pool ({nbytes} B) and registration chunk ({chunk} B) must be multiples of the slab ({slab} B)")
+        say(
+            f"L3B_ERROR the pool ({nbytes} B) and registration chunk ({chunk} B) must be multiples of the slab ({slab} B)"
+        )
         return 1
     pool = export = service = l4 = None
     rc = 0
     l4_bytes = args.l4_mib * MIB if args.l4_mib else args.l4_gib * GIB
     if args.l4_dir and (l4_bytes < slab or l4_bytes % slab):
-        say(f"L3B_ERROR the L4 size ({l4_bytes} B) must be a positive multiple of the slab ({slab} B)")
+        say(
+            f"L3B_ERROR the L4 size ({l4_bytes} B) must be a positive multiple of the slab ({slab} B)"
+        )
         return 1
     try:
-        shm_path = os.path.join(args.shm_dir, f"{SHM_PREFIX}{host}.numa{args.numa}.{pid}") \
-            if args.transport == "shm" else None
+        shm_path = (
+            os.path.join(args.shm_dir, f"{SHM_PREFIX}{host}.numa{args.numa}.{pid}")
+            if args.transport == "shm"
+            else None
+        )
         if args.transport == "nvlink":
             pool = NvlPool(nbytes, args.numa, chunk, args.nvl_host_map)
             where = pool.where
         else:
-            pool = Pool(nbytes, args.numa, args.prefault_threads, shm_path, not args.no_hugepage, stop)
+            pool = Pool(
+                nbytes,
+                args.numa,
+                args.prefault_threads,
+                shm_path,
+                not args.no_hugepage,
+                stop,
+            )
             where = placement(pool.base, nbytes)
         on = where.get(args.numa, 0)
         pct = 100.0 * on / max(1, sum(where.values()))
         if args.transport == "nvlink":
             pct = min(100.0, 100.0 * on / nbytes)
-        say(f"L3B_POOL host {host} numa {args.numa} bytes {nbytes} base 0x{pool.base:x} prefault_s {pool.prefault_s:.1f} "
+        say(
+            f"L3B_POOL host {host} numa {args.numa} bytes {nbytes} base 0x{pool.base:x} prefault_s {pool.prefault_s:.1f} "
             f"resident_gib {sum(where.values()) / GIB:.1f} on_node_pct {pct:.1f} by_node "
-            + ",".join(f"N{n}={b / GIB:.1f}GiB" for n, b in sorted(where.items())))
+            + ",".join(f"N{n}={b / GIB:.1f}GiB" for n, b in sorted(where.items()))
+        )
         if stop.is_set():
             raise SystemExit(0)
-        if args.transport != "nvlink" and (pct < args.min_placement_pct or sum(where.values()) < 0.9 * nbytes):
-            say(f"L3B_PLACEMENT FAIL numa {args.numa}: {pct:.1f}% of the resident pool on its node "
-                f"(need {args.min_placement_pct}%), resident {sum(where.values())} of {nbytes} B")
+        if args.transport != "nvlink" and (
+            pct < args.min_placement_pct or sum(where.values()) < 0.9 * nbytes
+        ):
+            say(
+                f"L3B_PLACEMENT FAIL numa {args.numa}: {pct:.1f}% of the resident pool on its node "
+                f"(need {args.min_placement_pct}%), resident {sum(where.values())} of {nbytes} B"
+            )
             raise SystemExit(3)
         if args.transport == "nixl":
-            export = NixlExport(f"nixl-dram-l3-{host}-numa{args.numa}-{pid}", pool, chunk, devices, args.num_workers,
-                                args.engine_config)
-            say(f"L3B_NIXL agent {export.name} backend UCX params {export.params} registered_chunks {export.chunks} "
-                f"reg_s {export.reg_s:.1f} metadata_bytes {len(export.metadata)}")
+            export = NixlExport(
+                f"nixl-dram-l3-{host}-numa{args.numa}-{pid}",
+                pool,
+                chunk,
+                devices,
+                args.num_workers,
+                args.engine_config,
+            )
+            say(
+                f"L3B_NIXL agent {export.name} backend UCX params {export.params} registered_chunks {export.chunks} "
+                f"reg_s {export.reg_s:.1f} metadata_bytes {len(export.metadata)}"
+            )
         elif args.transport == "nvlink":
             export = NvlExport(pool, args.numa, args.nvl_route_context)
-            say(f"L3B_NVL host {host} numa {args.numa} chunks {export.chunks} chunk_gib {args.nvl_chunk_gib} "
+            say(
+                f"L3B_NVL host {host} numa {args.numa} chunks {export.chunks} chunk_gib {args.nvl_chunk_gib} "
                 f"granularity {pool.owner.granularity} create_s {pool.owner.create_s:.2f} host_map {pool.host_mapped} "
                 f"route_gpu {export.route_gpu} route_context {'held by this service' if export.ctx else 'not held'} "
-                f"gpus_by_numa {pool.vmm.gpus_by_numa()}")
+                f"gpus_by_numa {pool.vmm.gpus_by_numa()}"
+            )
         else:
             export = ShmExport(pool)
-        if args.evict_policy == "two_class" and os.environ.get("L3B_ALLOW_TWO_CLASS", "0") != "1":
-            say(f"L3B_EVICT_OVERRIDE host {host} numa {args.numa} requested two_class -> lru "
-                "(248411 TIER_WARM starvation fix; set L3B_ALLOW_TWO_CLASS=1 to force)")
+        if (
+            args.evict_policy == "two_class"
+            and os.environ.get("L3B_ALLOW_TWO_CLASS", "0") != "1"
+        ):
+            say(
+                f"L3B_EVICT_OVERRIDE host {host} numa {args.numa} requested two_class -> lru "
+                "(248411 TIER_WARM starvation fix; set L3B_ALLOW_TWO_CLASS=1 to force)"
+            )
             args.evict_policy = "lru"
         if args.l4_dir:
             os.makedirs(args.l4_dir, exist_ok=True)
             stale = remove_stale_l4(args.l4_dir, host, args.numa, pid)
-            l4 = L4File(os.path.join(args.l4_dir, f"{L4_PREFIX}{host}.numa{args.numa}.{pid}"), l4_bytes, slab,
-                        args.align, args.l4_threads, not args.l4_no_direct, args.l4_stage_mib * MIB,
-                        args.l4_stage_cell_kib * 1024, args.l4_write_threads, not args.l4_no_prespawn)
-            say(f"L3B_L4 host {host} numa {args.numa} file {l4.path} bytes {l4_bytes} direct {l4.direct} "
-                f"threads {args.l4_threads} fallocate_s {l4.fallocate_s:.1f} removed_stale {stale}")
-            index = TieredIndex(pool.base, nbytes, slab, l4, args.align,
-                                max_inflight_bytes=int(args.l4_max_inflight_gib * GIB),
-                                max_promote_burst_bytes=args.l4_promote_burst_mib * MIB,
-                                evict_policy=args.evict_policy, idle_ttl_s=args.idle_ttl_s,
-                                oneshot_ttl_s=args.oneshot_ttl_s, demote_on_promote=args.demote_on_promote,
-                                touch_prefix=args.touch_prefix, touch_gate=args.touch_gate)
+            l4 = L4File(
+                os.path.join(args.l4_dir, f"{L4_PREFIX}{host}.numa{args.numa}.{pid}"),
+                l4_bytes,
+                slab,
+                args.align,
+                args.l4_threads,
+                not args.l4_no_direct,
+                args.l4_stage_mib * MIB,
+                args.l4_stage_cell_kib * 1024,
+                args.l4_write_threads,
+                not args.l4_no_prespawn,
+            )
+            say(
+                f"L3B_L4 host {host} numa {args.numa} file {l4.path} bytes {l4_bytes} direct {l4.direct} "
+                f"threads {args.l4_threads} fallocate_s {l4.fallocate_s:.1f} removed_stale {stale}"
+            )
+            index = TieredIndex(
+                pool.base,
+                nbytes,
+                slab,
+                l4,
+                args.align,
+                max_inflight_bytes=int(args.l4_max_inflight_gib * GIB),
+                max_promote_burst_bytes=args.l4_promote_burst_mib * MIB,
+                evict_policy=args.evict_policy,
+                idle_ttl_s=args.idle_ttl_s,
+                oneshot_ttl_s=args.oneshot_ttl_s,
+                demote_on_promote=args.demote_on_promote,
+                touch_prefix=args.touch_prefix,
+                touch_gate=args.touch_gate,
+            )
         else:
-            index = SlabIndex(pool.base, nbytes, slab, args.align,
-                              evict_policy=args.evict_policy, idle_ttl_s=args.idle_ttl_s,
-                              oneshot_ttl_s=args.oneshot_ttl_s, demote_on_promote=args.demote_on_promote,
-                              touch_prefix=args.touch_prefix, touch_gate=args.touch_gate)
+            index = SlabIndex(
+                pool.base,
+                nbytes,
+                slab,
+                args.align,
+                evict_policy=args.evict_policy,
+                idle_ttl_s=args.idle_ttl_s,
+                oneshot_ttl_s=args.oneshot_ttl_s,
+                demote_on_promote=args.demote_on_promote,
+                touch_prefix=args.touch_prefix,
+                touch_gate=args.touch_gate,
+            )
         ip = args.advertise_host or node_ip()
         if FREEZE_CONTAINERS:  # the index's dicts exist now and live for the whole run
             gc.freeze()
@@ -2040,14 +2705,22 @@ def main(argv=None):
         service.publish()
         watch_ms = float(os.environ.get("L3B_STALL_WATCH_MS", "0"))
         if watch_ms > 0 and isinstance(index, TieredIndex):
-            threading.Thread(target=index.stall_watch, args=(stop, watch_ms, os.environ.get("L3B_STALL_TRIGGER", "")),
-                             daemon=True, name="l3b-stall-watch").start()
-        say(f"L3B_EVICT host {host} numa {args.numa} policy {args.evict_policy} idle_ttl_s {args.idle_ttl_s} "
+            threading.Thread(
+                target=index.stall_watch,
+                args=(stop, watch_ms, os.environ.get("L3B_STALL_TRIGGER", "")),
+                daemon=True,
+                name="l3b-stall-watch",
+            ).start()
+        say(
+            f"L3B_EVICT host {host} numa {args.numa} policy {args.evict_policy} idle_ttl_s {args.idle_ttl_s} "
             f"oneshot_ttl_s {args.oneshot_ttl_s} demote_on_promote {int(args.demote_on_promote)} "
             f"touch_prefix {int(args.touch_prefix)} touch_gate {args.touch_gate} "
-            f"compact_keys {int(args.compact_keys)} rpc_codec {('msgpack' if service._mp_enc else 'json')}")
-        say(f"L3B_READY host {host} numa {args.numa} endpoint {ip}:{service.port} pool_gib {nbytes / GIB:.2f} "
-            f"slab_mib {args.slab_mib} slabs {index.nslabs} transport {export.kind} pid {pid}")
+            f"compact_keys {int(args.compact_keys)} rpc_codec {('msgpack' if service._mp_enc else 'json')}"
+        )
+        say(
+            f"L3B_READY host {host} numa {args.numa} endpoint {ip}:{service.port} pool_gib {nbytes / GIB:.2f} "
+            f"slab_mib {args.slab_mib} slabs {index.nslabs} transport {export.kind} pid {pid}"
+        )
         service.serve()
     except SystemExit as e:
         rc = int(e.code or 0)
@@ -2057,19 +2730,27 @@ def main(argv=None):
     finally:
         t0 = time.monotonic()
         steps = []
-        for what, fn in (("service", service and service.close), ("export", export and export.close),
-                         ("l4", l4 and l4.close), ("pool", pool and pool.free)):
+        for what, fn in (
+            ("service", service and service.close),
+            ("export", export and export.close),
+            ("l4", l4 and l4.close),
+            ("pool", pool and pool.free),
+        ):
             if fn:
                 try:
                     r = fn()
-                    steps.append(f"{what} ok" + (f" {r:.1f}s" if isinstance(r, float) else ""))
+                    steps.append(
+                        f"{what} ok" + (f" {r:.1f}s" if isinstance(r, float) else "")
+                    )
                 except Exception as e:
                     steps.append(f"{what} FAIL {e!r}")
                     say(f"L3B_TEARDOWN FAIL {what}: {e!r}")
                     rc = rc or 1
         remove_own_shm(args.shm_dir, shm_before, pid)
-        say(f"L3B_RELEASE host {host} numa {args.numa} {'; '.join(steps) or 'nothing held'} "
-            f"in {time.monotonic() - t0:.1f}s")
+        say(
+            f"L3B_RELEASE host {host} numa {args.numa} {'; '.join(steps) or 'nothing held'} "
+            f"in {time.monotonic() - t0:.1f}s"
+        )
         left = max(1.0, args.teardown_timeout_s - (time.monotonic() - t0))
         trc = teardown_check(host, baseline, args.teardown_pct, left, args.sysfs)
         say(f"L3B_EXIT host {host} numa {args.numa} rc {rc or trc}")

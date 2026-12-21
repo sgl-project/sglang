@@ -458,7 +458,10 @@ def _check_firefly_eligibility(
     if cfg.params_dtype != torch.bfloat16:
         return False, f"params_dtype={cfg.params_dtype} (requires bfloat16)"
     if cfg.activation != "silu" or not getattr(cfg, "is_gated", True):
-        return False, f"activation={cfg.activation!r} is_gated={getattr(cfg, 'is_gated', True)}"
+        return (
+            False,
+            f"activation={cfg.activation!r} is_gated={getattr(cfg, 'is_gated', True)}",
+        )
     if (
         getattr(cfg, "gemm1_alpha", None) is not None
         or getattr(cfg, "gemm1_clamp_limit", None) is not None

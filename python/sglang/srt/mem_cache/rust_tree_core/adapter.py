@@ -914,6 +914,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         """Host-leaf eviction order, as ``(node_id, tokens, dirty)``, if dirty
         nodes were clean and ``released`` host locks dropped; read-only."""
         return self._binding.plan_host_eviction(max_dirty_tokens, released)
+
     def peek_host_eviction_candidates(
         self, component_type: ComponentType, num_tokens: int
     ) -> list[tuple[NodeId, int, Optional[list[str]]]]:

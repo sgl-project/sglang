@@ -20,7 +20,9 @@ SCALE_OFFSET = DATA_BYTES  # 320
 ROW_BYTES = DATA_BYTES + (HEAD_DIM + RESIDUAL_DIM) // 16  # 360 content bytes
 COMPACT_ROW_STRIDE = (ROW_BYTES + 15) // 16 * 16  # 368
 SUPPORTED_ROW_STRIDES = (ROW_BYTES, COMPACT_ROW_STRIDE)
-DEFAULT_ROW_STRIDE = COMPACT_ROW_STRIDE  # lead ruling 11-23: device rows at the 368 B stride
+DEFAULT_ROW_STRIDE = (
+    COMPACT_ROW_STRIDE  # lead ruling 11-23: device rows at the 368 B stride
+)
 
 # Host tiers (HiCache L2 / L3): the device row minus the RoPE residual, 324 bytes (28,500 B per token).
 HOST_ROW_BYTES = 324
@@ -38,7 +40,9 @@ def row_stride() -> int:
     """Pool row stride in bytes: SGLANG_NVFP4_MLA_ROW_STRIDE (360 or 368), default 368."""
     stride = int(os.environ.get("SGLANG_NVFP4_MLA_ROW_STRIDE", DEFAULT_ROW_STRIDE))
     if stride not in SUPPORTED_ROW_STRIDES:
-        raise ValueError(f"SGLANG_NVFP4_MLA_ROW_STRIDE must be one of {SUPPORTED_ROW_STRIDES}, got {stride}")
+        raise ValueError(
+            f"SGLANG_NVFP4_MLA_ROW_STRIDE must be one of {SUPPORTED_ROW_STRIDES}, got {stride}"
+        )
     return stride
 
 
@@ -66,8 +70,12 @@ def residual_res_scale_offset(r: int) -> int:
     return SCALE_OFFSET + MAIN_GROUPS + 2 * r + 1
 
 
-def slot_offset_bytes(slot: int, page_size: int, page_stride_bytes: int, row_stride_bytes: int) -> int:
-    return (slot // page_size) * page_stride_bytes + (slot % page_size) * row_stride_bytes
+def slot_offset_bytes(
+    slot: int, page_size: int, page_stride_bytes: int, row_stride_bytes: int
+) -> int:
+    return (slot // page_size) * page_stride_bytes + (
+        slot % page_size
+    ) * row_stride_bytes
 
 
 def host_main_data_offset(g: int) -> int:

@@ -44,15 +44,16 @@ import cutlass.cute as cute
 import cutlass.memory
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
-from .activation import as_activation, is_gated
-from .placement import l2_prefetch
-from cutlass.tensor_utils.tensormap import TensorMapManager, TensorMapUpdateMode
 from cutlass import BFloat16, Float32, Int16, Int32, Int64, Uint8, Uint32
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, llvm, nvvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
-from cutlass.experimental import primitives as prims
 from cutlass.cutlass_dsl.cutlass import CuTeDSL
+from cutlass.experimental import primitives as prims
+from cutlass.tensor_utils.tensormap import TensorMapManager, TensorMapUpdateMode
+
+from .activation import as_activation, is_gated
+from .placement import l2_prefetch
 
 SF_VEC = 16
 # L2 cache policies of TMA loads (CUTLASS CacheHintSm90)

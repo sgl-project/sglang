@@ -8,7 +8,6 @@ import torch
 
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.environ import envs
-from sglang.srt.model_executor.runner.replay_prep_warmup import warm_replay_prep
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     deployment_attn_dp_size,
@@ -35,6 +34,7 @@ from sglang.srt.model_executor.runner import (
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
     maybe_flashinfer_autotune_speculative_draft,
 )
+from sglang.srt.model_executor.runner.replay_prep_warmup import warm_replay_prep
 from sglang.srt.model_executor.runner_backend.utils import resolve_decode_backend
 from sglang.srt.model_executor.runner_backend_utils import (
     CUDA_GRAPH_CAPTURE_FAILED_MSG,
@@ -771,7 +771,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         if self._prep_one_copy and self._copy_prep_in_one_launch(
             copy_dsts,
             copy_srcs,
-            hidden=(buffers.hidden_states[:raw_bs], hidden_src) if copy_hidden else None,
+            hidden=(buffers.hidden_states[:raw_bs], hidden_src)
+            if copy_hidden
+            else None,
             seed=(buffers.dsa_seed_topk[:raw_bs], seed) if copy_seed else None,
         ):
             copy_hidden = copy_seed = False
