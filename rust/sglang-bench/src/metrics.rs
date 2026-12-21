@@ -173,7 +173,8 @@ pub fn calculate(
 
     let total_output: usize = output_lens.iter().sum();
     let total_output_retokenized: usize = retokenized_lens.iter().sum();
-    let (max_output_tokens_per_s, max_concurrent_requests) = peak_windows(outputs);
+    let (max_output_tokens_per_s, max_concurrent_requests) =
+        peak_windows(outputs, retokenized_lens);
 
     BenchmarkMetrics {
         completed,
@@ -202,7 +203,7 @@ pub fn calculate(
 /// one-second windows from the first request's start. Token times are
 /// reconstructed from each request's TTFT plus its inter-token latencies,
 /// which is how the Python script derives them.
-fn peak_windows(outputs: &[RequestOutput]) -> (f64, usize) {
+fn peak_windows(outputs: &[RequestOutput], retokenized_lens: &[usize]) -> (f64, usize) {
     let successful = || outputs.iter().filter(|o| o.success);
     let Some(min_start) = successful().map(|o| o.start_time).reduce(f64::min) else {
         return (0.0, 0);
@@ -212,15 +213,29 @@ fn peak_windows(outputs: &[RequestOutput]) -> (f64, usize) {
         .fold(f64::NEG_INFINITY, f64::max);
 
     let buckets = (max_end - min_start).ceil() as usize + 1;
-    let mut tokens_per_second = vec![0u64; buckets];
+    let mut tokens_per_second = vec![0.0; buckets];
     let mut concurrent_per_second = vec![0u64; buckets];
 
-    for output in successful() {
+    for (output, &retokenized) in outputs.iter().zip(retokenized_lens) {
+        if !output.success {
+            continue;
+        }
+        // Match the Python client's estimate for bundled arrivals. Without a
+        // count or tokenizer, keep counting arrivals instead of max_tokens.
+        let arrivals = output.itl.len() + 1;
+        let tokens = if output.output_len_reported {
+            output.output_len
+        } else if retokenized > 0 {
+            retokenized
+        } else {
+            arrivals
+        };
+        let weight = tokens as f64 / arrivals as f64;
         let mut token_time = output.start_time + output.ttft;
         let mut record = |time: f64| {
             let bucket = (time - min_start) as isize;
             if bucket >= 0 && (bucket as usize) < buckets {
-                tokens_per_second[bucket as usize] += 1;
+                tokens_per_second[bucket as usize] += weight;
             }
         };
         record(token_time);
@@ -238,7 +253,7 @@ fn peak_windows(outputs: &[RequestOutput]) -> (f64, usize) {
     }
 
     (
-        tokens_per_second.iter().copied().max().unwrap_or(0) as f64,
+        max(&tokens_per_second),
         concurrent_per_second.iter().copied().max().unwrap_or(0) as usize,
     )
 }
@@ -544,6 +559,7 @@ mod tests {
             itl,
             latency,
             output_len,
+            output_len_reported: true,
             prompt_len: 10,
             dataset_prompt_len: 10,
             dataset_text_prompt_len: 10,
@@ -630,6 +646,14 @@ mod tests {
         assert_eq!(metrics.max_concurrent_requests, 0);
     }
 
+    #[test]
+    fn peak_weights_bundled_tokens_across_seconds() {
+        // Ten arrivals, five in each second, carry 40 tokens in total.
+        let bundled = output(0.1, vec![0.2; 9], 1.9, 40);
+        let metrics = calculate(&[bundled], &[2], 2.0);
+        assert_eq!(metrics.max_output_tokens_per_s, 20.0);
+    }
+
     /// The peak windows bucket token arrivals by whole second from the first
     /// start, so two requests overlapping in second 0 peak at 2.
     #[test]
@@ -654,7 +678,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let (peak_tokens, peak_requests) = peak_windows(&outputs);
+        let (peak_tokens, peak_requests) = peak_windows(&outputs, &[3, 2]);
         // Second 0 holds 3 tokens from the first request plus 1 from the second.
         assert_eq!(peak_tokens, 4.0);
         assert_eq!(peak_requests, 2);

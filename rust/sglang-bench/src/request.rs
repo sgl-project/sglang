@@ -39,12 +39,14 @@ pub struct RequestOutput {
     /// Seconds from the request's first byte out to its last chunk in.
     pub latency: f64,
     pub ttft: f64,
-    /// One entry per generated token after the first.
+    /// Gaps after the first arrival. OpenAI deltas can bundle multiple tokens.
     pub itl: Vec<f64>,
     /// Prompt length as the server reported it, else the dataset row's.
     pub prompt_len: usize,
     pub error: String,
     pub output_len: usize,
+    /// False while output_len is still the requested generation limit.
+    pub output_len_reported: bool,
     /// Request start, in seconds from this process's time base. The peak
     /// windows in `metrics` place every request on this one timeline.
     pub start_time: f64,
@@ -53,6 +55,13 @@ pub struct RequestOutput {
     pub dataset_prompt_len: usize,
     pub dataset_text_prompt_len: usize,
     pub dataset_vision_prompt_len: usize,
+}
+
+impl RequestOutput {
+    fn record_output_len(&mut self, count: usize) {
+        self.output_len = count;
+        self.output_len_reported = true;
+    }
 }
 
 /// Everything about a request body that does not vary per prompt.
@@ -254,7 +263,7 @@ async fn send_grpc(mut client: GrpcClient, body: Value, base: Instant, output: &
             return;
         }
     };
-    let mut state = StreamState::new(Api::SglangGenerate, output.output_len);
+    let mut state = StreamState::new(Api::SglangGenerate);
     loop {
         match stream.message().await {
             Ok(Some(api::GenerateStreamItem {
@@ -299,7 +308,7 @@ async fn read_stream(
     start: Instant,
     output: &mut RequestOutput,
 ) -> Result<(), String> {
-    let mut state = StreamState::new(api, output.output_len);
+    let mut state = StreamState::new(api);
     let mut body = response.bytes_stream();
     let mut buffer = BytesMut::with_capacity(LINE_BUFFER_HINT);
     // Where the newline search left off. Without it a long cumulative frame
@@ -336,20 +345,17 @@ struct StreamState {
     most_recent: Instant,
     /// Tokens counted so far, for the `/generate` cumulative frames.
     last_output_len: usize,
-    /// Falls back to the requested length until the server reports one.
-    output_len: usize,
     generated_text: String,
     ttft: Option<f64>,
 }
 
 impl StreamState {
-    fn new(api: Api, requested_output_len: usize) -> Self {
+    fn new(api: Api) -> Self {
         Self {
             api,
             latency: None,
             most_recent: Instant::now(),
             last_output_len: 0,
-            output_len: requested_output_len,
             generated_text: String::new(),
             ttft: None,
         }
@@ -379,6 +385,12 @@ impl StreamState {
     fn feed_value(&mut self, data: &Value, start: Instant, output: &mut RequestOutput) {
         self.latency = Some(start.elapsed().as_secs_f64());
         record_server_prompt_len(data, output);
+        // Both OpenAI endpoints can send usage in a final frame without text.
+        if self.api != Api::SglangGenerate
+            && let Some(tokens) = completion_tokens(data)
+        {
+            output.record_output_len(tokens);
+        }
         match self.api {
             Api::SglangGenerate => self.feed_generate(data, start, output),
             Api::OpenaiCompletions => self.feed_completions(data, start, output),
@@ -427,9 +439,6 @@ impl StreamState {
             return;
         }
         let timestamp = Instant::now();
-        if let Some(count) = reached {
-            self.output_len = count;
-        }
         if self.ttft.is_none() {
             self.ttft = Some(timestamp.duration_since(start).as_secs_f64());
         } else if let Some(count) = reached {
@@ -442,6 +451,7 @@ impl StreamState {
         self.most_recent = timestamp;
         if let Some(count) = reached {
             self.last_output_len = count;
+            output.record_output_len(count);
         }
     }
 
@@ -458,18 +468,11 @@ impl StreamState {
             return;
         }
         self.count_delta(text, start, output);
-        if let Some(tokens) = completion_tokens(data) {
-            self.output_len = tokens;
-        }
     }
 
-    /// `/v1/chat/completions`: as completions, except the usage block may
-    /// arrive on a frame with no choices, and reasoning models stream their
-    /// thoughts in a sibling field that counts as content.
+    /// `/v1/chat/completions`: reasoning models can stream their thoughts in
+    /// a sibling field that counts as content.
     fn feed_chat(&mut self, data: &Value, start: Instant, output: &mut RequestOutput) {
-        if let Some(tokens) = completion_tokens(data) {
-            self.output_len = tokens;
-        }
         let Some(delta) = data
             .get("choices")
             .and_then(|choices| choices.get(0))
@@ -505,7 +508,6 @@ impl StreamState {
         };
         output.generated_text = self.generated_text;
         output.latency = latency;
-        output.output_len = self.output_len;
         // A 200 that produced no token is still a failed request: with no TTFT
         // there is nothing to report, and counting it would dilute every
         // latency percentile with a zero.
@@ -531,7 +533,7 @@ fn finish_non_streaming_chat(data: &Value, latency: f64, output: &mut RequestOut
     output.latency = latency;
     output.ttft = latency;
     if let Some(tokens) = completion_tokens(data) {
-        output.output_len = tokens;
+        output.record_output_len(tokens);
     }
     output.success = true;
 }
@@ -629,7 +631,7 @@ mod tests {
             ..Default::default()
         };
         let start = Instant::now();
-        let mut state = StreamState::new(api, 16);
+        let mut state = StreamState::new(api);
         for line in lines {
             state.feed(line.as_bytes(), start, &mut output);
         }
@@ -738,9 +740,23 @@ mod tests {
         assert_eq!(output.generated_text, "Hello");
         assert_eq!(output.itl.len(), 1);
         assert_eq!(output.prompt_len, 4);
-        // An empty-text usage frame does not update the length, matching the
-        // Python parser, which reads usage only beside a non-empty delta.
-        assert_eq!(output.output_len, 16);
+        // A usage-only frame changes the count without adding a timing sample.
+        assert_eq!(output.output_len, 9);
+    }
+
+    #[test]
+    fn peak_throughput_uses_retokenized_length_without_usage() {
+        let output = feed_all(
+            Api::OpenaiChat,
+            &[r#"data: {"choices":[{"delta":{"content":"one two three"}}]}"#],
+        );
+        assert!(output.success);
+        let outputs = [output];
+        // With retokenization disabled, keep the observed arrival count.
+        let metrics = crate::metrics::calculate(&outputs, &[0], 1.0);
+        assert_eq!(metrics.max_output_tokens_per_s, 1.0);
+        let metrics = crate::metrics::calculate(&outputs, &[3], 1.0);
+        assert_eq!(metrics.max_output_tokens_per_s, 3.0);
     }
 
     /// A chat stream may close with a usage-only frame that carries no
@@ -878,7 +894,7 @@ mod tests {
 
         let mut output = RequestOutput::default();
         let start = Instant::now();
-        let mut state = StreamState::new(Api::SglangGenerate, 16);
+        let mut state = StreamState::new(Api::SglangGenerate);
         state.feed_value(&data, start, &mut output);
         assert!(state.finish(&mut output).is_ok());
         assert_eq!(output.output_len, 2);
@@ -922,5 +938,7 @@ mod tests {
         assert_eq!(output.output_len, 2);
         assert_eq!(output.prompt_len, 6);
         assert!(output.itl.is_empty());
+        let metrics = crate::metrics::calculate(&[output], &[1], 2.0);
+        assert_eq!(metrics.max_output_tokens_per_s, 2.0);
     }
 }
