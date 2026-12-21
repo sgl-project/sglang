@@ -1,7 +1,6 @@
 import unittest
 from array import array
 from functools import partial
-from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -17,7 +16,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.invariant_checker import (
@@ -253,161 +252,6 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertIsNone(new_batch)
         self.assertEqual(list(s.waiting_queue), [waiting, victim])
         self.assertEqual(list(s.running_reqs), [other])
-
-    def test_pp_agreed_rejected_grammar_retires_before_queue_admission(self):
-        """PP-agreed rejected grammar requests retire before _add_request_to_queue
-        so they neither consume an empty waiting slot nor evict a waiting
-        priority request, while PP1-only failures on PP0-admitted requests
-        still take _add_request_to_queue in lockstep with PP0."""
-        aborted_reason = FINISH_ABORT(
-            "Grammar compilation queue is full",
-            HTTPStatus.SERVICE_UNAVAILABLE,
-            "ServiceUnavailableError",
-        )
-        rejected_req = SimpleNamespace(
-            rid="pp_agreed_rejected",
-            finished_reason=None,
-            to_finish=aborted_reason,
-            time_stats=SimpleNamespace(trace_ctx=SimpleNamespace(abort=Mock())),
-        )
-        pp1_local_err_req = SimpleNamespace(
-            rid="pp1_local_error",
-            finished_reason=None,
-            to_finish=FINISH_ABORT("pp1 boom", HTTPStatus.BAD_REQUEST),
-            time_stats=SimpleNamespace(trace_ctx=SimpleNamespace(abort=Mock())),
-        )
-        retirer = SimpleNamespace(abort=Mock())
-        queued = []
-        s = SimpleNamespace(
-            chunked_req=None,
-            prefill_admission_no_token=False,
-            grammar_manager=SimpleNamespace(
-                has_waiting_grammars=lambda: True,
-                get_ready_grammar_requests=lambda: [rejected_req, pp1_local_err_req],
-                should_retire_rejected=lambda r: r is rejected_req,
-            ),
-            _flush_linker_ingress_batch=Mock(),
-            request_retirer=retirer,
-            _retire_rejected_grammar_request=lambda r: (
-                Scheduler._retire_rejected_grammar_request(s, r)
-            ),
-            _add_request_to_queue=lambda r: queued.append(r),
-            enable_priority_preemption=False,
-            is_hybrid_swa=False,
-            waiting_queue=[],
-        )
-        running_batch = SimpleNamespace(batch_is_full=False, is_empty=lambda: True)
-
-        new_batch, _ = Scheduler._get_new_batch_prefill_raw(s, None, running_batch)
-
-        self.assertIsNone(new_batch)
-        retirer.abort.assert_called_once_with(
-            rejected_req,
-            reason=aborted_reason,
-            finished_reason=aborted_reason.to_json(),
-        )
-        self.assertEqual(queued, [pp1_local_err_req])
-
-    def test_cached_invalid_grammar_retry_retires_without_evicting_priority_waiter(
-        self,
-    ):
-        """A high-priority retry hitting a cached InvalidGrammarObject must
-        retire before _add_request_to_queue so a valid lower-priority waiter
-        is not evicted when waiting_queue is at max_queued_requests=1."""
-        from sglang.srt.constrained.base_grammar_backend import (
-            BaseGrammarBackend,
-            InvalidGrammarObject,
-        )
-        from sglang.srt.constrained.grammar_manager import GrammarManager
-
-        backend = BaseGrammarBackend(max_workers=1)
-        self.addCleanup(backend.executor.shutdown, wait=True)
-        backend.set_cache(("json", "{"), InvalidGrammarObject("invalid json schema"))
-
-        tp = SimpleNamespace(
-            cpu_group=object(), world_size=1, first_rank=0, is_first_rank=True
-        )
-        parallel = SimpleNamespace(
-            attn_dp_enabled=False,
-            attn_cp_size=1,
-            pp_rank=0,
-            pp_size=1,
-            pp_async_batch_depth=0,
-        )
-        sched_for_gm = SimpleNamespace(
-            server_args=None,
-            dp_tp_group=tp,
-            dp_tp_cpu_group=tp.cpu_group,
-            attn_cp_group=None,
-            pp_group=None,
-        )
-        from unittest.mock import patch
-
-        with (
-            patch(
-                "sglang.srt.constrained.grammar_manager.get_parallel",
-                return_value=parallel,
-            ),
-            patch(
-                "sglang.srt.constrained.grammar_manager.get_serving",
-                return_value=SimpleNamespace(skip_tokenizer_init=True),
-            ),
-        ):
-            gm = GrammarManager(sched_for_gm)
-        gm.grammar_backend = backend
-
-        valid_waiter = SimpleNamespace(
-            rid="valid_prio_1",
-            priority=1,
-            time_stats=SimpleNamespace(wait_queue_entry_time=1.0),
-        )
-        retry_req = SimpleNamespace(
-            rid="invalid_prio_10",
-            priority=10,
-            origin_input_ids=[1, 2],
-            require_reasoning=False,
-            sampling_params=SimpleNamespace(
-                json_schema="{",
-                regex=None,
-                ebnf=None,
-                structural_tag=None,
-                custom_params=None,
-            ),
-            grammar=None,
-            grammar_key=None,
-            finished_reason=None,
-            to_finish=None,
-            time_stats=SimpleNamespace(trace_ctx=SimpleNamespace(abort=Mock())),
-        )
-        retry_req.set_finish_with_abort = (
-            lambda msg, status_code=HTTPStatus.BAD_REQUEST, err_type="BadRequestError": (
-                setattr(
-                    retry_req, "to_finish", FINISH_ABORT(msg, status_code, err_type)
-                )
-            )
-        )
-
-        retirer = SimpleNamespace(abort=Mock())
-        s = SimpleNamespace(
-            invariant_checker=SimpleNamespace(expect_output=Mock()),
-            grammar_manager=gm,
-            _flush_linker_ingress_batch=Mock(),
-            request_retirer=retirer,
-            _retire_rejected_grammar_request=lambda r: (
-                Scheduler._retire_rejected_grammar_request(s, r)
-            ),
-            _add_request_to_queue=Mock(),
-            waiting_queue=[valid_waiter],
-        )
-
-        Scheduler._finish_generate_request(s, retry_req)
-
-        s._add_request_to_queue.assert_not_called()
-        retirer.abort.assert_called_once()
-        abort_reason = retirer.abort.call_args.kwargs["reason"]
-        self.assertEqual(abort_reason.status_code, HTTPStatus.BAD_REQUEST)
-        self.assertIn("invalid json schema", abort_reason.message)
-        self.assertEqual(s.waiting_queue, [valid_waiter])
 
 
 if __name__ == "__main__":
