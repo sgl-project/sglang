@@ -41,6 +41,7 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
     run_release_ops,
     stream_then_release,
 )
+from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -216,7 +217,9 @@ def update_req_reasoning_tokens(
     if req._think_end_matcher is None:
         request_think_end_ids = get_request_reasoning_end_token_ids(
             req.sampling_params.custom_params,
-            allowed_sequences=model_config.request_selectable_think_end_id_sequences,
+            allowed_sequences=getattr(
+                model_config, "request_selectable_think_end_id_sequences", None
+            ),
         )
         if request_think_end_ids is not None:
             think_end_ids = request_think_end_ids
@@ -565,6 +568,13 @@ class SchedulerBatchResultProcessor:
                 batch,
             )
 
+            # Without prefix sharing, decode reads only the SWA window, so a
+            # completed prefill can return its out-of-window rows right away.
+            retire_swa_after_prefill = (
+                self.tree_cache.supports_swa()
+                and not self.tree_cache.supports_prefix_sharing()
+            )
+
             # Check finish conditions
             logprob_pt = 0
 
@@ -680,6 +690,8 @@ class SchedulerBatchResultProcessor:
                                     req,
                                 )
                             )
+                        if retire_swa_after_prefill:
+                            kv_ops.append(partial(self._retire_swa_after_prefill, req))
                     elif batch.forward_mode.is_mixed():
                         self._mamba_mixed_decode_update(req, batch, i)
 
@@ -1850,6 +1862,10 @@ class SchedulerBatchResultProcessor:
             "InternalServerError",
         )
 
+    def _retire_swa_after_prefill(self, req: Req) -> None:
+        if req.kv.holds_kv:
+            retire_window(req, req.seqlen - 1, self.tree_cache)
+
     def _prepare_kv_cache_release(self, req: Req) -> None:
         # Only workers that keep KV outside the pool (MLX) define the hook.
         prepare_release = getattr(
@@ -1958,7 +1974,7 @@ class SchedulerBatchResultProcessor:
             get_disagg().disaggregation_decode_enable_offload_kvcache
             and not req.finished()
         ):
-            self.decode_offload_manager.offload_kv_cache(req)
+            self.decode_offload_manager.offload_incremental(req)
 
         if req.finished():
             if not self._mamba_can_cache_finished_req(req, result, i):
@@ -2030,6 +2046,18 @@ class SchedulerBatchResultProcessor:
         """Commit the PD prefill worker's sampled token to a decode request."""
         req.output_ids.append(token_id)
         self._maybe_update_reasoning_tokens(req, token_id)
+        # PREBUILT can replay this handoff after retraction without sampling again.
+        if req.grammar is not None:
+            try:
+                req.grammar.accept_token(token_id)
+            except ValueError as e:
+                # The PREBUILT result handles completion and KV release together.
+                req.request_finish(
+                    FINISH_ABORT(
+                        f"Grammar accept_token failed for req {req.rid} with token {token_id}: {e}",
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
+                )
         if req.return_logprob:
             # Prefill omits token-ids scores; reserve a row for the streaming offset.
             self.logprob_result_processor.append_output_token_logprobs(
