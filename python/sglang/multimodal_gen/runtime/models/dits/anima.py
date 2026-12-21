@@ -15,13 +15,18 @@ from sglang.kernels.ops.diffusion import (
     modulate_scale_shift,
     residual_gate_add,
     tensors_equal,
+    try_gelu_erf_lookup,
 )
 from sglang.kernels.ops.diffusion.norm.flux2_gated_resnorm_jit import (
     try_anima_gated_resnorm,
 )
 from sglang.multimodal_gen.configs.models.dits.anima import AnimaDiTConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
-from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
+from sglang.multimodal_gen.runtime.cache.conditioning import (
+    _inference_cache,
+    conditioning_weights_epoch,
+)
+from sglang.multimodal_gen.runtime.distributed import get_tp_world_size, get_world_size
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_world_size,
 )
@@ -37,6 +42,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+)
+from sglang.multimodal_gen.runtime.layers.lora.linear import (
+    ColumnParallelLinearWithLoRA,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     DENOISING_LOOP_STATE,
@@ -62,6 +70,8 @@ _ANIMA_RESNORM = BitExactFusionGate(
     "Anima gated residual LayerNorm", per_signature=True
 )
 _ANIMA_ROPE = BitExactFusionGate("Anima FP32 RoPE", per_signature=True)
+_ANIMA_GELU = BitExactFusionGate("Anima BF16 erf GELU", per_signature=True)
+_ANIMA_NORM_ROPE = BitExactFusionGate("Anima RMSNorm and FP32 RoPE", per_signature=True)
 
 
 def _anima_rope_eager(q, k, cos, sin):
@@ -271,23 +281,98 @@ class AnimaAttention(nn.Module):
             prefix=prefix,
         )
 
-    def project_context_kv(self, context):
+    def _project_kv(self, context):
         shape = (self.heads, self.head_dim)
         k = self.to_k(context)[0].unflatten(-1, shape)
         v = self.to_v(context)[0].unflatten(-1, shape)
+        return k, v
+
+    def project_context_kv(self, context):
+        k, v = self._project_kv(context)
         return self.norm_k(k), v
+
+    def _norm_rope(self, q, k, cos, sin):
+        q_norm, k_norm = self.norm_q, self.norm_k
+
+        def reference():
+            normalized_k = self.norm_k(k)
+            return _anima_rope(self.norm_q(q), normalized_k, cos, sin)
+
+        if (
+            torch.compiler.is_compiling()
+            or not q.is_cuda
+            or q.dtype != torch.bfloat16
+            or _ANIMA_NORM_ROPE.disabled
+            or not current_arch().is_sm(10, 3)
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or any(
+                type(norm) is not RMSNorm
+                or norm._forward_method != norm.forward_cuda
+                or "forward" in vars(norm)
+                or norm._compiled_call_impl is not None
+                or norm._forward_hooks
+                or norm._forward_pre_hooks
+                or norm.cast_x_before_out_mul
+                or norm.variance_size_override is not None
+                for norm in (q_norm, k_norm)
+            )
+            or q_norm.variance_epsilon != k_norm.variance_epsilon
+        ):
+            return reference()
+        from sglang.kernels.ops.diffusion import prepare_rmsnorm_rope_rotate_half_fp32
+
+        eps = q_norm.variance_epsilon
+        launch = prepare_rmsnorm_rope_rotate_half_fp32(
+            q, k, q_norm.weight, k_norm.weight, cos, sin, eps
+        )
+        if launch is None:
+            return reference()
+        return _ANIMA_NORM_ROPE.run(
+            launch,
+            reference,
+            sig=(q.device, q.shape, eps),
+            equal=tensors_equal,
+            logger=logger,
+        )
 
     def forward(self, x, context=None, rope=None, attn_mask_meta=None):
         q = self.to_q(x)[0].unflatten(-1, (self.heads, self.head_dim))
-        if isinstance(context, tuple):
-            k, v = context
+        if context is None and rope is not None:
+            k, v = self._project_kv(x)
+            q, k = self._norm_rope(q, k, *rope)
         else:
-            k, v = self.project_context_kv(x if context is None else context)
-        q = self.norm_q(q)
-        if rope is not None:
-            q, k = _anima_rope(q, k, *rope)
+            if isinstance(context, tuple):
+                k, v = context
+            else:
+                k, v = self.project_context_kv(x if context is None else context)
+            q = self.norm_q(q)
+            if rope is not None:
+                q, k = _anima_rope(q, k, *rope)
         out = self.attn(q, k, v, attn_mask_meta=attn_mask_meta).flatten(2)
         return self.to_out[0](out)[0]
+
+
+def _ffn_gelu(x: torch.Tensor) -> torch.Tensor:
+    if torch.compiler.is_compiling() or torch.is_grad_enabled() or not x.is_cuda:
+        return torch.nn.functional.gelu(x)
+
+    sig = (x.device, x.shape)
+    if not _ANIMA_GELU.can_attempt(sig):
+        return torch.nn.functional.gelu(x)
+    out = try_gelu_erf_lookup(x)
+    if out is None:
+        return torch.nn.functional.gelu(x)
+    if _ANIMA_GELU.is_verified(sig):
+        return out
+    return _ANIMA_GELU.accept_or_fallback(
+        out,
+        torch.nn.functional.gelu(x),
+        sig=sig,
+        logger=logger,
+        # Include signed zero and NaN payloads in the first-use check.
+        equal=lambda a, b: torch.equal(a.view(torch.int16), b.view(torch.int16)),
+    )
 
 
 class AnimaFeedForward(nn.Module):
@@ -318,7 +403,7 @@ class AnimaFeedForward(nn.Module):
         )
 
     def forward(self, x):
-        x = torch.nn.functional.gelu(self.net[0].proj(x)[0])
+        x = _ffn_gelu(self.net[0].proj(x)[0])
         return self.net[2](x)[0]
 
 
@@ -436,7 +521,7 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
         if arch.num_attention_heads % get_tp_world_size():
             raise ValueError("Anima attention heads must be divisible by TP size")
-        self._cache_unquantized_text_kv = quant_config is None
+        self._unquantized = quant_config is None
         self.hidden_size = arch.hidden_size
         self.num_attention_heads = arch.num_attention_heads
         self.num_channels_latents = arch.in_channels
@@ -502,13 +587,81 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             return entry[2]
         # CFG branches share this tensor. Retain it to prevent id reuse, and keep
         # only the latest step; the denoising stage drops the state before decode.
-        values = [norm.project_modulation(embedded_timestep, temb) for norm in norms]
+        values = self._shared_step_modulations(norms, embedded_timestep, temb)
+        if values is None:
+            values = [
+                norm.project_modulation(embedded_timestep, temb) for norm in norms
+            ]
         cached[id(self)] = (timestep, key, values)
         return values
 
+    def _shared_step_modulations(self, norms, embedded_timestep, temb):
+        if (
+            not self._unquantized
+            or type(embedded_timestep) is not torch.Tensor
+            or type(temb) is not torch.Tensor
+            or not embedded_timestep.is_cuda
+            or embedded_timestep.dtype != torch.bfloat16
+            or embedded_timestep.shape != (1, 2048)
+            or temb.shape != (1, 6144)
+            or temb.device != embedded_timestep.device
+            or temb.dtype != embedded_timestep.dtype
+            or embedded_timestep.requires_grad
+            or temb.requires_grad
+            or not embedded_timestep.is_contiguous()
+            or not temb.is_contiguous()
+            or torch.cuda.get_device_capability(embedded_timestep.device) != (10, 3)
+            or get_world_size() != 1
+        ):
+            return None
+        cache = _inference_cache(self)
+        # Each block norm projects shift, scale and gate. The output norm has no gate.
+        size = (3 * len(norms) - 1) * embedded_timestep.nbytes
+        if cache is None or size > cache.max_bytes:
+            return None
+        if (
+            nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+        ):
+            return None
+        for i, norm in enumerate(norms):
+            if norm.gated != (i < len(norms) - 1) or "project_modulation" in vars(norm):
+                return None
+            for linear in (norm.linear_1, norm.linear_2):
+                if (
+                    "forward" in vars(linear)
+                    or linear._forward_hooks
+                    or linear._forward_pre_hooks
+                ):
+                    return None
+
+        # Store one bounded tensor so a cache hit copies the table only once.
+        def project():
+            return torch.stack(
+                [
+                    part
+                    for norm in norms
+                    for part in norm.project_modulation(embedded_timestep, temb)
+                ]
+            )
+
+        # The two BF16 inputs have fixed widths. Hash their concatenated bytes
+        # in one device-to-host transfer per step.
+        key = torch.cat((embedded_timestep, temb), dim=-1)
+        table = cache.run(
+            self,
+            "anima_step_modulations",
+            (conditioning_weights_epoch(), key),
+            {},
+            project,
+            keep_on_device=True,
+        )
+        rows = table.unbind()
+        return [rows[i : i + 3] for i in range(0, len(rows), 3)]
+
     def _text_kvs(self, source, context):
         if (
-            not self._cache_unquantized_text_kv
+            not self._unquantized
             or not context.is_cuda
             or torch.compiler.is_compiling()
             or torch.is_grad_enabled()
@@ -519,13 +672,14 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             return None
         ctx = get_forward_context_or_none()
         req = ctx.forward_batch if ctx is not None else None
+        projections = (ColumnParallelLinear, ColumnParallelLinearWithLoRA)
         if req is None or not all(
             type(block) is AnimaTransformerBlock
             and "forward" not in vars(block)
             and type(block.attn2) is AnimaAttention
             and "forward" not in vars(block.attn2)
-            and type(block.attn2.to_k) is ColumnParallelLinear
-            and type(block.attn2.to_v) is ColumnParallelLinear
+            and type(block.attn2.to_k) in projections
+            and type(block.attn2.to_v) in projections
             for block in self.transformer_blocks
         ):
             return None
@@ -543,8 +697,13 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             "anima_kv", {}
         )
         key = (id(self), branch)
+        # Adapters are fixed within a loop, but their scale may change each
+        # step. Replace stale K/V instead of retaining a copy per scale.
+        signature = (context.device, context.dtype, req.runtime_lora_scale)
         entry = cache.get(key)
-        if entry is None or entry[0] is not source or entry[1] != context.dtype:
+        if entry is None or entry[0] is not source or entry[1] != signature:
+            cache.pop(key, None)
+            del entry
             tokens = math.prod(context.shape[:-1])
             if (
                 req.do_classifier_free_guidance
@@ -568,7 +727,7 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     block.attn2.project_context_kv(context)
                     for block in self.transformer_blocks
                 ]
-            cache[key] = (source, context.dtype, kvs)
+            cache[key] = (source, signature, kvs)
             return kvs
         return entry[2]
 

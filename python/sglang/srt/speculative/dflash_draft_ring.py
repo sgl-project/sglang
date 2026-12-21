@@ -66,12 +66,14 @@ def draft_kv_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
     draft_backend: Optional[str],
+    page_size: Optional[int] = None,
     disaggregation_mode: str = "null",
     disaggregation_transfer_backend: str = "mooncake",
     disaggregation_decode_host_receive_threshold: float = 1.0,
     enable_unified_memory: bool = False,
     dcp_size: int = 1,
     attn_cp_size: int = 1,
+    enable_cp_tp_group_sharing: bool = False,
     enable_dp_attention: bool = False,
     draft_window_size: Optional[int] = None,
     is_cuda: bool = True,
@@ -94,8 +96,11 @@ def draft_kv_ring_unsupported_reason(
         return _mha_ring_unsupported_reason(
             load_draft_hf_config,
             draft_backend=draft_backend,
+            page_size=page_size,
+            disaggregation_mode=disaggregation_mode,
             dcp_size=dcp_size,
             attn_cp_size=attn_cp_size,
+            enable_cp_tp_group_sharing=enable_cp_tp_group_sharing,
             enable_dp_attention=enable_dp_attention,
             draft_window_size=draft_window_size,
             is_cuda=is_cuda,
@@ -129,16 +134,31 @@ def _mha_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
     draft_backend: str,
+    page_size: Optional[int],
+    disaggregation_mode: str,
     dcp_size: int,
     attn_cp_size: int,
+    enable_cp_tp_group_sharing: bool,
     enable_dp_attention: bool,
     draft_window_size: Optional[int],
     is_cuda: bool,
 ) -> Optional[str]:
     if not is_cuda:
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
-    if dcp_size > 1 or attn_cp_size > 1:
+    if draft_backend == "trtllm_mha" and page_size is not None and page_size > 128:
+        return f"trtllm_mha splits {page_size}-token pages into 64-token kernel pages"
+    if dcp_size > 1:
         return "an MHA draft's ring has no context-parallel layout"
+    # Under CP-TP group sharing the draft runs plain TP over the CP group
+    # (draft_attn_parallel_group), and a PD prefill pairs CP rank r with decode
+    # TP rank r, so its ring rows hold the head shard a TP decode's ring holds.
+    if attn_cp_size > 1 and not (
+        enable_cp_tp_group_sharing and disaggregation_mode == "prefill"
+    ):
+        return (
+            "an MHA draft's ring has no context-parallel layout outside a "
+            "CP-TP group-sharing PD prefill"
+        )
     if enable_dp_attention:
         return "an MHA draft's ring is not supported with DP attention"
     if draft_window_size is not None:
@@ -280,20 +300,25 @@ class DFlashDraftKVRing:
     ) -> torch.Tensor:
         """Ring locs of a draft block: ``block_size`` positions per request, in
         one launch (bitwise equal to ``locs`` on the repeated indices)."""
-        if self.paged:
-            positions = (
-                positions.reshape(-1, block_size)
-                - self.min_pos[req_pool_indices].to(positions.dtype)[:, None]
-            ).reshape(-1)
-        locs = dflash_ring_block_locs(
+        return dflash_ring_block_locs(
             req_pool_indices,
             positions,
             block_size=block_size,
             rows_per_req=self.rows_per_req,
             dcp_size=self.dcp_size,
+            min_pos=self.min_pos if self.paged else None,
+            # The kernel's sink is one row.
+            sink_add=self.sink_rows - 1,
         )
-        # The kernel's sink is one row.
-        return locs + (self.sink_rows - 1) if self.paged else locs
+
+    def prepare_block_kwargs(self, ring_locs_out: torch.Tensor) -> dict:
+        return dict(
+            ring_locs_out=ring_locs_out,
+            ring_rows_per_req=self.rows_per_req,
+            ring_dcp_size=self.dcp_size,
+            ring_min_pos=self.min_pos if self.paged else None,
+            ring_sink_add=self.sink_rows - 1,
+        )
 
     def warm_block_locs(self, max_bs: int, block_size: int) -> None:
         device = self.min_pos.device
