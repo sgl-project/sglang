@@ -20,14 +20,13 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.dp_attention import get_is_extend_in_batch
 from sglang.srt.layers.moe.token_dispatcher.base import (
-    BaseDispatcher,
-    CombineInput,
     DispatchOutput,
 )
 from sglang.srt.layers.moe.token_dispatcher.deepep import (
     DeepEPLLCombineInput,
     DeepEPLLDispatchOutput,
 )
+from sglang.srt.layers.moe.token_dispatcher.staged import StagedDispatcher
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import DeepEPMode
 from sglang.srt.runtime_context import (
@@ -634,7 +633,9 @@ class _Stage(Enum):
     AFTER_COMBINE_A = auto()
 
 
-class NixlEPDispatcher(BaseDispatcher):
+class NixlEPDispatcher(StagedDispatcher):
+    _stages = _Stage
+
     def __init__(
         self,
         group: torch.distributed.ProcessGroup,
@@ -683,51 +684,6 @@ class NixlEPDispatcher(BaseDispatcher):
         ret = self.dispatch_b()
         return ret
 
-    def dispatch_a(
-        self,
-        hidden_states: torch.Tensor,
-        topk_output: TopKOutput,
-    ):
-        self._update_stage(_Stage.INITIAL, _Stage.AFTER_DISPATCH_A)
-        inner_state = self._get_impl().dispatch_a(
-            hidden_states=hidden_states,
-            topk_output=topk_output,
-        )
-        self._dispatch_intermediate_state = inner_state
-
-    def dispatch_b(self):
-        self._update_stage(_Stage.AFTER_DISPATCH_A, _Stage.AFTER_DISPATCH_B)
-        inner_state = self._dispatch_intermediate_state
-        del self._dispatch_intermediate_state
-        return self._get_impl().dispatch_b(*inner_state)
-
-    def combine(
-        self,
-        combine_input: CombineInput,
-    ) -> torch.Tensor:
-        self.combine_a(combine_input)
-        ret = self.combine_b()
-        return ret
-
-    def combine_a(
-        self,
-        combine_input: CombineInput,
-    ):
-        hidden_states, topk_ids, topk_weights = combine_input
-        self._update_stage(_Stage.AFTER_DISPATCH_B, _Stage.AFTER_COMBINE_A)
-        inner_state = self._get_impl().combine_a(
-            hidden_states=hidden_states,
-            topk_ids=topk_ids,
-            topk_weights=topk_weights,
-        )
-        self._combine_intermediate_state = inner_state
-
-    def combine_b(self):
-        self._update_stage(_Stage.AFTER_COMBINE_A, _Stage.INITIAL)
-        inner_state = self._combine_intermediate_state
-        del self._combine_intermediate_state
-        return self._get_impl().combine_b(*inner_state)
-
     def _get_impl(self) -> _NixlEPDispatcherImplBase:
         is_extend_in_batch = get_is_extend_in_batch()
         resolved_deepep_mode = self.deepep_mode.resolve(is_extend_in_batch)
@@ -749,7 +705,3 @@ class NixlEPDispatcher(BaseDispatcher):
             self._low_latency_dispatcher.set_overlap_args(
                 combine_overlap_args, meta_overlap_args
             )
-
-    def _update_stage(self, old_stage, new_stage):
-        assert self._stage == old_stage
-        self._stage = new_stage
