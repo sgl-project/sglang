@@ -262,21 +262,48 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
         name = "model.layers.0.mlp.shared_experts.down_proj.lora_A.weight"
         torch.save({name: torch.ones(2, 4)}, adapter / "adapter_model.bin")
 
-        def cached(repo_id, filename):
-            path = adapter / filename
-            return str(path) if path.is_file() else None
-
         with (
             patch(
                 "sglang.srt.lora.lora_config.snapshot_download", return_value=adapter
             ),
-            patch("huggingface_hub.try_to_load_from_cache", side_effect=cached),
             patch(
-                "huggingface_hub.parse_safetensors_file_metadata",
-                side_effect=ConnectionError,
+                "sglang.srt.model_loader.weight_utils.find_local_repo_dir",
+                return_value=str(adapter),
             ),
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
         ):
             self.assert_runner(None, quantization="fp8", lora_paths=["org/shared"])
+
+    def test_hub_adapter_includes_separate_routed_weights(self):
+        """Probing a single Hub file can leave the loader with a partial snapshot."""
+        import torch
+        from safetensors.torch import save_file
+
+        adapter = Path(self.moe_adapter)
+        shared = {"mlp.shared_experts.gate_proj.lora_A.weight": torch.ones(2, 4)}
+        routed = {"mlp.experts.down_proj.lora_A.weight": torch.ones(8, 2, 4)}
+        with (
+            patch(
+                "sglang.srt.lora.lora_config.snapshot_download", return_value=adapter
+            ),
+            patch(
+                "sglang.srt.model_loader.weight_utils.download_weights_from_hf",
+                return_value=str(adapter),
+            ) as download,
+        ):
+            for ext, save in (("bin", torch.save), ("safetensors", save_file)):
+                with self.subTest(ext=ext):
+                    save(shared, str(adapter / f"adapter_model.{ext}"))
+                    self.assert_runner(
+                        None, quantization="fp8", lora_paths=["org/split"]
+                    )
+                    save(routed, str(adapter / f"experts.{ext}"))
+                    self.assert_runner(
+                        "lora_marlin", quantization="fp8", lora_paths=["org/split"]
+                    )
+                    self.assertIn(
+                        f"*.{ext}", download.call_args.kwargs["allow_patterns"]
+                    )
 
     def test_minimax_m3_null_moe_layer_freq(self):
         config = PretrainedConfig(

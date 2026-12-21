@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import glob
 import logging
 import os
 import re
@@ -255,39 +256,30 @@ def _mlp_projection_names(model_config: Any) -> Iterator[str]:
                 yield f"{base}.{expert}.{proj}"
 
 
-def _preload_tensor_names(path: str) -> Collection[str] | None:
-    from huggingface_hub import (
-        hf_hub_download,
-        parse_safetensors_file_metadata,
-        try_to_load_from_cache,
-    )
-    from huggingface_hub.errors import EntryNotFoundError
-
-    from sglang.srt.model_loader.weight_utils import inspect_safetensors_tensor_names
-
-    filename = "adapter_model.safetensors"
-    binary = "adapter_model.bin"
-    if os.path.isdir(path):
-        keys = inspect_safetensors_tensor_names(path, local_files_only=True)
-        binary_path = os.path.join(path, binary)
-        if keys or not os.path.isfile(binary_path):
-            return keys
-    else:
-        cached = try_to_load_from_cache(path, filename)
-        if isinstance(cached, str):
-            return inspect_safetensors_tensor_names(
-                os.path.dirname(cached), local_files_only=True
-            )
-        binary_path = try_to_load_from_cache(path, binary)
-        if not isinstance(binary_path, str):
-            try:
-                return parse_safetensors_file_metadata(path, filename).tensors.keys()
-            except EntryNotFoundError:
-                binary_path = hf_hub_download(path, binary)
-
+def _preload_tensor_names(path: str) -> Collection[str]:
     import torch
 
-    return torch.load(binary_path, map_location="meta", weights_only=True).keys()
+    from sglang.srt.model_loader.weight_utils import (
+        download_weights_from_hf,
+        filter_files_not_needed_for_inference,
+        inspect_safetensors_tensor_names,
+    )
+
+    # Caching just one file can make the loader skip the other adapter shards.
+    folder = download_weights_from_hf(
+        path, cache_dir=None, allow_patterns=["*.safetensors", "*.bin"]
+    )
+    keys = inspect_safetensors_tensor_names(folder, local_files_only=True)
+    if keys:
+        return keys
+
+    files = filter_files_not_needed_for_inference(
+        glob.glob(os.path.join(folder, "*.bin"))
+    )
+    names = set()
+    for file in files:
+        names.update(torch.load(file, map_location="meta", weights_only=True).keys())
+    return names
 
 
 def _preload_may_have_routed_weights(path: str) -> bool:
