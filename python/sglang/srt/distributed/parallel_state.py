@@ -82,7 +82,6 @@ from sglang.srt.utils import (
     is_npu,
     is_shm_available,
     is_xpu,
-    print_info_once,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.network import get_local_ip_auto
@@ -93,6 +92,9 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
+
+if _is_npu:
+    from sglang.srt.hardware_backend.npu.collectives import reduce_scatter_as_all_reduce
 
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
@@ -346,49 +348,6 @@ def reg_all_gather_into_tensor(
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
     group._all_gather_into_tensor(output, input)
-
-
-def npu_reduce_scatter_as_all_reduce(
-    group: "GroupCoordinator",
-    output: torch.Tensor,
-    input: torch.Tensor,
-    sizes: Optional[List[int]] = None,
-) -> bool:
-    """Work around HCCL EI0006 by reducing the full input before slicing."""
-    if not _is_npu or group.world_size <= 1:
-        return False
-
-    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-    # EI0006 also occurs on plain HCCL groups without EP at 32 MiB.
-    if not is_npu_arch35():
-        return False
-
-    if sizes is None:
-        if input.numel() != output.numel() * group.world_size:
-            return False
-        # reduce_scatter_single also accepts an explicit leading rank dimension.
-        rows = output.numel()
-        offset = rows * group.rank_in_group
-    else:
-        rows = output.shape[0]
-        if (
-            len(sizes) != group.world_size
-            or rows != sizes[group.rank_in_group]
-            or any(size < 0 for size in sizes)
-            or sum(sizes) != input.shape[0]
-            or output.shape[1:] != input.shape[1:]
-        ):
-            return False
-        offset = sum(sizes[: group.rank_in_group])
-
-    print_info_once("Arch35 ReduceScatter uses AllReduce + slice")
-    # all_reduce sums in place; the caller still owns ``input``.
-    reduced = group.all_reduce(input.clone(memory_format=torch.contiguous_format))
-    if sizes is None:
-        reduced = reduced.view(-1)
-    output.copy_(reduced.narrow(0, offset, rows).view_as(output))
-    return True
 
 
 @register_custom_op(mutates_args=["output"])
@@ -1326,7 +1285,7 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
-        if npu_reduce_scatter_as_all_reduce(self, output, input):
+        if _is_npu and reduce_scatter_as_all_reduce(self, output, input):
             return output
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
@@ -1471,7 +1430,7 @@ class GroupCoordinator:
         group = self.device_group
         if self.world_size == 1:
             output.copy_(input)
-        elif npu_reduce_scatter_as_all_reduce(self, output, input, sizes):
+        elif _is_npu and reduce_scatter_as_all_reduce(self, output, input, sizes):
             return
         elif sizes is not None:
             input_list = []

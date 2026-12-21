@@ -64,35 +64,55 @@ class TestArch35Workspace(CustomTestCase):
         self.model = Mock()
         self.model.modules.return_value = [self.experts]
 
-    def test_resident_buffer_geometry(self):
+    def test_workspace_matches_forward_dispatch(self):
         import sglang.srt.layers.quantization  # noqa: F401
-        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
-            NPUW4A4MXFP4MoEMethod,
+        from sglang.srt.hardware_backend.npu.quantization import (
+            dtype_utils,
+            moe_methods,
         )
 
-        self.experts.w2_kernel = Mock(spec=NPUW4A4MXFP4MoEMethod)
-        allocate = Mock()
+        layer = self.experts
+        config = layer.moe_runner_config
+        config.layer = layer
+        layer.w13_weight = layer.w2_weight = torch.zeros(1, 2, 2, dtype=torch.uint8)
+        layer.w13_weight_scale = layer.w2_weight_scale = torch.zeros(
+            1, 2, 2, 2, dtype=torch.uint8
+        )
+        x = torch.ones(1, 64, dtype=torch.bfloat16)
+        ids = torch.arange(8).view(1, 8)
+        state = self.dispatcher._dispatch_fused_op(
+            x, torch.ones(1, 8), ids, True
+        ).forward_state
+        operator, allocate = Mock(return_value=(x, None)), Mock()
         with (
-            patch(
-                "sglang.srt.hardware_backend.npu.quantization.dtype_utils._get_float4_e2m1fn_x2_dtype",
-                return_value=296,
-            ),
+            patch.object(dtype_utils, "_get_float4_e2m1fn_x2_dtype", return_value=296),
             patch.object(
                 mega_moe,
                 "get_buffer",
                 side_effect=lambda k, f: self.buffers.setdefault(k, f()),
             ),
-            patch.object(mega_moe, "_mega_moe_ops", return_value=(None, allocate)),
+            patch.object(mega_moe, "_mega_moe_ops", return_value=(operator, allocate)),
             patch.object(torch.distributed, "get_rank", return_value=0),
         ):
-            mega_moe.prepare_arch35_workspace(self.model, "cpu")
-            mega_moe.prepare_arch35_workspace(self.model, "cpu")
-            config = self.experts.moe_runner_config
+            for method, activation, weight in (
+                (moe_methods.NPUMXFP8MoEMethod, torch.float8_e4m3fn, None),
+                (moe_methods.NPUW4A8MXFP4MoEMethod, torch.float8_e4m3fn, 296),
+                (moe_methods.NPUW4A4MXFP4MoEMethod, 296, 296),
+            ):
+                self.buffers.clear()
+                allocate.reset_mock()
+                layer.w13_kernel = layer.w2_kernel = Mock(spec=method)
+                mega_moe.prepare_arch35_workspace(self.model, "cpu")
+                self.assertEqual(allocate.called, activation == 296)
+                mega_moe.run_mega_moe(x, config, state)
+                allocate.assert_called_once()
+                self.assertEqual(
+                    allocate.call_args.kwargs["dispatch_quant_out_dtype"], activation
+                )
+                for key in ("weight1_type", "weight2_type"):
+                    self.assertEqual(operator.call_args.kwargs.get(key), weight)
             with self.assertRaisesRegex(ValueError, "identical symmetric"):
                 mega_moe._get_symm_buffer("cpu", config, self.group, 32769, 4, 4, 296)
-        allocate.assert_called_once()
-        self.assertEqual(allocate.call_args.kwargs["num_max_tokens_per_rank"], 32769)
-        self.assertEqual(allocate.call_args.kwargs["dispatch_quant_out_dtype"], 296)
 
     def test_prefill_bound_requires_all_paths_sharded(self):
         from sglang.srt.layers.layer_boundary.layout import TokenAxis
