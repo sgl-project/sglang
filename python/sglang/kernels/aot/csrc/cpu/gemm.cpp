@@ -247,9 +247,7 @@ struct brgemm {
       int64_t lda,
       int64_t ldb,
       int64_t ldc) {
-    constexpr int BLOCK_N = block_size_n();
-    at::native::cpublas::brgemm(M, N, K, lda, ldb, BLOCK_N, /* add_C */ false, A, B, Ctmp);
-    BrgemmPostOp<scalar_t, PostOpScale::None, has_bias>::apply(C, Ctmp, nullptr, bias, M, N, ldc, BLOCK_N);
+    brgemm_with_post_op<scalar_t, PostOpScale::None, has_bias>(A, B, C, Ctmp, nullptr, bias, M, N, K, lda, ldb, ldc);
   }
   static inline void apply(
       const float* __restrict__ A,

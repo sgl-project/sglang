@@ -243,16 +243,8 @@ struct brgemm<at::BFloat16, has_bias> {
       }
     }
 
-    float* acc = nullptr;
-    int64_t ld_acc = BLOCK_N;
-    if constexpr (std::is_same_v<out_t, float>) {
-      acc = C;
-      ld_acc = ldc;
-    } else {
-      acc = Ctmp;
-    }
-    at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, ld_acc, /* add_C */ false, A, Btmp, acc);
-    BrgemmPostOp<out_t, PostOpScale::None, has_bias>::apply(C, acc, nullptr, bias, M, N, ldc, ld_acc);
+    brgemm_with_post_op<out_t, PostOpScale::None, has_bias>(
+        A, Btmp, C, Ctmp, nullptr, bias, M, N, K, lda, ldb_tmp, ldc);
   }
 };
 
@@ -1154,12 +1146,7 @@ at::Tensor mxfp4_w4a8_scaled_mm_cpu(
       at::parallel_for(0, M, div_up<int64_t>(kActQuantParallelThreshold, K), [&](int64_t begin, int64_t end) {
         for (int64_t m = begin; m < end; ++m) {
           quantize_row_uint8_asym_grouped<scalar_t>(
-              aq_ptr + m * K,
-              as_ptr + m * KB,
-              azp_ptr + m * KB,
-              mat1.data_ptr<scalar_t>() + m * K,
-              K,
-              kMxfp4W4A8ActGroupSize);
+              aq_ptr + m * K, as_ptr + m * KB, azp_ptr + m * KB, mat1_ptr + m * K, K, kMxfp4W4A8ActGroupSize);
         }
       });
 
@@ -1171,7 +1158,7 @@ at::Tensor mxfp4_w4a8_scaled_mm_cpu(
       parallel_2d(MB, NB, 0, n_scale, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
         int tid = get_thread_num();
         int8_t* Btmp = use_brgemm ? btmp_base + tid * btmp_per_thread : nullptr;
-        alignas(64) int32_t Ctmp[BLOCK_M * BLOCK_N];
+        alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
 
         loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
           int64_t mb_start = mb * BLOCK_M;
@@ -1184,7 +1171,7 @@ at::Tensor mxfp4_w4a8_scaled_mm_cpu(
               mat2.data_ptr<uint8_t>() + nb * BLOCK_N * packed_K,
               out.data_ptr<scalar_t>() + mb_start * out.stride(0) + nb_start,
               use_brgemm ? Btmp + nb_offset * BLOCK_N * K : nullptr,
-              Ctmp,
+              C32,
               as_ptr + mb_start * KB,
               azp_ptr + mb_start * KB,
               scales2.data_ptr<float>() + nb_start,

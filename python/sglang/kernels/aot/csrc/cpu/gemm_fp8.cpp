@@ -306,16 +306,7 @@ struct brgemm<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias> {
     constexpr PostOpScale post_scale = (scale_mode == FP8ScaleMode::BlockWise)    ? PostOpScale::None
                                        : (scale_mode == FP8ScaleMode::PerChannel) ? PostOpScale::PerChannel
                                                                                   : PostOpScale::PerTensor;
-    float* acc = nullptr;
-    int64_t ld_acc = BLOCK_N;
-    if constexpr (std::is_same_v<out_t, float>) {
-      acc = C;
-      ld_acc = ldc;
-    } else {
-      acc = Ctmp;
-    }
-    at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, ld_acc, /* add_C */ false, A, Btmp, acc);
-    BrgemmPostOp<out_t, post_scale, has_bias>::apply(C, acc, scale, bias, M, N, ldc, ld_acc);
+    brgemm_with_post_op<out_t, post_scale, has_bias>(A, Btmp, C, Ctmp, scale, bias, M, N, K, lda, ldb_tmp, ldc);
   }
 };
 
@@ -445,6 +436,59 @@ void fp8_scaled_mm_kernel_impl(
   });
 }
 
+template <FP8ScaleMode scale_mode, typename func_t>
+at::Tensor fp8_scaled_mm_dispatch(
+    const at::Tensor& mat1,
+    const at::Tensor& packed_w,
+    const float* scales_ptr,
+    const std::optional<at::Tensor>& bias,
+    at::ScalarType out_dtype,
+    int64_t block_size_K,
+    const func_t& scale_offset_per_block) {
+  const int64_t M = mat1.size(0);
+  const int64_t N = packed_w.size(0);
+  const int64_t K = packed_w.size(1);
+
+  const auto st = mat1.scalar_type();
+  TORCH_CHECK(st == at::kBFloat16 || st == at::kHalf, "fp8_scaled_mm_cpu: expect A to be bfloat16 or half.");
+  TORCH_CHECK(st == out_dtype, "fp8_scaled_mm_cpu: expect A has same dtype with out_dtype.");
+  TORCH_CHECK(packed_w.scalar_type() == at::kFloat8_e4m3fn, "fp8_scaled_mm_cpu: expect mat2 to be fp8_e4m3.");
+
+  auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
+  const float* bias_ptr = nullptr;
+  if (bias.has_value()) {
+    CHECK_EQ(bias.value().size(0), N);
+    bias_ptr = bias.value().data_ptr<float>();
+  }
+
+  constexpr int64_t BLOCK_N = block_size_n();
+  const bool use_brgemm = can_use_brgemm<at::Float8_e4m3fn>(M);
+  const int num_threads = at::get_num_threads();
+  const int64_t size_per_thread = static_cast<int64_t>(get_cache_blocks<at::Float8_e4m3fn>(BLOCK_N * K)) * BLOCK_N * K;
+
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_scaled_mm_kernel_impl", [&] {
+    cpu::Workspace ws;
+    scalar_t* buffer = use_brgemm ? ws.alloc<scalar_t>(num_threads * size_per_thread) : nullptr;
+    fp8_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn, scale_mode>(
+        out.data_ptr<scalar_t>(),
+        mat1.data_ptr<scalar_t>(),
+        packed_w.data_ptr<at::Float8_e4m3fn>(),
+        scales_ptr,
+        bias_ptr,
+        buffer,
+        M,
+        N,
+        K,
+        mat1.stride(0),
+        out.stride(0),
+        block_size_K,
+        size_per_thread,
+        scale_offset_per_block);
+  });
+
+  return out;
+}
+
 }  // anonymous namespace
 
 // tinygemm interface
@@ -518,17 +562,16 @@ at::Tensor fp8_scaled_mm_cpu(
   CHECK_INPUT(scales2);
   TORCH_CHECK(scales2.scalar_type() == at::kFloat, "fp8_scaled_mm_cpu: expect scales2 to be float32.");
 
-  int64_t M = mat1.size(0);
-  int64_t N = mat2.size(0);
-  int64_t K = mat2.size(1);
+  const int64_t N = mat2.size(0);
+  const int64_t K = mat2.size(1);
 
   CHECK_EQ(mat1.size(1), K);
   CHECK_DIM(2, mat1);
   CHECK_DIM(2, mat2);
 
   TORCH_CHECK(block_size.size() == 2, "fp8_scaled_mm_cpu: expect block_size.size() to be 2.");
-  int64_t block_size_N = block_size[0];
-  int64_t block_size_K = block_size[1];
+  const int64_t block_size_N = block_size[0];
+  const int64_t block_size_K = block_size[1];
 
   constexpr int64_t BLOCK_N = block_size_n();
   // block_size_N == 1 selects the per-channel scale layout: one scale value
@@ -543,55 +586,18 @@ at::Tensor fp8_scaled_mm_cpu(
   CHECK_EQ(scales2.size(0), div_up(N, block_size_N));
   CHECK_EQ(scales2.size(1), div_up(K, block_size_K));
 
-  const auto st = mat1.scalar_type();
-  TORCH_CHECK(st == at::kBFloat16 || st == at::kHalf, "fp8_scaled_mm_cpu: expect A to be bfloat16 or half.");
-  TORCH_CHECK(st == out_dtype, "fp8_scaled_mm_cpu: expect A has same dtype with out_dtype.");
-  TORCH_CHECK(mat2.scalar_type() == at::kFloat8_e4m3fn, "fp8_scaled_mm_cpu: expect mat2 to be fp8_e4m3.");
-  auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
-
-  const float* bias_ptr = nullptr;
-  if (bias.has_value()) {
-    CHECK_EQ(bias.value().size(0), N);
-    bias_ptr = bias.value().data_ptr<float>();
+  const int64_t scale_size_K = div_up(K, block_size_K);
+  if (per_channel) {
+    return fp8_scaled_mm_dispatch<FP8ScaleMode::PerChannel>(
+        mat1, packed_w, scales2.data_ptr<float>(), bias, out_dtype, block_size_K, [](int64_t nb) {
+          return nb * BLOCK_N;
+        });
   }
-
-  const bool use_brgemm = can_use_brgemm<at::Float8_e4m3fn>(M);
-  int num_threads = at::get_num_threads();
-  int64_t size_per_thread = static_cast<int64_t>(get_cache_blocks<at::Float8_e4m3fn>(BLOCK_N * K)) * BLOCK_N * K;
-
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_scaled_mm_kernel_impl", [&] {
-    cpu::Workspace ws;
-    scalar_t* buffer = use_brgemm ? ws.alloc<scalar_t>(num_threads * size_per_thread) : nullptr;
-    const int64_t scale_size_K = div_up(K, block_size_K);
-    const int64_t blocks_n_per_group = per_channel ? 1 : block_size_N / BLOCK_N;
-
-    AT_DISPATCH_BOOL(per_channel, is_per_channel, [&] {
-      constexpr FP8ScaleMode scale_mode = is_per_channel ? FP8ScaleMode::PerChannel : FP8ScaleMode::BlockWise;
-      fp8_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn, scale_mode>(
-          out.data_ptr<scalar_t>(),
-          mat1.data_ptr<scalar_t>(),
-          packed_w.data_ptr<at::Float8_e4m3fn>(),
-          scales2.data_ptr<float>(),
-          bias_ptr,
-          buffer,
-          M,
-          N,
-          K,
-          mat1.stride(0),
-          out.stride(0),
-          block_size_K,
-          size_per_thread,
-          [&](int64_t nb) {
-            if constexpr (is_per_channel) {
-              return nb * BLOCK_N;
-            } else {
-              return (nb / blocks_n_per_group) * scale_size_K;
-            }
-          });
-    });
-  });
-
-  return out;
+  const int64_t blocks_n_per_group = block_size_N / BLOCK_N;
+  return fp8_scaled_mm_dispatch<FP8ScaleMode::BlockWise>(
+      mat1, packed_w, scales2.data_ptr<float>(), bias, out_dtype, block_size_K, [=](int64_t nb) {
+        return (nb / blocks_n_per_group) * scale_size_K;
+      });
 }
 
 at::Tensor fp8_per_tensor_scaled_mm_cpu(
@@ -607,52 +613,13 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
   CHECK_INPUT(mat2);
   CHECK_INPUT(scales2);
 
-  const int64_t M = mat1.size(0);
-  const int64_t N = mat2.size(0);
-  const int64_t K = mat2.size(1);
-
-  CHECK_EQ(mat1.size(1), K);
+  CHECK_EQ(mat1.size(1), mat2.size(1));
   CHECK_DIM(2, mat1);
   CHECK_DIM(2, mat2);
-
-  const auto st = mat1.scalar_type();
-  TORCH_CHECK(st == at::kBFloat16 || st == at::kHalf, "fp8_per_tensor_scaled_mm_cpu: expect A to be bfloat16 or half.");
-  TORCH_CHECK(st == out_dtype, "fp8_per_tensor_scaled_mm_cpu: expect A has same dtype with out_dtype.");
-  TORCH_CHECK(mat2.scalar_type() == at::kFloat8_e4m3fn, "fp8_per_tensor_scaled_mm_cpu: expect mat2 to be fp8_e4m3.");
   TORCH_CHECK(scales2.scalar_type() == at::kFloat, "fp8_per_tensor_scaled_mm_cpu: expect scales2 to be float32.");
   TORCH_CHECK(scales2.numel() == 1, "fp8_per_tensor_scaled_mm_cpu: expect scales2 to have one element.");
 
-  auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
-  constexpr int64_t BLOCK_N = block_size_n();
-  const bool use_brgemm = can_use_brgemm<at::Float8_e4m3fn>(M);
-  int num_threads = at::get_num_threads();
-  int64_t size_per_thread = static_cast<int64_t>(get_cache_blocks<at::Float8_e4m3fn>(BLOCK_N * K)) * BLOCK_N * K;
-  const float* bias_ptr = nullptr;
-  if (bias.has_value()) {
-    CHECK_EQ(bias.value().size(0), N);
-    bias_ptr = bias.value().data_ptr<float>();
-  }
-
   const float scale_val = scales2.item<float>();
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_per_tensor_scaled_mm_kernel_impl", [&] {
-    cpu::Workspace ws;
-    scalar_t* buffer = use_brgemm ? ws.alloc<scalar_t>(num_threads * size_per_thread) : nullptr;
-    fp8_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn, FP8ScaleMode::PerTensor>(
-        out.data_ptr<scalar_t>(),
-        mat1.data_ptr<scalar_t>(),
-        packed_w.data_ptr<at::Float8_e4m3fn>(),
-        &scale_val,
-        bias_ptr,
-        buffer,
-        M,
-        N,
-        K,
-        mat1.stride(0),
-        out.stride(0),
-        BLOCK_K,
-        size_per_thread,
-        [](int64_t) { return int64_t(0); });
-  });
-
-  return out;
+  return fp8_scaled_mm_dispatch<FP8ScaleMode::PerTensor>(
+      mat1, packed_w, &scale_val, bias, out_dtype, BLOCK_K, [](int64_t) { return int64_t(0); });
 }

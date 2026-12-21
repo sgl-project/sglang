@@ -359,6 +359,33 @@ struct BrgemmPostOp<float, scale_mode, has_bias> {
   }
 };
 
+template <typename out_t, PostOpScale scale_mode, bool has_bias, typename scalar_t>
+inline void brgemm_with_post_op(
+    const scalar_t* __restrict__ A,
+    const scalar_t* __restrict__ B,
+    out_t* __restrict__ C,
+    float* __restrict__ Ctmp,
+    const float* __restrict__ scale,
+    const float* __restrict__ bias,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t lda,
+    int64_t ldb,
+    int64_t ldc) {
+  constexpr int64_t BLOCK_N = block_size_n();
+  float* acc = nullptr;
+  int64_t ld_acc = BLOCK_N;
+  if constexpr (std::is_same_v<out_t, float>) {
+    acc = C;
+    ld_acc = ldc;
+  } else {
+    acc = Ctmp;
+  }
+  at::native::cpublas::brgemm(M, N, K, lda, ldb, ld_acc, /* add_C */ false, A, B, acc);
+  BrgemmPostOp<out_t, scale_mode, has_bias>::apply(C, acc, scale, bias, M, N, ldc, ld_acc);
+}
+
 // pack weight to vnni format
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
