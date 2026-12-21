@@ -35,6 +35,7 @@ from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils.common import ceil_align, ceil_div
@@ -323,7 +324,9 @@ class SchedulePlanner:
         the most recent."""
         if self._matches_unranked_waiting():
             for r in tail:
-                r.init_next_round_input(self.tree_cache)
+                r.init_next_round_input(
+                    self.tree_cache, match_mode=PrefixMatchMode.PROBE
+                )
         self._touch_waiting_prefixes(tail, bootstrap_queue)
 
     @property

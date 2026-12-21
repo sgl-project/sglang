@@ -164,6 +164,7 @@ from sglang.srt.mem_cache.memory_pool import (
     KVCache,
     ReqToTokenPool,
 )
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, kv_storage_of
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
@@ -1400,7 +1401,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req,
             self.tree_cache,
             req.origin_input_ids,
-            cow_mamba=self.tree_cache.supports_mamba(),
+            match_mode=PrefixMatchMode.PREFILL,
             max_prefix_len=max_prefix_len,
         )
         req.lock = self.tree_cache.lock(result.last_device_node)

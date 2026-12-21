@@ -88,6 +88,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     windows_retire_by_forward,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
@@ -619,10 +620,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Lazy + spec: this iteration's per-req scatter positions, -1 for none
     # (see mamba_lazy_spec_prepare).
     mamba_lazy_spec_track_positions_cpu: Optional[List[int]] = None  # shape: [b]
-    # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
-    mamba_cow_src_indices: torch.Tensor = None
-    mamba_cow_dst_indices: torch.Tensor = None
-    mamba_clear_indices: torch.Tensor = None
+    pending_state_init: PendingStateInit = PendingStateInit()
 
     # Encoder-decoder device tensors (host fields in the host metadata group)
     encoder_lens: Optional[torch.Tensor] = None
@@ -1228,9 +1226,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 mamba_track_seqlens_cpu, dtype=torch.int64, pin_memory=_pin
             ).to(self.device, non_blocking=True)
 
-        # Collect mamba init info for deferred ops on forward stream
-        if any(req.kv.holds_mamba for req in reqs):
-            self._collect_deferred_mamba_cow_and_clear(reqs)
+        self.pending_state_init = take_pending_state_init(
+            reqs, previous=self.pending_state_init
+        )
 
         if self.model_config.is_encoder_decoder:
             self.prepare_encoder_info_extend(input_ids, seq_lens)
@@ -1391,28 +1389,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 ),
             ),
         )
-
-    def _collect_deferred_mamba_cow_and_clear(self, reqs):
-        """Collect deferred COW/clear info from requests."""
-        cow_src_tensors = []
-        cow_dst_tensors = []
-        clear_tensors = []
-        for req in reqs:
-            if req.kv.mamba_cow_src_index is not None:
-                cow_src_tensors.append(req.kv.mamba_cow_src_index)
-                cow_dst_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
-                req.kv.mamba_cow_src_index = None
-                req.kv.mamba_needs_clear = False
-            elif req.kv.mamba_needs_clear:
-                clear_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
-                req.kv.mamba_needs_clear = False
-        self.mamba_cow_src_indices = (
-            torch.cat(cow_src_tensors) if cow_src_tensors else None
-        )
-        self.mamba_cow_dst_indices = (
-            torch.cat(cow_dst_tensors) if cow_dst_tensors else None
-        )
-        self.mamba_clear_indices = torch.cat(clear_tensors) if clear_tensors else None
 
     def mix_with_running(self, running_batch: ScheduleBatch):
         self.forward_mode = ForwardMode.MIXED
@@ -1731,9 +1707,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.replace_embeds = None
         self.replace_positions = None
 
-        self.mamba_cow_src_indices = None
-        self.mamba_cow_dst_indices = None
-        self.mamba_clear_indices = None
+        self.pending_state_init = PendingStateInit()
 
         if not self.spec_algorithm.is_none():
             # Spec decoding owns decode preparation (allocation, seq-lens bookkeeping).
@@ -1900,9 +1874,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.mamba_track_mask_next_cpu = None
         self.mamba_decode_batch_idx_cpu = None
         self.mamba_lazy_spec_track_positions_cpu = None
-        self.mamba_cow_src_indices = None
-        self.mamba_cow_dst_indices = None
-        self.mamba_clear_indices = None
+        self.pending_state_init = PendingStateInit()
         self.return_logprob = any(req.return_logprob for req in self.reqs)
         if self.return_logprob:
             self.top_logprobs_nums = [self.top_logprobs_nums[i] for i in keep_indices]
