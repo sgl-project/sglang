@@ -489,6 +489,12 @@ class TestVictimL3Storage(unittest.TestCase):
                 "pp_size": 1,
                 **widths,
             }
+            # Set every width of the topology,
+            # so the override's check passes after any earlier test's widths.
+            server["attn_tp_size"] = server["tp_size"] // (
+                server["attn_dp_size"] * server["attn_cp_size"]
+            )
+            server.update(moe_ep_size=1, moe_dp_size=1, moe_tp_size=server["tp_size"])
             with (
                 self.subTest(name),
                 tempfile.TemporaryDirectory() as d,
