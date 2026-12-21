@@ -1359,7 +1359,7 @@ class BufferModePipeline:
             )
         if not cache._alloc_prefetch_aux_staging(info, aux_hit_tokens):
             # Same outcome as a KV shortfall: nothing stays staged.
-            cc.append_host_mem_release(host_indices=host_indices)
+            cc.free_prefetch_host_buffers(operation, host_indices)
             return self._defer_prefetch_for_host_capacity(
                 operation.handle, max(alloc_len, aux_hit_tokens)
             )

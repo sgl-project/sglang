@@ -1145,5 +1145,154 @@ class TestHostLoadEvictsTheTargetWindowOnly(CustomTestCase):
         self.assertEqual(evicted[0].window_tokens, {"window_4096": 16})
 
 
+class TestPrefetchAuxStagingRollback(CustomTestCase):
+    """When _alloc_prefetch_aux_staging fails after allocate_storage_hit on a
+    shared host arena, both anchor KV and shared-arena sidecar slots must be
+    freed and transfer.host_indices reset to None."""
+
+    def _shared_controller(self, *, mode: str):
+        from queue import Queue
+
+        page_size = 4
+        full_pool, swa_pool = _build_unified_host_pair(
+            _build_unified_swa_pool(page_size)
+        )
+        self.addCleanup(full_pool.destroy)
+        self.addCleanup(swa_pool.destroy)
+        cc = HybridCacheController.__new__(HybridCacheController)
+        cc.page_size = page_size
+        cc.host_memory_mode = mode
+        cc.attn_cp_group = cc.attn_tp_group = cc.tp_group = None
+        cc.host_mem_release_queue = Queue()
+        cc.extra_host_mem_release_queues = {PoolName.SWA: Queue()}
+        cc.prefetch_buffer = Queue()
+        cc.prefetch_hit_queue = Queue()
+        cc.ack_prefetch_queue = Queue()
+        cc.ack_backup_queue = Queue()
+        cc.prefetch_tokens_occupied = 0
+        cc.mem_pool_host = HostPoolGroup(
+            [
+                PoolEntry(PoolName.KV, full_pool, None, None),
+                PoolEntry(PoolName.SWA, swa_pool, None, None),
+            ]
+        )
+        return cc, full_pool, swa_pool, page_size
+
+    def test_buffer_mode_aux_staging_shortfall_rolls_back_shared_arena_and_retries(
+        self,
+    ):
+        from unittest.mock import MagicMock
+
+        from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+
+        cc, full_pool, swa_pool, page_size = self._shared_controller(mode="buffer_only")
+        initial_avail = full_pool.available_size()
+        hit_tokens = 2 * page_size
+        hashes = ["h0", "h1"]
+        transfer = PoolTransfer(
+            name=PoolName.SWA,
+            keys=hashes[-1:],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        req = CacheRequestHandle("req-retry", 0)
+        operation = PrefetchOperation(req, list(range(hit_tokens)), pool_transfers=[transfer])
+        operation.hash_value = list(hashes)
+
+        cache = MagicMock()
+        cache.cache_controller = cc
+        cache.prefetch_threshold = page_size
+        cache.evict_host = lambda _: 0
+        cache._alloc_prefetch_aux_staging.side_effect = [False, True]
+
+        pipeline = BufferModePipeline.__new__(BufferModePipeline)
+        pipeline._cache = cache
+        pipeline._prefetch_prefix_ctx = {req: ([], None, None, None)}
+        pipeline._defer_prefetch_for_host_capacity = MagicMock(return_value=False)
+        pipeline._queue_prefetch = MagicMock()
+        info = SimpleNamespace(operation=operation)
+
+        # First attempt: aux staging fails -> must roll back BOTH KV and SWA
+        # arena slots and clear transfer.host_indices so retry does not assert.
+        self.assertFalse(
+            pipeline.allocate_and_queue_prefetch(operation, info, hit_tokens, hit_tokens)
+        )
+        self.assertIsNone(transfer.host_indices)
+        self.assertEqual(full_pool.available_size(), initial_avail)
+
+        # Second attempt: aux staging succeeds -> retry allocates cleanly.
+        self.assertTrue(
+            pipeline.allocate_and_queue_prefetch(operation, info, hit_tokens, hit_tokens)
+        )
+        self.assertIsNotNone(transfer.host_indices)
+        pipeline._queue_prefetch.assert_called_once()
+        # Clean up allocated arena slots before teardown.
+        queued_host_indices = pipeline._queue_prefetch.call_args.args[3]
+        cc.free_prefetch_host_buffers(operation, queued_host_indices)
+        self.assertEqual(full_pool.available_size(), initial_avail)
+
+    def test_cache_mode_aux_staging_shortfall_frees_shared_arena_sidecar(self):
+        from unittest.mock import MagicMock
+
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        cc, full_pool, swa_pool, page_size = self._shared_controller(mode="cache")
+        initial_avail = full_pool.available_size()
+        hit_tokens = 2 * page_size
+        hashes = ["h0", "h1"]
+        transfer = PoolTransfer(
+            name=PoolName.SWA,
+            keys=hashes[-1:],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        req = CacheRequestHandle("req-cache", 0)
+        operation = PrefetchOperation(req, list(range(hit_tokens)), pool_transfers=[transfer])
+        operation.hash_value = list(hashes)
+        operation.storage_hit_count = hit_tokens
+        operation.storage_start = 0
+
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.host_memory_mode = "cache"
+        cache.buffer_pipeline = None
+        cache.cache_controller = cc
+        cache.tree_core = SimpleNamespace(page_size=page_size)
+        cache.prefetch_threshold = page_size
+        cache.enable_storage_metrics = False
+        cache.storage_metrics_collector = None
+        cache.pp_size = 1
+        cache.evict_host = lambda _: 0
+        cache._alloc_prefetch_aux_staging = MagicMock(return_value=False)
+        cache._finish_storage_prefetch = MagicMock()
+        cache.revoke_pending_prefetch = MagicMock()
+        cache.storage_prefetch_retries = MagicMock()
+        cache._log_storage_prefetch_deferred = MagicMock()
+        cache._invalidate_absent_from_hit_query = MagicMock()
+        cache._record_storage_swa_gap = MagicMock()
+        cache._record_storage_prefetch_hit = MagicMock()
+        cache._check_hybrid_prefetch_result = MagicMock(return_value=False)
+        cache._prefetch_rotation_base = lambda *_: None
+        info = SimpleNamespace(
+            operation=operation,
+            rotation_base=None,
+            comp_xfers={},
+            anchor_node_id=0,
+            prefetch_key=None,
+        )
+        cache.ongoing_prefetch = {req: info}
+
+        cc.prefetch_hit_queue.put(operation)
+        cache._drain_storage_control_queues_impl(
+            n_storage_hit=1,
+            n_ack_prefetch=0,
+            n_backup=0,
+            n_release=0,
+            extra_release_counts={PoolName.SWA: 0},
+            log_metrics=False,
+        )
+
+        self.assertIsNone(transfer.host_indices)
+        self.assertEqual(full_pool.available_size(), initial_avail)
+        cache.revoke_pending_prefetch.assert_called_once_with(req)
+
+
 if __name__ == "__main__":
     unittest.main()
