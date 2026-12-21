@@ -396,18 +396,23 @@ def blend_prior(record: dict, prior: dict, weight: float) -> dict:
     """``share + weight * prior_share``: tokens the logged traffic never produced
     but a corpus says are common can still enter the table.
 
-    The result ranks ids; its "counts" are shares scaled to integers, not
-    occurrences, so it is never written to a counts file that ``merge_records``
-    would later read back as counts.
+    The result contains ranks, not occurrences, so only the original counts
+    are saved for later merges.
     """
     check_compatible([record, prior])
-    counts = record["counts"].double()
-    counts = counts / max(float(counts.sum()), 1.0)
-    p = prior["counts"].double()
-    counts += weight * p / max(float(p.sum()), 1.0)
-    # Integer counts keep the record format; 1e9 keeps the shares' precision.
+    counts = record["counts"].tolist()
+    p = prior["counts"].tolist()
+    # Compare shares over a common denominator. Python integers keep the
+    # cross-products exact even when the two totals multiply past int64.
+    num, den = weight.as_integer_ratio()
+    scale = max(sum(p), 1) * den
+    prior_scale = max(sum(counts), 1) * num
+    scores = [x * scale + y * prior_scale for x, y in zip(counts, p)]
+    # Only the order matters. Keep ties and reserve zero for unseen ids.
+    seen = sorted({s for s in scores if s > 0})
+    ranks = {s: i for i, s in enumerate(seen, 1)}
     return make_record(
-        torch.round(counts * 1e9).to(torch.int64),
+        torch.tensor([ranks.get(s, 0) for s in scores], dtype=torch.int64),
         record["special_ids"].tolist() + prior["special_ids"].tolist(),
         record.get("tokenizer", ""),
     )

@@ -245,14 +245,27 @@ def test_records_merge_and_blend_only_within_one_tokenizer():
         merge_records([a, make_record(torch.tensor([1, 2]), [], "tok")])
 
 
-def test_a_prior_ranks_the_list_without_entering_the_counts_file(tmp_path):
-    """--prior must not reach the counts file: blend_prior returns shares scaled
-    by 1e9, and merge_records reads a counts file back as occurrences.
+@pytest.mark.parametrize("weight", [0.0, 0.5])
+def test_prior_preserves_rare_token_order_and_ties(weight):
+    # Both rare frequencies would round to zero at a fixed scale of 1e9.
+    record = make_record(torch.tensor([0, 1, 2, 2, 5_000_000_000]), [], "tok")
+    prior = make_record(torch.tensor([0, 0, 0, 0, 1]), [], "tok")
+    ranking = blend_prior(record, prior, weight)
+    assert token_map_from_record(ranking, 2).tolist() == [2, 4]
+    assert token_map_from_record(ranking, 4).tolist() == [1, 2, 3, 4]
 
-    Writing the blend there inflated every later merge -- ten occurrences of one
-    id became a count of 1e9, even at --prior-weight 0 -- so a counts file from a
-    blended run silently outvoted every unblended one merged with it.
-    """
+
+def test_prior_compares_nearly_equal_shares_across_large_records():
+    n = 5_000_000_000
+    record = make_record(torch.tensor([0, n - 1, 1]), [], "tok")
+    prior = make_record(torch.tensor([n - 2, 0, 1]), [], "tok")
+    # Token 1 has share 1 - 1/n, just above token 0's 1 - 1/(n-1).
+    ranking = blend_prior(record, prior, 1.0)
+    assert token_map_from_record(ranking, 1).tolist() == [1]
+
+
+def test_a_prior_ranks_the_list_without_entering_the_counts_file(tmp_path):
+    """Later merges must see raw occurrences, never the blended ranking."""
     dump = tmp_path / "d.pkl"
     with open(dump, "wb") as f:
         pickle.dump({"requests": [(None, _out([1] * 10, 10), 0.0, 1.0)]}, f)
