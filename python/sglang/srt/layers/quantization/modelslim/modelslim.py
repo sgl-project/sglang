@@ -62,13 +62,16 @@ def npu_wrapper_rmsnorm_init(func):
     def init(self, hidden_size: int, **extra_args) -> None:
         func(self, hidden_size, **extra_args)
         self.ignore_anti = True
-        # The Ascend w8a8_int8 quantization requires adding a bias in rmsnorm
-        self.bias = torch.nn.Parameter(torch.zeros(hidden_size), requires_grad=False)
+        if not extra_args.get("force_native", False):
+            # The Ascend w8a8_int8 quantization requires adding a bias in rmsnorm
+            self.bias = torch.nn.Parameter(
+                torch.zeros(hidden_size), requires_grad=False
+            )
 
     return init
 
 
-# func refers to RMSNorm.forward_oot
+# func refers to RMSNorm.forward_npu
 def npu_wrapper_rmsnorm_forward(func):
     def _rmsnorm_forward_oot(
         self,
@@ -77,6 +80,8 @@ def npu_wrapper_rmsnorm_forward(func):
         post_residual_addition: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if getattr(self, "bias", None) is None:
+            return func(self, x, residual, post_residual_addition, **kwargs)
         if not x.is_contiguous():
             x = x.contiguous()
         if residual is not None:

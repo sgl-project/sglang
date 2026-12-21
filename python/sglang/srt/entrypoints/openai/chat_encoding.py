@@ -37,12 +37,17 @@ def resolve_chat_encoding_spec(
     if tool_call_parser == "kimi_k3":
         return "kimi_k3"
 
+    from sglang.srt.configs.deepseek_v4 import has_dsv4_vision
     from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 
     architectures = hf_config.architectures
     arch = architectures[0] if architectures else ""
 
     if is_deepseek_v41_arch(arch=arch, model_type=hf_config.model_type):
+        return "dsv41"
+    if has_dsv4_vision(hf_config, respect_lm_only=False):
+        # Vision-capable V4-family configs (V4/V4.1) share the V4.1 image
+        # recipe; text-only DeepseekV4 keeps the "dsv4" spec below.
         return "dsv41"
     if "DeepseekV4" in arch:
         return "dsv4"
