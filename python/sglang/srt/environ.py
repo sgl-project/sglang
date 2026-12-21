@@ -1488,6 +1488,9 @@ class Envs:
     # Independent switches for GLM-5.3-Flash MXFP8 MegaMoE on Ascend 950.
     SGLANG_NPU_MEGA_MOE_FAST_PREP = EnvBool(False)
     SGLANG_ENABLE_NPU_MEGA_MOE_SHARED = EnvBool(False)
+    # Optional Ascend 950 per-rank prefill ceiling after CP sharding.
+    # Zero uses the full prefill budget. Oversized inputs fail before launch.
+    SGLANG_NPU_MEGA_MOE_PREFILL_TOKENS_PER_RANK = EnvInt(0)
     SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT = EnvBool(False)
     # Requantize plain block-FP8 (fp32-scale) checkpoints to MXFP8 at load
     # time for arch35 (Ascend 950) Linear and MoE MXFP8 GEMMs. Disabled keeps

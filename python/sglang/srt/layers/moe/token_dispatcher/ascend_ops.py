@@ -231,6 +231,16 @@ class AscendOpsDispatcher(BaseDispatcher):
             prefill_capacity = (
                 max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
             )
+            if is_arch35:
+                # CANN sizes its workspace from the maximum rows on one rank.
+                # CP can shard a much larger global prefill chunk across ranks.
+                limit = envs.SGLANG_NPU_MEGA_MOE_PREFILL_TOKENS_PER_RANK.get()
+                if limit < 0:
+                    raise ValueError(
+                        "SGLANG_NPU_MEGA_MOE_PREFILL_TOKENS_PER_RANK must be >= 0"
+                    )
+                if limit:
+                    prefill_capacity = min(prefill_capacity, limit)
             self._fused_prefill_capacity = (
                 prefill_capacity if is_arch35 else min(prefill_capacity, 4096)
             )
