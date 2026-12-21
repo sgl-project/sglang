@@ -3404,7 +3404,12 @@ class KVCacheConfigurator:
         return token_to_kv_pool
 
     def _dflash_draft_kv_ring_bytes(self) -> int:
-        if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
+        # Only the last PP stage builds the draft.
+        if (
+            self.is_draft_worker
+            or not get_spec().speculative_dflash_draft_kv_ring
+            or (self.pp_size > 1 and not self.pp_group.is_last_rank)
+        ):
             return 0
         from sglang.srt.speculative.dflash_draft_ring import (
             draft_kv_ring_pool_rows_from_config,
@@ -3898,8 +3903,8 @@ class KVCacheConfigurator:
         KV pool: under post-capture KV sizing, when no explicit or request-derived
         slot count fixes it before capture."""
         return (
-            self.post_capture_kv_active
-            and self.mambaish_config is not None
+            self.mambaish_config is not None
+            and self.post_capture_kv_active
             and not self.is_draft_worker
             and not get_memory().enable_unified_memory
             and get_schedule().max_mamba_cache_size is None
