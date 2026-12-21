@@ -213,7 +213,7 @@ class TestNpuMlaPoolLayout(CustomTestCase):
 
     def test_packed_pool_layer_ids_match_the_pd_entries(self):
         """Packed KV has no V entries; indexer keys/scales register as state."""
-        pool = _build_pool(FP8)
+        pool = _build_pool(FP8, page_size=16)
         self.assertEqual(pool.v_buffer.shape[-1], 0)
         self.assertLayerIdsAlign(pool, [0, 1], [0, 1] * 2)
 
@@ -268,7 +268,7 @@ class TestNpuMlaPoolLayout(CustomTestCase):
         """Index K entries carry indexer_layer_ids (compact layout), unpacked
         pools keep their V entries, and a combined buffer has one per layer."""
         cases = (
-            (FP8, {"indexer_layer_ids": (5,)}, [4, 5], [5, 5]),
+            (FP8, {"indexer_layer_ids": (5,), "page_size": 16}, [4, 5], [5, 5]),
             (torch.bfloat16, {"indexer_layer_ids": (5,)}, [4, 5, 4, 5], [5]),
             (
                 torch.bfloat16,
@@ -286,9 +286,15 @@ class TestNpuMlaPoolLayout(CustomTestCase):
         """A combined buffer holds only the packed record. As in the split
         layout, the rope cache handed to MLAProlog is an empty BF16 tensor,
         not a zero-width view of the one-byte record."""
-        for dtype, arch35 in ((INT8, False), (FP8, True)):
+        for dtype, arch35, page_size in ((INT8, False, 4), (FP8, True, 16)):
             with self.subTest(dtype=dtype):
-                pool = _build_pool(dtype, arch35=arch35, use_combined_kv_buffer=True)
+                # v2's PA_BBND layout needs an index_page_size multiple of 16.
+                pool = _build_pool(
+                    dtype,
+                    arch35=arch35,
+                    use_combined_kv_buffer=True,
+                    page_size=page_size,
+                )
                 # Shared readers query the C8 flag under its FP8-era name.
                 self.assertTrue(pool.dsa_kv_cache_store_c8)
                 self.assertTrue(pool.dsa_kv_cache_store_fp8)
@@ -327,7 +333,14 @@ class TestNpuMlaPoolLayout(CustomTestCase):
         )
         for dtype, arch35, recipe, read_dtype, stored_dtype in cases:
             with self.subTest(dtype=dtype, recipe=recipe):
-                pool = _build_pool(dtype, arch35=arch35, indexer_quant_mode=recipe)
+                # The default FP8 recipe is v2: index_page_size must be a
+                # multiple of 16.
+                pool = _build_pool(
+                    dtype,
+                    arch35=arch35,
+                    indexer_quant_mode=recipe,
+                    page_size=16 if dtype == FP8 else 4,
+                )
                 self.assertEqual(pool.index_k_buffer.dtype, stored_dtype)
                 self.assertEqual(pool.get_index_k_buffer(0).dtype, read_dtype)
                 torch_npu = MagicMock(name="torch_npu")
@@ -412,7 +425,14 @@ class TestHostPoolMirrorsTheDevicePool(CustomTestCase):
             (FP8, True, None, FP8, torch.uint8),
         )
         for dtype, arch35, recipe, index_dtype, scale_dtype in cases:
-            pool = _build_pool(dtype, arch35=arch35, indexer_quant_mode=recipe)
+            # The default FP8 recipe is v2: index_page_size must be a
+            # multiple of 16.
+            pool = _build_pool(
+                dtype,
+                arch35=arch35,
+                indexer_quant_mode=recipe,
+                page_size=16 if dtype == FP8 else 4,
+            )
             # NPU MLA host pools always use a kv_split layout.
             for layout in ("layer_first_kv_split", "page_first_kv_split"):
                 with self.subTest(dtype=dtype, recipe=recipe, layout=layout):
@@ -866,6 +886,7 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
                     indexer_quant_mode=resolve_indexer_quant_mode(
                         indexer_kv_cache_dtype, dtype
                     ),
+                    page_size=16 if dtype == FP8 else 4,
                 )
                 self.assertEqual(self._pool_indexer_bytes_per_token(pool), per_token)
 
@@ -932,6 +953,13 @@ class _MockedNpuOpsTestCase(CustomTestCase):
                 create=True,
             )
         )
+        self.enterContext(patch.object(torch.ops, "npu", self.torch_npu, create=True))
+        self.torch_npu.npu_dynamic_mx_quant.side_effect = (
+            lambda x, dst_type, axis: (
+                torch.zeros(x.shape, dtype=dst_type),
+                torch.ones(x.shape[0] * 4, dtype=torch.uint8),
+            )
+        )
         self.pool = _build_pool(INT8, arch35=False)
         self.out_cache_loc = torch.tensor([5, 6])
 
@@ -941,10 +969,10 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         """Sparse attention reads the record by the pool's packed flag, not the
         FP8 dtype: INT8 on A2 and FP8 on arch35."""
         block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
-        for dtype, arch35 in ((INT8, False), (FP8, True)):
+        for dtype, arch35, page_size in ((INT8, False, 4), (FP8, True, 16)):
             with self.subTest(dtype=dtype):
                 self.torch_npu.reset_mock()
-                pool = _build_pool(dtype, arch35=arch35)
+                pool = _build_pool(dtype, arch35=arch35, page_size=page_size)
                 _, quant_attn, bf16_attn = self._decode(pool, block_table=block_table)
                 bf16_attn.assert_not_called()
                 self.assertEqual(
@@ -1012,10 +1040,10 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         """HybridLinearKVPool forwards the packed flag and the K buffer but
         has no ``store_dtype``: the reader takes the K tensor as it is handed
         back, for INT8 and for FP8."""
-        for dtype, arch35 in ((INT8, False), (FP8, True)):
+        for dtype, arch35, page_size in ((INT8, False, 4), (FP8, True, 16)):
             with self.subTest(dtype=dtype):
                 self.torch_npu.reset_mock()
-                full_kv_pool = _build_pool(dtype, arch35=arch35)
+                full_kv_pool = _build_pool(dtype, arch35=arch35, page_size=page_size)
                 pool = object.__new__(HybridLinearKVPool)
                 pool.full_kv_pool = full_kv_pool
                 pool.full_attention_layer_id_mapping = {0: 0, 1: 1}

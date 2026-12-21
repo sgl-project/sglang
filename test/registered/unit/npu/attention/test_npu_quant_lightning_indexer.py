@@ -26,6 +26,9 @@ from sglang.test.ci.ci_register import register_npu_ci
 register_npu_ci(est_time=30, suite="extra-a-test-npu")
 
 HAVE_NPU = is_npu() and torch.npu.is_available()
+# The quant_lightning_indexer v2 kernels (and their quant ops) exist only in
+# the arch35 CANN build; per-commit NPU CI runs on A3.
+HAVE_ARCH35 = False
 
 if HAVE_NPU:
     # The CANN ops-transformer kernels (torch.ops.cann_ops_transformer) are
@@ -35,13 +38,14 @@ if HAVE_NPU:
     # it already; a bare pytest process must call it too (@call_once makes it
     # a no-op when the harness has already initialized the backend).
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
-    from sglang.srt.hardware_backend.npu.utils import init_npu_backend
+    from sglang.srt.hardware_backend.npu.utils import init_npu_backend, is_npu_arch35
     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
         _quantize_npu_indexer_activation,
     )
     from sglang.srt.runtime_context import get_parallel
 
     init_npu_backend()
+    HAVE_ARCH35 = is_npu_arch35()
 
 # quant_lightning_indexer (v2) quant modes: QUANT_MODE_TOKEN_FP8 /
 # QUANT_MODE_MXFP8 / QUANT_MODE_MXFP4, imported from
@@ -83,6 +87,10 @@ def _make_pool(indexer_quant_mode=None, index_page_size=None) -> NPUMLATokenToKV
 
 
 @unittest.skipUnless(HAVE_NPU, "Ascend NPU device required")
+@unittest.skipUnless(
+    HAVE_ARCH35,
+    "quant_lightning_indexer v2 kernels require an arch35 NPU",
+)
 class TestQuantLightningIndexerOpSmoke(unittest.TestCase):
     """End-to-end smoke of the production call shape per quant mode: TND
     quantized query, PA_BBND paged key from the pool, mode-specific descales

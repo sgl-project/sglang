@@ -1082,6 +1082,11 @@ class DSANPUIndexerMixin:
                 f"length: {indexer_cache_loc.shape[0]} != {positions.shape[0]}"
             )
         use_quant_indexer = pool.index_k_scale_buffer is not None
+        quant_mode = (
+            getattr(pool, "indexer_quant_mode", QUANT_MODE_MXFP8)
+            if use_quant_indexer
+            else None
+        )
         if use_quant_indexer and (self.num_init_tokens or self.num_local_tokens):
             raise NotImplementedError(
                 "NPU LSA does not support quantized indexer KV. "
@@ -1090,7 +1095,6 @@ class DSANPUIndexerMixin:
         if k_fused and use_quant_indexer:
             pool.set_index_k_scale_buffer(layer_id, indexer_cache_loc, k_scale)
         elif use_quant_indexer:
-            quant_mode = getattr(pool, "indexer_quant_mode", QUANT_MODE_MXFP8)
             k, k_scale = _quantize_npu_indexer_activation(
                 k,
                 pool.indexer_hadamard_128,
@@ -1326,7 +1330,6 @@ class DSANPUIndexerMixin:
 
             if use_quant_indexer:
                 if query_scale is None:
-                    quant_mode = getattr(pool, "indexer_quant_mode", QUANT_MODE_MXFP8)
                     query, query_scale = _quantize_npu_indexer_activation(
                         query,
                         pool.indexer_hadamard_128,
