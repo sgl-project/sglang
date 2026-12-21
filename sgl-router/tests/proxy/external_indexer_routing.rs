@@ -243,13 +243,17 @@ fn build_indexer_app(
     let registry = Arc::new(WorkerRegistry::default());
     for url in workers {
         registry
-            .add(WorkerSpec {
-                id: WorkerId((*url).to_string()),
-                url: (*url).to_string(),
-                mode: WorkerMode::Plain,
-                model_ids: vec![ModelId(MODEL.into())],
-                ..Default::default()
-            })
+            .add_with_cb(
+                WorkerSpec {
+                    id: WorkerId((*url).to_string()),
+                    url: (*url).to_string(),
+                    mode: WorkerMode::Plain,
+                    model_ids: vec![ModelId(MODEL.into())],
+                    ..Default::default()
+                },
+                None,
+                crate::common::chat_worker_profile(),
+            )
             .unwrap();
     }
     let oracle = BlockSizeOracle::new();
@@ -696,13 +700,17 @@ async fn external_indexer_routes_to_the_cached_worker() {
     let registry = Arc::new(WorkerRegistry::default());
     for url in [&cached.url, &uncached.url] {
         registry
-            .add(WorkerSpec {
-                id: WorkerId(url.clone()),
-                url: url.clone(),
-                mode: WorkerMode::Plain,
-                model_ids: vec![ModelId(MODEL.into())],
-                ..Default::default()
-            })
+            .add_with_cb(
+                WorkerSpec {
+                    id: WorkerId(url.clone()),
+                    url: url.clone(),
+                    mode: WorkerMode::Plain,
+                    model_ids: vec![ModelId(MODEL.into())],
+                    ..Default::default()
+                },
+                None,
+                crate::common::chat_worker_profile(),
+            )
             .unwrap();
     }
     let oracle = BlockSizeOracle::new();

@@ -89,7 +89,7 @@ fn context(
         let profile = EngineProfile {
             protocol: WireProtocol::default(),
             dp_ranks,
-            openai: None,
+            openai: crate::common::chat_worker_profile().openai,
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,

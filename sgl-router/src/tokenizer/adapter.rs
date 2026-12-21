@@ -424,10 +424,92 @@ fn download_tokenizer(repo_id: &str) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// Pure asset-selection and offline-probe logic backing [`ModelFiles::processor_source`].
+fn resolve_processor_source_with<F>(
+    local_dir: Option<&Path>,
+    repo_files: Option<&std::collections::HashSet<String>>,
+    mut download: F,
+) -> Result<Option<String>>
+where
+    F: FnMut(&str) -> Result<std::path::PathBuf>,
+{
+    if let Some(dir) = local_dir {
+        return Ok(Some(dir.to_string_lossy().into_owned()));
+    }
+    let mut snapshot_dir: Option<String> = None;
+    let mut record_dir = |path: &Path| {
+        if snapshot_dir.is_none() {
+            snapshot_dir = path.parent().map(|dir| dir.to_string_lossy().into_owned());
+        }
+    };
+    if let Some(names) = repo_files {
+        for name in [
+            "tokenizer_config.json",
+            "config.json",
+            "chat_template.json",
+            "tokenizer.json",
+            "tiktoken.model",
+        ] {
+            if names.contains(name) {
+                let path = download(name)?;
+                record_dir(&path);
+            }
+        }
+        for name in names.iter().filter(|s| {
+            s.ends_with(".jinja")
+                && (!s.contains('/') || s.starts_with("additional_chat_templates/"))
+        }) {
+            let path = download(name)?;
+            record_dir(&path);
+        }
+    } else {
+        // Without a repo listing (e.g. offline warm cache), probe each asset
+        // once: tolerate absent optional files (404) and offline transport
+        // failures, but propagate HTTP auth/server errors and I/O failures.
+        for name in [
+            "tokenizer_config.json",
+            "config.json",
+            "chat_template.json",
+            "chat_template.jinja",
+            "tokenizer.json",
+            "tiktoken.model",
+        ] {
+            match download(name) {
+                Ok(path) => record_dir(&path),
+                Err(error) if is_optional_hub_miss(&error) => {
+                    tracing::warn!(
+                        file = %name,
+                        error = %format!("{error:#}"),
+                        "optional HuggingFace asset unavailable while probing without repo listing"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(snapshot_dir)
+}
+
 /// FIPS builds never contact HuggingFace Hub: hf-hub's HTTP client (ureq)
 /// hardcodes ring for TLS, which is not a FIPS-validated module.
 const FIPS_NO_HUB: &str = "FIPS builds do not download from HuggingFace Hub (its TLS client \
                            is not FIPS-validated); pass --tokenizer-path with a local tokenizer file";
+
+fn is_optional_hub_miss(error: &anyhow::Error) -> bool {
+    let Some(api_error) = error.downcast_ref::<hf_hub::api::sync::ApiError>() else {
+        return false;
+    };
+    match api_error {
+        hf_hub::api::sync::ApiError::RequestError(inner) => {
+            let msg = inner.to_string();
+            // Treat HTTP 404 (absent optional file) and offline transport
+            // failures (no HTTP status code, e.g. warm cache offline) as
+            // optional misses; propagate auth/rate-limit/server errors.
+            !msg.contains(": status code ") || msg.contains(": status code 404")
+        }
+        _ => false,
+    }
+}
 
 /// Download `file` from a HuggingFace repo id and return the cached local path.
 fn download_repo_file(repo_id: &str, file: &str) -> Result<std::path::PathBuf> {
@@ -522,6 +604,20 @@ impl ModelFiles {
             }
         };
         path.is_file().then_some(path)
+    }
+
+    /// Materialize the template assets before the shared, offline selector reads
+    /// the same snapshot as the tokenizer. Local tokenizers already have them.
+    pub(super) fn tokenizer_source(&self) -> &str {
+        &self.source
+    }
+
+    pub(super) fn processor_source(&self) -> Result<Option<String>> {
+        resolve_processor_source_with(
+            self.local_dir.as_deref(),
+            self.repo_files.as_ref(),
+            |name| download_repo_file(&self.source, name),
+        )
     }
 
     /// Fail if the model may ship `file` but it cannot be downloaded,
@@ -888,5 +984,216 @@ mod cache_tests {
         let mut cat = added("cat");
         cat["single_word"] = json!(true);
         check(vec![cat], None, "catfish", false);
+    }
+
+    fn mock_hub_status_error(status: u16, reason: &str) -> anyhow::Error {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reason = reason.to_owned();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let api = hf_hub::api::sync::ApiBuilder::new()
+            .with_endpoint(format!("http://{addr}"))
+            .with_cache_dir(cache.path().to_path_buf())
+            .with_progress(false)
+            .build()
+            .unwrap();
+        let err = api
+            .model("org/repo".into())
+            .get("chat_template.jinja")
+            .with_context(|| "download chat_template.jinja for HuggingFace repo \"org/repo\"")
+            .unwrap_err();
+        server.join().unwrap();
+        err
+    }
+
+    fn mock_hub_transport_error() -> anyhow::Error {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let cache = tempfile::tempdir().unwrap();
+        let api = hf_hub::api::sync::ApiBuilder::new()
+            .with_endpoint(format!("http://{addr}"))
+            .with_cache_dir(cache.path().to_path_buf())
+            .with_progress(false)
+            .build()
+            .unwrap();
+        api.model("org/repo".into())
+            .get("chat_template.jinja")
+            .with_context(|| "download chat_template.jinja for HuggingFace repo \"org/repo\"")
+            .unwrap_err()
+    }
+
+    fn ensure_no_proxy_env(test_name: &str) -> bool {
+        // `ureq 2.x` (`hf-hub`'s HTTP client) honors `HTTP_PROXY`/`ALL_PROXY` without
+        // checking `NO_PROXY`, so loopback mock-Hub requests would route through a proxy
+        // when one is set in the environment. Re-run this single test cleanly without
+        // proxy variables instead of mutating process env across parallel test threads.
+        const PROXY_VARS: [&str; 6] = [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ];
+        if !PROXY_VARS.iter().any(|k| std::env::var_os(k).is_some()) {
+            return false;
+        }
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test_name, "--nocapture"]);
+        for var in PROXY_VARS {
+            cmd.env_remove(var);
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "no-proxy child test {test_name} failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "no-proxy child test {test_name} did not run:\n{stdout}"
+        );
+        true
+    }
+
+    #[test]
+    fn is_optional_hub_miss_classifies_real_hub_and_non_hub_errors() {
+        if ensure_no_proxy_env(
+            "tokenizer::adapter::cache_tests::is_optional_hub_miss_classifies_real_hub_and_non_hub_errors",
+        ) {
+            return;
+        }
+        assert!(is_optional_hub_miss(&mock_hub_status_error(
+            404,
+            "Not Found"
+        )));
+        assert!(is_optional_hub_miss(&mock_hub_transport_error()));
+
+        for (code, reason) in [
+            (401, "Unauthorized"),
+            (403, "Forbidden"),
+            (429, "Too Many Requests"),
+            (500, "Internal Server Error"),
+        ] {
+            let err = mock_hub_status_error(code, reason);
+            assert!(
+                !is_optional_hub_miss(&err),
+                "HTTP {code} must propagate rather than be treated as optional miss: {err:#}"
+            );
+        }
+
+        let io_err = anyhow::Error::new(hf_hub::api::sync::ApiError::IoError(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        )))
+        .context("download config.json");
+        assert!(!is_optional_hub_miss(&io_err));
+        assert!(!is_optional_hub_miss(&anyhow::anyhow!("plain error")));
+    }
+
+    #[test]
+    fn resolve_processor_source_with_filters_repo_files_and_probes_offline() {
+        use std::collections::HashSet;
+
+        if ensure_no_proxy_env(
+            "tokenizer::adapter::cache_tests::resolve_processor_source_with_filters_repo_files_and_probes_offline",
+        ) {
+            return;
+        }
+
+        // Local directory short-circuits without calling download.
+        let mut called = 0;
+        let local = resolve_processor_source_with(Some(Path::new("/tmp/model")), None, |_| {
+            called += 1;
+            unreachable!("local_dir should not invoke download")
+        })
+        .unwrap();
+        assert_eq!(local.as_deref(), Some("/tmp/model"));
+        assert_eq!(called, 0);
+
+        // With repo listing (`Some`), downloads only known assets + root/additional `.jinja`,
+        // skipping unrelated files and nested non-additional `.jinja`.
+        let repo_files: HashSet<String> = [
+            "tokenizer_config.json",
+            "config.json",
+            "custom.jinja",
+            "additional_chat_templates/tool_use.jinja",
+            "sub/ignored.jinja",
+            "model.safetensors",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut downloaded = Vec::new();
+        let dir = resolve_processor_source_with(None, Some(&repo_files), |name| {
+            downloaded.push(name.to_owned());
+            Ok(Path::new("/cache/snap").join(name))
+        })
+        .unwrap();
+        assert_eq!(dir.as_deref(), Some("/cache/snap"));
+        assert!(downloaded.contains(&"tokenizer_config.json".to_owned()));
+        assert!(downloaded.contains(&"config.json".to_owned()));
+        assert!(downloaded.contains(&"custom.jinja".to_owned()));
+        assert!(downloaded.contains(&"additional_chat_templates/tool_use.jinja".to_owned()));
+        assert!(!downloaded.contains(&"sub/ignored.jinja".to_owned()));
+        assert!(!downloaded.contains(&"model.safetensors".to_owned()));
+        assert!(!downloaded.contains(&"tiktoken.model".to_owned()));
+
+        // Listing-guided download error propagates directly (even 404, since file was listed).
+        let err = resolve_processor_source_with(None, Some(&repo_files), |_| {
+            Err(mock_hub_status_error(404, "Not Found"))
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+
+        // Without repo listing (`None`), optional 404/transport misses are skipped while hits
+        // populate `snapshot_dir`, and all-miss returns `Ok(None)`.
+        let mut probed = Vec::new();
+        let hit = resolve_processor_source_with(None, None, |name| {
+            probed.push(name.to_owned());
+            match name {
+                "tokenizer_config.json" => Err(mock_hub_status_error(404, "Not Found")),
+                "config.json" => Ok(Path::new("/cache/offline").join(name)),
+                _ => Err(mock_hub_transport_error()),
+            }
+        })
+        .unwrap();
+        assert_eq!(hit.as_deref(), Some("/cache/offline"));
+        assert_eq!(probed.len(), 6);
+
+        let none = resolve_processor_source_with(None, None, |_| {
+            Err(mock_hub_status_error(404, "Not Found"))
+        })
+        .unwrap();
+        assert_eq!(none, None);
+
+        // Non-miss errors (HTTP 403 / IoError) during blind probing abort and propagate.
+        let err = resolve_processor_source_with(None, None, |name| {
+            if name == "config.json" {
+                Err(mock_hub_status_error(403, "Forbidden"))
+            } else {
+                Err(mock_hub_status_error(404, "Not Found"))
+            }
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("403"), "{err:#}");
     }
 }

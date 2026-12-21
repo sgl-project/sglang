@@ -236,7 +236,13 @@ impl ApiError {
     fn class(&self) -> ErrorClass {
         match self {
             ApiError::BadRequest(_) => ErrorClass::BadRequest,
-            ApiError::OpenAiLowering("engine_settings_unknown") => ErrorClass::NoTarget,
+            ApiError::OpenAiLowering(
+                "engine_settings_unknown"
+                | "engine_settings_differ"
+                | "worker_chat_encoder_differs"
+                | "worker_chat_template_override"
+                | "default_chat_template_kwargs_differ",
+            ) => ErrorClass::NoTarget,
             ApiError::OpenAiLowering("generate_serialization") => ErrorClass::Internal,
             ApiError::OpenAiLowering(_) => ErrorClass::BadRequest,
             ApiError::SamplingContract { .. } => ErrorClass::BadRequest,
@@ -996,6 +1002,27 @@ mod tests {
                 },
                 StatusCode::NOT_IMPLEMENTED,
                 "unsupported_endpoint",
+                None,
+            ),
+            (
+                "worker chat encoder differs",
+                ApiError::OpenAiLowering("worker_chat_encoder_differs"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "openai_lowering_failed",
+                None,
+            ),
+            (
+                "worker chat template override",
+                ApiError::OpenAiLowering("worker_chat_template_override"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "openai_lowering_failed",
+                None,
+            ),
+            (
+                "default chat template kwargs differ",
+                ApiError::OpenAiLowering("default_chat_template_kwargs_differ"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "openai_lowering_failed",
                 None,
             ),
             (

@@ -289,7 +289,10 @@ fn prepare_now<'a>(
             };
             let workers = ctx.registry.workers_for(&model);
             ctx.preprocessor.openai(
-                model_openai_settings(&workers, &model).as_deref(),
+                model_openai_settings(&workers, &model)
+                    .as_ref()
+                    .map(|s| s.as_deref())
+                    .map_err(|_| ()),
                 Worker::all_support_mistral_common_thinking(&workers),
                 path,
                 model,
@@ -828,16 +831,21 @@ fn parse_optional_positive_f64_header(
     Ok(Some(parsed))
 }
 
-/// The OpenAI settings every worker of `model` reports; `None` if any is unread or they differ.
-fn model_openai_settings(workers: &[Arc<Worker>], model: &ModelId) -> Option<Arc<OpenAiSettings>> {
-    let first = Arc::clone(workers.first()?.openai_settings()?);
-    let agree = workers.iter().all(|w| w.openai_settings() == Some(&first));
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !agree && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(model = %model.0, "workers report different OpenAI server args; \
-            serving OpenAI requests through the engines' own routes");
+/// OpenAI settings shared by every worker of `model`: `Ok(Some(settings))` when all
+/// agree, `Ok(None)` when none report them, and `Err(())` when workers disagree.
+fn model_openai_settings(
+    workers: &[Arc<Worker>],
+    model: &ModelId,
+) -> Result<Option<Arc<OpenAiSettings>>, ()> {
+    let first = workers.first().and_then(|w| w.openai_settings());
+    if workers.iter().all(|w| w.openai_settings() == first) {
+        return Ok(first.cloned());
     }
-    agree.then_some(first)
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(model = %model.0, "workers report different OpenAI server args; serving OpenAI requests through the engines' own routes");
+    }
+    Err(())
 }
 
 #[cfg(test)]
@@ -983,6 +991,21 @@ mod tests {
             Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
             Arc::clone(&ctx.metrics),
         );
+        ctx.registry
+            .add_with_cb(
+                crate::discovery::WorkerSpec {
+                    id: WorkerId("slow".into()),
+                    url: "http://127.0.0.1:1".into(),
+                    model_ids: vec![ModelId("stub-model".into())],
+                    ..Default::default()
+                },
+                None,
+                crate::workers::EngineProfile {
+                    openai: Some(Arc::default()),
+                    ..crate::workers::WireProtocol::default().into()
+                },
+            )
+            .unwrap();
         ctx.policies.insert(
             ModelId("stub-model".into()),
             Arc::new(crate::policies::round_robin::RoundRobinPolicy::new()),

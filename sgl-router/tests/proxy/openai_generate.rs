@@ -13,7 +13,7 @@ use sgl_router::state::kv_events::HashTree;
 use std::time::Duration;
 use tower::ServiceExt;
 
-use crate::common::cache_aware_fixture::{openai_router, radix_router, radix_router_with, MODEL};
+use crate::common::cache_aware_fixture::{openai_router, radix_router_with, MODEL};
 use crate::common::mock_worker::MockWorker;
 use crate::common::streaming::{collect_body, parse_sse_data};
 
@@ -123,7 +123,12 @@ async fn a_finished_stream_sends_no_abort() {
 async fn completions_go_to_the_engine_route_when_unsupported() {
     let engine = MockWorker::start(vec![]).await;
     // Without OpenAI settings from `/server_info`, the router cannot match SGLang.
-    let app = radix_router(&[(&engine, WorkerMode::Plain)], HashTree::new());
+    let app = radix_router_with(
+        &[(&engine, WorkerMode::Plain)],
+        HashTree::new(),
+        None,
+        false,
+    );
     let request = json!({"model": MODEL, "prompt": "hi"});
     assert_eq!(complete(&app, request.clone()).await.0, StatusCode::OK);
     let mut sent = engine.captured_json().await;
@@ -153,6 +158,252 @@ async fn strict_lowering_returns_before_dispatch_and_still_serves_supported_requ
 
     assert_eq!(complete(&ready, request).await.0, StatusCode::OK);
     assert!(engine.captured_json().await["sampling_params"].is_object());
+}
+
+#[tokio::test]
+async fn strict_lowering_returns_service_unavailable_on_mixed_worker_settings() {
+    use sgl_router::discovery::{ModelId, WorkerId, WorkerSpec};
+    use sgl_router::policies::factory::build_registry;
+    use sgl_router::proxy::Proxy;
+    use sgl_router::server::app::build_router;
+    use sgl_router::server::app_context::AppContext;
+    use sgl_router::state::kv_events::BlockSizeOracle;
+    use sgl_router::tokenizer::TokenizerRegistry;
+    use sgl_router::workers::{EngineProfile, WireProtocol, WorkerRegistry};
+    use sglang_processor::openai::OpenAiSettings;
+    use std::sync::Arc;
+
+    let (w1, w2) = (
+        MockWorker::start(vec![]).await,
+        MockWorker::start(vec![]).await,
+    );
+    let mut cfg = crate::common::cache_aware_fixture::config();
+    cfg.server.strict_openai_lowering = true;
+    let registry = WorkerRegistry::default();
+    let add = |id: &str, url: String, openai: Option<Arc<OpenAiSettings>>| {
+        registry
+            .add_with_cb(
+                WorkerSpec {
+                    id: WorkerId(id.into()),
+                    url,
+                    mode: WorkerMode::Plain,
+                    model_ids: vec![ModelId(MODEL.into())],
+                    ..Default::default()
+                },
+                None,
+                EngineProfile {
+                    openai,
+                    ..WireProtocol::default().into()
+                },
+            )
+            .unwrap();
+    };
+    add("w1", w1.url.clone(), Some(Arc::default()));
+    // Second worker has not been introspected yet (or disagrees on OpenAI settings).
+    add("w2", w2.url.clone(), None);
+
+    let (tree, oracle) = (Arc::new(HashTree::new()), BlockSizeOracle::new());
+    oracle.try_set(1).unwrap();
+    let policies = build_registry(&cfg, tree, oracle).unwrap();
+    let ctx = AppContext::new(
+        cfg.clone(),
+        Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap()),
+        Arc::new(Proxy::new(Duration::from_secs(5)).unwrap()),
+        Arc::new(registry),
+        Arc::new(policies),
+    );
+    let app = build_router(Arc::new(ctx));
+
+    for (uri, body) in [
+        ("/v1/completions", json!({"model": MODEL, "prompt": "hi"})),
+        (
+            "/v1/chat/completions",
+            json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    ] {
+        let (status, resp) = post(&app, uri, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        let error: Value = serde_json::from_slice(&resp).unwrap();
+        assert_eq!(error["error"]["code"], "openai_lowering_failed", "{uri}");
+    }
+    assert!(w1.captured.lock().unwrap().last_body.is_none());
+    assert!(w2.captured.lock().unwrap().last_body.is_none());
+}
+
+#[tokio::test]
+async fn strict_lowering_returns_service_unavailable_for_incompatible_chat_forwarding_scopes() {
+    use sgl_router::discovery::{ModelId, WorkerId, WorkerSpec};
+    use sgl_router::policies::factory::build_registry;
+    use sgl_router::proxy::Proxy;
+    use sgl_router::server::app::build_router;
+    use sgl_router::server::app_context::AppContext;
+    use sgl_router::state::kv_events::BlockSizeOracle;
+    use sgl_router::tokenizer::TokenizerRegistry;
+    use sgl_router::workers::{EngineProfile, WireProtocol, WorkerRegistry};
+    use sglang_processor::openai::OpenAiSettings;
+    use std::sync::Arc;
+
+    struct ScopeCase {
+        label: &'static str,
+        router_defaults: serde_json::Map<String, Value>,
+        worker_settings: OpenAiSettings,
+        expected_outcome: Option<&'static str>,
+    }
+
+    let thinking_false: serde_json::Map<String, Value> =
+        serde_json::from_value(json!({"thinking": false})).unwrap();
+    let thinking_true: serde_json::Map<String, Value> =
+        serde_json::from_value(json!({"thinking": true})).unwrap();
+    let empty_map = serde_json::Map::new();
+
+    let cases = [
+        ScopeCase {
+            label: "encoder_differs_tool_parser",
+            router_defaults: empty_map.clone(),
+            worker_settings: OpenAiSettings {
+                tool_call_parser: Some("deepseekv4".into()),
+                ..Default::default()
+            },
+            expected_outcome: Some("worker_chat_encoder_differs"),
+        },
+        ScopeCase {
+            label: "template_override_chat_template",
+            router_defaults: empty_map.clone(),
+            worker_settings: OpenAiSettings {
+                chat_template: Some("llama-2".into()),
+                ..Default::default()
+            },
+            expected_outcome: Some("worker_chat_template_override"),
+        },
+        ScopeCase {
+            label: "template_override_hf_name",
+            router_defaults: empty_map.clone(),
+            worker_settings: OpenAiSettings {
+                hf_chat_template_name: Some("tool_use".into()),
+                ..Default::default()
+            },
+            expected_outcome: Some("worker_chat_template_override"),
+        },
+        ScopeCase {
+            label: "defaults_differ_router_empty_worker_nonempty",
+            router_defaults: empty_map.clone(),
+            worker_settings: OpenAiSettings {
+                default_chat_template_kwargs: Some(thinking_false.clone()),
+                ..Default::default()
+            },
+            expected_outcome: Some("default_chat_template_kwargs_differ"),
+        },
+        ScopeCase {
+            label: "defaults_differ_router_nonempty_worker_none",
+            router_defaults: thinking_false.clone(),
+            worker_settings: OpenAiSettings {
+                default_chat_template_kwargs: None,
+                ..Default::default()
+            },
+            expected_outcome: Some("default_chat_template_kwargs_differ"),
+        },
+        ScopeCase {
+            label: "defaults_differ_router_nonempty_worker_mismatch",
+            router_defaults: thinking_false.clone(),
+            worker_settings: OpenAiSettings {
+                default_chat_template_kwargs: Some(thinking_true),
+                ..Default::default()
+            },
+            expected_outcome: Some("default_chat_template_kwargs_differ"),
+        },
+        ScopeCase {
+            label: "defaults_match_router_empty_worker_empty_map",
+            router_defaults: empty_map,
+            worker_settings: OpenAiSettings {
+                default_chat_template_kwargs: Some(serde_json::Map::new()),
+                ..Default::default()
+            },
+            expected_outcome: None,
+        },
+    ];
+
+    for case in cases {
+        let engine = MockWorker::start(vec![]).await;
+        let mut cfg = crate::common::cache_aware_fixture::config();
+        cfg.server.strict_openai_lowering = true;
+        cfg.model.default_chat_template_kwargs = case.router_defaults.into_iter().collect();
+        let registry = WorkerRegistry::default();
+        registry
+            .add_with_cb(
+                WorkerSpec {
+                    id: WorkerId("w1".into()),
+                    url: engine.url.clone(),
+                    mode: WorkerMode::Plain,
+                    model_ids: vec![ModelId(MODEL.into())],
+                    ..Default::default()
+                },
+                None,
+                EngineProfile {
+                    openai: Some(Arc::new(case.worker_settings)),
+                    ..WireProtocol::default().into()
+                },
+            )
+            .unwrap();
+        let (tree, oracle) = (Arc::new(HashTree::new()), BlockSizeOracle::new());
+        oracle.try_set(1).unwrap();
+        let policies = build_registry(&cfg, tree, oracle).unwrap();
+        let ctx = Arc::new(AppContext::new(
+            cfg.clone(),
+            Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap()),
+            Arc::new(Proxy::new(Duration::from_secs(5)).unwrap()),
+            Arc::new(registry),
+            Arc::new(policies),
+        ));
+        let app = build_router(ctx.clone());
+
+        let chat_req = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
+        let (status, resp) = post(&app, "/v1/chat/completions", chat_req).await;
+        if let Some(expected_outcome) = case.expected_outcome {
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{}: {}",
+                case.label,
+                String::from_utf8_lossy(&resp)
+            );
+            let error: Value = serde_json::from_slice(&resp).unwrap();
+            assert_eq!(
+                error["error"]["code"], "openai_lowering_failed",
+                "{}",
+                case.label
+            );
+            let metrics = ctx.metrics.render();
+            assert!(
+                metrics.contains(&format!("outcome=\"{expected_outcome}\"")),
+                "{}: expected outcome={expected_outcome:?} in:\n{metrics}",
+                case.label
+            );
+            assert!(
+                engine.captured.lock().unwrap().last_body.is_none(),
+                "{}: failed strict chat lowering must not contact worker",
+                case.label
+            );
+
+            // `/v1/completions` does not depend on chat forwarding scope and still succeeds 200.
+            let (comp_status, _) = complete(&app, json!({"model": MODEL, "prompt": "hi"})).await;
+            assert_eq!(
+                comp_status,
+                StatusCode::OK,
+                "{}: /v1/completions",
+                case.label
+            );
+            assert!(engine.captured_json().await["sampling_params"].is_object());
+        } else {
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}: {}",
+                case.label,
+                String::from_utf8_lossy(&resp)
+            );
+            assert!(engine.captured_json().await["input_ids"].is_array());
+        }
+    }
 }
 
 #[tokio::test]

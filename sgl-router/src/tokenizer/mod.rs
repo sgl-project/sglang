@@ -50,19 +50,19 @@ impl ChatFormatterEntry {
         }
     }
 
-    /// Log a per-request fallback to raw prompt-text hashing. "Enabled but
-    /// failing every request" must be distinguishable from "healthy" at the
-    /// default (info) log level — otherwise cache-aware overlap silently
+    /// Log a per-request render/tokenize failure where routing tokens are omitted.
+    /// "Enabled but failing every request" must be distinguishable from "healthy"
+    /// at the default (info) log level — otherwise cache-aware overlap silently
     /// degrades to 0 with no signal — so the first failure for a model logs at
     /// warn; subsequent ones at debug to avoid a per-request log flood.
     fn log_fallback(&self, model_id: &str, cause: &str) {
         if !self.fallback_warned.swap(true, Ordering::Relaxed) {
             tracing::warn!(model = %model_id, %cause,
-                "chat-formatter failed; falling back to raw prompt-text hashing \
+                "chat-formatter failed; omitting routing tokens and forwarding messages unchanged \
                  (cache-aware overlap degrades for this model; further failures log at debug)");
         } else {
             tracing::debug!(model = %model_id, %cause,
-                "chat-formatter failed; falling back to raw prompt-text hashing");
+                "chat-formatter failed; omitting routing tokens and forwarding messages unchanged");
         }
     }
 }
@@ -71,7 +71,7 @@ impl ChatFormatterEntry {
 pub struct TokenizerRegistry {
     inner: DashMap<String, Arc<Tokenizer>>,
     /// Per-model chat formatter, present only when the model's prompt format is
-    /// known; models without one fall back to raw prompt-text tokenization.
+    /// known. Without a formatter a chat has no exact routing tokens.
     formatters: DashMap<String, Arc<ChatFormatterEntry>>,
     /// Resolved encode backend and L1 cache counters of the served model's tokenizer.
     stats: Arc<stats::TokenizerStats>,
@@ -269,19 +269,17 @@ impl TokenizerRegistry {
                             default_enabled,
                         });
                 // Kimi-K3's encoding spec, or DeepSeek's with the checkpoint its output is parsed with.
-                if let Some(processor) = formatter.processor() {
-                    let model = ChatModel::for_formatter(processor);
-                    me.chat_model.chat_encoding_spec = model.chat_encoding_spec;
-                    me.chat_model.deepseek = model.deepseek;
-                }
+                let model = ChatModel::for_formatter(formatter.processor());
+                me.chat_model.chat_encoding_spec = model.chat_encoding_spec;
+                me.chat_model.deepseek = model.deepseek;
                 me.formatters
                     .insert(m.id.clone(), Arc::new(ChatFormatterEntry::new(formatter)));
-                tracing::info!(model = %m.id, "dynamo-render chat rendering enabled");
+                tracing::info!(model = %m.id, "sglang-processor chat rendering enabled");
             }
             Ok(None) => tracing::info!(model = %m.id,
-                "no supported chat formatter; chat traffic routes via raw prompt text"),
+                "no supported chat formatter; chat traffic routes without local prompt tokens"),
             Err(e) => tracing::warn!(model = %m.id, error = %format!("{e:#}"),
-                "failed to load chat formatter; chat traffic routes via raw prompt text"),
+                "failed to load chat formatter; chat traffic routes without local prompt tokens"),
         }
         if m.disable_input_ids_forwarding {
             tracing::info!(model = %m.id,
@@ -297,10 +295,8 @@ impl TokenizerRegistry {
                     "UNVERIFIED input_ids forwarding: router rendering is verified against SGLang only \
                      for DeepSeek-V4, V4.1, GLM-5.3, Kimi-K3, MiniMax-M3, Qwen3.8 and StepFun, so this \
                      model forwards only guarded shapes (plain text chat). Requires the workers' \
-                     model files and --default-chat-template-kwargs; \
-                     worker parser overrides, content-format detection, and conversation-template stop \
-                     strings are not replicated. Pass --disable-input-ids-forwarding unless you have \
-                     verified parity for this model"),
+                     model files and --default-chat-template-kwargs. Pass \
+                     --disable-input-ids-forwarding unless you have verified parity for this model"),
                 ForwardingScope::Never => {}
             }
         }
@@ -372,12 +368,25 @@ impl TokenizerRegistry {
     pub fn forwarding_scope(&self, model_id: &str) -> ForwardingScope {
         self.formatters
             .get(model_id)
-            .map_or(ForwardingScope::Never, |e| e.formatter.forwarding_scope())
+            .map_or(ForwardingScope::Never, |entry| {
+                entry.formatter.forwarding_scope()
+            })
     }
 
-    /// Render with dynamo-render and tokenize; return `None` when unavailable or unsuccessful.
+    pub(crate) fn compatible(
+        &self,
+        model_id: &str,
+        settings: &sglang_processor::openai::OpenAiSettings,
+    ) -> bool {
+        self.formatters
+            .get(model_id)
+            .is_some_and(|entry| entry.formatter.compatible(settings))
+    }
+
+    /// Render with the shared chat formatter and tokenize; return `None` when unavailable or unsuccessful.
     pub fn encode_chat(&self, model_id: &str, request: &serde_json::Value) -> Option<Vec<u32>> {
-        self.encode_chat_for_worker(model_id, request, false, false)
+        self.chat_tokens(model_id, request, false, false)
+            .map(|tokens| tokens.ids)
     }
 
     /// [`Self::encode_chat`] for routing: a chat with images carries its images'
@@ -387,7 +396,8 @@ impl TokenizerRegistry {
         model_id: &str,
         request: &serde_json::Value,
     ) -> Option<Vec<u32>> {
-        self.encode_chat_for_worker(model_id, request, true, false)
+        self.chat_tokens(model_id, request, true, false)
+            .map(|tokens| tokens.ids)
     }
 
     pub(crate) fn encode_chat_for_worker(
@@ -397,17 +407,30 @@ impl TokenizerRegistry {
         routing: bool,
         mistral_common: bool,
     ) -> Option<Vec<u32>> {
+        self.chat_tokens(model_id, request, routing, mistral_common)
+            .map(|tokens| tokens.ids)
+    }
+
+    pub(crate) fn chat_tokens(
+        &self,
+        model_id: &str,
+        request: &serde_json::Value,
+        routing: bool,
+        mistral_common: bool,
+    ) -> Option<prompt::RequestTokens> {
         crate::off_worker::run(|| {
             // Clone the Arc and drop the DashMap guard before the CPU-bound
             // render+encode (mirrors `get`), so no shard read-lock is held across it.
             let entry = Arc::clone(&*self.formatters.get(model_id)?);
             let tokenizer = self.get(model_id)?;
-            let ids =
-                entry
-                    .formatter
-                    .encode_for_worker(&tokenizer, request, routing, mistral_common);
-            match ids {
-                Ok(ids) if !ids.is_empty() => Some(ids),
+            match entry
+                .formatter
+                .encode_for_worker(&tokenizer, request, routing, mistral_common)
+            {
+                Ok(ids) if !ids.is_empty() => Some(prompt::RequestTokens {
+                    ids,
+                    rendered_from_chat: true,
+                }),
                 Ok(_) => {
                     entry.log_fallback(model_id, "rendered prompt tokenized to zero tokens");
                     None
@@ -634,6 +657,55 @@ mod tests {
     }
 
     #[test]
+    fn request_tokens_for_chat_omits_tokens_without_formatter_or_on_render_error() {
+        use crate::discovery::ModelId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tokenizer.json");
+        std::fs::write(
+            &tok,
+            include_str!("../../tests/fixtures/tiny_tokenizer.json"),
+        )
+        .unwrap();
+        let mut c = cfg();
+        c.model.id = "plain".into();
+        c.model.tokenizer_path = Some(tok.to_str().unwrap().into());
+        let no_fmt_registry = TokenizerRegistry::load_from_config(&c).unwrap();
+        assert!(!no_fmt_registry.has_chat_formatter("plain"));
+        let model = ModelId("plain".into());
+        let chat = serde_json::json!({"messages": [{"role": "user", "content": "hello"}]});
+        // Without a formatter, chat requests return `None` (never raw-text fallback),
+        // while non-chat prompts still tokenize normally.
+        assert!(prompt::request_tokens_for(&no_fmt_registry, &model, &chat).is_none());
+        let completion = prompt::request_tokens_for(
+            &no_fmt_registry,
+            &model,
+            &serde_json::json!({"prompt": "hello"}),
+        )
+        .expect("non-chat prompt still tokenizes without chat formatter");
+        assert!(!completion.ids.is_empty());
+        assert!(!completion.rendered_from_chat);
+
+        // With a formatter installed, failing chat render returns `None` rather than raw-text fallback.
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}"}"#,
+        )
+        .unwrap();
+        let with_fmt_registry = TokenizerRegistry::load_from_config(&c).unwrap();
+        assert!(with_fmt_registry.has_chat_formatter("plain"));
+        let ok = prompt::request_tokens_for(&with_fmt_registry, &model, &chat)
+            .expect("valid chat request produces rendered tokens");
+        assert!(ok.rendered_from_chat);
+        assert!(!ok.ids.is_empty());
+        let bad_chat = serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "tool_choice": "required",
+        });
+        assert!(prompt::request_tokens_for(&with_fmt_registry, &model, &bad_chat).is_none());
+    }
+
+    #[test]
     fn model_files_json_reads_sibling() {
         let dir = tempfile::tempdir().unwrap();
         let tok = dir.path().join("tokenizer.json");
@@ -650,17 +722,42 @@ mod tests {
         assert_eq!(cfg["chat_template"], "X");
     }
 
+    fn tiny_deepseek_tokenizer(extra: &[(u32, &str)]) -> Vec<u8> {
+        let mut json: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/tiny_tokenizer.json")).unwrap();
+        let added = json["added_tokens"].as_array_mut().unwrap();
+        for &(id, content) in extra {
+            added.push(serde_json::json!({
+                "id": id, "content": content, "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            }));
+        }
+        for (offset, content) in [
+            "<｜begin▁of▁sentence｜>",
+            "<｜System｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<think>",
+            "</think>",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            added.push(serde_json::json!({
+                "id": 260 + offset as u32, "content": content, "special": true,
+                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+            }));
+        }
+        serde_json::to_vec(&json).unwrap()
+    }
+
     /// Families the engine encodes in code skip a shipped template.
     #[test]
     fn chat_formatter_load_preserves_native_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let tok = dir.path().join("tokenizer.json");
-        // DeepSeek-V4 loads the checkpoint tokenizer, so it must parse.
-        std::fs::write(
-            &tok,
-            include_str!("../../tests/fixtures/tiny_tokenizer.json"),
-        )
-        .unwrap();
+        // DeepSeek-V4 validates its required special tokens in the checkpoint tokenizer.
+        std::fs::write(&tok, tiny_deepseek_tokenizer(&[])).unwrap();
         std::fs::write(dir.path().join("chat_template.jinja"), "T").unwrap();
         let resolve = |model_type: &str| {
             let cfg = serde_json::json!({ "model_type": model_type }).to_string();
@@ -687,25 +784,18 @@ mod tests {
 
     /// SGLang's text-only path refuses images, but routing still needs a DeepSeek
     /// chat's tokens: an image chat renders with its placeholder instead of
-    /// falling back to raw prompt text.
+    /// omitting local routing tokens.
     #[test]
     fn deepseek_image_chat_encodes_for_routing() {
         let dir = tempfile::tempdir().unwrap();
         let tok = dir.path().join("tokenizer.json");
-        // The tiny tokenizer, declaring DeepSeek's image placeholder.
+        // The tiny tokenizer, declaring DeepSeek's image placeholder and recipe tokens.
         const PLACEHOLDER: u32 = 257;
-        let mut json: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string("tests/fixtures/tiny_tokenizer.json").unwrap(),
+        std::fs::write(
+            &tok,
+            tiny_deepseek_tokenizer(&[(PLACEHOLDER, MEDIA_TOKENS[0])]),
         )
         .unwrap();
-        json["added_tokens"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({
-                "id": PLACEHOLDER, "content": MEDIA_TOKENS[0], "special": true,
-                "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
-            }));
-        std::fs::write(&tok, serde_json::to_vec(&json).unwrap()).unwrap();
         std::fs::write(
             dir.path().join("config.json"),
             r#"{"model_type":"deepseek_v41"}"#,
@@ -910,8 +1000,8 @@ mod tests {
     }
 
     /// A template that fails to render (here, one that calls `raise_exception`)
-    /// makes `encode_chat` return `None`, so the policy falls back to the raw
-    /// prompt-text path rather than failing the request.
+    /// makes `encode_chat` return `None`, so chat routing falls back to uncached
+    /// routing without local prompt tokens rather than failing the request.
     #[test]
     fn encode_chat_none_on_render_failure() {
         let reg = TokenizerRegistry::default();
@@ -930,7 +1020,7 @@ mod tests {
         let request = serde_json::json!({"messages": [{"role":"user","content":"hi"}]});
         assert!(
             reg.encode_chat("tiny", &request).is_none(),
-            "a failing render must yield None so routing falls back to raw text"
+            "a failing render must yield None so routing skips local prompt tokens"
         );
     }
 
@@ -1027,5 +1117,38 @@ mod tests {
             registry.stats().l1_tokens().0 > cached,
             "the second turn must reuse the first turn's segments"
         );
+    }
+
+    /// Without a sibling `config.json`, `ChatFormatter::load` falls back to the
+    /// served display name to detect DeepSeek-V4 / V4.1 checkpoints while
+    /// ignoring non-V4 names.
+    #[test]
+    fn deepseek_display_name_fallback_without_config_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("tokenizer.json");
+        std::fs::copy(DEEPSEEK_V41_MINI, &tok_path).unwrap();
+        let tok_str = tok_path.to_str().unwrap();
+
+        for model_id in [
+            "DeepSeek-V4-Flash",
+            "deepseek-v4-tiny",
+            "DeepSeek-V4.1-Flash",
+        ] {
+            let formatter = ChatFormatter::load(model_id, tok_str)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{model_id} should detect DeepSeek-V4/V4.1 formatter"));
+            assert_eq!(
+                formatter.forwarding_scope(),
+                ForwardingScope::AllText,
+                "{model_id}"
+            );
+            assert!(formatter.processor().owns_tokenizer(), "{model_id}");
+        }
+        for model_id in ["DeepSeek-V3.2-Exp", "Qwen3-0.6B"] {
+            assert!(
+                ChatFormatter::load(model_id, tok_str).unwrap().is_none(),
+                "{model_id} without config.json or template must not match DeepSeek-V4"
+            );
+        }
     }
 }

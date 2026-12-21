@@ -40,7 +40,7 @@ fn config_for(_worker_url: &str) -> Config {
         model: ModelConfig {
             aliases: Vec::new(),
             id: "tiny".into(),
-            tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
+            tokenizer_path: Some("tests/fixtures/plain-text-chat/tokenizer.json".into()),
             disable_input_ids_forwarding: false,
             tokenizer: Default::default(),
             policy: PolicyKind::RoundRobin,

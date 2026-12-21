@@ -14,3 +14,17 @@ pub fn is_engine_shaped_rid(rid: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
+
+/// Workers share the checkpoint defaults and serve chat on their own OpenAI
+/// endpoint. Requesting output IDs is one deployment setting that requires it.
+pub fn chat_worker_profile() -> sgl_router::workers::EngineProfile {
+    sgl_router::workers::EngineProfile {
+        openai: Some(std::sync::Arc::new(
+            sglang_processor::openai::OpenAiSettings {
+                return_output_ids: true,
+                ..Default::default()
+            },
+        )),
+        ..sgl_router::workers::WireProtocol::default().into()
+    }
+}

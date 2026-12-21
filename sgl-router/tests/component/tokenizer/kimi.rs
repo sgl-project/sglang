@@ -125,7 +125,10 @@ fn kimi_tokens_match_sglang_on(backend: TokenizerBackend) {
     // SGLang's `_validate_request` rejects a required tool_choice without tools.
     let request = json!({"messages":[{"role":"user","content":"hi"}], "tool_choice":"required"});
     let err = formatter.encode(&tokenizer, &request).unwrap_err();
-    assert!(format!("{err:#}").contains("tool choice"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("Tools cannot be empty if tool choice is set to required."),
+        "{err:#}"
+    );
     // Media renders on the engine; the router never forwards ids for it.
     let image = json!({"type":"image_url","image_url":{"url":"https://example.com/a.png"}});
     let request = json!({"messages":[{"role":"user","content":[image]}]});
@@ -172,11 +175,11 @@ fn kimi_k31_router_formatter_routes_k31_effort_semantics() {
     });
     let err = formatter.encode(&tokenizer, &medium_req).unwrap_err();
     assert!(
-        err.chain().any(|cause| matches!(
-            cause.downcast_ref::<sglang_processor::TemplateError>(),
+        matches!(
+            err.downcast_ref::<sglang_processor::TemplateError>(),
             Some(sglang_processor::TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("Kimi K3 formatter:") && message.contains("medium")
-        )),
+        ),
         "expected NeedsRenderFallback for K3.1 medium effort, got: {err:#}"
     );
 
@@ -188,23 +191,26 @@ fn kimi_k31_router_formatter_routes_k31_effort_semantics() {
     });
     let invalid_err = formatter.encode(&tokenizer, &invalid_req).unwrap_err();
     assert!(
-        invalid_err.chain().any(|cause| matches!(
-            cause.downcast_ref::<sglang_processor::TemplateError>(),
+        matches!(
+            invalid_err.downcast_ref::<sglang_processor::TemplateError>(),
             Some(sglang_processor::TemplateError::Renderer { ref message })
                 if message.contains("invalid chat_template_kwargs.thinking_effort")
-        )),
+        ),
         "expected Renderer error for invalid thinking_effort, got: {invalid_err:#}"
     );
 
     // Without config.json, display-name fallback must still select K3.1.
-    let no_config = ChatFormatter::kimi_native(None, "moonshotai/Kimi-K3.1").unwrap();
+    std::fs::remove_file(fixture.path().join("config.json")).unwrap();
+    let no_config = ChatFormatter::load("moonshotai/Kimi-K3.1", path)
+        .unwrap()
+        .unwrap();
     let err = no_config.encode(&tokenizer, &medium_req).unwrap_err();
     assert!(
-        err.chain().any(|cause| matches!(
-            cause.downcast_ref::<sglang_processor::TemplateError>(),
+        matches!(
+            err.downcast_ref::<sglang_processor::TemplateError>(),
             Some(sglang_processor::TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("Kimi K3 formatter:") && message.contains("medium")
-        )),
+        ),
         "expected NeedsRenderFallback via K3.1 display-name fallback, got: {err:#}"
     );
 }
