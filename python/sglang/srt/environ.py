@@ -696,9 +696,12 @@ class Envs:
     # DSpark static verify: the verify graph scatters new seq lens and the bonus into
     # the FutureMap's slots; the host skips those scatters for folded accepts.
     SGLANG_OPT_DSV41_DSPARK_POST_FOLD = EnvBool(_nv_mega_default)
-    # DSpark target verify: a pre-planned replay skips re-copying input_ids / positions
-    # the plan-time load already copied from the same tensors.
+    # Only idle DP ranks pre-plan DSpark target verify. On replay, skip copying
+    # input_ids and positions again when the plan loaded the same tensors.
     SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(_nv_mega_default)
+    # DSpark: reuse host scratch buffers for match-expected simulated acceptance draws
+    # instead of allocating per-step CPU tensors.
+    SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN = EnvBool(_nv_mega_default)
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
     # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
     SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(_nv_mega_default)
