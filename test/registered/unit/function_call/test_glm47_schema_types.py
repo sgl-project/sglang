@@ -377,8 +377,7 @@ class TestGlm47SchemaTypes(CustomTestCase):
             {"value": "hello"},
         )
 
-    def test_union_schema_non_json_literal_does_not_crash_or_stick_buffer(self):
-        """Non-JSON literals in union schemas must not raise KeyError or stick _buffer."""
+    def _union_tools(self):
         schema = {
             "oneOf": [
                 {
@@ -397,20 +396,99 @@ class TestGlm47SchemaTypes(CustomTestCase):
                 },
             ]
         }
-        tools = [
+        return [
             Tool(type="function", function=Function(name="inspect", parameters=schema))
         ]
+
+    @staticmethod
+    def _stream_calls(detector, chunks, tools):
+        normal = ""
+        calls_by_idx = {}
+
+        def record(res):
+            nonlocal normal
+            normal += res.normal_text
+            for call in res.calls:
+                entry = calls_by_idx.setdefault(call.tool_index, ["", ""])
+                if call.name:
+                    entry[0] += call.name
+                if call.parameters:
+                    entry[1] += call.parameters
+
+        for chunk in chunks:
+            record(detector.parse_streaming_increment(chunk, tools))
+        while detector._buffer:
+            prev = detector._buffer
+            record(detector.parse_streaming_increment("", tools))
+            if detector._buffer == prev:
+                break
+        return normal, calls_by_idx
+
+    def test_union_schema_tuple_literal_streams_both_calls(self):
+        """Non-JSON literals (e.g. tuple) in union schemas must not drop calls."""
+        tools = self._union_tools()
         bad_call = (
             "<tool_call>inspect"
             "<arg_key>meta</arg_key><arg_value>1, 2</arg_value>"
             "<arg_key>kind</arg_key><arg_value>a</arg_value>"
             "</tool_call>"
         )
-        detector = Glm47MoeDetector()
-        result = detector.parse_streaming_increment(bad_call, tools)
-        self.assertIsNotNone(result)
-        self.assertEqual(detector._buffer, "")
-        self.assertEqual(len(detector.detect_and_parse(bad_call, tools).calls), 1)
+        valid_call = (
+            "<tool_call>inspect"
+            "<arg_key>kind</arg_key><arg_value>b</arg_value>"
+            "<arg_key>value</arg_key><arg_value>7</arg_value>"
+            "</tool_call>"
+        )
+        text = bad_call + valid_call
+        for chunk_size in (*range(1, 14), len(text)):
+            chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+            normal, calls_by_idx = self._stream_calls(Glm47MoeDetector(), chunks, tools)
+            parsed = [
+                (name, json.loads(args))
+                for _, (name, args) in sorted(calls_by_idx.items())
+            ]
+            self.assertEqual(normal, "")
+            self.assertEqual(
+                parsed,
+                [
+                    ("inspect", {"meta": "1, 2", "kind": "a"}),
+                    ("inspect", {"kind": "b", "value": 7}),
+                ],
+            )
+        non_stream = Glm47MoeDetector().detect_and_parse(text, tools)
+        self.assertEqual(
+            [(call.name, json.loads(call.parameters)) for call in non_stream.calls],
+            [
+                ("inspect", {"meta": "1, 2", "kind": "a"}),
+                ("inspect", {"kind": "b", "value": 7}),
+            ],
+        )
+
+    def test_union_schema_unserializable_literal_resets_for_next_call(self):
+        """An unserializable literal still raises TypeError in json.dumps; resetting
+        in the except branch keeps the following valid call intact."""
+        tools = self._union_tools()
+        set_call = (
+            "<tool_call>inspect"
+            "<arg_key>meta</arg_key><arg_value>{'a': {1, 2}}</arg_value>"
+            "<arg_key>kind</arg_key><arg_value>a</arg_value>"
+            "</tool_call>"
+        )
+        valid_call = (
+            "<tool_call>inspect"
+            "<arg_key>kind</arg_key><arg_value>b</arg_value>"
+            "<arg_key>value</arg_key><arg_value>7</arg_value>"
+            "</tool_call>"
+        )
+        _, calls_by_idx = self._stream_calls(
+            Glm47MoeDetector(), [set_call, valid_call], tools
+        )
+        parsed = [
+            (name, json.loads(args))
+            for _, (name, args) in sorted(calls_by_idx.items())
+            if args
+        ]
+        self.assertEqual(parsed, [("inspect", {"kind": "b", "value": 7})])
 
 
 if __name__ == "__main__":
