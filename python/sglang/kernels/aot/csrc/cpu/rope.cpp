@@ -634,10 +634,12 @@ void apply_rotary_emb_cpu(
   TORCH_CHECK(input_dim == 2 || input_dim == 3);
   TORCH_CHECK(rotary_dim % 2 == 0, "rotary_dim must be even");
   if (key.has_value()) {
-    CHECK_EQ(key->dim(), input_dim);
-    CHECK_EQ(key->scalar_type(), input_dtype);
-    CHECK_EQ(key->size(0), batch_size);
-    CHECK_EQ(key->size(-1), rotary_dim);
+    const at::Tensor& key_tensor = *key;
+    CHECK_LAST_DIM_CONTIGUOUS_INPUT(key_tensor);
+    CHECK_EQ(key_tensor.dim(), input_dim);
+    CHECK_EQ(key_tensor.scalar_type(), input_dtype);
+    CHECK_EQ(key_tensor.size(0), batch_size);
+    CHECK_EQ(key_tensor.size(-1), rotary_dim);
   }
 
   CHECK_DIM(1, positions);
