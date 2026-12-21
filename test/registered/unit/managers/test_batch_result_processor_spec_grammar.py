@@ -25,7 +25,7 @@ from sglang.srt.layers.logits_processor import (
 )
 from sglang.srt.managers.io_struct import row_output_ids, unwrap_from_pickle
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -39,7 +39,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.common import release_kv_cache
-from sglang.srt.mem_cache.decode_tracking import can_publish_finished_state
+from sglang.srt.mem_cache.decode_tracking import settle_decode_tracking
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import (
@@ -593,14 +593,46 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                     req.grammar = None
                 else:
                     result.output_ids = [retained]
-                self.assertEqual(
-                    can_publish_finished_state(
-                        processor.tree_cache,
-                        req,
-                        VerifyProgress.from_result(req, result, 0),
-                    ),
-                    expected,
+                req.finished_reason = FINISH_LENGTH(length=finish_len)
+                batch = _FakeBatch([req])
+                batch.token_to_kv_pool_allocator = SimpleNamespace(
+                    state=SimpleNamespace(tracks_decode_state=False)
                 )
+                checkpoint = settle_decode_tracking(
+                    processor.tree_cache,
+                    req,
+                    batch,
+                    0,
+                    verify=VerifyProgress.from_result(req, result, 0),
+                )
+                self.assertEqual(checkpoint, expected)
+                self.assertEqual(req.skip_radix_cache_insert, not expected)
+
+    def test_existing_request_veto_is_preserved(self):
+        req = _make_req(1)
+        req.finished_reason = FINISH_ABORT()
+        req.skip_radix_cache_insert = True
+        self.assertFalse(
+            settle_decode_tracking(
+                None,
+                req,
+                _FakeBatch([req]),
+                0,
+                verify=None,
+            )
+        )
+        self.assertTrue(req.skip_radix_cache_insert)
+
+    def test_uncommitted_abort_finishes_pending_copies_without_offloading(self):
+        with get_context().override_server_args(
+            disaggregation_decode_enable_offload_kvcache=True
+        ):
+            req = _make_req(1)
+            offload = Mock()
+            processor = replace(_make_processor(), decode_offload_manager=offload)
+            processor._release_uncommitted_abort(req)
+            offload.offload_kv_cache.assert_not_called()
+            offload.finalize_release_on_finish.assert_called_once_with(req)
 
     def test_skip_checkpoint_survives_deferred_release(self):
         with get_context().override_server_args(
@@ -626,18 +658,27 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             processor = replace(
                 _make_processor(),
                 tree_cache=tree,
-                decode_offload_manager=SimpleNamespace(
-                    offload_kv_cache=lambda req: True,
-                    finalize_release_on_finish=lambda req: None,
-                ),
+                decode_offload_manager=Mock(),
             )
             tokens = _decode_output_ids(processor, result, batch)[0]
             req.output_ids.extend(tokens)
             req.update_finish_state(len(tokens))
             self.assertTrue(req.finished())
 
-            processor._handle_finish_state_updated_req(req, batch, result, 0, None)
+            releases = []
+            processor._handle_finish_state_updated_req(
+                req, batch, result, 0, None, release_ops=releases
+            )
             self.assertTrue(req.skip_radix_cache_insert)
+            processor.decode_offload_manager.offload_kv_cache.assert_not_called()
+            self.assertEqual(len(releases), 1)
+            releases[0]()
+            processor.decode_offload_manager.offload_kv_cache.assert_called_once_with(
+                req
+            )
+            processor.decode_offload_manager.finalize_release_on_finish.assert_called_once_with(
+                req
+            )
             self.assertFalse(req.kv.is_kv_released)
             release_kv_cache(req, tree, checkpoint=True)
             tree.checkpoint.assert_not_called()

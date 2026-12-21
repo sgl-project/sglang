@@ -8,6 +8,7 @@ import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
 )
@@ -483,6 +484,41 @@ class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
         self.assertEqual(
             _retired_up_to(req, 2 * TRACK_INTERVAL), 2 * TRACK_INTERVAL - WINDOW
         )
+
+    def test_finished_verify_requires_an_intact_keep_slot(self):
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer_lazy",
+            mamba_track_interval=TRACK_INTERVAL,
+            _mamba_cache_chunk_size=TRACK_INTERVAL,
+        ):
+            for position, expected in (
+                (None, False),
+                (0, False),
+                (-1, True),
+                (1, True),
+            ):
+                with self.subTest(position=position):
+                    req, batch = self._make_lazy_batch(took=False)
+                    if position == 1:
+                        req.kv.mamba_ping_pong_track_buffer = torch.tensor([10, 11])
+                        req.kv.mamba_ping_pong_empty = [False, False]
+                    req.finished_reason = FINISH_LENGTH(length=1)
+                    batch.decode_tracking = (
+                        None if position is None else DecodeTracking((position,))
+                    )
+                    checkpoint = settle_decode_tracking(
+                        batch.tree_cache,
+                        req,
+                        batch,
+                        0,
+                        verify=VerifyProgress(
+                            start=2 * TRACK_INTERVAL - 1,
+                            end=2 * TRACK_INTERVAL,
+                            fully_committed=True,
+                        ),
+                    )
+                    self.assertEqual(checkpoint, expected)
+                    self.assertEqual(req.skip_radix_cache_insert, not expected)
 
     def test_eviction_frees_the_slot_before_skipping(self):
         for spec in (False, True):

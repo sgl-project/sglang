@@ -266,18 +266,54 @@ def settle_decode_tracking(
     i: int,
     *,
     verify: VerifyProgress | None,
-) -> None:
-    """Settle one row after its accepted tokens and finish state are known."""
+) -> bool:
+    """Settle this launch and return whether a finished row can be checkpointed.
+
+    A deferred release can outlive the result. Persist a veto on the request
+    without ever clearing a prohibition from the request or the cache.
+    """
     plan = batch.decode_tracking
     if plan is not None and plan.boundaries is not None:
         _settle_decode_row(tree_cache, req, batch, plan, i)
-    elif verify is not None and _tracks_state(req, batch):
-        position = plan.positions[i] if plan is not None else None
-        boundary = _verify_boundary(verify, mamba_track_grid(tree_cache.page_size))
-        if get_exec().mamba.enable_mamba_extra_buffer_lazy:
-            _settle_lazy_verify(tree_cache, req, batch, position, boundary)
-        elif boundary is not None and position is not None and position >= 0:
-            _publish_checkpoint(req, batch, position=position, boundary=boundary)
+    elif verify is not None:
+        if not _settle_verify(tree_cache, req, batch, i, verify):
+            req.skip_radix_cache_insert = True
+    return req.finished() and not req.skip_radix_cache_insert
+
+
+def _settle_verify(
+    tree_cache: BasePrefixCache,
+    req: Req,
+    batch: ScheduleBatch,
+    i: int,
+    verify: VerifyProgress,
+) -> bool:
+    """Advance the checkpoint or report that the finishing state is unsafe."""
+    if req.kv.mamba_ping_pong_track_buffer is None:
+        if (
+            not req.finished()
+            or not tree_cache.supports_mamba()
+            or tree_cache.request_mamba_only
+        ):
+            return True
+        # The live state cannot be shortened to match a truncated key.
+        return req.owned_kv_len() == req.kv.kv_committed_len and verify.fully_committed
+
+    if not _tracks_state(req, batch):
+        return True
+    plan = batch.decode_tracking
+    position = plan.positions[i] if plan is not None else None
+    boundary = _verify_boundary(verify, mamba_track_grid(tree_cache.page_size))
+    if get_exec().mamba.enable_mamba_extra_buffer_lazy:
+        if req.finished():
+            # The keep slot must still hold the previously published depth.
+            return position is not None and (
+                boundary is None or position != req.kv.mamba_next_track_idx
+            )
+        _settle_lazy_verify(tree_cache, req, batch, position, boundary)
+    elif boundary is not None and position is not None and position >= 0:
+        _publish_checkpoint(req, batch, position=position, boundary=boundary)
+    return True
 
 
 def _publish_checkpoint(
@@ -390,11 +426,6 @@ def _settle_lazy_verify(
 ) -> None:
     """Promote the planned slot only when the accepted run crossed a boundary."""
     keep = req.kv.mamba_next_track_idx
-    if req.finished():
-        # Donate only if this verify could not have overwritten the keep slot.
-        if position is None or (boundary is not None and position == keep):
-            req.mamba_lazy_checkpoint = False
-        return
     if boundary is None or position is None:
         return
     if position < 0:
@@ -427,24 +458,3 @@ def settle_mixed_decode(
     end = batch.prefix_lens[i] + batch.extend_lens[i]
     if end % mamba_track_grid(tree_cache.page_size) == 0:
         _storage(batch).advance(req, tracking=TrackingAdvance(boundary=None))
-
-
-def can_donate_checkpoint(req: Req) -> bool:
-    return (
-        not get_exec().mamba.enable_mamba_extra_buffer_lazy or req.mamba_lazy_checkpoint
-    )
-
-
-def can_publish_finished_state(
-    tree_cache: BasePrefixCache, req: Req, verify: VerifyProgress | None
-) -> bool:
-    if (
-        verify is None
-        or req.kv.mamba_ping_pong_track_buffer is not None
-        or not tree_cache.supports_mamba()
-        or tree_cache.request_mamba_only
-    ):
-        return True
-
-    # no_buffer donates the live state, which cannot be shortened with the key.
-    return req.owned_kv_len() == req.kv.kv_committed_len and verify.fully_committed

@@ -1264,7 +1264,7 @@ class TestMlxOverlapScheduler(unittest.TestCase):
             multimodal_inputs=None,
             session=None,
             return_routed_experts=False,
-            mamba_lazy_checkpoint=True,
+            skip_radix_cache_insert=False,
             time_stats=SimpleNamespace(
                 set_completion_time=lambda: events.append(("completion", "r0"))
             ),
@@ -1284,20 +1284,11 @@ class TestMlxOverlapScheduler(unittest.TestCase):
 
         request_retirer_module.release_kv_cache = fake_release_kv_cache
         batch_result_processor_module.get_global_indexer_capturer = lambda: None
-        # The lazy predicate reads the published bags; publish the non-lazy
-        # strategy instead of stubbing the accessor.
-        from sglang.srt.runtime_context import get_context
-
-        override = get_context().override_server_args(
-            mamba_radix_cache_strategy="extra_buffer"
-        )
-        override.install()
         try:
             SchedulerBatchResultProcessor._handle_finish_state_updated_req(
                 processor, req, batch, result, i, logits_output
             )
         finally:
-            override.restore()
             for name, original in saved.items():
                 setattr(SchedulerBatchResultProcessor, name, original)
             request_retirer_module.release_kv_cache = original_release

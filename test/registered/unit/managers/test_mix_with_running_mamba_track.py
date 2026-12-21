@@ -260,7 +260,7 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
         req = SimpleNamespace(
             rid="r",
             decode_batch_idx=5,
-            mamba_lazy_checkpoint=True,
+            skip_radix_cache_insert=False,
             multimodal_inputs=None,
             finished=lambda: True,
             time_stats=MagicMock(),

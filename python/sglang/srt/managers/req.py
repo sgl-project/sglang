@@ -517,11 +517,6 @@ class Req(ReqDllmMixin):
         self.lora_id = lora_id
         self.routing_key = routing_key
 
-        # Lazy extra buffer + spec: False when the finishing verify wrote the
-        # keep slot or had no plan, so the keep slot may not hold the state at
-        # mamba_last_track_seqlen and the radix insert is skipped.
-        self.mamba_lazy_checkpoint: bool = True
-
         # Check finish
         self.tokenizer = None
         self._cached_stop_token_ids: Optional[frozenset[int]] = None

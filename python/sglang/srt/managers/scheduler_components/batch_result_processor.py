@@ -44,8 +44,6 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.decode_tracking import (
-    can_donate_checkpoint,
-    can_publish_finished_state,
     settle_decode_tracking,
     settle_mixed_decode,
 )
@@ -1878,15 +1876,16 @@ class SchedulerBatchResultProcessor:
         if callable(prepare_release):
             prepare_release(req)
 
-    def _release_finished_req(self, req: Req, *, cache: bool) -> None:
+    def _release_finished_req(
+        self, req: Req, *, checkpoint: bool, committed: bool = True
+    ) -> None:
         if get_disagg().disaggregation_decode_enable_offload_kvcache:
-            if cache:
-                # The release waits for every Device->Host copy of the request to land.
+            if committed:
+                # A final offload is independent of prefix-cache eligibility.
                 self.decode_offload_manager.offload_kv_cache(req)
             self.decode_offload_manager.finalize_release_on_finish(req)
         else:
             self._prepare_kv_cache_release(req)
-            checkpoint = cache and can_donate_checkpoint(req)
             self.request_retirer.release(req, checkpoint=checkpoint)
 
     def _release_uncommitted_abort(
@@ -1896,7 +1895,9 @@ class SchedulerBatchResultProcessor:
         release_held_video_tail(req.rid)
         if req.multimodal_inputs is not None and req.session is None:
             req.multimodal_inputs.release_features()
-        release = partial(self._release_finished_req, req, cache=False)
+        release = partial(
+            self._release_finished_req, req, checkpoint=False, committed=False
+        )
         if release_ops is None:
             release()
         else:
@@ -1918,13 +1919,15 @@ class SchedulerBatchResultProcessor:
         """Settle a row whose finish state is up to date. ``output_emitted`` is
         set for a row emit_decode_output already streamed: its completion time
         and customized info were taken there."""
-        verify = VerifyProgress.from_result(req, result, i)
-        settle_decode_tracking(self.tree_cache, req, batch, i, verify=verify)
+        checkpoint = settle_decode_tracking(
+            self.tree_cache,
+            req,
+            batch,
+            i,
+            verify=VerifyProgress.from_result(req, result, i),
+        )
 
         if req.finished():
-            if not can_publish_finished_state(self.tree_cache, req, verify):
-                req.skip_radix_cache_insert = True
-
             # isinstance narrowing: create_worker may also return plain
             # TpModelWorker-based drafts, which carry no spec-worker hooks.
             if isinstance(self.draft_worker, BaseSpecWorker):
@@ -1940,7 +1943,7 @@ class SchedulerBatchResultProcessor:
             self._maybe_collect_routed_experts(req)
             self._maybe_collect_indexer_topk(req)
 
-            release = partial(self._release_finished_req, req, cache=True)
+            release = partial(self._release_finished_req, req, checkpoint=checkpoint)
             if release_ops is None:
                 release()
             else:
