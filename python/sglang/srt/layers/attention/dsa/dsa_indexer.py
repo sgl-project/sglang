@@ -3680,13 +3680,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 pool=get_token_to_kv_pool(),
                 get_budget_bytes=self._get_mqa_logits_budget_bytes,
             )
+            if topk_result is None:
+                topk_result = torch.empty(
+                    (active_token_count, self.index_topk),
+                    dtype=torch.int32,
+                    device=query.device,
+                )
             if groups:
-                if topk_result is None:
-                    topk_result = torch.empty(
-                        (active_token_count, self.index_topk),
-                        dtype=torch.int32,
-                        device=query.device,
-                    )
                 for rows, group in groups:
                     self._get_topk_ragged(
                         forward_batch=forward_batch,
