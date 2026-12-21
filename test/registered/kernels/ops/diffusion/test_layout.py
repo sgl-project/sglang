@@ -404,7 +404,8 @@ def test_varlen_handles_non_contiguous_indices():
     assert not inv_indices.is_contiguous()
     out_unpad = fused[0]
     flat = torch.zeros(bs * s, num_heads, head_dim, dtype=q.dtype, device=DEVICE)
-    flat.index_copy_(0, indices, out_unpad)
+    valid = inv_indices >= 0
+    flat[valid] = out_unpad[inv_indices[valid].long()]
     out_fused = fused_scatter_to_padded(out_unpad, inv_indices, bs, s)
     assert torch.equal(out_fused, flat.view(bs, s, num_heads, head_dim))
 
