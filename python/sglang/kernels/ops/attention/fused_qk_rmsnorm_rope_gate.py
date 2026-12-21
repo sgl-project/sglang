@@ -160,6 +160,124 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@triton.jit
+def _fused_qk_rmsnorm_rope_gate_tiled_kernel(
+    qg_ptr,
+    k_ptr,
+    qo_ptr,
+    ko_ptr,
+    go_ptr,
+    qw_ptr,
+    kw_ptr,
+    cs_ptr,
+    pos_ptr,
+    axis_map_ptr,
+    T,
+    stride_qg_t,
+    stride_k_t,
+    stride_qo_t,
+    stride_ko_t,
+    stride_go_t,
+    stride_cs_t,
+    stride_pos_axis,
+    EPS: tl.constexpr,
+    NUM_Q: tl.constexpr,
+    NUM_KV: tl.constexpr,
+    HD: tl.constexpr,
+    ROT_DIM: tl.constexpr,
+    HALF_R: tl.constexpr,
+    MROPE: tl.constexpr,
+    WEIGHT_SHIFT: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    pid_t = tl.program_id(0)
+    head = tl.program_id(1)
+    is_k = head >= NUM_Q
+    lh = tl.where(is_k, head - NUM_Q, head)
+    out_dtype = qo_ptr.dtype.element_ty
+
+    t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_mask = t_offs < T
+    h_offs = tl.arange(0, HD)
+    r_offs = tl.arange(0, HALF_R)
+
+    w_ptr = kw_ptr if is_k else qw_ptr
+    w = tl.load(w_ptr + h_offs).to(tl.float32) + WEIGHT_SHIFT
+    if is_k:
+        in_base = k_ptr + t_offs[:, None].to(tl.int64) * stride_k_t + lh * HD
+        out_base = ko_ptr + t_offs[:, None].to(tl.int64) * stride_ko_t + lh * HD
+    else:
+        in_base = qg_ptr + t_offs[:, None].to(tl.int64) * stride_qg_t + lh * (2 * HD)
+        out_base = qo_ptr + t_offs[:, None].to(tl.int64) * stride_qo_t + lh * HD
+
+    x = tl.load(in_base + h_offs[None, :], mask=t_mask[:, None], other=0.0).to(
+        tl.float32
+    )
+    inv_rms = tl.rsqrt(tl.sum(x * x, axis=1) / HD + EPS)
+    xn = (x * inv_rms[:, None] * w[None, :]).to(out_dtype)
+    pass_mask = t_mask[:, None] & (h_offs[None, :] >= ROT_DIM)
+    tl.store(out_base + h_offs[None, :], xn, mask=pass_mask)
+
+    if MROPE:
+        axis = tl.load(axis_map_ptr + r_offs).to(tl.int64)
+        pos = tl.load(
+            pos_ptr + axis[None, :] * stride_pos_axis + t_offs[:, None],
+            mask=t_mask[:, None],
+            other=0,
+        ).to(tl.int64)
+        cs_off = pos * stride_cs_t
+        cos = tl.load(
+            cs_ptr + cs_off + r_offs[None, :], mask=t_mask[:, None], other=0.0
+        ).to(tl.float32)
+        sin = tl.load(
+            cs_ptr + cs_off + HALF_R + r_offs[None, :], mask=t_mask[:, None], other=0.0
+        ).to(tl.float32)
+    else:
+        pos = tl.load(pos_ptr + t_offs, mask=t_mask, other=0).to(tl.int64)
+        cs_base = cs_ptr + pos[:, None] * stride_cs_t
+        cos = tl.load(
+            cs_base + r_offs[None, :], mask=t_mask[:, None], other=0.0
+        ).to(tl.float32)
+        sin = tl.load(
+            cs_base + HALF_R + r_offs[None, :], mask=t_mask[:, None], other=0.0
+        ).to(tl.float32)
+    w1 = tl.load(w_ptr + r_offs).to(tl.float32) + WEIGHT_SHIFT
+    w2 = tl.load(w_ptr + HALF_R + r_offs).to(tl.float32) + WEIGHT_SHIFT
+    xr1 = (
+        (
+            tl.load(in_base + r_offs[None, :], mask=t_mask[:, None], other=0.0).to(
+                tl.float32
+            )
+            * inv_rms[:, None]
+            * w1[None, :]
+        )
+        .to(out_dtype)
+        .to(tl.float32)
+    )
+    xr2 = (
+        (
+            tl.load(
+                in_base + HALF_R + r_offs[None, :], mask=t_mask[:, None], other=0.0
+            ).to(tl.float32)
+            * inv_rms[:, None]
+            * w2[None, :]
+        )
+        .to(out_dtype)
+        .to(tl.float32)
+    )
+    first = xr1 * cos - xr2 * sin
+    second = xr2 * cos + xr1 * sin
+    tl.store(out_base + r_offs[None, :], first.to(out_dtype), mask=t_mask[:, None])
+    tl.store(
+        out_base + HALF_R + r_offs[None, :], second.to(out_dtype), mask=t_mask[:, None]
+    )
+
+    if not is_k:
+        g = tl.load(in_base + HD + h_offs[None, :], mask=t_mask[:, None], other=0.0)
+        g_out = go_ptr + t_offs[:, None].to(tl.int64) * stride_go_t + lh * HD
+        tl.store(g_out + h_offs[None, :], g, mask=t_mask[:, None])
+
+
 def fused_qk_gemma_rmsnorm_rope_gate(
     q_gate: torch.Tensor,
     k: torch.Tensor,
@@ -211,6 +329,48 @@ def fused_qk_gemma_rmsnorm_rope_gate(
     half_rotary = rotary_dim // 2
     head_block = triton.next_power_of_2(head_dim)
     rot_half_block = triton.next_power_of_2(half_rotary)
+
+    if (
+        T >= 2048
+        and has_gate
+        and head_dim == head_block
+        and half_rotary == rot_half_block
+        and rotary_dim < head_dim
+        and q_gate.dtype == torch.bfloat16
+    ):
+        _fused_qk_rmsnorm_rope_gate_tiled_kernel[
+            (triton.cdiv(T, 8), num_q_heads + num_kv_heads)
+        ](
+            q_gate,
+            k,
+            q_out,
+            k_out,
+            gate_out,
+            q_weight,
+            k_weight,
+            cos_sin_cache,
+            positions,
+            mrope_axis_map if mrope else positions,
+            T,
+            q_gate.stride(0),
+            k.stride(0),
+            q_out.stride(0),
+            k_out.stride(0),
+            gate_out.stride(0),
+            cos_sin_cache.stride(0),
+            positions.stride(0) if mrope else 0,
+            EPS=eps,
+            NUM_Q=num_q_heads,
+            NUM_KV=num_kv_heads,
+            HD=head_dim,
+            ROT_DIM=rotary_dim,
+            HALF_R=half_rotary,
+            MROPE=mrope,
+            WEIGHT_SHIFT=1.0,
+            BLOCK_T=8,
+            num_warps=2,
+        )
+        return q_out, k_out, gate_out
 
     grid = (T, num_q_heads + num_kv_heads)
     use_pdl = current_arch().supports_pdl
