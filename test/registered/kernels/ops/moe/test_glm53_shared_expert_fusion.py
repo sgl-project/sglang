@@ -485,7 +485,7 @@ class TestGlm53SharedExpertFusion(CustomTestCase):
         under a CUDA graph with the shared expert clamped."""
         if not aiter_block_fp8_moe_applies_swiglu_limit():
             self.skipTest(
-                "this AITER's block-FP8 MoE ignores swiglu_limit, so the gate "
+                "this AITER does not advertise a block-FP8 clamp, so the gate "
                 "keeps the TP2 shared expert separate"
             )
         fused_info, routed_info, shared = self._shared_expert_clamp_case(tp_size=2)

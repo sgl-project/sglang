@@ -1921,7 +1921,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if parallel.tp_size == 2 and not aiter_block_fp8_moe_applies_swiglu_limit():
                 return (
                     "HIP shared experts fusion of block-FP8 experts at TP2 requires "
-                    "an AITER build whose fused MoE applies swiglu_limit."
+                    "an AITER build that advertises a block-FP8 clamp at swiglu_limit."
                 )
         return None
 

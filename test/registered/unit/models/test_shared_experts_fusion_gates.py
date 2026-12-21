@@ -278,10 +278,10 @@ class TestGlm5NextGate(_FusionGateCase):
 
     def test_hip_fusion_is_validated_at_tp2_tp4_and_tp8(self):
         """On gfx950 the gate admits TP2, TP4 and TP8 for block-FP8 and Quark
-        MXFP4 experts alike, and refuses other TP sizes. On an AITER whose
-        block-FP8 MoE ignores swiglu_limit, the shared expert would lose its
-        SiLU clamp once fused into expert 288, so the gate keeps it separate
-        for block FP8 at TP2."""
+        MXFP4 experts alike, and refuses other TP sizes. On an AITER that does
+        not advertise a block-FP8 clamp, the shared expert could lose its SiLU
+        clamp once fused into expert 288, so the gate keeps it separate for
+        block FP8 at TP2."""
         formats = {
             "block-fp8": (self._config(), self._fp8()),
             "quark-mxfp4": (self._config(num_hidden_layers=45), self._quark()),
