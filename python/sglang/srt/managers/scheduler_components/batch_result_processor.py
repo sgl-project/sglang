@@ -1967,7 +1967,7 @@ class SchedulerBatchResultProcessor:
             get_disagg().disaggregation_decode_enable_offload_kvcache
             and not req.finished()
         ):
-            self.decode_offload_manager.offload_kv_cache(req)
+            self.decode_offload_manager.offload_incremental(req)
 
         if req.finished():
             if not self._mamba_can_cache_finished_req(req, result, i):

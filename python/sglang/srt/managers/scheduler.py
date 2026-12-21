@@ -275,6 +275,7 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.managers.schedule_batch import (
+    DecodePressure,
     NextBatchPlan,
     ScheduleBatch,
     retract_all,
@@ -386,6 +387,7 @@ from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
+    PinnedSmallD2HRing,
     allocate_distinct_stream,
     get_preserve_last_token_id,
     is_health_check_generate_req,
@@ -458,6 +460,10 @@ from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
+from sglang.srt.speculative.dfly_validation import (
+    dfly_targets_hy4_flash,
+    validate_dfly_request,
+)
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
@@ -538,6 +544,16 @@ class _MultimodalInputProcessingError(RuntimeError):
     pass
 
 
+def _order_stream_after(dst_stream, src_stream, ev) -> None:
+    if dst_stream is src_stream:
+        return
+    if ev is None:
+        dst_stream.wait_stream(src_stream)
+        return
+    ev.record(src_stream)
+    dst_stream.wait_event(ev)
+
+
 def _accumulate_decode_moment(
     totals: list[float],
     batch_size: int,
@@ -590,9 +606,17 @@ class Scheduler(
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
+    # Class-level default so stub schedulers built via __new__ skip the GC freeze.
+    gc_controller: Optional[GCController] = None
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
+    _sched_to_fwd_event: Optional[Any] = None
+    _fwd_to_sched_event: Optional[Any] = None
+    _fwd_to_copy_event: Optional[Any] = None
+    _copy_done_events: Optional[tuple] = None
+    _copy_done_idx: int = 0
+    _d2h_pinned_ring: Optional[PinnedSmallD2HRing] = None
 
     def __init__(
         self,
@@ -2137,6 +2161,15 @@ class Scheduler(
         if not get_schedule().launches_before_result:
             return
 
+        self._sched_to_fwd_event = self.device_module.Event()
+        self._fwd_to_sched_event = self.device_module.Event()
+        self._fwd_to_copy_event = self.device_module.Event()
+        # Overlap keeps at most two unconsumed results. Keep four events so
+        # each result can wait for its own copy before the event is reused.
+        self._copy_done_events = tuple(self.device_module.Event() for _ in range(4))
+        self._copy_done_idx = 0
+        self._d2h_pinned_ring = PinnedSmallD2HRing()
+
         # Under NVIDIA Confidential Computing (CC) the per-step D2H result readback is
         # forced synchronous and blocks the scheduler thread at issue, serializing the
         # overlap pipeline. Offload it to a worker thread (AsyncD2HCopyWorker).
@@ -2493,6 +2526,14 @@ class Scheduler(
             self.metrics_reporter.start_scheduler_time_accounting()
             dispatch_event_loop(self)
 
+    def _next_copy_done_event(self):
+        events = self._copy_done_events
+        if events is None:
+            return self.device_module.Event()
+        idx = self._copy_done_idx
+        self._copy_done_idx = (idx + 1) & 3
+        return events[idx]
+
     def _apply_war_barrier(self):
         # WAR: keep later schedule_stream writes behind this forward's shared reads.
         # Clearing matters: a phase that skips the publish then falls back to coarse.
@@ -2504,7 +2545,9 @@ class Scheduler(
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
             self.schedule_stream.wait_event(ev)
         else:
-            self.schedule_stream.wait_stream(self.forward_stream)
+            _order_stream_after(
+                self.schedule_stream, self.forward_stream, self._fwd_to_sched_event
+            )
 
     def wait_for_launched_forward(self) -> None:
         """Order later schedule_stream work after every launched forward, not only
@@ -3321,10 +3364,14 @@ class Scheduler(
         )
 
     def init_gc_controller(self) -> None:
-        """Freeze the heap when idle; warn on heap growth and frozen garbage; with
-        attention-DP gathers, run full collections on every rank at once."""
+        """Freeze the heap when idle or every N batches; warn on heap growth and
+        frozen garbage; with attention-DP gathers, run automatic full collections
+        on every rank at once."""
+        device = get_device()
         self.gc_controller = GCController(
-            freeze_on_idle_secs=get_device().gc_freeze_on_idle_secs,
+            freeze_on_idle_secs=device.gc_freeze_on_idle_secs,
+            freeze_after_batches=device.gc_freeze_after_batches,
+            freeze_every_batches=device.gc_freeze_every_batches,
             sync_full_gc=not should_skip_scheduler_all_gather(
                 get_parallel().num_dp_ranks
             ),
@@ -4125,17 +4172,32 @@ class Scheduler(
             )
             return
 
-        if self.spec_algorithm.uses_block_verify():
-            error_msg = validate_dflash_request(
-                req,
-                bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
-                and self.draft_worker.has_bound_runtime,
-            )
-            if error_msg is not None:
-                req.set_finish_with_abort(error_msg)
-                self.init_req_max_new_tokens(req)
-                self._add_request_to_queue(req)
-                return
+        if (
+            isinstance(self.spec_algorithm, SpeculativeAlgorithm)
+            and self.spec_algorithm.uses_block_verify()
+        ):
+            if self.spec_algorithm.is_dfly():
+                error_msg = validate_dfly_request(
+                    req,
+                    targets_hy4_flash=dfly_targets_hy4_flash(
+                        self.model_config.hf_config.architectures
+                    ),
+                )
+                # A queued abort still prefills and samples with the refused feature.
+                if error_msg is not None:
+                    self._reject_bad_request(req, error_msg)
+                    return
+            else:
+                error_msg = validate_dflash_request(
+                    req,
+                    bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
+                    and self.draft_worker.has_bound_runtime,
+                )
+                if error_msg is not None:
+                    req.set_finish_with_abort(error_msg)
+                    self.init_req_max_new_tokens(req)
+                    self._add_request_to_queue(req)
+                    return
 
         if self.spec_algorithm.is_uno():
             error_msg = validate_uno_request(req)
@@ -5637,8 +5699,6 @@ class Scheduler(
             else self.waiting_queue
         )
         enable_mis = get_exec().features.enable_mis
-        batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
-        batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5651,21 +5711,18 @@ class Scheduler(
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
 
-            # A forward batch runs one pooling mode, so setwise readout requests
-            # (token_indices_to_pool) cannot share a batch with last-token ones.
-            # Multi-item scoring also requires delimiters on every row. An
-            # aborted request loses its delimiters along with the prompt.
-            # Bidir rows are token-ID only; input_embeds replaces input_ids batch-wide.
+            # A resumed chunk or the first admitted row sets the batch's pooling
+            # and embedding modes. Multi-item scoring requires delimiters on every row.
             if adder.can_run_list and (
                 (req.token_indices_to_pool is not None)
                 != (adder.can_run_list[0].token_indices_to_pool is not None)
+                or (req.input_embeds is not None)
+                != (adder.can_run_list[0].input_embeds is not None)
                 or (
                     enable_mis
                     and (req.multi_item_delimiter_indices is not None)
                     != (adder.can_run_list[0].multi_item_delimiter_indices is not None)
                 )
-                or (req.bidir_prefix_len >= 0 and batch_has_embeds)
-                or (req.input_embeds is not None and batch_has_bidir)
             ):
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
@@ -5765,13 +5822,8 @@ class Scheduler(
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
-            if len(adder.can_run_list) > prev_can_run_len:
-                if req.bidir_prefix_len >= 0:
-                    batch_has_bidir = True
-                if req.input_embeds is not None:
-                    batch_has_embeds = True
-                if self.enable_lora:
-                    running_loras.add(req.lora_id)
+            if self.enable_lora and len(adder.can_run_list) > prev_can_run_len:
+                running_loras.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
@@ -5866,7 +5918,6 @@ class Scheduler(
             self.model_config,
             self.spec_algorithm,
             chunked_req=batch_chunked_req,
-            has_bidir_reqs=batch_has_bidir,
         )
 
         new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
@@ -6035,6 +6086,8 @@ class Scheduler(
         carries to `_on_step_processed`."""
         self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
         self.forward_ct += 1
+        if self.gc_controller is not None:
+            self.gc_controller.on_batch(self.forward_ct)
         batch.forward_iter = self.forward_ct
         batch.launch_ts = time.monotonic()
         batch.after_idle_gap = self._sched_idled
@@ -6105,6 +6158,16 @@ class Scheduler(
 
     def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
         """Update the running decoding batch in place; None skips decode this step."""
+        update = self._try_update_running_batch(batch)
+        if isinstance(update, DecodePressure):
+            return self._resolve_decode_pressure(
+                pressure=update, result_processed=False
+            )
+        return update
+
+    def _try_update_running_batch(
+        self, batch: ScheduleBatch
+    ) -> ScheduleBatch | DecodePressure | None:
         initial_bs = batch.batch_size()
 
         finishing_reqs = self._reqs_finishing_inflight(batch)
@@ -6116,20 +6179,59 @@ class Scheduler(
         if self.uocr_runtime is not None:
             # Retained document windows yield to running requests before retraction.
             self.uocr_runtime.free_for_decode(batch)
-        kv_full_retract_flag = not batch.check_decode_mem()
-        if kv_full_retract_flag and finishing_reqs:
+        kv_full = not batch.check_decode_mem()
+        if kv_full and finishing_reqs:
             # The queued result frees the finishing requests' KV at the end of
             # this step; decode the rest next step instead of retracting them.
             batch.batch_is_full = False
             return None
 
-        # Check if decode out of memory
-        if kv_full_retract_flag or (
-            TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
-        ):
+        forced = TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
+        if kv_full or forced:
+            return DecodePressure(
+                batch=batch, initial_bs=initial_bs, kv_full=kv_full, forced=forced
+            )
+
+        return self._finish_running_batch(batch=batch, initial_bs=initial_bs)
+
+    def _resolve_decode_pressure(
+        self, pressure: DecodePressure, *, result_processed: bool
+    ) -> ScheduleBatch:
+        batch = pressure.batch
+        if result_processed:
+            batch.filter_batch()
+            if batch.is_empty():
+                batch.batch_is_full = False
+                return batch
+
+        offload = self.decode_offload_manager
+        if offload is not None:
+            # A finished request may release its KV when its final copy completes.
+            offload.check_offload_progress()
+
+        # retract_decode always takes a first victim from a multi-row batch.
+        kv_full = pressure.kv_full
+        if result_processed or offload is not None:
+            kv_full = not batch.check_decode_mem()
+
+        return self._finish_running_batch(
+            batch=batch,
+            initial_bs=pressure.initial_bs,
+            kv_full=kv_full,
+            forced=pressure.forced,
+        )
+
+    def _finish_running_batch(
+        self,
+        batch: ScheduleBatch,
+        initial_bs: int,
+        *,
+        kv_full: bool = False,
+        forced: bool = False,
+    ) -> ScheduleBatch:
+        if kv_full or forced:
             if self.decode_offload_manager is not None:
-                # Pending offload copies may still read the device KV that retraction frees.
-                self.decode_offload_manager.drain_before_retraction()
+                self.decode_offload_manager.require_no_pending_offload()
             old_available_tokens = self.token_to_kv_pool_allocator.available_size()
             old_ratio = self.new_token_ratio_tracker.current
             mamba_allocator = self.tree_cache.token_to_kv_pool_allocator.state_slots
@@ -6176,13 +6278,13 @@ class Scheduler(
 
             msg_prefix = (
                 "KV cache pool is full. Retract requests. "
-                if kv_full_retract_flag
+                if kv_full
                 else "Testing retraction. "
             )
             msg_details = f"#retracted_reqs: {len(retracted_reqs)}, #new_tokens_gained: {new_token_gained}"
             if mamba_num_gained is not None:
                 msg_details += f", #mamba_num_gained: {mamba_num_gained}"
-            if kv_full_retract_flag:
+            if kv_full:
                 msg_details += (
                     f", #new_token_ratio: {old_ratio:.4f} -> {new_token_ratio:.4f}"
                 )
@@ -6370,7 +6472,11 @@ class Scheduler(
                     self._confidence_budget_prepare(batch, self.future_map)
 
                 with self.forward_stream_ctx:
-                    self.forward_stream.wait_stream(self.schedule_stream)
+                    _order_stream_after(
+                        self.forward_stream,
+                        self.schedule_stream,
+                        self._sched_to_fwd_event,
+                    )
                     if gpu_only_lens:
                         # publish_ready was recorded on forward_stream: stream order
                         # fences the gather, no host sync / event wait needed.
@@ -6430,7 +6536,7 @@ class Scheduler(
                                 )
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
-                        batch_result.copy_done = self.device_module.Event()
+                        batch_result.copy_done = self._next_copy_done_event()
                         self._relay_forward_payload(batch, future_indices, batch_result)
                         if _is_hip:
                             # Cross-stream sync costs more than the tiny D2H it
@@ -6615,7 +6721,11 @@ class Scheduler(
             if get_schedule().launches_before_result:
                 self.record_batch_in_overlap(batch)
                 with self.forward_stream_ctx:
-                    self.forward_stream.wait_stream(self.schedule_stream)
+                    _order_stream_after(
+                        self.forward_stream,
+                        self.schedule_stream,
+                        self._sched_to_fwd_event,
+                    )
                     self.resolve_forward_inputs(batch, self.future_map)
                     pooler_output, can_run_cuda_graph = (
                         self.tp_worker.forward_batch_embedding(batch)
@@ -6776,26 +6886,37 @@ class Scheduler(
         for. Under Confidential Computing the copy would block this thread until
         the forward is done, so the worker issues it from its own thread instead.
         """
-        copy_fn = partial(
-            batch_result.copy_to_cpu,
-            return_logprob=batch.return_logprob,
-            return_hidden_states=batch.return_hidden_states,
-        )
         if batch_result.dllm_output_ready is not None:
             self.copy_stream.wait_event(batch_result.dllm_output_ready)
         else:
-            self.copy_stream.wait_stream(self.forward_stream)
+            _order_stream_after(
+                self.copy_stream,
+                self.forward_stream,
+                self._fwd_to_copy_event,
+            )
         if batch_result.side_stream_done is not None:
             self.copy_stream.wait_event(batch_result.side_stream_done)
         with self.copy_stream_ctx:
-            if not self.enable_async_d2h_copy:
-                copy_fn()
-            elif batch.return_hidden_states or batch.spec_algorithm.is_dspark():
+            if (
+                not self.enable_async_d2h_copy
+                or batch.return_hidden_states
+                or batch.spec_algorithm.is_dspark()
+            ):
                 # Hidden states and the DSpark accept lengths are views of CUDA
                 # graph buffers that the next replay rewrites; only a copy queued
                 # right behind this forward reads them in time.
-                copy_fn()
+                batch_result.copy_to_cpu(
+                    return_logprob=batch.return_logprob,
+                    return_hidden_states=batch.return_hidden_states,
+                    pinned_ring=self._d2h_pinned_ring,
+                    copy_stream=self.copy_stream,
+                )
             else:
+                copy_fn = partial(
+                    batch_result.copy_to_cpu,
+                    return_logprob=batch.return_logprob,
+                    return_hidden_states=batch.return_hidden_states,
+                )
                 batch_result.copy_done = self.async_d2h_worker.submit(copy_fn)
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_BATCH_RESULT)
