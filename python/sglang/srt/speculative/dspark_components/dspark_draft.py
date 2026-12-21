@@ -766,17 +766,19 @@ class DraftBlockProposer:
             draft_forward_batch.compute_spec_mrope_positions(
                 self.draft_model_runner, batch, seq_positions=draft_positions
             )
-        verify_window.iteration_ids.bind(
-            draft_forward_batch,
-            self.draft_model_runner.runner_ids,
-            cols=slice(0, query_token_num),
-        )
+        cols = slice(0, query_token_num)
         draft_ring_locs = getattr(verify_window, "draft_ring_locs", None)
-        if draft_ring_locs is not None:
+        if draft_ring_locs is None:
+            verify_window.iteration_ids.bind(
+                draft_forward_batch, self.draft_model_runner.runner_ids, cols=cols
+            )
+        else:
+            draft_forward_batch.iteration_ids = verify_window.iteration_ids
+            draft_forward_batch.iteration_cols = cols
             draft_forward_batch.out_cache_loc = draft_ring_locs.view(bs, -1)[
-                :, :query_token_num
+                :, cols
             ].reshape(-1)
-            draft_forward_batch.out_cache_loc_virtual = None
+            draft_forward_batch.out_cache_loc_is_physical = True
         self._fill_dp_moe_sync_metadata(draft_forward_batch, batch)
         graph_runner = self.draft_model_runner.decode_cuda_graph_runner
         runs_graph = graph_runner is not None and graph_runner.can_run_graph(

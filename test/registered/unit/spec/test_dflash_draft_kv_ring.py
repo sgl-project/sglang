@@ -33,6 +33,8 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
     alloc_verify_window,
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
+    CommitInjectCtx,
+    DsparkVerifyEpilogue,
     TargetVerifyExecutor,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -296,24 +298,25 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
             self.assertEqual(
                 self._resolve(_dspark_args(ml4), ml4), (True, "trtllm_mha")
             )
-            for flags in (dict(dcp_size=2), dict(attn_dp_size=2)):
+        with _switch(True):
+            for flags in (
+                dict(dcp_size=2),
+                dict(attn_dp_size=2),
+                dict(disaggregation_mode="decode"),
+            ):
                 with self.subTest(**flags):
                     self.assertEqual(
                         self._resolve(_dspark_args(ml4, **flags), ml4),
                         (True, "trtllm_mha"),
                     )
-        # Asked for, it also runs under PD.
-        with _switch(True):
-            self.assertEqual(
-                self._resolve(_dspark_args(ml4, disaggregation_mode="decode"), ml4),
-                (True, "trtllm_mha"),
-            )
 
     def test_off_where_it_does_not_fit_with_the_draft_backend_kept(self):
         """Unrequested, a ring that does not fit leaves the launch as it was."""
         ml4 = _ml4_config()
         cases = {
             "switched off": (False, _dspark_args(ml4), True),
+            "dcp": (None, _dspark_args(ml4, dcp_size=2), True),
+            "dp attention": (None, _dspark_args(ml4, attn_dp_size=2), True),
             "dcp pd": (
                 None,
                 _dspark_args(ml4, dcp_size=2, disaggregation_mode="decode"),
@@ -713,11 +716,7 @@ class TestDSparkWritesItsRing(CustomTestCase):
         seq_lens = torch.tensor([300, 3500])
         target_ids = 10**6 + torch.arange(bs * block)
 
-        def bind(batch, reader, *, cols=None):
-            batch.out_cache_loc = target_ids.view(bs, block)[:, cols].reshape(-1)
-            batch.out_cache_loc_virtual = batch.out_cache_loc
-
-        plan = SimpleNamespace(write_virtual=target_ids, bind=bind)
+        plan = SimpleNamespace(write_virtual=target_ids, bind=Mock())
         with patch(
             "sglang.srt.speculative.dflash_draft_ring.dflash_ring_block_locs",
             _block_locs_on_cpu,
@@ -779,9 +778,30 @@ class TestDSparkWritesItsRing(CustomTestCase):
                 embed_module=nn.Embedding(4, 2),
                 sampling_info=None,
             )
+        plan.bind.assert_not_called()
+        self.assertIs(captured[0].iteration_ids, plan)
+        self.assertEqual(captured[0].iteration_cols, slice(0, block - 1))
+        self.assertTrue(captured[0].out_cache_loc_is_physical)
         draft_block = expected.view(bs, block)[:, : block - 1].reshape(-1)
         self.assertTrue(torch.equal(captured[0].out_cache_loc, draft_block))
         self.assertIsNone(captured[0].out_cache_loc_virtual)
+
+        for dcp in (1, 4):
+            with self.subTest(dcp=dcp), published_topology(tp_size=4, dcp_size=dcp):
+                epilogue = DsparkVerifyEpilogue(
+                    max_bs=bs,
+                    verify_num_draft_tokens=block,
+                    device="cpu",
+                    tp_sync=None,
+                    commit_ctx=CommitInjectCtx(
+                        draft_model=None,
+                        block_pos_offsets=torch.arange(block),
+                        resolve_pool=lambda: ring.pool,
+                        resolve_req_to_token=lambda: None,
+                        kv_injector=injector,
+                    ),
+                )
+                self.assertEqual(epilogue.folds_static_commit, dcp == 1)
 
         executor = SimpleNamespace(
             kv_injector=injector, verify_num_draft_tokens=block, _pending_commit_kv=None

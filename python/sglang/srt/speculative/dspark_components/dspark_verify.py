@@ -43,6 +43,7 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -942,6 +943,8 @@ class DsparkVerifyEpilogue:
                     self.commit_ctx is not None
                     and getattr(self.commit_ctx.kv_injector, "draft_kv_ring", None)
                     is not None
+                    # DCP commits once after acceptance using the planned ring rows.
+                    and get_parallel().attn_dcp_size == 1
                 )
             )
         return self._folds_static_commit_cache

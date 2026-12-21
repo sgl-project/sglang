@@ -1406,6 +1406,8 @@ def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
     ):
         return
     cfg = resolving_view(server_args)
+    if not switch.is_set() and (cfg.dcp_size > 1 or attn_dp_enabled_of(cfg)):
+        return
     # PD peers resolve the ring on their own flags, so a pair must ask for it on both.
     if not switch.is_set() and cfg.disaggregation_mode != "null":
         logger.info(
