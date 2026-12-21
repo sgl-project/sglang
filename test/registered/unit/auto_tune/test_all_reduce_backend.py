@@ -19,7 +19,6 @@ import torch
 from sglang.auto_tune import all_reduce_backends as backends
 from sglang.auto_tune import all_reduce_worker as worker
 from sglang.auto_tune.round import COLUMNS, csv_files, read_meta, read_notes
-from sglang.auto_tune.scan_comms import resolve_kind
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -392,11 +391,11 @@ class ReadFactsTest(CustomTestCase):
         def close(self):
             pass
 
-    def _params(self, kind="plain", **overrides):
+    def _params(self, method="all_reduce", **overrides):
         base = {
             "qualname": "fake.Comm",
-            "kind": kind,
-            "methods": ("all_reduce",),
+            "method": method,
+            "methods": (method,),
             "quant_suffix": "",
             "quant": "FP",
             "lift_cap": False,
@@ -460,7 +459,7 @@ class PcieBackendTest(CustomTestCase):
     def _params(self):
         return {
             "qualname": "fake.Pcie",
-            "kind": "pcie",
+            "method": "pcie_ipc_all_reduce",
             "methods": ("pcie_ipc_all_reduce",),
             "quant_suffix": "",
             "quant": "FP",
@@ -505,7 +504,7 @@ class FlyBackendTest(CustomTestCase):
     def _params(self):
         return {
             "qualname": "fake.Fly",
-            "kind": "fly",
+            "method": "fly_ar",
             "methods": ("fly_ar",),
             "quant_suffix": "",
             "quant": "INT4",
@@ -549,7 +548,7 @@ class QuantBackendTest(CustomTestCase):
         comm = self.Comm()
         params = {
             "qualname": "fake.Quant",
-            "kind": "quant",
+            "method": "allreduce",
             "methods": ("allreduce",),
             "quant_suffix": "INT4",
             "quant": "INT4",
@@ -607,7 +606,7 @@ class CustomBackendTest(CustomTestCase):
         comm = self.Comm(cap, pool)
         params = {
             "qualname": "fake.Custom",
-            "kind": "custom",
+            "method": "custom_all_reduce",
             "methods": ("custom_all_reduce",),
             "quant_suffix": "",
             "quant": "FP",
@@ -729,7 +728,7 @@ class OpenBackendTest(CustomTestCase):
     ):
         params = {
             "qualname": "fake.Comm",
-            "kind": resolve_kind(methods),
+            "method": methods[0],
             "methods": methods,
             "quant_suffix": "",
             "quant": quant,

@@ -63,8 +63,8 @@ from typing import (
     TypedDict,
 )
 
+from sglang.auto_tune.all_reduce_backends import CALLABLE_METHODS, SCAN_DIRS
 from sglang.auto_tune.scan_comms import (
-    SCAN_DIRS,
     OpenerSpec,
     backend_plan,
     format_scan,
@@ -344,6 +344,7 @@ def plan_scanned_backends(
     ignore_scr_max_size: bool,
     qr_cast_bf16_to_fp16: bool,
     skip: Sequence[str],
+    callable_methods: Sequence[str] = CALLABLE_METHODS,
     fly_algorithm: str = "mesh",
     verbose: bool = False,
     raw_results_dir: Optional[str] = None,
@@ -354,8 +355,9 @@ def plan_scanned_backends(
     it before any torchrun starts. With ``raw_results_dir`` it also writes why each class that was left out is not in
     the plan to the notes of the raw results (see ``add_note``).
     """
-    scan = scan_aiter(aiter_dir)
-    sglang_scan = scan_sglang(sglang_dir)
+    methods = tuple(callable_methods) or CALLABLE_METHODS
+    scan = scan_aiter(aiter_dir, callable_methods=methods)
+    sglang_scan = scan_sglang(sglang_dir, callable_methods=methods)
     plan, skipped, defaulted, left_out = backend_plan(
         scan,
         sglang_scan,
@@ -494,7 +496,18 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
             "AITER pin, or when its accuracy is not acceptable. Repeat the "
             "flag, or pass several names after one --skip. Without it every "
             "class the scan plans is timed; the scan itself never plans "
-            "FlyDSLQuickAllReduce or DeviceCommunicatorBase (scan_comms._SKIP_CLASSES)."
+            "FlyDSLQuickAllReduce or DeviceCommunicatorBase (all_reduce_backends.SKIP_CLASSES)."
+        ),
+    )
+    parser.add_argument(
+        "--callable",
+        nargs="+",
+        action="append",
+        default=[],
+        metavar="METHOD",
+        help=(
+            "Method names to treat as callable all-reduce entry points, overriding "
+            "all_reduce_backends.CALLABLE_METHODS."
         ),
     )
     parser.add_argument(
@@ -532,6 +545,7 @@ class ScanKwargs(TypedDict):
     qr_cast_bf16_to_fp16: bool
     fly_algorithm: str
     skip: Tuple[str, ...]
+    callable_methods: Tuple[str, ...]
 
 
 def scan_kwargs(args: argparse.Namespace) -> ScanKwargs:
@@ -545,6 +559,9 @@ def scan_kwargs(args: argparse.Namespace) -> ScanKwargs:
         "qr_cast_bf16_to_fp16": bool(args.qr_cast_bf16_to_fp16),
         "fly_algorithm": args.fly_algorithm,
         "skip": tuple(name for names in args.skip for name in names),
+        "callable_methods": (
+            tuple(name for names in args.callable for name in names) or CALLABLE_METHODS
+        ),
     }
 
 
@@ -566,6 +583,8 @@ def _scan_cli_args(args: argparse.Namespace) -> List[str]:
             words += [option, tree]
     for names in args.skip:
         words += ["--skip", *names]
+    for names in args.callable:
+        words += ["--callable", *names]
     return words
 
 
