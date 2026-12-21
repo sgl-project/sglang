@@ -293,16 +293,18 @@ class MLUDSAIndexerMetadata(
                 logits, topk, seq_lens=lengths, next_n=1
             )
         invalid = indices < 0
-        columns = indices.clamp_min(0)
+        # TMO allocates indices here, so reuse their storage for in-page offsets.
+        columns = indices.clamp_min_(0)
         # Keep the 64-token fast path; other layouts use their actual page size.
         table = self.get_page_table_64()
         row_offsets = self.attn_metadata.page_table_row_offsets[row_slice]
         page_size = self.attn_metadata.page_size
         if page_size == 64:
-            page_columns, offsets = columns >> 6, columns & 63
+            page_columns = columns >> 6
+            offsets = columns.bitwise_and_(63)
         else:
             page_columns = torch.div(columns, page_size, rounding_mode="floor")
-            offsets = columns % page_size
+            offsets = columns.remainder_(page_size)
         page_ids = page_columns.add_(row_offsets[:, None])
         pages = table.reshape(-1).index_select(0, page_ids.reshape(-1)).view_as(indices)
         slots = pages.mul_(page_size).add_(offsets)
