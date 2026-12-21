@@ -356,6 +356,7 @@ class IndexerKPool(MultiPlatformOp):
             self.k_norm.bias,
             self.k_norm.variance_epsilon,
             out=key,
+            return_stats=False,
         )
         return rotate_activation(query), key, proj[:, d : 2 * d], proj[:, 2 * d :]
 

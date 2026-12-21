@@ -1131,6 +1131,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 is_rms_norm=True,
                 activation=self.norm.activation,
                 quant_heads=nv,
+                return_stats=False,
             )
             return self.out_proj(fp8)[0]
 
