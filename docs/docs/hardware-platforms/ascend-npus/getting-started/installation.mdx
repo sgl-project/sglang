@@ -284,17 +284,21 @@ For installation of Triton on Ascend nightly builds or from sources, follow [ins
 
 Download the [2026.11.0.post17 release](https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.11.0.post17) for PyTorch 2.13.0, Python 3.12, CANN 9.2.0, your host architecture, and your device. Follow the [installation guide](https://github.com/sgl-project/sgl-kernel-npu/blob/main/python/sgl_kernel_npu/README.md).
 
-<Note>
-Gemma-family models (including Qwen3.5) call `sgl_kernel_npu.norm.gemma_rmsnorm`,
-whose implementation is chosen when the wheel is built: the native `torch_npu`
-operator for A2/A3 Series, and ACLNN RMSNorm for 950PR/DT Series, which does not
-register that operator. **950PR/DT Series must install the `950` release
-package** (`950` appears in the asset name), or build from source with
-`bash build.sh -a kernels Ascend950PR_9599`, the target that package is built
-with. On 950PR/DT, an `a2` or `a3` package fails on the first Gemma forward,
-and so does a package from a release that predates this module; check with
-`python -c "import sgl_kernel_npu.norm.gemma_rmsnorm"`.
-</Note>
+For 950PR/DT, choose the release asset with `950` in its name.
+
+To build from source, load the CANN environment and run these commands from the
+[sgl-kernel-npu repository root](https://github.com/sgl-project/sgl-kernel-npu/blob/main/docs/build.md).
+Use `3510` for 950PR/DT or replace it with `2201` for A2/A3.
+
+```bash
+python3 setup.py --arch-version 3510
+python3 -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
+python3 -c "from sgl_kernel_npu.operators.norm import gemma_rmsnorm"
+```
+
+The last command checks that you can import Gemma RMSNorm. At runtime,
+`gemma_rmsnorm` calls `torch_npu.npu_gemma_rms_norm` on A2/A3 and
+`torch_npu.npu_rms_norm` with `1 + weight` on 950PR/DT.
 
 #### DeepEP-compatible Library
 
