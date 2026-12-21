@@ -113,6 +113,7 @@ RUN --mount=type=cache,target=/var/cache/apt,id=base-apt \
     infiniband-diags \
     perftest \
     # Development libraries
+    libdw-dev \
     libgoogle-glog-dev \
     libgtest-dev \
     libjsoncpp-dev \
