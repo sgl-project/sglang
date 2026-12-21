@@ -9,7 +9,11 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_schedule import (
     ScheduleVerifyLensTopk,
     compute_sort_survival,
+    schedule_verify_lens_topk_from_survival_fast_cpu,
 )
+from sglang.srt.utils import is_npu
+
+_is_npu = is_npu()
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.dp_attention import (
@@ -293,6 +297,11 @@ class DSparkVerifyPlanner:
         draft_input.verify_token_budget = self._budget_from_resolved(
             resolved=resolved, req_pool_indices_cpu=batch.req_pool_indices_cpu
         )
+        draft_input.verify_survival_cpu = (
+            self._budget_planner.last_survival_cpu
+            if (_is_npu and self._budget_planner is not None)
+            else None
+        )
         batch.spec_verify_tier_num_tokens = local_verify_tier_num_tokens(
             bs=batch.batch_size(),
             verify_token_budget=draft_input.verify_token_budget,
@@ -340,7 +349,11 @@ class DSparkVerifyPlanner:
         return full_tier is None or floor_tier != full_tier
 
     def _plan_verifies_every_draft(
-        self, *, num_reqs: int, budget: Optional[int]
+        self,
+        *,
+        num_reqs: int,
+        budget: Optional[int],
+        max_verify_len: Optional[int] = None,
     ) -> bool:
         """Whether the plan of ``budget`` replays the compact graph of the full
         block. Trimming it would only turn verified drafts into padding rows of
@@ -349,11 +362,16 @@ class DSparkVerifyPlanner:
             return True
         if not self._dynamic_graph_tier:
             return False
-        full_tier = self._compact_graph_tier(num_reqs * self.verify_num_draft_tokens)
+        cap_width = (
+            self.verify_num_draft_tokens
+            if max_verify_len is None
+            else min(int(max_verify_len), self.verify_num_draft_tokens)
+        )
+        full_tier = self._compact_graph_tier(num_reqs * cap_width)
         tier_num_tokens = local_verify_tier_num_tokens(
             bs=num_reqs,
             verify_token_budget=budget,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            verify_num_draft_tokens=cap_width,
             min_verify_len=self._schedule_cfg.min_verify_len,
         )
         return full_tier is not None and (
@@ -458,6 +476,7 @@ class DSparkVerifyPlanner:
         global_num_reqs: Optional[int] = None,
         dp_tier_num_tokens: Optional[int] = None,
         max_verify_len: Optional[int] = None,
+        survival_cpu: Optional[torch.Tensor] = None,
     ) -> Optional[RaggedVerifyLayout]:
         if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
             return None
@@ -468,48 +487,86 @@ class DSparkVerifyPlanner:
             else min(int(max_verify_len), self.verify_num_draft_tokens)
         )
         narrow_draft = effective_max_len < self.verify_num_draft_tokens
-        if (
-            self._ragged_verify_mode is RaggedVerifyMode.COMPACT
-            and not narrow_draft
-            and (
-                self.is_verify_all
-                or (
-                    dp_tier_num_tokens is None
-                    and self._plan_verifies_every_draft(
-                        num_reqs=num_reqs
-                        if global_num_reqs is None
-                        else global_num_reqs,
-                        budget=budget,
-                    )
+        if self._ragged_verify_mode is RaggedVerifyMode.COMPACT and (
+            self.is_verify_all
+            or (
+                dp_tier_num_tokens is None
+                and self._plan_verifies_every_draft(
+                    num_reqs=num_reqs
+                    if global_num_reqs is None
+                    else global_num_reqs,
+                    budget=budget,
+                    max_verify_len=effective_max_len,
                 )
             )
         ):
-            # Verify-all: the uniform layout (or None, past the captured grid)
-            # is constant per (bs, tier); serve it from cache instead of paying
-            # the per-step schedule and its host<->device round-trips.
-            key = (num_reqs, global_num_reqs)
+            # Verify-all (including narrowed adaptive draft blocks whose full
+            # width already fits the planned compact tier): serve from cache
+            # instead of paying per-step scheduling and host<->device round-trips.
+            key = (num_reqs, global_num_reqs, effective_max_len)
             if key not in self._uniform_layout_cache:
                 self._uniform_layout_cache[key] = uniform_ragged_layout(
                     bs=key[0],
                     device=device,
-                    verify_num_draft_tokens=self.verify_num_draft_tokens,
+                    verify_num_draft_tokens=effective_max_len,
                     ragged_verify_mode=self._ragged_verify_mode,
                     model_runner=self.model_runner,
                     tier_num_reqs=global_num_reqs,
                 )
             return self._uniform_layout_cache[key]
+
+        tier = self._resolve_verify_tier(
+            num_reqs=num_reqs,
+            global_num_reqs=global_num_reqs,
+            dp_tier_num_tokens=dp_tier_num_tokens,
+            budget=budget,
+            max_verify_len=effective_max_len,
+        )
+        aligned_budget = self._budget_aligned_to_graph_tier(
+            req_pool_indices=req_pool_indices,
+            budget=budget,
+            global_num_reqs=global_num_reqs,
+            dp_tier_num_tokens=dp_tier_num_tokens,
+            max_verify_len=effective_max_len,
+        )
+
+        # Ascend NPU zero-D2H fast path: schedule verify_lens directly on CPU from
+        # ConfidenceRelay's host survival probabilities (~20 us), then upload async
+        # H2D so _run_ragged never stalls on layout.verify_lens.cpu().tolist().
+        if (
+            _is_npu
+            and self._ragged_verify_mode is RaggedVerifyMode.COMPACT
+            and self._budget_planner is not None
+            and aligned_budget is not None
+            and survival_cpu is not None
+            and int(survival_cpu.shape[0]) == num_reqs
+            and tier.graph_num_tokens is not None
+            and not tier.exceeds_captured_grid
+            and get_parallel().tp_size == 1
+            and envs.SGLANG_NPU_DFLASH_CPU_SCHEDULE_VERIFY_LENS.get()
+        ):
+            verify_lens_cpu = schedule_verify_lens_topk_from_survival_fast_cpu(
+                survival_probs=survival_cpu,
+                budget=int(aligned_budget),
+                cfg=self._schedule_cfg,
+                max_verify_len=effective_max_len,
+            )
+            verify_lens_dev = torch.tensor(verify_lens_cpu, dtype=torch.int32).to(
+                device=device, non_blocking=True
+            )
+            return RaggedVerifyLayout._assemble_device(
+                verify_lens=verify_lens_dev,
+                graph_num_tokens=tier.graph_num_tokens,
+                verify_lens_cpu=verify_lens_cpu,
+                total_verify_tokens=sum(verify_lens_cpu),
+            )
+
         verify_lens = self._schedule_verify_lens(
             req_pool_indices=req_pool_indices,
             prefix_lens=prefix_lens,
             device=device,
             confidence=confidence,
-            budget=self._budget_aligned_to_graph_tier(
-                req_pool_indices=req_pool_indices,
-                budget=budget,
-                global_num_reqs=global_num_reqs,
-                dp_tier_num_tokens=dp_tier_num_tokens,
-                max_verify_len=effective_max_len,
-            ),
+            budget=aligned_budget,
             max_verify_len=effective_max_len if narrow_draft else None,
         )
         if verify_lens is None:
@@ -527,13 +584,6 @@ class DSparkVerifyPlanner:
                     tier_num_reqs=global_num_reqs,
                 )
             return None
-        bs = int(verify_lens.shape[0])
-        tier = self._resolve_verify_tier(
-            num_reqs=bs,
-            global_num_reqs=global_num_reqs,
-            dp_tier_num_tokens=dp_tier_num_tokens,
-            budget=budget,
-        )
         if tier.exceeds_captured_grid:
             return None
         graph_num_tokens_floor = tier.graph_num_tokens_floor
@@ -579,6 +629,7 @@ class DSparkVerifyPlanner:
             global_num_reqs=global_num_reqs,
             dp_tier_num_tokens=dp_tier_num_tokens,
             budget=budget,
+            max_verify_len=max_verify_len,
         )
         if tier.graph_num_tokens is None:
             return budget
@@ -601,10 +652,16 @@ class DSparkVerifyPlanner:
         global_num_reqs: Optional[int],
         dp_tier_num_tokens: Optional[int],
         budget: Optional[int],
+        max_verify_len: Optional[int] = None,
     ) -> VerifyTierResolution:
         """Single source for the ragged verify graph tier. Token sources, in
         priority order: the DP-gathered cross-rank tier, the local
         budget-derived tier (dynamic), or the full-block floor (None)."""
+        cap_width = (
+            self.verify_num_draft_tokens
+            if max_verify_len is None
+            else min(int(max_verify_len), self.verify_num_draft_tokens)
+        )
         tier_num_reqs = num_reqs if global_num_reqs is None else global_num_reqs
         if dp_tier_num_tokens is not None:
             assert global_num_reqs is not None, (
@@ -616,7 +673,7 @@ class DSparkVerifyPlanner:
             tier_num_tokens = local_verify_tier_num_tokens(
                 bs=tier_num_reqs,
                 verify_token_budget=budget,
-                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                verify_num_draft_tokens=cap_width,
                 min_verify_len=self._schedule_cfg.min_verify_len,
             )
         else:
@@ -624,13 +681,13 @@ class DSparkVerifyPlanner:
         graph_num_tokens_floor = verify_layout_graph_num_tokens_floor(
             num_reqs=tier_num_reqs,
             ragged_verify_mode=self._ragged_verify_mode,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            verify_num_draft_tokens=cap_width,
             model_runner=self.model_runner,
             tier_num_tokens=tier_num_tokens,
         )
         exceeds_captured_grid = ragged_layout_exceeds_captured_grid(
             num_reqs=tier_num_reqs,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            verify_num_draft_tokens=cap_width,
             model_runner=self.model_runner,
             tier_tokens_hint=tier_num_tokens,
         )
@@ -662,11 +719,19 @@ class DSparkVerifyPlanner:
     ) -> Optional[torch.Tensor]:
         if self._budget_planner is None or confidence is None or budget is None:
             return None
-        verify_lens = ScheduleVerifyLensTopk.execute(
-            confidence=confidence,
-            budget=budget,
-            cfg=self._schedule_cfg,
-        ).to(device=device, dtype=torch.int32)
+        if _is_npu:
+            verify_lens = ScheduleVerifyLensTopk.execute(
+                confidence=confidence,
+                budget=budget,
+                cfg=self._schedule_cfg,
+                max_verify_len=max_verify_len,
+            ).to(device=device, dtype=torch.int32)
+        else:
+            verify_lens = ScheduleVerifyLensTopk.execute(
+                confidence=confidence,
+                budget=budget,
+                cfg=self._schedule_cfg,
+            ).to(device=device, dtype=torch.int32)
         if max_verify_len is not None and max_verify_len < self.verify_num_draft_tokens:
             verify_lens = verify_lens.clamp_(max=int(max_verify_len))
         self._tp_sync.sync(SpecTpSyncSite.DSPARK_PLAN, verify_lens)
@@ -1071,6 +1136,7 @@ class HostConfidenceBudgetPlanner:
         self._model_runner = model_runner
         self.forced_budget_frac: Optional[float] = None
         self.last_decision: Optional[VerifyBudgetDecision] = None
+        self.last_survival_cpu: Optional[torch.Tensor] = None
         self.lag_steps = max(
             int(envs.SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS.get()), 1
         )
@@ -1097,6 +1163,7 @@ class HostConfidenceBudgetPlanner:
             lagged_generation=lagged_generation,
             current_generation=current_generation,
         )
+        self.last_survival_cpu = survival
         forced_frac = self.forced_budget_frac
         if forced_frac is not None:
             full_budget = int(survival[:, : self.cfg.resolved_max_verify_len()].numel())
@@ -1118,6 +1185,7 @@ class HostConfidenceBudgetPlanner:
 
     def note_non_decode_step(self) -> None:
         self.last_decision = None
+        self.last_survival_cpu = None
 
     def _shift_to_lag(
         self,

@@ -51,18 +51,88 @@ class ScheduleVerifyLensTopk:
         confidence: torch.Tensor,
         budget: int,
         cfg: DSparkScheduleConfig,
+        max_verify_len: int | None = None,
     ) -> torch.Tensor:
         if _is_npu:
             from sgl_kernel_npu.operators.sample import (
                 schedule_verify_lens_topk_triton as npu_schedule_verify_lens_topk,
             )
 
+            eff_conf = confidence
+            eff_cfg = cfg
+            if (
+                max_verify_len is not None
+                and int(max_verify_len) < cfg.resolved_max_verify_len()
+            ):
+                import msgspec
+
+                max_len = min(int(max_verify_len), cfg.resolved_max_verify_len())
+                cols = min(
+                    int(confidence.shape[1]),
+                    max(0, max_len - int(cfg.min_verify_len)),
+                )
+                if cols <= 0:
+                    lower_bound = max(int(cfg.min_verify_len), 1)
+                    return torch.full(
+                        (int(confidence.shape[0]),),
+                        min(lower_bound, max_len),
+                        dtype=torch.int32,
+                        device=confidence.device,
+                    )
+                eff_conf = confidence[:, :cols].contiguous()
+                eff_cfg = msgspec.structs.replace(
+                    cfg, gamma=cols, max_verify_len=max_len
+                )
             return npu_schedule_verify_lens_topk(
-                confidence=confidence, budget=budget, cfg=cfg
+                confidence=eff_conf, budget=budget, cfg=eff_cfg
             )
         return schedule_verify_lens_topk_triton(
             confidence=confidence, budget=budget, cfg=cfg
         )
+
+
+def schedule_verify_lens_topk_from_survival_fast_cpu(
+    *,
+    survival_probs: torch.Tensor,
+    budget: int,
+    cfg: DSparkScheduleConfig,
+    max_verify_len: int | None = None,
+) -> list[int]:
+    """Fast CPU top-k budget scheduler operating directly on ConfidenceRelay
+    survival probabilities (~20 us for bs<=64), matching NPU tie-breaking and
+    avoiding wasted budget above max_verify_len."""
+    num_requests, gamma = int(survival_probs.shape[0]), int(survival_probs.shape[1])
+    max_len = cfg.resolved_max_verify_len()
+    if max_verify_len is not None:
+        max_len = min(int(max_verify_len), max_len)
+    min_len = int(cfg.min_verify_len)
+    lower_bound = max(min_len, 1)
+    cols = min(gamma, max(0, max_len - min_len))
+    if num_requests == 0:
+        return []
+    selected_extra = torch.zeros(num_requests, dtype=torch.int32)
+    if budget > 0 and cols > 0:
+        cand = survival_probs[:, :cols].to(dtype=torch.float32)
+        valid = cand >= cfg.survival_eps
+        total_cand = int(cand.numel())
+        take = min(int(budget), total_cand)
+        if take >= total_cand:
+            selected_extra = valid.sum(dim=1, dtype=torch.int32)
+        else:
+            cand_t = cand.transpose(0, 1).contiguous()
+            valid_t = valid.transpose(0, 1).contiguous()
+            neg_key = torch.where(
+                valid_t,
+                -cand_t,
+                torch.full_like(cand_t, float("inf")),
+            ).reshape(-1)
+            order = torch.argsort(neg_key, stable=True)
+            chosen = order[:take]
+            chosen_reqs = (chosen % num_requests).to(torch.int64)
+            chosen_valid = valid_t.reshape(-1)[chosen].to(torch.int32)
+            selected_extra.scatter_add_(0, chosen_reqs, chosen_valid)
+    verify_lens = torch.clamp(selected_extra + min_len, min=lower_bound, max=max_len)
+    return verify_lens.tolist()
 
 
 def compute_sort_survival(confidence: torch.Tensor) -> torch.Tensor:

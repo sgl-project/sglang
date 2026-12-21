@@ -1474,6 +1474,10 @@ class Envs:
     # Opt-in max batch size using full-block static verify graphs under NPU DFlash
     # compact mode (0 = disabled by default so SPS cost tables are never bypassed).
     SGLANG_NPU_DFLASH_STATIC_VERIFY_MAX_BS = EnvInt(0)
+    # Opt-in: compute DFlash compact verify_lens on CPU from ConfidenceRelay's
+    # lagged survival probabilities (default False: exact-step confidence yields
+    # +12% higher c=16..64 throughput on Ascend 950PR via higher accept_len).
+    SGLANG_NPU_DFLASH_CPU_SCHEDULE_VERIFY_LENS = EnvBool(False)
     SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).

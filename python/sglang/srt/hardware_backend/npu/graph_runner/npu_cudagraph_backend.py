@@ -79,9 +79,20 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             initializer=self._device_module.set_device,
             initargs=(self._device_id,),
         )
-        # Event of the last replay; the next rebind waits on it so the device is
-        # done reading the host-side seq_lens array before we rewrite it.
+        # Event pool for the last replay; the next rebind waits on it so the
+        # device is done reading the host-side seq_lens array before we rewrite it.
         self._rebind_fence = None
+        self._rebind_events = (
+            self._device_module.Event(),
+            self._device_module.Event(),
+        )
+        self._rebind_event_idx = 0
+        self._cached_update_attr_name: Optional[str] = None
+        self._runner_kind_initialized = False
+        self._is_multi_layer_draft_extend = False
+        self._is_eagle_draft_extend = False
+        self._is_eagle_draft = False
+        self._needs_host_seq_lens_update = False
 
     @property
     def supports_shared_read_events(self) -> bool:
@@ -94,6 +105,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
     def get_update_attr_name(self):
         """Preserve each runner's existing captured attention update protocol."""
+        cached_attr = getattr(self, "_cached_update_attr_name", None)
+        if cached_attr is not None:
+            return cached_attr
         from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
             DecodeCudaGraphRunner,
         )
@@ -111,7 +125,8 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             self._decode_runner.model_runner.kv_cache_configurator.modelslim_cache_layout
             is not None
         ):
-            return "actual_seq_kvlen"
+            self._cached_update_attr_name = "actual_seq_kvlen"
+            return self._cached_update_attr_name
 
         # FIA V1 uses actual_seq_lengths_kv; FIA V2 uses actual_seq_kvlen.
         # Check specialized runners before their common decode base class.
@@ -122,9 +137,11 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         )
         for runner_type, attr_name in runner_update_attrs:
             if isinstance(self._decode_runner, runner_type):
+                self._cached_update_attr_name = attr_name
                 return attr_name
         if isinstance(self._decode_runner, DecodeCudaGraphRunner):
-            return self._decode_update_attr_name()
+            self._cached_update_attr_name = self._decode_update_attr_name()
+            return self._cached_update_attr_name
         raise TypeError(
             f"Unsupported NPU graph update runner: {type(self._decode_runner).__name__}"
         )
@@ -542,6 +559,41 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     def replay_session(self):
         yield
 
+    def _init_runner_dispatch_flags(self, runner) -> None:
+        from sglang.srt.speculative import (
+            multi_layer_eagle_draft_extend_cuda_graph_runner as multi_layer,
+        )
+        from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+            EAGLEDraftCudaGraphRunner,
+        )
+        from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
+            EAGLEDraftExtendCudaGraphRunner,
+        )
+
+        self._is_multi_layer_draft_extend = isinstance(
+            runner, multi_layer.MultiLayerEagleDraftExtendCudaGraphRunner
+        )
+        # The EAGLE draft check must precede the decode fallback:
+        # EAGLEDraftCudaGraphRunner also subclasses DecodeCudaGraphRunner.
+        self._is_eagle_draft_extend = isinstance(
+            runner, EAGLEDraftExtendCudaGraphRunner
+        )
+        self._is_eagle_draft = isinstance(runner, EAGLEDraftCudaGraphRunner)
+        hf_config = runner.model_runner.model_config.hf_config
+        attn_backend = getattr(runner, "attn_backend", None)
+        full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
+        needs_cpu_seq_lens = getattr(attn_backend, "needs_cpu_seq_lens", True)
+        # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
+        if getattr(full_attn_backend, "use_quant_flash_attn", False):
+            needs_cpu_seq_lens = False
+        # The old multi-layer runner always updated Host lengths. Preserve
+        # that contract independently of the generic DSA/V4 opt-out.
+        self._needs_host_seq_lens_update = self._is_multi_layer_draft_extend or (
+            needs_cpu_seq_lens
+            and not (is_deepseek_dsa(hf_config) or is_deepseek_v4(hf_config))
+        )
+        self._runner_kind_initialized = True
+
     def replay(
         self,
         shape_key: ShapeKey,
@@ -550,15 +602,10 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     ) -> Any:
         runner = self._decode_runner
         if runner is not None:
-            from sglang.srt.speculative import (
-                multi_layer_eagle_draft_extend_cuda_graph_runner as multi_layer,
-            )
-
-            is_multi_layer_draft_extend = isinstance(
-                runner, multi_layer.MultiLayerEagleDraftExtendCudaGraphRunner
-            )
+            if not getattr(self, "_runner_kind_initialized", False):
+                self._init_runner_dispatch_flags(runner)
             if (
-                is_multi_layer_draft_extend
+                self._is_multi_layer_draft_extend
                 and static_forward_batch.seq_lens_cpu is None
             ):
                 # The shared runner propagates a missing live mirror as None.
@@ -567,43 +614,22 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                     "Multi-layer draft-extend NPU graph replay requires current "
                     "CPU sequence lengths."
                 )
-            hf_config = runner.model_runner.model_config.hf_config
-            attn_backend = getattr(runner, "attn_backend", None)
-            full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
-            needs_cpu_seq_lens = getattr(attn_backend, "needs_cpu_seq_lens", True)
-            # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
-            if getattr(full_attn_backend, "use_quant_flash_attn", False):
-                needs_cpu_seq_lens = False
-            # The old multi-layer runner always updated Host lengths. Preserve
-            # that contract independently of the generic DSA/V4 opt-out.
-            if is_multi_layer_draft_extend or (
-                needs_cpu_seq_lens
-                and not (is_deepseek_dsa(hf_config) or is_deepseek_v4(hf_config))
-            ):
-                # The EAGLE draft check must precede the decode fallback:
-                # EAGLEDraftCudaGraphRunner also subclasses
-                # DecodeCudaGraphRunner.
-                from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
-                    EAGLEDraftCudaGraphRunner,
-                )
-                from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
-                    EAGLEDraftExtendCudaGraphRunner,
-                )
-
-                if isinstance(runner, EAGLEDraftExtendCudaGraphRunner):
+            if self._needs_host_seq_lens_update:
+                if self._is_eagle_draft_extend:
                     cpu_update_input = self._eagle_draft_extend_update_lengths(
                         runner, static_forward_batch
                     )
                     return self.replay_with_input_update(
                         shape_key, seq_lens=None, cpu_update_input=cpu_update_input
                     )
-                if isinstance(runner, EAGLEDraftCudaGraphRunner):
+                if self._is_eagle_draft:
                     cpu_update_input = self._build_eagle_draft_update_payload(
                         static_forward_batch
                     )
                     return self.replay_with_input_update(
                         shape_key, seq_lens=None, cpu_update_input=cpu_update_input
                     )
+                attn_backend = getattr(runner, "attn_backend", None)
                 _attn_meta = getattr(attn_backend, "forward_metadata", None)
                 _ragged_qlen = (
                     getattr(_attn_meta, "actual_seq_qlen_cpu_list", None)
@@ -690,7 +716,13 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         graph.replay()
         update_future.result()
 
-        fence = self._device_module.Event()
+        events = getattr(self, "_rebind_events", None)
+        if events is None:
+            events = (self._device_module.Event(), self._device_module.Event())
+            self._rebind_events = events
+            self._rebind_event_idx = 0
+        fence = events[self._rebind_event_idx]
+        self._rebind_event_idx ^= 1
         fence.record()
         self._rebind_fence = fence
         return self._outputs[shape_key]

@@ -37,6 +37,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     should_apply_lm_head_quant_method,
 )
+from sglang.srt.layers.sampling_renorm import min_p_renorm_prob
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -98,6 +99,8 @@ from sglang.srt.speculative.dflash_sparse_verify import (
     SparseSupport,
 )
 from sglang.srt.speculative.dflash_utils import (
+    _dflash_top_k_renorm_prob,
+    _dflash_top_p_renorm_prob,
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
     block_accept_tokens,
@@ -200,6 +203,33 @@ def _npu_selector_sampling_available() -> bool:
         return chain_speculative_sampling is not None
     except Exception:
         return False
+
+
+@functools.lru_cache(maxsize=None)
+def _resolve_npu_muse_tl_op(name: str):
+    """Resolve an optional Ascend 950 TileLang op from sgl_kernel_npu (preferred)
+    or the local sglang NPU module shim; returns None when unavailable."""
+    if not _is_npu:
+        return None
+    try:
+        from sgl_kernel_npu.operators.speculative import muse_glimmer as _sgl_mg
+
+        if _sgl_mg.is_muse_glimmer_tilelang_available():
+            fn = getattr(_sgl_mg, name, None)
+            if fn is not None:
+                return fn
+    except Exception:
+        pass
+    try:
+        from sglang.srt.hardware_backend.npu.modules import (
+            muse_glimmer_tilelang as _local_mg,
+        )
+
+        if _local_mg.is_tilelang_available():
+            return getattr(_local_mg, name, None)
+    except Exception:
+        pass
+    return None
 
 
 if TYPE_CHECKING:
@@ -475,6 +505,38 @@ class _SelectorDraftSampler:
                 ),
             )
             return
+        if hs.device.type == "npu":
+            tl_walk = _resolve_npu_muse_tl_op("fused_dflash_selector_walk_and_confidence")
+            if tl_walk is not None:
+                pred_hidden = _draft_rows(self.draft_model, hs)
+                with draft_model_scope():
+                    cand_2d, unary_2d = self.draft_model.compute_candidates(
+                        pred_hidden.reshape(-1, pred_hidden.shape[-1])
+                    )
+                    hidden_proj = self.selector.hidden_projection(pred_hidden)
+                cand_3d = cand_2d.view(bs, active_gamma, -1)
+                unary_3d = unary_2d.view(bs, active_gamma, -1)
+                unif_buf = self.uniforms[:bs].uniform_()
+                est = self.acceptance_estimator
+                if tl_walk(
+                    predecessor_codebook=self.selector.predecessor_codebook,
+                    successor_codebook=self.selector.successor_codebook,
+                    hidden_proj=hidden_proj.contiguous(),
+                    candidate_ids=cand_3d.contiguous(),
+                    unary_logits=unary_3d.contiguous(),
+                    anchor_token_ids=block_ids[:, 0].contiguous(),
+                    uniforms=unif_buf,
+                    temperatures=self.temperatures[:bs],
+                    greedy_mask=self.greedy_mask[:bs],
+                    tokens_out=self.out[: bs * active_gamma].view(bs, active_gamma),
+                    candidate_out=self.candidate_out[:bs],
+                    q_out=self.q_out[:bs],
+                    slope=est.slope if est is not None else None,
+                    intercepts=est.intercepts if est is not None else None,
+                    features_out=self.feature_out[:bs] if est is not None else None,
+                    confidence_out=self.confidence_out[:bs] if est is not None else None,
+                ):
+                    return
         candidate_ids, scores = _selector_lattice(self.draft_model, hs, block_ids[:, 0])
         # In-graph philox draw: each replay advances the generator and redraws.
         tokens, q_rows = self.selector.sample_path(
@@ -1222,6 +1284,37 @@ class DFlashWorkerV2(BaseSpecWorker):
         return SIMULATE_ACC_LEN > 0 or (
             self._selector_sample is None and not is_dflash_sampling_verify_available()
         )
+
+    def _can_use_npu_compact_sparse_verify(
+        self, verify: VerifyStep, draft_input
+    ) -> bool:
+        """Whether NPU sampled verify can consume deferred BF16 logits directly,
+        skipping compact->strided scatter, dense FP32 softcap materialization,
+        and dense ``[bs * gamma, vocab]`` ``draft_probs`` allocation."""
+        if (
+            not _is_npu
+            or os.environ.get("SGLANG_NPU_DFLASH_SPARSE_VERIFY", "1")
+            .strip()
+            .lower()
+            in ("0", "false", "no", "off")
+            or self._target_logits_processor is None
+            or self._selector_sample is None
+            or self._block_verification
+            or SIMULATE_ACC_LEN > 0
+            or get_parallel().tp_size != 1
+        ):
+            return False
+        sampling_info = verify.batch.sampling_info
+        facts = sampling_info.facts
+        if (
+            verify.batch.return_logprob
+            or facts.all_greedy
+            or facts.edits_logits
+            or sampling_info.sampling_mask_batch_indices is not None
+            or sampling_info.request_filtered_rows is not None
+        ):
+            return False
+        return True
 
     @property
     def spec_v2_attn_backends(self) -> tuple:
@@ -2453,6 +2546,465 @@ class DFlashWorkerV2(BaseSpecWorker):
             cap_trim_lens,
         )
 
+    def _npu_compact_selector_sampling_accept(
+        self,
+        *,
+        candidates: torch.Tensor,
+        raw_logits: torch.Tensor,
+        target_lp: LogitsProcessor,
+        candidate_ids: torch.Tensor,
+        q_rows: torch.Tensor,
+        sampling_info,
+        draft_input,
+        compact_layout: Optional[RaggedVerifyLayout] = None,
+        cutoff_verify_lens: Optional[torch.Tensor] = None,
+        uniform_samples: Optional[torch.Tensor] = None,
+        uniform_samples_final: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """NPU sparse/compact selector-sampled verify directly on deferred BF16 logits.
+
+        Path A (``need_top_k and 0 < max_top_k <= 128``):
+            Runs ``torch.topk`` directly on raw compact BF16 logits, applies
+            ``logit_scale`` + ``final_logit_softcapping`` + temperature on only
+            the top-K values, uses single-pass TileLang ``fused_bf16_softcap_lse``
+            for exact joint ``top_k + top_p`` mass rescaling (plus optional
+            ``min_p``), and runs vectorized sparse chain rejection & residual
+            bonus sampling with zero ``[T, V]`` FP32 or ``draft_probs`` tensors.
+        Path B (``top_k == -1`` or ``max_top_k > 128``):
+            Materializes FP32 logits only for the compact ``T_real`` rows,
+            avoids ``[bs * gamma, V]`` ``draft_probs`` entirely, and subtracts
+            only the 16 sparse selector entries on the ``bs`` final rows.
+        """
+        fused_bf16_softcap_lse = _resolve_npu_muse_tl_op("fused_bf16_softcap_lse")
+        fused_dflash_sparse_chain_accept = _resolve_npu_muse_tl_op(
+            "fused_dflash_sparse_chain_accept"
+        )
+        fused_scale_softcap_to_fp32 = _resolve_npu_muse_tl_op(
+            "fused_scale_softcap_to_fp32"
+        )
+
+        bs, block = candidates.shape
+        device = candidates.device
+        active_gamma = int(candidate_ids.shape[1])
+        active_block = active_gamma + 1
+        valid_vocab = int(target_lp.valid_vocab_limit)
+        if valid_vocab > int(raw_logits.shape[-1]):
+            valid_vocab = int(raw_logits.shape[-1])
+        logit_scale = target_lp.logit_scale
+        softcap = target_lp.final_logit_softcapping
+        if softcap is not None and float(softcap) <= 0.0:
+            softcap = None
+
+        if compact_layout is not None:
+            if compact_layout.total_verify_tokens is not None:
+                t_real = min(
+                    int(compact_layout.total_verify_tokens), int(raw_logits.shape[0])
+                )
+            else:
+                t_real = int(raw_logits.shape[0])
+            raw_real = raw_logits[:t_real].contiguous()
+            cand_active = candidates[:, :active_block]
+        else:
+            if active_block < block:
+                raw_real = (
+                    raw_logits.view(bs, block, -1)[:, :active_block, :]
+                    .contiguous()
+                    .reshape(bs * active_block, -1)
+                )
+                cand_active = candidates[:, :active_block]
+            else:
+                raw_real = raw_logits.contiguous()
+                cand_active = candidates
+            t_real = int(raw_real.shape[0])
+
+        req_temps = sampling_info.temperatures.reshape(bs).to(
+            device=device, dtype=torch.float32
+        )
+
+        if uniform_samples is None and uniform_samples_final is None:
+            all_coins = torch.rand(
+                (bs, active_gamma + 1), dtype=torch.float32, device=device
+            )
+            coins = all_coins[:, :active_gamma]
+            coins_final = all_coins[:, active_gamma]
+        else:
+            if uniform_samples is None:
+                coins = torch.rand(
+                    (bs, active_gamma), dtype=torch.float32, device=device
+                )
+            else:
+                coins = uniform_samples[:, :active_gamma].to(
+                    device=device, dtype=torch.float32
+                )
+            if uniform_samples_final is None:
+                coins_final = torch.rand((bs,), dtype=torch.float32, device=device)
+            else:
+                coins_final = uniform_samples_final.to(
+                    device=device, dtype=torch.float32
+                )
+
+        facts = sampling_info.facts
+        need_top_k = bool(facts.need_top_k)
+        need_top_p = bool(facts.need_top_p)
+        need_min_p = bool(facts.need_min_p)
+        max_top_k = getattr(draft_input, "max_top_k", None)
+        uniform_top_k_value = getattr(draft_input, "uniform_top_k_value", None)
+        if need_top_k and max_top_k is None:
+            max_top_k = int(sampling_info.top_ks.max().item())
+        if max_top_k is not None:
+            max_top_k = max(1, min(int(max_top_k), valid_vocab))
+
+        use_path_a = (
+            need_top_k
+            and max_top_k is not None
+            and 0 < max_top_k <= 128
+            and max_top_k < valid_vocab
+        )
+
+        if use_path_a:
+            k_ext = int(max_top_k)
+            src_bf16 = (
+                raw_real
+                if valid_vocab == int(raw_real.shape[1])
+                else raw_real[:, :valid_vocab]
+            )
+            topk_raw, topk_ids = torch.topk(
+                src_bf16, k=k_ext, dim=-1, largest=True, sorted=True
+            )
+            full_lse = None
+            row_temps_cached = None
+            if need_top_p:
+                if compact_layout is not None:
+                    row_temps_cached = torch.repeat_interleave(
+                        req_temps,
+                        compact_layout.verify_lens.to(
+                            device=device, dtype=torch.int64
+                        ),
+                        output_size=t_real,
+                    ).clamp_min(1e-5)
+                else:
+                    row_temps_cached = req_temps.repeat_interleave(
+                        active_block
+                    ).clamp_min(1e-5)
+                rmax_raw = topk_raw[:, 0].float()
+                if logit_scale is not None and float(logit_scale) != 1.0:
+                    rmax_raw = rmax_raw * float(logit_scale)
+                if softcap is not None:
+                    cap_f = float(softcap)
+                    rmax_raw = cap_f * torch.tanh(rmax_raw / cap_f)
+                rmax_scaled = (rmax_raw / row_temps_cached).contiguous()
+                full_lse = (
+                    fused_bf16_softcap_lse(
+                        raw_real,
+                        row_temps_cached,
+                        valid_vocab=valid_vocab,
+                        logit_scale=logit_scale,
+                        softcap=softcap,
+                        row_max=rmax_scaled,
+                    )
+                    if fused_bf16_softcap_lse is not None
+                    else None
+                )
+                if full_lse is None:
+                    fp = raw_real[:, :valid_vocab].float()
+                    if logit_scale is not None and float(logit_scale) != 1.0:
+                        fp = fp * float(logit_scale)
+                    if softcap is not None:
+                        cap_f = float(softcap)
+                        fp = cap_f * torch.tanh(fp / cap_f)
+                    full_lse = torch.logsumexp(
+                        fp / row_temps_cached.unsqueeze(1), dim=-1
+                    )
+
+            if compact_layout is not None:
+                starts_i32 = compact_layout.extend_start_loc
+                vlens_i32 = compact_layout.verify_lens
+            else:
+                starts_i32 = torch.arange(
+                    0, bs * active_block, active_block, dtype=torch.int32, device=device
+                )
+                vlens_i32 = (
+                    cutoff_verify_lens
+                    if cutoff_verify_lens is not None
+                    else torch.full((bs,), active_block, dtype=torch.int32, device=device)
+                )
+
+            tl_res = (
+                fused_dflash_sparse_chain_accept(
+                    topk_vals=topk_raw,
+                    topk_ids=topk_ids,
+                    full_lse=full_lse,
+                    candidates=candidates,
+                    candidate_ids=candidate_ids,
+                    q_rows=q_rows,
+                    temperatures=req_temps,
+                    top_ks=sampling_info.top_ks,
+                    top_ps=(
+                        sampling_info.top_ps
+                        if need_top_p and sampling_info.top_ps is not None
+                        else torch.ones((bs,), dtype=torch.float32, device=device)
+                    ),
+                    min_ps=(
+                        sampling_info.min_ps
+                        if need_min_p and sampling_info.min_ps is not None
+                        else torch.zeros((bs,), dtype=torch.float32, device=device)
+                    ),
+                    coins=coins,
+                    coins_final=coins_final,
+                    starts=starts_i32,
+                    vlens=vlens_i32,
+                    compact_mode=(compact_layout is not None),
+                    need_top_p=need_top_p,
+                    need_min_p=need_min_p,
+                    logit_scale=logit_scale,
+                    softcap=softcap,
+                )
+                if fused_dflash_sparse_chain_accept is not None
+                else None
+            )
+            if tl_res is not None:
+                return tl_res
+
+        q_rows_f = q_rows.float()
+        cand_ids_i64 = candidate_ids.to(torch.int64)
+        req_arange = torch.arange(bs, device=device, dtype=torch.int64)
+        slots = torch.arange(active_block, device=device, dtype=torch.int64).unsqueeze(0)
+
+        if compact_layout is not None:
+            vlens = compact_layout.verify_lens.to(
+                device=device, dtype=torch.int64
+            ).clamp(min=1, max=active_block)
+            starts = compact_layout.extend_start_loc.to(
+                device=device, dtype=torch.int64
+            )
+            slot_valid = slots < vlens.unsqueeze(1)
+            row_map = torch.where(
+                slot_valid,
+                (starts.unsqueeze(1) + slots).clamp(max=max(t_real - 1, 0)),
+                torch.zeros((), device=device, dtype=torch.int64),
+            )
+            row_req = torch.zeros((t_real,), device=device, dtype=torch.int64)
+            valid_compact_rows = row_map[slot_valid]
+            valid_req_ids = req_arange.unsqueeze(1).expand(bs, active_block)[slot_valid]
+            row_req.scatter_(0, valid_compact_rows, valid_req_ids)
+            max_verified_drafts = (vlens - 1).to(torch.int32)
+        else:
+            vlens = None
+            slot_valid = None
+            row_map = torch.arange(
+                bs * active_block, device=device, dtype=torch.int64
+            ).view(bs, active_block)
+            row_req = req_arange.repeat_interleave(active_block)
+            max_verified_drafts = torch.full(
+                (bs,), active_gamma, device=device, dtype=torch.int32
+            )
+
+        row_temps = req_temps[row_req].clamp_min(1e-5)
+
+        if use_path_a:
+            topk_logits = topk_raw.float()
+            if logit_scale is not None and float(logit_scale) != 1.0:
+                topk_logits = topk_logits * float(logit_scale)
+            if softcap is not None:
+                cap_f = float(softcap)
+                topk_logits = cap_f * torch.tanh(topk_logits / cap_f)
+            topk_logits = topk_logits / row_temps.unsqueeze(1)
+
+            req_top_ks = (
+                sampling_info.top_ks.reshape(bs)
+                .to(device=device, dtype=torch.int64)
+                .clamp(min=1, max=k_ext)
+            )
+            if uniform_top_k_value is None or int(uniform_top_k_value) != k_ext:
+                row_top_ks = req_top_ks[row_req]
+                ranks = torch.arange(k_ext, device=device, dtype=torch.int64).unsqueeze(
+                    0
+                )
+                topk_logits = topk_logits.masked_fill(
+                    ranks >= row_top_ks.unsqueeze(1), float("-inf")
+                )
+
+            topk_probs = torch.softmax(topk_logits, dim=-1)
+            if need_top_p:
+                row_top_ps = sampling_info.top_ps.reshape(bs).to(
+                    device=device, dtype=torch.float32
+                )[row_req]
+                topk_lse = torch.logsumexp(topk_logits, dim=-1)
+                topk_mass = torch.exp(topk_lse - full_lse).clamp_min(1e-30)
+                adjusted_top_ps = torch.clamp(row_top_ps / topk_mass, max=1.0)
+                probs_sum = torch.cumsum(topk_probs, dim=-1)
+                topk_probs = topk_probs.masked_fill(
+                    (probs_sum - topk_probs) > adjusted_top_ps.unsqueeze(1), 0.0
+                )
+                topk_probs = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp_min(
+                    1e-30
+                )
+
+            if need_min_p:
+                row_min_ps = sampling_info.min_ps.reshape(bs).to(
+                    device=device, dtype=torch.float32
+                )[row_req]
+                topk_probs = min_p_renorm_prob(topk_probs, row_min_ps)
+
+            p_ids = topk_ids[row_map]  # [bs, active_block, k_ext]
+            p_vals = topk_probs[row_map]  # [bs, active_block, k_ext]
+            draft_toks = cand_active[:, 1:active_block].to(torch.int64)
+            p_tok = (
+                p_vals[:, :active_gamma, :]
+                * (p_ids[:, :active_gamma, :] == draft_toks.unsqueeze(-1))
+            ).sum(dim=-1)
+            q_tok = (
+                q_rows_f * (cand_ids_i64 == draft_toks.unsqueeze(-1))
+            ).sum(dim=-1)
+            accepted_step = (q_tok > 0.0) & (q_tok <= 1.0) & (coins * q_tok < p_tok)
+            if slot_valid is not None:
+                accepted_step = accepted_step & slot_valid[:, 1:active_block]
+            num_correct_drafts = (
+                torch.cumprod(accepted_step.to(torch.int32), dim=-1)
+                .sum(dim=-1)
+                .to(torch.int32)
+            )
+
+            if compact_layout is None and cutoff_verify_lens is not None:
+                max_corr = (
+                    cutoff_verify_lens.to(device=device, dtype=torch.int32) - 1
+                ).clamp(min=0, max=active_gamma)
+                cap_trim_lens = (num_correct_drafts - max_corr).clamp(min=0)
+                num_correct_drafts = torch.minimum(num_correct_drafts, max_corr)
+            else:
+                cap_trim_lens = torch.zeros_like(num_correct_drafts)
+
+            cur_slot = num_correct_drafts.to(torch.int64)
+            b_ids = p_ids[req_arange, cur_slot]  # [bs, k_ext]
+            b_p = p_vals[req_arange, cur_slot]  # [bs, k_ext]
+            safe_q_slot = cur_slot.clamp(max=max(active_gamma - 1, 0))
+            b_q_ids = cand_ids_i64[req_arange, safe_q_slot]  # [bs, K_sel]
+            b_q_vals = q_rows_f[req_arange, safe_q_slot]  # [bs, K_sel]
+            match = b_ids.unsqueeze(-1) == b_q_ids.unsqueeze(-2)
+            q_on_sup = (match * b_q_vals.unsqueeze(-2)).sum(dim=-1)
+            q_on_sup = torch.where(
+                (q_on_sup >= 0.0) & (q_on_sup <= 1.0), q_on_sup, 0.0
+            )
+            is_rejected = (cap_trim_lens == 0) & (
+                num_correct_drafts < max_verified_drafts
+            )
+            res_p = torch.where(
+                is_rejected.unsqueeze(-1), (b_p - q_on_sup).clamp_min(0.0), b_p
+            )
+            norm_sum = res_p.sum(dim=-1, keepdim=True)
+            res_p = torch.where(norm_sum > 0.0, res_p, b_p)
+            norm_sum = res_p.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+
+            cdf = torch.cumsum(res_p, dim=-1)
+            target_u = coins_final.unsqueeze(-1) * norm_sum
+            ge = cdf > target_u
+            has_ge = ge.any(dim=-1)
+            first_ge = torch.argmax(ge.to(torch.int32), dim=-1)
+            k_pos = torch.arange(k_ext, device=device, dtype=torch.int64).unsqueeze(0)
+            last_pos = torch.where(
+                res_p > 0.0, k_pos, torch.zeros_like(k_pos)
+            ).amax(dim=-1)
+            chosen_k = torch.where(has_ge, first_ge.to(torch.int64), last_pos)
+            bonus_tokens = b_ids[req_arange, chosen_k].to(torch.int64)
+            if compact_layout is None and cutoff_verify_lens is not None:
+                trimmed_tok = cand_active[
+                    req_arange, (cur_slot + 1).clamp(max=active_block - 1)
+                ].to(torch.int64)
+                bonus_tokens = torch.where(cap_trim_lens > 0, trimmed_tok, bonus_tokens)
+            return num_correct_drafts, bonus_tokens, cap_trim_lens
+
+        # Path B: full-vocab (top_k == -1 or max_top_k > 128) on compact rows only,
+        # never allocating [bs * gamma, vocab] draft_probs.
+        fp_logits = None
+        if softcap is not None and fused_scale_softcap_to_fp32 is not None:
+            fp_logits = fused_scale_softcap_to_fp32(
+                raw_real, valid_vocab, logit_scale, float(softcap)
+            )
+        if fp_logits is None:
+            fp_logits = raw_real[:, :valid_vocab].float()
+            if logit_scale is not None and float(logit_scale) != 1.0:
+                fp_logits = fp_logits * float(logit_scale)
+            if softcap is not None:
+                cap_f = float(softcap)
+                fp_logits = cap_f * torch.tanh(fp_logits / cap_f)
+
+        compact_probs = torch.softmax(fp_logits / row_temps.unsqueeze(1), dim=-1)
+        del fp_logits
+        if need_top_p:
+            row_top_ps = sampling_info.top_ps.reshape(bs).to(
+                device=device, dtype=torch.float32
+            )[row_req]
+            compact_probs = _dflash_top_p_renorm_prob(compact_probs, row_top_ps)
+        if need_top_k:
+            row_top_ks = (
+                sampling_info.top_ks.reshape(bs)
+                .to(device=device, dtype=torch.int64)[row_req]
+                .clamp(min=1, max=valid_vocab)
+            )
+            compact_probs = _dflash_top_k_renorm_prob(compact_probs, row_top_ks)
+        if need_min_p:
+            row_min_ps = sampling_info.min_ps.reshape(bs).to(
+                device=device, dtype=torch.float32
+            )[row_req]
+            compact_probs = min_p_renorm_prob(compact_probs, row_min_ps)
+
+        draft_toks = cand_active[:, 1:active_block].to(torch.int64)
+        draft_rows = row_map[:, :active_gamma]
+        p_tok = compact_probs[draft_rows, draft_toks.clamp(min=0, max=valid_vocab - 1)]
+        q_tok = (q_rows_f * (cand_ids_i64 == draft_toks.unsqueeze(-1))).sum(dim=-1)
+        accepted_step = (q_tok > 0.0) & (q_tok <= 1.0) & (coins * q_tok < p_tok)
+        if slot_valid is not None:
+            accepted_step = accepted_step & slot_valid[:, 1:active_block]
+        num_correct_drafts = (
+            torch.cumprod(accepted_step.to(torch.int32), dim=-1)
+            .sum(dim=-1)
+            .to(torch.int32)
+        )
+        if compact_layout is None and cutoff_verify_lens is not None:
+            max_corr = (
+                cutoff_verify_lens.to(device=device, dtype=torch.int32) - 1
+            ).clamp(min=0, max=active_gamma)
+            cap_trim_lens = (num_correct_drafts - max_corr).clamp(min=0)
+            num_correct_drafts = torch.minimum(num_correct_drafts, max_corr)
+        else:
+            cap_trim_lens = torch.zeros_like(num_correct_drafts)
+
+        cur_slot = num_correct_drafts.to(torch.int64)
+        final_rows = row_map[req_arange, cur_slot]
+        final_p = compact_probs[final_rows].clone()  # [bs, valid_vocab]
+        del compact_probs
+        orig_final_p = final_p.clone()
+        is_rejected = (cap_trim_lens == 0) & (num_correct_drafts < max_verified_drafts)
+        safe_q_slot = cur_slot.clamp(max=max(active_gamma - 1, 0))
+        b_q_ids = cand_ids_i64[req_arange, safe_q_slot].clamp(
+            min=0, max=valid_vocab - 1
+        )
+        b_q_vals = q_rows_f[req_arange, safe_q_slot]
+        b_q_vals = torch.where(
+            is_rejected.unsqueeze(-1) & (b_q_vals >= 0.0) & (b_q_vals <= 1.0),
+            b_q_vals,
+            0.0,
+        )
+        final_p.scatter_add_(-1, b_q_ids, -b_q_vals)
+        final_p.clamp_min_(0.0)
+        norm_sum = final_p.sum(dim=-1, keepdim=True)
+        final_p = torch.where(norm_sum > 0.0, final_p, orig_final_p)
+        norm_sum = final_p.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+
+        cdf = torch.cumsum(final_p, dim=-1)
+        target_u = coins_final.unsqueeze(-1) * norm_sum
+        ge = cdf > target_u
+        has_ge = ge.any(dim=-1)
+        first_ge = torch.argmax(ge.to(torch.int32), dim=-1).to(torch.int64)
+        fallback_tok = torch.argmax(final_p, dim=-1).to(torch.int64)
+        bonus_tokens = torch.where(has_ge, first_ge, fallback_tok)
+        if compact_layout is None and cutoff_verify_lens is not None:
+            trimmed_tok = cand_active[
+                req_arange, (cur_slot + 1).clamp(max=active_block - 1)
+            ].to(torch.int64)
+            bonus_tokens = torch.where(cap_trim_lens > 0, trimmed_tok, bonus_tokens)
+        return num_correct_drafts, bonus_tokens, cap_trim_lens
+
     def _greedy_sample_from_quantized_head(
         self,
         *,
@@ -3473,6 +4025,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         sparse_support: Optional[SparseSupport] = None,
+        npu_sparse_raw_logits: Optional[torch.Tensor] = None,
+        npu_sparse_layout: Optional[RaggedVerifyLayout] = None,
     ) -> BlockAccept:
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
@@ -3480,7 +4034,26 @@ class DFlashWorkerV2(BaseSpecWorker):
         accept_tokens = None
         new_seq_lens = None
         cap_trim_lens = None
-        if sparse_support is not None:
+        if npu_sparse_raw_logits is not None and self._selector_sample is not None:
+            selector_candidate_ids, selector_q_rows = self._selector_sample
+            num_correct_drafts, bonus_tokens, cap_trim_lens = (
+                self._npu_compact_selector_sampling_accept(
+                    candidates=candidates,
+                    raw_logits=npu_sparse_raw_logits,
+                    target_lp=self._target_logits_processor,
+                    candidate_ids=selector_candidate_ids,
+                    q_rows=selector_q_rows,
+                    sampling_info=sampling_info,
+                    draft_input=draft_input,
+                    compact_layout=npu_sparse_layout,
+                    cutoff_verify_lens=cutoff_verify_lens,
+                )
+            )
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, num_correct_drafts)
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus_tokens)
+            if cutoff_verify_lens is not None:
+                self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
+        elif sparse_support is not None:
             assert cutoff_verify_lens is None
             selector_candidate_ids, selector_q_rows = self._selector_sample
             num_correct_drafts, bonus_tokens = self._sparse_verify.accept(
@@ -4448,11 +5021,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         compact_logits_unscattered = False
         compact_hidden_unscattered = False
+        npu_compact_sparse = self._can_use_npu_compact_sparse_verify(
+            verify=verify, draft_input=draft_input
+        )
         if run_compact:
             skip_logits_scatter = (
                 _is_npu
                 and self._target_logits_processor is not None
-                and self._can_skip_verify_logits(verify)
+                and (self._can_skip_verify_logits(verify) or npu_compact_sparse)
                 and not layout.is_full_block(block_size)
             )
             skip_hidden_scatter = (
@@ -4522,6 +5098,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # support (sparse verify), or the gather finishes.
         argmax_on_shard = False
         sparse_on_shard = False
+        npu_sparse_on_shard = False
         logits_layout = logits_output.next_token_logits_layout
         if (
             target_lp is not None
@@ -4529,9 +5106,20 @@ class DFlashWorkerV2(BaseSpecWorker):
             and logits_layout.kind == "vocab"
         ):
             argmax_on_shard = self._can_skip_verify_logits(verify)
+            npu_sparse_on_shard = (
+                not argmax_on_shard
+                and npu_compact_sparse
+                and logits_output.next_token_logits is not None
+                and logits_output.next_token_logits.dtype == torch.bfloat16
+                and (
+                    target_lp.logit_scale is None
+                    or float(target_lp.logit_scale) > 0.0
+                )
+            )
             # A staged selector sample implies a sampled (not all-greedy) batch.
             sparse_on_shard = (
                 not argmax_on_shard
+                and not npu_sparse_on_shard
                 and self._sparse_verify is not None
                 and layout is None
                 and self._selector_sample is not None
@@ -4541,7 +5129,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     shard_width=logits_output.next_token_logits.shape[1],
                 )
             )
-            if not (argmax_on_shard or sparse_on_shard):
+            if not (argmax_on_shard or sparse_on_shard or npu_sparse_on_shard):
                 if compact_logits_unscattered:
                     from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
                         ScatterCompactToStrided,
@@ -4613,7 +5201,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
         accept = self._accept_block(
             candidates=draft_tokens,
-            next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
+            next_token_logits=(
+                None
+                if argmax_on_shard or sparse_on_shard or npu_sparse_on_shard
+                else logits
+            ),
             sampling_info=info,
             draft_input=draft_input,
             prefix_lens=prefix_lens,
@@ -4621,11 +5213,15 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
             sparse_support=sparse_support,
+            npu_sparse_raw_logits=logits if npu_sparse_on_shard else None,
+            npu_sparse_layout=(
+                layout if (npu_sparse_on_shard and compact_logits_unscattered) else None
+            ),
         )
         accept = verify.commit(accept, logits_output=logits_output)
-        if argmax_on_shard or sparse_on_shard:
+        if argmax_on_shard or sparse_on_shard or npu_sparse_on_shard:
             # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
-            # `DFlashSparseVerify.eligible`).
+            # `DFlashSparseVerify.eligible`, `_can_use_npu_compact_sparse_verify`).
             logits_output.replace_next_token_logits(None)
         if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
             self._observe_acceptance(
@@ -4893,6 +5489,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             confidence=confidence,
             budget=verify_token_budget,
             max_verify_len=max_verify_len,
+            survival_cpu=draft_input.verify_survival_cpu,
         )
         return confidence, verify_token_budget, layout
 

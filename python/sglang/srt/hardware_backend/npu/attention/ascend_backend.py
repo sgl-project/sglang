@@ -102,11 +102,44 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
 import logging
+import os
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
 FULL_ATTENTION_WINDOW = 2147483647
+_NPU_FIA_SPLIT_KV_ENABLED = (
+    os.environ.get("SGLANG_NPU_FIA_SPLIT_KV", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+# Ascend 950PR (dav-c310, 28 AIC / 128 MB L2 -> 64 MB per-cluster working set):
+# CANN 9.2 FIA v2 hits a severe 2.5-7.7x latency cliff once
+# min(B * Hkv, 28) * max_kv * (D / 128) * (elem_bytes / 2) >= 131072.
+# When already eager, splitting wins immediately past the cliff; when deciding
+# whether to drop ALL 52 layers out of NPUGraph into eager, require total batch
+# KV >= 240K tokens (e.g. c=32 @ 8K, c=16 @ 16K, c=64 @ 8K) so Split-KV's
+# attention savings exceed the ~25 ms 52-layer eager host-dispatch penalty.
+_NPU_ARCH35_AIC_CORES = 28
+_NPU_FIA_SPLIT_KV_CLIFF_WORK = 131072
+_NPU_FIA_SPLIT_KV_L2_CHUNK_WORK = 32768
+_NPU_FIA_SPLIT_KV_EAGER_MIN_TOKENS = 245760
+_NPU_FIA_SPLIT_KV_MAX_CHUNKS = 16
+
+
+def _npu_fia_split_kv_metrics(
+    bs: int,
+    max_kv: int,
+    num_kv_heads: int,
+    head_dim: int = 128,
+    elem_bytes: int = 2,
+) -> tuple[int, int, int]:
+    """Return ``(active_work, cliff_threshold, chunk_tokens)`` for Split-KV FIA v2."""
+    scale = (128.0 / max(int(head_dim), 1)) * (2.0 / max(int(elem_bytes), 1))
+    active_groups = min(max(int(bs), 1) * max(int(num_kv_heads), 1), _NPU_ARCH35_AIC_CORES)
+    active_work = active_groups * int(max_kv)
+    cliff = int(_NPU_FIA_SPLIT_KV_CLIFF_WORK * scale)
+    chunk_tokens = max(1, int((_NPU_FIA_SPLIT_KV_L2_CHUNK_WORK * scale) // active_groups))
+    return active_work, cliff, chunk_tokens
 
 
 def _is_dflash_verify(spec_info: Optional[SpecInput]) -> bool:
@@ -407,6 +440,17 @@ class AscendAttnBackend(AttentionBackend):
         self.model_dtype = model_runner.model_config.dtype
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.use_mla = model_runner.model_config.attention_arch == AttentionArch.MLA
+        try:
+            self._split_kv_num_kv_heads = int(
+                model_runner.model_config.get_num_kv_heads(get_parallel().tp_size)
+            )
+        except Exception:
+            self._split_kv_num_kv_heads = int(
+                getattr(model_runner.model_config, "num_key_value_heads", 2)
+            )
+        self._split_kv_head_dim = int(
+            getattr(model_runner.model_config, "head_dim", 128)
+        )
         modelslim_cache_layout = (
             model_runner.kv_cache_configurator.modelslim_cache_layout
         )
@@ -1699,10 +1743,10 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.block_tables_swa[bs:, :].fill_(0)
 
                 # Update SWA mask: True = masked out (don't attend), False = attend.
-                # TARGET_VERIFY uses FIA sparse_mode=4 (sliding window via pre_tokens)
-                # and never reads metadata.swa_mask, so skip building it to avoid a
-                # blocking H2D copy and 6 redundant mask kernels per verify step.
-                if not forward_mode.is_target_verify():
+                # FIA (both DECODE and TARGET_VERIFY) uses sparse_mode=4 sliding
+                # windows via pre_tokens and never reads metadata.swa_mask, so skip
+                # building it to avoid 6 redundant mask kernels per step.
+                if not forward_mode.is_target_verify() and not self.use_fia:
                     seq_lens_int = seq_lens[:bs].int()
                     starts = torch.clamp(seq_lens_int - self.sliding_window_size, min=0)
                     indices = self.graph_metadata["swa_indices"]
@@ -3851,6 +3895,396 @@ class AscendAttnBackend(AttentionBackend):
         )
         return attn_output, softmax_lse
 
+    def should_fallback_eager_for_split_kv(self, forward_batch: ForwardBatch) -> bool:
+        """Whether an Ascend 950 (arch35) non-MLA full-attention step crosses
+        the CANN 9.2 FIA v2 64 MB L2 cliff where eager Split-KV FIA beats
+        1-shot NPUGraph replay."""
+        if (
+            not _NPU_FIA_SPLIT_KV_ENABLED
+            or self.is_draft_worker
+            or self.use_mla
+            or self.use_quant_flash_attn
+            or not is_npu_arch35()
+        ):
+            return False
+        if not (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_decode()
+        ):
+            return False
+        seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        if seq_lens_cpu is None or seq_lens_cpu.numel() == 0:
+            return False
+        bs = min(int(forward_batch.batch_size), int(seq_lens_cpu.numel()))
+        if bs <= 0:
+            return False
+        max_kv = int(seq_lens_cpu[:bs].max().item())
+        if max_kv <= self.page_size * 2:
+            return False
+        elem_bytes = int(getattr(self.kv_cache_dtype, "itemsize", 2) or 2)
+        active_work, cliff, _ = _npu_fia_split_kv_metrics(
+            bs=bs,
+            max_kv=max_kv,
+            num_kv_heads=getattr(self, "_split_kv_num_kv_heads", 2),
+            head_dim=getattr(self, "_split_kv_head_dim", 128),
+            elem_bytes=elem_bytes,
+        )
+        scale = (
+            128.0 / max(getattr(self, "_split_kv_head_dim", 128), 1)
+        ) * (2.0 / max(elem_bytes, 1))
+        min_eager_tokens = int(_NPU_FIA_SPLIT_KV_EAGER_MIN_TOKENS * scale)
+        return active_work >= cliff and (bs * max_kv) >= min_eager_tokens
+
+    def _should_use_split_kv_fia_v2(
+        self,
+        *,
+        is_swa_layer: bool,
+        sinks: Optional[torch.Tensor],
+        input_layout: str,
+        sparse_mode: int,
+        actual_seq_lengths_kv,
+        num_kv_heads: int,
+        head_dim: int,
+        elem_bytes: int,
+    ) -> bool:
+        if (
+            not _NPU_FIA_SPLIT_KV_ENABLED
+            or self.graph_mode
+            or is_swa_layer
+            or sinks is not None
+            or input_layout != "TND"
+            or sparse_mode not in (0, 3)
+            or not is_npu_arch35()
+        ):
+            return False
+        kv_list = (
+            actual_seq_lengths_kv.tolist()
+            if isinstance(actual_seq_lengths_kv, np.ndarray)
+            else list(actual_seq_lengths_kv)
+        )
+        if not kv_list:
+            return False
+        live_kvs = [int(v) for v in kv_list if int(v) > 0]
+        if not live_kvs:
+            return False
+        bs_live = len(live_kvs)
+        max_kv = max(live_kvs)
+        active_work, cliff, chunk_tokens = _npu_fia_split_kv_metrics(
+            bs=bs_live,
+            max_kv=max_kv,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            elem_bytes=elem_bytes,
+        )
+        if active_work < cliff:
+            return False
+        chunk_blocks = max(1, chunk_tokens // self.page_size)
+        return max_kv > chunk_blocks * self.page_size
+
+    def _forward_fia_v2_split_kv(
+        self,
+        *,
+        query: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        num_query_heads: int,
+        num_key_value_heads: int,
+        head_dim: int,
+        v_head_dim: int,
+        softmax_scale: float,
+        actual_seq_qlen,
+        actual_seq_kvlen,
+        sparse_mode: int,
+        atten_mask: Optional[torch.Tensor],
+        pre_tokens: int,
+        next_tokens: int,
+    ) -> torch.Tensor:
+        """Heterogeneous-length-exact Split-KV FIA v2 + ``attention_update``.
+
+        For ``sparse_mode == 3`` (causal verify), splits each request ``b`` into
+        ``prefix_blocks[b] = max(0, (kv[b] - q[b]) // page_size)`` strictly-past
+        blocks (all using ``sparse_mode=0, atten_mask=None``) plus one <=2-block
+        causal suffix chunk (``sparse_mode=3, atten_mask=atten_mask``). Shorter
+        requests that finish before later chunks are excluded via active-subset
+        dispatch and padded with ``lse = -inf`` so CANN's ``kv=0 -> lse=0``
+        quirk never corrupts ``attention_update``.
+        """
+        device = query.device
+        page_size = self.page_size
+        q_cum = (
+            actual_seq_qlen.tolist()
+            if isinstance(actual_seq_qlen, np.ndarray)
+            else [int(x) for x in actual_seq_qlen]
+        )
+        kv_lens = (
+            actual_seq_kvlen.tolist()
+            if isinstance(actual_seq_kvlen, np.ndarray)
+            else [int(x) for x in actual_seq_kvlen]
+        )
+        bs = len(kv_lens)
+        q_lens = [q_cum[0]] + [q_cum[i] - q_cum[i - 1] for i in range(1, bs)]
+        q_starts = [0] + q_cum[:-1]
+
+        live = [b for b in range(bs) if q_lens[b] > 0 and kv_lens[b] > 0]
+        if not live:
+            return torch.zeros(
+                (query.shape[0], num_query_heads, v_head_dim),
+                dtype=query.dtype,
+                device=device,
+            )
+
+        live_contiguous = len(live) == bs or live == list(range(len(live)))
+        live_tok_idx: Optional[torch.Tensor] = None
+        if len(live) == bs:
+            q_w = query
+            bt_w = block_table
+            q_lens_w = q_lens
+            kv_lens_w = kv_lens
+        elif live_contiguous:
+            n_live = len(live)
+            q_w = query[: q_cum[n_live - 1]].contiguous()
+            bt_w = block_table[:n_live]
+            q_lens_w = q_lens[:n_live]
+            kv_lens_w = kv_lens[:n_live]
+        else:
+            live_tok_idx = torch.tensor(
+                [t for b in live for t in range(q_starts[b], q_cum[b])],
+                dtype=torch.int64,
+                device=device,
+            )
+            q_w = query[live_tok_idx].contiguous()
+            bt_w = block_table[live].contiguous()
+            q_lens_w = [q_lens[b] for b in live]
+            kv_lens_w = [kv_lens[b] for b in live]
+
+        bs_w = len(kv_lens_w)
+        q_cum_w: List[int] = []
+        acc_q = 0
+        for ql in q_lens_w:
+            acc_q += ql
+            q_cum_w.append(acc_q)
+        t_w = acc_q
+        q_starts_w = [0] + q_cum_w[:-1]
+        max_kv_w = max(kv_lens_w)
+
+        _, _, chunk_tokens = _npu_fia_split_kv_metrics(
+            bs=bs_w,
+            max_kv=max_kv_w,
+            num_kv_heads=num_key_value_heads,
+            head_dim=head_dim,
+            elem_bytes=k_cache.element_size(),
+        )
+        chunk_blocks = max(1, chunk_tokens // page_size)
+
+        outs: List[torch.Tensor] = []
+        lses: List[torch.Tensor] = []
+
+        def _run_prefix_chunk(
+            start_b: int, end_b: int, active: List[int], sub_kv: List[int]
+        ) -> None:
+            if len(active) == bs_w:
+                o, lse = fused_infer_attention_score_v2(
+                    q_w,
+                    k_cache,
+                    v_cache,
+                    block_table=bt_w[:, start_b:end_b].contiguous(),
+                    block_size=page_size,
+                    num_query_heads=num_query_heads,
+                    num_key_value_heads=num_key_value_heads,
+                    input_layout="TND",
+                    atten_mask=None,
+                    softmax_scale=softmax_scale,
+                    actual_seq_qlen=q_cum_w,
+                    actual_seq_kvlen=sub_kv,
+                    sparse_mode=0,
+                    pre_tokens=FULL_ATTENTION_WINDOW,
+                    next_tokens=FULL_ATTENTION_WINDOW,
+                    return_softmax_lse=True,
+                )
+            else:
+                if active == list(range(len(active))):
+                    n_act = len(active)
+                    act_t = q_cum_w[n_act - 1]
+                    q_sub = q_w[:act_t].contiguous()
+                    sub_q_cum = q_cum_w[:n_act]
+                    bt_sub = bt_w[:n_act, start_b:end_b].contiguous()
+                    act_tok_idx = None
+                else:
+                    act_tok_idx = torch.tensor(
+                        [t for b in active for t in range(q_starts_w[b], q_cum_w[b])],
+                        dtype=torch.int64,
+                        device=device,
+                    )
+                    q_sub = q_w[act_tok_idx].contiguous()
+                    sub_q_cum = []
+                    s_acc = 0
+                    for b in active:
+                        s_acc += q_lens_w[b]
+                        sub_q_cum.append(s_acc)
+                    bt_sub = bt_w[active, start_b:end_b].contiguous()
+                o_sub, lse_sub = fused_infer_attention_score_v2(
+                    q_sub,
+                    k_cache,
+                    v_cache,
+                    block_table=bt_sub,
+                    block_size=page_size,
+                    num_query_heads=num_query_heads,
+                    num_key_value_heads=num_key_value_heads,
+                    input_layout="TND",
+                    atten_mask=None,
+                    softmax_scale=softmax_scale,
+                    actual_seq_qlen=sub_q_cum,
+                    actual_seq_kvlen=sub_kv,
+                    sparse_mode=0,
+                    pre_tokens=FULL_ATTENTION_WINDOW,
+                    next_tokens=FULL_ATTENTION_WINDOW,
+                    return_softmax_lse=True,
+                )
+                o = torch.zeros(
+                    (t_w, num_query_heads, v_head_dim), dtype=q_w.dtype, device=device
+                )
+                lse = torch.full(
+                    (t_w, num_query_heads, 1),
+                    -float("inf"),
+                    dtype=lse_sub.dtype,
+                    device=device,
+                )
+                if act_tok_idx is None:
+                    o[: o_sub.shape[0]] = o_sub
+                    lse[: lse_sub.shape[0]] = lse_sub
+                else:
+                    o[act_tok_idx] = o_sub
+                    lse[act_tok_idx] = lse_sub
+            outs.append(o.reshape(-1, v_head_dim))
+            lses.append(lse.reshape(-1))
+
+        if sparse_mode == 3:
+            prefix_blocks = [
+                max(0, (kv_lens_w[b] - q_lens_w[b]) // page_size) for b in range(bs_w)
+            ]
+            suffix_kv_lens = [
+                kv_lens_w[b] - prefix_blocks[b] * page_size for b in range(bs_w)
+            ]
+            max_pref_b = max(prefix_blocks)
+            if max_pref_b <= 0:
+                out_w, _ = fused_infer_attention_score_v2(
+                    q_w,
+                    k_cache,
+                    v_cache,
+                    block_table=bt_w,
+                    block_size=page_size,
+                    num_query_heads=num_query_heads,
+                    num_key_value_heads=num_key_value_heads,
+                    input_layout="TND",
+                    atten_mask=atten_mask,
+                    softmax_scale=softmax_scale,
+                    actual_seq_qlen=q_cum_w,
+                    actual_seq_kvlen=kv_lens_w,
+                    sparse_mode=3,
+                    pre_tokens=pre_tokens,
+                    next_tokens=next_tokens,
+                )
+            else:
+                chunk_blocks = max(
+                    chunk_blocks,
+                    (max_pref_b + _NPU_FIA_SPLIT_KV_MAX_CHUNKS - 1)
+                    // _NPU_FIA_SPLIT_KV_MAX_CHUNKS,
+                )
+                for start_b in range(0, max_pref_b, chunk_blocks):
+                    end_b = min(start_b + chunk_blocks, max_pref_b)
+                    active = [b for b in range(bs_w) if prefix_blocks[b] > start_b]
+                    sub_kv = [
+                        (min(prefix_blocks[b], end_b) - start_b) * page_size
+                        for b in active
+                    ]
+                    _run_prefix_chunk(start_b, end_b, active, sub_kv)
+
+                # Causal suffix chunk (<= 2 blocks per request).
+                max_suf_b = max(
+                    1, max((skv + page_size - 1) // page_size for skv in suffix_kv_lens)
+                )
+                pref_t = torch.tensor(
+                    prefix_blocks, dtype=torch.int64, device=device
+                ).unsqueeze(1)
+                offs_t = torch.arange(
+                    max_suf_b, dtype=torch.int64, device=device
+                ).unsqueeze(0)
+                bt_idx = (pref_t + offs_t).clamp(max=max(bt_w.shape[1] - 1, 0))
+                bt_suf = torch.gather(bt_w, 1, bt_idx).contiguous()
+                o_suf, lse_suf = fused_infer_attention_score_v2(
+                    q_w,
+                    k_cache,
+                    v_cache,
+                    block_table=bt_suf,
+                    block_size=page_size,
+                    num_query_heads=num_query_heads,
+                    num_key_value_heads=num_key_value_heads,
+                    input_layout="TND",
+                    atten_mask=atten_mask,
+                    softmax_scale=softmax_scale,
+                    actual_seq_qlen=q_cum_w,
+                    actual_seq_kvlen=suffix_kv_lens,
+                    sparse_mode=3,
+                    pre_tokens=pre_tokens,
+                    next_tokens=next_tokens,
+                    return_softmax_lse=True,
+                )
+                outs.append(o_suf.reshape(-1, v_head_dim))
+                lses.append(lse_suf.reshape(-1))
+                merged, _ = attention_update(tuple(lses), tuple(outs), 0)
+                out_w = merged.view(t_w, num_query_heads, v_head_dim)
+        else:
+            max_tb = max((kv + page_size - 1) // page_size for kv in kv_lens_w)
+            chunk_blocks = max(
+                chunk_blocks,
+                (max_tb + _NPU_FIA_SPLIT_KV_MAX_CHUNKS - 1)
+                // _NPU_FIA_SPLIT_KV_MAX_CHUNKS,
+            )
+            if max_tb <= chunk_blocks:
+                out_w, _ = fused_infer_attention_score_v2(
+                    q_w,
+                    k_cache,
+                    v_cache,
+                    block_table=bt_w,
+                    block_size=page_size,
+                    num_query_heads=num_query_heads,
+                    num_key_value_heads=num_key_value_heads,
+                    input_layout="TND",
+                    atten_mask=None,
+                    softmax_scale=softmax_scale,
+                    actual_seq_qlen=q_cum_w,
+                    actual_seq_kvlen=kv_lens_w,
+                    sparse_mode=0,
+                    pre_tokens=FULL_ATTENTION_WINDOW,
+                    next_tokens=FULL_ATTENTION_WINDOW,
+                )
+            else:
+                for start_b in range(0, max_tb, chunk_blocks):
+                    end_b = min(start_b + chunk_blocks, max_tb)
+                    start_tok = start_b * page_size
+                    span_tok = (end_b - start_b) * page_size
+                    active = [b for b in range(bs_w) if kv_lens_w[b] > start_tok]
+                    sub_kv = [
+                        min(kv_lens_w[b] - start_tok, span_tok) for b in active
+                    ]
+                    _run_prefix_chunk(start_b, end_b, active, sub_kv)
+                merged, _ = attention_update(tuple(lses), tuple(outs), 0)
+                out_w = merged.view(t_w, num_query_heads, v_head_dim)
+
+        if len(live) == bs:
+            return out_w
+        full_out = torch.zeros(
+            (query.shape[0], num_query_heads, v_head_dim),
+            dtype=out_w.dtype,
+            device=device,
+        )
+        if live_tok_idx is None:
+            full_out[: out_w.shape[0]] = out_w
+        else:
+            full_out[live_tok_idx] = out_w
+        return full_out
+
     def forward_mtp(
         self,
         q,
@@ -4077,7 +4511,7 @@ class AscendAttnBackend(AttentionBackend):
                     if is_swa_layer
                     else FULL_ATTENTION_WINDOW
                 )
-                next_tokens = 0 if is_swa_layer else FULL_ATTENTION_WINDOW
+                next_tokens = 0
 
             if (
                 self.is_hybrid_swa
@@ -4085,24 +4519,52 @@ class AscendAttnBackend(AttentionBackend):
                 or is_swa_layer
                 or is_ragged_compact
             ):
-                attn_output, _ = fused_infer_attention_score_v2(
-                    query,
-                    k_cache,
-                    v_cache,
-                    block_table=block_table,
-                    block_size=self.page_size,
-                    num_query_heads=layer.tp_q_head_num,
-                    num_key_value_heads=layer.tp_k_head_num,
+                if self._should_use_split_kv_fia_v2(
+                    is_swa_layer=is_swa_layer,
+                    sinks=sinks,
                     input_layout=input_layout,
-                    atten_mask=mask,
-                    softmax_scale=layer.scaling,
-                    actual_seq_qlen=actual_seq_lengths,
-                    actual_seq_kvlen=actual_seq_lengths_kv,
                     sparse_mode=sparse_mode,
-                    pre_tokens=pre_tokens,
-                    next_tokens=next_tokens,
-                    learnable_sink=sinks,
-                )
+                    actual_seq_lengths_kv=actual_seq_lengths_kv,
+                    num_kv_heads=layer.tp_k_head_num,
+                    head_dim=layer.qk_head_dim,
+                    elem_bytes=k_cache.element_size(),
+                ):
+                    attn_output = self._forward_fia_v2_split_kv(
+                        query=query,
+                        k_cache=k_cache,
+                        v_cache=v_cache,
+                        block_table=block_table,
+                        num_query_heads=layer.tp_q_head_num,
+                        num_key_value_heads=layer.tp_k_head_num,
+                        head_dim=layer.qk_head_dim,
+                        v_head_dim=layer.v_head_dim,
+                        softmax_scale=layer.scaling,
+                        actual_seq_qlen=actual_seq_lengths,
+                        actual_seq_kvlen=actual_seq_lengths_kv,
+                        sparse_mode=sparse_mode,
+                        atten_mask=mask,
+                        pre_tokens=pre_tokens,
+                        next_tokens=next_tokens,
+                    )
+                else:
+                    attn_output, _ = fused_infer_attention_score_v2(
+                        query,
+                        k_cache,
+                        v_cache,
+                        block_table=block_table,
+                        block_size=self.page_size,
+                        num_query_heads=layer.tp_q_head_num,
+                        num_key_value_heads=layer.tp_k_head_num,
+                        input_layout=input_layout,
+                        atten_mask=mask,
+                        softmax_scale=layer.scaling,
+                        actual_seq_qlen=actual_seq_lengths,
+                        actual_seq_kvlen=actual_seq_lengths_kv,
+                        sparse_mode=sparse_mode,
+                        pre_tokens=pre_tokens,
+                        next_tokens=next_tokens,
+                        learnable_sink=sinks,
+                    )
             else:
                 attn_output, _ = fused_infer_attention_score(
                     query,
@@ -4574,20 +5036,24 @@ class AscendAttnBackend(AttentionBackend):
                     actual_seq_lengths_kv = (
                         self.forward_metadata.seq_lens_cpu_int.cpu().int().tolist()
                     )
-                seq_lens_list = (
-                    self.forward_metadata.seq_lens_cpu_list
-                    if self.forward_metadata.seq_lens_cpu_int is None
-                    else self.forward_metadata.seq_lens_cpu_int.cpu().int().tolist()
-                )
-                actual_seq_lengths = (
-                    torch.tensor([1] * len(seq_lens_list), dtype=torch.int32)
-                    .cumsum(dim=0)
-                    .tolist()
-                )
+                actual_seq_lengths = list(range(1, len(actual_seq_lengths_kv) + 1))
                 if layer.sliding_window_size != -1:
                     sparse_mode = 4
+                    atten_mask = self.fia_mask
+                    pre_tokens = layer.sliding_window_size
+                    next_tokens = 0
+                elif sinks is None:
+                    # Single-token decode attends to all [0, kv_len); sparse_mode=0
+                    # with atten_mask=None skips mask loading and SyncAll barriers.
+                    sparse_mode = 0
+                    atten_mask = None
+                    pre_tokens = FULL_ATTENTION_WINDOW
+                    next_tokens = FULL_ATTENTION_WINDOW
                 else:
                     sparse_mode = 3
+                    atten_mask = self.fia_mask
+                    pre_tokens = FULL_ATTENTION_WINDOW
+                    next_tokens = FULL_ATTENTION_WINDOW
 
                 attn_output, _ = fused_infer_attention_score_v2(
                     query,
@@ -4596,15 +5062,9 @@ class AscendAttnBackend(AttentionBackend):
                     num_query_heads=layer.tp_q_head_num,
                     num_key_value_heads=layer.tp_k_head_num,
                     input_layout="TND",
-                    pre_tokens=(
-                        layer.sliding_window_size
-                        if layer.sliding_window_size != -1
-                        else FULL_ATTENTION_WINDOW
-                    ),
-                    next_tokens=(
-                        0 if layer.sliding_window_size != -1 else FULL_ATTENTION_WINDOW
-                    ),
-                    atten_mask=self.fia_mask,
+                    pre_tokens=pre_tokens,
+                    next_tokens=next_tokens,
+                    atten_mask=atten_mask,
                     sparse_mode=sparse_mode,
                     softmax_scale=layer.scaling,
                     block_table=block_tables,
@@ -4989,34 +5449,84 @@ class AscendAttnBackend(AttentionBackend):
                     # upper-triangular mask paired with pre_tokens/next_tokens;
                     # passing a [B, 1, S] mask fails tiling with EZ0009.
                     mask = self.fia_mask
-
-                    attn_out, _ = fused_infer_attention_score_v2(
-                        q.view(
-                            forward_batch.batch_size,
-                            -1,
-                            layer.tp_q_head_num,
-                            layer.qk_head_dim,
-                        ),
-                        k_cache.view(
-                            -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
-                        ),
-                        v_cache.view(
-                            -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
-                        ),
-                        num_query_heads=layer.tp_q_head_num,
-                        num_key_value_heads=layer.tp_k_head_num,
-                        input_layout="BSND",
-                        block_size=block_size,
-                        atten_mask=(mask if layer.sliding_window_size != -1 else None),
-                        sparse_mode=4 if layer.sliding_window_size != -1 else 0,
-                        softmax_scale=layer.scaling,
-                        block_table=block_tables,
-                        actual_seq_qlen=[1] * len(self.forward_metadata.seq_lens),
-                        actual_seq_kvlen=actual_seq_len_kv,
-                        pre_tokens=layer.sliding_window_size,
-                        next_tokens=0,
-                        learnable_sink=sinks,
+                    k_cache_3d = k_cache.view(
+                        -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
                     )
+                    v_cache_3d = v_cache.view(
+                        -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
+                    )
+                    if (
+                        layer.sliding_window_size == -1
+                        and sinks is None
+                        and self._should_use_split_kv_fia_v2(
+                            is_swa_layer=False,
+                            sinks=None,
+                            input_layout="TND",
+                            sparse_mode=0,
+                            actual_seq_lengths_kv=actual_seq_len_kv,
+                            num_kv_heads=layer.tp_k_head_num,
+                            head_dim=layer.qk_head_dim,
+                            elem_bytes=k_cache.element_size(),
+                        )
+                    ):
+                        actual_bs_dec = len(actual_seq_len_kv)
+                        attn_out = self._forward_fia_v2_split_kv(
+                            query=q[:actual_bs_dec]
+                            .reshape(
+                                actual_bs_dec, layer.tp_q_head_num, layer.qk_head_dim
+                            )
+                            .contiguous(),
+                            k_cache=k_cache_3d,
+                            v_cache=v_cache_3d,
+                            block_table=block_tables[:actual_bs_dec],
+                            num_query_heads=layer.tp_q_head_num,
+                            num_key_value_heads=layer.tp_k_head_num,
+                            head_dim=layer.qk_head_dim,
+                            v_head_dim=layer.v_head_dim,
+                            softmax_scale=layer.scaling,
+                            actual_seq_qlen=list(range(1, actual_bs_dec + 1)),
+                            actual_seq_kvlen=actual_seq_len_kv,
+                            sparse_mode=0,
+                            atten_mask=None,
+                            pre_tokens=FULL_ATTENTION_WINDOW,
+                            next_tokens=FULL_ATTENTION_WINDOW,
+                        )
+                        if actual_bs_dec < q.shape[0]:
+                            attn_out = torch.cat(
+                                [
+                                    attn_out,
+                                    attn_out.new_zeros(
+                                        q.shape[0] - actual_bs_dec, *attn_out.shape[1:]
+                                    ),
+                                ],
+                                dim=0,
+                            )
+                    else:
+                        attn_out, _ = fused_infer_attention_score_v2(
+                            q.view(
+                                forward_batch.batch_size,
+                                -1,
+                                layer.tp_q_head_num,
+                                layer.qk_head_dim,
+                            ),
+                            k_cache_3d,
+                            v_cache_3d,
+                            num_query_heads=layer.tp_q_head_num,
+                            num_key_value_heads=layer.tp_k_head_num,
+                            input_layout="BSND",
+                            block_size=block_size,
+                            atten_mask=(
+                                mask if layer.sliding_window_size != -1 else None
+                            ),
+                            sparse_mode=4 if layer.sliding_window_size != -1 else 0,
+                            softmax_scale=layer.scaling,
+                            block_table=block_tables,
+                            actual_seq_qlen=[1] * len(self.forward_metadata.seq_lens),
+                            actual_seq_kvlen=actual_seq_len_kv,
+                            pre_tokens=layer.sliding_window_size,
+                            next_tokens=0,
+                            learnable_sink=sinks,
+                        )
                     attn_out = attn_out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
                 else:
                     attn_out = attention_sinks(
@@ -5043,28 +5553,60 @@ class AscendAttnBackend(AttentionBackend):
                 num_token_padding = q.shape[0]
                 actual_bs = self.forward_metadata.block_tables.shape[0]
                 q = q[:actual_bs]
-                attn_output, _ = fused_infer_attention_score(
-                    q.view(
-                        -1,
-                        1,
-                        layer.tp_q_head_num,
-                        layer.qk_head_dim,
-                    ),
-                    k_cache.view(
-                        -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
-                    ),
-                    v_cache.view(
-                        -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
-                    ),
-                    num_heads=layer.tp_q_head_num,
-                    num_key_value_heads=layer.tp_k_head_num,
-                    input_layout="BSND",
-                    atten_mask=None,
-                    block_size=self.page_size,
-                    block_table=self.forward_metadata.block_tables,
-                    actual_seq_lengths_kv=actual_seq_len_kv,
-                    scale=layer.scaling,
+                k_cache_3d = k_cache.view(
+                    -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
                 )
+                v_cache_3d = v_cache.view(
+                    -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
+                )
+                if self._should_use_split_kv_fia_v2(
+                    is_swa_layer=False,
+                    sinks=None,
+                    input_layout="TND",
+                    sparse_mode=0,
+                    actual_seq_lengths_kv=actual_seq_len_kv[:actual_bs],
+                    num_kv_heads=layer.tp_k_head_num,
+                    head_dim=layer.qk_head_dim,
+                    elem_bytes=k_cache.element_size(),
+                ):
+                    attn_output = self._forward_fia_v2_split_kv(
+                        query=q.reshape(
+                            actual_bs, layer.tp_q_head_num, layer.qk_head_dim
+                        ).contiguous(),
+                        k_cache=k_cache_3d,
+                        v_cache=v_cache_3d,
+                        block_table=self.forward_metadata.block_tables,
+                        num_query_heads=layer.tp_q_head_num,
+                        num_key_value_heads=layer.tp_k_head_num,
+                        head_dim=layer.qk_head_dim,
+                        v_head_dim=layer.v_head_dim,
+                        softmax_scale=layer.scaling,
+                        actual_seq_qlen=list(range(1, actual_bs + 1)),
+                        actual_seq_kvlen=actual_seq_len_kv[:actual_bs],
+                        sparse_mode=0,
+                        atten_mask=None,
+                        pre_tokens=FULL_ATTENTION_WINDOW,
+                        next_tokens=FULL_ATTENTION_WINDOW,
+                    ).view(actual_bs, 1, layer.tp_q_head_num, layer.v_head_dim)
+                else:
+                    attn_output, _ = fused_infer_attention_score(
+                        q.view(
+                            -1,
+                            1,
+                            layer.tp_q_head_num,
+                            layer.qk_head_dim,
+                        ),
+                        k_cache_3d,
+                        v_cache_3d,
+                        num_heads=layer.tp_q_head_num,
+                        num_key_value_heads=layer.tp_k_head_num,
+                        input_layout="BSND",
+                        atten_mask=None,
+                        block_size=self.page_size,
+                        block_table=self.forward_metadata.block_tables,
+                        actual_seq_lengths_kv=actual_seq_len_kv,
+                        scale=layer.scaling,
+                    )
                 if actual_bs != num_token_padding:
                     attn_output = torch.cat(
                         [

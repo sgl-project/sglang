@@ -793,6 +793,35 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.shared_read_done_event = read_done
 
     def _build_ragged_verify_token_buckets(self) -> list[int]:
+        from sglang.srt.speculative.ragged_verify import (
+            npu_adaptive_draft_block_size,
+            npu_adaptive_draft_width_enabled,
+        )
+        from sglang.srt.utils import is_npu
+
+        if (
+            is_npu()
+            and self.model_runner.spec_algorithm.is_dflash()
+            and npu_adaptive_draft_width_enabled(self.captured_req_width)
+            and self.captured_req_width >= 16
+        ):
+            max_reachable = max(
+                bs * npu_adaptive_draft_block_size(bs, self.captured_req_width)
+                for bs in self.capture_bs
+            )
+            # Dense 32-token buckets across 16..256 plus 320/384; drops unreachable
+            # 640/768/1024 tiers under adaptive width while adding 48/96/160/224.
+            fine_grid = (16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 320, 384)
+            buckets = [t for t in fine_grid if t <= max_reachable]
+            cur = 384
+            while cur < max_reachable:
+                cur += 128
+                buckets.append(cur)
+            if max_reachable not in buckets:
+                buckets.append(max_reachable)
+            buckets = sorted(set(buckets))
+            assert buckets and buckets[0] > 0, f"{buckets=}"
+            return buckets
         buckets = sorted({bs * self.captured_req_width for bs in self.capture_bs})
         assert buckets and buckets[0] > 0, f"{buckets=}"
         return buckets
@@ -1010,6 +1039,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return False
         # Disable for token embedding overrides (dynamic per-request)
         if forward_batch.replace_embeds is not None:
+            return False
+        if (
+            not self.model_runner.is_draft_worker
+            and hasattr(self.attn_backend, "should_fallback_eager_for_split_kv")
+            and self.attn_backend.should_fallback_eager_for_split_kv(forward_batch)
+        ):
             return False
 
         ragged_layout = (
@@ -1489,13 +1524,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             empty_cache=False,
         )
         # Reverse so cuda graphs share memory better.
+        capture_items = (
+            list(reversed(self.capture_num_tokens))
+            if (self.ragged_verify_mode and self.capture_num_tokens is not None)
+            else list(reversed(self.capture_bs))
+        )
         capture_range = (
-            tqdm.tqdm(list(reversed(self.capture_bs)))
-            if get_parallel().tp_rank == 0
-            else reversed(self.capture_bs)
+            tqdm.tqdm(capture_items) if get_parallel().tp_rank == 0 else capture_items
         )
         lora_variants = ("lora", "nolora") if self.record_nolora_graph else (None,)
-        for bs in capture_range:
+        for item in capture_range:
+            bs = self._ragged_capture_slots(item) if self.ragged_verify_mode else item
+            num_tokens_item = (
+                item
+                if self.ragged_verify_mode
+                else bs * self._req_width_for_bs(bs)
+            )
             attention_variants = (
                 self.attention_graph_variants.capture_labels
                 if self._attention_varies_at(bs)
@@ -1507,8 +1551,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     self.model_runner.gpu_id,
                     empty_cache=False,
                 )
+                label = (
+                    f"num_tokens={num_tokens_item} {bs=}"
+                    if self.ragged_verify_mode
+                    else f"{bs=}"
+                )
                 capture_range.set_description(
-                    f"Capturing batches ({bs=} {avail_mem=:.2f} GB)"
+                    f"Capturing batches ({label} {avail_mem=:.2f} GB)"
                 )
 
             for variant_label in lora_variants:
@@ -1517,7 +1566,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         _set_capture_attention_variant(attention_variant)
                         for logits_variant in self.logits_graph_variants:
                             self._set_profile_trace_tag(
-                                bs,
+                                item,
                                 variant_label,
                                 attention_variant,
                                 logits_variant,
@@ -1527,12 +1576,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 self.backend.prepare_capture_forward(
                                     self.model_runner.model,
                                     enable_compile=bs in self.compile_bs,
-                                    num_tokens=bs * self._req_width_for_bs(bs),
+                                    num_tokens=num_tokens_item,
                                     tp_group=get_parallel().tp_group,
                                 ) as forward,
                             ):
                                 self.capture_one_shape(
-                                    bs,
+                                    item,
                                     forward,
                                     variant_label,
                                     attention_variant,
@@ -1572,9 +1621,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
     ):
-        req_width = self._req_width_for_bs(size)
-        num_tokens = size * req_width
-        bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
+        if self.ragged_verify_mode:
+            req_width = self.captured_req_width
+            num_tokens = size
+            bs = self._ragged_capture_slots(num_tokens)
+        else:
+            req_width = self._req_width_for_bs(size)
+            num_tokens = size * req_width
+            bs = size
 
         saved_req_width = self.captured_req_width
         saved_attn_draft = getattr(self.attn_backend, "speculative_num_draft_tokens", None)
