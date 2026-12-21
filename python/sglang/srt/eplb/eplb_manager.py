@@ -11,6 +11,7 @@ from torch import nn
 from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
 from sglang.srt.elastic_ep.errors import ElasticLayoutFatal
 from sglang.srt.environ import envs
+from sglang.srt.eplb.eplb_algorithms import EplbAlgorithm
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
@@ -27,6 +28,18 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
 
 logger = logging.getLogger(__name__)
+
+# Solvers that aggregate logical_count over the time axis via sum(dim=0).
+# Per-step solvers (e.g., deepseek_vec*) inspect individual forward steps and
+# must not receive a collapsed single-row (1, L, E) TageBank estimate.
+_TAGE_COMPATIBLE_ALGORITHMS = frozenset(
+    {
+        EplbAlgorithm.deepseek,
+        EplbAlgorithm.deepseek_hierarchical,
+        EplbAlgorithm.elasticity_aware,
+        EplbAlgorithm.elasticity_aware_hierarchical,
+    }
+)
 
 
 class ExpertLayoutDivergence(ElasticLayoutFatal):
@@ -58,6 +71,7 @@ class EPLBManager:
         self._rebalance_num_iterations = get_exec().moe.eplb_rebalance_num_iterations
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
+        self._tage_incompat_logged = False
         self._tage_bank = TokenClockedTageBank()
 
         # Otherwise, the circular buffer will contain stale data. If the case is needed, it can be implemented.
@@ -81,19 +95,48 @@ class EPLBManager:
         next(self._main_generator)
 
     def reset_generator(self):
+        # Reset TageBank history alongside the generator so Elastic EP fault recovery,
+        # scale-up, scale-down, and pause/resume keep every rank synchronized.
+        self._tage_bank.reset()
         self._main_generator = self._entrypoint()
 
     def disable_rebalance(self, reason: str):
         self._rebalance_disabled_reason = reason
         self._rebalance_disabled_logged = False
-        self._tage_bank.reset()
         self.reset_generator()
 
     def enable_rebalance(self):
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
-        self._tage_bank.reset()
         self.reset_generator()
+
+    @staticmethod
+    def _is_tage_compatible_algorithm() -> bool:
+        raw_algorithm = get_exec().moe.eplb_algorithm
+        if raw_algorithm == "auto":
+            return True
+        try:
+            return EplbAlgorithm[raw_algorithm] in _TAGE_COMPATIBLE_ALGORITHMS
+        except KeyError:
+            return False
+
+    @staticmethod
+    def _tage_volume_divisor() -> float:
+        """Calibrate TageBank token-clock volume when gathered MoE replicates counts."""
+        moe = get_exec().moe
+        if (
+            getattr(moe, "expert_distribution_recorder_mode", None) == "stat"
+            and getattr(moe, "moe_a2a_backend", None) == "none"
+        ):
+            from sglang.srt.layers.moe.utils import (
+                is_moe_input_scattered_across_dp_ranks,
+            )
+
+            if not is_moe_input_scattered_across_dp_ranks():
+                tp_size = get_parallel().tp_size
+                if tp_size > 1:
+                    return float(tp_size)
+        return 1.0
 
     # can be more complex if needed
     def _entrypoint(self):
@@ -142,7 +185,19 @@ class EPLBManager:
             "average_utilization_rate_over_window"
         ]
         if envs.SGLANG_EPLB_TAGE_BANK.get():
-            logical_count = self._tage_bank.update(logical_count)
+            if self._is_tage_compatible_algorithm():
+                logical_count = self._tage_bank.update(
+                    logical_count,
+                    volume_divisor=self._tage_volume_divisor(),
+                )
+            elif not self._tage_incompat_logged:
+                logger.warning(
+                    "[EPLBManager] SGLANG_EPLB_TAGE_BANK=1 only supports "
+                    "aggregate-count EPLB solvers (got eplb_algorithm=%s); "
+                    "bypassing TageBank to preserve per-step counts.",
+                    get_exec().moe.eplb_algorithm,
+                )
+                self._tage_incompat_logged = True
 
         # Check whether rebalancing is needed
         if not self._check_rebalance_needed(average_utilization_rate_over_window):

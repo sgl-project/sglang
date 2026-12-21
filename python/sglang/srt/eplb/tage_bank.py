@@ -119,12 +119,15 @@ def _summarize_mini_epochs(
 class TokenClockedTageBank:
     """Multi-timescale simplex estimator inspired by tagged-geometric branch predictors.
 
-    Maintains ``K`` bias-corrected exponential moving averages on the per-layer
-    routing probability simplex with geometric half-lives ``H_k = H_0 * g^k``.
-    Each chronological mini-epoch first scores every table out-of-sample by
-    Total Variation error before updating the tables with a Dirichlet precision
-    token clock ``(b / B) * V / (V + kappa * E)``, preventing high-volume
-    prefill bursts from drowning out decode while ignoring sparse idle noise.
+    Maintains ``K`` zero-initialization-corrected exponential moving averages on
+    the per-layer routing probability simplex with geometric half-lives
+    ``H_k = H_0 * g^k``. Each chronological mini-epoch first scores every table
+    by pre-update (prequential) Total Variation error before updating the tables
+    with exponentially discounted weighted observations clocked by
+    ``min(1, b_m / b_0) * V_eff / (V_eff + kappa * E)``, where
+    ``b_0 = max(1, T // B)`` and ``V_eff = V / volume_divisor``, preventing
+    high-volume prefill bursts from drowning out decode while down-weighting
+    sparse idle noise.
 
     All state updates execute in contiguous branchless CPU ``float64`` ops so
     every EP rank derives bitwise-identical inputs to ``init_by_eplb`` without
@@ -190,17 +193,26 @@ class TokenClockedTageBank:
         self._last_weights = None
         self._last_avg_loss = None
 
-    def update(self, logical_count: torch.Tensor) -> torch.Tensor:
+    def update(
+        self, logical_count: torch.Tensor, *, volume_divisor: float = 1.0
+    ) -> torch.Tensor:
         """Ingest a window of logical counts and return the TAGE-smoothed counts.
 
         Args:
             logical_count: ``(T, L, E)`` chronological per-step counts or
                 ``(L, E)`` aggregated counts, identical across EP ranks.
+            volume_divisor: Recording multiplicity (> 0) across ranks when
+                identical tokens are recorded and summed across replicated
+                ranks (e.g., gathered MoE with ``moe_a2a_backend == "none"``).
+                Calibrates the token clock to ``V / volume_divisor`` while
+                conserving the raw total count scale in the returned tensor.
 
         Returns:
             ``float32`` tensor on ``logical_count.device``: ``(1, L, E)`` when
             the input is 3D, or ``(L, E)`` when the input is 2D.
         """
+        if volume_divisor <= 0.0:
+            raise ValueError(f"volume_divisor must be > 0, got {volume_divisor}")
         if logical_count.ndim not in (2, 3):
             raise ValueError(
                 f"Expected 2D or 3D logical_count, got shape {tuple(logical_count.shape)}"
@@ -235,7 +247,10 @@ class TokenClockedTageBank:
 
         for idx, chunk_len in enumerate(chunk_lens):
             self._ingest_mini_epoch_counts(
-                epoch_counts[idx], chunk_len, nominal_chunk_len
+                epoch_counts[idx],
+                chunk_len,
+                nominal_chunk_len,
+                volume_divisor=volume_divisor,
             )
 
         return self._emit(
@@ -245,7 +260,12 @@ class TokenClockedTageBank:
         )
 
     def _ingest_mini_epoch_counts(
-        self, counts: torch.Tensor, chunk_len: int, nominal_chunk_len: int
+        self,
+        counts: torch.Tensor,
+        chunk_len: int,
+        nominal_chunk_len: int,
+        *,
+        volume_divisor: float = 1.0,
     ) -> None:
         assert self._num is not None
         assert self._den is not None
@@ -262,8 +282,9 @@ class TokenClockedTageBank:
 
         prob = counts / vol.clamp_min(_SAFE_DENOM_MIN).unsqueeze(-1)
         time_scale = min(1.0, float(chunk_len) / float(nominal_chunk_len))
+        eff_vol = vol / float(volume_divisor)
         prior_mass = cfg.prior_pseudocount * float(num_experts)
-        ds = torch.where(active, time_scale * (vol / (vol + prior_mass)), 0.0)
+        ds = torch.where(active, time_scale * (eff_vol / (eff_vol + prior_mass)), 0.0)
 
         was_init = self._initialized & active
         if bool(was_init.any()):

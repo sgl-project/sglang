@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.eplb.eplb_algorithms import deepseek, deepseek_vec
+from sglang.srt.eplb.eplb_algorithms import deepseek
 from sglang.srt.eplb.expert_distribution import _CircularBuffer
 from sglang.srt.eplb.tage_bank import TageBankConfig, TokenClockedTageBank
 from sglang.test.test_utils import CustomTestCase
@@ -29,7 +29,7 @@ class TestTokenClockedTageBank(CustomTestCase):
             torch.allclose(out_3d.sum(dim=(0, 2)), expected_layer_sums, rtol=1e-4)
         )
 
-        # Compatible with both deepseek (2D sum) and deepseek_vec (3D steps)
+        # Compatible with aggregate-count deepseek placement solver
         p2l_ds, _, _ = deepseek.rebalance_experts(
             weight=out_3d.sum(dim=0),
             num_replicas=20,
@@ -39,16 +39,6 @@ class TestTokenClockedTageBank(CustomTestCase):
             enable_hierarchical=False,
         )
         self.assertEqual(p2l_ds.shape, (4, 20))
-
-        p2l_vec, _, _ = deepseek_vec.rebalance_experts(
-            tokens_per_expert=out_3d,
-            num_physical_experts=20,
-            num_local_physical_experts=5,
-            num_groups=4,
-            num_nodes=1,
-            enable_hierarchical=False,
-        )
-        self.assertEqual(p2l_vec.shape, (4, 20))
 
         # 2D input preserves 2D shape
         bank_2d = TokenClockedTageBank()
@@ -92,8 +82,12 @@ class TestTokenClockedTageBank(CustomTestCase):
         self.assertLess(tage_tv / eval_windows, raw_tv / eval_windows * 0.65)
         weights = bank.last_weights
         self.assertIsNotNone(weights)
-        # Longer horizons (k >= 2) carry majority weight in steady state
-        self.assertGreater(float(weights[0, 2:].sum()), float(weights[0, :2].sum()))
+        # Longer horizons (k >= 2) must exceed the static prior share (0.6692)
+        prior = 1.0 + bank.config.long_horizon_tiebreak * torch.arange(
+            bank.config.num_tables, dtype=torch.float64
+        )
+        prior_long_share = float((prior[2:].sum() / prior.sum()).item())
+        self.assertGreater(float(weights[0, 2:].sum()), prior_long_share + 0.05)
 
     def test_mid_window_regime_shift_flips_to_short_horizon(self):
         num_experts = 16
@@ -243,6 +237,94 @@ class TestTokenClockedTageBank(CustomTestCase):
             mgr.disable_rebalance("pause")
             self.assertIsNone(mgr._tage_bank.last_weights)
             mgr.enable_rebalance()
+            self.assertIsNone(mgr._tage_bank.last_weights)
+
+    def test_volume_divisor_replication_invariance(self):
+        gen = torch.Generator().manual_seed(59579)
+        w1 = torch.randint(0, 6, (128, 3, 24), dtype=torch.int32, generator=gen)
+        w2 = torch.randint(0, 3, (128, 3, 24), dtype=torch.int32, generator=gen)
+
+        bank_ref = TokenClockedTageBank()
+        bank_rep = TokenClockedTageBank()
+        for win in (w1, w2):
+            out_ref = bank_ref.update(win, volume_divisor=1.0)
+            out_rep = bank_rep.update(win * 8, volume_divisor=8.0)
+
+        self.assertTrue(
+            torch.allclose(bank_ref.last_weights, bank_rep.last_weights, atol=1e-12)
+        )
+        self.assertTrue(
+            torch.allclose(bank_ref.last_avg_loss, bank_rep.last_avg_loss, atol=1e-12)
+        )
+        # Output simplex is invariant while raw total scale is conserved (8x)
+        self.assertTrue(torch.allclose(out_rep, out_ref * 8.0, rtol=1e-5, atol=1e-5))
+        with self.assertRaises(ValueError):
+            bank_ref.update(w1, volume_divisor=0.0)
+
+    def test_eplb_manager_guards_deepseek_vec_and_resets_on_generator_reset(self):
+        from sglang.srt.eplb.eplb_manager import EPLBManager
+
+        fake_moe = SimpleNamespace(
+            eplb_rebalance_layers_per_chunk=2,
+            eplb_rebalance_num_iterations=16,
+            expert_distribution_recorder_buffer_size=16,
+            eplb_algorithm="deepseek_vec",
+            expert_distribution_recorder_mode="stat",
+            moe_a2a_backend="none",
+        )
+        fake_exec = SimpleNamespace(moe=fake_moe)
+        fake_parallel = SimpleNamespace(tp_size=8)
+        counts = torch.ones((16, 2, 8), dtype=torch.int32)
+        fake_recorder = MagicMock()
+        fake_recorder.recording = True
+        fake_recorder.dump_record.return_value = {
+            "logical_count": counts,
+            "average_utilization_rate_over_window": 0.5,
+        }
+        with (
+            envs.SGLANG_EPLB_TAGE_BANK.override(True),
+            patch("sglang.srt.eplb.eplb_manager.get_exec", return_value=fake_exec),
+            patch(
+                "sglang.srt.eplb.eplb_manager.get_parallel", return_value=fake_parallel
+            ),
+            patch(
+                "sglang.srt.eplb.eplb_manager.get_global_expert_distribution_recorder",
+                return_value=fake_recorder,
+            ),
+            patch(
+                "sglang.srt.layers.moe.utils.is_moe_input_scattered_across_dp_ranks",
+                return_value=False,
+            ),
+        ):
+            mgr = EPLBManager(
+                model_config=MagicMock(),
+                get_model=MagicMock(),
+                get_expert_location_updater=MagicMock(),
+                get_expert_backup_client=MagicMock(),
+                get_weight_updater=MagicMock(),
+            )
+            # deepseek_vec must bypass TageBank and keep raw (16, 2, 8) per-step counts
+            with (
+                patch.object(mgr, "_check_rebalance_needed", return_value=False),
+            ):
+                list(mgr.rebalance())
+                self.assertIsNone(mgr._tage_bank.last_weights)
+
+            # Switch to aggregate-count solver: TageBank activates with volume_divisor=8.0
+            fake_moe.eplb_algorithm = "deepseek_hierarchical"
+            with (
+                patch.object(mgr, "_check_rebalance_needed", return_value=False),
+                patch.object(
+                    mgr._tage_bank, "update", wraps=mgr._tage_bank.update
+                ) as spy_update,
+            ):
+                list(mgr.rebalance())
+                spy_update.assert_called_once()
+                self.assertEqual(spy_update.call_args.kwargs["volume_divisor"], 8.0)
+                self.assertIsNotNone(mgr._tage_bank.last_weights)
+
+            # Direct reset_generator() (Elastic EP rejoin/recovery) must reset bank
+            mgr.reset_generator()
             self.assertIsNone(mgr._tage_bank.last_weights)
 
     def test_empty_window_shape_change_and_invalid_config(self):
