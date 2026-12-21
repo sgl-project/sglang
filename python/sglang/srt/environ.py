@@ -1612,6 +1612,8 @@ class Envs:
     SGLANG_ENABLE_QWEN_MOE_FINALIZE_GATE_FUSION = EnvBool(True)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
+    # Unified SM120 NVFP4 SwiGLU MoE (0=off, 1=W4A16 decode + dynamic W4A4-1L prefill, 2=W4A16 decode + ZenMargin W4A4-2L prefill).
+    SGLANG_SM120_NVFP4_MOE_ZEN = EnvInt(0)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every
     # fine-grained opt switch reads False, keeping non-experimental paths byte-identical.
     SGLANG_EXPERIMENTAL_LORA_OPTI = EnvBool(False)

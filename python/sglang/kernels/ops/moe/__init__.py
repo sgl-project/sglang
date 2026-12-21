@@ -292,3 +292,10 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
 del _name
 
 register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
+
+register_op(
+    "moe.nvfp4_moe_zen_sm120",
+    KernelBackend.JIT,
+    spec.CUDA_SM12X,
+    target="sglang.kernels.ops.moe.sm120_nvfp4_moe_zen:nvfp4_moe_zen",
+)
