@@ -141,6 +141,7 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_serving,
+    get_spec,
     publish,
     restore_context,
     snapshot_context,
@@ -169,6 +170,7 @@ from sglang.srt.utils import (
     set_ulimit,
     warn_if_torch_cuda_untested,
 )
+from sglang.srt.utils.device import local_worker_rank_ranges
 from sglang.srt.utils.foundry_adapter import activate_foundry
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.srt.utils.network import (
@@ -179,11 +181,8 @@ from sglang.srt.utils.network import (
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.srt.weight_cache.daemon import spawn_weight_cache_daemon
-from sglang.srt.weight_cache.protocol import (
-    cleanup_stale_daemon_files,
-    compute_local_gpu_id,
-    get_ready_path,
-)
+from sglang.srt.weight_cache.protocol import compute_local_gpu_id, get_ready_path
+from sglang.srt.weight_cache.utils import cleanup_stale_daemon_files
 from sglang.version import __version__
 
 logger = logging.getLogger(__name__)
@@ -374,6 +373,11 @@ class Engine(EngineScoreMixin, EngineBase):
             # Python API Engine() runs no HTTP server; release any reserved FD.
             scheduler_init_result.reserved_metrics_socket.close()
             scheduler_init_result.reserved_metrics_socket = None
+        if get_spec().speculative_token_map_record and isinstance(
+            tokenizer_manager, TokenizerManager
+        ):
+            # Engine runs no warm-up request, so the profiling run dumps from here.
+            tokenizer_manager.start_token_map_record_dumps()
         # Engine-spawned weight cache daemons owned by *this* instance (empty
         # unless --weight-cache-mode daemon), so shutdown() reaps exactly what
         # this Engine spawned.
@@ -1612,6 +1616,14 @@ class Engine(EngineScoreMixin, EngineBase):
                 pass
             self._multi_tokenizer_shm = None
             unlink_pushed_counts(self.port_args.instance_id)
+        record_error = None
+        if get_spec().speculative_token_map_record and isinstance(
+            self.tokenizer_manager, TokenizerManager
+        ):
+            try:
+                self.tokenizer_manager.finish_token_map_record()
+            except Exception as e:  # Raised after teardown, so no GPU stays held.
+                record_error = e
         try:
             if (
                 self.tokenizer_manager is not None
@@ -1634,6 +1646,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 if mm_processor is not None:
                     mm_processor.shutdown()
                 self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+        if record_error is not None:
+            raise record_error
 
     def __enter__(self):
         return self
@@ -1651,6 +1665,7 @@ class Engine(EngineScoreMixin, EngineBase):
         session_id: Optional[str] = None,
         streaming: bool = False,
         timeout: Optional[float] = None,
+        attention_eviction: bool = False,
     ) -> str:
         """Open a session for multi-turn conversation with shared context.
 
@@ -1661,6 +1676,8 @@ class Engine(EngineScoreMixin, EngineBase):
             timeout: If set, the session is automatically closed after being inactive
                 for this many seconds. Inactivity is measured from session open or the
                 most recent request submission.
+            attention_eviction: Enable selective full-attention KV eviction while
+                retaining linear-attention recurrent state (requires streaming=True).
 
         Returns:
             The session ID (either the provided one or a newly generated UUID).
@@ -1670,6 +1687,7 @@ class Engine(EngineScoreMixin, EngineBase):
             session_id=session_id,
             streaming=streaming,
             timeout=timeout,
+            attention_eviction=attention_eviction,
         )
         return self.loop.run_until_complete(
             self.tokenizer_manager.open_session(obj, None)
@@ -2068,6 +2086,11 @@ def _set_envs_and_config(server_args: ServerArgs):
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
     )
+    if cfg.device == "xpu":
+        # Workaround: the torch XPU static Triton launcher segfaults loading inductor kernels
+        # (compiled repetition penalty); likely pytorch/pytorch#199511, drop once the XPU torch
+        # pin includes that fix. Must be set before workers spawn.
+        os.environ.setdefault("TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER", "0")
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
@@ -2098,7 +2121,7 @@ def _set_envs_and_config(server_args: ServerArgs):
         ):
             assert_pkg_version(
                 "flashinfer_python",
-                "0.7.7",
+                "0.7.8",
                 "Please uninstall the old version and "
                 "reinstall the latest version by following the instructions "
                 "at https://docs.flashinfer.ai/installation.html.",
@@ -2223,22 +2246,12 @@ def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
         - tp_size_per_node: number of TP ranks per node.
     """
     parallel = get_parallel()
-    nnodes = parallel.nnodes
-    pp_size_per_node = max(parallel.pp_size // nnodes, 1)
-    nnodes_per_pp_rank = max(nnodes // parallel.pp_size, 1)
-    pp_rank_range = range(
-        pp_size_per_node * (node_rank // nnodes_per_pp_rank),
-        pp_size_per_node * (node_rank // nnodes_per_pp_rank + 1),
+    return local_worker_rank_ranges(
+        nnodes=parallel.nnodes,
+        node_rank=node_rank,
+        pp_size=parallel.pp_size,
+        tp_size=parallel.tp_size,
     )
-
-    nnodes_per_tp_group = nnodes_per_pp_rank
-    tp_size_per_node = parallel.tp_size // nnodes_per_tp_group
-    tp_rank_range = range(
-        tp_size_per_node * (node_rank % nnodes_per_tp_group),
-        tp_size_per_node * (node_rank % nnodes_per_tp_group + 1),
-    )
-
-    return pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node
 
 
 def _check_rust_server_warmups() -> None:

@@ -111,10 +111,10 @@ export const config = {
   // MiniCPM5 support (the `minicpm5` tool-call parser and the DSPARK draft
   // worker) ships in the SGLang dev image.
   dockerImages: {
-    h200:    "lmsysorg/sglang:dev",
-    rtxpro6000: "lmsysorg/sglang:dev",
-    rtx5090: "lmsysorg/sglang:dev",
-    "dgx-spark": "lmsysorg/sglang:dev",
+    h200:    "lmsysorg/sglang-nightly:dev",
+    rtxpro6000: "lmsysorg/sglang-nightly:dev",
+    rtx5090: "lmsysorg/sglang-nightly:dev",
+    "dgx-spark": "lmsysorg/sglang-nightly:dev",
   },
 
   // Pre-selects the issue template's `model` field on "Submit verified cell".

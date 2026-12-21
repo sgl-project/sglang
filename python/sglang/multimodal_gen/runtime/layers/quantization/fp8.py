@@ -89,6 +89,22 @@ if USE_AITER or _use_hip_int4:
 logger = logging.getLogger(__name__)
 
 
+def online_fp8_takes_prequant(method: Fp8LinearMethod, layer: Module) -> bool:
+    """Whether ``layer`` runs dynamic per-token x per-channel FP8 GEMM so a
+    prequantized ``(fp8, scale[, output_dtype])`` tuple can be handed into
+    ``Fp8LinearMethod.apply`` instead of re-quantizing activations."""
+    return (
+        _is_cuda
+        and method.cutlass_fp8_supported
+        and not method.block_quant
+        and not method.use_marlin
+        and not method.per_channel_serialized
+        and not method.use_gfx1250_triton_fp8
+        and not method.quant_config.is_checkpoint_fp8_serialized
+        and layer.input_scale is None
+    )
+
+
 def _apply_gfx1250_triton_fp8(
     *,
     x: torch.Tensor,
@@ -547,14 +563,44 @@ class Fp8LinearMethod(LinearMethodBase):
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if isinstance(x, tuple) and not self.block_quant:
+            # (fp8, per-row scale[, output_dtype]) from a producer that fused or
+            # shared sglang_per_token_quant_fp8 (online_fp8_takes_prequant).
+            if len(x) == 3:
+                qinput, x_scale, pre_quant_output_dtype = x
+            elif len(x) == 2:
+                qinput, x_scale = x
+                pre_quant_output_dtype = (
+                    bias.dtype
+                    if bias is not None
+                    and bias.dtype in (torch.bfloat16, torch.float16)
+                    else torch.bfloat16
+                )
+            else:
+                raise ValueError(
+                    f"Expected prequantized FP8 tuple of length 2 or 3, got {len(x)}"
+                )
+            if not qinput.is_contiguous():
+                qinput = qinput.contiguous()
+            return apply_fp8_linear(
+                input=qinput,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                input_scale=x_scale,
+                bias=bias,
+                cutlass_fp8_supported=self.cutlass_fp8_supported,
+                use_per_token_if_dynamic=self.per_channel_serialized,
+                pre_quant_output_dtype=pre_quant_output_dtype,
+            )
+
         # The activation quantization kernels assert on row-major input, and
         # diffusion backbones routinely pass a permuted view. Normalising at the
         # producer instead would also move the unquantized path's output, by
         # changing which GEMM kernel it picks. No-op when already contiguous.
-        if not x.is_contiguous():
+        if not isinstance(x, tuple) and not x.is_contiguous():
             x = x.contiguous()
 
         if self.use_gfx1250_triton_fp8:
