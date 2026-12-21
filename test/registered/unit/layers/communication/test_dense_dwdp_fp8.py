@@ -1048,6 +1048,72 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             self.assertEqual(p0.weight.data_ptr(), orig_ptr0)
             self.assertFalse(getattr(p0, "_dwdp_managed_weight", False))
 
+    def test_bind_pair_heterogeneous_layers_prevalidated_atomically(self):
+        # Case 1: Codex heterogeneous non-saving 2-layer family via bind_pair()
+        # must NOT bind layer 0 and crash on layer 1; it skips atomically.
+        w_nosave = DwdpWeights(
+            "pair_nosave",
+            [0, 1],
+            group=None,
+            group_rank=0,
+            group_size=2,
+            device=torch.device("cpu"),
+            dummy_load=False,
+        )
+        qm = UnquantizedLinearMethod()
+        in0 = _FakeLinear(128, 128, dtype=torch.bfloat16, quant_method=qm)
+        out0 = _FakeLinear(128, 128, dtype=torch.bfloat16, quant_method=qm)
+        in1 = _FakeLinear(256, 128, dtype=torch.bfloat16, quant_method=qm)
+        out1 = _FakeLinear(128, 256, dtype=torch.bfloat16, quant_method=qm)
+        orig_in0_ptr = in0.weight.data_ptr()
+        orig_out0_ptr = out0.weight.data_ptr()
+        with patch(
+            "sglang.srt.layers.communication.dense_dwdp.manager.get_group_rank_size",
+            return_value=(0, 1),
+        ):
+            w_nosave.bind_pair(0, owner=nn.Module(), in_proj=in0, out_proj=out0)
+            w_nosave.bind_pair(1, owner=nn.Module(), in_proj=in1, out_proj=out1)
+            # No premature store creation or layer 0 mutation before commit.
+            self.assertFalse(w_nosave.is_bound)
+            self.assertEqual(in0.weight.data_ptr(), orig_in0_ptr)
+            self.assertEqual(out0.weight.data_ptr(), orig_out0_ptr)
+            w_nosave.commit_registered()
+            self.assertFalse(w_nosave.is_bound)
+            self.assertEqual(in0.weight.data_ptr(), orig_in0_ptr)
+            self.assertEqual(out0.weight.data_ptr(), orig_out0_ptr)
+
+        # Case 2: Heterogeneous saving 6-layer family via bind_pair() sizes
+        # ShardStore slots to the largest layer across the whole family.
+        w_save = DwdpWeights(
+            "pair_save",
+            list(range(6)),
+            group=None,
+            group_rank=0,
+            group_size=4,
+            device=torch.device("cpu"),
+            dummy_load=False,
+        )
+        with patch(
+            "sglang.srt.layers.communication.dense_dwdp.manager.get_group_rank_size",
+            return_value=(0, 1),
+        ):
+            for li in range(6):
+                rows = 512 if li == 5 else 256
+                w_save.bind_pair(
+                    li,
+                    owner=nn.Module(),
+                    in_proj=_FakeLinear(
+                        rows, 128, dtype=torch.bfloat16, quant_method=qm
+                    ),
+                    out_proj=_FakeLinear(
+                        128, rows, dtype=torch.bfloat16, quant_method=qm
+                    ),
+                )
+            w_save.commit_registered()
+        self.assertTrue(w_save.is_bound)
+        max_slot = max(lay.slot_numel for lay in w_save._store.layouts)
+        self.assertEqual(w_save._store.slots.shape[1], max_slot)
+
 
 if __name__ == "__main__":
     unittest.main()

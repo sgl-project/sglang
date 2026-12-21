@@ -2774,7 +2774,7 @@ class DeepseekV2AttentionMLA(
         self.init_mla_fused_rope_rocm_forward()
         self.init_mla_fused_rope_cpu_forward()
 
-        if dense_dwdp is not None and dense_dwdp.mla is not None:
+        if dwdp_mla:
             par = get_parallel()
             mla_projs = [("o_proj", "row", self.o_proj)]
             if self.has_q_b_proj and not (par.dcp_enabled and par.dcp_replicate_q_proj):
@@ -3619,9 +3619,10 @@ class DeepseekV2Model(nn.Module):
                 and get_num_fused_shared_experts() == 0
                 and DenseDwdp.saves_memory(len(moe_layers), parallel.dense_dwdp_size)
             )
+            shard_mla = DenseDwdp.saves_memory(num_layers, parallel.dense_dwdp_size)
             self.dense_dwdp = DenseDwdp(
                 group_size=parallel.dense_dwdp_size,
-                mla_layers=list(range(num_layers)),
+                mla_layers=list(range(num_layers)) if shard_mla else (),
                 shared_expert_layers=moe_layers if shard_shared else (),
                 dummy_load=get_model().load_format == "dummy",
             )

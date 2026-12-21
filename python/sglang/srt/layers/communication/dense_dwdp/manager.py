@@ -233,6 +233,14 @@ class DwdpWeights:
         self._candidates: Dict[
             int, Tuple[object, List[Tuple[str, str, object]], Optional[Callable]]
         ] = {}
+        self._pending_pairs: Dict[
+            int,
+            Tuple[
+                object,
+                List[Tuple[str, object, int]],
+                Optional[Tuple[object, object]],
+            ],
+        ] = {}
         self._store: Optional[ShardStore] = None
         self._prefetch: Optional[SlotPrefetcher] = None
         self._running: Optional[int] = None
@@ -314,6 +322,8 @@ class DwdpWeights:
 
     def commit_registered(self) -> None:
         """Bind every registered projection slot eligible across all layers of this family."""
+        if self._pending_pairs:
+            self._commit_pending_pairs()
         if not self._candidates:
             return
         if len(self._candidates) != len(self.layers):
@@ -444,6 +454,83 @@ class DwdpWeights:
             if on_bind is not None:
                 on_bind(committed_labels)
 
+    def _commit_pending_pairs(self) -> None:
+        """Atomically validate and bind all layers queued via ``bind_pair()``."""
+        if not self._pending_pairs:
+            return
+        if len(self._pending_pairs) != len(self.layers):
+            missing = [l for l in self.layers if l not in self._pending_pairs]
+            raise RuntimeError(f"DWDP {self.name}: layers {missing} were never bound")
+
+        planned: List[
+            Tuple[
+                int,
+                object,
+                List[Tuple[str, object, int]],
+                UnitLayout,
+                Optional[Tuple[object, object]],
+            ]
+        ] = []
+        family_dtype: Optional[torch.dtype] = None
+        for li in self.layers:
+            owner, entries, tp_pair = self._pending_pairs[li]
+            for _kind, proj, _blocks in entries:
+                w = proj.weight
+                if family_dtype is None:
+                    family_dtype = w.dtype
+                elif w.dtype != family_dtype:
+                    raise ValueError(f"DWDP {self.name}: mixed weight dtypes")
+                if _block_fp8_block_size(proj) is not None:
+                    scale = getattr(proj, "weight_scale_inv", None)
+                    if isinstance(scale, torch.Tensor) and scale.is_meta:
+                        raise ValueError(
+                            f"DWDP {self.name}: layer {li} block-FP8 weight_scale_inv "
+                            "must be materialized on the target device (not meta)"
+                        )
+            layout = UnitLayout(
+                [(tuple(p.weight.shape), blocks) for _, p, blocks in entries],
+                self._group_size,
+            )
+            planned.append((li, owner, entries, layout, tp_pair))
+
+        planned_layouts = [layout for _, _, _, layout, _ in planned]
+        max_slot_numel = max(layout.slot_numel for layout in planned_layouts)
+        is_heterogeneous = len({layout.slot_numel for layout in planned_layouts}) > 1
+        has_tp_views = any(tp_pair is not None for _, _, _, _, tp_pair in planned)
+        if is_heterogeneous and not DenseDwdp.layouts_save_memory(planned_layouts):
+            if has_tp_views:
+                raise ValueError(
+                    f"DWDP {self.name}: heterogeneous pair layouts do not save memory "
+                    f"with TP views (max slot {max_slot_numel} elements)"
+                )
+            logger.info(
+                "Dense DWDP %s: skipping heterogeneous pair family (does not save memory)",
+                self.name,
+            )
+            for _li, _owner, entries, _layout, _tp_pair in planned:
+                for _kind, proj, _blocks in entries:
+                    if isinstance(proj, torch.nn.Module):
+                        _materialize_meta_module(
+                            proj, self._device, include_weights=True
+                        )
+            self._pending_pairs.clear()
+            return
+
+        for li, owner, entries, layout, tp_pair in planned:
+            self._bind_entries(
+                li,
+                owner=owner,
+                entries=entries,
+                layout=layout,
+                slot_numel=max_slot_numel,
+            )
+            if tp_pair is not None:
+                tp_in_proj, tp_out_proj = tp_pair
+                self._tp_views.append(
+                    (self._unit_index[li], tp_in_proj, tp_out_proj)
+                )
+        self._pending_pairs.clear()
+
     def bind_pair(
         self,
         layer_idx: int,
@@ -454,6 +541,13 @@ class DwdpWeights:
         tp_in_proj=None,
         tp_out_proj=None,
     ) -> None:
+        if layer_idx not in self._unit_index:
+            raise ValueError(f"DWDP {self.name}: unexpected layer {layer_idx}")
+        if layer_idx in self._pending_pairs or (
+            self._store is not None
+            and self._store.layouts[self._unit_index[layer_idx]] is not None
+        ):
+            raise RuntimeError(f"DWDP {self.name}: layer {layer_idx} bound twice")
         entries: List[Tuple[str, object, int]] = []
         for kind, proj in (("col", in_proj), ("row", out_proj)):
             if not _is_supported_quant_method(proj):
@@ -479,7 +573,7 @@ class DwdpWeights:
                     f"cannot be sharded across {self._group_size} ranks"
                 )
             entries.append((kind, proj, blocks))
-        self._bind_entries(layer_idx, owner=owner, entries=entries)
+        tp_pair = None
         if tp_in_proj is not None:
             if tp_in_proj.tp_group is None or get_group_rank_size(
                 tp_in_proj.tp_group
@@ -487,9 +581,8 @@ class DwdpWeights:
                 raise ValueError(
                     f"DWDP {self.name}: TP views need the DWDP group to be the TP group"
                 )
-            self._tp_views.append(
-                (self._unit_index[layer_idx], tp_in_proj, tp_out_proj)
-            )
+            tp_pair = (tp_in_proj, tp_out_proj)
+        self._pending_pairs[layer_idx] = (owner, entries, tp_pair)
 
     def _bind_entries(
         self,
@@ -592,6 +685,8 @@ class DwdpWeights:
                 _override_weight_loader(w, _make_rep())
 
     def build(self) -> None:
+        if self._pending_pairs:
+            self._commit_pending_pairs()
         if self._store is None:
             raise RuntimeError(f"DWDP {self.name}: no layer was bound")
         self._store.map_shards(self._group, self._group_rank)
