@@ -551,7 +551,11 @@ def handle_linear_attn_backend(server_args: Any):
                 "per-verify-commit advance)."
             )
         if cfg.mamba_ssm_dtype != "float32":
-            lazy_fold = envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.get()
+            # The KDA commit folds every accepted window whatever the variable.
+            lazy_fold = (
+                envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.get()
+                and not _uses_kda_backend(server_args)
+            )
             if lazy_fold:
                 # The checkpoint then lags its request's ring between folds, as
                 # an fp32 one does. Refuse what reads the checkpoint without

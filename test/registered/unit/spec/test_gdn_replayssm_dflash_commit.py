@@ -14,11 +14,13 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateDType,
     Mamba2StateShape,
 )
+from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
@@ -298,13 +300,13 @@ class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
             "DFLASH": dict(speculative_algorithm="DFLASH"),
         }
 
-        # The checks read the model config to route Mamba2 SSD models, and
-        # "dummy" has none.
+        # The checks read the model config to route Mamba2 SSD and KDA models,
+        # and "dummy" has none.
         def model_config():
             return patch(
                 "sglang.srt.arg_groups.attention_hook.model_config_of",
                 return_value=SimpleNamespace(
-                    hf_config=SimpleNamespace(), is_draft_model=False
+                    hf_config=Qwen3NextConfig(), is_draft_model=False
                 ),
             )
 
@@ -322,6 +324,36 @@ class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
             for name, extra in refused.items():
                 with self.subTest(name, opt_in=False):
                     handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
+
+    def test_kda_ignores_the_lazy_fold(self):
+        """The KDA commit folds every accepted window, so the GDN opt-in does not
+        refuse a KDA configuration."""
+        from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
+        from sglang.srt.server_args import ServerArgs
+
+        kda_model = patch(
+            "sglang.srt.arg_groups.attention_hook.model_config_of",
+            return_value=SimpleNamespace(
+                hf_config=KimiLinearConfig(), is_draft_model=False
+            ),
+        )
+        for algorithm, lazy_fold in itertools.product(
+            ("DSPARK", "DFLASH"), (False, True)
+        ):
+            with (
+                self.subTest(algorithm=algorithm, lazy_fold=lazy_fold),
+                kda_model,
+                envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(lazy_fold),
+            ):
+                handle_linear_attn_backend(
+                    ServerArgs(
+                        model_path="dummy",
+                        enable_linear_replayssm_spec=True,
+                        mamba_ssm_dtype="bfloat16",
+                        linear_attn_decode_backend="triton",
+                        speculative_algorithm=algorithm,
+                    )
+                )
 
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):
