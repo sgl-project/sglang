@@ -520,6 +520,7 @@ class MLUDSABackend(MLUMLABackend):
         is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
 
         metadata = self.forward_metadata
+        is_k_only = is_prefill and topk_indices is metadata.k_only_slots
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
         v = None
@@ -541,8 +542,7 @@ class MLUDSABackend(MLUMLABackend):
             )
 
         physical_slots = topk_indices
-        # Count the actual selections once per Indexer producer, then reuse for
-        # adjacent IndexShare layers. Producer entry and graph binding clear it.
+        # Adjacent IndexShare layers reuse the producer's valid slot counts.
         slot_layout = (
             physical_slots.device,
             physical_slots.dtype,
@@ -554,8 +554,11 @@ class MLUDSABackend(MLUMLABackend):
             or layer.layer_id != metadata.sparse_context_lens_layer_id + 1
             or slot_layout != metadata.sparse_context_lens_layout
         ):
-            metadata.sparse_context_lens = (physical_slots >= 0).sum(
-                dim=1, dtype=torch.int32
+            # K-only prefill selects every visible key in each query row.
+            metadata.sparse_context_lens = (
+                metadata.row_lengths
+                if is_k_only
+                else (physical_slots >= 0).sum(dim=1, dtype=torch.int32)
             )
             metadata.sparse_context_lens_layout = slot_layout
         metadata.sparse_context_lens_layer_id = layer.layer_id
