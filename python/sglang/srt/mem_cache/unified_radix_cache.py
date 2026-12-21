@@ -135,6 +135,7 @@ from sglang.srt.observability.metrics_collector import (
 )
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_memory,
     get_model,
     get_observability,
@@ -4726,6 +4727,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 "HiCache is not initialized; launch with "
                 "--enable-hierarchical-cache to attach a storage backend.",
             )
+        if get_exec().kernel.dsv4_attn_backend == "cake":
+            return False, "CAKE HiCache supports only local L2 on PD prefill."
         return self._storage_attachment.attach(
             storage_backend=storage_backend,
             storage_backend_extra_config_json=storage_backend_extra_config_json,

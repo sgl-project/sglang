@@ -382,6 +382,10 @@ class TestV41KVPoolLayouts(CustomTestCase):
                 pool = self.make_pool([0, 2, 2, 1, 1, 2], [1, 3, 5], KVLayout.V41)
                 self._check_ced_host_capture(pool, split_indexer)
 
+    def test_cake_ced_host_uses_full_page_nvfp4_and_indexer_rows(self):
+        pool = self.make_pool([0, 2, 2, 1, 1, 2], [1, 3, 5], KVLayout.V4_NVFP4)
+        self._check_ced_host_capture(pool, split_indexer=False)
+
     def _check_ced_host_capture(self, pool, split_indexer):
         from sglang.srt.mem_cache.hicache_storage import PoolName
         from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
@@ -416,6 +420,15 @@ class TestV41KVPoolLayouts(CustomTestCase):
             (1, PoolName.DEEPSEEK_V4_C1, PoolName.DEEPSEEK_V4_C1_INDEXER),
             (2, PoolName.DEEPSEEK_V4_C2, PoolName.DEEPSEEK_V4_C2_INDEXER),
         ):
+            kv_entry = entry_map[kv_name]
+            kv_native = infos[kv_name].buffer_info
+            self.assertEqual(kv_entry.host_pool.item_bytes, kv_native.page_bytes)
+            self.assertTrue(kv_entry.host_pool.page_aligned_only)
+            self.assertEqual(kv_entry.host_pool.slot_page_size, PAGE_SIZE)
+            for view, buffer in zip(
+                kv_entry.host_pool.device_buffers, kv_native.buffers, strict=True
+            ):
+                self.assertIs(view, buffer)
             entry = entry_map[name]
             for compact_id, layer in enumerate(infos[kv_name].layer_ids):
                 self.assertEqual(entry.layer_mapper(layer), compact_id)
@@ -438,12 +451,31 @@ class TestV41KVPoolLayouts(CustomTestCase):
                 )
 
     def test_host_swa_appends_all_draft_layers_after_pp_target(self):
+        for layout in (KVLayout.V41, KVLayout.V4_NVFP4):
+            with self.subTest(layout=layout):
+                self._check_packed_swa_host(layout)
+
+    def _check_packed_swa_host(self, layout):
         from sglang.srt.mem_cache.hicache_storage import PoolName
         from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
         from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+        from sglang.srt.speculative.base_spec_worker import (
+            _packed_swa_rows_match_target,
+        )
 
-        pool = self.make_pool([0] * 5, [], KVLayout.V41, start_layer=1, end_layer=4)
-        draft = self.make_pool([0, 0], [], KVLayout.V41)
+        pool = self.make_pool([0] * 5, [], layout, start_layer=1, end_layer=4)
+        draft = self.make_pool([0, 0], [], layout)
+        self.assertTrue(_packed_swa_rows_match_target(pool, (draft,)))
+        draft_info = draft.swa_kv_pool.paged_buffer_info()
+        with patch.object(
+            draft.swa_kv_pool,
+            "paged_buffer_info",
+            return_value=SimpleNamespace(
+                page_bytes=draft_info.page_bytes,
+                page_slots=draft_info.page_slots // 2,
+            ),
+        ):
+            self.assertFalse(_packed_swa_rows_match_target(pool, (draft,)))
         params = SimpleNamespace(
             page_size=PAGE_SIZE,
             token_to_kv_pool_allocator=SimpleNamespace(
@@ -494,6 +526,56 @@ class TestV41KVPoolLayouts(CustomTestCase):
         ):
             self.assertIs(actual, expected)
         self.assertEqual(len(swa.host_pool.device_buffers), 5)
+        self.assertTrue(swa.host_pool.page_aligned_only)
+
+    def test_cake_swa_hicache_direct_transfer_uses_whole_byte_pages(self):
+        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+
+        pool = self.make_pool([0, 0], [], KVLayout.V4_NVFP4)
+        swa_info = pool.swa_kv_pool.paged_buffer_info()
+        host_pool = DeepSeekV4PagedHostPool(
+            pool_name=str(PoolName.SWA),
+            device_buffers=list(swa_info.buffers),
+            item_bytes=swa_info.page_bytes,
+            num_host_pages=2,
+            slot_page_size=swa_info.page_slots,
+            page_aligned_only=True,
+            pin_memory=False,
+        )
+
+        # Emulate the direct copy on CPU to verify that the existing host path
+        # addresses entire NVFP4 pages, including the scales, as opaque bytes.
+        def copy_rows(*, src_layers, dst_layers, src_indices, dst_indices, page_size):
+            self.assertEqual(page_size, 1)
+            for src, dst in zip(src_layers, dst_layers, strict=True):
+                self.assertEqual(src.shape[1], swa_info.page_bytes)
+                self.assertEqual(dst.shape[1], swa_info.page_bytes)
+                dst.index_copy_(0, dst_indices, src.index_select(0, src_indices))
+
+        expected_pages = []
+        for layer, buffer in enumerate(swa_info.buffers):
+            page = (torch.arange(swa_info.page_bytes) + layer).to(torch.uint8)
+            buffer[1].copy_(page)
+            expected_pages.append(page)
+        host_indices = torch.arange(swa_info.page_slots)
+        device_indices = host_indices + swa_info.page_slots
+        restore_indices = device_indices + swa_info.page_slots
+        with patch(
+            "sglang.srt.mem_cache.memory_pool_host.transfer_kv_direct",
+            side_effect=copy_rows,
+        ):
+            host_pool.backup_from_device_all_layer(
+                pool.swa_kv_pool, host_indices, device_indices, "direct"
+            )
+            for layer, buffer in enumerate(swa_info.buffers):
+                self.assertTrue(
+                    torch.equal(host_pool.data_refs[layer][0], expected_pages[layer])
+                )
+                buffer[2].zero_()
+                host_pool.load_to_device_per_layer(
+                    pool.swa_kv_pool, host_indices, restore_indices, layer, "direct"
+                )
+                self.assertTrue(torch.equal(buffer[2], expected_pages[layer]))
 
     def test_sidecar_draft_is_not_packed_into_target_swa(self):
         from sglang.srt.mem_cache.hicache_storage import PoolName

@@ -1146,7 +1146,17 @@ def build_deepseek_v4_hicache_stack(
             draft_swa = _dsv4_pool_infos(pool).get(PoolName.SWA)
             if draft_swa is None:
                 raise ValueError("Packed DSV4 draft requires paged SWA storage")
-            mtp_swa_device_buffers.extend(draft_swa.buffer_info.buffers)
+            draft_swa_info = draft_swa.buffer_info
+            _require_single_row_dsv4_swa_pages(
+                logical_page_size=kvcache.swa_page_size,
+                physical_page_size=draft_swa_info.page_slots,
+                consumer="DeepSeek-V4 packed draft SWA HiCache",
+            )
+            if draft_swa_info.page_bytes != swa_info.page_bytes:
+                raise ValueError(
+                    "Packed DSV4 draft SWA page bytes must match the target"
+                )
+            mtp_swa_device_buffers.extend(draft_swa_info.buffers)
         # Map the SWA layers alone; the MLA layers own no SWA buffer.
         swa_layer_mapping = with_packed_draft_layer_mapping(
             _dsv4_transfer_layer_mapping(swa.layer_ids, kvcache.start_layer),

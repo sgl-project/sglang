@@ -1073,5 +1073,34 @@ class TestWritePolicySwitch(_UnifiedHiCacheCase):
         self.cache.sanity_check()
 
 
+class TestRuntimeStorageAttachGate(unittest.TestCase):
+    def test_cake_rejects_runtime_l3_attachment(self):
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache._storage_attachment = mock.Mock()
+        with mock.patch(
+            "sglang.srt.mem_cache.unified_radix_cache.get_exec",
+            return_value=SimpleNamespace(
+                kernel=SimpleNamespace(dsv4_attn_backend="cake")
+            ),
+        ):
+            success, message = cache.attach_storage_backend("file")
+        self.assertFalse(success)
+        self.assertIn("local L2", message)
+        cache._storage_attachment.attach.assert_not_called()
+
+    def test_non_cake_delegates_runtime_l3_attachment(self):
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache._storage_attachment = mock.Mock()
+        cache._storage_attachment.attach.return_value = (True, "attached")
+        with mock.patch(
+            "sglang.srt.mem_cache.unified_radix_cache.get_exec",
+            return_value=SimpleNamespace(
+                kernel=SimpleNamespace(dsv4_attn_backend="flashmla")
+            ),
+        ):
+            self.assertEqual(cache.attach_storage_backend("file"), (True, "attached"))
+        cache._storage_attachment.attach.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -81,7 +81,7 @@ def _can_pack_hicache_mtp(
 
 
 def _packed_swa_rows_match_target(target_pool, draft_pools) -> bool:
-    """Whether every packed draft SWA row fits the target SWA host pages.
+    """Whether every packed draft SWA page matches the target SWA geometry.
 
     A DSpark draft keeps its own architecture: a V4 draft under a V4.1 target
     has 608 B rows against the target's 544 B pages, so it needs a DRAFT_SWA
@@ -94,14 +94,18 @@ def _packed_swa_rows_match_target(target_pool, draft_pools) -> bool:
     target_swa = target_pool.swa_kv_pool
     if target_swa is None:
         return True
-    target_row_bytes = target_swa.paged_buffer_info().page_bytes
+    target_info = target_swa.paged_buffer_info()
     for draft in draft_pools:
         if not isinstance(draft, DeepSeekV4TokenToKVPool):
             continue
         draft_swa = draft.swa_kv_pool
         if draft_swa is None:
             continue
-        if draft_swa.paged_buffer_info().page_bytes != target_row_bytes:
+        draft_info = draft_swa.paged_buffer_info()
+        if (
+            draft_info.page_bytes != target_info.page_bytes
+            or draft_info.page_slots != target_info.page_slots
+        ):
             return False
     return True
 

@@ -146,7 +146,9 @@ For [PD disaggregation](#34-pd-disaggregation), set `--disaggregation-transfer-b
 | PD prefill | `disabled` | `disabled` |
 | PD decode | `disabled` | `full` or `disabled` |
 
-For deployments without DSpark, set `--enable-decoder-swa-bounded-replay` on the prefill server to enable the bounded tail of the prompt forward. This tail has its own CUDA Graph and runs with the main prefill graph disabled. For PD with DSpark static verify, use `SGLANG_RAGGED_VERIFY_MODE=static` on both roles and keep SWA bounded replay disabled. CAKE currently requires HiCache, encoder SWA bounded replay, and context parallelism to be disabled.
+For deployments without DSpark, set `--enable-decoder-swa-bounded-replay` on the prefill server to enable the bounded tail of the prompt forward. This tail has its own CUDA Graph and runs with the main prefill graph disabled. For PD with DSpark static verify, use `SGLANG_RAGGED_VERIFY_MODE=static` on both roles and keep SWA bounded replay disabled. CAKE currently requires encoder SWA bounded replay and context parallelism to be disabled.
+
+PD prefill can enable local L2 HiCache with `--enable-hierarchical-cache` and size the host pool with `--hicache-ratio`. Use the default SWA page layout and leave `SGLANG_OPT_SM120_DIRECT_SWA_KV` disabled. Keep the storage backend unset and HiCache disabled on decode and aggregated servers. Runtime attachment of a storage backend is also disabled for CAKE.
 
 ## 3. Advanced Usage
 

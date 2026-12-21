@@ -309,6 +309,34 @@ class TestDeepseekV41CakeArgs(CustomTestCase):
                 "nixl",
             )
 
+    def test_cake_hicache_supports_pd_prefill_with_local_l2(self):
+        from sglang.srt.environ import envs
+
+        flags = (
+            "--dsv4-attn-backend",
+            "cake",
+            "--disaggregation-transfer-backend",
+            "mooncake",
+            "--enable-hierarchical-cache",
+        )
+        with envs.SGLANG_RAGGED_VERIFY_MODE.override("static"):
+            for spec_flags in ((), ("--speculative-algorithm", "DSPARK")):
+                with self.subTest(spec_flags=spec_flags):
+                    self._resolve(
+                        *flags, "--disaggregation-mode", "prefill", *spec_flags
+                    )
+
+        for mode_flags in (
+            (),
+            ("--disaggregation-mode", "decode"),
+            ("--disaggregation-mode", "prefill", "--hicache-storage-backend", "file"),
+        ):
+            with (
+                self.subTest(mode_flags=mode_flags),
+                self.assertRaisesRegex(ValueError, "HiCache outside PD prefill"),
+            ):
+                self._resolve(*flags, *mode_flags)
+
     def test_cake_pd_dspark_static_verify_with_full_decode_graph(self):
         from sglang.srt.environ import envs
 

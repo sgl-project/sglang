@@ -230,6 +230,126 @@ class TestDirectBackendTranslation(unittest.TestCase):
         torch.testing.assert_close(result, torch.tensor([6, 9]))
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+class TestCakeNvfp4L2RoundTrip(unittest.TestCase):
+    def test_copy_preserves_nvfp4_pages(self):
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+        from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4PagedBufferInfo
+        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+
+        kv_layout = KVLayout.V4_NVFP4
+        for page_slots in (4 * kv_layout.tile_size, 16 * kv_layout.tile_size):
+            for io_backend, layout in (
+                ("direct", "layer_first"),
+                ("direct", "page_first_direct"),
+                ("kernel", "layer_first"),
+                ("kernel", "page_first"),
+            ):
+                with self.subTest(
+                    page_slots=page_slots, io_backend=io_backend, layout=layout
+                ):
+                    page_bytes = kv_layout.page_bytes(page_slots)
+                    _, scale_base, _ = kv_layout.row_addressing(page_slots)
+                    device_page_count, host_page_count = 6, 5
+                    src_pages, host_pages, dst_pages = [4, 1], [3, 0], [5, 2]
+
+                    # Give every device page and layer distinct payload and
+                    # scale bytes so a truncated or misplaced copy cannot pass.
+                    offsets = torch.arange(page_bytes, device="cuda")
+                    rows = torch.arange(device_page_count, device="cuda")[:, None]
+                    buffers = [
+                        torch.where(
+                            offsets < scale_base,
+                            3 * offsets + 17 * rows + 7 * layer,
+                            5 * offsets + 29 * rows + 11 * layer,
+                        ).to(torch.uint8)
+                        for layer in range(2)
+                    ]
+                    native = DSV4PagedBufferInfo.from_buffers(
+                        buffers, page_slots=page_slots, layout=kv_layout.value
+                    )
+                    host_pool = DeepSeekV4PagedHostPool(
+                        pool_name=str(PoolName.SWA),
+                        device_buffers=list(native.buffers),
+                        item_bytes=native.page_bytes,
+                        num_host_pages=host_page_count,
+                        slot_page_size=native.page_slots,
+                        layout=layout,
+                        page_aligned_only=True,
+                    )
+                    expected_device = [buf.cpu() for buf in buffers]
+                    expected_host = torch.full(
+                        (host_page_count, len(buffers), page_bytes),
+                        0xA5,
+                        dtype=torch.uint8,
+                    )
+                    try:
+                        for page in range(host_page_count):
+                            host_pool.set_from_flat_data_page(
+                                page * page_slots, expected_host[page].flatten()
+                            )
+
+                        def slots(pages, device):
+                            return (
+                                torch.tensor(pages, device=device)[:, None] * page_slots
+                                + torch.arange(page_slots, device=device)
+                            ).flatten()
+
+                        # Match the controller's index placement. Its staged
+                        # kernel write-back keeps only host indices on CPU.
+                        index_device = "cuda" if io_backend == "kernel" else "cpu"
+                        backup_host_device = (
+                            "cpu" if host_pool.can_use_write_back_jit else index_device
+                        )
+                        engine = L2TransferEngine(io_backend)
+                        backup = engine.submit_device_to_host(
+                            [
+                                L2Transfer(
+                                    host_pool,
+                                    None,
+                                    slots(host_pages, backup_host_device),
+                                    slots(src_pages, index_device),
+                                )
+                            ]
+                        )
+                        backup.finish_event.synchronize()
+                        for layer, expected in enumerate(expected_device):
+                            expected_host[host_pages, layer] = expected[src_pages]
+                        actual_host = torch.stack(
+                            [
+                                host_pool.get_data_page(page * page_slots).view(
+                                    len(buffers), page_bytes
+                                )
+                                for page in range(host_page_count)
+                            ]
+                        )
+                        torch.testing.assert_close(
+                            actual_host, expected_host, rtol=0, atol=0
+                        )
+
+                        restore = engine.submit_host_to_device(
+                            [
+                                L2Transfer(
+                                    host_pool,
+                                    None,
+                                    slots(host_pages, index_device),
+                                    slots(dst_pages, index_device),
+                                )
+                            ],
+                            transfer_layer_id_max=len(buffers),
+                        )
+                        restore.finish_event.synchronize()
+                        for buffer, expected in zip(
+                            buffers, expected_device, strict=True
+                        ):
+                            expected[dst_pages] = expected[src_pages].clone()
+                            torch.testing.assert_close(
+                                buffer.cpu(), expected, rtol=0, atol=0
+                            )
+                    finally:
+                        host_pool.destroy()
+
+
 class TestTriPoolAssembly(CustomTestCase):
     def test_swa_allocation_and_rollback_match_pool_id_ownership(self):
         """A static SWA stack loads and rolls back through the same allocator;

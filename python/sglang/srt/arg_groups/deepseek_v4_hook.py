@@ -391,7 +391,14 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "DSpark with decoder SWA bounded replay",
                 cake_dspark_pd and cfg.enable_decoder_swa_bounded_replay is True,
             ),
-            ("HiCache", cfg.enable_hierarchical_cache),
+            (
+                "HiCache outside PD prefill with L2 only",
+                cfg.enable_hierarchical_cache
+                and (
+                    cfg.disaggregation_mode != "prefill"
+                    or cfg.hicache_storage_backend is not None
+                ),
+            ),
             ("encoder SWA bounded replay", cfg.enable_encoder_swa_bounded_replay),
             (
                 "context parallelism",
