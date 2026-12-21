@@ -1704,7 +1704,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             org_vocab_start=org_vocab_start,
             max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
             tp_group=tp_group if tp_group.world_size > 1 else None,
-            quarot_q=getattr(self.draft_model, "_quarot_q", None),
+            # An independent draft head consumes the draft's unrotated hidden
+            # states.  QuaRot is only needed when this sampler borrows the
+            # target head, whose input space is rotated.
+            quarot_q=(
+                getattr(self.draft_model, "_quarot_q", None)
+                if not self.draft_model.draft_config.has_own_lm_head
+                else None
+            ),
         )
 
     def _build_corrector_sampler(self, *, max_bs: int) -> CorrectorDraftSampler:
@@ -2449,7 +2456,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         if hidden_states.numel() == 0:
             return torch.empty((0,), dtype=torch.long, device=hidden_states.device)
 
-        if hasattr(self.draft_model, "rotate_hidden_for_target_lm_head"):
+        if (
+            lm_head is self._sampling_lm_head
+            and hasattr(self.draft_model, "rotate_hidden_for_target_lm_head")
+        ):
             hidden_states = self.draft_model.rotate_hidden_for_target_lm_head(
                 hidden_states
             )

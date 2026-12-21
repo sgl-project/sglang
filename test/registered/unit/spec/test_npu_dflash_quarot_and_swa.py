@@ -22,10 +22,11 @@ from sglang.srt.hardware_backend.npu.dflash_quarot import (
     validate_dflash_quarot_draft_loader,
 )
 from sglang.srt.models.dflash import DFlash2DraftModel, DFlashAttention
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_npu_ci(est_time=20, suite="extra-a-test-npu")
 
 
 def _random_orthogonal(dim: int, seed: int = 0) -> torch.Tensor:
@@ -321,6 +322,7 @@ class TestNpuDFlashQuaRot(CustomTestCase):
             nn.Module.__init__(model)
             model.register_buffer("_quarot_q", q_bf16, persistent=False)
             model.embed_tokens = None
+            model.hot_head_weight = None
             model.merge_candidates_fused = False
             model.draft_config = SimpleNamespace(
                 is_mla=False, output_multiplier=1.0, final_logit_softcapping=None
@@ -414,7 +416,7 @@ class TestNpuDFlashTritonKernels(CustomTestCase):
     )
     def test_dflash_grouped_conv_and_accept_bonus_on_npu(self):
         from sglang.kernels.ops.speculative.dflash import (
-            compute_dflash_correct_drafts_and_bonus,
+            _compute_dflash_accept_bonus_triton_unchecked,
             dflash_grouped_conv,
         )
 
@@ -451,12 +453,41 @@ class TestNpuDFlashTritonKernels(CustomTestCase):
         tgt[:, :-1] = cand[:, 1:]
         for i in range(bs):
             tgt[i, i] = tgt[i, i] + 999  # mismatch at position i
-        nc, bonus = compute_dflash_correct_drafts_and_bonus(
-            candidates=cand, target_predict=tgt
+        # Keep the reference on the device and independent from the Triton
+        # implementation.  NPU tensors do not satisfy ``is_cuda``, so the
+        # public helper would otherwise exercise this same eager fallback.
+        matches = cand[:, 1:] == tgt[:, :-1]
+        expected_nc = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
+        expected_bonus = tgt[
+            torch.arange(bs, device="npu"), expected_nc.to(torch.long)
+        ]
+
+        nc = torch.empty(bs, dtype=torch.int32, device="npu")
+        accept_lens = torch.empty(bs, dtype=torch.int32, device="npu")
+        bonus = torch.empty(bs, dtype=torch.int64, device="npu")
+        out_tokens = torch.empty_like(cand)
+        prefix_lens = torch.arange(bs, device="npu", dtype=torch.int32) + 100
+        new_seq_lens = torch.empty(bs, dtype=torch.int32, device="npu")
+        _compute_dflash_accept_bonus_triton_unchecked(
+            candidates=cand,
+            target_top1=tgt,
+            num_correct_drafts_out=nc,
+            num_accept_tokens_out=accept_lens,
+            bonus_tokens_out=bonus,
+            out_tokens=out_tokens,
+            prefix_lens=prefix_lens,
+            new_seq_lens_out=new_seq_lens,
         )
-        self.assertEqual(nc.cpu().tolist(), list(range(bs)))
-        expected_bonus = tgt[torch.arange(bs, device="npu"), nc.long()]
+        self.assertTrue(torch.equal(nc, expected_nc))
+        self.assertTrue(torch.equal(accept_lens, expected_nc + 1))
         self.assertTrue(torch.equal(bonus, expected_bonus))
+        expected_out = torch.zeros_like(cand)
+        expected_out[:, :-1] = cand[:, 1:]
+        expected_out.scatter_(
+            1, expected_nc.to(torch.long).unsqueeze(1), expected_bonus.unsqueeze(1)
+        )
+        self.assertTrue(torch.equal(out_tokens, expected_out))
+        self.assertTrue(torch.equal(new_seq_lens, prefix_lens + expected_nc + 1))
 
 
 if __name__ == "__main__":
