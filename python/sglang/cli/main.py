@@ -46,6 +46,13 @@ def main():
         "version",
         help="Show the version information.",
     )
+    list_parser = subparsers.add_parser(
+        "list",
+        help="List the models the Cookbook has commands for.",
+    )
+    list_parser.add_argument(
+        "keyword", nargs="?", help="Show only models whose name has it, e.g. qwen."
+    )
 
     args, extra_argv = parser.parse_known_args()
 
@@ -63,6 +70,12 @@ def main():
         snapshot(args, extra_argv)
     elif args.subcommand == "version":
         version(args, extra_argv)
+    elif args.subcommand == "list":
+        if extra_argv:
+            list_parser.error(f"unrecognized arguments: {' '.join(extra_argv)}")
+        from sglang.cli.catalog import list_models
+
+        list_models(args.keyword)
 
 
 if __name__ == "__main__":

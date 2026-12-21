@@ -34,7 +34,11 @@ from sglang.srt.lora.backend.base_backend import BaseLoRABackend
 from sglang.srt.lora.backend.lora_registry import get_backend_from_name
 from sglang.srt.lora.layers import BaseLayerWithLoRA, FusedMoEWithLoRA, get_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
+from sglang.srt.lora.lora_config import (
+    DSV41_ATTN_LORA_NAMES,
+    LoRAConfig,
+    get_normalized_target_modules,
+)
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import (
@@ -72,7 +76,7 @@ class LoRAManager:
         self,
         base_model: torch.nn.Module,
         base_hf_config: AutoConfig,
-        max_loras_per_batch: int,
+        max_device_loras: int,
         load_config: LoadConfig,
         dtype: torch.dtype,
         server_args: ServerArgs,
@@ -86,7 +90,7 @@ class LoRAManager:
             self.base_hf_config: AutoConfig = base_hf_config.get_text_config()
         else:
             self.base_hf_config: AutoConfig = base_hf_config
-        self.max_loras_per_batch: int = max_loras_per_batch
+        self.max_device_loras: int = max_device_loras
         self.load_config: LoadConfig = load_config
         self.dtype: torch.dtype = dtype
         self.device: torch.device = next(self.base_model.parameters()).device
@@ -120,7 +124,7 @@ class LoRAManager:
             )
         self.pending_lora_load_events = {}
 
-        self.eviction_policy = get_lora().lora_eviction_policy
+        self.eviction_policy = get_lora().device_lora_eviction_policy
         self._experts_shared_outer_override: Optional[bool] = (
             get_lora().experts_shared_outer_loras
         )
@@ -131,11 +135,10 @@ class LoRAManager:
         self.lora_strict_loading: bool = get_lora().lora_strict_loading
         self.speculative_algorithm: Optional[str] = get_spec().speculative_algorithm
 
-        # LoRA backend for running sgemm kernels
         logger.info(f"Using {lora_backend} as backend of LoRA kernels.")
         backend_type = get_backend_from_name(lora_backend)
         self.lora_backend: BaseLoRABackend = backend_type(
-            max_loras_per_batch=max_loras_per_batch,
+            max_device_loras=max_device_loras,
             device=self.device,
             server_args=server_args,
         )
@@ -144,7 +147,6 @@ class LoRAManager:
                 f"LoRA backend {lora_backend!r} does not support DP attention"
             )
 
-        # Initialize mutable internal state of the LoRAManager.
         self.init_state(
             max_lora_rank=max_lora_rank,
             target_modules=target_modules,
@@ -200,7 +202,7 @@ class LoRAManager:
             if isinstance(module, FusedMoEWithLoRA):
                 self.lora_backend.init_cuda_graph_moe_buffers(
                     max_bs=max_num_tokens,
-                    max_loras=self.max_loras_per_batch,
+                    max_loras=self.max_device_loras,
                     compute_dtype=self.dtype,
                     moe_layer=module,
                     prefill=True,
@@ -239,7 +241,7 @@ class LoRAManager:
                     is_prefill=is_prefill,
                     max_tokens=max_tokens,
                     decode_max_tokens=decode_max_tokens,
-                    max_loras=self.max_loras_per_batch,
+                    max_loras=self.max_device_loras,
                 )
 
     @property
@@ -391,7 +393,6 @@ class LoRAManager:
                 f"Failed to load {lora_ref.lora_name} because LoRA serving currently doesn't support DoRA adapters"
             )
 
-        # Check if this LoRA adapter is already loaded
         for existing_lora_ref in self.lora_refs.values():
             if lora_ref.lora_name == existing_lora_ref.lora_name:
                 raise ValueError(
@@ -404,7 +405,6 @@ class LoRAManager:
                     f"but another copy is being loaded with name: {lora_ref.lora_name}"
                 )
 
-        # Check if the LoRA adapter shape is compatible with the current LoRA memory pool configuration.
         memory_pool = getattr(self, "memory_pool", None)
         incompatible = memory_pool and not memory_pool.can_support(lora_config)
         if incompatible:
@@ -417,11 +417,11 @@ class LoRAManager:
             )
 
         # Ensure pinned LoRA adapters does not exceed maximal limit or cause starvation.
-        if lora_ref.pinned and self.num_pinned_loras >= self.max_loras_per_batch - 1:
+        if lora_ref.pinned and self.num_pinned_loras >= self.max_device_loras - 1:
             raise ValueError(
                 f"Failed to load LoRA adapter {lora_ref.lora_name} as a pinned adapter. It is not allowed to pin all slots "
                 "in the LoRA memory pool to avoid starvation for unpinned adapters and base models. Please increase your "
-                "`--max-loras-per-batch` or load it as unpinned LoRA adapters."
+                "`--max-device-loras` or load it as unpinned LoRA adapters."
             )
 
     def unload_lora_adapter(self, lora_ref: LoRARef) -> LoRAUpdateOutput:
@@ -470,14 +470,12 @@ class LoRAManager:
         """
         Validate if the LoRA IDs in the batch can be loaded into the current LoRA memory pool.
         """
-        if len(lora_ids) > self.max_loras_per_batch:
+        if len(lora_ids) > self.max_device_loras:
             return False
 
-        # skip pinned LoRA check if no pinned LoRA adapters are loaded.
         if self.num_pinned_loras == 0:
             return True
 
-        # counting the number of pinned LoRA adapters in the batch.
         pinned_loras_in_batch = 0
         for lora_id in lora_ids:
             if lora_id is not None:
@@ -493,7 +491,7 @@ class LoRAManager:
         )
 
         required_slots = len(lora_ids) - pinned_loras_in_batch
-        mem_pool_vacancy = self.memory_pool.max_loras_per_batch - self.num_pinned_loras
+        mem_pool_vacancy = self.memory_pool.max_device_loras - self.num_pinned_loras
 
         return required_slots <= mem_pool_vacancy
 
@@ -503,12 +501,11 @@ class LoRAManager:
         running_loras: set[Optional[str]] = set(),
         pp_loras: Optional[set[Optional[str]]] = None,
     ):
-        # Load active loras into lora memory pool
         cur_uids = new_loras | running_loras
         if pp_loras and self.validate_lora_batch(cur_uids | pp_loras):
             cur_uids |= pp_loras
 
-        assert len(cur_uids) <= self.max_loras_per_batch
+        assert len(cur_uids) <= self.max_device_loras
         new_uids = {
             uid for uid in cur_uids if uid not in self.memory_pool.uid_to_buffer_id
         }
@@ -580,8 +577,8 @@ class LoRAManager:
 
         base_weight_index = self.memory_pool.uid_to_buffer_id.get(None, 0)
         weight_indices = [base_weight_index] * len(forward_batch.lora_ids)
-        lora_ranks = [0] * self.max_loras_per_batch
-        scalings = [0] * self.max_loras_per_batch
+        lora_ranks = [0] * self.max_device_loras
+        scalings = [0] * self.max_device_loras
         for i, uid in enumerate(forward_batch.lora_ids):
             if uid not in self.memory_pool.uid_to_buffer_id:
                 continue
@@ -650,8 +647,8 @@ class LoRAManager:
             raise ValueError("LoRA ids and segment lengths must have equal length.")
 
         weight_indices = []
-        lora_ranks = [0] * self.max_loras_per_batch
-        scalings = [0.0] * self.max_loras_per_batch
+        lora_ranks = [0] * self.max_device_loras
+        scalings = [0.0] * self.max_device_loras
         for lora_id in lora_ids:
             weight_index = self.memory_pool.get_buffer_id(lora_id)
             weight_indices.append(weight_index)
@@ -779,16 +776,32 @@ class LoRAManager:
             max_lora_rank=max_lora_rank,
             target_modules=target_modules,
         )
+        if self.target_modules & DSV41_ATTN_LORA_NAMES:
+            # Mega consumes packed projections and CP reorders the token rows.
+            if (
+                self.lora_backend.name != "triton_v2"
+                or get_parallel().attn_cp_size > 1
+                or get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+            ):
+                raise ValueError(
+                    "DeepSeek-V4.1 attention LoRA requires --lora-backend triton_v2 "
+                    "without CP or flashmla_mega. Use --dsv4-attn-backend flashmla."
+                )
+            if "self_attn.wo_a" in self.target_modules and getattr(
+                self.base_model, "wo_a_fp8", False
+            ):
+                raise ValueError(
+                    "DeepSeek-V4.1 wo_a LoRA requires a BF16 base projection"
+                )
         self.lora_backend.validate_lora_targets(
             base_model=self.base_model,
             target_modules=self.target_modules,
         )
         self._validate_replicated_q_targets(self.target_modules)
 
-        if self._experts_shared_outer_override is not None:
-            self.experts_shared_outer_loras = self._experts_shared_outer_override
-        else:
-            self.experts_shared_outer_loras = self._detect_shared_outer_loras()
+        self.experts_shared_outer_loras = self._check_shared_outer_loras(
+            self.loras.values(), self._experts_shared_outer_override
+        )
         if self.experts_shared_outer_loras:
             logger.info(
                 "Shared outer LoRA mode enabled: gate_up lora_A and "
@@ -820,41 +833,69 @@ class LoRAManager:
                         f"Failed to load LoRA adapter {lora_ref.lora_name}: {result.error_message}"
                     )
 
-    def _detect_shared_outer_loras(self) -> bool:
-        """Auto-detect shared outer LoRA format from loaded adapter weights.
+    def _check_shared_outer_loras(
+        self, adapters: Iterable[LoRAAdapter], shared_outer: Optional[bool]
+    ) -> bool:
+        """Validate routed factors and infer or check the shared-outer layout."""
+        targets = self.target_modules & {"gate_up_proj", "down_proj"}
+        if not targets:
+            return bool(shared_outer)
 
-        MoE adapters with shared outer experts store 3D tensors where
-        dim[0]=1 indicates weights shared across all experts, while
-        dim[0]=num_experts indicates per-expert weights.
-        Returns True if gate_up lora_A has expert_dim=1 (shared).
-
-        All loaded adapters that expose a 3D gate_up lora_A must agree;
-        mixed formats raise RuntimeError.
-        """
-        shared_outer: Optional[bool] = None
-        for adapter_id, adapter in self.loras.items():
+        num_experts = LoRAMemoryPool.get_num_routed_experts(self.base_model)
+        for adapter in adapters:
             for layer in adapter.layers:
                 for name, weight in layer.weights.items():
-                    if "gate_up_proj" not in name or "lora_A" not in name:
-                        continue
-                    if weight.dim() == 3:
-                        is_shared = weight.shape[0] == 1
-                    elif re.search(r"(?:shared_)?experts\.\d+\.", name):
-                        # Per-expert adapters keep numbered 2D expert weights;
-                        # they must count against the layout agreement too.
-                        is_shared = False
-                    else:
-                        continue
-                    if shared_outer is None:
-                        shared_outer = is_shared
-                    elif shared_outer != is_shared:
-                        raise RuntimeError(
-                            "Mixed shared-outer LoRA formats detected across "
-                            f"loaded adapters (conflict in adapter '{adapter_id}'). "
-                            "All MoE adapters must either all use shared outer "
-                            "experts (expert_dim=1) or all use per-expert weights."
+                    # Sparse IDs are global. Check them before EP filters nonlocal IDs.
+                    numbered = re.search(r"experts\.(-?\d+)\.([^.]+)\.", name)
+                    if numbered and ".experts." in name and numbered[2] in targets:
+                        eid = int(numbered[1])
+                        if eid < 0 or (num_experts and eid >= num_experts):
+                            raise ValueError(
+                                f"Routed LoRA weight {name!r} in adapter {adapter.uid!r} "
+                                f"has invalid expert ID {eid} (num_experts={num_experts})."
+                            )
+
+                    # Only unnumbered routed keys pack the global expert axis.
+                    packed = any(f".experts.{target}." in name for target in targets)
+                    if packed and weight.dim() != 3:
+                        raise ValueError(
+                            f"Unnumbered routed LoRA weight {name!r} in adapter "
+                            f"{adapter.uid!r} requires a 3D tensor with an expert dimension."
                         )
-        return bool(shared_outer) if shared_outer is not None else False
+
+                    is_outer = ("gate_up_proj" in name and "lora_A" in name) or (
+                        "down_proj" in name and "lora_B" in name
+                    )
+                    if packed and num_experts:
+                        count = weight.shape[0]
+                        if count != num_experts and not (is_outer and count == 1):
+                            expected = (
+                                f"1 or {num_experts}" if is_outer else num_experts
+                            )
+                            raise ValueError(
+                                f"Routed LoRA weight {name!r} in adapter {adapter.uid!r} "
+                                f"has expert dimension {count}, expected {expected}."
+                            )
+
+                    # Only the complete target pair enables the MoE wrapper.
+                    if len(targets) != 2 or not is_outer:
+                        continue
+                    if numbered:
+                        # Even a single numbered factor belongs to its named expert.
+                        is_shared = False
+                    elif weight.dim() == 3:
+                        is_shared = weight.shape[0] == 1
+                    else:
+                        continue  # Dense factors, including 2D shared_experts.
+                    if shared_outer is not None and shared_outer != is_shared:
+                        raise RuntimeError(
+                            f"Incompatible shared-outer LoRA layout for adapter "
+                            f"{adapter.uid!r}, weight {name!r}. All MoE adapters "
+                            "must agree on --experts-shared-outer-loras "
+                            f"(expected {shared_outer}, got {is_shared})."
+                        )
+                    shared_outer = is_shared
+        return bool(shared_outer)
 
     def init_lora_shapes(
         self,
@@ -873,7 +914,9 @@ class LoRAManager:
             )
             target_modules = self.target_modules
         elif target_modules:
-            self.target_modules = get_normalized_target_modules(target_modules)
+            self.target_modules = get_normalized_target_modules(
+                target_modules, self.base_hf_config
+            )
         else:
             self.target_modules = set()
 
@@ -917,7 +960,7 @@ class LoRAManager:
                 )
 
             adapter_target_modules = get_normalized_target_modules(
-                config.target_modules
+                config.target_modules, self.base_hf_config
             )
 
             if target_modules is not None:
@@ -988,14 +1031,7 @@ class LoRAManager:
             base_model=self.base_model,
         )
         lora_adapter.initialize_weights()
-
-        warn_if_adapter_targets_embeddings(
-            lora_name=lora_ref.lora_name,
-            embedding_layer_names=lora_adapter.embedding_layers.keys(),
-            speculative_algorithm=self.speculative_algorithm,
-        )
-
-        self.loras[lora_ref.lora_id] = lora_adapter
+        self._register_lora_weights(lora_ref, lora_adapter)
 
     def load_lora_weights_from_tensors(
         self, lora_ref: LoRARef, tensors: Dict[str, torch.Tensor]
@@ -1012,7 +1048,15 @@ class LoRAManager:
             base_model=self.base_model,
         )
         lora_adapter.initialize_weights_from_tensors(tensors)
+        self._register_lora_weights(lora_ref, lora_adapter)
 
+    def _register_lora_weights(self, lora_ref: LoRARef, lora_adapter: LoRAAdapter):
+        # Config alone cannot distinguish shared from per-expert outer factors.
+        pool = getattr(self, "memory_pool", None)
+        if pool is not None:
+            self._check_shared_outer_loras(
+                [lora_adapter], pool.experts_shared_outer_loras
+            )
         warn_if_adapter_targets_embeddings(
             lora_name=lora_ref.lora_name,
             embedding_layer_names=lora_adapter.embedding_layers.keys(),
@@ -1077,7 +1121,7 @@ class LoRAManager:
         """(Re)initialize the LoRA memory pool based on the current configurations."""
         self.memory_pool = LoRAMemoryPool(
             base_hf_config=self.base_hf_config,
-            max_loras_per_batch=self.max_loras_per_batch,
+            max_device_loras=self.max_device_loras,
             dtype=self.dtype,
             max_lora_rank=self.max_lora_rank,
             target_modules=self.target_modules,
@@ -1201,6 +1245,19 @@ class LoRAManager:
             ) and not self.base_model.should_apply_lora(module_name):
                 continue
 
+            if (
+                "gate_up_proj" in self.target_modules
+                and get_layer_id(module_name) is not None
+                and hasattr(module, "gate_up_proj")
+                and module.gate_up_proj is None
+                and hasattr(module, "gate_proj")
+                and hasattr(module, "up_proj")
+            ):
+                raise ValueError(
+                    "LoRA targeting gate_up_proj is not supported for split "
+                    f"mixed-precision MLP module {module_name}."
+                )
+
             # Handle DeepSeek MLA fused projection: set the boundary
             # between q_a and kv_a output partitions so the LoRA layer
             # can apply separate B projections for each.
@@ -1303,7 +1360,7 @@ def init_lora_cuda_graph_moe_buffers(
     max_tokens = max_bs * (get_spec().speculative_num_draft_tokens or 1)
     if get_parallel().attn_dp_enabled:
         max_tokens *= get_parallel().attn_dp_size
-    max_loras = get_lora().max_loras_per_batch
+    max_loras = get_lora().max_device_loras
     for module in model.modules():
         if isinstance(module, FusedMoEWithLoRA):
             lora_manager.init_cuda_graph_moe_buffers(

@@ -774,7 +774,6 @@ class TokenizerControlMixin:
                 "Retry the unload before loading it again."
             )
 
-        # Generate new uniquely identifiable LoRARef object.
         new_adapter = LoRARef(
             lora_name=obj.lora_name,
             lora_path=lora_path,
@@ -794,8 +793,8 @@ class TokenizerControlMixin:
         ):
             self.pending_lora_unloads[obj.lora_name] = new_adapter.lora_id
 
-        if get_lora().max_loaded_loras is not None:
-            while self.lora_registry.num_registered_loras > get_lora().max_loaded_loras:
+        if get_lora().max_host_loras is not None:
+            while self.lora_registry.num_registered_loras > get_lora().max_host_loras:
                 lru_lora_name = await self.lora_registry.lru_lora_name(
                     exclude_pinned=True
                 )
@@ -808,7 +807,7 @@ class TokenizerControlMixin:
                 logger.info(
                     f"Unloading least recently used LoRA adapter '{lru_lora_name}' "
                     f"(current number of adapters: {self.lora_registry.num_registered_loras}, "
-                    f"max allowed: {get_lora().max_loaded_loras})"
+                    f"max allowed: {get_lora().max_host_loras})"
                 )
 
                 unload_result = await self._unload_lora_adapter_locked(
