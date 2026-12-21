@@ -3,6 +3,7 @@
 import unittest
 from contextlib import ExitStack
 from functools import partial
+from itertools import product
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -28,11 +29,18 @@ class TestMLUMHABackend(CustomTestCase):
         stack.enter_context(envs.SGLANG_USE_HND_KVCACHE.override(True))
         torch.manual_seed(42)
 
-    def _create_fixture(self, mode, query_lens, mixed_prefill_reqs=None):
+    def _create_fixture(
+        self,
+        mode,
+        query_lens,
+        mixed_prefill_reqs=None,
+        cache_dtype=torch.bfloat16,
+        input_dtype=torch.bfloat16,
+    ):
         pool = MLUMHATokenToKVPool(
             size=256,
             page_size=16,
-            dtype=torch.bfloat16,
+            dtype=cache_dtype,
             head_num=2,
             head_dim=128,
             layer_num=1,
@@ -51,7 +59,7 @@ class TestMLUMHABackend(CustomTestCase):
                 model_config=NS(context_len=128),
                 req_to_token_pool=NS(req_to_token=req_to_token),
                 token_to_kv_pool=pool,
-                kv_cache_dtype=torch.bfloat16,
+                kv_cache_dtype=cache_dtype,
             )
         )
         layer = NS(
@@ -68,7 +76,7 @@ class TestMLUMHABackend(CustomTestCase):
             attn_type=AttentionType.DECODER,
         )
         kv_lens = [21, 35]
-        k = torch.randn(sum(kv_lens), 2, 128, device="mlu", dtype=torch.bfloat16)
+        k = torch.randn(sum(kv_lens), 2, 128, device="mlu", dtype=input_dtype)
         v = torch.randn_like(k)
         loc = torch.cat(
             [
@@ -120,9 +128,19 @@ class TestMLUMHABackend(CustomTestCase):
             current_v=current_v,
         )
 
-    def _check_attention(self, mode, query_lens, mixed_prefill_reqs, window=-1):
+    def _check_attention(
+        self,
+        mode,
+        query_lens,
+        mixed_prefill_reqs,
+        window=-1,
+        cache_dtype=torch.bfloat16,
+        input_dtype=torch.bfloat16,
+    ):
         # Create the backend, batch, and input tensors.
-        fixture = self._create_fixture(mode, query_lens, mixed_prefill_reqs)
+        fixture = self._create_fixture(
+            mode, query_lens, mixed_prefill_reqs, cache_dtype, input_dtype
+        )
         fixture.layer.sliding_window_size = window
 
         # Compute causal GQA outputs and LSE on CPU for each request.
@@ -171,7 +189,28 @@ class TestMLUMHABackend(CustomTestCase):
         torch.testing.assert_close(with_lse, actual, rtol=3e-2, atol=3e-2)
         self.assertEqual(lse.shape, expected_lse.shape)
         self.assertEqual(lse.dtype, torch.float32)
-        torch.testing.assert_close(lse.cpu(), expected_lse, rtol=1e-3, atol=1e-3)
+        lse_tol = 3e-2 if cache_dtype == torch.int8 else 1e-3
+        torch.testing.assert_close(lse.cpu(), expected_lse, rtol=lse_tol, atol=lse_tol)
+
+    def test_int8_paged_gqa(self):
+        cases = (
+            (ForwardMode.EXTEND, [21, 35], None),  # No cached prefixes.
+            (ForwardMode.EXTEND, [2, 3], None),  # Both requests have cached prefixes.
+            (ForwardMode.EXTEND, [21, 3], None),  # Only one request has a prefix.
+            (ForwardMode.DECODE, [1, 1], None),  # One decode token per request.
+            (ForwardMode.MIXED, [2, 1], 1),  # Cached-prefix prefill plus decode.
+        )
+        for dtype, (mode, query_lens, count) in product(
+            (torch.bfloat16, torch.float16), cases
+        ):
+            with self.subTest(dtype=dtype, mode=mode, query_lens=query_lens):
+                self._check_attention(
+                    mode,
+                    query_lens,
+                    count,
+                    cache_dtype=torch.int8,
+                    input_dtype=dtype,
+                )
 
     def test_paged_gqa(self):
         for mode, query_lens, count in (

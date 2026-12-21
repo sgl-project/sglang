@@ -1,18 +1,76 @@
-"""Shared decode graph metadata lifecycle for MLU attention backends."""
+"""Shared functionality for MLU attention backends."""
 
 from typing import TYPE_CHECKING
 
 import torch
+import torch_mlu_ops
 
 from sglang.srt.hardware_backend.mlu.attention.metadata import ForwardMetadata
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.model_runner import ModelRunner
 
 
 class MLUAttentionBackend(AttentionBackend):
     metadata_cls: type[ForwardMetadata] = ForwardMetadata
+    int8_pool_cls: type
+
+    def __init__(self, model_runner: "ModelRunner") -> None:
+        self.device = model_runner.device
+        self.page_size = model_runner.page_size
+        self.max_context_len = model_runner.model_config.context_len
+        self.req_to_token_pool = model_runner.req_to_token_pool
+        self.req_to_token = self.req_to_token_pool.req_to_token
+        self.token_to_kv_pool = model_runner.token_to_kv_pool
+        self.kv_cache_dtype = model_runner.kv_cache_dtype
+        self.forward_metadata = None
+
+        if self.kv_cache_dtype == torch.int8:
+            pool = self.token_to_kv_pool
+            kv_view = pool.layer_router.wrapped_view() or pool
+            if not isinstance(kv_view, self.int8_pool_cls):
+                raise ValueError(
+                    f"MLU int8 kv cache requires {self.int8_pool_cls.__name__}, "
+                    f"got {type(kv_view).__name__}."
+                )
+
+    @staticmethod
+    def _dequantize_prefill_kv(
+        meta: ForwardMetadata,
+        *,
+        dst_dtype: torch.dtype,
+        k_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_cache: torch.Tensor | None = None,
+        v_scale: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Dequantize the int8 prefill KV cache to the query dtype.
+
+        MLA uses just the K arguments for its combined latent and RoPE row.
+        """
+        tables = meta.prefill_block_tables
+        dense_k = k_cache.new_empty(
+            (meta.prefill_kv_tokens, k_cache.shape[1], k_cache.shape[-1]),
+            dtype=dst_dtype,
+        )
+        dense_v = torch.empty_like(dense_k) if v_cache is not None else None
+        torch_mlu_ops.dequant_from_paged_cache(
+            key=dense_k,
+            value=dense_v,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            key_cache_quant_scale=k_scale,
+            value_cache_quant_scale=v_scale,
+            context_lengths=meta.seq_lens[: tables.shape[0]],
+            max_context_len=meta.max_seq_len_kv,
+            context_seq_offset=meta.cu_seqlens_kv[:-1],
+            block_tables=tables,
+            quant_mode=1,
+            quant_bit=8,
+        )
+        return dense_k, dense_v
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
         # Decode graphs run serially and can share these buffers across sizes.

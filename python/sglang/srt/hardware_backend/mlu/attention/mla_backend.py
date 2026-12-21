@@ -1,4 +1,4 @@
-"""BF16 MLA with full decode graphs and breakable prefill graphs."""
+"""MLA with full decode graphs and breakable prefill graphs."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -13,6 +13,7 @@ from sglang.srt.hardware_backend.mlu.attention.metadata import (
     build_forward_metadata,
 )
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
+from sglang.srt.hardware_backend.mlu.memory_pool import MLUMLATokenToKVPool
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -89,20 +90,14 @@ class MLUMhaChunkKVRunner:
 
 class MLUMLABackend(MLUAttentionBackend):
     metadata_cls = MLAForwardMetadata
+    int8_pool_cls = MLUMLATokenToKVPool
 
     def __init__(self, model_runner: "ModelRunner") -> None:
-        self.device = model_runner.device
-        self.page_size = model_runner.page_size
-        self.max_context_len = model_runner.model_config.context_len
-        self.req_to_token_pool = model_runner.req_to_token_pool
-        self.req_to_token = self.req_to_token_pool.req_to_token
-        self.token_to_kv_pool = model_runner.token_to_kv_pool
-        self.kv_cache_dtype = model_runner.kv_cache_dtype
-        self.forward_metadata = None
         if is_deepseek_dsa(model_runner.model_config.hf_config):
             raise NotImplementedError("MLU MLA does not support DSA yet.")
-        if self.kv_cache_dtype != torch.bfloat16:
-            raise NotImplementedError("MLU MLA requires BF16 KV cache.")
+        super().__init__(model_runner)
+        if self.kv_cache_dtype not in (torch.bfloat16, torch.int8):
+            raise NotImplementedError("MLU MLA requires a bf16 or int8 kv cache.")
         if get_parallel().attn_dcp_size != 1 or get_parallel().attn_cp_size != 1:
             raise NotImplementedError("MLU MLA does not support context parallelism.")
         self.kv_lora_rank = model_runner.model_config.kv_lora_rank
@@ -121,7 +116,7 @@ class MLUMLABackend(MLUAttentionBackend):
         if forward_batch.forward_mode.is_decode():
             return
         forward_metadata = self.forward_metadata
-        if forward_metadata.is_uncached_prefill:
+        if self.kv_cache_dtype == torch.int8 or forward_metadata.is_uncached_prefill:
             return
         num_prefill_reqs = forward_metadata.mixed_prefill_reqs
         if num_prefill_reqs < 0:
@@ -229,7 +224,16 @@ class MLUMLABackend(MLUAttentionBackend):
         out: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         forward_metadata = self.forward_metadata
-        if forward_metadata.is_uncached_prefill:
+        if self.kv_cache_dtype == torch.int8:
+            prefill_k, _ = self._dequantize_prefill_kv(
+                forward_metadata,
+                dst_dtype=q.dtype,
+                k_cache=self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
+                    -1, 1, self.page_size, layer.qk_head_dim
+                ),
+                k_scale=self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id),
+            )
+        elif forward_metadata.is_uncached_prefill:
             if k is None:
                 raise NotImplementedError(
                     "MLU MLA prefill without a cached prefix requires explicit K; "
@@ -278,6 +282,11 @@ class MLUMLABackend(MLUAttentionBackend):
         cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
             -1, 1, self.page_size, layer.qk_head_dim
         )
+        k_scale = None
+        kv_cache_quant_bit_size = -1
+        if self.kv_cache_dtype == torch.int8:
+            k_scale = self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
+            kv_cache_quant_bit_size = 8
         result = torch_mlu_ops.single_query_cached_kv_attn(
             q=q.unsqueeze(1),
             k_cache=cache,
@@ -285,8 +294,9 @@ class MLUMLABackend(MLUAttentionBackend):
             out=out,
             block_tables=forward_metadata.block_tables[start_req:],
             context_lens=forward_metadata.seq_lens[start_req:],
-            k_cache_quant_scale=None,
+            k_cache_quant_scale=k_scale,
             v_cache_quant_scale=None,
+            kv_cache_quant_bit_size=kv_cache_quant_bit_size,
             alibi_slopes=None,
             max_context_len=self.max_context_len,
             windows_size_left=-1,

@@ -88,6 +88,31 @@ class TestDefaultConfigurator(CustomTestCase):
             config = cfg.calculate_pool_sizes(available_bytes, page_size)
         return mr, cfg, config
 
+    def test_int8_cell_includes_per_head_scales(self):
+        import torch
+
+        mr = _make_model_runner(
+            self, num_kv_heads=2, head_dim=128, v_head_dim=128, num_layers=3
+        )
+        mr.kv_cache_dtype = torch.int8
+        mr.kv_cache_dtype_str = "int8"
+        with mock_cpu_env(kv_size=1):
+            cfg = _make_configurator(mr)
+
+        self.assertEqual(cfg._cell_size, 3 * 2 * (128 + 128 + 4 + 4))
+
+    def test_int8_mla_cell_includes_one_scale_per_token(self):
+        import torch
+
+        mr = _make_model_runner(self, use_mla_backend=True, num_layers=3)
+        mr.kv_cache_dtype = torch.int8
+        mr.kv_cache_dtype_str = "int8"
+        with mock_cpu_env(kv_size=1):
+            cfg = _make_configurator(mr)
+
+        # One FP32 scale covers both the 512 latent and 64 RoPE elements.
+        self.assertEqual(cfg._cell_size, 3 * (512 + 64 + 4))
+
     def test_memory_utilization(self):
         """Memory used should be <= available and within 1% of available."""
         available = 10_000_000

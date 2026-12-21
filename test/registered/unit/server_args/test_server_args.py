@@ -94,6 +94,9 @@ from sglang.srt.arg_groups.parallel_hook import (
     handle_eplb_and_dispatch,
 )
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
+from sglang.srt.arg_groups.platform_hook import (
+    handle_mlu_attention_backend_compatibility,
+)
 from sglang.srt.arg_groups.serving_hook import (
     handle_admin_api_key_env,
     handle_crash_dump_env,
@@ -793,6 +796,27 @@ class TestPrepareServerArgs(CustomTestCase):
         ):
             with self.subTest(device=device, pool=pool):
                 self._check_with_custom_mem_pool(device, pool)
+
+    def test_mlu_attention_model_dtype(self):
+        def check(dtype, backend="mlu", *, dtype_override=None):
+            args = ServerArgs(
+                model_path="dummy", device="mlu", attention_backend=backend, dtype=dtype
+            )
+            args._model_config = SimpleNamespace(
+                dtype=getattr(torch, dtype),
+                hf_text_config=SimpleNamespace(dtype=torch.bfloat16),
+            )
+            if dtype_override is not None:
+                declare_resolution(args, "model_override", dtype=dtype_override)
+            with envs.SGLANG_USE_HND_KVCACHE.override(backend == "mlu"):
+                handle_mlu_attention_backend_compatibility(args)
+
+        with self.assertRaisesRegex(ValueError, "does not support float32"):
+            check("float32")
+        check("float16")
+        check("bfloat16")
+        check("float32", dtype_override="bfloat16")
+        check("float32", backend="triton")
 
     def test_mlu_disables_custom_all_reduce_by_default(self):
         """MLU must not enable unsupported Custom AllReduce by default."""
@@ -4088,8 +4112,7 @@ class TestWaterfillArgs(CustomTestCase):
 
 
 class TestInt8KvCacheCompatibility(CustomTestCase):
-    """--kv-cache-dtype int8 is the packed DSA MLA record on Ascend; anything
-    else would take it as a plain one-byte cache."""
+    """Check the packed DSA MLA record used by --kv-cache-dtype int8 on Ascend."""
 
     _MLA_PREPROCESS = "sglang.srt.hardware_backend.npu.attention.mla_preprocess"
 
@@ -4137,7 +4160,7 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
         server_args = ServerArgs(
             model_path=model_dir, device="cuda", random_seed=42, kv_cache_dtype="int8"
         )
-        with self.assertRaisesRegex(ValueError, "Ascend NPUs only"):
+        with self.assertRaisesRegex(ValueError, "Ascend NPU or Cambricon MLU"):
             server_args.resolve_once()
 
     def test_hisparse_rejects_int8(self):
@@ -4149,7 +4172,7 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
 
     def test_only_dsa_models_on_npu_are_accepted(self):
         with override_platform(is_cuda=True, is_npu=False):
-            with self.assertRaisesRegex(ValueError, "Ascend NPUs only"):
+            with self.assertRaisesRegex(ValueError, "Ascend NPU or Cambricon MLU"):
                 self._check()
         with override_platform(is_npu=True):
             with self.assertRaisesRegex(ValueError, "not a DSA model"):
@@ -4195,6 +4218,34 @@ class TestInt8KvCacheCompatibility(CustomTestCase):
                 enable_hierarchical_cache=True,
                 disaggregation_decode_retraction_backup="host_pool",
             )
+
+
+class TestMluInt8KvCacheCompatibility(CustomTestCase):
+    @override_platform(is_mlu=True)
+    def test_mlu_int8_requires_mlu_attention(self):
+        args = dict(model_path="dummy", device="mlu", kv_cache_dtype="int8")
+        mlu = ServerArgs(**args, attention_backend="mlu")
+        mlu._model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(dtype=torch.bfloat16)
+        )
+        handle_int8_kv_cache_compatibility(mlu)
+        with envs.SGLANG_USE_HND_KVCACHE.override(True):
+            handle_mlu_attention_backend_compatibility(mlu)
+
+        with self.assertRaisesRegex(ValueError, "requires the mlu attention backend"):
+            handle_mlu_attention_backend_compatibility(
+                ServerArgs(**args, attention_backend="triton")
+            )
+
+    @override_platform(is_mlu=True)
+    def test_mlu_int8_rejects_lmcache(self):
+        args = ServerArgs(
+            model_path="dummy", kv_cache_dtype="int8", enable_lmcache=True
+        )
+        with self.assertRaisesRegex(
+            ValueError, "--enable-lmcache.*int8 kv cache on MLU"
+        ):
+            handle_cache_compatibility(args)
 
 
 class TestPrefillOnlyDisableKvCache(unittest.TestCase):

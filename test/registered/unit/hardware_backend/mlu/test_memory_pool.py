@@ -11,7 +11,9 @@ from sglang.srt.hardware_backend.mlu.memory_pool import (
     MLUMHATokenToKVPool,
     MLUMLATokenToKVPool,
 )
+from sglang.srt.mem_cache.device_pool_info import KVBufferLayout, KVScaleLayout
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.mem_cache.static_kv_storage import has_per_token_kv_scales
 from sglang.srt.platforms.mlu import MluSRTPlatform
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_mlu_ci
@@ -30,13 +32,21 @@ class TestMLUMHATokenToKVPool(CustomTestCase):
         envs.SGLANG_USE_HND_KVCACHE.clear()
         torch.manual_seed(0)
 
-    def _create_pool(self, *, dtype=torch.bfloat16, start=0, layout=None):
+    def _create_pool(
+        self,
+        *,
+        dtype=torch.bfloat16,
+        start=0,
+        layout=None,
+        v_head_dim=None,
+    ):
         pool = MLUMHATokenToKVPool(
             size=128,
             page_size=16,
             dtype=dtype,
             head_num=2,
             head_dim=128,
+            v_head_dim=v_head_dim,
             layer_num=2,
             start_layer=start,
             end_layer=start + 1,
@@ -128,6 +138,69 @@ class TestMLUMHATokenToKVPool(CustomTestCase):
         ):
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
+    def test_int8_kv_cache_storage_and_movement(self):
+        for input_dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(input_dtype=input_dtype):
+                # Check that the K and V byte counts include their FP32 scales.
+                pool = self._create_pool(dtype=torch.int8, start=5)
+                expected_bytes = 2 * (128 + 16) * 2 * (128 + 4)
+                self.assertEqual(
+                    pool.get_kv_size_bytes(), (expected_bytes, expected_bytes)
+                )
+
+                # Verify per-token, per-head quantization scales for K and V.
+                layer = SimpleNamespace(layer_id=6)
+                loc = torch.tensor([0, 19, 37], device="mlu")
+                k = torch.randn(3, 2, 128, device="mlu", dtype=input_dtype)
+                v = 3 * torch.randn_like(k)
+                pool.set_kv_buffer(layer, loc, k, v)
+                scales = pool.get_kv_scale_buffer(6)
+                buffers = (pool.k_buffer[1], pool.v_buffer[1], *scales)
+                slots = loc[1:].cpu()
+                pages, offsets = slots // pool.page_size, slots % pool.page_size
+                snapshots = [buf.cpu()[pages, :, offsets] for buf in buffers]
+                for snapshot in snapshots[:2]:
+                    self.assertGreater(snapshot.abs().sum().item(), 0)
+                for data, scale in zip((k, v), snapshots[2:]):
+                    expected = data[1:].float().cpu().abs().amax(dim=-1) / 127
+                    torch.testing.assert_close(scale, expected)
+
+                # Check that swapping KV slots also swaps their scales.
+                pool.move_kv_cache(loc[1:].flip(0), loc[1:])
+                for buf, before in zip(buffers, snapshots):
+                    torch.testing.assert_close(
+                        buf.cpu()[pages, :, offsets], before.flip(0), rtol=0, atol=0
+                    )
+
+    def test_int8_kv_scale_buffer_info(self):
+        pool = self._create_pool(dtype=torch.int8, start=5)
+        (device_info,) = pool.get_device_pool_infos()
+        info = device_info.buffer_info
+
+        # Check the KV cache and scale layouts.
+        info.validate(layer_ids=device_info.layer_ids)
+        self.assertEqual(info.buffers.layout, KVBufferLayout.HND)
+        self.assertIsNotNone(info.scales)
+        self.assertEqual(info.scales.layout, KVScaleLayout.PAGED_PER_TOKEN_HEAD)
+        self.assertTrue(has_per_token_kv_scales(pool))
+
+        # Verify the scale tensors exposed for each layer.
+        for i, layer_id in enumerate(device_info.layer_ids):
+            k_scale, v_scale = pool.get_kv_scale_buffer(layer_id)
+            self.assertIs(info.scales.k[i], k_scale)
+            self.assertIs(info.scales.v[i], v_scale)
+            for scale in (k_scale, v_scale):
+                self.assertEqual(scale.dtype, torch.float32)
+                self.assertEqual(scale.shape, info.buffers.k[i].shape[:-1])
+
+        # Check scale buffer pointers, sizes and bytes per page.
+        scales = info.scales.k + info.scales.v
+        ptrs, lens, item_lens = pool.get_kv_scale_buf_infos()
+        page_bytes = pool.head_num * pool.page_size * torch.float32.itemsize
+        self.assertEqual(ptrs, [scale.data_ptr() for scale in scales])
+        self.assertEqual(lens, [pool.num_pages * page_bytes] * len(scales))
+        self.assertEqual(item_lens, [page_bytes] * len(scales))
+
     def test_invalid_configuration_is_rejected(self):
         with envs.SGLANG_USE_HND_KVCACHE.override(True):
             with self.assertRaises(NotImplementedError):
@@ -139,6 +212,10 @@ class TestMLUMHATokenToKVPool(CustomTestCase):
 
         with self.assertRaises(NotImplementedError):
             self._create_pool(dtype=torch.float32)
+
+        # Verify that the int8 pool rejects unequal K and V head dimensions.
+        with self.assertRaises(NotImplementedError):
+            self._create_pool(dtype=torch.int8, v_head_dim=64)
 
 
 class TestMLUMLATokenToKVPool(CustomTestCase):
@@ -241,6 +318,61 @@ class TestMLUMLATokenToKVPool(CustomTestCase):
                     )
                 else:
                     self.assertIsNone(rope)
+
+    def test_int8_latent_scale_and_slot_movement(self):
+        torch.manual_seed(42)
+        layer = SimpleNamespace(layer_id=5)
+        for rope_dim in (0, 64):
+            with self.subTest(rope_dim=rope_dim):
+                pool = self._create_pool(rope_dim=rope_dim, dtype=torch.int8)
+                rows = torch.randn(
+                    5, 1, 512 + rope_dim, device="mlu", dtype=torch.bfloat16
+                )
+                loc = torch.tensor([0, 47, 15, 16, 31], device="mlu")
+                pool.set_mla_kv_buffer(
+                    layer,
+                    KVWriteLoc(loc=loc),
+                    rows[..., :512],
+                    rows[..., 512:] if rope_dim else None,
+                    layer_id_override=6,
+                )
+
+                # Check that overlapping slot moves preserve KV rows and their scales.
+                src_loc, dst_loc = loc[1:4], loc[2:]
+                scale_buffer = pool.get_kv_scale_buffer(6).flatten()
+                expected_scales = scale_buffer[src_loc].cpu()
+                pool.move_kv_cache(dst_loc, src_loc)
+                scales = scale_buffer[dst_loc].cpu()
+                torch.testing.assert_close(scales, expected_scales, rtol=0, atol=0)
+
+                # Verify that the layer override leaves layer 5's scales untouched.
+                self.assertEqual(pool.get_kv_scale_buffer(5).count_nonzero().item(), 0)
+
+                latent, rope = pool.get_mla_kv_buffer(
+                    layer, dst_loc, dst_dtype=torch.float32, layer_id_override=6
+                )
+                if rope_dim:
+                    latent = torch.cat((latent, rope), dim=-1)
+                else:
+                    self.assertIsNone(rope)
+                expected = rows[1:4].float().cpu()
+                stored = pool.kv_buffer[1][dst_loc].cpu()
+                dequantized = stored.float() * scales[:, None, None]
+                actual = latent.cpu()
+
+                # Verify that dequantization matches the FP32 reference exactly.
+                torch.testing.assert_close(actual, dequantized, rtol=0, atol=0)
+
+                # Check that the quantization error stays within tolerance.
+                torch.testing.assert_close(actual, expected, atol=2e-2, rtol=1e-3)
+
+                # Check that the byte count and pool metadata include the scales.
+                self.assertEqual(
+                    pool.get_kv_size_bytes(), 2 * 48 * (512 + rope_dim + 4)
+                )
+                (info,) = pool.get_device_pool_infos()
+                info.buffer_info.validate(layer_ids=info.layer_ids)
+                self.assertIs(info.buffer_info.scales[1], pool.kv_scale_buffer[1])
 
     def test_unsupported_cache_formats_rejected(self):
         """Reject layouts and dtypes the dense BF16 cache writer cannot represent."""

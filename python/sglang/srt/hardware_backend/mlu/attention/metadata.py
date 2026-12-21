@@ -42,11 +42,16 @@ class ForwardMetadata:
     # Set to the context limit for decode, where this field is not consumed.
     max_seq_len_kv: int = 0
 
-    # Whether the prefill requests can read the current K/V directly.
+    # Whether all prefill requests have zero prefix length.
     is_uncached_prefill: bool = False
 
     mixed_prefill_reqs: int = -1
     mixed_prefill_tokens: int = 0
+    prefill_kv_tokens: int = 0
+
+    @property
+    def prefill_block_tables(self) -> torch.Tensor:
+        return self.block_tables[: self.cu_seqlens_q.numel() - 1]
 
 
 _MetadataT = TypeVar("_MetadataT", bound=ForwardMetadata)
@@ -101,6 +106,7 @@ def build_forward_metadata(
                     "MLU mixed attention currently requires one query token per decode request."
                 )
         query_lens = fb.extend_seq_lens_cpu[:prefill_count]
+        kv_lens = fb.seq_lens_cpu[:prefill_count].tolist()
         forward_metadata = metadata_cls(
             block_tables=tables,
             seq_lens=seq_lens,
@@ -115,7 +121,8 @@ def build_forward_metadata(
                 (1, 0),
             ),
             max_seq_len_q=max(query_lens, default=0),
-            max_seq_len_kv=max(fb.seq_lens_cpu[:prefill_count].tolist(), default=0),
+            max_seq_len_kv=max(kv_lens, default=0),
+            prefill_kv_tokens=sum(kv_lens),
             is_uncached_prefill=not any(fb.extend_prefix_lens_cpu[:prefill_count]),
         )
         if fb.forward_mode.is_mixed():

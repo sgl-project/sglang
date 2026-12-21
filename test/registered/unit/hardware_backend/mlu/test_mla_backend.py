@@ -3,6 +3,7 @@
 import unittest
 from contextlib import ExitStack
 from functools import partial
+from itertools import product
 from types import SimpleNamespace as NS
 
 import torch
@@ -30,12 +31,17 @@ class TestMLUMLABackend(CustomTestCase):
         )
 
     def _create_fixture(
-        self, query_lens, kv_lens, mode=ForwardMode.EXTEND, mixed_prefill_reqs=None
+        self,
+        query_lens,
+        kv_lens,
+        mode=ForwardMode.EXTEND,
+        mixed_prefill_reqs=None,
+        cache_dtype=torch.bfloat16,
     ):
         pool = MLUMLATokenToKVPool(
             size=256,
             page_size=16,
-            dtype=torch.bfloat16,
+            dtype=cache_dtype,
             kv_lora_rank=512,
             qk_rope_head_dim=64,
             layer_num=1,
@@ -58,7 +64,7 @@ class TestMLUMLABackend(CustomTestCase):
                 ),
                 req_to_token_pool=NS(req_to_token=req_to_token),
                 token_to_kv_pool=pool,
-                kv_cache_dtype=torch.bfloat16,
+                kv_cache_dtype=cache_dtype,
             )
         )
         layer = NS(
@@ -108,19 +114,26 @@ class TestMLUMLABackend(CustomTestCase):
         )
 
     def _create_latent_fixture(
-        self, query_lens, kv_lens, mode=ForwardMode.EXTEND, mixed_prefill_reqs=None
+        self,
+        query_lens,
+        kv_lens,
+        mode=ForwardMode.EXTEND,
+        mixed_prefill_reqs=None,
+        cache_dtype=torch.bfloat16,
+        input_dtype=torch.bfloat16,
     ):
-        fixture = self._create_fixture(query_lens, kv_lens, mode, mixed_prefill_reqs)
+        fixture = self._create_fixture(
+            query_lens, kv_lens, mode, mixed_prefill_reqs, cache_dtype
+        )
         fixture.cache = (
-            torch.randn(sum(kv_lens), 1, 576, device="mlu", dtype=torch.bfloat16) * 0.2
+            torch.randn(sum(kv_lens), 1, 576, device="mlu", dtype=input_dtype) * 0.2
         )
         slots = torch.cat(
             [fixture.req_to_token[i, :length] for i, length in enumerate(kv_lens)]
         )
         fixture.pool.set_kv_buffer(fixture.layer, slots, fixture.cache, None)
         fixture.q = (
-            torch.randn(sum(query_lens), 8, 576, device="mlu", dtype=torch.bfloat16)
-            * 0.2
+            torch.randn(sum(query_lens), 8, 576, device="mlu", dtype=input_dtype) * 0.2
         )
         fixture.current = torch.cat(
             [
@@ -234,6 +247,111 @@ class TestMLUMLABackend(CustomTestCase):
                     fixture.forward_batch.out_cache_loc.long()
                 ]
                 torch.testing.assert_close(gathered, fixture.current, rtol=0, atol=0)
+
+    def test_int8_latent_prefill_decode_mixed(self):
+        cases = (
+            (ForwardMode.EXTEND, [21, 35], None),  # No cached prefixes.
+            (ForwardMode.EXTEND, [3, 5], None),  # Both requests have cached prefixes.
+            (ForwardMode.EXTEND, [21, 5], None),  # Only one request has a prefix.
+            (ForwardMode.DECODE, [1, 1], None),  # One decode token per request.
+            (ForwardMode.MIXED, [3, 1], 1),  # Cached-prefix prefill plus decode.
+        )
+        for dtype, (mode, query_lens, count) in product(
+            (torch.bfloat16, torch.float16), cases
+        ):
+            with self.subTest(dtype=dtype, mode=mode, query_lens=query_lens):
+                fixture = self._create_latent_fixture(
+                    query_lens,
+                    [21, 35],
+                    mode,
+                    count,
+                    cache_dtype=torch.int8,
+                    input_dtype=dtype,
+                )
+                forward = partial(
+                    fixture.backend.forward,
+                    q=fixture.q,
+                    v=None,
+                    layer=fixture.layer,
+                    forward_batch=fixture.forward_batch,
+                    return_lse=True,
+                )
+
+                # Check that attention preserves the input dtype with an int8 cache.
+                actual, lse = forward(k=fixture.current)
+                self.assertEqual(actual.dtype, dtype)
+                cached, _ = forward(k=None, save_kv_cache=False)
+
+                # Verify both outputs and LSE against the CPU reference.
+                expected, expected_lse = self._reference(
+                    fixture.q,
+                    fixture.cache,
+                    fixture.cache[..., :512],
+                    query_lens,
+                    fixture.kv_lens,
+                    fixture.layer.scaling,
+                )
+                for output in (actual, cached):
+                    torch.testing.assert_close(
+                        output.cpu().float(),
+                        expected.flatten(1),
+                        atol=1e-2,
+                        rtol=1e-2,
+                    )
+                torch.testing.assert_close(
+                    lse.cpu(), expected_lse, atol=3e-3, rtol=1e-3
+                )
+
+    def test_int8_chunked_mha_matches_one_shot_kv(self):
+        """Current rows must use the same latent values in both projection paths."""
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (
+            DeepseekMHAForwardMixin,
+        )
+
+        class Attention(DeepseekMHAForwardMixin):
+            q_lora_rank = rotary_emb = None
+            kv_cache_dtype = "int8"
+            kv_lora_rank = 512
+            qk_rope_head_dim = 64
+            qk_head_dim = 192
+            qk_nope_head_dim = v_head_dim = 128
+            num_local_heads = 2
+            dcp_size = 1
+            use_dsa = False
+            kv_a_layernorm = torch.nn.Identity()
+
+            def q_proj(self, x):
+                return (x[:, : self.num_local_heads * self.qk_head_dim].clone(),)
+
+            def kv_a_proj_with_mqa(self, x):
+                return (x.clone(),)
+
+            def kv_b_proj(self, x):
+                return (x,)
+
+        f = self._create_latent_fixture([3, 5], [21, 35], cache_dtype=torch.int8)
+        attn = Attention()
+        attn.attn_mha = f.layer
+        batch = f.forward_batch
+        batch.out_cache_loc_is_physical = False
+        batch.fetch_mha_one_shot_kv_indices = lambda: torch.cat(
+            [f.req_to_token[i, :n] for i, n in enumerate(f.kv_lens)]
+        )
+        args = (None, f.current.squeeze(1), batch, None)
+        with forward_context(ForwardContext(attn_backend=f.backend)):
+            _, chunk_k, chunk_v, _ = attn.forward_normal_chunked_kv_prepare(*args)
+            _, full_k, full_v, _ = attn.forward_normal_one_shot_prepare(*args)
+
+        # Verify that both paths project the same K and V for the current tokens.
+        for chunk, full in ((chunk_k, full_k), (chunk_v, full_v)):
+            expected = torch.cat(
+                [rows[-n:] for rows, n in zip(full.split(f.kv_lens), f.query_lens)]
+            )
+            self.assertTrue(torch.equal(chunk, expected))
 
     def test_absorb_core_query_scaling(self):
         """Absorbed MLA must scale both Q components before attention."""

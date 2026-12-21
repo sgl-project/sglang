@@ -122,7 +122,8 @@ def handle_mlu_backends(server_args: Any):
 
 
 def handle_mlu_attention_backend_compatibility(server_args: Any):
-    """Validate MLU cache layouts after model and attention defaults resolve."""
+    """Validate MLU attention backends, model dtype and KV cache layout
+    after model and attention defaults resolve."""
     cfg = resolving_view(server_args)
     if cfg.device != "mlu":
         return
@@ -139,6 +140,10 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
             "MLU prefill and decode share a KV cache memory pool. "
             "Use the same attention backend to ensure compatible layouts."
         )
+    if cfg.kv_cache_dtype == "int8" and prefill_backend != "mlu":
+        raise ValueError(
+            "--kv-cache-dtype int8 requires the mlu attention backend on MLUs."
+        )
     use_hnd = prefill_backend == "mlu"
     if (
         envs.SGLANG_USE_HND_KVCACHE.is_set()
@@ -150,6 +155,15 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
                 f"MLU MHA attention backend {prefill_backend!r} "
                 f"requires SGLANG_USE_HND_KVCACHE={int(use_hnd)}."
             )
+    if prefill_backend == "mlu":
+        import torch
+
+        from sglang.srt.configs.model_config import _get_and_verify_dtype
+
+        model = model_config_of(server_args)
+        dtype = _get_and_verify_dtype(model.hf_text_config, cfg.dtype)
+        if dtype == torch.float32:
+            raise ValueError("MLU attention does not support float32.")
 
 
 def handle_mps_backends(server_args: Any):

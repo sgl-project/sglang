@@ -637,6 +637,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 if not kvc.is_draft_worker and not dsa_shards_index_k():
                     indexer_cell_size *= dcp_size
                 cell_size += indexer_cell_size
+            elif self.kv_cache_dtype_str == "int8":
+                # One FP32 scale covers the entire latent row, including RoPE.
+                cell_size += torch.float32.itemsize * effective_num_layers
         elif is_minimax_sparse(model_config.hf_config):
             from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
 
@@ -770,6 +773,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     effective_num_layers,
                     kv_size,
                 )
+            elif self.kv_cache_dtype_str == "int8":
+                # K and V each have one FP32 scale per token and local KV head.
+                cell_size += 2 * n * torch.float32.itemsize * effective_num_layers
             elif self.kv_cache_dtype_str == "mxfp8":
                 scale_block_size = 32
                 cell_size += (

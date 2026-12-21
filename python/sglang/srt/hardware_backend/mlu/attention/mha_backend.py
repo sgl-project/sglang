@@ -1,4 +1,4 @@
-"""BF16 paged MHA and GQA attention for Cambricon MLUs.
+"""Paged MHA and GQA attention for Cambricon MLUs.
 
 Uses ragged flash attention for extend and cached single-query attention for
 decode. Mixed batches preserve the shared scheduler's prefill-then-decode order;
@@ -17,22 +17,15 @@ from sglang.srt.hardware_backend.mlu.attention.metadata import (
     build_forward_metadata,
 )
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
+from sglang.srt.hardware_backend.mlu.memory_pool import MLUMHATokenToKVPool
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-    from sglang.srt.model_executor.model_runner import ModelRunner
 
 
 class MLUMHABackend(MLUAttentionBackend):
-    def __init__(self, model_runner: "ModelRunner") -> None:
-        self.device = model_runner.device
-        self.page_size = model_runner.page_size
-        self.max_context_len = model_runner.model_config.context_len
-        self.req_to_token = model_runner.req_to_token_pool.req_to_token
-        self.token_to_kv_pool = model_runner.token_to_kv_pool
-        self.kv_cache_dtype = model_runner.kv_cache_dtype
-        self.forward_metadata = None
+    int8_pool_cls = MLUMHATokenToKVPool
 
     def init_forward_metadata(self, forward_batch: "ForwardBatch") -> None:
         if forward_batch.forward_mode.is_idle():
@@ -108,19 +101,26 @@ class MLUMHABackend(MLUAttentionBackend):
         out: torch.Tensor | None = None,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if forward_metadata.is_uncached_prefill and k is not None and v is not None:
+        if self.kv_cache_dtype == torch.int8:
+            k_cache, v_cache = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+            k_scale, v_scale = self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
+            k, v = self._dequantize_prefill_kv(
+                forward_metadata,
+                dst_dtype=q.dtype,
+                k_cache=k_cache,
+                k_scale=k_scale,
+                v_cache=v_cache,
+                v_scale=v_scale,
+            )
+            block_tables = None
+        elif forward_metadata.is_uncached_prefill and k is not None and v is not None:
             k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
             v = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
             block_tables = None
         else:
             k = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
             v = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
-            count = forward_metadata.mixed_prefill_reqs
-            block_tables = (
-                forward_metadata.block_tables[:count]
-                if count >= 0
-                else forward_metadata.block_tables
-            )
+            block_tables = forward_metadata.prefill_block_tables
         window = layer.sliding_window_size
         out = torch_mlu_ops.flash_attention(
             q=q,
@@ -183,6 +183,16 @@ class MLUMHABackend(MLUAttentionBackend):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         q = q.view(-1, 1, layer.tp_q_head_num, layer.qk_head_dim)
         window = layer.sliding_window_size
+        k_scale, v_scale = None, None
+        kv_cache_quant_bit_size = -1
+        max_context_len = self.max_context_len
+        if self.kv_cache_dtype == torch.int8:
+            k_scale, v_scale = self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
+            kv_cache_quant_bit_size = 8
+            # TODO(chenxb002): Remove this workaround once CNNL Extra fixes the
+            # SmallKV issue where one request's V scales can affect the attention
+            # output of an adjacent request with int8 KV cache.
+            max_context_len = 0
         out = torch_mlu_ops.single_query_cached_kv_attn(
             q=q,
             k_cache=self.token_to_kv_pool.get_key_buffer(layer.layer_id),
@@ -194,15 +204,15 @@ class MLUMHABackend(MLUAttentionBackend):
             ),
             block_tables=forward_metadata.block_tables[start_req:],
             context_lens=forward_metadata.seq_lens[start_req:],
-            k_cache_quant_scale=None,
-            v_cache_quant_scale=None,
+            k_cache_quant_scale=k_scale,
+            v_cache_quant_scale=v_scale,
             alibi_slopes=None,
-            max_context_len=self.max_context_len,
+            max_context_len=max_context_len,
             windows_size_left=window if window is not None and window > 0 else -1,
             windows_size_right=-1,
             softmax_scale=layer.scaling,
             return_lse=return_lse,
-            kv_cache_quant_bit_size=-1,
+            kv_cache_quant_bit_size=kv_cache_quant_bit_size,
             head_size_v=layer.v_head_dim,
             compute_dtype=torch.float16,
             q_quant_scale=None,
