@@ -297,6 +297,201 @@ def _kpool_cpu_plan(
     return plan
 
 
+def _build_kpool_extend_plan_npu_fast(
+    forward_batch: ForwardBatch,
+    full_real_page_table: torch.Tensor,
+    req_pool_indices: Optional[torch.Tensor],
+    kpool: int,
+    index_page_size: int,
+    npu_seq_lens_cpu: Optional[torch.Tensor],
+) -> KPoolExtendPlan:
+    """Vectorized NPU KPool extend write/tail plan builder.
+
+    Replaces per-pool Python list expansion (O(total_tokens / kpool) items) and
+    large H2D copies with a tiny per-request metadata H2D (<= 10*B ints) plus
+    device-side vectorized index expansion (bit-exact with _kpool_plan_to_npu).
+    """
+    extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
+    if isinstance(extend_seq_lens_cpu, torch.Tensor):
+        extend_seq_lens_cpu = extend_seq_lens_cpu.tolist()
+    if npu_seq_lens_cpu is None:
+        seq_lens_cpu = [
+            prefix + q_len
+            for prefix, q_len in zip(
+                forward_batch.extend_prefix_lens_cpu,
+                extend_seq_lens_cpu,
+                strict=True,
+            )
+        ]
+    else:
+        seq_lens_cpu = npu_seq_lens_cpu.tolist()
+    req_pool_indices_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
+    if req_pool_indices_cpu is not None and req_pool_indices_cpu.device.type == "cpu":
+        req_ids = req_pool_indices_cpu.tolist()
+    else:
+        req_ids = list(range(forward_batch.batch_size))
+
+    device = full_real_page_table.device
+    p_req: List[int] = []
+    p_base: List[int] = []
+    p_cnt: List[int] = []
+    p_first: List[int] = []
+    p_qoff: List[int] = []
+    p_bidx: List[int] = []
+    t_req: List[int] = []
+    t_dst: List[int] = []
+    t_src: List[int] = []
+    t_n: List[int] = []
+    q_offset = 0
+    total_pool = 0
+
+    for i in range(forward_batch.batch_size):
+        q_len = int(extend_seq_lens_cpu[i])
+        assert q_len > 0, f"extend_seq_lens_cpu[{i}] = {q_len}; expected > 0"
+        seq_len = int(seq_lens_cpu[i])
+        req = int(req_ids[i])
+        d = _decompose_compress(seq_len - q_len, q_len, kpool)
+        if d.n_pool > 0:
+            p_req.append(req)
+            p_base.append(d.base_pool)
+            p_cnt.append(d.n_pool)
+            p_first.append(d.first_slot)
+            p_qoff.append(q_offset)
+            p_bidx.append(i)
+            total_pool += d.n_pool
+        if d.tail_n_write > 0:
+            consumed = q_len - d.tail_n_write
+            t_req.append(req)
+            t_dst.append(seq_len - q_len + consumed)
+            t_src.append(q_offset + consumed)
+            t_n.append(d.tail_n_write)
+        q_offset += q_len
+
+    n_req_p = len(p_cnt)
+    n_tail = len(t_req)
+    meta_vals = (
+        p_req + p_base + p_cnt + p_first + p_qoff + p_bidx + t_req + t_src + t_dst + t_n
+    )
+    use_pin = device.type != "cpu"
+    meta_dev = (
+        torch.tensor(meta_vals, dtype=torch.int64, pin_memory=use_pin).to(
+            device, non_blocking=use_pin
+        )
+        if meta_vals
+        else None
+    )
+
+    if total_pool > 0:
+        assert meta_dev is not None
+        c = 0
+        p_req_t = meta_dev[c : c + n_req_p]
+        c += n_req_p
+        p_base_t = meta_dev[c : c + n_req_p]
+        c += n_req_p
+        p_cnt_t = meta_dev[c : c + n_req_p]
+        c += n_req_p
+        p_first_t = meta_dev[c : c + n_req_p]
+        c += n_req_p
+        p_qoff_t = meta_dev[c : c + n_req_p]
+        c += n_req_p
+        p_bidx_t = meta_dev[c : c + n_req_p]
+        c += n_req_p
+
+        if n_req_p == 1:
+            local_idx = torch.arange(total_pool, dtype=torch.int64, device=device)
+            pool_req_t = p_req_t.expand(total_pool).contiguous()
+            pool_batch_idx_t = p_bidx_t.expand(total_pool).contiguous()
+            pool_pool_id_t = p_base_t + local_idx
+            first_slot_exp = p_first_t.expand(total_pool)
+            q_offset_exp = p_qoff_t.expand(total_pool)
+        else:
+            p_starts = p_cnt_t.cumsum(0) - p_cnt_t
+            global_idx = torch.arange(total_pool, dtype=torch.int64, device=device)
+            start_exp = torch.repeat_interleave(
+                p_starts, p_cnt_t, output_size=total_pool
+            )
+            local_idx = global_idx - start_exp
+            pool_req_t = torch.repeat_interleave(
+                p_req_t, p_cnt_t, output_size=total_pool
+            )
+            pool_batch_idx_t = torch.repeat_interleave(
+                p_bidx_t, p_cnt_t, output_size=total_pool
+            )
+            pool_pool_id_t = (
+                torch.repeat_interleave(p_base_t, p_cnt_t, output_size=total_pool)
+                + local_idx
+            )
+            first_slot_exp = torch.repeat_interleave(
+                p_first_t, p_cnt_t, output_size=total_pool
+            )
+            q_offset_exp = torch.repeat_interleave(
+                p_qoff_t, p_cnt_t, output_size=total_pool
+            )
+
+        is_first = local_idx == 0
+        zeros_i64 = torch.zeros((), dtype=torch.int64, device=device)
+        pool_n_from_tail_t = torch.where(is_first, first_slot_exp, zeros_i64).to(
+            torch.int32
+        )
+        pool_chunk_src_t = q_offset_exp + torch.where(
+            is_first, zeros_i64, local_idx * kpool - first_slot_exp
+        )
+        pool_tail_logical_base_t = (pool_pool_id_t * kpool).to(torch.int32)
+        pool_page_group = torch.div(
+            pool_pool_id_t, index_page_size, rounding_mode="floor"
+        )
+        token_page_row = pool_page_group * kpool
+        packed_page = (
+            full_real_page_table[pool_batch_idx_t, token_page_row].to(torch.int64)
+            // kpool
+        )
+        pool_write_locs = packed_page * index_page_size + torch.remainder(
+            pool_pool_id_t, index_page_size
+        )
+    else:
+        c = 6 * n_req_p
+        empty_i64 = torch.empty((0,), dtype=torch.int64, device=device)
+        empty_i32 = torch.empty((0,), dtype=torch.int32, device=device)
+        pool_req_t = pool_pool_id_t = pool_chunk_src_t = pool_write_locs = empty_i64
+        pool_n_from_tail_t = pool_tail_logical_base_t = empty_i32
+
+    if n_tail > 0:
+        assert meta_dev is not None
+        tail_req_t = meta_dev[c : c + n_tail]
+        c += n_tail
+        tail_chunk_src_t = meta_dev[c : c + n_tail]
+        c += n_tail
+        tail_dst_logical_start_t = meta_dev[c : c + n_tail].to(torch.int32)
+        c += n_tail
+        tail_n_write_t = meta_dev[c : c + n_tail].to(torch.int32)
+    else:
+        empty_i64 = torch.empty((0,), dtype=torch.int64, device=device)
+        empty_i32 = torch.empty((0,), dtype=torch.int32, device=device)
+        tail_req_t = tail_chunk_src_t = empty_i64
+        tail_dst_logical_start_t = tail_n_write_t = empty_i32
+
+    return KPoolExtendPlan(
+        writes=PoolWriteRows(
+            req=pool_req_t
+            if req_pool_indices is None
+            else req_pool_indices[pool_req_t].long(),
+            pool_id=pool_pool_id_t,
+            n_from_tail=pool_n_from_tail_t,
+            chunk_src=pool_chunk_src_t,
+            tail_logical_base=pool_tail_logical_base_t,
+            write_loc=pool_write_locs,
+        ),
+        tails=TailWriteRows(
+            req=tail_req_t
+            if req_pool_indices is None
+            else req_pool_indices[tail_req_t].long(),
+            dst_logical_start=tail_dst_logical_start_t,
+            chunk_src=tail_chunk_src_t,
+            n_write=tail_n_write_t,
+        ),
+    )
+
+
 def _kpool_plan_to_npu(
     cpu: _KPoolCpuPlan,
     full_real_page_table: torch.Tensor,
@@ -623,16 +818,16 @@ def init_kpool_extend_metadata(
     if local_req_pool_indices is None:
         local_req_pool_indices = forward_batch.req_pool_indices
 
-    cpu = _kpool_cpu_plan(
-        forward_batch,
-        kpool,
-        index_page_size,
-        local_extend_seq_lens_cpu=local_extend_seq_lens_cpu,
-        local_seq_lens_cpu=local_seq_lens_cpu,
-        build_ragged_metadata=build_ragged_metadata,
-        npu_seq_lens_cpu=npu_seq_lens_cpu,
-    )
     if build_ragged_metadata:
+        cpu = _kpool_cpu_plan(
+            forward_batch,
+            kpool,
+            index_page_size,
+            local_extend_seq_lens_cpu=local_extend_seq_lens_cpu,
+            local_seq_lens_cpu=local_seq_lens_cpu,
+            build_ragged_metadata=build_ragged_metadata,
+            npu_seq_lens_cpu=npu_seq_lens_cpu,
+        )
         plan = _kpool_plan_to_gpu(
             cpu,
             forward_batch,
@@ -651,9 +846,28 @@ def init_kpool_extend_metadata(
             if req_indices_cpu is None or req_indices_cpu.device.type != "cpu"
             else None
         )
-        plan = _kpool_plan_to_npu(
-            cpu, full_real_page_table, req_indices, kpool, index_page_size
-        )
+        if envs.SGLANG_OPT_KPOOL_PLAN_FAST.get():
+            plan = _build_kpool_extend_plan_npu_fast(
+                forward_batch,
+                full_real_page_table,
+                req_indices,
+                kpool,
+                index_page_size,
+                npu_seq_lens_cpu,
+            )
+        else:
+            cpu = _kpool_cpu_plan(
+                forward_batch,
+                kpool,
+                index_page_size,
+                local_extend_seq_lens_cpu=local_extend_seq_lens_cpu,
+                local_seq_lens_cpu=local_seq_lens_cpu,
+                build_ragged_metadata=build_ragged_metadata,
+                npu_seq_lens_cpu=npu_seq_lens_cpu,
+            )
+            plan = _kpool_plan_to_npu(
+                cpu, full_real_page_table, req_indices, kpool, index_page_size
+            )
     return dataclasses.replace(metadata, kpool_extend_plan=plan)
 
 

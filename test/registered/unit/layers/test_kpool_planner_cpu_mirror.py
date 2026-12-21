@@ -142,6 +142,249 @@ class TestKPoolPlannerCpuMirror(unittest.TestCase):
                 plan = kpool_plan._kpool_cpu_plan(batch, 4, 64)
                 self.assertEqual(plan, _expected_plan())
 
+    def test_npu_fast_extend_plan_matches_reference_bitwise(self):
+        from dataclasses import dataclass
+        from typing import Optional
+        from unittest.mock import patch
+
+        from sglang.srt.environ import envs
+
+        @dataclass(frozen=True)
+        class _DummyMeta:
+            kpool_extend_plan: Optional[kpool_plan.KPoolExtendPlan] = None
+
+        orig_tensor = torch.tensor
+
+        def tensor_no_pin(*args, **kwargs):
+            kwargs.pop("pin_memory", None)
+            return orig_tensor(*args, **kwargs)
+
+        cases = [
+            # (name, prefix_lens, extend_lens, slots, kpool, index_page_size, physical_page_size, use_cpu_indices, use_npu_seq_lens)
+            ("single_aligned", [0], [16], [3], 4, 16, 64, True, False),
+            ("single_unaligned", [5], [13], [7], 4, 16, 64, True, True),
+            ("single_tail_only", [1], [2], [4], 4, 16, 64, True, False),
+            (
+                "multi_tail_only",
+                [0, 1, 2],
+                [2, 1, 1],
+                [5, 2, 8],
+                4,
+                16,
+                64,
+                True,
+                False,
+            ),
+            (
+                "multi_exact_aligned",
+                [0, 8, 16],
+                [8, 12, 4],
+                [0, 4, 2],
+                4,
+                16,
+                64,
+                True,
+                True,
+            ),
+            (
+                "multi_mixed_boundary",
+                [0, 1, 3, 126, 510, 0],
+                [3, 17, 130, 5, 19, 128],
+                [1, 9, 4, 7, 2, 6],
+                4,
+                32,
+                128,
+                True,
+                False,
+            ),
+            (
+                "multi_device_req_indices",
+                [2, 0, 7],
+                [11, 6, 15],
+                [11, 3, 6],
+                4,
+                16,
+                64,
+                False,
+                True,
+            ),
+            ("empty_batch", [], [], [], 4, 16, 64, True, False),
+            (
+                "kpool_2_large_mix",
+                [0, 3, 127],
+                [1, 65, 258],
+                [2, 5, 0],
+                2,
+                64,
+                128,
+                True,
+                False,
+            ),
+        ]
+
+        for (
+            name,
+            prefix_lens,
+            extend_lens,
+            slots,
+            kpool,
+            index_page_size,
+            physical_page_size,
+            use_cpu_indices,
+            use_npu_seq_lens,
+        ) in cases:
+            with self.subTest(name=name):
+                bs = len(slots)
+                seq_lens = [p + q for p, q in zip(prefix_lens, extend_lens)]
+                max_seq = max(seq_lens, default=0)
+                num_pages = max(
+                    (max_seq + physical_page_size - 1) // physical_page_size, 1
+                )
+                total_table_cols = num_pages * physical_page_size + physical_page_size
+                # Distinct page IDs per (batch, page) aligned to kpool
+                table = torch.zeros((max(bs, 1), total_table_cols), dtype=torch.int32)
+                for b in range(bs):
+                    for pg in range(total_table_cols // physical_page_size):
+                        base = (b * 100 + pg + 1) * physical_page_size
+                        start = pg * physical_page_size
+                        table[b, start : start + physical_page_size] = torch.arange(
+                            base, base + physical_page_size, dtype=torch.int32
+                        )
+
+                req_idx = torch.tensor(slots, dtype=torch.int64)
+                batch = SimpleNamespace(
+                    batch_size=bs,
+                    forward_mode=SimpleNamespace(
+                        is_extend_without_speculative=lambda: True,
+                        is_draft_extend_v2=lambda: False,
+                    ),
+                    extend_seq_lens_cpu=list(extend_lens),
+                    extend_prefix_lens_cpu=list(prefix_lens),
+                    seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64)
+                    if use_npu_seq_lens
+                    else None,
+                    seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
+                    req_pool_indices=req_idx,
+                    req_pool_indices_cpu=req_idx if use_cpu_indices else None,
+                )
+                npu_seq_lens_cpu = (
+                    torch.tensor(seq_lens, dtype=torch.int64)
+                    if use_npu_seq_lens
+                    else None
+                )
+                cpu = kpool_plan._kpool_cpu_plan(
+                    batch,
+                    kpool,
+                    index_page_size,
+                    build_ragged_metadata=False,
+                    npu_seq_lens_cpu=npu_seq_lens_cpu,
+                )
+                with patch.object(
+                    kpool_plan.torch, "tensor", side_effect=tensor_no_pin
+                ):
+                    ref = kpool_plan._kpool_plan_to_npu(
+                        cpu,
+                        table,
+                        None if use_cpu_indices else req_idx,
+                        kpool,
+                        index_page_size,
+                    )
+                fast = kpool_plan._build_kpool_extend_plan_npu_fast(
+                    batch,
+                    table,
+                    None if use_cpu_indices else req_idx,
+                    kpool,
+                    index_page_size,
+                    npu_seq_lens_cpu,
+                )
+
+                for field_name in (
+                    "req",
+                    "pool_id",
+                    "n_from_tail",
+                    "chunk_src",
+                    "tail_logical_base",
+                    "write_loc",
+                ):
+                    ref_t = getattr(ref.writes, field_name)
+                    fast_t = getattr(fast.writes, field_name)
+                    self.assertEqual(
+                        ref_t.dtype, fast_t.dtype, f"writes.{field_name} dtype"
+                    )
+                    self.assertEqual(
+                        ref_t.shape, fast_t.shape, f"writes.{field_name} shape"
+                    )
+                    self.assertTrue(
+                        torch.equal(ref_t, fast_t),
+                        f"writes.{field_name} mismatch: {ref_t} vs {fast_t}",
+                    )
+                for field_name in (
+                    "req",
+                    "dst_logical_start",
+                    "chunk_src",
+                    "n_write",
+                ):
+                    ref_t = getattr(ref.tails, field_name)
+                    fast_t = getattr(fast.tails, field_name)
+                    self.assertEqual(
+                        ref_t.dtype, fast_t.dtype, f"tails.{field_name} dtype"
+                    )
+                    self.assertEqual(
+                        ref_t.shape, fast_t.shape, f"tails.{field_name} shape"
+                    )
+                    self.assertTrue(
+                        torch.equal(ref_t, fast_t),
+                        f"tails.{field_name} mismatch: {ref_t} vs {fast_t}",
+                    )
+
+                # Also verify dispatch through init_kpool_extend_metadata toggle when layout is enabled.
+                if (
+                    kpool_plan._is_kpool_layout_enabled(kpool, physical_page_size)
+                    and bs > 0
+                ):
+                    meta0 = _DummyMeta()
+                    with (
+                        envs.SGLANG_OPT_KPOOL_PLAN_FAST.override(False),
+                        patch.object(
+                            kpool_plan.torch, "tensor", side_effect=tensor_no_pin
+                        ),
+                    ):
+                        out_ref = kpool_plan.init_kpool_extend_metadata(
+                            meta0,
+                            batch,
+                            kpool=kpool,
+                            physical_page_size=physical_page_size,
+                            index_page_size=index_page_size,
+                            topk_transform_method=None,
+                            full_real_page_table=table,
+                            build_ragged_metadata=False,
+                            npu_seq_lens_cpu=npu_seq_lens_cpu,
+                        )
+                    with envs.SGLANG_OPT_KPOOL_PLAN_FAST.override(True):
+                        out_fast = kpool_plan.init_kpool_extend_metadata(
+                            meta0,
+                            batch,
+                            kpool=kpool,
+                            physical_page_size=physical_page_size,
+                            index_page_size=index_page_size,
+                            topk_transform_method=None,
+                            full_real_page_table=table,
+                            build_ragged_metadata=False,
+                            npu_seq_lens_cpu=npu_seq_lens_cpu,
+                        )
+                    self.assertTrue(
+                        torch.equal(
+                            out_ref.kpool_extend_plan.writes.write_loc,
+                            out_fast.kpool_extend_plan.writes.write_loc,
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            out_ref.kpool_extend_plan.tails.dst_logical_start,
+                            out_fast.kpool_extend_plan.tails.dst_logical_start,
+                        )
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
