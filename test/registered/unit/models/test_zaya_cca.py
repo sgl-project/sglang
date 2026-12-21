@@ -361,6 +361,55 @@ class TestZayaCCA(CustomTestCase):
         self._check_prefill_then_decode(*_make_tiny_cca(seed=2))
 
     @torch.no_grad()
+    def test_packed_projections_are_derived_buffers(self):
+        from sglang.srt.configs.zaya import ZayaConfig
+        from sglang.srt.models.zaya import ZayaForCausalLM
+
+        class ProjectionOnly(ZayaForCausalLM):
+            def __init__(self, cca):
+                torch.nn.Module.__init__(self)
+                self.config = cca.config
+                self.cca = cca
+                self.diffusion_output_layer = None
+
+        for heads, active, inactive in (
+            (1, "_packed_qk_weight", "_packed_qkv_weight"),
+            (2, "_packed_qkv_weight", "_packed_qk_weight"),
+        ):
+            with self.subTest(kv_heads=heads):
+                config = ZayaConfig(
+                    hidden_size=32,
+                    moe_intermediate_size=16,
+                    num_attention_heads=4,
+                    num_key_value_heads=heads,
+                    head_dim=8,
+                    layer_types=["hybrid"],
+                )
+                cca, _ = _make_tiny_cca(config=config)
+                checkpoint_keys = set(cca.state_dict())
+                cca.fold_qkv_projections()
+                packed = dict(cca.named_buffers())[active]
+                self.assertIsNone(getattr(cca, inactive))
+                self.assertEqual(set(cca.state_dict()), checkpoint_keys)
+
+                # Reload only accepts source weights, even after packing.
+                model = ProjectionOnly(cca)
+                updated = cca.linear_q.weight + 0.25
+                loaded = model.load_weights(
+                    [
+                        ("cca.linear_q.weight", updated),
+                        (f"cca.{active}", torch.zeros_like(packed)),
+                    ]
+                )
+                self.assertEqual(loaded, {"cca.linear_q.weight"})
+                torch.testing.assert_close(cca.linear_q.weight, updated)
+                self.assertIs(cca.get_buffer(active), packed)
+                parts = [cca.linear_q.weight, cca.linear_k.weight]
+                if heads == 2:
+                    parts.extend([cca.val_proj1.weight, cca.val_proj2.weight])
+                torch.testing.assert_close(packed, torch.cat(parts))
+
+    @torch.no_grad()
     def test_native_packed_reload_preserves_graph_buffer(self):
         from sglang.srt.configs.zaya import ZayaConfig
 
