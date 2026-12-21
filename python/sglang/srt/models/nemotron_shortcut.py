@@ -58,7 +58,8 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.topk import TopK
+from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatcher
+from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     current_moe_backends,
@@ -535,12 +536,19 @@ class NemotronShortcutMoE(nn.Module):
             get_parallel().attn_dp_size > 1
             and self.boundary_reduction in ("rs", "rsv", "rs+rsv")
         )
+        # FlashInfer all-to-all under attention DP: each rank routes only its own
+        # rows and the dispatcher moves latent rows to the expert owners.
+        self.dp_a2a = get_parallel().attn_dp_size > 1 and isinstance(
+            getattr(self.experts, "dispatcher", None), FlashinferDispatcher
+        )
         self.shared_experts = NemotronShortcutMLP(
             config,
             intermediate_size=config.moe_shared_expert_intermediate_size,
             quant_config=quant_config,
             prefix=add_prefix("shared_experts", prefix),
-            parallel_group="attn_tp" if self.dp_reduce_scatter else None,
+            parallel_group=(
+                "attn_tp" if self.dp_reduce_scatter or self.dp_a2a else None
+            ),
         )
         # Each rank's experts give a partial latent sum, reduced before fc2_norm.
         self.reduce_routed = get_parallel().tp_size > 1
@@ -557,6 +565,8 @@ class NemotronShortcutMoE(nn.Module):
     ) -> torch.Tensor:
         if not self.gather_tokens:
             return self._forward(routed_input, shared_input)
+        if self.dp_a2a:
+            return self._forward_dp_a2a(routed_input, shared_input)
         if self.dp_reduce_scatter:
             return self._forward_dp_reduce_scatter(
                 routed_input, shared_input, forward_batch
@@ -572,6 +582,27 @@ class NemotronShortcutMoE(nn.Module):
         local = get_local_dp_buffer(get_parallel().tp_group)
         dp_scatter(local_tokens=local, global_tokens=out, forward_batch=forward_batch)
         return local
+
+    def _forward_dp_a2a(
+        self, routed_input: torch.Tensor, shared_input: torch.Tensor
+    ) -> torch.Tensor:
+        """Router, fc1, fc2 and the shared expert see only this rank's rows."""
+        rows = routed_input.shape[0]
+        if rows == 0:  # idle DP rank: join the dispatch/combine with no tokens
+            k = self.experts.top_k
+            topk_output = StandardTopKOutput(
+                topk_weights=routed_input.new_empty((0, k), dtype=torch.float32),
+                topk_ids=routed_input.new_empty((0, k), dtype=torch.int32),
+                router_logits=routed_input.new_empty(
+                    (0, self.gate.weight.shape[0]), dtype=torch.float32
+                ),
+            )
+            latent = routed_input.new_empty((0, self.fc1_latent_proj.output_size))
+            self.experts(latent, topk_output)
+            return routed_input.new_empty((0, routed_input.shape[-1]))
+        routed = self._routed_latent(routed_input)
+        out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
+        return out + self.shared_experts(shared_input)
 
     def _forward_dp_reduce_scatter(
         self,
@@ -1041,7 +1072,16 @@ def _check_parallel_layout() -> None:
         unsupported.append("decode context parallel")
     if parallel.moe_dp_size != 1:
         unsupported.append("MoE data parallel")
-    if parallel.moe_ep_size > 1 and not get_moe_a2a_backend().is_none():
+    if (
+        parallel.moe_ep_size > 1
+        and not get_moe_a2a_backend().is_none()
+        # FlashInfer all-to-all is supported with attention DP and attention TP 1.
+        and not (
+            parallel.attn_dp_size > 1
+            and parallel.attn_tp_size == 1
+            and get_moe_a2a_backend().is_flashinfer()
+        )
+    ):
         unsupported.append("an MoE all-to-all backend")
     if unsupported:
         raise NotImplementedError(
