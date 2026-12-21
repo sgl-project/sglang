@@ -10,6 +10,7 @@ from sglang.srt.hardware_backend.npu.kv_capability import (
     PackedQuantKvCapability,
     resolve_npu_kv_capability,
 )
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.dcp.layout import localize_dcp_indices
 from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_INT8
 from sglang.srt.mem_cache.memory_pool import (
@@ -20,7 +21,7 @@ from sglang.srt.mem_cache.memory_pool import (
     get_tensor_size_bytes,
     unwrap_write_loc,
 )
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils import get_bool_env_var
 from sglang.srt.utils.async_probe import maybe_detect_oob
 from sglang.srt.utils.device import is_npu
@@ -28,10 +29,45 @@ from sglang.srt.utils.device import is_npu
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_pool import (
+        HostKVPool,
+    )
     from sglang.srt.layers.radix_attention import RadixAttention
 
 if is_npu():
     import torch_npu
+    from sgl_kernel_npu.operators.mem_cache import (
+        reshape_and_cache,
+        scatter_nd_update_,
+        scatter_pa_kv_cache,
+    )
+    from sgl_kernel_npu.operators.quant import dynamic_quant
+
+
+def pack_dsa_quant_kv_cache(
+    cache_k, cache_v, *, kv_lora_rank, qk_rope_head_dim, quant_block_size, dtype
+):
+    latent = cache_k.reshape(-1, kv_lora_rank)
+    quantized, scale = dynamic_quant(
+        latent.reshape(-1, quant_block_size), dst_type=dtype
+    )
+    rows = latent.shape[0]
+    # Opaque record: quantized latent | rope BF16 bytes | per-tile FP32 scales.
+    packed = torch.cat(
+        (
+            quantized.reshape(rows, kv_lora_rank).view(torch.uint8),
+            cache_v.to(torch.bfloat16)
+            .reshape(rows, qk_rope_head_dim)
+            .contiguous()
+            .view(torch.uint8),
+            scale.to(torch.float32)
+            .reshape(rows, kv_lora_rank // quant_block_size)
+            .contiguous()
+            .view(torch.uint8),
+        ),
+        dim=-1,
+    )
+    return packed.view(dtype)
 
 
 def _mla_fia_nz_scatter_indices(
@@ -289,6 +325,27 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
         # NPU paged buffer layout never builds.
         self._kv_copy_config = None
 
+    def _move_kv_cache_impl(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        """Compact accepted tree nodes in the NPU page-major allocation.
+
+        Snapshot sources before writing: a branch can move into slots occupied
+        by other source nodes. The CUDA pointer-copy kernel cannot address this
+        layout, and token indices must span page and slot axes together.
+        """
+        if self._hicache_k_buffer.dtype in (torch.float16, torch.bfloat16):
+            from sgl_kernel_npu.operators.mem_cache import move_kv_cache_rows
+
+            move_kv_cache_rows(
+                self._hicache_k_buffer, self._hicache_v_buffer, tgt_loc, src_loc
+            )
+            return
+        if tgt_loc.numel() == 0:
+            return
+        keys = self._hicache_k_buffer.flatten(1, 2)
+        values = self._hicache_v_buffer.flatten(1, 2)
+        keys.index_copy_(1, tgt_loc, keys.index_select(1, src_loc))
+        values.index_copy_(1, tgt_loc, values.index_select(1, src_loc))
+
     def get_kv_scale_buffer(self, layer_id: int):
         local_layer = layer_id - self.start_layer
         return self.k_scale_buffer[local_layer], self.v_scale_buffer[local_layer]
@@ -371,9 +428,12 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
         # Both FIA and paged-attention buffers share the same physical layout.
         # Opt in at pool initialization, keeping environment reads outside graph
         # capture. Otherwise retain the original writers and their memory usage.
+        from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported
+
         use_scatter_pa = (
             self.use_scatter_pa_kv_cache
-            and hasattr(torch_npu, "npu_scatter_pa_kv_cache")
+            and callable(getattr(torch_npu, "npu_scatter_pa_kv_cache", None))
+            and is_npu_op_supported(scatter_pa_kv_cache)
             and self.store_dtype in (torch.float16, torch.bfloat16, torch.int8)
         )
         if self.use_fia or use_scatter_pa or self.is_modelslim_mxfp8:
@@ -395,7 +455,7 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
                 )
 
             if use_scatter_pa:
-                torch_npu.npu_scatter_pa_kv_cache(
+                scatter_pa_kv_cache(
                     cache_k.contiguous().view(num_rows, self.head_num, self.head_dim),
                     cache_v.contiguous().view(num_rows, self.head_num, self.v_head_dim),
                     k_buffer_layer.view(
@@ -414,18 +474,18 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
                 # 3-D view; the underlying KV storage and attention layout stay
                 # unchanged.
                 loc_indices = loc.contiguous().view(-1, 1)
-                torch_npu.npu_scatter_nd_update_(
+                scatter_nd_update_(
                     k_buffer_layer.view(-1, self.head_num, self.head_dim),
                     loc_indices,
                     cache_k.contiguous().view(num_rows, self.head_num, self.head_dim),
                 )
-                torch_npu.npu_scatter_nd_update_(
+                scatter_nd_update_(
                     v_buffer_layer.view(-1, self.head_num, self.v_head_dim),
                     loc_indices,
                     cache_v.contiguous().view(num_rows, self.head_num, self.v_head_dim),
                 )
                 if self.is_modelslim_mxfp8:
-                    torch_npu.npu_scatter_nd_update_(
+                    scatter_nd_update_(
                         self.k_scale_buffer[layer_id - self.start_layer].view(
                             -1, self.head_num, self.head_dim // 32
                         ),
@@ -436,7 +496,7 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
                     )
         else:
             loc = loc.to(torch.int32)
-            torch_npu._npu_reshape_and_cache(
+            reshape_and_cache(
                 key=cache_k,
                 value=cache_v,
                 key_cache=self.k_buffer[layer_id - self.start_layer].view(
@@ -660,7 +720,7 @@ class NPUMHATokenToKOnlyPool(MHATokenToKOnlyPool):
             -1, self.head_num, self.head_dim
         )
         loc = loc.to(device=cache_k.device, dtype=torch.int32).contiguous()
-        torch_npu.npu_scatter_nd_update_(
+        scatter_nd_update_(
             k_buffer_layer,
             loc.view(-1, 1),
             cache_k.contiguous().view(-1, self.head_num, self.head_dim),
@@ -719,6 +779,7 @@ class NPUMiniMaxSparseKVPool(MiniMaxSparseKVPool):
 
 class NPUMLATokenToKVPool(MLATokenToKVPool):
     rows_are_dcp_collapsed = False
+    pd_host_pool: Optional["HostKVPool"] = None
 
     # Quantization tile of the packed one-byte DSA record, under the name the
     # CUDA DSATokenToKVPool exposes (pool wrappers forward it). The packer,
@@ -726,6 +787,49 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
     # derive from it (the DCP read passes no tile_size); 128 is the only value
     # the NPU operators validate today.
     quant_block_size: int = DSA_KV_QUANT_BLOCK_SIZE
+
+    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        """Relocate accepted latent/RoPE rows, preserving overlapping sources."""
+        if tgt_loc.numel() == 0:
+            return
+        self._raise_if_native_kv_cache_disabled()
+        if self.index_k_buffer is None and self.k_buffer.dtype in (
+            torch.float16,
+            torch.bfloat16,
+        ):
+            from sgl_kernel_npu.operators.mem_cache import move_mla_kv_cache
+
+            move_mla_kv_cache(
+                self.k_buffer,
+                self.v_buffer,
+                tgt_loc,
+                src_loc,
+                self.page_size,
+                self.use_fia_nz,
+            )
+            return
+        tgt_loc = tgt_loc.flatten().long()
+        src_loc = src_loc.flatten().long()
+        for cache in (self.k_buffer, self.v_buffer):
+            if cache.numel() == 0:
+                continue
+            if self.use_fia_nz and not self.dsa_kv_cache_store_fp8:
+                head_dim = cache.shape[-1]
+                src_rows = _mla_fia_nz_scatter_indices(
+                    src_loc, head_dim, self.page_size
+                ).flatten()
+                tgt_rows = _mla_fia_nz_scatter_indices(
+                    tgt_loc, head_dim, self.page_size
+                ).flatten()
+                rows = cache.view(self.layer_num, -1, 16)
+            else:
+                src_rows, tgt_rows = src_loc, tgt_loc
+                rows = cache.flatten(1, 2)
+            rows.index_copy_(1, tgt_rows, rows.index_select(1, src_rows))
+        for cache in (self.index_k_buffer, self.index_k_scale_buffer):
+            if cache is not None:
+                rows = cache.flatten(1, 2)
+                rows.index_copy_(1, tgt_loc, rows.index_select(1, src_loc))
 
     def __init__(
         self,
@@ -765,8 +869,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
     ):
         if use_fp4_indexer:
             raise ValueError("FP4 indexer KV cache is not supported on NPU.")
-        if index_kpool > 1 and indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
-            raise ValueError("INT8 indexer KV cache is not supported with NPU KPool.")
         self.kv_scale_ue8m0 = kv_scale_ue8m0
         self.kpool_use_compress = index_kpool > 1 and index_kpool_compress
         assert index_kpool <= 1 or self.kpool_use_compress, (
@@ -793,9 +895,44 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         self.kv_lora_rank = kv_lora_rank
         self.qk_rope_head_dim = qk_rope_head_dim
         self.index_head_dim = index_head_dim
+        self._use_scatter_hp = not is_npu_arch35()
         self.enable_sparsity_driven_kv_offload = (
             envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
         )
+        disaggregation_mode = None
+        if (
+            self.enable_sparsity_driven_kv_offload
+            and envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.get()
+        ):
+            if is_draft_worker:
+                self.enable_sparsity_driven_kv_offload = False
+            else:
+                disaggregation_mode = get_disagg().disaggregation_mode
+                self.enable_sparsity_driven_kv_offload = (
+                    disaggregation_mode != "prefill"
+                )
+        if disaggregation_mode == "decode":
+            if modelslim_cache_layout is not None or self.use_fia_nz:
+                raise ValueError("Ascend PD split KV requires row-major MLA caches.")
+            if dtype == torch.float8_e4m3fn:
+                from sgl_kernel_npu.operators.attention.fused_quant_scatter_copy_sparse_flash_attention_v2 import (
+                    validate_fused_fp8_kv_layout,
+                )
+
+                validate_fused_fp8_kv_layout(
+                    kv_lora_rank=kv_lora_rank,
+                    qk_rope_head_dim=qk_rope_head_dim,
+                    index_head_dim=index_head_dim,
+                    page_size=page_size,
+                )
+            else:
+                from sgl_kernel_npu.operators.attention.fused_scatter_copy_sparse_flash_attention_split import (
+                    validate_pd_split_copy_sfa_layout,
+                )
+
+                validate_pd_split_copy_sfa_layout(
+                    kv_lora_rank, qk_rope_head_dim, page_size, dtype
+                )
         if self.enable_sparsity_driven_kv_offload and self.index_head_dim is None:
             raise ValueError("Sparsity-driven KV offload requires an index KV cache.")
         if index_head_dim is None:
@@ -851,17 +988,8 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         self.kv_cache_dim = kv_cache_dim if self.dsa_kv_cache_store_c8 else kv_lora_rank
         self.kr_cache_dim = 0 if self.dsa_kv_cache_store_c8 else qk_rope_head_dim
 
-        # --indexer-kv-cache-dtype=int8 opts into the INT8 indexer K cache
-        if (
-            indexer_quant_mode == QUANT_MODE_TOKEN_INT8
-            and get_memory().enable_hierarchical_cache
-        ):
-            raise ValueError(
-                "--indexer-kv-cache-dtype=int8 is not supported with "
-                "--enable-hierarchical-cache"
-            )
-        # The recipe applies wherever the main KV does not already quantize the
-        # indexer: the arch35 FP8 record does, the INT8 record does not.
+        if dtype == torch.int8 and indexer_quant_mode is None:
+            indexer_quant_mode = QUANT_MODE_TOKEN_INT8
         self.indexer_kv_store_int8 = (
             indexer_quant_mode == QUANT_MODE_TOKEN_INT8
             and index_head_dim is not None
@@ -1120,7 +1248,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             indices,
             self.dcp_size,
             self.dcp_rank,
-            self.page_size,
         )
         return local_indices[local_indices >= 0]
 
@@ -1296,11 +1423,15 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
         return self.index_k_scale_buffer[self._get_indexer_slot(layer_id)]
 
+    def _scatter_cache(self, cache, indices, updates):
+        impl = "ascendc" if self._use_scatter_hp else "auto"
+        scatter_nd_update_(cache, indices, updates, impl=impl)
+
     def set_index_k_scale_buffer(self, layer_id: int, loc, scale):
         assert scale.dtype == self.index_k_scale_dtype, (
             f"input scale has to be {scale.dtype=} but it is {self.index_k_scale_dtype=}"
         )
-        torch_npu.npu_scatter_nd_update_(
+        self._scatter_cache(
             self.index_k_scale_buffer[self._get_indexer_slot(layer_id)].view(-1, 1),
             loc.view(-1, 1),
             scale.view(-1, 1),
@@ -1308,35 +1439,33 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
 
     def _get_disagg_buffer_entries(self):
         """Return (buffer, uses_global_slots, layer_id) entries in PD transfer order."""
-        self._raise_if_native_kv_cache_disabled()
-        global_kv = self.is_draft_worker
         kv_layer_ids = self._kv_buffer_layer_ids()
-        if self.use_combined_kv_buffer:
-            return [
-                (buffer, global_kv, layer_id)
-                for buffer, layer_id in zip(self.kv_buffer, kv_layer_ids, strict=True)
-            ]
-        entries = [
-            (buffer, global_kv, layer_id)
-            for buffer, layer_id in zip(self.k_buffer, kv_layer_ids, strict=True)
-        ]
-        if not self.dsa_kv_cache_store_c8:
-            entries += [
-                (buffer, global_kv, layer_id)
-                for buffer, layer_id in zip(self.v_buffer, kv_layer_ids, strict=True)
-            ]
-        if self.index_head_dim is not None:
-            entries += [
+        if self.pd_host_pool is not None:
+            # Indexer buffers are registered separately as DSA state.
+            entries = [
                 (buffer, True, layer_id)
-                for buffer, layer_id in zip(
-                    self.index_k_buffer, self.indexer_layer_ids, strict=True
-                )
+                for component in self.pd_host_pool.buffers
+                for buffer, layer_id in zip(component, kv_layer_ids, strict=True)
             ]
-            if self.index_k_scale_buffer is not None:
-                entries += [
-                    (buffer, True, layer_id)
+        else:
+            self._raise_if_native_kv_cache_disabled()
+            global_kv = self.is_draft_worker
+            if self.use_combined_kv_buffer:
+                return [
+                    (buffer, global_kv, layer_id)
                     for buffer, layer_id in zip(
-                        self.index_k_scale_buffer, self.indexer_layer_ids, strict=True
+                        self.kv_buffer, kv_layer_ids, strict=True
+                    )
+                ]
+            entries = [
+                (buffer, global_kv, layer_id)
+                for buffer, layer_id in zip(self.k_buffer, kv_layer_ids, strict=True)
+            ]
+            if not self.dsa_kv_cache_store_c8:
+                entries += [
+                    (buffer, global_kv, layer_id)
+                    for buffer, layer_id in zip(
+                        self.v_buffer, kv_layer_ids, strict=True
                     )
                 ]
         return entries
@@ -1353,12 +1482,21 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             ],
         )
 
-    def get_dcp_remote_decode_layout(self) -> list[bool]:
-        """Whether each PD entry uses allocator-global slots on decode."""
-        return [
-            uses_global_slots
-            for _, uses_global_slots, _ in self._get_disagg_buffer_entries()
-        ]
+    def configure_pd_dcp(self, kv_args):
+        if self.is_draft_worker:
+            return
+        kv_args.kv_buf_groups = self._pd_kv_buffer_groups
+        # This pool keeps Index-K in allocator-global slots on Decode.
+        kv_args.dsa_index_k_replicated_on_decode = self.index_head_dim is not None
+
+    @property
+    def _pd_kv_buffer_groups(self):
+        if self.pd_host_pool is not None:
+            return len(self.pd_host_pool.buffers)
+        packed = self.use_combined_kv_buffer or getattr(
+            self, "dsa_kv_cache_store_fp8", False
+        )
+        return 1 if packed else 2
 
     def get_kv_layer_ids(self):
         """Global layer id per PD entry, aligned with get_contiguous_buf_infos()."""
@@ -1370,27 +1508,14 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         )
 
     def _pack_dsa_quant_kv_cache(self, cache_k, cache_v):
-        latent = cache_k.reshape(-1, self.kv_lora_rank)
-        quantized, scale = torch_npu.npu_dynamic_quant(
-            latent.reshape(-1, self.quant_block_size), dst_type=self.dtype
+        return pack_dsa_quant_kv_cache(
+            cache_k,
+            cache_v,
+            kv_lora_rank=self.kv_lora_rank,
+            qk_rope_head_dim=self.qk_rope_head_dim,
+            quant_block_size=self.quant_block_size,
+            dtype=self.dtype,
         )
-        rows = latent.shape[0]
-        # Opaque record: quantized latent | rope BF16 bytes | per-tile FP32 scales.
-        packed = torch.cat(
-            (
-                quantized.reshape(rows, self.kv_lora_rank).view(torch.uint8),
-                cache_v.to(torch.bfloat16)
-                .reshape(rows, self.qk_rope_head_dim)
-                .contiguous()
-                .view(torch.uint8),
-                scale.to(torch.float32)
-                .reshape(rows, self.kv_lora_rank // self.quant_block_size)
-                .contiguous()
-                .view(torch.uint8),
-            ),
-            dim=-1,
-        )
-        return packed.view(self.dtype)
 
     def set_kv_buffer(
         self,
@@ -1402,13 +1527,24 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         loc, _, _ = unwrap_write_loc(loc_info)
         self._raise_if_native_kv_cache_disabled()
         layer_id = layer.layer_id
+        self._set_kv_buffer_npu(layer, layer_id, loc, cache_k, cache_v)
+
+    def _set_kv_buffer_npu(
+        self,
+        layer: "RadixAttention",
+        layer_id: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: Optional[torch.Tensor],
+    ):
+        """Write a layer's KV on the separated/combined/NZ ascend layouts."""
         if self.dsa_kv_cache_store_c8:
             if cache_v is None:
                 cache_k, cache_v = cache_k.split(
                     [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
                 )
             packed = self._pack_dsa_quant_kv_cache(cache_k, cache_v)
-            torch_npu.npu_scatter_nd_update_(
+            self._scatter_cache(
                 self.k_buffer[self._kv_local_offset(layer_id)].view(
                     -1, 1, self.kv_cache_dim
                 ),
@@ -1434,7 +1570,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             cache_v = cache_v.view(self.store_dtype)
 
         if self.use_combined_kv_buffer:
-            torch_npu.npu_scatter_nd_update_(
+            self._scatter_cache(
                 self.get_combined_kv_buffer(layer_id).view(
                     -1, 1, self.kv_cache_dim + self.kr_cache_dim
                 ),
@@ -1449,7 +1585,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             self._set_fia_nz_kv_buffer(layer_id, loc, cache_k, cache_v)
             return
 
-        torch_npu.npu_scatter_nd_update_(
+        self._scatter_cache(
             self.k_buffer[self._kv_local_offset(layer_id)].view(
                 -1, 1, self.kv_lora_rank
             ),
@@ -1457,13 +1593,30 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             cache_k.view(-1, 1, self.kv_lora_rank),
         )
         if self.qk_rope_head_dim > 0:
-            torch_npu.npu_scatter_nd_update_(
+            self._scatter_cache(
                 self.v_buffer[self._kv_local_offset(layer_id)].view(
                     -1, 1, self.qk_rope_head_dim
                 ),
                 loc.view(-1, 1),
                 cache_v.view(-1, 1, self.qk_rope_head_dim),
             )
+
+    def set_mla_kv_buffer(
+        self,
+        layer,
+        loc_info,
+        cache_k_nope: torch.Tensor,
+        cache_k_rope: torch.Tensor,
+        layer_id_override: Optional[int] = None,
+    ):
+        # The GPU base class writes the fused self.kv_buffer, which the ascend
+        # separated/combined/NZ layouts do not have; use the ordinary NPU path.
+        loc, _, _ = unwrap_write_loc(loc_info)
+        self._raise_if_native_kv_cache_disabled()
+        layer_id = (
+            layer_id_override if layer_id_override is not None else layer.layer_id
+        )
+        self._set_kv_buffer_npu(layer, layer_id, loc, cache_k_nope, cache_k_rope)
 
     def _set_fia_nz_kv_buffer(
         self,
@@ -1489,7 +1642,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 -1, tile_size
             )
             src = values.contiguous().view(-1, num_tiles, tile_size).view(-1, tile_size)
-            torch_npu.npu_scatter_nd_update_(dst, indices, src)
+            scatter_nd_update_(dst, indices, src)
 
         offset = self._kv_local_offset(layer_id)
         scatter(self.k_buffer[offset], cache_k, self.kv_lora_rank)
@@ -1526,7 +1679,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             if self.store_dtype != self.dtype:
                 index_k = index_k.view(self.store_dtype)
 
-        torch_npu.npu_scatter_nd_update_(
+        self._scatter_cache(
             self.index_k_buffer[self._get_indexer_slot(layer_id)].view(
                 -1, 1, self.index_head_dim
             ),
@@ -1758,6 +1911,9 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         assert index_kpool == 1, (
             "The Ascend hybrid DSA pool does not support index_kpool > 1 yet"
         )
+        # Hybrid PD registration also queries the optional compressed-tail state.
+        # Ascend currently only supports the uncompressed index layout above.
+        self.kpool_use_compress = False
         if skip_topk_layers is None:
             # Default (and draft-worker) pools index every full-attention layer.
             indexer_layer_ids = None
