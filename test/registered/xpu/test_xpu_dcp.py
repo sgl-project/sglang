@@ -679,6 +679,7 @@ class TestXPUMlaWorkspaceSizing(CustomTestCase):
                 is_encoder_decoder=False,
                 hf_text_config=SimpleNamespace(num_attention_heads=heads),
                 attention_arch=AttentionArch.MLA,
+                has_attention_sinks=False,
             ),
             device="xpu",
             req_to_token_pool=SimpleNamespace(req_to_token=None, row_width=256),
@@ -696,7 +697,8 @@ class TestXPUMlaWorkspaceSizing(CustomTestCase):
             speculative_eagle_topk=None, speculative_num_draft_tokens=None
         )
         exec_config = SimpleNamespace(
-            deterministic=SimpleNamespace(enable_deterministic_inference=False)
+            deterministic=SimpleNamespace(enable_deterministic_inference=False),
+            kernel=SimpleNamespace(enable_xpu_monokernel=False),
         )
         for tp_size, attn_tp_size in ((2, 2), (4, 2), (4, 1)):
             parallel = SimpleNamespace(

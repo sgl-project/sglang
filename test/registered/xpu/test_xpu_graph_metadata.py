@@ -422,6 +422,7 @@ class TestXPUGraphMetadata(CustomTestCase):
         backend.device = "cpu"
         backend.topk = 1
         backend.num_local_heads = num_heads
+        backend.dcp_size = 1
         backend.req_to_token = torch.zeros((req_slots, 8), dtype=torch.int32)
         backend.workspace_decode = torch.empty(0, dtype=torch.uint8)
         backend.workspace_prefill = torch.empty(0, dtype=torch.uint8)
