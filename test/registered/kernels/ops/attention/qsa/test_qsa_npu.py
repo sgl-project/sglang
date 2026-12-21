@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend_module
-from sglang.srt.layers.attention.qsa import kernel, mqa, qsa_indexer
+from sglang.srt.layers.attention.qsa import kernel, mqa, tp_shard
 from sglang.srt.layers.attention.qsa.metadata import (
     QSAIndexerMetadata,
     build_qsa_row_ranges,
@@ -142,7 +142,7 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
         assert (sent[:, -3:] == -1).all().item()
         return full_blocks[4096:7168]
 
-    monkeypatch.setattr(qsa_indexer, "qsa_all_to_all", exchange)
+    monkeypatch.setattr(tp_shard, "qsa_all_to_all", exchange)
     actual = QSAIndexer.forward_npu(
         indexer,
         q,
@@ -164,6 +164,87 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
         atol=0,
         rtol=0,
     )
+
+
+@pytest.mark.parametrize("width", [4, 5, 6, 7, 8])
+def test_qsa_verify_ring_preserves_previous_key(width):
+    from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAIndexerMetadata
+    from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
+    from sglang.srt.layers.attention.qsa.metadata import build_group_ring_slots
+
+    def rows(*shape):
+        return torch.empty(shape, dtype=torch.int32, device="npu")
+
+    # The graph has one real request and one padded request, each with width rows.
+    num_rows = 2 * width
+    prefix = 101 if width == 4 else 103
+    indexer = SimpleNamespace(
+        compress_ratio=4,
+        graph_compressed_page_table=rows(num_rows, 2),
+        graph_compressed_lengths=rows(num_rows),
+        graph_write_locs=rows(num_rows),
+        graph_prefix_lengths=rows(num_rows),
+        decode_logical_positions=rows(num_rows),
+        pending_ring_slots=rows(num_rows),
+        graph_ring_group_locs=rows(num_rows, 4),
+    )
+    metadata = SimpleNamespace(
+        indexer_metadata=indexer,
+        sequence_lengths=rows(num_rows),
+        row_req_pool_indices=rows(num_rows),
+    )
+    requests = torch.tensor([1, 0], device="npu", dtype=torch.int32)
+    table = torch.arange(512, device="npu", dtype=torch.int32).view(2, 256)
+    ring_size = qsa_pending_ring_size(indexer.compress_ratio, width)
+    launch_graph_metadata(
+        mode=1,  # target verify
+        bs=2,
+        num_rows=num_rows,
+        seq_lens=requests.new_tensor([prefix, 0]),
+        req_pool_indices=requests,
+        extend_lens=None,
+        extend_len=width,
+        num_padding=1,
+        metadata=metadata,
+        req_to_token=table,
+        pool=SimpleNamespace(qsa_compressed_page_size=32, qsa_ring_size=ring_size),
+    )
+
+    # W4 writes 101..104. W5..8 start at 103 and complete two blocks.
+    # Writing token 108 must not overwrite the pending key at 100.
+    plan = NPUQSAIndexerMetadata(
+        True, ForwardMode.TARGET_VERIFY, SimpleNamespace(draft_token_num=width)
+    )
+    assert plan.direct_ring_store
+    keys = torch.full((2 * ring_size, 1, 128), -1, dtype=torch.bfloat16, device="npu")
+    rope = torch.full((2 * ring_size, 3), -1, dtype=torch.long, device="npu")
+    pool = SimpleNamespace(
+        get_qsa_key_state_buffer=lambda _: keys, qsa_rope_position_buffer=rope
+    )
+    for pos in range(100, prefix):
+        slot = ring_size + pos % ring_size
+        keys[slot].fill_(pos)
+        rope[slot].fill_(pos)
+    positions = torch.arange(prefix, prefix + num_rows, device="npu")
+    token_k = positions.bfloat16().view(-1, 1, 1).expand(-1, 1, 128).contiguous()
+    plan.store_ring(pool, 0, indexer.pending_ring_slots, token_k, positions)
+    assert indexer.pending_ring_slots[width:].tolist() == [0] * width
+    # Check every complete block, including the one that started before verify.
+    expected = [[100, 101, 102, 103]]
+    if width > 4:
+        expected.append([104, 105, 106, 107])
+    ends = requests.new_tensor([block[-1] for block in expected])
+    members = indexer.graph_ring_group_locs[(ends - prefix).long()].long()
+    assert keys[members, 0, 0].tolist() == expected
+    assert rope[members, 0].tolist() == expected
+    eager = build_group_ring_slots(
+        req_pool_indices=requests,
+        sequence_ids=requests.new_zeros(ends.numel()),
+        group_end_positions=ends,
+        compress_ratio=indexer.compress_ratio,
+        ring_size=ring_size,
+    )
+    torch.testing.assert_close(members, eager)
 
 
 @pytest.mark.parametrize(
@@ -374,6 +455,127 @@ def test_qsa_pool_write_and_padding(monkeypatch, fia):
             flat = backend_module._flatten_qsa_kv_cache(cache, "cache")
             assert flat.data_ptr() == cache.data_ptr()
             torch.testing.assert_close(flat[locations.long()], updates, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("parts", (2, 8))
+def test_prefill_indexer_shard_keeps_query_endpoints(parts, monkeypatch):
+    from itertools import accumulate
+
+    from sglang.srt.hardware_backend.npu.attention import qsa
+    from sglang.srt.layers.attention.qsa.config import QSAProfile
+
+    # The first shard starts below top-k. The last row of the long request and
+    # the first of the next request can land on the same rank.
+    sizes = [1025, 0, 7, 11]
+    prefixes = [2049, 0, 2, 4095]
+    lengths = [prefix + size for prefix, size in zip(prefixes, sizes)]
+    ends = list(accumulate(sizes, initial=0))
+    visible = torch.tensor(
+        [p + row + 1 for p, size in zip(prefixes, sizes) for row in range(size)],
+        dtype=torch.int32,
+        device="npu",
+    )
+    pages_per_request = (max(lengths) + 127) // 128
+    pages = torch.arange(
+        len(sizes) * pages_per_request, dtype=torch.int32, device="npu"
+    ).view(len(sizes), -1)
+    cache = _index_keys(pages.numel() * 32).view(-1, 32, 1, 128)
+    q = torch.ones(ends[-1], 4, 128, dtype=torch.bfloat16, device="npu")
+    profile = QSAProfile(
+        n_heads=4, kv_heads=1, head_dim=128, budget=2048, compress_ratio=4
+    )
+    metadata = SimpleNamespace(
+        prefill_sequence_lengths_cpu=lengths,
+        sequence_lengths=visible.new_tensor(lengths),
+    )
+    pool = SimpleNamespace(
+        get_qsa_compressed_k_buffer=lambda _: cache,
+        qsa_compressed_page_size=32,
+        qsa_index_kv_heads=1,
+        qsa_index_head_dim=128,
+    )
+
+    def prepare(layout=None):
+        plan = qsa.NPUQSAIndexerMetadata(False, ForwardMode.EXTEND, None)
+        plan.prepare_prefill(
+            metadata, sizes, ends, pages, visible, profile, layout=layout
+        )
+        return plan
+
+    gathered = []
+    for rank in range(parts):
+        layout = QSAPrefillTPLayout.build(ends[-1], parts, rank, num_kv_groups=2)
+        plan = prepare(layout)
+        assert plan.prefill_layout == layout
+        local_q = q[layout.indexer_slice]
+        blocks = (
+            plan.short_blocks
+            if plan.indexer is None
+            else plan.indexer.select(local_q, cache)
+        )
+        gathered.append(
+            torch.nn.functional.pad(
+                blocks, (0, 0, 0, layout.rows_per_rank - blocks.size(0)), value=-1
+            )
+        )
+
+    def exchange(blocks, splits):
+        assert splits == layout.peer_splits
+        torch.testing.assert_close(blocks.sort(1).values, gathered[-1].sort(1).values)
+        return torch.cat([shard for shard, size in zip(gathered, splits) if size])
+
+    monkeypatch.setattr(tp_shard, "qsa_all_to_all", exchange)
+    actual = plan.select(local_q, pool, 0)
+    expected = prepare().select(q, pool, 0)[layout.attention_slice]
+    assert torch.equal(actual.sort(1).values, expected.sort(1).values)
+
+
+def test_block_attention_tp_restores_sender_heads_and_padding():
+    from itertools import accumulate
+
+    from sglang.srt.hardware_backend.npu.attention.qsa import NPUQSAAttentionMetadata
+    from sglang.srt.layers.attention.qsa.config import QSAProfile
+
+    # Rank 1 gets rows 4..6 plus one padding row from each of two Q-head owners.
+    layout = QSAPrefillTPLayout.build(7, tp_size=4, rank=1, num_kv_groups=2)
+    sizes, lengths = [5, 2], [80, 24578]  # FIA then GBSA
+    visible = torch.tensor([76, 77, 78, 79, 80, 24577, 24578], device="npu")
+    pages = torch.arange(386, device="npu", dtype=torch.int32).reshape(2, 193)
+    ranks = torch.arange(512, device="npu", dtype=torch.int32)
+    blocks = torch.where(ranks < (visible // 4)[:, None], ranks, -1)
+    torch.manual_seed(42)
+    k, v = [
+        torch.randn(386, 128, 1, 256, device="npu", dtype=torch.bfloat16)
+        for _ in range(2)
+    ]
+    q = torch.randn(2, 7, 3, 256, device="npu", dtype=torch.bfloat16)
+
+    metadata = SimpleNamespace(
+        prefill_sequence_lengths_cpu=lengths,
+        sequence_lengths=pages.new_tensor(lengths),
+    )
+    profile = QSAProfile(
+        n_heads=4, kv_heads=1, head_dim=128, budget=2048, compress_ratio=4
+    )
+    ends = list(accumulate(sizes, initial=0))
+
+    def make_plan(tp_layout):
+        plan = NPUQSAAttentionMetadata(128, visible.int())
+        plan.prepare_prefill(
+            metadata, sizes, ends, pages, (3, 1, 256), profile, layout=tp_layout
+        )
+        return plan
+
+    full = make_plan(None)
+    rows = layout.attention_slice
+    expected = torch.stack(
+        [full.attend(peer, k, v, blocks, 256**-0.5)[rows] for peer in q]
+    )
+    packed = torch.nn.functional.pad(q[:, rows], (0, 0, 0, 0, 0, 1)).flatten(0, 1)
+    actual = make_plan(layout).attend(packed, k, v, blocks[rows], 256**-0.5)
+    actual = actual.view(2, 4, 3, 256)
+    torch.testing.assert_close(actual[:, :3], expected, atol=0.005, rtol=0.02)
+    assert not actual[:, 3].count_nonzero().item()
 
 
 if __name__ == "__main__":

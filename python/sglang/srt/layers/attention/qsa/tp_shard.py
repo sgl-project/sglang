@@ -45,6 +45,28 @@ class QSAPrefillTPLayout(NamedTuple):
             ],
         )
 
+    @property
+    def ranks_per_kv_group(self) -> int:
+        return len(self.attention_splits) // self.num_kv_groups
+
+    def exchange_blocks(self, local_blocks: torch.Tensor, num_rows: int) -> torch.Tensor:
+        """Gather just the block IDs needed by this rank's attention rows."""
+        if self.num_kv_groups == 1:
+            return local_blocks[:num_rows]
+        shard_rows = self.rows_per_rank
+        if local_blocks.shape[0] != shard_rows:
+            padded = local_blocks.new_full((shard_rows, local_blocks.shape[1]), -1)
+            padded[: local_blocks.shape[0]].copy_(local_blocks)
+            local_blocks = padded
+        send_blocks = (
+            local_blocks.expand(self.num_kv_groups - 1, -1, -1).flatten(0, 1).contiguous()
+        )
+        peers = qsa_all_to_all(send_blocks, self.peer_splits).split(shard_rows)
+        # Peers arrive in KV-group order, with the local group omitted.
+        group = self.kv_group
+        local_blocks = torch.cat(peers[:group] + (local_blocks,) + peers[group:])
+        return local_blocks[:num_rows]
+
 
 def qsa_all_to_all(tensor: torch.Tensor, splits: list[int]) -> torch.Tensor:
     output = torch.empty_like(tensor)
