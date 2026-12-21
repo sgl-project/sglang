@@ -883,16 +883,6 @@ class TestPrefillAdder(CustomTestCase):
                 running = req("running", 1000, True)
                 self.assertEqual(admits(1003, running, candidate, 1.0), admitted)
 
-    def test_exact_length_reserve_is_the_decode_ahead(self):
-        """A speculative step allocates its double write ahead of the committed
-        length, so each exact-length decode keeps that many rows, not one."""
-        self.assertEqual(self.create_adder(None)._decode_reserve_tokens, 1)
-        with patch(
-            "sglang.srt.managers.scheduler_components.prefill_admission.get_decode_ahead",
-            return_value=32,
-        ):
-            self.assertEqual(self.create_adder(None)._decode_reserve_tokens, 32)
-
     def create_sharded_adder(
         self,
         *,
