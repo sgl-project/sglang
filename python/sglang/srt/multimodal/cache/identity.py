@@ -653,13 +653,32 @@ _EFFECTIVE_SUBPROCESSOR_ATTRS = (
 )
 
 
+_NON_SEMANTIC_CONFIG_KEYS = frozenset({"_name_or_path"})
+
+
+def _strip_non_semantic_config_keys(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            str(k): _strip_non_semantic_config_keys(v)
+            for k, v in value.items()
+            if str(k) not in _NON_SEMANTIC_CONFIG_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_non_semantic_config_keys(item) for item in value]
+    return value
+
+
 def _json_safe_value(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, (list, tuple)):
         return [_json_safe_value(item) for item in value]
     if isinstance(value, Mapping):
-        return {str(k): _json_safe_value(v) for k, v in value.items()}
+        return {
+            str(k): _json_safe_value(v)
+            for k, v in value.items()
+            if str(k) not in _NON_SEMANTIC_CONFIG_KEYS
+        }
     return str(value)
 
 
@@ -712,7 +731,7 @@ def build_processor_fingerprint(
         if isinstance(processor, PreprocessFingerprintProvider)
         else {}
     )
-    hf_payload = hf_config.to_dict()
+    hf_payload = _strip_non_semantic_config_keys(hf_config.to_dict())
     payload = {
         "transformers": transformers.__version__,
         "processor_class": f"{type(processor).__module__}.{type(processor).__qualname__}",

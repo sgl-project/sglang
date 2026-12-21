@@ -309,6 +309,27 @@ class TestGlm4vDecodeImageSizes(CustomTestCase):
             build_processor_fingerprint(proc_default, proc_default.hf_config),
             build_processor_fingerprint(proc_alt, proc_alt.hf_config),
         )
+
+        # HF image_processor.do_resize=False must disable size-only decode.
+        proc_no_resize = self._make_processor()
+        proc_no_resize._processor.image_processor.do_resize = False
+        self.assertFalse(proc_no_resize.supports_image_size_only_decode)
+
+        # Different local model mount paths (_name_or_path) must NOT change fingerprint.
+        proc_path_a = self._make_processor()
+        proc_path_b = self._make_processor()
+        proc_path_a.hf_config.to_dict = lambda: {
+            "model_type": "glm4v",
+            "_name_or_path": "/mnt/node-a/glm",
+        }
+        proc_path_b.hf_config.to_dict = lambda: {
+            "model_type": "glm4v",
+            "_name_or_path": "/mnt/node-b/glm",
+        }
+        self.assertEqual(
+            build_processor_fingerprint(proc_path_a, proc_path_a.hf_config),
+            build_processor_fingerprint(proc_path_b, proc_path_b.hf_config),
+        )
         out_small = asyncio.run(
             proc_small.process_mm_data_from_image_sizes_async(
                 image_sizes=[ImageSizeSpec(560, 280, _SHA)],
