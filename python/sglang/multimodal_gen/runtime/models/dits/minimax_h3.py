@@ -7,9 +7,9 @@ contract accepts packed inference keyword arguments and returns packed logits.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import math
-import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
@@ -49,7 +49,10 @@ from sglang.kernels.ops.diffusion import (
     tensors_equal,
 )
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
-from sglang.kernels.ops.layernorm.norm import fused_inplace_qknorm
+from sglang.kernels.ops.layernorm.norm import (
+    can_use_fused_inplace_qknorm,
+    fused_inplace_qknorm,
+)
 from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
     can_use_mxfp8_swizzled,
 )
@@ -88,7 +91,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
 )
 from sglang.multimodal_gen.runtime.layers.attention.layer import (
-    PIPELINED_ATTENTION_BACKENDS,
+    supports_pipelined_attention,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     ComponentAttentionBackendNotAppliedError,
@@ -142,7 +145,9 @@ from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     _plan_key as _adaln_plan_key,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+    any_active_parallel_rank_flag,
     native_adaln_weight_files,
+    validate_native_adaln_weights,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn_attention import (
     MiniMaxH3VDNHybridAttention,
@@ -600,7 +605,7 @@ def _apply_qk_norm(
         and q.stride(-2) == k.stride(-2) == head_dim
         and q_norm.eps == k_norm.eps
         and not torch.compiler.is_compiling()
-        and current_platform.is_cuda()
+        and can_use_fused_inplace_qknorm(head_dim, q.dtype)
     ):
         fused_inplace_qknorm(
             q,
@@ -769,6 +774,99 @@ def _apply_rope(
     return _apply_rope_cos_sin(x, cos, sin)
 
 
+_TENSOR_SIGNATURE_CHUNK_BYTES = 4 * 1024 * 1024
+
+
+def _tensor_value_signature(tensor: torch.Tensor | None) -> tuple | None:
+    """Exact bit-level digest of a tensor for scoping AdaLN invalidation."""
+    if tensor is None:
+        return None
+    if isinstance(tensor, DTensor):
+        tensor = tensor.to_local()
+    shape = tuple(tensor.shape)
+    dtype = tensor.dtype
+    if tensor.device.type == "meta":
+        return (shape, dtype, "meta")
+    flat = tensor.detach().contiguous().reshape(-1)
+    if flat.numel() == 0:
+        return (shape, dtype, b"")
+    raw = flat.view(torch.uint8)
+    h = hashlib.blake2b(digest_size=16)
+    # Hash every raw byte in bounded chunks so no two distinct weights or LoRA
+    # factors can collide while keeping host scratch capped at 4 MiB.
+    for start in range(0, raw.numel(), _TENSOR_SIGNATURE_CHUNK_BYTES):
+        chunk = raw[start : start + _TENSOR_SIGNATURE_CHUNK_BYTES].cpu()
+        h.update(memoryview(chunk.numpy()))
+    return (shape, dtype, h.digest())
+
+
+def _time_embedder_signature(module: nn.Module | None) -> tuple | None:
+    """Snapshot base weights and active LoRA state of ``time_embedder``.
+
+    Attention-only LoRA switches bump the global conditioning epoch without
+    touching ``time_embedder``; comparing this signature keeps both AdaLN
+    cache tiers warm across those switches while invalidating on any
+    ``time_embedder`` weight mutation or LoRA apply/change/remove.
+    """
+    if module is None:
+        return None
+    from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
+
+    params = tuple(
+        (
+            name.replace(".base_layer.", "."),
+            _tensor_value_signature(param),
+        )
+        for name, param in module.named_parameters()
+        if not name.endswith((".lora_A", ".lora_B", ".lora_output_offset"))
+    )
+    lora_entries = []
+    for name, submod in module.named_modules():
+        if not isinstance(submod, BaseLayerWithLoRA) or submod.disable_lora:
+            continue
+        lora_list = submod._active_lora_list()
+        if (
+            not submod.merged
+            and len(lora_list) == 1
+            and submod.lora_A is not None
+            and submod.lora_B is not None
+        ):
+            # Mirror BaseLayerWithLoRA._add_lora_delta: single-adapter
+            # attributes are authoritative when updated directly.
+            lora_list = [
+                (
+                    submod.lora_A,
+                    submod.lora_B,
+                    submod.lora_path,
+                    submod.strength,
+                    submod.lora_rank,
+                    submod.lora_alpha,
+                    submod.lora_output_offset,
+                )
+            ]
+        active = []
+        for lora_a, lora_b, lora_path, strength, rank, alpha, offset in lora_list:
+            effective_offset = offset if submod.has_lora_output_offset else None
+            # When merged, only an unmerged output offset still adds to
+            # forward; the merged base weight change is captured in ``params``.
+            if submod.merged and effective_offset is None:
+                continue
+            active.append(
+                (
+                    lora_path,
+                    float(strength),
+                    rank,
+                    alpha,
+                    None if submod.merged else _tensor_value_signature(lora_a),
+                    None if submod.merged else _tensor_value_signature(lora_b),
+                    _tensor_value_signature(effective_offset),
+                )
+            )
+        if active:
+            lora_entries.append((name, tuple(active)))
+    return (params, tuple(lora_entries))
+
+
 class MiniMaxH3TimeEmbedder(nn.Module):
     def __init__(
         self,
@@ -852,7 +950,7 @@ def _minimax_h3_pad_only_tail(
     )
 
 
-def _minimax_h3_sequential_dense_attention(
+def _minimax_h3_sequential_attention(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -861,9 +959,15 @@ def _minimax_h3_sequential_dense_attention(
     cu_seqlens: torch.Tensor,
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
+    sparse_query_block_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """The exchange-attend-exchange the pipelined dense attention replaces."""
+    """The exchange-attend-exchange the pipelined attention replaces."""
     impl = attention._attention_impl
+    attention_kwargs = {}
+    if attention._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
+        attention_kwargs["first_segment_sparse_query_block_mask"] = (
+            sparse_query_block_mask
+        )
     # once per shape: leave no staging behind that later calls never use
     with uncached_a2a_staging():
         q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
@@ -874,6 +978,7 @@ def _minimax_h3_sequential_dense_attention(
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             cu_seqlens_host=cu_seqlens_host,
+            **attention_kwargs,
         )
         out = _usp_output_all_to_all(out[None], head_dim=2)[0]
     if _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen):
@@ -883,7 +988,7 @@ def _minimax_h3_sequential_dense_attention(
     return out
 
 
-def _minimax_h3_pipelined_dense_attention(
+def _minimax_h3_pipelined_attention(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -894,11 +999,12 @@ def _minimax_h3_pipelined_dense_attention(
     max_seqlen: int,
     sequential,
     fill=None,
+    sparse_query_block_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Dense attention with the Ulysses exchange pipelined over head groups.
+    """Attention with the Ulysses exchange pipelined over head groups.
 
     Returns None (caller keeps the sequential exchange) unless head-group
-    pipelining is enabled and a dense backend that runs a head group exactly
+    pipelining is enabled and a backend that runs a head group exactly
     as it runs those heads in the full call would serve it. ``sequential()``
     returns what the sequential exchange gives for this call; the first call
     of each shape checks the pipeline against it.
@@ -910,12 +1016,18 @@ def _minimax_h3_pipelined_dense_attention(
         or torch.compiler.is_compiling()
     ):
         return None
-    if attention._attention_backend_enum not in PIPELINED_ATTENTION_BACKENDS:
+    backend = attention._attention_backend_enum
+    if not supports_pipelined_attention(backend, attention._attention_impl, q.device):
         return None
     impl = attention._attention_impl
     skip_softmax = getattr(impl, "_request_skip_softmax_threshold", None)
     if skip_softmax is not None and skip_softmax()[0]:
         return None
+    attention_kwargs = {}
+    if backend is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
+        attention_kwargs["first_segment_sparse_query_block_mask"] = (
+            sparse_query_block_mask
+        )
     from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
         ulysses_pipelined_attention,
     )
@@ -925,6 +1037,7 @@ def _minimax_h3_pipelined_dense_attention(
         cu_seqlens=cu_seqlens,
         cu_seqlens_host=cu_seqlens_host,
         max_seqlen=max_seqlen,
+        **attention_kwargs,
     )
     return ulysses_pipelined_attention(
         q,
@@ -948,6 +1061,7 @@ def _minimax_h3_group_attend(
     cu_seqlens: torch.Tensor,
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
+    **attention_kwargs,
 ):
     """One head group's attention over the gathered packed sequence.
 
@@ -957,8 +1071,25 @@ def _minimax_h3_group_attend(
     """
     used = max_seqlen
     pad_only_tail = _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen)
+    missing_sparse_mask = (
+        "first_segment_sparse_query_block_mask" in attention_kwargs
+        and attention_kwargs["first_segment_sparse_query_block_mask"] is None
+    )
 
     def attend(q_group, k_group, v_group):
+        if (
+            missing_sparse_mask
+            and cu_seqlens_host is not None
+            and impl._sparse_ready(q_group, k_group)
+            and any(
+                stop - start >= impl.schedule.min_seq_len
+                for start, stop in itertools.pairwise(cu_seqlens_host)
+            )
+        ):
+            raise ValueError(
+                "MiniMax H3 requires subblock_sparse_query_block_mask "
+                "when SubBlock sparse attention is active"
+            )
         if not pad_only_tail:
             return impl.forward_varlen(
                 q_group,
@@ -967,6 +1098,7 @@ def _minimax_h3_group_attend(
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
                 cu_seqlens_host=cu_seqlens_host,
+                **attention_kwargs,
             )
         out = torch.empty_like(q_group)
         real = [t[:used].unsqueeze(0) for t in (q_group, k_group, v_group)]
@@ -1074,6 +1206,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
     cu_seqlens: torch.Tensor,
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
+    sparse_query_block_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """The pipelined attention with QK-norm + RoPE writing into the exchange.
 
@@ -1102,6 +1235,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
         cu_seqlens=cu_seqlens,
         cu_seqlens_host=cu_seqlens_host,
         max_seqlen=max_seqlen,
+        sparse_query_block_mask=sparse_query_block_mask,
     )
 
     def sequential():
@@ -1120,7 +1254,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
             rope_dim=cos_sin_cache.shape[-1],
             round_norm_before_rope=True,
         )
-        return _minimax_h3_sequential_dense_attention(
+        return _minimax_h3_sequential_attention(
             attention, q_normed, k_normed, v, **pipeline_kwargs
         )
 
@@ -1144,7 +1278,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
             round_norm_before_rope=True,
         )
 
-    return _minimax_h3_pipelined_dense_attention(
+    return _minimax_h3_pipelined_attention(
         attention, q, k, v, **pipeline_kwargs, sequential=sequential, fill=fill
     )
 
@@ -1232,15 +1366,21 @@ def _minimax_h3_attention_core_impl(
             cu_seqlens_host=cu_seqlens_host,
             max_seqlen=max_seqlen,
         )
-        out = _minimax_h3_pipelined_dense_attention(
+        out = _minimax_h3_pipelined_attention(
             attention,
             q,
             k,
             v,
             **pipeline_kwargs,
-            sequential=lambda: _minimax_h3_sequential_dense_attention(
-                attention, q, k, v, **pipeline_kwargs
+            sequential=lambda: _minimax_h3_sequential_attention(
+                attention,
+                q,
+                k,
+                v,
+                **pipeline_kwargs,
+                sparse_query_block_mask=subblock_sparse_query_block_mask,
             ),
+            sparse_query_block_mask=subblock_sparse_query_block_mask,
         )
         if out is None:
             out = _minimax_h3_collective_pipelined_attention(
@@ -1454,15 +1594,14 @@ class MiniMaxH3Attention(nn.Module):
         # Not apply_qk_norm_rope: Q/K are [tokens, heads, head_dim] and the norms
         # are torch nn.RMSNorm, so the fused kernel is called directly.
         self._use_fused_qknorm_rope = (
-            current_platform.is_cuda()
-            and can_use_fused_inplace_qknorm_rope(
-                arch.attention_head_dim,
-                rope_dim,
-                True,
-                _BF16_DTYPE,
-                cache_dtype=_BF16_DTYPE,
-                round_norm_before_rope=True,
-            )
+            current_platform.is_cuda() or current_platform.is_rocm()
+        ) and can_use_fused_inplace_qknorm_rope(
+            arch.attention_head_dim,
+            rope_dim,
+            True,
+            _BF16_DTYPE,
+            cache_dtype=_BF16_DTYPE,
+            round_norm_before_rope=True,
         )
         self.out_proj = RowParallelLinear(
             self.inner_dim,
@@ -1845,6 +1984,7 @@ class MiniMaxH3Attention(nn.Module):
                         cu_seqlens=cu_seqlens,
                         cu_seqlens_host=cu_seqlens_host,
                         max_seqlen=max_seqlen,
+                        sparse_query_block_mask=subblock_sparse_query_block_mask,
                     )
                     if out is not None:
                         return out.reshape(total, self.num_heads * self.head_dim)
@@ -2336,7 +2476,8 @@ class MiniMaxH3DiTBlock(nn.Module):
         """Whether the attention's gated residual (in place) and the fused
         norm2 modulation run as one kernel."""
         return (
-            not self.preserve_input_for_cache_dit
+            not current_platform.is_npu()
+            and not self.preserve_input_for_cache_dit
             and not _accepts_mxfp8_input(self.mlp.fc1)
             and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
             and self.norm2.weight is not None
@@ -2670,6 +2811,22 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         cache = self.adaln_cache
         if cache is None:
             return None
+        if cache.weight_files is not None:
+            # Runtime LoRAs or weight mutations advance the global conditioning
+            # epoch. Only drop both AdaLN tiers when time_embedder's effective
+            # weights or active LoRA state actually changed so alternating
+            # attention-only request LoRAs keep GPU and host tiers warm.
+            epoch = conditioning_weights_epoch()
+            last_epoch = self.__dict__.get("_adaln_conditioning_epoch")
+            if last_epoch is None or last_epoch != epoch:
+                sig = _time_embedder_signature(getattr(self, "time_embedder", None))
+                last_sig = self.__dict__.get("_adaln_time_embedder_sig")
+                if last_epoch is not None:
+                    local_changed = sig is None or last_sig is None or sig != last_sig
+                    if any_active_parallel_rank_flag(local_changed):
+                        cache.invalidate()
+                self.__dict__["_adaln_conditioning_epoch"] = epoch
+                self.__dict__["_adaln_time_embedder_sig"] = sig
         # Keying costs one D2H sync per plan; compute the keys once and share
         # them between build and resolve.
         keys = [_adaln_plan_key(timesteps) for timesteps in step_timesteps]
@@ -2690,16 +2847,10 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         if self._adaln_precomputed:
             _reject_adaln_lora(layer_names)
 
-    def validate_weight_update_source(self, *, weights_path: str | None) -> None:
-        """Reject a weight update the AdaLN cache cannot follow.
-
-        Runs before any weight is written: cached AdaLN outputs are derived
-        from adaln_proj, so an update this cache cannot follow would pair new
-        transformer weights with the previous checkpoint's conditioning.
-        """
-        cache = self.adaln_cache
-        if cache is None:
-            return
+    def _resolve_validated_adaln_weight_files(
+        self, cache: MiniMaxH3AdalnCache, *, weights_path: str | None
+    ) -> list[str]:
+        """Validate ``weights_path`` and return the selected rebuild shards."""
         if cache.weight_files is None:
             raise ValueError(
                 "MiniMax H3 was started with a prebuilt AdaLN sidecar "
@@ -2716,9 +2867,8 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 "adaln_proj tensors have no resident modules to land in); "
                 "use update_weights_from_disk instead"
             )
-        if not (
-            os.path.isdir(weights_path) and native_adaln_weight_files(weights_path)
-        ):
+        files = native_adaln_weight_files(weights_path)
+        if not files:
             # The rebuild streams native tensor names; a Diffusers-layout or
             # quantized export would defer a KeyError to the next request.
             raise ValueError(
@@ -2727,6 +2877,32 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 "safetensors there), and rebuilding from the original "
                 "checkpoint would serve stale conditioning"
             )
+        adaln_err = validate_native_adaln_weights(
+            files,
+            num_layers=cache.num_layers,
+            hidden_size=cache.hidden_size,
+            time_embed_dim=cache.time_embed_dim,
+        )
+        if adaln_err is not None:
+            raise ValueError(
+                "MiniMax H3 --minimax-h3-adaln-online cannot retarget its "
+                f"AdaLN rebuild at {weights_path!r} ({adaln_err}), and "
+                "rebuilding from the original checkpoint would serve stale "
+                "conditioning"
+            )
+        return files
+
+    def validate_weight_update_source(self, *, weights_path: str | None) -> None:
+        """Reject a weight update the AdaLN cache cannot follow.
+
+        Runs before any weight is written: cached AdaLN outputs are derived
+        from adaln_proj, so an update this cache cannot follow would pair new
+        transformer weights with the previous checkpoint's conditioning.
+        """
+        cache = self.adaln_cache
+        if cache is None:
+            return
+        self._resolve_validated_adaln_weight_files(cache, weights_path=weights_path)
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         """Drop cached AdaLN plans after a weight swap; retarget the rebuild.
@@ -2740,9 +2916,14 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         # validate_weight_update_source ran before the weights were written and
         # rejected every source this cannot follow; anything else is a broken
         # call order rather than a deployment the cache can degrade through.
-        self.validate_weight_update_source(weights_path=weights_path)
-        cache.weight_files = native_adaln_weight_files(weights_path)
+        cache.weight_files = self._resolve_validated_adaln_weight_files(
+            cache, weights_path=weights_path
+        )
         cache.invalidate()
+        self.__dict__["_adaln_conditioning_epoch"] = conditioning_weights_epoch()
+        self.__dict__["_adaln_time_embedder_sig"] = _time_embedder_signature(
+            getattr(self, "time_embedder", None)
+        )
 
     def _adaln_memo_params(
         self, adaln_input: torch.Tensor, timestep_bits: tuple[int, ...] | None
