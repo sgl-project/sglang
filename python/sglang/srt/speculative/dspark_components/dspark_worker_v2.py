@@ -307,6 +307,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                 random_seed=target_worker.random_seed,
                 load_group=load_group,
             )
+            # Quantized weights have been postprocessed and the draft graph
+            # has not yet been captured.
+            prepare_draft = getattr(
+                bundle.draft_model, "prepare_gfx1250_draft_projections", None
+            )
+            if prepare_draft is not None:
+                prepare_draft()
         self._draft_worker = bundle.draft_worker
         self.draft_model_runner = bundle.draft_model_runner
         self.draft_model = bundle.draft_model
