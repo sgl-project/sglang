@@ -106,6 +106,8 @@ TOPK = 64
 CACHED, NEW = 100_000, 6_000
 
 
+# Adapted from _indexer() in test_dsa_indexer_tp_split_env.py of
+# https://github.com/sgl-project/sglang/pull/54456
 def _indexer(min_rows):
     indexer = dsa_indexer.Indexer(
         hidden_size=256,
