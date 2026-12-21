@@ -104,12 +104,12 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.w
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, set_global_server_args
-from sglang.multimodal_gen.runtime.server_warmup import prepare_warmup_image_path
-from sglang.multimodal_gen.runtime.warmup_request_builder import (
+from sglang.multimodal_gen.runtime.warmup.request_builder import (
     SERVER_WARMUP_VIDEO_STEPS,
     build_warmup_reqs,
     lighten_warmup_req,
 )
+from sglang.multimodal_gen.runtime.warmup.server import prepare_warmup_image_path
 
 # Wan_Animate_2_14B_Config
 
@@ -1730,7 +1730,7 @@ def _server_args(input_save_path: str) -> SimpleNamespace:
 def _build_server_warmup_reqs(server_args: SimpleNamespace) -> list[Req]:
     warmup_image = prepare_warmup_image_path(server_args)
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=Wan_Animate_2_14B_SamplingParam(),
     ):
         return build_warmup_reqs(
@@ -1857,7 +1857,7 @@ def test_representative_media_warmup_matches_served_attention_grids(tmp_path):
         "enable_audio": False,
     }
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_pipeline_config_classes",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_pipeline_config_classes",
         return_value=(Wan_Animate_2_14B_Config, Wan_Animate_2_14B_SamplingParam),
     ):
         (req,) = build_warmup_reqs(
