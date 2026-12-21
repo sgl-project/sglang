@@ -5197,6 +5197,31 @@ class TestDeepEPv2Args(CustomTestCase):
                 moe_hook.deepep_v2_max_dispatch_tokens_per_rank(args), 2048
             )
 
+    def test_small_prefill_does_not_shrink_eager_decode_capacity(self):
+        # A 128-token prefill scatters 32 rows per rank. A later eager
+        # decode of 256 requests can still dispatch 64 rows per rank.
+        args = self._args(
+            chunked_prefill_size=128,
+            max_running_requests=256,
+            tp_size=4,
+            ep_size=4,
+            attn_dp_size=1,
+        )
+        args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
+        args.cuda_graph_config.decode.backend = Backend.DISABLED
+        with _without_deepep_v2_capacity_env():
+            validate_deepep_v2_dispatch_token_budget(args)
+            self.assertGreaterEqual(
+                moe_hook.deepep_v2_max_dispatch_tokens_per_rank(args), 64
+            )
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(32):
+            self.assertEqual(moe_hook.deepep_v2_max_dispatch_tokens_per_rank(args), 32)
+
+    def test_prefill_only_capacity_can_stay_below_the_decode_floor(self):
+        args = self._args(disaggregation_mode="prefill", chunked_prefill_size=64)
+        with _without_deepep_v2_capacity_env():
+            self.assertEqual(moe_hook.deepep_v2_max_dispatch_tokens_per_rank(args), 64)
+
     def test_unset_env_derives_decode_graph_dominating_budget(self):
         args = self._args(
             chunked_prefill_size=64,
