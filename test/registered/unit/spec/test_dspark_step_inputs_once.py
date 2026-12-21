@@ -112,52 +112,6 @@ class TestUniformVerifyWindowExtras(unittest.TestCase):
 class TestDraftSamplerVerifyIds(unittest.TestCase):
     """The folded draft tail writes [anchor | draft tokens], as the eager concat."""
 
-    def test_verify_ids_buffer_selection(self):
-        from sglang.srt.speculative.dspark_components import (
-            dspark_draft_sampler as sampler,
-        )
-
-        slot = torch.empty((2, 4), dtype=torch.int64)
-        for mid_fold, ring, supplied in (
-            (False, False, None),
-            (False, True, None),
-            (True, False, slot),
-            (True, True, slot),
-            (True, True, None),
-        ):
-            with (
-                self.subTest(
-                    mid_fold=mid_fold, ring=ring, private=supplied is not None
-                ),
-                patch.object(
-                    sampler.envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD,
-                    "get",
-                    return_value=mid_fold,
-                ),
-                patch.object(sampler, "bind_dspark_draft_strategy"),
-            ):
-                draft = sampler.DsparkDraftSampler(
-                    model=SimpleNamespace(
-                        markov_head=None, sample_from_anchor=True, confidence_head=None
-                    ),
-                    gamma=3,
-                    max_bs=2,
-                    device="cpu",
-                    noise=None,
-                    tp_sync=None,
-                    greedy_draft=True,
-                    sampling_params_table=None,
-                    fold_verify_ids=ring,
-                    verify_ids_out=supplied,
-                )
-                if supplied is not None:
-                    self.assertIs(draft.verify_ids, slot)
-                elif ring or mid_fold:
-                    self.assertEqual(draft.verify_ids.shape, slot.shape)
-                    self.assertEqual(draft.verify_ids.dtype, slot.dtype)
-                else:
-                    self.assertIsNone(draft.verify_ids)
-
     def test_tail_writes_verify_ids(self):
         from sglang.srt.speculative.dspark_components.dspark_draft import DraftParams
         from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (

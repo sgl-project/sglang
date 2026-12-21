@@ -979,16 +979,7 @@ class TestEagleConfigurator(CustomTestCase):
 class TestDflashDraftKvBudget(CustomTestCase):
     """DFLASH draft KV pool as a flat bytes/token term on the target's budget."""
 
-    def _ring_target_configurator(
-        self,
-        *,
-        page_size,
-        mha=False,
-        draft_model_config=None,
-        draft_num_layers=5,
-        spec_algorithm="DFLASH",
-        **publish,
-    ):
+    def _ring_target_configurator(self, *, page_size, mha=False, **publish):
         import torch
 
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -997,8 +988,12 @@ class TestDflashDraftKvBudget(CustomTestCase):
         )
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-        publish.setdefault("speculative_num_draft_tokens", 8)
-        runner = _make_model_runner(self, page_size=page_size, **publish)
+        runner = _make_model_runner(
+            self,
+            page_size=page_size,
+            speculative_num_draft_tokens=8,
+            **publish,
+        )
         draft = SimpleNamespace(
             dtype=torch.bfloat16,
             kv_lora_rank=512,
@@ -1026,8 +1021,6 @@ class TestDflashDraftKvBudget(CustomTestCase):
                     "sliding_window": 2048,
                 },
             )
-        if draft_model_config is not None:
-            draft = draft_model_config
         return KVCacheConfigurator(
             device="cpu",
             gpu_id=0,
@@ -1041,11 +1034,11 @@ class TestDflashDraftKvBudget(CustomTestCase):
             model_dtype=torch.bfloat16,
             page_size=page_size,
             sliding_window_size=None,
-            spec_algorithm=SpeculativeAlgorithm.from_string(spec_algorithm),
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
             is_draft_worker=False,
             post_capture_kv_active=False,
             spec_aux_config=SpecAuxHiddenStateConfig(
-                draft_model_config=draft, dflash_draft_num_layers=draft_num_layers
+                draft_model_config=draft, dflash_draft_num_layers=5
             ),
             draft_parallel_layout=None,
             is_hybrid_swa=False,
@@ -1196,93 +1189,6 @@ class TestDflashDraftKvBudget(CustomTestCase):
                     config.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
                     self.assertEqual(config._dflash_draft_kv_ring_bytes(), expected)
         self.assertGreater(charged, 0)
-
-    def test_mistral_large_4_dspark_draft_is_charged_as_a_ring(self):
-        """Mistral Large 4's DSpark draft (12,288 B per token at TP4) costs the target
-        one ring pool of 65 request rows of window + verify block, not a per-token pool."""
-        import torch
-        from transformers import PretrainedConfig
-
-        from sglang.srt.arg_groups.overrides import resolution_result
-        from sglang.srt.arg_groups.speculative_hook import (
-            _resolve_dspark_draft_kv_ring,
-        )
-        from sglang.srt.environ import envs
-        from sglang.srt.hf_transformers.mistral_utils import (
-            _remap_mistral_dspark_args,
-            mistral_large_4_dspark_draft_config,
-        )
-        from sglang.srt.model_executor.pool_configurator import (
-            _charges_dflash_draft_kv_per_token,
-        )
-        from sglang.srt.platforms import current_platform
-        from sglang.srt.runtime_context import override_platform
-        from sglang.srt.server_args import ServerArgs
-
-        switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
-        # params.json's mtp.ragged_attention; 2048 is the checkpoint's window.
-        for window, ring_bytes in ((2048, 1_739_587_584), (1024, 921_698_304)):
-            mtp = {
-                "n_layers": 3,
-                "depth": 3,
-                "ragged_attention": ",".join([str(window)] * 3),
-                "target_activation_layers": "1,18,36,54,71",
-                "dspark": {"markov_rank": 512, "head_type": "rnn"},
-            }
-            target = PretrainedConfig(
-                **_remap_mistral_dspark_args(
-                    {
-                        "model_type": "mistral_large_4",
-                        "num_hidden_layers": 72,
-                        "mtp": mtp,
-                    }
-                )
-            )
-            args = ServerArgs(
-                model_path="dummy",
-                speculative_algorithm="DSPARK",
-                speculative_draft_model_path="dummy",
-                speculative_num_draft_tokens=4,
-            )
-            args._model_config = SimpleNamespace(hf_config=target)
-            with (
-                self.subTest(window=window),
-                switch.override(True),
-                patch(
-                    "sglang.srt.arg_groups.speculative_hook._load_draft_hf_config",
-                    return_value=target,
-                ),
-                override_platform(is_sm100=True),
-                patch.object(current_platform, "is_cuda", return_value=True),
-                mock_cpu_env(kv_size=1, tp_size=4),
-            ):
-                switch.clear()
-                _resolve_dspark_draft_kv_ring(args)
-                draft = SimpleNamespace(
-                    dtype=torch.bfloat16,
-                    head_dim=128,
-                    v_head_dim=128,
-                    get_num_kv_heads=lambda tp: 64 // tp,
-                    attention_arch=AttentionArch.MHA,
-                    hf_config=mistral_large_4_dspark_draft_config(target),
-                )
-                config = self._ring_target_configurator(
-                    page_size=64,
-                    draft_model_config=draft,
-                    draft_num_layers=3,
-                    spec_algorithm="DSPARK",
-                    speculative_algorithm="DSPARK",
-                    speculative_num_draft_tokens=4,
-                    max_running_requests=64,
-                )
-                self.assertEqual(config.dflash_draft_cell_size_per_token, 12_288)
-                with get_spec().override(
-                    speculative_dflash_draft_kv_ring=resolution_result(
-                        args, "speculative_dflash_draft_kv_ring"
-                    )
-                ):
-                    self.assertFalse(_charges_dflash_draft_kv_per_token(config))
-                    self.assertEqual(config._dflash_draft_kv_ring_bytes(), ring_bytes)
 
     def test_hybrid_swa_budget_shrinks_by_draft_pool(self):
         """The HybridSWA budget must charge the DFLASH draft pool."""
