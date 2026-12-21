@@ -570,6 +570,11 @@ class MambaAttnBackendBase(AttentionBackend):
                     (req_slots,), dtype=torch.int64, device=self.device
                 )
                 m.mamba_track_mask_indices = torch.arange(req_slots, device=self.device)
+                # Set eagerly: graphs share this metadata, so a value that
+                # track_conv_states_extend caches lazily is computed only in the
+                # first captured graph. With arange mask indices it equals
+                # mamba_track_indices, which every replay refills.
+                m.conv_states_mask_indices = m.mamba_track_indices
                 m.track_conv_indices = torch.zeros(
                     (req_slots, self.conv_states_shape[-1]),
                     dtype=torch.int64,
