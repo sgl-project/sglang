@@ -331,12 +331,14 @@ class TestVmmExportAndImport(CustomTestCase):
         self.assertIsNone(model_ref())
         self.assertIsNone(daemon.model)
         entries = daemon.state_entries
-        reservation = backend._reservation
+        storage = backend.storage
+        reservation = storage._reservation
 
         self.assertEqual(list(entries), names)
-        self.assertGreater(len(backend._alloc_sizes), 3)
+        self.assertGreater(backend.num_allocations, 3)
         self.assertEqual(
-            reservation.mapped, list(zip(backend._alloc_offsets, backend._alloc_sizes))
+            reservation.mapped,
+            list(zip(storage._alloc_offsets, storage.allocation_sizes)),
         )
         self.assertEqual(backend.exported_bytes, reservation.size)
 
@@ -345,7 +347,7 @@ class TestVmmExportAndImport(CustomTestCase):
         # freed once its allocation is filled, not at the end.
         before_packing, *freed_at_each_allocation = freed_at_each_empty_cache
         self.assertEqual(before_packing, set())
-        self.assertEqual(len(freed_at_each_allocation), len(backend._alloc_sizes))
+        self.assertEqual(len(freed_at_each_allocation), backend.num_allocations)
         for alloc_index, freed in enumerate(freed_at_each_allocation):
             packed_so_far = {
                 name
@@ -356,7 +358,7 @@ class TestVmmExportAndImport(CustomTestCase):
 
         # fetch_state: layout first, then one fd per allocation.
         before = _open_fd_count()
-        exported = _memfds([b"alloc-%d" % i for i in range(len(backend._alloc_sizes))])
+        exported = _memfds([b"alloc-%d" % i for i in range(backend.num_allocations)])
         exported_inodes = [os.fstat(fd).st_ino for fd in exported]
         received_inodes = []
         client = VmmFdTransportBackend()
@@ -364,18 +366,20 @@ class TestVmmExportAndImport(CustomTestCase):
         def fake_map(fds, sizes):
             # Stand-in for import + cuMemMap: map the same host memory.
             received_inodes.extend(os.fstat(fd).st_ino for fd in fds)
-            client._reservation = SimpleNamespace(
+            client.storage._reservation = SimpleNamespace(
                 base=reservation.base, close=lambda: None
             )
-            client._device = CPU
-            client._alloc_sizes = list(sizes)
-            client._alloc_offsets = transport._prefix_offsets(sizes)
+            client.storage._device = CPU
+            client.storage._alloc_sizes = list(sizes)
+            client.storage._alloc_offsets = transport._prefix_offsets(sizes)
 
         a, b = socket.socketpair()
         try:
             with (
-                mock.patch.object(backend, "_export_fds", return_value=exported),
-                mock.patch.object(client, "_map_imported", side_effect=fake_map),
+                mock.patch.object(storage._driver, "export_fd", side_effect=exported),
+                mock.patch.object(
+                    client.storage, "_map_imported", side_effect=fake_map
+                ),
                 mock.patch.object(
                     transport, "tensor_from_pointer", _cpu_tensor_from_pointer
                 ),
@@ -385,7 +389,7 @@ class TestVmmExportAndImport(CustomTestCase):
                 )
                 response = recv_msg(b)
                 self.assertEqual(response["transport_backend"], VMM_FD_BACKEND)
-                self.assertEqual(response["allocation_sizes"], backend._alloc_sizes)
+                self.assertEqual(response["allocation_sizes"], storage.allocation_sizes)
                 response = client.recv_fetch_state_response(b, response)
                 imported = {
                     name: client.import_tensor(entry)
@@ -532,8 +536,8 @@ class TestVmmExportAndImport(CustomTestCase):
             daemon._export_state()
         entry = daemon.state_entries["weight"]
         pointer = (
-            backend._reservation.base
-            + backend._alloc_offsets[entry["alloc_index"]]
+            backend.storage._reservation.base
+            + backend.storage._alloc_offsets[entry["alloc_index"]]
             + entry["offset"]
         )
         exported = view_from_entry(
@@ -716,14 +720,35 @@ class TestFdPassing(CustomTestCase):
             a.close()
             b.close()
 
+    def test_partial_fd_export_closes_fds_before_reporting_success(self):
+        backend = VmmFdTransportBackend()
+        backend.storage._handles = [1, 2]
+        backend.storage._alloc_sizes = [GRANULARITY, GRANULARITY]
+        before = _open_fd_count()
+        with (
+            mock.patch.object(
+                backend.storage._driver,
+                "export_fd",
+                side_effect=[*_memfds([b"a"]), RuntimeError("export failed")],
+            ),
+            mock.patch.object(transport, "send_msg") as header,
+            self.assertRaisesRegex(RuntimeError, "export failed"),
+        ):
+            backend.send_fetch_state_response(mock.Mock(), config={}, entries={}, pid=1)
+        header.assert_not_called()
+        self.assertEqual(_open_fd_count(), before)
+
     def test_daemon_closes_exported_fds_when_sending_fails(self):
         before = _open_fd_count()
         backend = VmmFdTransportBackend()
-        backend._alloc_sizes = [GRANULARITY, GRANULARITY]
+        backend.storage._handles = [1, 2]
+        backend.storage._alloc_sizes = [GRANULARITY, GRANULARITY]
         a, b = socket.socketpair()
         b.close()
         exported = _memfds([b"a", b"b"])
-        with mock.patch.object(backend, "_export_fds", return_value=exported):
+        with mock.patch.object(
+            backend.storage._driver, "export_fd", side_effect=exported
+        ):
             with self.assertRaises(OSError):
                 backend.send_fetch_state_response(a, config={}, entries={}, pid=1)
         a.close()
@@ -732,10 +757,11 @@ class TestFdPassing(CustomTestCase):
     def _send_layout(self, entries, sizes, fd_contents):
         """Daemon side of fetch_state; returns (daemon socket, engine socket)."""
         backend = VmmFdTransportBackend()
-        backend._alloc_sizes = sizes
+        backend.storage._handles = list(range(len(fd_contents)))
+        backend.storage._alloc_sizes = sizes
         a, b = socket.socketpair()
         with mock.patch.object(
-            backend, "_export_fds", return_value=_memfds(fd_contents)
+            backend.storage._driver, "export_fd", side_effect=_memfds(fd_contents)
         ):
             backend.send_fetch_state_response(a, config={}, entries=entries, pid=1)
         return a, b
@@ -757,7 +783,7 @@ class TestFdPassing(CustomTestCase):
         a, b = self._send_layout(bad, [GRANULARITY], [b"a"])
         client = VmmFdTransportBackend()
         try:
-            with mock.patch.object(client, "_map_imported") as map_imported:
+            with mock.patch.object(client.storage, "_map_imported") as map_imported:
                 with self.assertRaisesRegex(ValueError, "does not fit"):
                     client.recv_fetch_state_response(b, recv_msg(b))
             map_imported.assert_not_called()
@@ -772,7 +798,7 @@ class TestFdPassing(CustomTestCase):
         client = VmmFdTransportBackend()
         try:
             with mock.patch.object(
-                client, "_map_imported", side_effect=RuntimeError("map failed")
+                client.storage, "_map_imported", side_effect=RuntimeError("map failed")
             ):
                 with self.assertRaisesRegex(RuntimeError, "map failed"):
                     client.recv_fetch_state_response(b, recv_msg(b))
@@ -854,12 +880,13 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
         """Stand-in for import + cuMemMap: note the handles the fds name, then
         map the daemon's host memory."""
         self.mapped.append([os.pread(fd, 64, 0).decode() for fd in fds])
-        client._reservation = SimpleNamespace(
-            base=self.daemon.transport_backend._reservation.base, close=lambda: None
+        client.storage._reservation = SimpleNamespace(
+            base=self.daemon.transport_backend.storage._reservation.base,
+            close=lambda: None,
         )
-        client._device = CPU
-        client._alloc_sizes = list(sizes)
-        client._alloc_offsets = transport._prefix_offsets(sizes)
+        client.storage._device = CPU
+        client.storage._alloc_sizes = list(sizes)
+        client.storage._alloc_offsets = transport._prefix_offsets(sizes)
 
     def _attach(self, break_off=None):
         """One fetch_state on a fresh connection, which the client gives up at
@@ -868,7 +895,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
         daemon_sock, client_sock = socket.socketpair()
         for sock in (daemon_sock, client_sock):
             sock.settimeout(10)
-        half = len(self.daemon.transport_backend._handles) // 2
+        half = self.daemon.transport_backend.num_allocations // 2
         client_gone = threading.Event()
         send_fd = transport._send_fd
 
@@ -908,7 +935,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                 if break_off == "mapping_fails":
                     with (
                         mock.patch.object(
-                            client,
+                            client.storage,
                             "_map_imported",
                             side_effect=RuntimeError("map failed"),
                         ),
@@ -917,7 +944,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                         client.recv_fetch_state_response(client_sock, response)
                     return None, errors
                 with mock.patch.object(
-                    client,
+                    client.storage,
                     "_map_imported",
                     side_effect=lambda fds, sizes: self._map(client, fds, sizes),
                 ):
@@ -938,8 +965,8 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                 self.assertFalse(thread.is_alive())
 
     def test_a_failed_attachment_is_followed_by_a_healthy_one(self):
-        backend = self.daemon.transport_backend
-        handles = list(backend._handles)
+        storage = self.daemon.transport_backend.storage
+        handles = list(storage._handles)
         self.assertGreater(len(handles), 1)
         before = _open_fd_count()
         for break_off in self.BREAK_OFF_POINTS:
@@ -958,7 +985,7 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                 self.assertEqual(errors, [])
                 self.assertEqual(_open_fd_count(), before)
                 # Fresh fds for the same retained handles, in order.
-                self.assertEqual(backend._handles, handles)
+                self.assertEqual(storage._handles, handles)
                 self.assertEqual(self.mapped, [handles])
                 self.assertEqual(set(imported), set(self.expected))
                 for name, tensor in self.expected.items():
@@ -1035,13 +1062,25 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
 
 
 class TestVmmWeightStorage(CustomTestCase):
+    def test_daemon_backend_owns_the_probed_storage(self):
+        with mock.patch.object(transport.VmmWeightStorage, "for_export") as probe:
+            backend = transport.create_daemon_transport_backend(VMM_FD_BACKEND, 3)
+        probe.assert_called_once_with(3)
+        self.assertIsInstance(backend, transport.WeightCacheTransportBackend)
+        self.assertNotIsInstance(backend, transport.VmmWeightStorage)
+        self.assertIs(backend.storage, probe.return_value)
+        backend.close()
+        probe.return_value.close.assert_called_once_with()
+
     def test_snapshot_reader_alone_requests_read_only_access(self):
         with mock.patch.object(cuda_vmm_utils, "VmmReservation") as reserve:
             storage = transport.VmmWeightStorage()
             for importing in (False, True):
                 storage._driver.reserve(512, None, 0, 512, importing=importing)
                 self.assertIs(reserve.call_args.kwargs["read_only"], importing)
-            VmmFdTransportBackend()._driver.reserve(512, None, 0, 512, importing=True)
+            VmmFdTransportBackend().storage._driver.reserve(
+                512, None, 0, 512, importing=True
+            )
             self.assertFalse(reserve.call_args.kwargs["read_only"])
 
 
