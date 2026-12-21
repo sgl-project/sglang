@@ -713,22 +713,25 @@ def test_aiter_ep_reduce_keeps_the_fake_quantized_paths_dtypes(monkeypatch, toke
 @_needs_gfx950
 def test_aiter_layout_is_off_under_deterministic_inference():
     """AITER's stage 2 accumulates atomically, so deterministic inference keeps the experts off its path, decided
-    before batch-invariant mode is on; the same layer takes it otherwise, but only in the measured layout (at most
-    64 local experts)."""
+    before batch-invariant mode is on; the same layer takes it otherwise, but only in the measured layout (EP8, at
+    most 64 local experts) and not with SGLANG_OPT_USE_INKLING2_AITER_MOE=0."""
     pytest.importorskip("aiter")
     from sglang.srt.environ import envs
     from sglang.srt.models.inkling_common.inkling2_moe_aiter import applies
     from sglang.srt.runtime_context import get_context
 
-    def decide(deterministic, num_local=48):
+    def decide(deterministic, ep_size=8, num_local=48, enabled=True):
         override = get_context().override_server_args(
             enable_deterministic_inference=deterministic
         )
         override.install()
         try:
-            with envs.SGLANG_USE_AITER.override(True):
+            with (
+                envs.SGLANG_USE_AITER.override(True),
+                envs.SGLANG_OPT_USE_INKLING2_AITER_MOE.override(enabled),
+            ):
                 return applies(
-                    fmt="nvfp4", hidden=HIDDEN, intermediate=INTER, moe_tp_size=1,
+                    fmt="nvfp4", hidden=HIDDEN, intermediate=INTER, moe_tp_size=1, ep_size=ep_size,
                     num_local=num_local,
                 )  # fmt: skip
         finally:
@@ -736,9 +739,13 @@ def test_aiter_layout_is_off_under_deterministic_inference():
 
     assert decide(False)
     assert not decide(True)
-    # only the measured layout: Inkling-2-Small at EP8 (48 local experts); EP4 / EP2 (96 / 192) keep the existing path
+    assert not decide(False, enabled=False)
+    # only the measured layout: Inkling-2-Small at EP8 (48 local experts); EP16 (24), EP4 / EP2 (96 / 192) keep the
+    # existing path, as does EP8 with more local experts than the fused front covers
     assert decide(False, num_local=64)
     assert not decide(False, num_local=96)
+    for ep_size in (2, 4, 16):
+        assert not decide(False, ep_size=ep_size, num_local=384 // ep_size)
 
 
 @_needs_gfx950
