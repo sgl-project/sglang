@@ -23,6 +23,9 @@ if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 1
         allow_module_level=True,
     )
 
+from sglang.kernels.ops.attention.fla.chunk import (  # noqa: E402
+    chunk_gated_delta_rule,
+)
 from sglang.kernels.ops.attention.fla.fused_recurrent import (  # noqa: E402
     fused_recurrent_gated_delta_rule,
 )
@@ -281,6 +284,88 @@ def test_gdn_chunk_cutedsl_pool_mode_matches_dense(state_dtype: torch.dtype):
     untouched = torch.ones(num_slots, dtype=torch.bool, device="cuda")
     untouched[slots.long()] = False
     assert torch.equal(pool[untouched], pool_before[untouched])
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_chunk_cutedsl_intermediate_states_match_fla(state_dtype: torch.dtype):
+    """Per-chunk entering states h match Triton FLA for extra_buffer radix tracking."""
+    torch.manual_seed(17)
+    seq_lens = torch.tensor([100, 150, 75], dtype=torch.int32)
+    num_seqs = len(seq_lens)
+    cu_seqlens = torch.zeros(num_seqs + 1, device="cuda", dtype=torch.int32)
+    cu_seqlens[1:] = seq_lens.to(device="cuda").cumsum(0)
+    total_tokens = int(cu_seqlens[-1].item())
+
+    num_k_heads = 4
+    num_v_heads = 8
+    head_k_dim = 128
+    head_v_dim = 128
+    dtype = torch.bfloat16
+
+    q = F.normalize(
+        torch.randn(1, total_tokens, num_k_heads, head_k_dim, device="cuda").float(),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    k = F.normalize(
+        torch.randn(1, total_tokens, num_k_heads, head_k_dim, device="cuda").float(),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    v = torch.randn(
+        1, total_tokens, num_v_heads, head_v_dim, device="cuda", dtype=dtype
+    )
+    g = (
+        -torch.rand(1, total_tokens, num_v_heads, device="cuda", dtype=torch.float32)
+        * 0.1
+    )
+    beta = torch.sigmoid(
+        torch.randn(1, total_tokens, num_v_heads, device="cuda", dtype=torch.float32)
+    )
+    pool = (
+        torch.randn(
+            16, num_v_heads, head_v_dim, head_k_dim, device="cuda", dtype=state_dtype
+        )
+        * 0.05
+    )
+    slots = torch.tensor([3, 7, 11], device="cuda", dtype=torch.int32)
+
+    chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, total_tokens)
+    total_chunks = int(chunk_offsets[-1].item())
+
+    _, _, ref_h = chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=pool.clone(),
+        initial_state_indices=slots,
+        cu_seqlens=cu_seqlens.to(torch.int64),
+        head_first=False,
+        use_qk_l2norm_in_kernel=False,
+    )
+    _, _, actual_h = chunk_gated_delta_rule_cutedsl(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=pool.clone(),
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        initial_state_indices=slots,
+        return_intermediate_states=True,
+    )
+    torch.cuda.synchronize()
+
+    assert actual_h.shape[0] == 1
+    assert actual_h.shape[1] >= total_chunks
+    assert actual_h.shape[2:] == (num_v_heads, head_v_dim, head_k_dim)
+    h_err = (actual_h[:, :total_chunks].float() - ref_h[:, :total_chunks].float()).abs()
+    assert h_err.mean().item() < 1e-3, f"h mean err too large: {h_err.mean().item()}"
+    assert h_err.max().item() < 2e-2, f"h max err too large: {h_err.max().item()}"
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])

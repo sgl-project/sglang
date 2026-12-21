@@ -52,10 +52,11 @@ fn history(model: &str, representation: &str) -> (Result<(String, usize), Templa
         expected.push_str("]~b]ai\n");
     }
     let rendered = formatter
-        .render_request_with_images(request, &HashMap::new())
-        .map(|(prompt, prefix, images)| {
-            assert!(prefix.is_empty());
-            (prompt.as_str().to_owned(), images.len())
+        .render_request_with_media(request, &HashMap::new())
+        .map(|rendered| {
+            assert!(rendered.prefix.is_empty());
+            assert_eq!(rendered.placeholders.image, Some(IMAGE));
+            (rendered.prompt.as_str().to_owned(), rendered.media.len())
         });
     (rendered, expected)
 }
@@ -96,7 +97,7 @@ fn skipped_system() -> Value {
 fn falls_back(request: Value, defaults: HashMap<String, Value>) -> bool {
     let (formatter, _) = setup("minimax-m3");
     matches!(
-        formatter.render_request_with_images(request, &defaults),
+        formatter.render_request_with_media(request, &defaults),
         Err(TemplateError::NeedsRenderFallback { .. })
     )
 }
