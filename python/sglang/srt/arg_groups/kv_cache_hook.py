@@ -19,8 +19,8 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv_cache_dtype import (
-    KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW,
     _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE,
+    KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW,
     QUANT_MODE_MXFP4,
     QUANT_MODE_MXFP8,
     QUANT_MODE_TOKEN_FP8,

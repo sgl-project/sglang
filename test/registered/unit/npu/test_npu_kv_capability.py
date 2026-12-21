@@ -954,11 +954,9 @@ class _MockedNpuOpsTestCase(CustomTestCase):
             )
         )
         self.enterContext(patch.object(torch.ops, "npu", self.torch_npu, create=True))
-        self.torch_npu.npu_dynamic_mx_quant.side_effect = (
-            lambda x, dst_type, axis: (
-                torch.zeros(x.shape, dtype=dst_type),
-                torch.ones(x.shape[0] * 4, dtype=torch.uint8),
-            )
+        self.torch_npu.npu_dynamic_mx_quant.side_effect = lambda x, dst_type, axis: (
+            torch.zeros(x.shape, dtype=dst_type),
+            torch.ones(x.shape[0] * 4, dtype=torch.uint8),
         )
         self.pool = _build_pool(INT8, arch35=False)
         self.out_cache_loc = torch.tensor([5, 6])
