@@ -30,8 +30,10 @@ on:
         value: ${{ jobs.detect.outputs.multimodal_gen_gpu }}
       multimodal_gen_server:
         value: ${{ jobs.detect.outputs.multimodal_gen_server }}
-      diffusion_metrics_only:
-        value: ${{ jobs.detect.outputs.diffusion_metrics_only }}
+      diffusion_srt_only:
+        value: ${{ jobs.detect.outputs.diffusion_srt_only }}
+      diffusion_srt_smoke:
+        value: ${{ jobs.detect.outputs.diffusion_srt_smoke }}
       diffusion_sm103:
         value: ${{ jobs.detect.outputs.diffusion_sm103 }}
       processor:
@@ -56,9 +58,10 @@ jobs:
       jit_kernel: ${{ steps.filter.outputs.jit_kernel || steps.run-mode.outputs.run_all_tests }}
       multimodal_gen: ${{ steps.filter.outputs.multimodal_gen || steps.run-mode.outputs.run_all_tests }}
       multimodal_gen_gpu: ${{ steps.filter.outputs.multimodal_gen_gpu || steps.run-mode.outputs.run_all_tests }}
-      diffusion_metrics_only: ${{ steps.scope.outputs.diffusion_metrics_only }}
+      diffusion_srt_only: ${{ steps.scope.outputs.diffusion_srt_only }}
+      diffusion_srt_smoke: ${{ steps.scope.outputs.diffusion_srt_smoke }}
       multimodal_gen_server: >-
-        ${{ steps.scope.outputs.diffusion_metrics_only != 'true' &&
+        ${{ steps.scope.outputs.diffusion_srt_only != 'true' &&
             (steps.scope.outputs.diffusion_kernel_only != 'true' || steps.filter.outputs.diffusion_kernel_source == 'true') &&
             steps.filter.outputs.multimodal_gen_server || steps.run-mode.outputs.run_all_tests }}
       diffusion_sm103: ${{ steps.filter.outputs.diffusion_sm103 || steps.run-mode.outputs.run_all_tests }}
@@ -174,10 +177,7 @@ jobs:
               - "rust/!(sglang-processor)/**/*"
               - "proto/**"
             vlm:
-              - ".github/workflows/pr-test.yml"
-              - ".github/workflows/_pr-test-stage.yml"
               - "scripts/ci/rerun_groups.py"
-              - "scripts/ci/rerun_test_groups.json"
               - "python/sglang/srt/multimodal/**/!(*.md)"
               - *shared_media
               - "test/registered/{vlm,unit/multimodal,e2e/multimodal}/**/!(*.md)"
@@ -201,8 +201,40 @@ jobs:
               - "tools/sglang-simulator/**/!(*.md)"
             # LLaDA's text encoder uses SRT Req and ScheduleBatch. Other observability
             # changes (e.g. tracing and HTTP metrics) still need the server suites.
-            diffusion_metrics:
+            diffusion_metrics: &diffusion_metrics
               - "python/sglang/srt/observability/{metrics_collector,req_time_stats,utils}.py"
+            # Targeted 1-GPU H100 server smoke buckets for SRT/shared-media edits that
+            # leave multimodal_gen untouched. Each bucket maps to one smoke case in
+            # _diffusion-pr-test-stage.yml; unmapped files fail closed to the server matrix.
+            diffusion_smoke_qwen_edit: &diffusion_smoke_qwen_edit
+              - "python/sglang/media_input/**/!(*.md)"
+              - "python/sglang/kernels/ops/mm/**/!(*.md)"
+              - "python/sglang/srt/multimodal/{__init__,media_budget,media_io,serving_preprocessing}.py"
+              - "python/sglang/srt/utils/{nvjpeg_decoder,video_decoder}.py"
+              - "python/sglang/srt/models/{qwen2,qwen2_5_vl,utils}.py"
+              - "python/sglang/srt/layers/attention/{measured_choice,vision,vision_auto,vision_utils}.py"
+            diffusion_smoke_lingbot: &diffusion_smoke_lingbot
+              - "python/sglang/srt/models/{qwen3,qwen3_vl,utils}.py"
+              - "python/sglang/srt/multimodal/qwen_vl_media_processing.py"
+            diffusion_smoke_clip: &diffusion_smoke_clip
+              - "python/sglang/srt/models/clip.py"
+            diffusion_smoke_siglip: &diffusion_smoke_siglip
+              - "python/sglang/srt/models/siglip.py"
+            diffusion_smoke_wan_animate: &diffusion_smoke_wan_animate
+              - "python/sglang/srt/models/clip.py"
+              - "python/sglang/srt/multimodal/audio_from_video.py"
+              - "python/sglang/srt/layers/attention/merge_state.py"
+            # HunyuanImage3 has no CI server case; diffusion-unit-1-gpu-h100 covers it.
+            diffusion_smoke_unit_only: &diffusion_smoke_unit_only
+              - "python/sglang/srt/models/{hunyuan,siglip2}.py"
+            diffusion_srt_scoped:
+              - *diffusion_metrics
+              - *diffusion_smoke_qwen_edit
+              - *diffusion_smoke_lingbot
+              - *diffusion_smoke_clip
+              - *diffusion_smoke_siglip
+              - *diffusion_smoke_wan_animate
+              - *diffusion_smoke_unit_only
             multimodal_gen_gpu: &multimodal_gen_gpu
               - ".github/actions/**"
               - ".github/workflows/pr-test.yml"
@@ -220,6 +252,9 @@ jobs:
               - "python/sglang/srt/observability/**"
               - *shared_media
               - *diffusion_srt_models
+              - "python/sglang/srt/layers/{activation,aux_hidden_states,layernorm,linear,radix_attention,vocab_parallel_embedding}.py"
+              - "python/sglang/srt/layers/{layer_boundary,rotary_embedding}/**"
+              - "python/sglang/srt/model_executor/prefill_only.py"
               - *diffusion_kernel_paths
               - "test/registered/e2e/diffusion/**"
               - *cli_source
@@ -250,6 +285,9 @@ jobs:
               - "python/sglang/srt/observability/**"
               - *shared_media
               - *diffusion_srt_models
+              - "python/sglang/srt/layers/{activation,aux_hidden_states,layernorm,linear,radix_attention,vocab_parallel_embedding}.py"
+              - "python/sglang/srt/layers/{layer_boundary,rotary_embedding}/**"
+              - "python/sglang/srt/model_executor/prefill_only.py"
               - *diffusion_kernel_paths
               - "test/registered/e2e/diffusion/**"
               - *cli_source
@@ -261,8 +299,12 @@ jobs:
               - "python/sglang/{__init__.py,utils.py}"
               - "python/sglang/multimodal_gen/{__init__.py,envs.py}"
               - "python/sglang/multimodal_gen/{runtime,configs}/**/!(*.md|*.ipynb)"
-              - "python/sglang/kernels/**/!(*.md)"
-              - "python/sglang/srt/**/!(*.md)"
+              - "python/sglang/kernels/{,ops/}!(*.md)"
+              - "python/sglang/kernels/!(ops)/**/!(*.md)"
+              - "python/sglang/kernels/ops/!(mm)/**/!(*.md)"
+              # Only the srt paths the SM103 diffusion tests reach (sdpa.py & qwen_image.py).
+              - "python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/**"
+              - "python/sglang/srt/layers/attention/vision_utils.py"
               - "python/sglang/{utils,distributed,test}/**/!(*.md)"
               - "test/registered/kernels/ops/diffusion/**"
             jit_kernel:
@@ -285,10 +327,16 @@ jobs:
           ((steps.filter.outputs.diffusion_kernel_paths == 'true' &&
             steps.filter.outputs.shared_diffusion_kernel == 'false' &&
             steps.filter.outputs.diffusion_kernel_paths_count == steps.filter.outputs.all_paths_count) ||
-           (github.base_ref == 'main' && steps.filter.outputs.diffusion_metrics == 'true' &&
-            steps.filter.outputs.diffusion_metrics_count == steps.filter.outputs.multimodal_gen_gpu_count))
+           (github.base_ref == 'main' && steps.filter.outputs.diffusion_srt_scoped == 'true' &&
+            steps.filter.outputs.diffusion_srt_scoped_count == steps.filter.outputs.multimodal_gen_gpu_count))
         env:
-          METRICS: ${{ steps.filter.outputs.diffusion_metrics }}
+          SRT_SCOPED: ${{ steps.filter.outputs.diffusion_srt_scoped }}
+          SMOKE_LLADA: ${{ steps.filter.outputs.diffusion_metrics }}
+          SMOKE_QWEN_EDIT: ${{ steps.filter.outputs.diffusion_smoke_qwen_edit }}
+          SMOKE_LINGBOT: ${{ steps.filter.outputs.diffusion_smoke_lingbot }}
+          SMOKE_CLIP: ${{ steps.filter.outputs.diffusion_smoke_clip }}
+          SMOKE_SIGLIP: ${{ steps.filter.outputs.diffusion_smoke_siglip }}
+          SMOKE_WAN_ANIMATE: ${{ steps.filter.outputs.diffusion_smoke_wan_animate }}
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -298,8 +346,16 @@ jobs:
           if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
             jq -e --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
               '.base.sha == $base and .head.sha == $head and (.changed_files > 0 and .changed_files < 3000)' >/dev/null; then
-            if [[ "$METRICS" == true ]]; then
-              echo "diffusion_metrics_only=true" >> "$GITHUB_OUTPUT"
+            if [[ "$SRT_SCOPED" == true ]]; then
+              echo "diffusion_srt_only=true" >> "$GITHUB_OUTPUT"
+              smoke=()
+              if [[ "$SMOKE_LLADA" == true ]]; then smoke+=("llada_image_bf16_t2i"); fi
+              if [[ "$SMOKE_QWEN_EDIT" == true ]]; then smoke+=("qwen_image_edit_ti2i"); fi
+              if [[ "$SMOKE_LINGBOT" == true ]]; then smoke+=("lingbot_video_moe_ti2v"); fi
+              if [[ "$SMOKE_CLIP" == true ]]; then smoke+=("fast_hunyuan_video"); fi
+              if [[ "$SMOKE_SIGLIP" == true ]]; then smoke+=("pi05_action_http"); fi
+              if [[ "$SMOKE_WAN_ANIMATE" == true ]]; then smoke+=("wan2_2_animate_2_14b_ref2v"); fi
+              echo "diffusion_srt_smoke=${smoke[*]}" >> "$GITHUB_OUTPUT"
             else
               echo "diffusion_kernel_only=true" >> "$GITHUB_OUTPUT"
             fi
