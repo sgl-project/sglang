@@ -60,6 +60,25 @@ API v5 uses `Requirements.device_targets` for device targeting and replaces
 `MegakernelSpec.features` with these argument-level requirements. Use `Requirements.ragged_verify_modes` to declare supported
 speculative verify modes.
 
+### Out-of-tree platform selection
+
+An out-of-tree platform can opt in with `PlatformCapabilities.supports_megakernel`
+and return its device target from `get_megakernel_target()`. The method must
+return the same target in the launcher, tokenizer, and workers without
+initializing the device runtime. A general plugin registers an exact entry
+with `register(architecture=..., target=..., path=...)`. Platform defaults
+can use `find_target_registration()` to consult registration metadata before
+loading a provider.
+
+Exact matches are selected automatically and checked against the resolved
+launch settings. A platform can implement `requires_megakernel()` for
+checkpoints or launch modes that need a provider even when no entry registered.
+A platform that sets `accepts_legacy_megakernel_flag` accepts the existing
+NVIDIA flag as a deprecated explicit request. The launcher records the selection
+so a model worker can verify it against the registrations loaded at startup.
+Installation in an out-of-tree model worker requires the platform execution
+lifecycle.
+
 ## Operators
 
 An external kernel exposed as an operator registers into its logical group
