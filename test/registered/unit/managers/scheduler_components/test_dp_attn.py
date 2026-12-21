@@ -550,7 +550,9 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         rank under TP>1 attention DP."""
         runner_cls = dp_attn.PrefillCudaGraphRunner
 
-        def vote(backend, *, is_generation=True, reqs, **parallel):
+        def vote(
+            backend, *, is_generation=True, is_prefill_only=True, reqs, **parallel
+        ):
             runner = Mock(spec=runner_cls)
             runner.enable_lora = False
             runner.max_context_size = None
@@ -587,6 +589,7 @@ class TestPrefillCudaGraphVote(CustomTestCase):
                 replace_embeds=None,
                 prefix_lens=[0],
                 return_logprob=False,
+                is_prefill_only=is_prefill_only,
                 batch_size=lambda: len(reqs),
                 reqs=reqs,
                 has_bidir_reqs=False,
@@ -660,6 +663,27 @@ class TestPrefillCudaGraphVote(CustomTestCase):
             )
         )
         self.assertFalse(vote(Backend.FULL, reqs=setwise_mis, tp_size=1, pp_size=2))
+
+        # Non-prefill-only batches (generation/mixed) skip the pooled-positions
+        # check entirely because ForwardBatch only builds token_indices_to_pool
+        # when is_prefill_only is True.
+        with patch.object(
+            dp_attn,
+            "_allows_pooled_positions_prefill_graph",
+            side_effect=AssertionError(
+                "non-prefill-only batch must skip _allows_pooled_positions_prefill_graph"
+            ),
+        ):
+            self.assertTrue(
+                vote(
+                    Backend.BREAKABLE,
+                    is_prefill_only=False,
+                    reqs=setwise_mis,
+                    tp_size=2,
+                    attn_dp_size=2,
+                    pp_size=1,
+                )
+            )
 
 
 # The ring path (2), primes, an even non-power-of-two, and two powers of two

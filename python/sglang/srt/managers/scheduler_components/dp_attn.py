@@ -559,10 +559,13 @@ def _local_prefill_cuda_graph_vote(
         and not backend_vote(local_batch)
     ):
         return False
-    if mode in (
-        ForwardMode.EXTEND,
-        ForwardMode.MIXED,
-    ) and not _allows_pooled_positions_prefill_graph(prefill_graph_runner, local_batch):
+    if (
+        mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        and getattr(local_batch, "is_prefill_only", False)
+        and not _allows_pooled_positions_prefill_graph(
+            prefill_graph_runner, local_batch
+        )
+    ):
         return False
     return prefill_graph_runner.can_replay_locally(
         batch_size=local_batch.batch_size(),

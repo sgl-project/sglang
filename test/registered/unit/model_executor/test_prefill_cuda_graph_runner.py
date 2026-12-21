@@ -1202,6 +1202,7 @@ class TestPrefillCudaGraphRunnerMISAndReadout(CustomTestCase):
                         replace_embeds=None,
                         prefix_lens=[0],
                         return_logprob=False,
+                        is_prefill_only=True,
                         multimodal_inputs=None,
                         reqs=[req],
                         has_bidir_reqs=False,
