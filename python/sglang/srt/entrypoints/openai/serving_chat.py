@@ -3661,7 +3661,10 @@ class OpenAIServingChat(OpenAIServingBase):
                         modalities,
                     )
         elif self.chat_encoding_spec is not None:
-            # dsv32 encoding path
+            # DeepSeek V3.2 DSML omits tool call IDs and pairs results by position.
+            messages = self._canonicalize_tool_message_order(
+                messages, sort_text_runs=True
+            )
             messages = copy.deepcopy(messages)
             for msg in messages:
                 if msg.get("content") is None:
