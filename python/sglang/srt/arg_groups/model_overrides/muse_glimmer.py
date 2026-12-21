@@ -18,8 +18,7 @@ def _muse_glimmer_fp4_gemm_runner_overrides(server_args: Any, hf_config: Any) ->
     platform = get_platform()
     if platform.is_sm120 and cfg.fp4_gemm_runner_backend == "auto":
         if platform.device_sm == 121:
-            # GB10: Marlin takes 64 rows per launch and re-reads the weight for
-            # the rest, so DFlash decode stops scaling past 12 requests.
+            # Marlin re-reads the weight past 64 rows (12 DFlash requests).
             logger.info(
                 "Use flashinfer_cutlass as FP4 GEMM runner backend on SM121 "
                 "for Muse Glimmer"
