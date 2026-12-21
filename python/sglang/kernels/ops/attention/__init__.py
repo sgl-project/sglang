@@ -289,6 +289,14 @@ for _op in (
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="dsa.indexer_k")
 del _op
 register_op(
+    "attention.fused_kpool_q_hadamard_quant",
+    KernelBackend.JIT,
+    capabilities=frozenset(
+        {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 1))}
+    ),
+    target="sglang.kernels.ops.attention.dsa.indexer_q:fused_kpool_q_hadamard_quant",
+)
+register_op(
     "attention.fused_rope_wo_a_bf16",
     KernelBackend.JIT,
     spec.CUDA_SM10X,
