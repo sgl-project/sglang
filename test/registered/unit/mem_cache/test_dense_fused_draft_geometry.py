@@ -105,6 +105,29 @@ def _placement(part):
     return FusedDraftPlacement.from_parts({"full": part})
 
 
+def _swa_spec(dtype, *, head_dim=4, **options):
+    return MHASubPoolSpec(
+        name="swa",
+        layer_num=1,
+        head_num=2,
+        head_dim=head_dim,
+        store_dtype=dtype,
+        grow_direction="up",
+        **options,
+    )
+
+
+def _fused_arena(total, specs, page_size, placement):
+    return arena_of(
+        total_bytes=total,
+        sub_pool_specs=specs,
+        device=_DEV,
+        enable_memory_saver=False,
+        page_size=page_size,
+        fused_draft=placement,
+    )
+
+
 class TestFusedRegionConfinement(unittest.TestCase):
     """Writes through host/draft views must land in their own part of their
     own slot."""
@@ -114,23 +137,9 @@ class TestFusedRegionConfinement(unittest.TestCase):
 
     def _build(self):
         spec = _host_spec(_draft())
-        swa = MHASubPoolSpec(
-            name="swa",
-            layer_num=1,
-            head_num=2,
-            head_dim=4,
-            store_dtype=_DTYPE,
-            grow_direction="up",
-        )
+        swa = _swa_spec(_DTYPE)
         total = 8 * self.PS * spec.entry_bytes() + 8 * self.PS * swa.entry_bytes()
-        pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[spec, swa],
-            device=_DEV,
-            enable_memory_saver=False,
-            page_size=self.PS,
-            fused_draft=_placement(spec.draft_part),
-        )
+        pool = _fused_arena(total, [spec, swa], self.PS, _placement(spec.draft_part))
         hk, hv = pool.spec("full").views(pool)
         dk, dv = pool.spec("full").draft_views(pool)
         return spec, pool, (hk, hv), (dk, dv)
@@ -204,23 +213,9 @@ class TestDraftMHAView(unittest.TestCase):
 
     def _pool(self):
         spec = _host_spec(_draft())
-        swa = MHASubPoolSpec(
-            name="swa",
-            layer_num=1,
-            head_num=2,
-            head_dim=4,
-            store_dtype=torch.bfloat16,
-            grow_direction="up",
-        )
+        swa = _swa_spec(torch.bfloat16)
         total = self.PAGES * self.PS * (spec.entry_bytes() + swa.entry_bytes())
-        return arena_of(
-            total_bytes=total,
-            sub_pool_specs=[spec, swa],
-            device=_DEV,
-            enable_memory_saver=False,
-            page_size=self.PS,
-            fused_draft=_placement(spec.draft_part),
-        )
+        return _fused_arena(total, [spec, swa], self.PS, _placement(spec.draft_part))
 
     def _draft_pool(self, pool):
         return DraftMHAView(
@@ -269,21 +264,12 @@ class TestDraftMHAView(unittest.TestCase):
             grow_direction="down",
             draft_part=part,
         )
-        swa = MHASubPoolSpec(
-            name="swa",
-            layer_num=1,
-            head_num=2,
-            head_dim=8,
-            store_dtype=torch.uint8,
-            grow_direction="up",
-        )
-        pool = arena_of(
-            total_bytes=self.PAGES * self.PS * (host.entry_bytes() + swa.entry_bytes()),
-            sub_pool_specs=[host, swa],
-            device=_DEV,
-            enable_memory_saver=False,
-            page_size=self.PS,
-            fused_draft=_placement(part),
+        swa = _swa_spec(torch.uint8, head_dim=8)
+        pool = _fused_arena(
+            self.PAGES * self.PS * (host.entry_bytes() + swa.entry_bytes()),
+            [host, swa],
+            self.PS,
+            _placement(part),
         )
         dp = DraftMHAView(
             arena=pool,
@@ -322,13 +308,8 @@ class TestFusedStateHost(unittest.TestCase):
         mamba = _mamba_spec(part)
         full = _host_spec()
         total = 4 * full.entry_bytes() + self.SLOTS * mamba.entry_bytes()
-        pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
-            page_size=1,
-            fused_draft=FusedDraftPlacement.from_parts({"mamba": part}),
+        pool = _fused_arena(
+            total, [full, mamba], 1, FusedDraftPlacement.from_parts({"mamba": part})
         )
         return mamba, pool
 
@@ -472,14 +453,7 @@ class TestFusedMLAHost(unittest.TestCase):
         full = _mla_host_spec(_draft())
         mamba = _mamba_filler_spec()
         total = self.PAGES * self.PS * full.entry_bytes() + 4 * mamba.entry_bytes()
-        return arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
-            page_size=self.PS,
-            fused_draft=_placement(full.draft_part),
-        )
+        return _fused_arena(total, [full, mamba], self.PS, _placement(full.draft_part))
 
     def test_host_and_draft_writes_stay_byte_disjoint_within_a_slot(self):
         pool = self._pool()
@@ -507,6 +481,10 @@ class TestFusedMLAHost(unittest.TestCase):
                 self.assertTrue(bool((nz >= split).all() and (nz < slot_hi).all()))
 
 
+def _commit_lens(lengths):
+    return torch.tensor(lengths, dtype=torch.int32) if lengths is not None else None
+
+
 class TestRoutedDraftPool(CustomTestCase):
     """A draft with window layers binds one dense view per host sub-pool and
     routes per layer like the target's pool: a window layer's write needs the
@@ -524,25 +502,13 @@ class TestRoutedDraftPool(CustomTestCase):
             geometry, host="swa", lifetime=WindowLifetime(window=_SWA_WINDOW)
         )
         full = _host_spec(full_draft)
-        swa = MHASubPoolSpec(
-            name="swa",
-            layer_num=1,
-            head_num=2,
-            head_dim=4,
-            store_dtype=_DTYPE,
-            grow_direction="up",
-            draft_part=swa_draft,
-        )
+        swa = _swa_spec(_DTYPE, draft_part=swa_draft)
         total = self.PAGES * self.PS * (full.entry_bytes() + swa.entry_bytes())
-        return arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, swa],
-            device=_DEV,
-            enable_memory_saver=False,
-            page_size=self.PS,
-            fused_draft=FusedDraftPlacement.from_parts(
-                {"full": full_draft, "swa": swa_draft}
-            ),
+        return _fused_arena(
+            total,
+            [full, swa],
+            self.PS,
+            FusedDraftPlacement.from_parts({"full": full_draft, "swa": swa_draft}),
         )
 
     def _draft_pool(self, pool):
@@ -635,11 +601,7 @@ class TestRoutedDraftPool(CustomTestCase):
         arena, pool, full, swa, values = self._write_fixture()
         for lengths in (None, (2, 0), (0, 0)):
             with self.subTest(commit_lens=lengths):
-                commit_lens = (
-                    torch.tensor(lengths, dtype=torch.int32)
-                    if lengths is not None
-                    else None
-                )
+                commit_lens = _commit_lens(lengths)
                 expected = self._expected_writes(arena, full, swa, values, commit_lens)
                 loc = KVWriteLoc(
                     full if commit_lens is not None else full.flatten(),
@@ -704,11 +666,7 @@ class TestRoutedDraftPool(CustomTestCase):
                 with self.subTest(fused=fused, commit_lens=lengths):
                     worker._use_fused_kv_materialize = fused
                     worker._fused_kv_helper = Materializer() if fused else None
-                    commit_lens = (
-                        torch.tensor(lengths, dtype=torch.int32)
-                        if lengths is not None
-                        else None
-                    )
+                    commit_lens = _commit_lens(lengths)
                     expected = self._expected_writes(
                         arena, full, swa, values, commit_lens
                     )
@@ -790,11 +748,7 @@ class TestRoutedDraftPool(CustomTestCase):
                 model.write_target_hidden_kv = MethodType(
                     model_cls.write_target_hidden_kv, model
                 )
-                commit_lens = (
-                    torch.tensor(lengths, dtype=torch.int32)
-                    if lengths is not None
-                    else None
-                )
+                commit_lens = _commit_lens(lengths)
                 expected = self._expected_writes(arena, full, swa, values, commit_lens)
                 with patch.multiple(
                     mem_pool, _is_cuda=False, _is_hip=False, _cpu_has_amx_support=False

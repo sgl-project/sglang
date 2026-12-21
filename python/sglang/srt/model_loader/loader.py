@@ -56,6 +56,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     register_memory_region,
     trigger_transferring_weights_request,
 )
+from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
 from sglang.srt.runtime_context import (
     get_exec,
     get_model,
@@ -390,6 +391,7 @@ def post_load_weights(model: nn.Module) -> None:
     # `is_nextn=True`, so the loader doesn't need to know.
     if hasattr(model, "post_load_weights"):
         model.post_load_weights()
+    clear_vision_geometry_caches(model)
 
 
 def _modules_with_quant_method(model: nn.Module):
@@ -1091,7 +1093,7 @@ class DefaultModelLoader(BaseModelLoader):
         try:
             hf_config = AutoConfig.from_pretrained(
                 model_config.model_path,
-                trust_remote_code=True,
+                trust_remote_code=model_config.trust_remote_code,
                 local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
             )
         except (KeyError, ValueError):
@@ -1099,12 +1101,14 @@ class DefaultModelLoader(BaseModelLoader):
 
             hf_config = get_config(
                 model_config.model_path,
-                trust_remote_code=True,
+                trust_remote_code=model_config.trust_remote_code,
             )
         with init_empty_weights():
             torch_dtype = getattr(hf_config, "torch_dtype", torch.float16)
             model = AutoModelForCausalLM.from_config(
-                hf_config, torch_dtype=torch_dtype, trust_remote_code=True
+                hf_config,
+                torch_dtype=torch_dtype,
+                trust_remote_code=model_config.trust_remote_code,
             )
         max_memory = get_max_memory()
         inferred_device_map = infer_auto_device_map(model, max_memory=max_memory)
@@ -1132,7 +1136,7 @@ class DefaultModelLoader(BaseModelLoader):
             config=hf_config,
             device_map=device_map,
             **model_kwargs,
-            trust_remote_code=True,
+            trust_remote_code=model_config.trust_remote_code,
             local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
         )
         # Handle both legacy modelopt_quant and unified quantization flags
@@ -4521,12 +4525,12 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 "Runai Model Streamer Loader does not support ModelOpt quantization yet"
             )
 
-        assert device_config.device_type in ("cuda", "cpu"), (
-            f"Runai Model Streamer only supports CUDA and CPU, "
+        assert device_config.device_type in ("cuda", "xpu", "cpu"), (
+            f"Runai Model Streamer only supports CUDA, XPU and CPU, "
             f"got {device_config.device_type}"
         )
 
-        if device_config.device_type == "cuda":
+        if device_config.device_type in ("cuda", "xpu"):
             self.target_device_str = (
                 device_config.device_type + ":" + str(device_config.gpu_id)
             )
