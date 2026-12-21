@@ -93,6 +93,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_loader.post_load import defer_post_load_weights
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
 )
@@ -2922,7 +2923,8 @@ class BailingMoeV3ForCausalLM(nn.Module):
                 f"{requantized_moe_layers} Bailing MoE layer(s) and "
                 f"{requantized_shared_mlps} standalone shared MLP(s).",
             )
-        self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        if not defer_post_load_weights(self, weight_names):
+            self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
         return loaded_params
 
