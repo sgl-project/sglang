@@ -253,6 +253,7 @@ def _dsa_pool_stub(*, layer_num: int, size: int = 4096, shard: tuple | None = No
     pool.dsa_kv_cache_store_fp8 = False
     pool.host_capacity_tokens = None
     pool.skip_topk_layers = [False] * layer_num
+    pool.skip_kv_layers = [False] * layer_num
     pool.index_key_cache = SimpleNamespace(
         buffer=[torch.empty((2, 64 * 132), dtype=torch.uint8) for _ in range(layer_num)]
     )
