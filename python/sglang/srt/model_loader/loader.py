@@ -56,6 +56,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     register_memory_region,
     trigger_transferring_weights_request,
 )
+from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
 from sglang.srt.runtime_context import (
     get_exec,
     get_model,
@@ -393,6 +394,7 @@ def post_load_weights(model: nn.Module) -> None:
     # `is_nextn=True`, so the loader doesn't need to know.
     if hasattr(model, "post_load_weights"):
         model.post_load_weights()
+    clear_vision_geometry_caches(model)
 
 
 def _modules_with_quant_method(model: nn.Module):

@@ -93,6 +93,7 @@ from sglang.srt.models.nextn_utils import (
     get_nextn_layer_prefix,
     get_nextn_weight_prefix,
 )
+from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
     is_cuda,
@@ -1249,15 +1250,7 @@ class Glm4MoeForCausalLM(nn.Module):
         if not self.pp_group.is_last_rank:
             return
 
-        if layer_ids is None:
-            self.capture_aux_hidden_states = True
-            num_layers = self.config.num_hidden_layers
-            self.model.layers_to_capture = [2, num_layers // 2, num_layers - 3]
-        else:
-            self.capture_aux_hidden_states = True
-            # we plus 1 here because in sglang, for the ith layer, it takes the output
-            # of the (i-1)th layer as aux hidden state
-            self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_eagle3_capture(self, layer_ids)
 
 
 class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):

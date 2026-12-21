@@ -46,7 +46,7 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             )
         )
 
-    def test_ordinary_load_does_not_read_unused_shards(self):
+    def _assert_only_draft_weight_loaded(self):
         with patch.object(
             loader_mod,
             "get_model",
@@ -60,6 +60,9 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             loaded = dict(self.loader._get_all_weights(self.config, self.model))
         self.assertEqual(set(loaded), {"draft.weight"})
         torch.testing.assert_close(loaded["draft.weight"], torch.tensor([2.0]))
+
+    def test_ordinary_load_does_not_read_unused_shards(self):
+        self._assert_only_draft_weight_loaded()
 
     def test_resolution_filters_before_startup_prefetch(self):
         resolved = self.loader.resolve_model_weights(self.config, self.model)
@@ -153,19 +156,7 @@ class TestDefaultCheckpointSelection(CustomTestCase):
                 self.model.safetensors_index_file = index_file
                 resolved = self.loader.resolve_model_weights(self.config, self.model)
                 self.assertEqual(resolved[0].weight_files, (self.files[1],))
-                with patch.object(
-                    loader_mod,
-                    "get_model",
-                    return_value=SimpleNamespace(
-                        weight_loader_disable_mmap=False,
-                        weight_loader_prefetch_checkpoints=False,
-                        weight_loader_prefetch_num_threads=1,
-                        weight_loader_drop_cache_after_load=False,
-                    ),
-                ):
-                    loaded = dict(self.loader._get_all_weights(self.config, self.model))
-                self.assertEqual(set(loaded), {"draft.weight"})
-                torch.testing.assert_close(loaded["draft.weight"], torch.tensor([2.0]))
+                self._assert_only_draft_weight_loaded()
 
     def test_unadapted_model_keeps_all_files(self):
         resolved = self.loader.resolve_model_weights(self.config, SimpleNamespace())
@@ -377,6 +368,13 @@ class TestDefaultModelLoader(CustomTestCase):
                 )
 
 
+def _shard_loaders():
+    return (
+        (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
+        (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
+    )
+
+
 class TestModelOptLoaderSelection(CustomTestCase):
     def test_explicit_shard_formats_override_modelopt_loader_selection(self):
         """ModelOpt auto-selection must not intercept processed-shard formats."""
@@ -386,10 +384,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
             "modelopt_fp4",
             "modelopt_mixed",
         ):
-            for load_format, expected_loader in (
-                (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-            ):
+            for load_format, expected_loader in _shard_loaders():
                 with self.subTest(quantization=quantization, load_format=load_format):
                     model_config = SimpleNamespace(
                         quantization=quantization, _is_already_quantized=lambda: True
@@ -418,10 +413,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
                     "modelopt_checkpoint_restore_path",
                     "modelopt_checkpoint_save_path",
                 ),
-                (
-                    (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                    (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-                ),
+                _shard_loaders(),
             ):
                 with self.subTest(
                     serialized=serialized, workflow=workflow, format=load_format
@@ -466,10 +458,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
             )
             quant_config = get_quant_config(config, LoadConfig(), {})
             self.assertTrue(quant_config.is_checkpoint_fp8_serialized)
-            for load_format, expected in (
-                (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-            ):
+            for load_format, expected in _shard_loaders():
                 with self.subTest(load_format=load_format):
                     loader = loader_mod.get_model_loader(
                         LoadConfig(load_format=load_format), config
@@ -509,10 +498,7 @@ class TestModelOptLoaderSelection(CustomTestCase):
                 config.revision = revision
                 parsed = config._parse_quant_hf_config()
                 self.assertEqual(parsed is not None, serialized)
-                for load_format, shard_loader in (
-                    (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
-                    (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
-                ):
+                for load_format, shard_loader in _shard_loaders():
                     with self.subTest(revision=revision, load_format=load_format):
                         loader = loader_mod.get_model_loader(
                             LoadConfig(load_format=load_format), config

@@ -465,6 +465,41 @@ class TestQwenVLCpuFallback(CustomTestCase):
                 self.assertEqual(metadata["fps"], 8.0)
                 self.assertTrue(empty_cache.called)
 
+    def test_gpu_video_resizes_a_chunk_of_frames_at_a_time(self):
+        """A long GPU video resizes in chunks to the same frames; a CPU one whole."""
+        import torchvision.transforms.functional as TF
+
+        from sglang.srt.multimodal import qwen_vl_media_processing
+        from sglang.srt.multimodal.qwen_vl_media_processing import _resize_frames
+
+        chunk_frames = qwen_vl_media_processing._GPU_RESIZE_CHUNK_FRAMES
+        frames = torch.randint(
+            0, 256, (2 * chunk_frames + 5, 3, 40, 56), dtype=torch.uint8
+        )
+        gpu_video = Mock(
+            spec=torch.Tensor, device=torch.device("cuda"), shape=frames.shape
+        )
+        gpu_video.split.side_effect = frames.split
+        kwargs = dict(interpolation=TF.InterpolationMode.BICUBIC, antialias=True)
+        expected = TF.resize(frames, [28, 42], **kwargs)
+        real_resize = TF.resize
+        batch_sizes = []
+
+        def recording_resize(tensor, size, **kw):
+            batch_sizes.append(tensor.shape[0])
+            return real_resize(tensor, size, **kw)
+
+        with patch.object(TF, "resize", side_effect=recording_resize):
+            for video, sizes in (
+                (gpu_video, [chunk_frames, chunk_frames, 5]),
+                (frames, [len(frames)]),
+            ):
+                batch_sizes.clear()
+                with self.subTest(device=video.device.type):
+                    result = _resize_frames(video, [28, 42], True, **kwargs)
+                    self.assertTrue(torch.equal(result, expected))
+                    self.assertEqual(batch_sizes, sizes)
+
     def test_resize_oom_flag_off(self):
         """Without the flag an OOM propagates: no CPU copy, no empty_cache."""
         import torchvision.transforms.functional as TF
