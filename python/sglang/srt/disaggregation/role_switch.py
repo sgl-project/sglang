@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.kv_canary.api import refuse_role_switch
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
@@ -122,6 +123,14 @@ def handle_pd_role_switch(
                 f"available={available_graph_gb:.3f} GB",
                 safe_to_restore=True,
             )
+
+    # The KV canary admitted its pools for the old role at install; the new
+    # role must pass its gate before anything is torn down.
+    canary_refusal = refuse_role_switch(
+        model_runners=_model_runners(scheduler), new_role=new_role
+    )
+    if canary_refusal is not None:
+        return _fail(canary_refusal, safe_to_restore=True)
 
     if recv_req.prepare_only:
         # The tokenizer checks every DP worker before allowing any teardown.
@@ -236,6 +245,16 @@ def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, b
         ((msg(), safe_to_restore) for failed, safe_to_restore, msg in checks if failed),
         None,
     )
+
+
+def _model_runners(scheduler: Scheduler) -> list:
+    """The target's model runner and its draft's, if any."""
+    runners = [scheduler.tp_worker.model_runner]
+    if scheduler.draft_worker is not None:
+        runners += [
+            runner for _, runner in scheduler.draft_worker.weight_update_runners()
+        ]
+    return runners
 
 
 def _current_kv_manager(scheduler: Scheduler):

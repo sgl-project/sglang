@@ -478,6 +478,9 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             # Boot guard: every backend a draft forward reaches must carry
             # its runner's `RunnerIds` or the index builders emit virtual ids.
             runner_ids = self.draft_runner_list[step].runner_ids
+            from sglang.srt.kv_canary.gate import check_canary_backends
+
+            check_canary_backends(self.draft_runner_list[step])
             if runner_ids.is_translating:
                 runner_ids.bind_and_verify_backends(
                     [self.draft_extend_attn_backend_list[-1]]

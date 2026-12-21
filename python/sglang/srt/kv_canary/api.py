@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 import torch
 
-from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+from sglang.srt.kv_canary.gate import (
+    CanaryGateConfig,
+    refuse_unsupported_at_install,
+    role_switch_refusal,
+)
 from sglang.srt.kv_canary.pd_labels import (
     label_state_entries,
     label_wire_key,
@@ -18,19 +22,10 @@ from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolFP4
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
-from sglang.srt.model_executor.cuda_graph_config import (
-    Backend,
-    Phase,
-    check_cuda_graph_backend,
-)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
-    get_parallel,
     get_spec,
 )
 
@@ -41,19 +36,24 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def torch_reference_conflicts_with_decode_graph(device: torch.device) -> bool:
-    """Whether ``device`` would capture a decode graph over the canary torch reference.
-
-    install_canary runs before capture, and the reference does host work and D2H, so its
-    launches never land in the graph and every replayed decode verifies clean.
-    """
-    # An unpublished cuda_graph_config reads as "not disabled" here, so this refuses rather
-    # than waves through: a startup error beats a canary that reports clean forever.
-    return (
-        use_torch_reference(device)
-        and current_platform.capabilities.graph_capture
-        and not check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
-    )
+def refuse_role_switch(
+    *, model_runners: Iterable[ModelRunner], new_role: str
+) -> Optional[str]:
+    """Why the canary cannot keep checking these runners' pools after a live
+    PD role switch to ``new_role``, or None. Asked before the switch tears
+    anything down, so a refusal leaves the old role serving."""
+    for runner in model_runners:
+        if (manager := runner.canary_manager) is None:
+            continue
+        refusal = role_switch_refusal(
+            pool=runner.token_to_kv_pool,
+            canary=manager.config,
+            new_role=new_role,
+            runner=runner,
+        )
+        if refusal is not None:
+            return refusal
+    return None
 
 
 def install_canary(
@@ -65,32 +65,12 @@ def install_canary(
     if config.mode is CanaryMode.NONE:
         return None
 
-    # Preserve the original top-level pool types until configuration validation
-    # covers the other storage layouts. MXFP8 inherits from MHA, so match exactly.
-    pool = model_runner.token_to_kv_pool
-    if type(pool) not in (
-        MHATokenToKVPool,
-        MHATokenToKVPoolFP4,
-        SWAKVPool,
-    ):
-        raise NotImplementedError(
-            f"kv-canary does not support {type(pool).__name__}. Run without --kv-canary."
-        )
-
-    assert not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE), (
-        "kv-canary: piecewise cuda graph is not supported by the current "
-        "SingleForwardManager design; set --cuda-graph-backend-prefill=disabled "
-        "(or =breakable) when canary is enabled"
+    refuse_unsupported_at_install(
+        pool=model_runner.token_to_kv_pool,
+        config=CanaryGateConfig.from_runtime(canary=config, runner=model_runner),
     )
-
     perturb_config = PerturbConfig.from_env()
     device = torch.device(model_runner.device)
-    if torch_reference_conflicts_with_decode_graph(device):
-        raise ValueError(
-            f"kv-canary: {device.type} has no canary CUDA kernels and its torch reference "
-            "cannot be graph-captured; pass --disable-decode-cuda-graph --disable-prefill-cuda-graph (or "
-            "--cuda-graph-backend-decode=disabled) when canary is enabled"
-        )
     # EAGLE draft worker pools rotate input_ids so slot ``p`` stores K/V for the token at position ``p+1``;
     # multi-layer EAGLE's step k runner rotates them k + 1 times. Target pools have no such shift.
     # The exact verifier applies this shift within the lane’s packed history.
@@ -112,7 +92,7 @@ def install_canary(
             )
         config = dataclasses.replace(config, enable_verify_token_assert=False)
     storage = StaticCanaryStorage.attach(
-        pool=pool,
+        pool=model_runner.token_to_kv_pool,
         config=config,
         device=device,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
@@ -215,13 +195,6 @@ def _patch_model_forward(*, model_runner: ModelRunner, manager: CanaryManager) -
             return output
 
     wrap_method(model_runner.model, "forward", wrapper=_with_canary_bracketing)
-    if get_parallel().enable_prefill_cp:
-        # CP prefill calls the transformer body directly, bypassing the outer
-        # model.forward. Decode still enters through the outer model; the shared
-        # bracket scope prevents the body from running a second pair of hooks.
-        wrap_method(
-            model_runner.model.model, "forward", wrapper=_with_canary_bracketing
-        )
 
 
 def _extract_forward_batch(args, kwargs) -> Optional[ForwardBatch]:

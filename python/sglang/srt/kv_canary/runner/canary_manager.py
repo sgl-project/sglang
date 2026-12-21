@@ -28,6 +28,7 @@ from sglang.srt.kv_canary.endpoint import (
     is_sweep_tag,
     launches_for,
 )
+from sglang.srt.kv_canary.gate import refuse_unsupported_at_serving
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.perturb.manager import PerturbManager
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import stage_history
@@ -550,6 +551,9 @@ class CanaryManager:
         self._device_state.enable_chain_position_assert.fill_(1)
 
     def attach_radix_cache(self, radix_cache: BasePrefixCache) -> None:
+        refuse_unsupported_at_serving(
+            tree_cache_type=type(radix_cache), sweep_interval=self.config.sweep_interval
+        )
         self._sweep_orchestrator.attach_radix_cache(radix_cache)
         self._perturb_manager.attach_radix_cache(radix_cache)
 

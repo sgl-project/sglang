@@ -8,6 +8,11 @@ from sglang.srt.disaggregation import role_switch  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.environ import envs  # noqa: E402
+from sglang.srt.kv_canary.config import CanaryConfig
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    NVFP4KVCacheMethod,
+    UnquantizedKVCacheMethod,
+)
 from sglang.srt.managers.io_struct import (  # noqa: E402
     PdRoleSwitchReqInput,
 )
@@ -17,6 +22,7 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
     ListKind,
     move,
 )
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -63,7 +69,130 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s._pd_role_switch_in_progress = False
         s._pd_role_switch_unhealthy = False
         s.tp_worker = MagicMock()
+        s.tp_worker.model_runner.canary_manager = None
+        s.draft_worker = None
         return s
+
+    def _canary_on(self, s, pool):
+        s.tp_worker.model_runner.canary_manager = SimpleNamespace(
+            config=CanaryConfig.from_env()
+        )
+        runner = s.tp_worker.model_runner
+        runner.device = "cuda"
+        runner.model_config.is_encoder_decoder = False
+        runner.is_draft_worker = False
+        from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+
+        class Bound(AttentionBackend):
+            def physical_rows(self, batch, *, sub_pool="full"):
+                raise AssertionError("Static admission must not run the backend")
+
+        runner.attn_backend = Bound()
+        runner.prefill_attention_backend_str = "fa4"
+        runner.decode_attention_backend_str = "fa4"
+        runner.token_to_kv_pool = pool
+        s.tp_worker.get_decode_cuda_graph_bs.return_value = [1]
+
+    def _mha_pool(self, *, fp4: bool) -> MHATokenToKVPool:
+        from sglang.srt.kv_canary.storage import static
+
+        class RoleSwitchPool(SimpleNamespace, MHATokenToKVPool):
+            pass
+
+        self.enterContext(patch.object(static, "_SERVED_LEAF_POOLS", {RoleSwitchPool}))
+        self.enterContext(patch.object(static, "_SERVED_POOLS", {RoleSwitchPool}))
+        pool = RoleSwitchPool()
+        pool.kv_cache_layout = "nhd"
+        pool.quant_method = (
+            NVFP4KVCacheMethod(num_layers=1, device="cpu")
+            if fp4
+            else UnquantizedKVCacheMethod()
+        )
+        # Block scales in the native layout, which the cpu_tensor backup drops.
+        pool.k_scale_buffer = None
+        pool.native_k_scale_buffer = [object()] if fp4 else None
+        return pool
+
+    def test_a_prefill_the_canary_would_refuse_as_a_decode_stays_a_prefill(self):
+        """The canary admits an NVFP4 pool on a prefill and refuses it on a
+        PD decode: asked to switch, it refuses before anything is torn down,
+        in the prepare phase too, and the prefill keeps serving."""
+        for prepare_only in (True, False):
+            with self.subTest(prepare_only=prepare_only):
+                s = self._scheduler(DisaggregationMode.PREFILL)
+                self._canary_on(s, self._mha_pool(fp4=True))
+                out = Scheduler.handle_pd_role_switch(
+                    s,
+                    PdRoleSwitchReqInput(new_role="decode", prepare_only=prepare_only),
+                )
+                self.assertFalse(out.success)
+                self.assertTrue(out.safe_to_restore)
+                self.assertIn("nvfp4 KV cache on a PD decode", out.message)
+                s.teardown_disaggregation.assert_not_called()
+                s.init_disaggregation.assert_not_called()
+                self.assertEqual(rc.get_disagg().disaggregation_mode, "prefill")
+
+    def test_cross_attention_refuses_the_switch_before_teardown(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        self._canary_on(s, self._mha_pool(fp4=False))
+        s.tp_worker.model_runner.model_config.is_encoder_decoder = True
+        out = Scheduler.handle_pd_role_switch(
+            s, PdRoleSwitchReqInput(new_role="decode")
+        )
+        self.assertFalse(out.success)
+        self.assertIn("cross-attention", out.message)
+        s.teardown_disaggregation.assert_not_called()
+        s.init_disaggregation.assert_not_called()
+
+    def test_a_bf16_pool_under_the_canary_still_switches(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        self._canary_on(s, self._mha_pool(fp4=False))
+        out = Scheduler.handle_pd_role_switch(
+            s, PdRoleSwitchReqInput(new_role="decode")
+        )
+        self.assertTrue(out.success, out.message)
+        s.teardown_disaggregation.assert_called_once()
+        s.init_disaggregation.assert_called_once()
+        self.assertEqual(rc.get_disagg().disaggregation_mode, "decode")
+
+    def test_unchecked_decode_reader_stops_the_switch_before_teardown(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        self._canary_on(s, self._mha_pool(fp4=False))
+        s.tp_worker.model_runner.decode_attention_backend_str = "torch_native"
+        out = Scheduler.handle_pd_role_switch(
+            s, PdRoleSwitchReqInput(new_role="decode")
+        )
+        self.assertFalse(out.success)
+        self.assertIn("decode attention backend torch_native", out.message)
+        s.teardown_disaggregation.assert_not_called()
+        s.init_disaggregation.assert_not_called()
+
+    def test_missing_binding_precedes_teardown_even_for_an_allowed_name(self):
+        from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        self._canary_on(s, self._mha_pool(fp4=False))
+        s.tp_worker.model_runner.attn_backend = AttentionBackend()
+        out = Scheduler.handle_pd_role_switch(
+            s, PdRoleSwitchReqInput(new_role="decode")
+        )
+        self.assertFalse(out.success)
+        self.assertIn("does not expose physical rows", out.message)
+        s.teardown_disaggregation.assert_not_called()
+
+    def test_model_runners_enumerates_target_and_draft_runners(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        target = s.tp_worker.model_runner
+        self.assertEqual(role_switch._model_runners(s), [target])
+        draft_a, draft_b = object(), object()
+        s.draft_worker = MagicMock()
+        s.draft_worker.weight_update_runners.return_value = []
+        self.assertEqual(role_switch._model_runners(s), [target])
+        s.draft_worker.weight_update_runners.return_value = [
+            ("draft_step_0", draft_a),
+            ("draft_step_1", draft_b),
+        ]
+        self.assertEqual(role_switch._model_runners(s), [target, draft_a, draft_b])
 
     def test_rejected_when_not_idle(self):
         s = self._scheduler(DisaggregationMode.PREFILL, idle=False)

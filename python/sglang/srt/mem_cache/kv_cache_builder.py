@@ -278,12 +278,9 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
     backend = disagg.disaggregation_decode_retraction_backup
     canary_enabled = get_observability().kv_canary != "none"
     if canary_enabled and backend == "host_pool":
-        raise ValueError(
-            "The host_pool retraction backend does not preserve KV canary labels. "
-            "Use --disaggregation-decode-retraction-backup cpu_tensor and disable "
-            "host receive (--disaggregation-decode-host-receive-threshold 1), "
-            "or disable --kv-canary."
-        )
+        from sglang.srt.kv_canary.config import HOST_POOL_INCOMPATIBILITY
+
+        raise ValueError(HOST_POOL_INCOMPATIBILITY)
     unified_hybrid_swa = memory.enable_unified_memory and tp_worker.is_hybrid_swa
     if backend is None:
         kv_cache = tp_worker.get_memory_pool()[1].get_kvcache()

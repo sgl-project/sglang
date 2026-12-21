@@ -314,6 +314,7 @@ def _index_key_source(
             f"page per KV page (index_kpool={pool.index_kpool}, "
             f"index_page_size={pool.index_page_size}, page_size={pool.page_size})"
         )
+    # Enforce the storage layout even when called directly, outside the ROCm gate.
     if pool.index_k_fp4 or aiter_can_use_preshuffle_paged_mqa():
         raise NotImplementedError(
             "kv-canary: DSA index keys must be token-major, not HIP FP4 or "

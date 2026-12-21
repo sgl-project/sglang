@@ -524,6 +524,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if self.draft_extend_attn_backend is not None:
             self.draft_runner.attn_backend = self.draft_extend_attn_backend
         self._configure_qsa_mtp_index_share()
+        from sglang.srt.kv_canary.gate import check_canary_backends
+
+        check_canary_backends(self.draft_runner)
         self.tree_mask_mode = default_tree_mask_mode()
 
         # Boot guard: every backend a draft forward reaches must carry its

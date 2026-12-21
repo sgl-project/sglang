@@ -8,7 +8,12 @@ from sglang.test.kv_canary.consts import SWA_POOL_SERVER_ARGS
 from sglang.test.kv_canary.e2e_base import CanaryE2EBase
 
 register_cuda_ci(est_time=138, stage="extra-a", runner_config="1-gpu-small")
-register_amd_ci(est_time=236, stage="extra-a", runner_config="1-gpu-small-amd")
+register_amd_ci(
+    est_time=236,
+    stage="extra-a",
+    runner_config="1-gpu-small-amd",
+    disabled="Static KV canary excludes ROCm in the first release (#57766)",
+)
 
 
 class _BaselineBase(CanaryE2EBase):
