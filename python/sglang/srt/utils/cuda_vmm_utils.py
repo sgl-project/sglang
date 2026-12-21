@@ -150,9 +150,8 @@ def adjacent_runs(bases: List[tuple]) -> List[List[int]]:
     return runs
 
 
-def make_rw_access_desc(device_id: int, *, read_only: bool = False):
-    """A device-local ``CUmemAccessDesc`` for ``device_id``: read-write, or
-    read-only (a reader of another process's weights)."""
+def make_access_desc(device_id: int, *, read_only: bool = False):
+    """Build a device-local CUDA access descriptor with the requested permissions."""
     drv = _get_cuda_driver()
     desc = drv.CUmemAccessDesc()
     desc.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
@@ -163,6 +162,11 @@ def make_rw_access_desc(device_id: int, *, read_only: bool = False):
         else drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
     )
     return desc
+
+
+def make_rw_access_desc(device_id: int):
+    """Build a read-write access descriptor for ``device_id``."""
+    return make_access_desc(device_id)
 
 
 def _cuda_visible_device_entry(logical_index: int) -> Optional[str]:
@@ -627,7 +631,7 @@ class VmmReservation:
         self.size = int(size)
         self._prop = prop
         # read_only: a reader of memory that another process owns.
-        self._access_descs = [make_rw_access_desc(int(device_id), read_only=read_only)]
+        self._access_descs = [make_access_desc(int(device_id), read_only=read_only)]
         self.base = int(
             check_drv(
                 drv.cuMemAddressReserve(
