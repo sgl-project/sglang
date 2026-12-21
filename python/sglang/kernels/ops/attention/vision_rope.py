@@ -190,6 +190,65 @@ def apply_fused_qk_neox_rope(
     return q_out, k_out
 
 
+@triton.jit(do_not_specialize=["n_tokens"])
+def _fused_qk_complex_rope_vec_kernel(
+    q_ptr,
+    k_ptr,
+    freqs_ptr,
+    q_out_ptr,
+    k_out_ptr,
+    n_tokens,
+    q_stride_token: tl.constexpr,
+    k_stride_token: tl.constexpr,
+    freq_stride_token: tl.constexpr,
+    N_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+) -> None:
+    token = tl.program_id(0).to(tl.int64)
+    if token >= n_tokens:
+        return
+
+    d = tl.arange(0, BLOCK_D)
+    d_mask = d < HEAD_DIM
+    f_vals = tl.load(
+        freqs_ptr + token * freq_stride_token + d, mask=d_mask, other=0.0
+    ).to(tl.float32)
+    cos, sin = tl.split(tl.reshape(f_vals, (BLOCK_D // 2, 2)))
+    cos = cos[None, :]
+    sin = sin[None, :]
+
+    out_dtype = q_out_ptr.dtype.element_ty
+    q_src_tok = q_ptr + token * q_stride_token
+    q_dst_tok = q_out_ptr + token * (N_HEADS * HEAD_DIM)
+    k_src_tok = k_ptr + token * k_stride_token
+    k_dst_tok = k_out_ptr + token * (N_HEADS * HEAD_DIM)
+
+    for h0 in tl.static_range(0, N_HEADS, BLOCK_H):
+        h = h0 + tl.arange(0, BLOCK_H)[:, None]
+        hm = (h < N_HEADS) & d_mask[None, :]
+        offs = h * HEAD_DIM + d[None, :]
+
+        q_vals = tl.load(q_src_tok + offs, mask=hm, other=0.0).to(tl.float32)
+        q_real, q_imag = tl.split(tl.reshape(q_vals, (BLOCK_H, BLOCK_D // 2, 2)))
+        q_out_real = tl.fma(-q_imag, sin, q_real * cos)
+        q_out_imag = tl.fma(q_real, sin, q_imag * cos)
+        q_out = tl.reshape(tl.join(q_out_real, q_out_imag), (BLOCK_H, BLOCK_D)).to(
+            out_dtype
+        )
+        tl.store(q_dst_tok + offs, q_out, mask=hm)
+
+        k_vals = tl.load(k_src_tok + offs, mask=hm, other=0.0).to(tl.float32)
+        k_real, k_imag = tl.split(tl.reshape(k_vals, (BLOCK_H, BLOCK_D // 2, 2)))
+        k_out_real = tl.fma(-k_imag, sin, k_real * cos)
+        k_out_imag = tl.fma(k_real, sin, k_imag * cos)
+        k_out = tl.reshape(tl.join(k_out_real, k_out_imag), (BLOCK_H, BLOCK_D)).to(
+            out_dtype
+        )
+        tl.store(k_dst_tok + offs, k_out, mask=hm)
+
+
 @triton.jit(do_not_specialize=["n_pairs"])
 def _fused_qk_complex_rope_kernel(
     q_ptr,
@@ -311,29 +370,60 @@ def apply_fused_qk_complex_rope(
     q_out = torch.empty(q_flat.shape, dtype=q.dtype, device=q.device)
     k_out = torch.empty(k_flat.shape, dtype=k.dtype, device=k.device)
 
-    block = 128
-    n_pairs = q_flat.numel() // 2
-    _fused_qk_complex_rope_kernel[(triton.cdiv(n_pairs, block),)](
-        q_flat,
-        k_flat,
-        freqs,
-        q_out,
-        k_out,
-        n_pairs,
-        q_flat.shape[1],
-        q_flat.shape[2],
-        q_flat.stride(0),
-        q_flat.stride(1),
-        q_flat.stride(2),
-        k_flat.stride(0),
-        k_flat.stride(1),
-        k_flat.stride(2),
-        freqs.stride(0),
-        freqs.stride(1),
-        freqs.stride(2),
-        BLOCK=block,
-        num_warps=4,
-    )
+    n_tokens, n_heads, head_dim = q_flat.shape
+    if (
+        n_tokens >= 512
+        and q_flat.stride(2) == 1
+        and k_flat.stride(2) == 1
+        and q_flat.stride(1) == head_dim
+        and k_flat.stride(1) == head_dim
+        and freqs.stride(1) == 2
+        and freqs.stride(2) == 1
+    ):
+        block_d = triton.next_power_of_2(head_dim)
+        max_block_h = max(1, 2048 // block_d)
+        block_h = min(triton.next_power_of_2(n_heads), max_block_h)
+        num_warps = 8 if block_h * block_d >= 2048 else 4
+        _fused_qk_complex_rope_vec_kernel[(n_tokens,)](
+            q_flat,
+            k_flat,
+            freqs,
+            q_out,
+            k_out,
+            n_tokens,
+            q_flat.stride(0),
+            k_flat.stride(0),
+            freqs.stride(0),
+            N_HEADS=n_heads,
+            HEAD_DIM=head_dim,
+            BLOCK_H=block_h,
+            BLOCK_D=block_d,
+            num_warps=num_warps,
+        )
+    else:
+        block = 128
+        n_pairs = q_flat.numel() // 2
+        _fused_qk_complex_rope_kernel[(triton.cdiv(n_pairs, block),)](
+            q_flat,
+            k_flat,
+            freqs,
+            q_out,
+            k_out,
+            n_pairs,
+            n_heads,
+            head_dim,
+            q_flat.stride(0),
+            q_flat.stride(1),
+            q_flat.stride(2),
+            k_flat.stride(0),
+            k_flat.stride(1),
+            k_flat.stride(2),
+            freqs.stride(0),
+            freqs.stride(1),
+            freqs.stride(2),
+            BLOCK=block,
+            num_warps=4,
+        )
     return q_out.view(original_shape), k_out.view(original_shape)
 
 

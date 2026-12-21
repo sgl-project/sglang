@@ -28,6 +28,11 @@ def _neox_reference(
     return apply_rotary_pos_emb_native_eager(q, k, cos, sin)
 
 
+def _complex_reference(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    value = torch.view_as_complex(x.float().view(*x.shape[:-1], -1, 2))
+    return torch.view_as_real(value * freqs.unsqueeze(-2)).flatten(-2).type_as(x)
+
+
 class TestVisionRoPE(CustomTestCase):
     def test_vision_rope(self):
         torch.manual_seed(4)
@@ -202,6 +207,123 @@ class TestVisionRoPE(CustomTestCase):
                 sin,
             )
         )
+
+    def test_vision_complex_rope_vec_shapes_and_dtypes(self):
+        cases = [
+            (1, 16, 64, torch.bfloat16),
+            (512, 13, 72, torch.bfloat16),
+            (512, 16, 64, torch.float16),
+            (512, 12, 96, torch.bfloat16),
+            (512, 12, 128, torch.bfloat16),
+            (513, 12, 256, torch.bfloat16),
+        ]
+        for n_tokens, n_heads, head_dim, dtype in cases:
+            with self.subTest(
+                n_tokens=n_tokens, n_heads=n_heads, head_dim=head_dim, dtype=dtype
+            ):
+                torch.manual_seed(17)
+                qkv = torch.randn(
+                    n_tokens, 3, n_heads, head_dim, device="cuda", dtype=dtype
+                )
+                q, k, _ = qkv.unbind(1)
+                angles = torch.randn(n_tokens, head_dim // 2, device="cuda")
+                freqs = torch.polar(torch.ones_like(angles), angles)
+                actual_q, actual_k = apply_fused_qk_complex_rope(q, k, freqs)
+                self.assertTrue(actual_q.is_contiguous())
+                self.assertTrue(actual_k.is_contiguous())
+                atol = 2 * torch.finfo(dtype).eps
+                torch.testing.assert_close(
+                    actual_q, _complex_reference(q, freqs), rtol=0, atol=atol
+                )
+                torch.testing.assert_close(
+                    actual_k, _complex_reference(k, freqs), rtol=0, atol=atol
+                )
+
+    def test_vision_complex_rope_strided_qkv_slice(self):
+        for n_tokens, n_heads, head_dim, dtype in (
+            (513, 16, 64, torch.bfloat16),
+            (513, 16, 128, torch.bfloat16),
+            (512, 12, 96, torch.float16),
+        ):
+            with self.subTest(
+                n_tokens=n_tokens, n_heads=n_heads, head_dim=head_dim, dtype=dtype
+            ):
+                torch.manual_seed(31)
+                qkv = torch.randn(
+                    n_tokens, 3, n_heads, head_dim, device="cuda", dtype=dtype
+                )
+                q = qkv[:, 0]
+                k = qkv[:, 1]
+                self.assertFalse(q.is_contiguous())
+                self.assertFalse(k.is_contiguous())
+                self.assertEqual(q.stride(0), 3 * n_heads * head_dim)
+                self.assertEqual(q.stride(1), head_dim)
+                self.assertEqual(q.stride(2), 1)
+                angles = torch.randn(n_tokens, head_dim // 2, device="cuda")
+                freqs = torch.polar(torch.ones_like(angles), angles)
+                actual_q, actual_k = apply_fused_qk_complex_rope(q, k, freqs)
+                self.assertTrue(actual_q.is_contiguous())
+                self.assertTrue(actual_k.is_contiguous())
+                atol = 2 * torch.finfo(dtype).eps
+                torch.testing.assert_close(
+                    actual_q, _complex_reference(q, freqs), rtol=0, atol=atol
+                )
+                torch.testing.assert_close(
+                    actual_k, _complex_reference(k, freqs), rtol=0, atol=atol
+                )
+
+    def test_vision_complex_rope_fallback_non_unit_head_stride(self):
+        torch.manual_seed(41)
+        n_tokens, n_heads, head_dim = 512, 12, 64
+        qkv = torch.randn(
+            n_tokens, n_heads, 3, head_dim, device="cuda", dtype=torch.bfloat16
+        )
+        q = qkv[:, :, 0, :]
+        k = qkv[:, :, 1, :]
+        self.assertNotEqual(q.stride(1), head_dim)
+        angles = torch.randn(n_tokens, head_dim // 2, device="cuda")
+        freqs = torch.polar(torch.ones_like(angles), angles)
+        actual_q, actual_k = apply_fused_qk_complex_rope(q, k, freqs)
+        atol = 2 * torch.finfo(torch.bfloat16).eps
+        torch.testing.assert_close(
+            actual_q, _complex_reference(q, freqs), rtol=0, atol=atol
+        )
+        torch.testing.assert_close(
+            actual_k, _complex_reference(k, freqs), rtol=0, atol=atol
+        )
+
+    def test_vision_complex_rope_cuda_graph_capture_and_replay(self):
+        torch.manual_seed(21)
+        n_tokens, n_heads, head_dim = 512, 16, 128
+        qkv = torch.randn(
+            n_tokens, 3, n_heads, head_dim, device="cuda", dtype=torch.bfloat16
+        )
+        q, k, _ = qkv.unbind(1)
+        angles = torch.randn(n_tokens, head_dim // 2, device="cuda")
+        freqs = torch.polar(torch.ones_like(angles), angles)
+        apply_fused_qk_complex_rope(q, k, freqs)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out_q, out_k = apply_fused_qk_complex_rope(q, k, freqs)
+        for seed in (22, 23):
+            torch.manual_seed(seed)
+            qkv.copy_(
+                torch.randn(
+                    n_tokens, 3, n_heads, head_dim, device="cuda", dtype=torch.bfloat16
+                )
+            )
+            new_angles = torch.randn(n_tokens, head_dim // 2, device="cuda")
+            freqs.copy_(torch.polar(torch.ones_like(new_angles), new_angles))
+            graph.replay()
+            torch.cuda.synchronize()
+            atol = 2 * torch.finfo(torch.bfloat16).eps
+            torch.testing.assert_close(
+                out_q, _complex_reference(q, freqs), rtol=0, atol=atol
+            )
+            torch.testing.assert_close(
+                out_k, _complex_reference(k, freqs), rtol=0, atol=atol
+            )
 
 
 if __name__ == "__main__":
