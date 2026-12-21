@@ -63,5 +63,23 @@ def test_3d_and_column_strided_inputs():
     torch.testing.assert_close(out_k, ref_k, atol=2e-2, rtol=2e-2)
 
 
+def test_non_contiguous_weights_match_contiguous_weights():
+    """Strided weight views must read the same values as their contiguous copies."""
+    torch.manual_seed(0)
+    m, d = 16, 64
+    q = torch.randn(m, d, device="cuda", dtype=torch.bfloat16) * 0.5
+    raw = torch.randn(2 * d, device="cuda", dtype=torch.bfloat16) * 0.3
+    w_strided = raw[::2][:d]
+    assert not w_strided.is_contiguous()
+
+    out_q, out_k = fused_qk_rmsnorm_triton(q, w_strided, EPS, q, w_strided, EPS)
+    ref_q, ref_k = fused_qk_rmsnorm_torch(
+        q, w_strided.contiguous(), EPS, q, w_strided.contiguous(), EPS
+    )
+
+    torch.testing.assert_close(out_q, ref_q, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out_k, ref_k, atol=2e-2, rtol=2e-2)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

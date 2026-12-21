@@ -88,6 +88,8 @@ def fused_qk_rmsnorm_triton(
     convention of the aiter ``fused_qk_rmsnorm`` shim used in ``forward_mla``.
     """
     q2d, k2d = _rows(q), _rows(k)
+    q_weight = q_weight.contiguous()
+    k_weight = k_weight.contiguous()
     M, NQ, NK = q2d.shape[0], q2d.shape[1], k2d.shape[1]
     assert k2d.shape[0] == M, f"q has {M} rows, k has {k2d.shape[0]}"
     q_out = torch.empty((M, NQ), dtype=q.dtype, device=q.device)
