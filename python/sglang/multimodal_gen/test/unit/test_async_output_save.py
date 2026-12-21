@@ -16,8 +16,10 @@ import torch
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.utils import _sample_to_uint8_frames
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
-from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler, _DeferredOutput
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+    request_gc,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 
 

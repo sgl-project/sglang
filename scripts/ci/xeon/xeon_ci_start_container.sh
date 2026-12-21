@@ -4,7 +4,9 @@
 #   xeon_ci_start_container.sh --name NAME [--image IMAGE] [-- EXTRA_DOCKER_RUN_ARGS...]
 #
 # PR jobs run the PR's code in this container and are treated as untrusted:
-#   - no Hugging Face token (none in the environment, none in the HF cache view);
+#   - no Hugging Face token (none in the environment, none in the HF cache view),
+#     load cached models offline in server and benchmark subprocesses while
+#     leaving public datasets available to the test process;
 #   - the HF and sgl_eval caches are throwaway overlays over the host caches:
 #     cached files are readable, but every write lands in a per-container upper
 #     layer, so a PR cannot plant files that a later trusted run loads;
@@ -55,8 +57,9 @@ docker rm -f "$NAME" >/dev/null 2>&1 || true
 # ---- Hugging Face token -------------------------------------------------------
 TOKEN_ARGS=()
 if [[ $UNTRUSTED == 1 ]]; then
-  echo "Untrusted (PR) job: starting $NAME without a Hugging Face token."
+  echo "Untrusted (PR) job: starting $NAME without a Hugging Face token, cached models offline."
   unset HF_TOKEN
+  TOKEN_ARGS=(-e SGLANG_TEST_OFFLINE_CACHED_MODELS=1)
 else
   if [[ -z ${HF_TOKEN:-} && -r $HOME/huggingface_token.txt ]]; then
     HF_TOKEN=$(tr -d '[:space:]' < "$HOME/huggingface_token.txt")
