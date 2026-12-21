@@ -82,13 +82,23 @@ class LogprobResult:
             )
 
 
+# Arbitrary; about 20 MB of float64 temporaries per block at a 150k vocabulary.
+_INT_EXACT_LOGPROB_ROWS = 16
+
+
 def input_log_softmax(logits: torch.Tensor) -> torch.Tensor:
     """Log-softmax of input-token logits; under quantization="int_exact" the sampler's exact
     log-softmax, so a token's logprob is the same whether it was decoded or prefilled."""
     if is_int_exact():
         from sglang.kernels.ops.sampling.int_exact_sampling import int_exact_log_softmax
 
-        return int_exact_log_softmax(logits.float())
+        # Row blocks: its float64 temporaries for a whole chunk do not fit beside a full
+        # KV cache; rows are independent, so blocking leaves the bits unchanged.
+        out = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
+        for i in range(0, logits.shape[0], _INT_EXACT_LOGPROB_ROWS):
+            rows = logits[i : i + _INT_EXACT_LOGPROB_ROWS]
+            out[i : i + _INT_EXACT_LOGPROB_ROWS] = int_exact_log_softmax(rows.float())
+        return out
     return torch.nn.functional.log_softmax(logits, dim=-1)
 
 
