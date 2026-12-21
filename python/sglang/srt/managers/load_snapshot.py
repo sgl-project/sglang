@@ -190,6 +190,8 @@ class DisaggregationMetrics(msgspec.Struct, array_like=True):
     # host-staged transfers whose KV landed but wait for device admission.
     decode_host_pool_blocked: int = 0
     decode_host_staged_landed_reqs: int = 0
+    # Bootstrap requests decode reserved KV for (subset of the bootstrap queue).
+    prefill_bootstrap_reserved_reqs: int = 0
 
 
 class QueueMetrics(msgspec.Struct, array_like=True):
@@ -200,6 +202,15 @@ class QueueMetrics(msgspec.Struct, array_like=True):
     paused: int
     retracted: int
     prealloc_ready: int
+
+
+class PrefetchLoadStats(msgspec.Struct, frozen=True):
+    """L3 prefetch queue depth and cumulative transfer counters."""
+
+    num_waiting_prefetch_tokens: int = 0
+    total_prefetch_tokens: int = 0
+    total_prefetch_busy_us: int = 0
+    total_prefetch_reqs: int = 0
 
 
 # LoadSnapshot's nested sub-struct fields; every other struct field is a flat
@@ -262,6 +273,12 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     # Seconds since the most recently evicted GPU KV page was last accessed;
     # None before any GPU KV eviction has occurred.
     gpu_cache_eviction_age_s: Optional[float] = None
+    total_prefill_steps: int = 0
+    # L3 prefetch queue & cumulative transfer counters
+    num_waiting_prefetch_tokens: int = 0
+    total_prefetch_tokens: int = 0
+    total_prefetch_busy_us: int = 0
+    total_prefetch_reqs: int = 0
     # Decode step-time moment sums
     decode_moments: Optional[list[float]] = None
 

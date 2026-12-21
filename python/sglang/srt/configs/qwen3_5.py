@@ -1,7 +1,7 @@
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.qwen3_next import Qwen3NextConfig
-from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig
+from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig, init_qwen3_vl_sub_configs
 
 
 class Qwen3_5VisionConfig(Qwen3VLVisionConfig):
@@ -92,19 +92,7 @@ class Qwen3_5Config(PretrainedConfig):
         tie_word_embeddings=False,
         **kwargs,
     ):
-        if isinstance(vision_config, dict):
-            self.vision_config = self.sub_configs["vision_config"](**vision_config)
-        elif vision_config is None:
-            self.vision_config = self.sub_configs["vision_config"]()
-        else:
-            self.vision_config = vision_config
-
-        if isinstance(text_config, dict):
-            self.text_config = self.sub_configs["text_config"](**text_config)
-        elif text_config is None:
-            self.text_config = self.sub_configs["text_config"]()
-        else:
-            self.text_config = text_config
+        init_qwen3_vl_sub_configs(self, vision_config, text_config)
 
         self.image_token_id = image_token_id
         self.video_token_id = video_token_id

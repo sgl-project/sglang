@@ -99,7 +99,7 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
@@ -153,6 +153,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_forward,
     get_model,
@@ -668,6 +669,9 @@ class KimiK3MoE(nn.Module):
             prefix=add_prefix("experts", prefix),
         )
 
+        # The layer's resolved runner: under --moe-runner-backend auto the global
+        # flag stays "auto" while NVFP4 layers resolve to flashinfer_trtllm.
+        runner_backend = self.experts.runner_backend
         self.topk = TopK(
             top_k=config.num_experts_per_token,
             layer_id=self.layer_idx,
@@ -687,9 +691,10 @@ class KimiK3MoE(nn.Module):
                 if quant_config is None
                 or (
                     config.hidden_act == "situ"
+                    and runner_backend is not None
                     and (
-                        get_moe_runner_backend().is_flashinfer_mxfp4()
-                        or get_moe_runner_backend().is_flashinfer_trtllm()
+                        runner_backend.is_flashinfer_mxfp4()
+                        or runner_backend.is_flashinfer_trtllm()
                     )
                 )
                 # mega pre-dispatch consumes raw topk_ids/topk_weights
@@ -699,7 +704,7 @@ class KimiK3MoE(nn.Module):
             ),
         )
         self.topk.bind_runner_backend(
-            self.experts.runner_backend,
+            runner_backend,
             routing_method_type=self.experts.routing_method_type,
         )
 
@@ -916,14 +921,7 @@ class KimiK3MoE(nn.Module):
         self._hip = KimiK3MoEHip(self) if _is_gfx95 else None
 
     def get_moe_weights(self):
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def _merge_front_weights(self) -> None:
         """Merge shared gate_up + router gate + latent down_proj weights.
@@ -4695,6 +4693,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 quant_config,
                 prefix=language_prefix,
             )
+        self._situ_routed_moe_layers = self._find_situ_routed_moe_layers()
 
     @property
     def model(self):
@@ -4717,6 +4716,60 @@ class KimiK3ForConditionalGeneration(nn.Module):
             logger.info("Precompiled dynamic-token fused K3 vision RoPE kernel")
         if self.vision_tower.precompile_attention_backend():
             logger.info("Precompiled Kimi-K3 vision FA4 kernel")
+
+    def _find_situ_routed_moe_layers(self) -> list[FusedMoE]:
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+        return [
+            module
+            for module in self.modules()
+            if isinstance(module, FusedMoE)
+            and isinstance(module.quant_method, Mxfp4MoEMethod)
+            and module.quant_method.runs_trtllm_situ_routed()
+            and module.num_local_experts > 0
+        ]
+
+    def wants_prefill_autotune(self) -> bool:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            situ_routed_moe_autotune_skipped,
+        )
+
+        # Config and layer structure are identical across a TP group,
+        # so its ranks agree here; a split decision would hang the collective tuning.
+        return (
+            # Decode's warmup already covers its batch sizes.
+            get_disagg().disaggregation_mode == "prefill"
+            # Without an a2a backend or DP attention,
+            # a forward's MoE rows are this rank's prefill chunk,
+            # which the tuned token ceiling bounds.
+            and get_moe_a2a_backend().is_none()
+            and not is_dp_attention_enabled()
+            and not situ_routed_moe_autotune_skipped()
+            and bool(self._situ_routed_moe_layers)
+        )
+
+    @torch.inference_mode()
+    def autotune_prefill_kernels(self, num_tokens: int, *, dtype: torch.dtype) -> int:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            tune_situ_routed_moe,
+        )
+
+        if not self._situ_routed_moe_layers:
+            return 0
+        # All SiTU routed-MoE layers share one tactic key, so one layer covers them.
+        layer = self._situ_routed_moe_layers[0]
+        tuned = tune_situ_routed_moe(
+            layer.quant_method.trtllm_gen_quant_info(layer),
+            num_tokens=num_tokens,
+            top_k=layer.top_k,
+        )
+        if tuned:
+            logger.info(
+                "FlashInfer prefill autotune: SiTU routed MoE at M=%d (%d layers).",
+                num_tokens,
+                len(self._situ_routed_moe_layers),
+            )
+        return int(tuned)
 
     def get_input_embeddings(self):
         if self.language_model is None:
