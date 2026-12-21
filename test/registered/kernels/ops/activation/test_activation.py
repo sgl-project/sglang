@@ -7,6 +7,8 @@ import torch.nn.functional as F
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.activation.activation import (
     SUPPORTED_ACTIVATIONS,
+    new_gelu,
+    quick_gelu,
     relu2,
     run_activation,
     silu_and_mul_with_activation_rounding,
@@ -262,26 +264,141 @@ UNARY_SHAPES = get_ci_test_range(
 )
 
 
+UNARY_TAIL_SHAPES = [
+    (0, 128),
+    (1,),
+    (15,),
+    (7, 19),
+    (3, 5, 17),
+]
+
+UNARY_OPS = {"relu2": relu2, "new_gelu": new_gelu, "quick_gelu": quick_gelu}
+
+
+def _unary_reference(op_name: str, x: torch.Tensor) -> torch.Tensor:
+    xf = x.float()
+    if op_name == "relu2":
+        return F.relu(xf).pow(2).to(dtype=x.dtype)
+    if op_name == "new_gelu":
+        return F.gelu(xf, approximate="tanh").to(dtype=x.dtype)
+    if op_name == "quick_gelu":
+        return (xf * torch.sigmoid(1.702 * xf)).to(dtype=x.dtype)
+    raise ValueError(f"Unknown unary op: {op_name}")
+
+
+def _unary_tolerances(dtype: torch.dtype) -> tuple[float, float]:
+    return (1e-6, 1e-6) if dtype == torch.float32 else _tolerances(dtype)
+
+
+@pytest.mark.parametrize("op_name", UNARY_OPS)
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("shape", UNARY_SHAPES)
-def test_relu2_correctness(dtype: torch.dtype, shape: tuple[int, ...]) -> None:
-    x = torch.randn(shape, dtype=dtype, device="cuda")
-    out = relu2(x)
-    expected = F.relu(x.float()).pow(2).to(dtype=dtype)
-    atol, rtol = _tolerances(dtype)
+@pytest.mark.parametrize("shape", [*UNARY_SHAPES, *UNARY_TAIL_SHAPES])
+def test_unary_activation_correctness(
+    op_name: str, dtype: torch.dtype, shape: tuple[int, ...]
+) -> None:
+    x = torch.randn(shape, dtype=dtype, device="cuda") * 3.0
+    out = UNARY_OPS[op_name](x)
+    expected = _unary_reference(op_name, x)
+    atol, rtol = _unary_tolerances(dtype)
     torch.testing.assert_close(out, expected, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("op_name", UNARY_OPS)
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("shape", UNARY_SHAPES)
-def test_relu2_out_param(dtype: torch.dtype, shape: tuple[int, ...]) -> None:
-    x = torch.randn(shape, dtype=dtype, device="cuda")
+@pytest.mark.parametrize("shape", [*UNARY_SHAPES, *UNARY_TAIL_SHAPES])
+def test_unary_activation_out_param(
+    op_name: str, dtype: torch.dtype, shape: tuple[int, ...]
+) -> None:
+    x = torch.randn(shape, dtype=dtype, device="cuda") * 3.0
     out = torch.empty(shape, dtype=dtype, device="cuda")
-    result = relu2(x, out)
+    result = UNARY_OPS[op_name](x, out)
     assert result is out
-    expected = F.relu(x.float()).pow(2).to(dtype=dtype)
-    atol, rtol = _tolerances(dtype)
+    expected = _unary_reference(op_name, x)
+    atol, rtol = _unary_tolerances(dtype)
     torch.testing.assert_close(out, expected, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(
+    torch.version.cuda is None, reason="CUDA unary activation layer test"
+)
+@pytest.mark.parametrize("op_name", UNARY_OPS)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_unary_layer_dispatch_compile_and_cudagraph(
+    op_name: str, dtype: torch.dtype
+) -> None:
+    from sglang.srt.layers.activation import NewGELU, QuickGELU, ReLU2
+
+    layer = {"relu2": ReLU2, "new_gelu": NewGELU, "quick_gelu": QuickGELU}[op_name]()
+    op_fn = UNARY_OPS[op_name]
+    atol, rtol = _unary_tolerances(dtype)
+
+    base = torch.randn((8, 256), dtype=dtype, device="cuda")
+    strided = base[:, ::2]
+    assert not strided.is_contiguous()
+    torch.testing.assert_close(
+        layer(strided), layer.forward_native(strided), atol=atol, rtol=rtol
+    )
+
+    unaligned = base.view(-1)[1 : 1 + 7 * 129].view(7, 129)
+    assert unaligned.is_contiguous() and unaligned.data_ptr() % 16 != 0
+    torch.testing.assert_close(
+        op_fn(unaligned), _unary_reference(op_name, unaligned), atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(
+        layer(unaligned), _unary_reference(op_name, unaligned), atol=atol, rtol=rtol
+    )
+
+    inplace_aligned = base.clone()
+    assert op_fn(inplace_aligned, inplace_aligned) is inplace_aligned
+    torch.testing.assert_close(
+        inplace_aligned, _unary_reference(op_name, base), atol=atol, rtol=rtol
+    )
+    inplace_buf = base.clone()
+    inplace_unaligned = inplace_buf.view(-1)[1 : 1 + 7 * 129].view(7, 129)
+    assert op_fn(inplace_unaligned, inplace_unaligned) is inplace_unaligned
+    torch.testing.assert_close(
+        inplace_unaligned, _unary_reference(op_name, unaligned), atol=atol, rtol=rtol
+    )
+    with pytest.raises(AssertionError, match="Output shape"):
+        op_fn(base, torch.empty(base.numel(), dtype=dtype, device="cuda"))
+
+    torch._dynamo.reset()
+    x = torch.randn((33, 515), dtype=dtype, device="cuda")
+    compiled = torch.compile(layer, fullgraph=True)
+    torch.testing.assert_close(
+        compiled(x), _unary_reference(op_name, x), atol=atol, rtol=rtol
+    )
+    torch.testing.assert_close(
+        compiled(unaligned), _unary_reference(op_name, unaligned), atol=atol, rtol=rtol
+    )
+
+    gx = torch.randn((64, 1024), dtype=dtype, device="cuda")
+    gout = layer(gx)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gout = layer(gx)
+    gx.neg_()
+    graph.replay()
+    torch.testing.assert_close(
+        gout, _unary_reference(op_name, gx), atol=atol, rtol=rtol
+    )
+
+
+@pytest.mark.parametrize(
+    "cls_name, jit_name", [("NewGELU", "new_gelu"), ("ReLU2", "relu2")]
+)
+def test_unary_layer_hip_dispatch_without_cuda_imports(
+    monkeypatch: pytest.MonkeyPatch, cls_name: str, jit_name: str
+) -> None:
+    """ROCm skips the _is_cuda JIT imports; HIP dispatch must not fall through to forward_cuda."""
+    import sglang.kernels.fused_op as fused_op_mod
+    import sglang.srt.layers.activation as act_layers
+
+    monkeypatch.setattr(fused_op_mod, "_platform_key", lambda: "hip")
+    monkeypatch.delattr(act_layers, jit_name, raising=False)
+    layer = getattr(act_layers, cls_name)()
+    x = torch.randn((4, 32), dtype=torch.bfloat16, device="cuda")
+    torch.testing.assert_close(layer(x), layer.forward_native(x), atol=0.0, rtol=0.0)
 
 
 def test_relu2_negative_inputs_zeroed() -> None:

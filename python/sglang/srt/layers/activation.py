@@ -71,6 +71,14 @@ def _jit_act_supported(out: torch.Tensor) -> bool:
     return out.shape[-1] % (_jit_act_max_vec_bytes // out.dtype.itemsize) == 0
 
 
+def _jit_unary_act_supported(x: torch.Tensor) -> bool:
+    return x.is_contiguous() and x.dtype in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    )
+
+
 if _is_cuda:
     from sgl_kernel import gelu_and_mul as _sgl_gelu_and_mul
     from sgl_kernel import gelu_tanh_and_mul as _sgl_gelu_tanh_and_mul
@@ -83,6 +91,8 @@ if _is_cuda:
         gelu_tanh_and_mul as _jit_gelu_tanh_and_mul,
     )
     from sglang.kernels.ops.activation.activation import (
+        new_gelu,
+        quick_gelu,
         relu2,
     )
     from sglang.kernels.ops.activation.activation import (
@@ -322,7 +332,12 @@ class NewGELU(BaseFusedOp):
         return 0.5 * x * (1.0 + torch.tanh(c * (x + 0.044715 * torch.pow(x, 3.0))))
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
-        # TODO: Implement the CUDA kernel for NewGELU in sgl-kernel
+        if _jit_unary_act_supported(x):
+            return new_gelu(x)
+        return self.forward_native(x)
+
+    def forward_hip(self, x: torch.Tensor) -> torch.Tensor:
+        # new_gelu is imported under _is_cuda only.
         return self.forward_native(x)
 
     def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
@@ -352,7 +367,9 @@ class ReLU2(BaseFusedOp):
         return x * x
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
-        return relu2(x)
+        if _jit_unary_act_supported(x):
+            return relu2(x)
+        return self.forward_native(x)
 
     def forward_hip(self, x: torch.Tensor) -> torch.Tensor:
         # The JIT relu2 kernel is CUDA-only and not imported on ROCm.
@@ -364,6 +381,8 @@ class QuickGELU(BaseFusedOp):
         return x * torch.sigmoid(1.702 * x)
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+        if _jit_unary_act_supported(x):
+            return quick_gelu(x)
         return self.forward_native(x)
 
     def forward_hip(self, x: torch.Tensor) -> torch.Tensor:

@@ -207,6 +207,14 @@ register_op(
     spec.CUDA_ONLY,
     module="activation",
 )
+for _fn in ("relu2", "new_gelu", "quick_gelu"):
+    register_op(
+        f"activation.{_fn}",
+        KernelBackend.JIT,
+        spec.CUDA_OR_HIP,
+        module="activation",
+    )
+del _fn
 
 
 # MXFP8-quantizing SwiGLU producers; registered for inventory.

@@ -20,6 +20,7 @@ enum class ActivationKind : uint32_t {
   kGELU,
   kGELUTanh,
   kReLU2,
+  kQuickGELU,
 };
 
 template <ActivationKind kAct, bool kFastMath>
@@ -32,6 +33,8 @@ SGL_DEVICE float apply_activation_f32(float x_f32) {
     return device::activation::gelu_tanh<kFastMath>(x_f32);
   } else if constexpr (kAct == ActivationKind::kReLU2) {
     return device::activation::relu2<kFastMath>(x_f32);
+  } else if constexpr (kAct == ActivationKind::kQuickGELU) {
+    return device::activation::quick_gelu<kFastMath>(x_f32);
   } else {
     static_assert(host::dependent_false_v<decltype(kAct)>, "unsupported activation kind");
     return 0.0f;
@@ -123,27 +126,52 @@ __global__ void act_and_mul_kernel(const __grid_constant__ ActivationParams para
 }
 
 struct UnaryActivationParams {
-  const void* __restrict__ input;
-  void* __restrict__ out;
-  uint32_t num_vecs;
+  const void* input;
+  void* out;
+  uint32_t num_elems;
+  bool aligned;
 };
 
 template <typename T, ActivationKind kAct, bool kUsePDL, bool kFastMath>
 __global__ void act_kernel(const __grid_constant__ UnaryActivationParams params) {
   using namespace device;
-  constexpr auto kVecSize = kMaxVecBytes / sizeof(T);
-  using vec_t = AlignedVector<T, kMaxVecBytes / sizeof(T)>;
-  const auto vec_id = blockIdx.x * blockDim.x + threadIdx.x;
-  if (vec_id >= params.num_vecs) return;
+  constexpr uint32_t kVecSize = kMaxVecBytes / sizeof(T);
+  using vec_t = AlignedVector<T, kVecSize>;
+  const uint32_t num_vecs = params.num_elems / kVecSize;
+  const uint32_t tail = params.num_elems % kVecSize;
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= num_vecs + tail) return;
+
   PDLWaitPrimary<kUsePDL>();
-  vec_t in;
-  in.load(assume_global(params.input), vec_id);
-  vec_t out;
+  const auto* in_ptr = assume_global(params.input);
+  auto* out_ptr = assume_global(params.out);
+  if (tid < num_vecs) {
+    if (params.aligned) {
+      vec_t in;
+      in.load(in_ptr, tid);
+      vec_t out;
 #pragma unroll
-  for (int i = 0; i < kVecSize; ++i) {
-    out[i] = device::cast<T>(apply_activation_f32<kAct, kFastMath>(device::cast<fp32_t>(in[i])));
+      for (uint32_t i = 0; i < kVecSize; ++i) {
+        out[i] = cast<T>(apply_activation_f32<kAct, kFastMath>(cast<fp32_t>(in[i])));
+      }
+      out.store(out_ptr, tid);
+    } else {
+      const uint32_t base = tid * kVecSize;
+      T in[kVecSize];
+#pragma unroll
+      for (uint32_t i = 0; i < kVecSize; ++i) {
+        in[i] = load_as<T>(in_ptr, base + i);
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kVecSize; ++i) {
+        store_as<T>(out_ptr, cast<T>(apply_activation_f32<kAct, kFastMath>(cast<fp32_t>(in[i]))), base + i);
+      }
+    }
+  } else {
+    const uint32_t idx = num_vecs * kVecSize + (tid - num_vecs);
+    const T x = load_as<T>(in_ptr, idx);
+    store_as<T>(out_ptr, cast<T>(apply_activation_f32<kAct, kFastMath>(cast<fp32_t>(x))), idx);
   }
-  out.store(params.out, vec_id);
   PDLTriggerSecondary<kUsePDL>();
 }
 
@@ -480,6 +508,10 @@ struct ActivationKernel {
     using namespace host;
     if (type == "relu2") {
       return ActivationKernel::template unary_kernel<ActivationKind::kReLU2>;
+    } else if (type == "gelu_tanh") {
+      return ActivationKernel::template unary_kernel<ActivationKind::kGELUTanh>;
+    } else if (type == "quick_gelu") {
+      return ActivationKernel::template unary_kernel<ActivationKind::kQuickGELU>;
     } else {
       Panic("unsupported unary activation type: ", type);
     }
@@ -489,28 +521,30 @@ struct ActivationKernel {
   static void run_unary_activation(const tvm::ffi::TensorView input, const tvm::ffi::TensorView out, std::string type) {
     using namespace host;
 
-    auto N = SymbolicSize{"num_tokens"};
-    auto D = SymbolicSize{"hidden"};
+    auto N = SymbolicSize{"num_elements"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, D})  //
+    TensorMatcher({N})  //
         .with_dtype<T>()
         .with_device(device_)
         .verify(out)
         .verify(input);
 
-    const auto num_elems = static_cast<int64_t>(N.unwrap()) * D.unwrap();
+    const auto num_elems = N.unwrap();
     const auto device = device_.unwrap();
     if (num_elems == 0) return;
-    RuntimeCheck(num_elems % kVecSize == 0, "num elements must be divisible by vector size");
-    const auto num_vecs = num_elems / kVecSize;
-    RuntimeCheck(num_vecs <= std::numeric_limits<uint32_t>::max(), "too many items for 32-bit indexing");
-    const auto num_blocks = div_ceil(static_cast<uint32_t>(num_vecs), kBlockSize);
+    RuntimeCheck(num_elems <= std::numeric_limits<uint32_t>::max(), "too many elements for 32-bit indexing");
+    const auto n = static_cast<uint32_t>(num_elems);
+    const uint32_t num_items = (n / kVecSize) + (n % kVecSize);
+    const uint32_t num_blocks = div_ceil(num_items, kBlockSize);
+    const auto in_addr = reinterpret_cast<std::uintptr_t>(input.data_ptr());
+    const auto out_addr = reinterpret_cast<std::uintptr_t>(out.data_ptr());
     const auto params = UnaryActivationParams{
         .input = input.data_ptr(),
         .out = out.data_ptr(),
-        .num_vecs = static_cast<uint32_t>(num_vecs),
+        .num_elems = n,
+        .aligned = ((in_addr | out_addr) % device::kMaxVecBytes) == 0,
     };
     const auto kernel = select_unary_kernel(type);
     LaunchKernel(num_blocks, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);

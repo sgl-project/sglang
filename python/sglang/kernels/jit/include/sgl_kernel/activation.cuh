@@ -164,6 +164,13 @@ SGL_DEVICE float gelu_tanh(float x) {
   }
 }
 
+/// \brief QuickGELU: x * sigmoid(1.702 * x).
+template <bool kFastMath = true>
+SGL_DEVICE float quick_gelu(float x) {
+  constexpr float kAlpha = 1.702f;
+  return x * sigmoid<kFastMath>(kAlpha * x);
+}
+
 /// \brief softplus(x) = log(1 + e^x).
 template <bool kFastMath = true>
 SGL_DEVICE float softplus(float x) {
