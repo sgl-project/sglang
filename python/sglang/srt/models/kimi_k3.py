@@ -4668,14 +4668,6 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # shard work across ranks image-wise via the DP runner.
         self.use_data_parallel = True
 
-        self._skip_vision = config.language_only or config.language_model_only
-        if not self._skip_vision:
-            self.vision_tower = KimiK3VisionTower(config.vision_config)
-            self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
-        else:
-            self.vision_tower = None
-            self.mm_projector = None
-
         self.language_model = None
         if not config.encoder_only:
             quant_description = getattr(quant_config, "quant_description", {})
@@ -4694,6 +4686,37 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 prefix=language_prefix,
             )
         self._situ_routed_moe_layers = self._find_situ_routed_moe_layers()
+
+        is_first_pp_rank = (
+            self.language_model is None or self.language_model.pp_group.is_first_rank
+        )
+        try:
+            disagg = get_disagg()
+        except ValueError:
+            disagg = None
+        is_pd_decode_without_vision = (
+            self.language_model is not None
+            and disagg is not None
+            and disagg.disaggregation_mode == "decode"
+            and disagg.disaggregation_transfer_backend != "fake"
+            and not disagg.enable_pd_role_switch
+        )
+        # Non-first PP ranks receive hidden states via pp_proxy_tensors and
+        # PD decode ranks receive prefilled KV cache; neither invokes the vision
+        # encoder (guarded in mm_utils.prepare_mm_inputs) or needs vision kernel
+        # precompilation.
+        self._skip_vision = (
+            config.language_only
+            or config.language_model_only
+            or not is_first_pp_rank
+            or is_pd_decode_without_vision
+        )
+        if not self._skip_vision:
+            self.vision_tower = KimiK3VisionTower(config.vision_config)
+            self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
+        else:
+            self.vision_tower = None
+            self.mm_projector = None
 
     @property
     def model(self):
@@ -4851,8 +4874,12 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         if self.vision_tower is None:
-            # The tokenizer refuses images first; this only names a missed path.
-            raise ValueError("Kimi-K3 text-only servers have no vision tower")
+            # Text-only servers refuse images in the tokenizer; non-first PP
+            # and PD decode ranks are gated before invoking the vision tower.
+            raise ValueError(
+                "Kimi-K3 has no vision tower on this rank "
+                "(text-only mode, non-first PP rank, or PD decode rank)"
+            )
         device = self.vision_tower.device
         target_dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_grid_thws = []
