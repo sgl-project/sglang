@@ -1077,16 +1077,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self._init_prefill_conv_block_table(forward_batch)
 
     def _fold_decode_ring_before_extend(self, forward_batch: ForwardBatch) -> None:
-        pool = getattr(self, "state_pool", None)
-        if (
-            pool is None
-            or not pool.enable_linear_replayssm
-            or pool.replayssm_is_kda
-            or pool.linear_replayssm_cache_len == 1
-        ):
-            return
         # Decode and verify graph replay views lack logical_forward_mode.
         if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            return
+        if not self._replayssm_enabled():
+            return
+        pool = self.state_pool
+        if pool.replayssm_is_kda or pool.linear_replayssm_cache_len == 1:
             return
         # Eager relabels MIXED as EXTEND. A DP-padded decode still runs the
         # decode kernel and has already advanced its cursor.
