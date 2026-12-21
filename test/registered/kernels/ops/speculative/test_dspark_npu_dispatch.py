@@ -7,6 +7,10 @@ import torch
 import torch_npu  # noqa: F401
 from torch_npu.contrib import transfer_to_npu  # noqa: F401
 
+# Match init_npu_backend(): undo transfer_to_npu's torch.cuda mocking.
+torch.cuda.is_available = lambda: False
+torch.cuda.get_device_capability = lambda device=None: (0, 0)
+
 # triton>=3.6 picks its backend through CudaDriver.is_active(), which becomes
 # active as soon as torch.cuda.is_available() is True. transfer_to_npu maps
 # torch.cuda onto NPU, so both the Ascend and the NVIDIA driver look active.
