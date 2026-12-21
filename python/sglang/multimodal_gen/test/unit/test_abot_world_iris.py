@@ -134,10 +134,58 @@ def test_iris_multi_output_denoising(cuda_platform, iris_model_path):
             return torch.zeros_like(latent)
 
     scheduler = SelfForcingFlowMatchScheduler(num_inference_steps=1000)
-    result = IrisDenoisingStage(Transformer(), scheduler).forward(batch, server_args)
+    stage = IrisDenoisingStage(Transformer(), scheduler)
+    result = stage(batch, server_args)
+    assert "IrisDenoisingStage" in result.metrics.denoising_stages
     assert result.latents.shape == (2, 2, 4, 2, 2)
     torch.testing.assert_close(result.latents[0, :, 0], result.latents[1, :, 0])
     assert not torch.equal(result.latents[0, :, 1:], result.latents[1, :, 1:])
+
+
+def test_iris_flow_shift_is_request_local(cuda_platform, iris_model_path):
+    """A shift override must match a dedicated scheduler and leave the next request alone."""
+    server_args = ServerArgs.from_kwargs(model_path=iris_model_path)
+    set_global_server_args(server_args)
+    timesteps = []
+
+    class Transformer:
+        blocks = []
+
+        def act_control_adapter(self, keys, height, width):
+            return None
+
+        def __call__(self, latent, timestep, context, action, cache, *, commit=False):
+            if not commit:
+                timesteps.append(timestep.item())
+            return torch.ones_like(latent)
+
+    def make_stage(shift):
+        scheduler = SelfForcingFlowMatchScheduler(
+            num_inference_steps=1000, shift=shift, sigma_min=0.0, extra_one_step=True
+        )
+        return IrisDenoisingStage(Transformer(), scheduler)
+
+    def sample(stage, flow_shift=None):
+        timesteps.clear()
+        batch = Req(
+            sampling_params=IrisSamplingParams(flow_shift=flow_shift),
+            prompt_embeds=[torch.ones(1, 3, 4)],
+            image_latent=torch.ones(1, 2, 1, 2, 2),
+            generator=[torch.Generator().manual_seed(42)],
+        )
+        return stage(batch, server_args).latents
+
+    stage = make_stage(5.0)
+    shifted = sample(stage, flow_shift=3.0)
+    assert timesteps == pytest.approx([1000, 900, 750, 500])
+    torch.testing.assert_close(shifted, sample(make_stage(3.0)))
+    torch.testing.assert_close(sample(stage), sample(make_stage(5.0)))
+
+
+@pytest.mark.parametrize("shift", [0, -1, float("nan"), float("inf")])
+def test_iris_rejects_invalid_flow_shift(shift):
+    with pytest.raises(ValueError, match="flow_shift"):
+        IrisSamplingParams(flow_shift=shift)
 
 
 def test_held_action_matches_pixel_unshuffle():

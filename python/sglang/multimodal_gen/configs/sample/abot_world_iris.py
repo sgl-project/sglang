@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 
 from sglang.multimodal_gen.configs.sample.wan import Wan2_2_TI2V_5B_SamplingParam
+from sglang.multimodal_gen.configs.utils import optional_positive_finite_float
 
 
 @dataclass
@@ -35,6 +36,7 @@ class IrisSamplingParams(Wan2_2_TI2V_5B_SamplingParam):
 
     def _validate(self) -> None:
         super()._validate()
+        optional_positive_finite_float(self.flow_shift, "flow_shift")
         if self.return_trajectory_latents or self.return_trajectory_decoded:
             raise ValueError(
                 "Iris does not support return_trajectory_latents or return_trajectory_decoded"

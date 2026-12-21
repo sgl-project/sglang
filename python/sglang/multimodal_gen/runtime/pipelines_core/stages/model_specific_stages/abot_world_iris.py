@@ -3,6 +3,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
@@ -58,6 +59,10 @@ class IrisDenoisingStage(PipelineStage):
         self.transformer = transformer
         self.scheduler = scheduler
 
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.DENOISER
+
     def component_uses(self, server_args, stage_name=None):
         return [
             ComponentUse(
@@ -86,9 +91,13 @@ class IrisDenoisingStage(PipelineStage):
         _, channels, _, h, w = first.shape
         cache = [IrisLayerCache() for _ in model.blocks]
         latents = [first]
+        scheduler = self.scheduler
+        if batch.flow_shift is not None:
+            # Rebuild the shifted grid for this request without changing the default.
+            scheduler = scheduler.from_config(scheduler.config, shift=batch.flow_shift)
         indices = [0, 250, 500, 750]
-        steps = self.scheduler.timesteps[indices].to(first.device)
-        sigmas = self.scheduler.sigmas[indices].to(first.device)
+        steps = scheduler.timesteps[indices].to(first.device)
+        sigmas = scheduler.sigmas[indices].to(first.device)
         clean_time = steps.new_zeros(b)
         generators = batch.generator
 
@@ -119,7 +128,7 @@ class IrisDenoisingStage(PipelineStage):
                     first.dtype
                 )
                 if i + 1 < len(steps):
-                    noisy = self.scheduler.add_noise(
+                    noisy = scheduler.add_noise(
                         clean.flatten(0, 1),
                         draw_noise().flatten(0, 1),
                         steps[i + 1].expand(b * 3),
