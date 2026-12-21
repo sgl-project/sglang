@@ -13,6 +13,9 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    GDNReplaySSMDispatcher,
+)
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateDType,
@@ -38,7 +41,7 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 _KERNELS = "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode"
 _BACKEND = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
 _LINEAR_UTILS = "sglang.srt.layers.attention.linear.utils"
-_GDN_COMMIT = f"{_KERNELS}.commit_gdn_replayssm_after_verify"
+_GDN_COMMIT = f"{_KERNELS}.GDNReplaySSMDispatcher.commit_after_verify"
 _GDN_BACKEND = "sglang.srt.layers.attention.linear.gdn_backend"
 DRAFT_TOKENS = 8
 
@@ -99,6 +102,7 @@ def _hybrid_backend(mamba_pool, spec_state, cache_indices, track_slots=None):
     hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
     hybrid.linear_attn_backend = SimpleNamespace(
         state_pool=mamba_pool,
+        replayssm_dispatcher=GDNReplaySSMDispatcher,
         forward_state_slots=forward_state_slots,
         # The ring rows the verify resolved; on static pools, the request rows.
         request_units=None,
@@ -288,6 +292,11 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
                 )
                 self.assertEqual(kwargs["replay_indices"].tolist(), [12, 15, 13, 17])
                 self.assertIs(kwargs["write_pos"], pool.replayssm_spec_write_pos)
+                # The fold uses the backend's ring kernels, as verify and commit do.
+                self.assertIs(
+                    kwargs["commit_circular"],
+                    GDNAttnBackend.replayssm_dispatcher.commit_circular,
+                )
 
     def test_skips_only_where_no_extend_row_can_have_decoded(self):
         """Mixed chunking and streaming sessions bring decoded rows into an
