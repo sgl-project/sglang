@@ -1443,7 +1443,8 @@ def decode_attention_fwd(
     # ROCm/AMD CDNA3/CDNA4 only: Lean is tuned and validated on MI300X/MI355X (gfx94x/gfx95x);
     # RDNA (wave32/WMMA, 64 KiB LDS, no 8-XCD) and other GPUs use the standard kernel.
     if (
-        _lean_arch_ok()
+        enable_lean
+        and _lean_arch_ok()
         and _lean_head_dim_ok(k_buffer.shape[-1], v_buffer.shape[-1])
         and _should_use_lean_decode(
             enable_lean, logit_cap, sinks, xai_temperature_len, score_mod
@@ -1540,6 +1541,7 @@ _LEAN_BLOCK_M = 16
 _NUM_CU = None
 
 
+@functools.lru_cache(maxsize=1)
 def _lean_arch_ok() -> bool:
     """Whether the current GPU architecture supports the Lean decode kernel.
 
