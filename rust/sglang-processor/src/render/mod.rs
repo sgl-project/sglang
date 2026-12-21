@@ -67,8 +67,9 @@ pub enum OneOrMany<T> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChatPrepareOptions {
     /// Standalone hosts without a Python engine fallback can allow tool
-    /// schemas containing `pattern` or `patternProperties` after structural
-    /// Draft 2020-12 meta-schema validation passes across all tools.
+    /// schemas whose `pattern` or `patternProperties` use Python-only regex
+    /// constructs after structural Draft 2020-12 and definite syntax validation
+    /// pass across all tools.
     pub allow_unverified_schema_regex: bool,
 }
 
@@ -1605,7 +1606,7 @@ mod tests {
                     "name": "match_id",
                     "parameters": {
                         "type": "object",
-                        "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}},
+                        "properties": {"id": {"type": "string", "pattern": "^(?=AB)AB"}},
                     },
                 },
             }],
@@ -1740,7 +1741,7 @@ mod tests {
                     "name": "match_id",
                     "parameters": {
                         "type": "object",
-                        "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}},
+                        "properties": {"id": {"type": "string", "pattern": "^(?=AB)AB"}},
                     },
                 },
             }],

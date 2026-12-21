@@ -16,6 +16,7 @@ render = [
     "dep:dynamo-renderer",
     "dep:minijinja",
     "dep:jsonschema",
+    "dep:regex",
     "dep:deepseek-recipe",
     "dep:deepseek-recipe-core",
     "dep:deepseek-recipe-encoding",

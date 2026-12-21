@@ -355,7 +355,7 @@ fn prepare_and_encode_with_options_and_validated_chat_with_tools() {
                 "name": "match_id",
                 "parameters": {
                     "type": "OBJECT",
-                    "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}}
+                    "properties": {"id": {"type": "string", "pattern": "^(?=AB)AB"}}
                 }
             }
         }],
@@ -686,9 +686,10 @@ fn prepared_chat_encode_handles_special_tokens_kimi_chunking_legacy_mm_and_fasto
     assert!(rec_mm.encode_calls.lock().unwrap().is_empty());
     assert_eq!(rec_mm.segment_calls.lock().unwrap().len(), 1);
 
-    // 4. `ValidatedTokenizeChat::new` checks regex schemas inside `messages[0]["tools"]`
-    // and respects `allow_unverified_schema_regex: true`.
-    let msg_regex_req = json!({
+    // 4. `ValidatedTokenizeChat::new` and `ValidatedChat::with_tools` verify portable regexes
+    // directly, decline Python-only constructs unless `allow_unverified_schema_regex: true`,
+    // and reject definite invalid regexes (including cross-tool `[unverified, invalid]`) under both.
+    let portable_msg_req = json!({
         "messages": [
             {
                 "role": "system",
@@ -698,6 +699,33 @@ fn prepared_chat_encode_handles_special_tokens_kimi_chunking_legacy_mm_and_fasto
                     "function": {
                         "name": "msg_tool",
                         "parameters": {"type": "string", "pattern": "^[0-9]+$"}
+                    }
+                }]
+            },
+            {"role": "user", "content": "hi"},
+        ]
+    });
+    ValidatedTokenizeChat::new(
+        portable_msg_req.clone(),
+        &defaults,
+        ChatPrepareOptions::default(),
+    )
+    .unwrap();
+    let (_, portable_tools) =
+        ValidatedChat::with_tools(portable_msg_req, &defaults, ChatPrepareOptions::default())
+            .unwrap();
+    assert_eq!(portable_tools.len(), 1);
+
+    let msg_regex_req = json!({
+        "messages": [
+            {
+                "role": "system",
+                "content": "sys",
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "msg_tool",
+                        "parameters": {"type": "string", "pattern": "^(?=0)[0-9]+$"}
                     }
                 }]
             },
@@ -725,6 +753,29 @@ fn prepared_chat_encode_handles_special_tokens_kimi_chunking_legacy_mm_and_fasto
         allowed.prepare(&hf, &defaults, false).unwrap().into_text(),
         "sys"
     );
+
+    let cross_tool_bad_regex = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {"type": "function", "function": {"name": "t0", "parameters": {"type": "string", "pattern": "^(?=a)a"}}},
+            {"type": "function", "function": {"name": "t1", "parameters": {"type": "string", "pattern": "[unclosed"}}},
+        ]
+    });
+    for allow_unverified_schema_regex in [false, true] {
+        let opts = ChatPrepareOptions {
+            allow_unverified_schema_regex,
+        };
+        assert!(matches!(
+            ValidatedTokenizeChat::new(cross_tool_bad_regex.clone(), &defaults, opts),
+            Err(TemplateError::Renderer { ref message })
+                if message == "Tool 1 function has invalid 'parameters' schema: '[unclosed' is not a 'regex'"
+        ));
+        assert!(matches!(
+            ValidatedChat::with_tools(cross_tool_bad_regex.clone(), &defaults, opts),
+            Err(TemplateError::Renderer { ref message })
+                if message == "Tool 1 function has invalid 'parameters' schema: '[unclosed' is not a 'regex'"
+        ));
+    }
 
     // 5. `Fastokens` backend encodes `PreparedChat` identically to `HuggingFace` on `tiny-chat`.
     let fixture = host_parity::fixture("shared-jinja");
