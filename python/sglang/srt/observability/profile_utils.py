@@ -269,20 +269,14 @@ class _ProfilerBase(ABC):
             inners.append(_ProfilerRocprof(**kwargs))
         if "CUDA_PROFILER" in activities and not ("ROCPROF" in activities and is_hip()):
             inners.append(_ProfilerCudart(**kwargs))
-        if current_platform.is_out_of_tree():
-            if current_platform.get_torch_profiler_activity_str() in activities:
-                inners.append(
-                    _ProfilerTorch(
-                        **kwargs,
-                        activities=activities,
-                        with_stack=with_stack,
-                        record_shapes=record_shapes,
-                    )
-                )
         if (
             "CPU" in activities
             or "GPU" in activities
             or (current_platform.is_mlu() and "MLU" in activities)
+            or (
+                current_platform.is_out_of_tree()
+                and current_platform.get_torch_profiler_activity_str() in activities
+            )
         ):
             inners.append(
                 _ProfilerTorch(
