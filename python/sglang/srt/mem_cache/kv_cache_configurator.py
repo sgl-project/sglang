@@ -123,6 +123,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_mm,
     get_model,
+    get_observability,
     get_parallel,
     get_platform,
     get_schedule,
@@ -3962,15 +3963,9 @@ class KVCacheConfigurator:
 
         return base + additional_ratio
 
-    def _apply_token_constraints(self, token_capacity: int) -> int:
-        """Apply external constraints to token capacity: user cap, PP sync.
-
-        Page alignment is handled by the configurator, not here.
-        If constraints change the value, the configurator re-runs and re-aligns.
-        """
+    def _apply_local_token_cap(self, token_capacity: int) -> int:
+        """Apply the user-specified --max-total-tokens ceiling locally."""
         user_limit = get_schedule().max_total_tokens
-
-        # Apply user-specified upper bound
         if user_limit is not None:
             if user_limit > token_capacity:
                 logger.warning(
@@ -3978,8 +3973,10 @@ class KVCacheConfigurator:
                     f"{token_capacity}. Use the profiled value instead."
                 )
             token_capacity = min(token_capacity, user_limit)
+        return token_capacity
 
-        # Sync across PP ranks (each may have different layer counts)
+    def _sync_pp_token_capacity(self, token_capacity: int) -> int:
+        """Take the minimum token capacity across PP ranks (each may have different layer counts)."""
         if get_parallel().pp_size > 1:
             tensor = torch.tensor(token_capacity, dtype=torch.int64)
             torch.distributed.all_reduce(
@@ -3988,8 +3985,16 @@ class KVCacheConfigurator:
                 group=get_parallel().world_group.cpu_group,
             )
             token_capacity = tensor.item()
-
         return token_capacity
+
+    def _apply_token_constraints(self, token_capacity: int) -> int:
+        """Apply external constraints to token capacity: user cap, PP sync.
+
+        Page alignment is handled by the configurator, not here.
+        If constraints change the value, the configurator re-runs and re-aligns.
+        """
+        token_capacity = self._apply_local_token_cap(token_capacity)
+        return self._sync_pp_token_capacity(token_capacity)
 
     def _post_capture_decode_graph_max_bs(self) -> Optional[int]:
         """Largest captured decode batch when post-capture sizing relies on it.
@@ -4086,7 +4091,98 @@ class KVCacheConfigurator:
         if replayed is not None:
             return replayed, None
         available_bytes = self._profile_available_bytes(pre_model_load_memory)
-        config = self.config_from_budget(available_bytes)
+        # The KV canary allocates its labels and workspaces once the pool is
+        # sized, so the pool is sized beside them. With the canary on, sizing
+        # stays before capture (see auto_kv_sizing._static_capability_miss).
+        if get_observability().kv_canary != "none" and not self.post_capture_kv_active:
+            from sglang.srt.kv_canary.capacities import size_pool_beside_canary
+
+            # Each draft pool is labelled too; multi-layer EAGLE has one per step.
+            num_draft_pools = 0
+            if not self.spec_algorithm.is_none():
+                num_draft_pools = (
+                    int(get_spec().speculative_num_steps)
+                    if self.model_config.is_multi_layer_eagle
+                    else 1
+                )
+            draft_has_window = None
+            if num_draft_pools and self.spec_aux_config.draft_model_config is not None:
+                from sglang.srt.mem_cache.layout.fused_draft import draft_swa_layer_ids
+
+                draft_has_window = bool(
+                    draft_swa_layer_ids(self.spec_aux_config.draft_model_config)
+                )
+            # Size each PP rank locally first so early exhaustion on one rank
+            # cannot skip collectives that peer ranks enter, then synchronize
+            # once with a common world-CPU MIN (0 on local exhaustion).
+            local_error: Optional[Exception] = None
+            config: Optional[MemoryPoolConfig] = None
+            last_budget = available_bytes
+
+            def _local_config(budget_bytes: int) -> MemoryPoolConfig:
+                nonlocal last_budget
+                last_budget = budget_bytes
+                return self.config_from_budget(budget_bytes, sync_pp=False)
+
+            try:
+                config = size_pool_beside_canary(
+                    _local_config,
+                    draft_has_window=draft_has_window,
+                    available_bytes=available_bytes,
+                    num_draft_pools=num_draft_pools,
+                    page_size=get_schedule().page_size,
+                    fixed_bytes=lambda cfg: self._canary_fixed_bytes(
+                        cfg,
+                        num_draft_pools=num_draft_pools,
+                        draft_has_window=draft_has_window,
+                    ),
+                )
+            except (ValueError, RuntimeError) as exc:
+                local_error = exc
+
+            local_tokens = 0 if config is None else config.max_total_num_tokens
+            synced_tokens = self._sync_pp_token_capacity(local_tokens)
+            if synced_tokens <= 0:
+                if local_error is not None:
+                    raise local_error
+                raise RuntimeError(
+                    "Not enough memory on a pipeline-parallel rank to allocate "
+                    "KV cache alongside KV canary. Try increasing "
+                    "--mem-fraction-static or lowering --max-running-requests."
+                )
+            assert config is not None
+            if get_memory().enable_unified_memory and not self.is_draft_worker:
+                if get_parallel().pp_size > 1:
+                    config = self._unified_config_from_budget(
+                        last_budget, cap_tokens=synced_tokens, sync_pp=True
+                    )
+            else:
+                post_cap_error: Optional[Exception] = None
+                if synced_tokens != config.max_total_num_tokens:
+                    try:
+                        configurator = create_memory_pool_configurator(self)
+                        config = configurator.calculate_pool_sizes_from_max_tokens(
+                            synced_tokens, get_schedule().page_size
+                        )
+                    except (ValueError, RuntimeError) as exc:
+                        post_cap_error = exc
+                if get_parallel().pp_size > 1:
+                    all_ok = self._sync_pp_token_capacity(
+                        0 if post_cap_error is not None else 1
+                    )
+                    if all_ok <= 0:
+                        if post_cap_error is not None:
+                            raise post_cap_error
+                        raise RuntimeError(
+                            "A pipeline-parallel rank failed to apply the shared "
+                            f"KV token limit ({synced_tokens}) alongside KV canary. "
+                            "Try increasing --mem-fraction-static or lowering "
+                            "--max-running-requests."
+                        )
+                elif post_cap_error is not None:
+                    raise post_cap_error
+        else:
+            config = self.config_from_budget(available_bytes)
         if get_memory().enable_unified_memory and not self.is_draft_worker:
             config.mem_fraction_static = get_schedule().mem_fraction_static
             get_foundry_adapter().record_memory_pool_config(config)
@@ -4112,14 +4208,59 @@ class KVCacheConfigurator:
         get_foundry_adapter().record_memory_pool_config(config)
         return config, sparse_kv_hbm_sizing
 
+    def _canary_fixed_bytes(
+        self,
+        config: MemoryPoolConfig,
+        *,
+        num_draft_pools: int,
+        draft_has_window: bool | None = None,
+    ) -> int:
+        """What the KV canary allocates beside a pool ``config`` whatever its
+        slots, at the request count that pool gives."""
+        from sglang.srt.kv_canary.capacities import fixed_canary_bytes
+        from sglang.srt.kv_canary.config import CanaryConfig
+
+        req_rows = self._req_pool_rows(
+            self.resolve_max_num_reqs(config.max_total_num_tokens)
+        )
+        return fixed_canary_bytes(
+            config=CanaryConfig.from_env(),
+            num_target_bands=1 + bool(config.swa_max_total_num_tokens),
+            inflight_depth=max(
+                2 if get_schedule().launches_before_result else 1,
+                get_parallel().pp_size + get_parallel().pp_async_batch_depth,
+            ),
+            num_draft_pools=num_draft_pools,
+            req_pool_size=req_rows,
+            # The request rows, a PD decode's pre-allocated rows and the padding row.
+            req_to_token_rows=req_rows + self._req_pool_pre_alloc_size() + 1,
+            req_to_token_row_width=get_req_to_token_row_width(
+                self.model_config.context_len
+            ),
+            draft_has_window=draft_has_window,
+            # Only draft managers need one flag per inner step.
+            forward_managers_per_runner=max(
+                1, int(get_spec().speculative_num_steps or 1) - 1
+            ),
+            swa_divergence_report=(
+                envs.SGLANG_KV_CANARY_SWA_DIVERGENCE_STATS_INTERVAL.get() > 0
+            ),
+        )
+
     def config_from_budget(
-        self, budget_bytes: int, *, cap_tokens: Optional[int] = None
+        self,
+        budget_bytes: int,
+        *,
+        cap_tokens: Optional[int] = None,
+        sync_pp: bool = True,
     ) -> MemoryPoolConfig:
         """Turn a KV byte budget into a pool config via the configurator, re-applying
         the external token constraints (user cap, page alignment, PP sync) and the
         optional ``cap_tokens`` clamp."""
         if get_memory().enable_unified_memory and not self.is_draft_worker:
-            return self._unified_config_from_budget(budget_bytes, cap_tokens=cap_tokens)
+            return self._unified_config_from_budget(
+                budget_bytes, cap_tokens=cap_tokens, sync_pp=sync_pp
+            )
         # Local import avoids a pool_configurator import cycle.
         from sglang.srt.model_executor.pool_configurator import (
             create_memory_pool_configurator,
@@ -4134,7 +4275,11 @@ class KVCacheConfigurator:
             # buffer as the KV/state dtype, so the total must be a dtype-size
             # multiple and a profiled budget is not. Flooring never overcommits.
             config.unified_total_bytes = budget_bytes - (budget_bytes % 4096)
-        max_tokens = self._apply_token_constraints(config.max_total_num_tokens)
+        max_tokens = (
+            self._apply_token_constraints(config.max_total_num_tokens)
+            if sync_pp
+            else self._apply_local_token_cap(config.max_total_num_tokens)
+        )
         if cap_tokens is not None:
             max_tokens = min(max_tokens, cap_tokens)
         # calculate_pool_sizes_from_max_tokens takes a token count, not a byte
@@ -4225,7 +4370,9 @@ class KVCacheConfigurator:
         )
         return int(per_req * pp_layer_scale) * n_slots
 
-    def _unified_config_from_budget(self, budget_bytes, *, cap_tokens=None):
+    def _unified_config_from_budget(
+        self, budget_bytes, *, cap_tokens=None, sync_pp: bool = True
+    ):
         from sglang.srt.mem_cache.kv.plan import plan_kv_storage
         from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
         from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
@@ -4303,11 +4450,15 @@ class KVCacheConfigurator:
                 ),
             )
         sized = size_plan(self._unified_plan, inp, frozen=frozen)
-        full = self._apply_token_constraints(sized.full_tokens)
+        full = (
+            self._apply_token_constraints(sized.full_tokens)
+            if sync_pp
+            else self._apply_local_token_cap(sized.full_tokens)
+        )
         if cap_tokens is not None:
             full = min(full, cap_tokens)
         running = min(sized.max_running_requests, full // 2)
-        if get_parallel().pp_size > 1:
+        if sync_pp and get_parallel().pp_size > 1:
             requests = torch.tensor(running, dtype=torch.int64)
             torch.distributed.all_reduce(
                 requests,

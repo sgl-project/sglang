@@ -714,7 +714,7 @@ class TestManagerBeforeForward(CanaryManagerTestCase):
         with self.assertLogs(
             "sglang.srt.kv_canary.runner.enable_warner", level="ERROR"
         ) as logs:
-            warner._postprocess_on_host(torch.tensor([-1]))
+            warner.tick(-1)
         self.assertIn("malformed", logs.output[0])
         self.assertEqual(warner._overflow_count_total, 0)
 
@@ -754,7 +754,9 @@ class TestCanaryManagerActiveSingleForwardManagerDispatch(CanaryManagerTestCase)
         self,
     ) -> None:
         """Verify the dispatcher routes phase 2 to the bracketed SingleForwardManager."""
-        manager = make_manager(device=self.device, speculative_num_steps=3)
+        manager = make_manager(
+            device=self.device, speculative_num_steps=3, is_eagle_draft_decode=True
+        )
         forward_batch = make_forward_batch(self.device)
         target_sfm = manager._single_forward_managers[1]
         observed: list[object] = []

@@ -34,12 +34,13 @@ class ViolationReporter:
     def is_raised(self) -> bool:
         return self._raised
 
-    def log_or_raise_violation(self, *, outer_step_counter: int) -> None:
+    def log_or_raise_violation(
+        self, *, write_index: int, outer_step_counter: int
+    ) -> None:
         violation_log = self._device_state.violation_log
-        write_index = int(violation_log.violation_write_index.cpu().item())
         if write_index == 0:
             return
-        ring = violation_log.violation_ring.cpu()
+        ring = violation_log.violation_ring
         ring_capacity = int(ring.shape[0])
         valid_count = min(write_index, ring_capacity)
         ring_overflow = write_index > ring_capacity
@@ -50,12 +51,12 @@ class ViolationReporter:
 
         messages: list[str] = [
             _format_violation(
-                row=ring[i].tolist(),
+                row=row.tolist(),
                 total=write_index,
                 ring_overflow=ring_overflow,
                 step_when_pumped=outer_step_counter,
             )
-            for i in range(start, valid_count)
+            for row in ring[start:valid_count].cpu()
         ]
         self._last_logged_write_index = valid_count
 

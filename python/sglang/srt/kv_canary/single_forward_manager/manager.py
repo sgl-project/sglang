@@ -24,10 +24,7 @@ from sglang.srt.kv_canary.runner.kernel_launcher import (
     launch_endpoints_per_forward,
 )
 from sglang.srt.kv_canary.runner.swa_divergence import SwaDivergenceReporter
-from sglang.srt.kv_canary.single_forward_manager.data import (
-    ForwardWorkspace,
-    PostOpsInsideGraphOutputBuffer,
-)
+from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
 from sglang.srt.kv_canary.state import CanaryDeviceState
 from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.kv_canary.token_oracle.oracle_manager import TokenOracleManager
@@ -76,16 +73,16 @@ class SingleForwardManager:
         config: CanaryConfig,
         device: torch.device,
         device_state: CanaryDeviceState,
+        verify_enabled: torch.Tensor,
         bands: tuple[CanaryBand, ...],
         endpoints: tuple[CanaryEndpoint, ...],
         table_shape: tuple[int, int],
         swa_window_size: int,
-        backend_provider,
         workspace: ForwardWorkspace,
-        d2h_stream: torch.Stream,
         token_oracle_manager: Optional[TokenOracleManager],
         swa_divergence_report: Optional[SwaDivergenceReporter],
         is_eagle_draft_decode: bool,
+        backend_provider=None,
     ) -> None:
         self._config = config
         self._device = device
@@ -94,11 +91,8 @@ class SingleForwardManager:
         self._endpoints = endpoints
         self._table_shape = table_shape
         self._swa_window_size = swa_window_size
-        self._d2h_stream = d2h_stream
         self._token_oracle_manager: Optional[TokenOracleManager] = token_oracle_manager
-        self._swa_divergence_report: Optional[SwaDivergenceReporter] = (
-            swa_divergence_report
-        )
+        self._swa_divergence_report = swa_divergence_report
         self._is_eagle_draft_decode: bool = is_eagle_draft_decode
         self._num_label_rows = tuple(num_label_rows(band.labels) for band in bands)
         # A draft step past the first (multi-layer EAGLE) writes some rows from
@@ -133,27 +127,23 @@ class SingleForwardManager:
         self._write_req_capacity = int(workspace.req_pool_indices.shape[0])
         self._write_entry_capacity = int(workspace.saved_inputs.shape[1])
 
-        self._enable_warner = CanaryEnableWarner(
-            verify_capacity=workspace.reference_limits[0],
-            d2h_stream=d2h_stream,
-        )
-
         self._phase_checker = SimplePhaseChecker(
             initial_phase=_SingleForwardPhase.IDLE, device=device
         )
         # Set by resolve, taken by the forward's head.
         self._resolved: Optional[PreparedForward] = None
 
-        self._output_buffer = PostOpsInsideGraphOutputBuffer.allocate(
-            num_kernel_tags=int(device_state.kernel_run_counters.shape[0]),
-            num_slot_tags=int(device_state.slot_run_counters.shape[0]),
-            swa_verify_total_count_shape=(
-                None
-                if swa_divergence_report is None
-                else tuple(swa_divergence_report.verify_total_count_device.shape)
-            ),
-            device=device,
+        # Other inner forwards reuse the workspace before the outer step reads
+        # its status, so keep the enable flag that belongs to this forward.
+        self._verify_enabled = verify_enabled
+        self._enable_warner = CanaryEnableWarner(
+            verify_capacity=workspace.reference_limits[0],
         )
+
+    @staticmethod
+    def allocation_bytes() -> int:
+        """The phase checker and verify-enable flag private to this forward."""
+        return SimplePhaseChecker.allocation_bytes() + torch.int32.itemsize
 
     @property
     def phase_checker(self) -> SimplePhaseChecker:
@@ -392,17 +382,7 @@ class SingleForwardManager:
         verify_plan_enable_combined = _torch_reduce_minimum(
             [x.enable for x in pre_ops_output.verify_plans]
         )
-        self._output_buffer.copy_from(
-            verify_plan_enable=verify_plan_enable_combined,
-            kernel_run_counters=self._device_state.kernel_run_counters,
-            slot_run_counters=self._device_state.slot_run_counters,
-            violation_write_index=self._device_state.violation_log.violation_write_index,
-            swa_verify_total_count=(
-                None
-                if self._swa_divergence_report is None
-                else self._swa_divergence_report.verify_total_count_device
-            ),
-        )
+        self._verify_enabled.copy_(verify_plan_enable_combined)
 
     def post_ops_outside_graph(self) -> None:
         self._phase_checker.update(
@@ -411,7 +391,8 @@ class SingleForwardManager:
             caller_name="SingleForwardManager.post_ops_outside_graph",
         )
 
-        self._enable_warner.tick(self._output_buffer.verify_plan_enable)
+    def observe_previous_enable(self, enable: int | None) -> None:
+        self._enable_warner.tick(enable)
 
     def _should_enable_write_input_assert_for_launch(
         self, forward_batch: ForwardBatch
