@@ -2699,11 +2699,10 @@ mod tests {
         content[0]["text"] = "look<|content_image|>".into();
         let (images, _, chat) = media_chat(inkling(), Some("inkling_mm_model"), content).await;
         assert_eq!(images, sources(&[A, B]));
-        // Dynamo writes the assistant header (200001) that Python leaves to the model.
         let ids = [
             200002, 200004, 133850, 6942, 3211, 25, 220, 15, 13, 24, 200010, 200000, 200004, 9001,
             200005, 200010, 200000, 200005, -101, 200010, 200000, 200004, 427, 200010, 200000,
-            200005, -101, 200010, 200001,
+            200005, -101, 200010,
         ];
         assert_eq!(chat.encode(&VocabTokenizer(INKLING_VOCAB)).unwrap(), ids);
     }
@@ -2753,7 +2752,7 @@ mod tests {
                 "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
                  <|message_user|><|content_text|>\u{0}image\u{0}<|end_message|>\
                  <|message_user|><|content_image|>",
-                "<|end_message|><|message_model|>",
+                "<|end_message|>",
             ]
         );
     }
