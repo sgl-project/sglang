@@ -96,17 +96,15 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
                 and cfg.speculative_draft_model_quantization is None
             ):
                 overrides["speculative_draft_model_quantization"] = "minimax_m3_nvfp4"
-            # DFLASH resolves its backend against the draft's attention layout.
+            # NPU drafts inherit the prefill backend. DFLASH resolves its own.
             if (
                 algorithm == "DSPARK"
                 and cfg.speculative_draft_attention_backend is None
+                and not platform.is_npu
             ):
-                if platform.is_npu:
-                    overrides["speculative_draft_attention_backend"] = "ascend"
-                else:
-                    overrides["speculative_draft_attention_backend"] = (
-                        "trtllm_mha" if platform.is_blackwell else "fa3"
-                    )
+                overrides["speculative_draft_attention_backend"] = (
+                    "trtllm_mha" if platform.is_blackwell else "fa3"
+                )
             # Draft tokens come from a cross-rank candidate gather and the greedy
             # accept from gathered target logits, so the ranks agree without
             # rank 0's broadcasts; keep only the RNG-dependent sites.

@@ -170,7 +170,7 @@ def test_nvfp4_npu_defaults(speculative_algorithm, target, draft, expected):
     if draft is not None or not speculative_algorithm:
         assert "speculative_draft_model_quantization" not in overrides
     if speculative_algorithm:
-        assert cfg.speculative_draft_attention_backend == "ascend"
+        assert "speculative_draft_attention_backend" not in overrides
         assert cfg.speculative_draft_kv_cache_dtype == "bf16"
 
 
