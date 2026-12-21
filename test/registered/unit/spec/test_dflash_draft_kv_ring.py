@@ -168,6 +168,24 @@ class TestResolveMHADraftKVRing(CustomTestCase):
                 disaggregation_mode="decode",
                 disaggregation_transfer_backend="mooncake",
             ),
+            "trtllm_mha with dp attention": _mha_args(attn_dp_size=2),
+            "fa3 with dp attention": _mha_args(
+                speculative_draft_attention_backend="fa3", attn_dp_size=2
+            ),
+            "fa4 with dp attention": _mha_args(
+                speculative_draft_attention_backend="fa4", attn_dp_size=2
+            ),
+            "pd decode with dp attention over mooncake": _mha_args(
+                attn_dp_size=2,
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="mooncake",
+            ),
+            "pd prefill with dp attention over nixl": _mha_args(
+                speculative_draft_attention_backend="fa4",
+                attn_dp_size=2,
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="nixl",
+            ),
         }
         for name, args in cases.items():
             with self.subTest(name), _switch():
@@ -192,7 +210,12 @@ class TestResolveMHADraftKVRing(CustomTestCase):
         cases = {
             "dcp": _mha_args(dcp_size=8),
             "attn cp": _mha_args(attn_cp_size=2),
-            "dp attention": _mha_args(attn_dp_size=2),
+            "cp-tp sharing prefill with dp attention": _mha_args(
+                attn_cp_size=2,
+                attn_dp_size=2,
+                enable_cp_tp_group_sharing=True,
+                disaggregation_mode="prefill",
+            ),
             "draft window": _mha_args(speculative_draft_window_size=512),
             "split pages": _mha_args(page_size=256),
         }

@@ -152,15 +152,16 @@ def _mha_ring_unsupported_reason(
     # Under CP-TP group sharing the draft runs plain TP over the CP group
     # (draft_attn_parallel_group), and a PD prefill pairs CP rank r with decode
     # TP rank r, so its ring rows hold the head shard a TP decode's ring holds.
+    # Under DP attention draft_attn_parallel_group stays on attn_tp, not tp.
     if attn_cp_size > 1 and not (
-        enable_cp_tp_group_sharing and disaggregation_mode == "prefill"
+        enable_cp_tp_group_sharing
+        and disaggregation_mode == "prefill"
+        and not enable_dp_attention
     ):
         return (
             "an MHA draft's ring has no context-parallel layout outside a "
             "CP-TP group-sharing PD prefill"
         )
-    if enable_dp_attention:
-        return "an MHA draft's ring is not supported with DP attention"
     if draft_window_size is not None:
         return "--speculative-draft-window-size keeps its own compact draft table"
 

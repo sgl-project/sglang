@@ -963,7 +963,9 @@ class TestEagleConfigurator(CustomTestCase):
 class TestDflashDraftKvBudget(CustomTestCase):
     """DFLASH draft KV pool as a flat bytes/token term on the target's budget."""
 
-    def _ring_target_configurator(self, *, page_size, mha=False, **publish):
+    def _ring_target_configurator(
+        self, *, page_size, mha=False, attn_dp_size=1, **publish
+    ):
         import torch
 
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -1008,7 +1010,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
         return KVCacheConfigurator(
             device="cpu",
             gpu_id=0,
-            attn_dp_size=1,
+            attn_dp_size=attn_dp_size,
             pp_size=1,
             pp_group=runner.pp_group,
             model=None,
@@ -1155,6 +1157,48 @@ class TestDflashDraftKvBudget(CustomTestCase):
         rows_per_req = draft_kv_ring_paged_rows_per_req(
             window_left=2047, block_size=8, page_size=page_size
         )
+        self.assertEqual(rows, page_size + req_rows * rows_per_req)
+        self.assertEqual(
+            charged, (rows + page_size) * config.dflash_draft_cell_size_per_token
+        )
+
+    def test_paged_mha_draft_kv_ring_charge_under_dp_attention(self):
+        from sglang.srt.model_executor.pool_configurator import (
+            _charges_dflash_draft_kv_per_token,
+        )
+        from sglang.srt.speculative.dflash_draft_ring import (
+            draft_kv_ring_paged_rows_per_req,
+            draft_kv_ring_pool_rows_from_config,
+        )
+
+        page_size = 64
+        with (
+            mock_cpu_env(tp_size=4),
+            get_parallel().override(attn_dp_size=2, attn_tp_size=2),
+        ):
+            config = self._ring_target_configurator(
+                page_size=page_size,
+                mha=True,
+                attn_dp_size=2,
+                max_running_requests=32,
+            )
+            with get_spec().override(speculative_dflash_draft_kv_ring=True):
+                self.assertFalse(_charges_dflash_draft_kv_per_token(config))
+                charged = config._dflash_draft_kv_ring_bytes()
+            # Each DP worker owns max_running_requests // attn_dp_size = 16 reqs
+            # and shards MHA draft KV heads over attn_tp_size = 2 (8 // 2 = 4 heads).
+            req_rows = config._build_req_to_token_pool(
+                max_num_reqs=config._req_pool_rows(16)
+            ).req_to_token.shape[0]
+            rows = draft_kv_ring_pool_rows_from_config(
+                config.spec_aux_config.draft_model_config.hf_config,
+                req_to_token_rows=req_rows,
+                page_size=page_size,
+            )
+        rows_per_req = draft_kv_ring_paged_rows_per_req(
+            window_left=2047, block_size=8, page_size=page_size
+        )
+        self.assertEqual(config.dflash_draft_cell_size_per_token, 5 * 4 * 256 * 2)
         self.assertEqual(rows, page_size + req_rows * rows_per_req)
         self.assertEqual(
             charged, (rows + page_size) * config.dflash_draft_cell_size_per_token
