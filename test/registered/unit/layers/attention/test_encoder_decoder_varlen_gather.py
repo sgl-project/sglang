@@ -230,6 +230,7 @@ def _xpu_backend(
     runner = SimpleNamespace(
         model_config=SimpleNamespace(
             is_encoder_decoder=False,
+            has_attention_sinks=False,
             hf_text_config=SimpleNamespace(num_attention_heads=num_attention_heads),
             attention_arch=xpu_backend.AttentionArch.MHA,
             head_dim=head_dim,
@@ -266,7 +267,8 @@ def _xpu_backend(
             xpu_backend,
             "get_exec",
             return_value=SimpleNamespace(
-                deterministic=SimpleNamespace(enable_deterministic_inference=False)
+                deterministic=SimpleNamespace(enable_deterministic_inference=False),
+                kernel=SimpleNamespace(enable_xpu_monokernel=False),
             ),
         ),
     ):
