@@ -9,7 +9,7 @@ import torch
 from sglang.test.ci.ci_register import register_amd_ci
 
 # backend-specific: the ROCm kernels and dispatch Inkling2 runs on MI35x
-register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=80, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is None,
@@ -457,6 +457,105 @@ def test_rel_verify_attention_bidirectional_without_bias():
         logits = q[b * ext : (b + 1) * ext].double() @ keys.T * D**-0.5
         ref = torch.softmax(logits, -1) @ vals
         assert _rel(o[b * ext : (b + 1) * ext], ref) < 5e-3, (b, p)
+
+
+# Prefixes around the long-KV verify split's doubling thresholds (32 * 8192 = 262,144 and
+# 64 * 8192 = 524,288 keys), with an empty and short ones, and the extend tokens of each
+# request.
+LONG_KV_PREFIXES = (262_145, 0, 37, 524_289, 3000, 262_144, 524_288, 1100)
+LONG_KV_EXT = (8, 1, 5, 8, 2, 8, 3, 8)
+
+
+def _long_kv_verify(problem, max_extend_len, long_kv, context_len=None):
+    """rel_verify_attention on a _paged_problem with the long-KV split on or off:
+    o, lse and the peak bytes the launch allocated."""
+    from sglang.kernels.ops.attention.inkling2_attn_hip import rel_verify_attention
+    from sglang.srt.environ import envs
+
+    q, k_ext, v_ext, kc, vc, bias, qo, kvp, kvi, _, _ = problem
+    o = torch.full(q.shape, 1e3, device="cuda", dtype=torch.float32)
+    lse = torch.full(q.shape[:2], 1e3, device="cuda", dtype=torch.float32)
+    torch.cuda.synchronize()
+    allocated = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    with envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV.override(long_kv):
+        rel_verify_attention(
+            q, k_ext, v_ext, kc, vc, bias, o, lse, qo, kvp, kvi, max_extend_len,
+            D**-0.5, page_size=128, context_len=context_len,
+        )  # fmt: skip
+    torch.cuda.synchronize()
+    return o, lse, torch.cuda.max_memory_allocated() - allocated
+
+
+@pytest.mark.parametrize(
+    "batch, variants",
+    [
+        # An even graph batch rotates its requests across the splits, an odd one not.
+        (8, [(False, None), (True, None), (True, 524_288), (True, 262_144)]),
+        (7, [(True, None)]),
+    ],
+)
+def test_long_kv_verify_matches_float64_reference(batch, variants):
+    """The long-KV verify split on a ragged batch with prefixes on both sides of its
+    262,144- and 524,288-key doubling thresholds (32, 64 and 128 splits per request)
+    next to an empty and short ones, against float64: off, uncapped, and capped by a
+    context length below the longest prefixes, whose splits then hold more keys. The
+    launches are repeatable."""
+    from sglang.srt.utils import is_gfx95_supported
+
+    if not is_gfx95_supported():
+        pytest.skip("the long-KV verify split is gfx950's")
+    prefixes, ext = LONG_KV_PREFIXES[:batch], LONG_KV_EXT[:batch]
+    problem = _paged_problem(prefixes, ext, None)
+    q, _, _, kc, vc, bias, qo, _, _, slots, seq = problem
+    refs = []
+    for b, p in enumerate(prefixes):
+        rows = slice(qo[b].item(), qo[b + 1].item())
+        q_pos = torch.arange(p, seq[b], device="cuda")
+        refs.append(
+            _attention_reference(q[rows], kc[slots[b]], vc[slots[b]], bias[rows], q_pos)
+        )
+    for long_kv, context_len in variants:
+        o, lse, _ = _long_kv_verify(problem, max(ext), long_kv, context_len)
+        for b, (ro, rl) in enumerate(refs):
+            rows = slice(qo[b].item(), qo[b + 1].item())
+            where = (long_kv, context_len, b, prefixes[b])
+            assert _rel(o[rows], ro) < 5e-3, where
+            assert (lse[rows].double() - rl).abs().max().item() < 1e-4, where
+        for _ in range(5):
+            again = _long_kv_verify(problem, max(ext), long_kv, context_len)
+            assert torch.equal(again[0], o) and torch.equal(again[1], lse)
+
+
+@pytest.mark.parametrize(
+    "prefixes",
+    [
+        (262_144, 0, 37, 100_000, 3000, 262_000, 5000, 262_143),
+        (524_288, 262_145, 0, 37, 3000, 70_000, 524_000, 262_144),
+    ],
+)
+def test_long_kv_verify_context_cap_only_shrinks_the_workspace(prefixes):
+    """Capping the long-KV verify's splits at what the longest prefix needs (32 splits
+    up to 262,144 keys, 64 up to 524,288) leaves o and lse bitwise those of the
+    128-split launch, and allocates the partial buffers for the capped count."""
+    from sglang.kernels.ops.attention.inkling2_attn_hip import long_kv_verify_splits
+    from sglang.srt.utils import is_gfx95_supported
+
+    if not is_gfx95_supported():
+        pytest.skip("the long-KV verify split is gfx950's")
+    context_len, ext = max(prefixes), LONG_KV_EXT[: len(prefixes)]
+    cap = long_kv_verify_splits(context_len, 32)
+    assert cap == {262_144: 32, 524_288: 64}[context_len]
+    problem = _paged_problem(prefixes, ext, None)
+    for length in (None, context_len):  # compile both launches before measuring
+        _long_kv_verify(problem, max(ext), True, length)
+    full = _long_kv_verify(problem, max(ext), True)
+    capped = _long_kv_verify(problem, max(ext), True, context_len)
+    assert torch.equal(capped[0], full[0]) and torch.equal(capped[1], full[1])
+    # mid_o and mid_l: a 64-row tile (6 heads x 8 tokens) per request and split, FP32
+    for (_, _, peak), splits in ((full, 128), (capped, cap)):
+        workspace = len(prefixes) * HKV * splits * 64 * (D + 1) * 4
+        assert workspace <= peak < workspace + (1 << 20), (splits, peak, workspace)
 
 
 @pytest.mark.parametrize("batch,ext", [(3, 8), (2, 5)])
