@@ -59,6 +59,7 @@ from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.kv_hints import KvHintsEnvelope, decode_kv_hints_envelope
 from sglang.srt.managers.req_types import (
+    InitialReasoningStateType,
     MultimodalProcessorOutput,
     ReturnHiddenStatesMode,
     SamplingLogprobsMode,
@@ -404,6 +405,9 @@ class GenerateReqInput:
     background: bool = False
     # Require reasoning for the request (hybrid reasoning model only)
     require_reasoning: bool = False
+    # Single-source initial reasoning state computed at serving ingress
+    # ("closed" | "open" | "self_opened"); None falls back to require_reasoning.
+    initial_reasoning_state: Optional[InitialReasoningStateType] = None
     # Per-request thinking budget. Requires strict thinking so the runtime can
     # enforce the limit rather than silently treating it as metadata.
     max_thinking_tokens: Optional[int] = None
@@ -1258,6 +1262,7 @@ class GenerateReqInput:
             conversation_id=self.conversation_id,
             http_worker_ipc=self.http_worker_ipc,
             require_reasoning=self.require_reasoning,
+            initial_reasoning_state=self.initial_reasoning_state,
             max_thinking_tokens=self.max_thinking_tokens,
             priority=self.priority,
             extra_key=self.extra_key[i] if self.extra_key is not None else None,
@@ -1419,6 +1424,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     external_cache_store_start: Optional[int] = None
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
+    initial_reasoning_state: Optional[InitialReasoningStateType] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)

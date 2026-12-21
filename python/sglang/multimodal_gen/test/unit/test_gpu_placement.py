@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
-from sglang.multimodal_gen.runtime import launch_server
 from sglang.multimodal_gen.runtime.distributed import cuda_topology, placement
+from sglang.multimodal_gen.runtime.entrypoints import launch_server
 from sglang.multimodal_gen.runtime.platforms import cuda, current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser

@@ -257,7 +257,7 @@ def parse_transfer(inbound: Inbound, *, agent_name: str) -> TransferInfo:
         dst_kv_indices=indices.kv,
         dst_aux_index=indices.aux,
         required_dst_info_num=transfer.required_dst_info_num,
-        dst_state_indices=indices.state,
+        dst_state_indices=[state.tolist() for state in indices.state],
         decode_prefix_len=transfer.decode_prefix_len,
         is_dummy=transfer.is_dummy,
     )

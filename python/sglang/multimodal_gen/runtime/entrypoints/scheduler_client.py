@@ -37,6 +37,9 @@ from sglang.multimodal_gen.runtime.ipc_array import (
     is_local_endpoint,
     materialize_file_refs,
 )
+from sglang.multimodal_gen.runtime.observability.request_logger import (
+    DiffusionRequestLogger,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.server_args import (
@@ -47,9 +50,6 @@ from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_unrecoverable_device_error,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.request_logger import (
-    DiffusionRequestLogger,
-)
 
 logger = init_logger(__name__)
 
