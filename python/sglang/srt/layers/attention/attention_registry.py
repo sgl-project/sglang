@@ -306,6 +306,13 @@ def create_ernie55_backend(runner):
     return Ernie5_5AttnBackend(runner)
 
 
+@register_attention_backend("int_exact")
+def create_int_exact_backend(runner):
+    from sglang.srt.layers.attention.int_exact_backend import IntExactAttnBackend
+
+    return IntExactAttnBackend(runner)
+
+
 @register_attention_backend("triton")
 def create_triton_backend(runner):
     assert not runner.model_config.is_encoder_decoder, (

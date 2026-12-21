@@ -37,6 +37,7 @@ LOAD_FORMAT_CHOICES = [
 QUANTIZATION_CHOICES = [
     "awq",
     "fp8",  # MOE + linear online quantization.
+    "int_exact",  # integer-exact inference: batch- and device-invariant outputs
     "mxfp8",  # MOE + linear online quantization.
     "gptq",
     "gptq_marlin",
@@ -88,6 +89,7 @@ KV_CACHE_DTYPE_CHOICES = list(BUILT_IN_KV_CACHE_DTYPES)
 ATTENTION_BACKEND_CHOICES = [
     # Common
     "triton",
+    "int_exact",
     "torch_native",
     "flex_attention",
     "dsa",

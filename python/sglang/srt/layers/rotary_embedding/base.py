@@ -13,6 +13,7 @@ from sglang.srt.layers.rotary_embedding.utils import (
     apply_rotary_emb,
     rotary_embedding_cpu,
 )
+from sglang.srt.layers.utils.int_exact_mode import is_int_exact
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, publish_role
 from sglang.srt.utils import (
@@ -93,6 +94,9 @@ class RotaryEmbedding(BaseFusedOp):
 
     # (source cos_sin_cache, cast copy) memo for cos_sin_cache_as().
     _cos_sin_cache_cast: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+    # quantization="int_exact": forward is the exact RoPE over this CPU-built fp32 table.
+    int_exact: bool = False
+    int_exact_cos_sin: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -170,10 +174,17 @@ class RotaryEmbedding(BaseFusedOp):
             )(apply_rotary_emb)
         self.position_cos, self.position_sin = None, None
 
+        if is_int_exact():
+            from sglang.srt.layers.quantization import int_exact
+
+            int_exact.pin_exact_forward(self, int_exact.rope_forward)
+            self._supports_bf16_rope_store = False
+
     def can_fuse_kv_store(self, head_dim: int) -> bool:
         """Whether forward() can also write K/V for heads of this size (fused_set_kv_buffer_arg)."""
-        # The fused store covers only the rotated part of each head.
-        return self.rotary_dim == head_dim
+        # The fused store covers only the rotated part of each head; the exact RoPE
+        # leaves the store to the int_exact attention backend.
+        return self.rotary_dim == head_dim and not self.int_exact
 
     def try_bf16_rope_store(
         self,

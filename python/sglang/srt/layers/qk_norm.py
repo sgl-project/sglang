@@ -90,6 +90,8 @@ def apply_qk_norm(
         return q, k
     q_eps = q_norm.variance_epsilon
     k_eps = k_norm.variance_epsilon
+    # quantization="int_exact": the norms' own (exact) forwards, never a fused kernel.
+    allow_inplace = allow_inplace and not q_norm.int_exact
 
     if allow_inplace and can_use_fused_qk_norm_cpu(q, k, head_dim, q_eps, k_eps):
         torch.ops.sgl_kernel.fused_qk_norm_cpu(
@@ -204,6 +206,16 @@ def apply_qk_norm_rope(
     use_jit: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``use_jit`` comes from ``can_use_jit_qk_norm_rope``."""
+    if q_norm.int_exact:
+        return _int_exact_qk_norm_rope(
+            q=q,
+            k=k,
+            q_norm=q_norm,
+            k_norm=k_norm,
+            rotary_emb=rotary_emb,
+            positions=positions,
+            head_dim=head_dim,
+        )
     num_tokens = q.size(0)
     if (
         use_jit
@@ -242,6 +254,19 @@ def apply_qk_norm_rope(
         head_dim=head_dim,
         alt_stream=alt_stream,
     )
+    return rotary_emb(positions, q, k)
+
+
+def _int_exact_qk_norm_rope(q, k, q_norm, k_norm, rotary_emb, positions, head_dim):
+    from sglang.srt.layers.quantization import int_exact
+
+    if int_exact.can_fuse_qk_norm_rope(
+        q_norm, k_norm, rotary_emb, positions, q, k, head_dim
+    ):
+        return int_exact.qk_norm_rope(
+            q, k, q_norm, k_norm, rotary_emb, positions, head_dim
+        )
+    q, k = apply_qk_norm(q=q, k=k, q_norm=q_norm, k_norm=k_norm, head_dim=head_dim)
     return rotary_emb(positions, q, k)
 
 

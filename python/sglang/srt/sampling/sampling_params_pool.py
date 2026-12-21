@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence
 import numpy as np
 import torch
 
-from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.runtime_context import get_exec, get_spec, published_quantization
 from sglang.srt.sampling.logit_bias import LogitBiasRows, LogitBiasStore
 from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
@@ -272,7 +272,11 @@ def _join_seed_halves(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
 
 
 def _deterministic() -> bool:
-    return get_exec().deterministic.enable_deterministic_inference
+    # int_exact always seeds a request (its sampler draws from (seed, position)).
+    return (
+        get_exec().deterministic.enable_deterministic_inference
+        or published_quantization() == "int_exact"
+    )
 
 
 def _seed(req: Req, deterministic: bool) -> int:

@@ -354,6 +354,11 @@ class Qwen3Attention(nn.Module):
         # Built on first use: the KV scales are set after __init__, by
         # process_weights_after_loading or load_kv_cache_scales.
         self._fused_kv_scales: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        if self.q_norm.int_exact:
+            # quantization="int_exact": the exact QK-norm, RoPE and int8 KV store only.
+            self.use_jit_qk_norm_rope = self.use_table_qk_norm_rope = False
+            self.use_prefill_qk_norm_rope = self.use_fused_qk_norm_mrope = False
+            self.use_fused_qk_norm_rope = False
 
     def _aiter_fused_kv_scales(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """(k_scale, v_scale) for the fused KV write as CPU float32 tensors. The

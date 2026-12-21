@@ -28,6 +28,7 @@ from sglang.srt.batch_invariant_ops import (
     rms_norm_batch_invariant,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.utils.int_exact_mode import is_int_exact
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -454,6 +455,8 @@ class RMSNorm(BaseFusedOp):
 
     # The projection that consumes this norm's output; see fuse_input_quant().
     _quant_linear: Optional[nn.Module] = None
+    # Set when quantization="int_exact" routes forward to the exact norm.
+    int_exact: bool = False
 
     def __init__(
         self,
@@ -506,6 +509,15 @@ class RMSNorm(BaseFusedOp):
             self._forward_method = self.forward_aiter
         if force_native:
             self._forward_method = self.forward_native
+        self._maybe_use_int_exact()
+
+    def _maybe_use_int_exact(self) -> None:
+        if not is_int_exact():
+            return
+        from sglang.srt.layers.quantization import int_exact
+
+        int_exact.check_rmsnorm(self)
+        int_exact.pin_exact_forward(self, int_exact.rmsnorm_forward)
 
     def _batch_invariant_add_rms_norm(
         self,

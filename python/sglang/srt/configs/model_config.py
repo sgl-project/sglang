@@ -2651,6 +2651,7 @@ class ModelConfig:
             "quark_mxfp4",
             "inkling2",
             "minimax_m3_nvfp4",
+            "int_exact",
         ]
         if is_gfx95_supported():
             rocm_supported_quantization.append("modelopt_fp8")

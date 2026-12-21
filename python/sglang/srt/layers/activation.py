@@ -28,6 +28,7 @@ from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.layers.utils.int_exact_mode import is_int_exact
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -132,9 +133,16 @@ logger = logging.getLogger(__name__)
 
 
 class SiluAndMul(BaseFusedOp):
+    # Set when quantization="int_exact" routes forward to the exact activation.
+    int_exact: bool = False
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        if (
+        if is_int_exact():
+            from sglang.srt.layers.quantization import int_exact
+
+            int_exact.pin_exact_forward(self, int_exact.silu_and_mul_forward)
+        elif (
             publish_role() is not None
             and get_exec().deterministic.rl_on_policy_target is not None
         ):
