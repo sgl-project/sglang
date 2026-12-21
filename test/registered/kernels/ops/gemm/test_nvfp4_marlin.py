@@ -53,16 +53,25 @@ def test_nvfp4_marlin_support_and_scale_transforms_sm80_sm90_sm120(dtype):
     not (is_sm80_supported() or is_sm90_supported() or is_sm120_supported()),
     reason="NVFP4 Marlin dense numeric test requires CUDA SM80, SM86, SM90 or SM120",
 )
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_nvfp4_marlin_dense_matches_dequant_reference(dtype):
+@pytest.mark.parametrize(
+    "dtype,size_m,size_k,size_n",
+    [
+        (torch.float16, 17, 256, 192),
+        (torch.bfloat16, 17, 256, 192),
+        (torch.bfloat16, 1, 2048, 128),
+        (torch.bfloat16, 16, 6656, 128),
+        (torch.bfloat16, 33, 6656, 128),
+        (torch.bfloat16, 64, 8192, 128),
+        (torch.bfloat16, 65, 6656, 128),
+    ],
+)
+def test_nvfp4_marlin_dense_matches_dequant_reference(dtype, size_m, size_k, size_n):
     torch.manual_seed(0)
-
-    size_m = 17
-    size_k = 256
-    size_n = 192
     group_size = 16
 
-    a_input = torch.randn((size_m, size_k), dtype=dtype, device="cuda") / 10
+    # Keep the output magnitude comparable across reduction lengths.
+    a_input = torch.randn((size_m, size_k), dtype=dtype, device="cuda")
+    a_input = a_input / (10 * (size_k / 256) ** 0.5)
     fp4_weight, scales, global_scale, weight_ref = make_nvfp4_weight_and_ref(
         size_n, size_k, dtype, group_size=group_size
     )

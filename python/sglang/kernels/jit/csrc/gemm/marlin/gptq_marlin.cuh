@@ -689,10 +689,22 @@ void marlin_mm(
       }
     }
 
+    int blocks = sms * exec_cfg.blocks_per_sm;
+#if SGL_CUDA_ARCH == 860
+    // A single 128-column tile serializes many split-K updates through
+    // one lock. Use two independent output tiles and at most eight
+    // contributors per tile for narrow BF16 x NVFP4 decode projections.
+    if constexpr (std::is_same<scalar_t, nv_bfloat16>::value) {
+      if (q_type == host::kFE2M1f && group_size == 16 && prob_m <= 64 && prob_n == 128 && prob_k >= 2048 &&
+          prob_k <= 8192 && prob_k % 128 == 0 && use_fp32_reduce && !use_atomic_add && !has_act_order && !has_zp) {
+        thread_tfg = thread_config_t{128, 64, 128};
+        blocks = min(blocks, 16);
+      }
+    }
+#endif
     int num_threads = thread_tfg.num_threads;
     thread_k = thread_tfg.thread_k;
     thread_n = thread_tfg.thread_n;
-    int blocks = sms * exec_cfg.blocks_per_sm;
     if (exec_cfg.blocks_per_sm > 1) max_shared_mem_new = max_shared_mem / exec_cfg.blocks_per_sm - 1024;
 
     int thread_k_blocks = thread_k / 16;
