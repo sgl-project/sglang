@@ -1483,6 +1483,9 @@ class Envs:
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
     # Use FlashKDA for supported NPU KDA prefill shapes.
     SGLANG_NPU_FLASH_KDA = EnvBool(False)
+    # Reuse valid state rows and limit the number of queued FlashKDA layers.
+    # Zero retains the original per-layer nonzero.
+    SGLANG_NPU_FLASH_KDA_MAX_INFLIGHT = EnvInt(0)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.

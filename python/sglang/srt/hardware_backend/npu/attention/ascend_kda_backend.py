@@ -30,6 +30,27 @@ class _FlashKDAPrefillPlan:
     track_indices: Optional[torch.Tensor] = None
 
 
+def _flash_state_positions(mask, slots, cache, window):
+    # A per-layer nonzero drains the stream. Reuse its result within this
+    # forward, but bound queued work so cross-stream buffers can be recycled.
+    events = cache.setdefault("kda_events", [])
+    if len(events) == window:
+        event = events.pop(0)
+        event.synchronize()
+    else:
+        event = torch.npu.Event()
+    event.record()
+    events.append(event)
+
+    # Inference tensors have no version counter. ForwardMetadata owns the
+    # immutable slot mapping for this forward only.
+    version = None if slots.is_inference() else slots._version
+    key = ("kda_rows", slots, version, mask.numel())
+    if key not in cache:
+        cache[key] = mask.nonzero(as_tuple=False).flatten()
+    return cache[key]
+
+
 class _AscendKDAExtendKernel:
     """Ascend KDA prefill with slot-indexed SSM state."""
 
@@ -44,6 +65,9 @@ class _AscendKDAExtendKernel:
                 flash_kda_metadata,
             )
 
+            self.max_inflight = envs.SGLANG_NPU_FLASH_KDA_MAX_INFLIGHT.get()
+            if self.max_inflight < 0:
+                raise ValueError("SGLANG_NPU_FLASH_KDA_MAX_INFLIGHT must be >= 0")
             self.flash_kda = flash_kda
             self.flash_kda_metadata = flash_kda_metadata
 
@@ -255,7 +279,12 @@ class _AscendKDAExtendKernel:
                 output_h=return_intermediate_states,
                 flash_tracking=flash_tracking,
             )
-        valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
+        if plan is not None and flash_plan_cache is not None and self.max_inflight:
+            valid_positions = _flash_state_positions(
+                valid_state_mask, cache_indices, flash_plan_cache, self.max_inflight
+            )
+        else:
+            valid_positions = valid_state_mask.nonzero(as_tuple=False).flatten()
         ssm_states.index_copy_(
             0,
             source_indices.index_select(0, valid_positions),

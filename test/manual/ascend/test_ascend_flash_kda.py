@@ -11,6 +11,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
     AscendKDAAttnBackend,
     KDAAttnBackend,
     _AscendKDAExtendKernel,
+    _flash_state_positions,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kda_backend import KDAKernelDispatcher
@@ -18,6 +19,23 @@ from sglang.test.test_utils import CustomTestCase
 
 
 class TestAscendFlashKDA(CustomTestCase):
+    def test_flash_state_positions(self):
+        slots = torch.tensor([-1, 0, 3, -1], dtype=torch.int32, device="npu")
+        cache = {}
+
+        def positions(slots, cache):
+            return _flash_state_positions(slots >= 0, slots, cache, window=2)
+
+        first = positions(slots, cache)
+        self.assertEqual(first.tolist(), [1, 2])
+        self.assertIs(first, positions(slots, cache))
+        self.assertIs(first, positions(slots, cache))
+        self.assertEqual(len(cache["kda_events"]), 2)
+        self.assertIsNot(first, positions(slots, {}))
+        self.assertIsNot(first, positions(slots.clone(), cache))
+        slots.fill_(-1)
+        self.assertEqual(positions(slots, cache).numel(), 0)
+
     def assert_precision(self, label, actual, expected):
         self.assertEqual(actual.shape, expected.shape)
         self.assertEqual(actual.dtype, expected.dtype)
@@ -181,6 +199,7 @@ class TestAscendFlashKDA(CustomTestCase):
             with (
                 patch.object(KDAAttnBackend, "__init__", init_dispatcher),
                 envs.SGLANG_NPU_FLASH_KDA.override(enable),
+                envs.SGLANG_NPU_FLASH_KDA_MAX_INFLIGHT.override(2),
             ):
                 backend = AscendKDAAttnBackend(model_runner)
             backend.forward_metadata = metadata
