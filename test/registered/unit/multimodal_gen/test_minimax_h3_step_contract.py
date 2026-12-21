@@ -148,14 +148,13 @@ def test_admission_schedule_loop_and_workload_agree(admission, steps):
     )
 
 
-def test_online_adaln_admission_capacity_boundary(admission):
+def test_online_adaln_admission_allows_steps_exceeding_slab_capacity(admission):
     server_args = SimpleNamespace(minimax_h3_adaln_online=True)
     with patch.dict(os.environ, {"SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS": "8"}):
-        for steps in (1, 8):
+        # Longer schedules chunk AdaLN plan preparation into <= max_plans windows.
+        for steps in (1, 8, 9):
             request = _request(steps)
             assert admission.forward(request, server_args) is request
-        with pytest.raises(ValueError, match="9 AdaLN plans.*slab holds 8"):
-            admission.forward(_request(9), server_args)
 
 
 @pytest.mark.parametrize(
