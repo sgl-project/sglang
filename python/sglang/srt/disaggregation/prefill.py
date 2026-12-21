@@ -46,6 +46,7 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
 )
+from sglang.srt.disaggregation.decode_readiness import DecodeReadinessPacer
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
@@ -60,6 +61,7 @@ from sglang.srt.disaggregation.utils import (
     answered_by_prefill,
     build_kv_layer_ids,
     build_staging_slot_metadata,
+    defers_decode_allocation,
     get_dsa_tail_state_indices,
     get_kv_class,
     get_kv_transfer_buf_infos,
@@ -629,6 +631,7 @@ class PrefillBootstrapQueue:
 
     corrector_context: Optional[CorrectorContext] = None
     corrector_on_wire: bool = False
+    readiness_pacer: Optional[DecodeReadinessPacer] = None
 
     def __init__(
         self,
@@ -690,6 +693,17 @@ class PrefillBootstrapQueue:
             abort=self._abort_room_waiters,
             req_of=lambda waiter: waiter[0],
         )
+        # Readiness from any PP stage admits a room, and stage 0 schedules first.
+        if (
+            get_disagg().disaggregation_decode_allocation_policy == "just_in_time"
+            and self.pp_rank == 0
+        ):
+            sizer = self.scheduler.dynamic_chunk_sizer
+            self.readiness_pacer = DecodeReadinessPacer(
+                chunk_tokens=self.scheduler.chunked_prefill_size,
+                next_chunk_tokens=sizer.predict if sizer is not None else None,
+                pipelined=self.pp_size > 1,
+            )
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
             if self.is_mla_backend:
                 raise RuntimeError(
@@ -939,6 +953,8 @@ class PrefillBootstrapQueue:
             return False
 
         req.time_stats.set_bootstrap_done_time()
+        if self.readiness_pacer is not None:
+            self.readiness_pacer.on_bootstrap_done(req)
         self.init_sender(req, req.disagg_kv_sender.pop_decode_prefix_len())
         req.pending_bootstrap = False
         return True
@@ -1039,8 +1055,7 @@ class PrefillBootstrapQueue:
         """Check eligibility; pause and metadata admission stay in the shared queue."""
         return (
             req.prefill_attempt_count < get_disagg().optimistic_prefill_attempts
-            or get_disagg().disaggregation_decode_allocation_policy
-            == "prefill_complete"
+            or defers_decode_allocation()
         ) and not (
             _uses_write_through_cache(self.scheduler.tree_cache)
             and req.swa_branching_seqlen is not None
@@ -1288,6 +1303,12 @@ class SchedulerDisaggregationPrefillMixin:
                 # pending and the post-forward check resolves it.
                 self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
 
+    def pace_decode_readiness(self: Scheduler, batch: Optional[ScheduleBatch]) -> None:
+        """Signal decode readiness for pending requests whose prefill nears its end."""
+        pacer = self.disagg_prefill_bootstrap_queue.readiness_pacer
+        if pacer is not None:
+            pacer.on_round(batch.reqs if batch is not None else [])
+
     def has_bootstrapped_parked_chunk(self: Scheduler) -> bool:
         """A bootstrapped request between two chunks that got no chunk in the
         last admission pass: its extend_end stays at prefix_len."""
@@ -1319,8 +1340,7 @@ class SchedulerDisaggregationPrefillMixin:
             pipeline is None
             or not pipeline.pending_hit_allocs
             or get_parallel().pp_size > 1
-            or get_disagg().disaggregation_decode_allocation_policy
-            == "prefill_complete"
+            or defers_decode_allocation()
         ):
             return
         queued = [*self.waiting_queue, *self.disagg_prefill_bootstrap_queue.queue]
@@ -1380,6 +1400,7 @@ class SchedulerDisaggregationPrefillMixin:
         prefill_plan = self.get_new_batch_prefill(running_batch)
         batch = prefill_plan.batch_to_run
         running_batch = prefill_plan.running_batch
+        self.pace_decode_readiness(batch)
         batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
 
         if batch:
@@ -1899,13 +1920,13 @@ class SchedulerDisaggregationPrefillMixin:
                     self.batch_result_processor.add_sampling_mask_return_values(
                         i, req, logits_output
                     )
-                if (
-                    get_disagg().disaggregation_decode_allocation_policy
-                    == "prefill_complete"
-                ):
+                if defers_decode_allocation():
+                    pacer = self.disagg_prefill_bootstrap_queue.readiness_pacer
+                    if pacer is not None:
+                        pacer.on_prefill_finished(req)
                     if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
                         self.send_kv_on_transfer_info(req)
-                    req.disagg_kv_sender.mark_prefill_complete()
+                    req.disagg_kv_sender.signal_decode_readiness()
                 if get_parallel().pp_size > 1:
                     # The checkpoint may have rebound the row to the slots of a
                     # chunk launched after this request. The request's next send,
@@ -2078,8 +2099,7 @@ class SchedulerDisaggregationPrefillMixin:
                     self.send_kv(req)
                 elif (
                     poll == KVPoll.Bootstrapping
-                    and get_disagg().disaggregation_decode_allocation_policy
-                    != "prefill_complete"
+                    and not defers_decode_allocation()
                     and self.req_to_token_pool.available_size() == 0
                     and (
                         self.waiting_queue
@@ -2098,8 +2118,7 @@ class SchedulerDisaggregationPrefillMixin:
                     self.optimistic_release_and_requeue(req)
                 elif (
                     poll == KVPoll.Bootstrapping
-                    and get_disagg().disaggregation_decode_allocation_policy
-                    != "prefill_complete"
+                    and not defers_decode_allocation()
                     and self.prefill_admission_no_token
                 ):
                     # Admission refused a request for lack of KV. A bootstrapped
@@ -2312,7 +2331,7 @@ class SchedulerDisaggregationPrefillMixin:
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
         """Build a parked request's last send now, on the scheduler thread; the
         KV manager holds it and queues it when decode's transfer info arrives.
-        Under prefill_complete decode holds no prefix, and startup admits no
+        Under deferred allocation decode holds no prefix, and startup admits no
         write-through prefill cache, so finalize's second checkpoint is not needed."""
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
         self.send_kv(req)
@@ -2322,6 +2341,9 @@ class SchedulerDisaggregationPrefillMixin:
         """The room left Bootstrapping with the held send queued, or failed; only
         the bookkeeping is left."""
         req.time_stats.set_bootstrap_done_time()
+        pacer = self.disagg_prefill_bootstrap_queue.readiness_pacer
+        if pacer is not None:
+            pacer.on_bootstrap_done(req)
         req.pending_bootstrap = False
 
     def check_bootstrap(self: Scheduler, req: Req) -> bool:
@@ -2454,8 +2476,7 @@ class SchedulerDisaggregationPrefillMixin:
                     # A failed bootstrap released the request, emptying the slot.
                     if (
                         not is_aborted(req)
-                        and get_disagg().disaggregation_decode_allocation_policy
-                        != "prefill_complete"
+                        and not defers_decode_allocation()
                         and self.has_bootstrapped_waiting_req()
                     ):
                         # optimistic request yields to waiting requests; with a step
@@ -2793,11 +2814,7 @@ class SchedulerDisaggregationPrefillMixin:
         # A fresh lookup budget for the new attempt, as after a retraction.
         req.storage_prefetch_retry_attempts = 0
         req.storage_prefetch_last_match_len = yielded_prefix_len or None
-        if (
-            req.prefill_attempt_count >= max_attempts
-            and get_disagg().disaggregation_decode_allocation_policy
-            != "prefill_complete"
-        ):
+        if req.prefill_attempt_count >= max_attempts and not defers_decode_allocation():
             logger.info(
                 f"Req {req.rid} exhausted optimistic prefill attempts "
                 "falling back to bootstrap queue"

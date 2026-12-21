@@ -1834,6 +1834,30 @@ class UnifiedLRUListBoundedRefreshTest(
         )
         self.assertEqual(self._lru_order(lru), [b, a])
 
+    def test_reset_node_lru_moves_a_member_to_the_back(self):
+        _, [a, b, c] = self._build_chain([1, 1, 1])
+        lru = UnifiedLRUList(ComponentType.SWA, self.components)
+        for n in (a, b, c):
+            lru.insert_mru(n)
+        lru.reset_node_lru(c)
+        self.assertEqual(self._lru_order(lru), [b, a, c])
+
+    def test_reset_node_lru_stays_in_its_session_partition(self):
+        _, [a, b, c, d] = self._build_chain([1, 1, 1, 1])
+        referenced = {a, b}
+        lru = UnifiedLRUList(
+            ComponentType.SWA, self.components, is_referenced=referenced.__contains__
+        )
+        for n in (a, b, c, d):
+            lru.insert_mru(n)
+        self.assertEqual(self._lru_order(lru), [b, a, lru.mid, d, c])
+        # A referenced node goes to the oldest end of the referenced run,
+        # an unreferenced one to the oldest end of the list.
+        lru.reset_node_lru(b)
+        self.assertEqual(self._lru_order(lru), [a, b, lru.mid, d, c])
+        lru.reset_node_lru(d)
+        self.assertEqual(self._lru_order(lru), [a, b, lru.mid, c, d])
+
     def test_bounded_refresh_window_zero_is_noop(self):
         root, [a, b, c] = self._build_chain([2, 2, 2])
         lru = UnifiedLRUList(ComponentType.SWA, self.components)

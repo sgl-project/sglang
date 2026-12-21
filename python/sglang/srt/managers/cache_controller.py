@@ -857,6 +857,7 @@ class HiCacheController:
                     "tensorcast",
                     "seaweedfs",
                     "fast_file",
+                    "victim_l3",
                 ]
             ) or (
                 self.storage_backend_type == "dynamic"

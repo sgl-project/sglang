@@ -622,5 +622,7 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_token_map_size",
     "speculative_token_map_record",
     "speculative_token_map_record_path",
+    "enable_hicache_write_back_device_anchor_lookup",
+    "enable_hicache_exclusive_l3",
 )
 # fmt: on

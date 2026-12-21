@@ -174,7 +174,7 @@ class StorageBackendFactory:
         storage_config: HiCacheStorageConfig,
         mem_pool_host: Any,
     ) -> HiCacheStorage:
-        if backend_name in ("file", "sim", "nixl", "tensorcast"):
+        if backend_name in ("file", "sim", "nixl", "tensorcast", "victim_l3"):
             return backend_class(storage_config)
         if backend_name in (
             "fast_file",
@@ -229,6 +229,7 @@ for _name, _module, _cls in (
     ("shm", "storage.shm", "HiCacheShm"),
     ("tensorcast", "storage.tensorcast_store.tensorcast_store", "TensorcastStore"),
     ("seaweedfs", "storage.seaweedfs.seaweedfs_store", "SeaweedFSStore"),
+    ("victim_l3", "storage.victim_l3.store", "VictimL3Storage"),
 ):
     StorageBackendFactory.register_backend(
         _name, f"sglang.srt.mem_cache.{_module}", _cls

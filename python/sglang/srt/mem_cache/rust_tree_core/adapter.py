@@ -1010,6 +1010,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def is_full_device_evicted(self, node_id: NodeId) -> bool:
         return self._binding.is_full_device_evicted(node_id)
 
+    def reset_host_lru_oldest(self, node_id: NodeId) -> None:
+        self._binding.reset_host_lru_oldest(node_id)
+
     def collect_full_device_indices(
         self, from_node_id: NodeId, until_node_id: NodeId
     ) -> torch.Tensor:

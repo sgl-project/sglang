@@ -1785,6 +1785,12 @@ macro_rules! __tree_core_methods {
                     .map_err(node_access_error)
             }
 
+            /// Rank the node least recently used in every host LRU listing it.
+            fn reset_host_lru_oldest(&self, py: Python<'_>, node_id: NodeId) -> PyResult<()> {
+                py.detach(|| self.core().reset_host_lru_oldest(node_id))
+                    .map_err(node_access_error)
+            }
+
             /// Mark the host tier as buffer-only; wired after the host pools are built.
             fn set_host_memory_buffer_only(&self, py: Python<'_>) {
                 py.detach(|| self.core().set_host_memory_buffer_only());
@@ -3276,6 +3282,11 @@ macro_rules! tree_core_binding {
             /// Whether the node's FULL device value has been evicted.
             fn is_full_device_evicted(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
                 catch_native_panic(|| self.inner.is_full_device_evicted(py, node_id))
+            }
+
+            /// Rank the node least recently used in every host LRU listing it.
+            fn reset_host_lru_oldest(&self, py: Python<'_>, node_id: NodeId) -> PyResult<()> {
+                catch_native_panic(|| self.inner.reset_host_lru_oldest(py, node_id))
             }
 
             /// Mark the host tier as buffer-only; wired after the host pools are built.

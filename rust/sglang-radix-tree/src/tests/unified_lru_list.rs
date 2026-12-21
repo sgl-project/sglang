@@ -106,6 +106,17 @@ fn reset_node_mru_moves_a_member_to_the_front() {
 }
 
 #[test]
+fn reset_node_lru_moves_a_member_to_the_back() {
+    let mut list = UnifiedLRUList::new(ValueSlotIdx::host(FULL));
+    list.insert_mru(NodeIdx_(10));
+    list.insert_mru(NodeIdx_(20));
+    list.insert_mru(NodeIdx_(30));
+    list.reset_node_lru(NodeIdx_(30));
+    assert_eq!(order(&list), vec![NodeIdx_(20), NodeIdx_(10), NodeIdx_(30)]);
+    list.validate();
+}
+
+#[test]
 #[should_panic(expected = "index out of bounds")]
 fn reset_node_mru_panics_on_a_non_member() {
     let mut list = UnifiedLRUList::new(ValueSlotIdx::device(FULL));

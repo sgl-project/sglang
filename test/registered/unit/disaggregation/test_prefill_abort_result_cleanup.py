@@ -95,7 +95,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.request_retirer = release_only_retirer(self.tree_cache)
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         self.send_kv = Mock()
-        self.disagg_prefill_bootstrap_queue = SimpleNamespace(init_sender=Mock())
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            init_sender=Mock(), readiness_pacer=None
+        )
         self.output_streamer = Mock()
         self.metrics_reporter = SimpleNamespace(report_prefill_stats=Mock())
         self.maybe_send_health_check_signal = Mock()
@@ -321,13 +323,33 @@ class TestPrefillCompleteResult(CustomTestCase):
                 )
             )
 
-        req.disagg_kv_sender.mark_prefill_complete.side_effect = ready
+        req.disagg_kv_sender.signal_decode_readiness.side_effect = ready
         move([req], scheduler.prefill_launched_reqs)
         scheduler.process_batch_result_disagg_prefill(batch, result)
         self.assertEqual(observed, [([11], [1.0, 2.0], [5, 6], True)])
         self.assertTrue(req.pending_bootstrap)
         # The parked request's last send is built here, not at a later poll.
         scheduler.send_kv.assert_called_once_with(req)
+
+    def test_final_result_feeds_pacer_lead_and_still_signals_readiness(self):
+        """The pacer learns its schedule-to-result lead only here, and a request
+        it has not signaled yet must still reach decode."""
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="just_in_time"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        scheduler = _Scheduler()
+        pacer = Mock()
+        scheduler.disagg_prefill_bootstrap_queue.readiness_pacer = pacer
+        req = _Req()
+        req.to_finish = None
+        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        move([req], scheduler.prefill_launched_reqs)
+        with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"):
+            scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
+        pacer.on_prefill_finished.assert_called_once_with(req)
+        req.disagg_kv_sender.signal_decode_readiness.assert_called_once()
 
     @patch(
         "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
@@ -341,7 +363,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertFalse(req.kv.holds_kv)
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
         release.assert_called_once_with(req, scheduler.tree_cache, checkpoint=False)
-        req.disagg_kv_sender.mark_prefill_complete.assert_not_called()
+        req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
 
     @patch("sglang.srt.disaggregation.prefill.should_force_retry", return_value=True)
     def test_discarded_attempt_never_publishes_ready(self, force_retry):
@@ -354,7 +376,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertEqual(retried, [req])
         self.assertEqual(req.output_ids, [])
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
-        req.disagg_kv_sender.mark_prefill_complete.assert_not_called()
+        req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
 
     @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
     def test_parked_request_keeps_aux(self, _):
@@ -375,7 +397,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         req.to_finish = None
         req.extend_end = len(req.origin_input_ids)
         req.bootstrap_host = "10.0.0.1"
-        req.disagg_kv_sender = SimpleNamespace(mark_prefill_complete=Mock())
+        req.disagg_kv_sender = SimpleNamespace(signal_decode_readiness=Mock())
         req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
         # Registration was unknown at admission, so its result used the ring.
         result = GenerationBatchResult(next_token_ids=torch.tensor([11]))
@@ -384,7 +406,7 @@ class TestPrefillCompleteResult(CustomTestCase):
             disaggregation_decode_allocation_policy="prefill_complete", pp_size=2
         ):
             scheduler.process_batch_result_disagg_prefill(_batch(req), result)
-            req.disagg_kv_sender.mark_prefill_complete.assert_called_once_with()
+            req.disagg_kv_sender.signal_decode_readiness.assert_called_once_with()
             # Under PP the parked request's last send waits for the stages' poll.
             scheduler._send_kv.assert_not_called()
             scheduler._resolve_parked_bootstrap(

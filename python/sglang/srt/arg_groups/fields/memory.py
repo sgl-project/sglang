@@ -166,7 +166,7 @@ class Memory(msgspec.Struct):
     hicache_storage_backend: A[
         Optional[str],
         Arg(
-            help="The storage backend for hierarchical KV cache. Built-in backends: file, fast_file, mooncake, kvcr, npu_memcache, hf3fs, nixl, aibrix, tensorcast, seaweedfs. For dynamic backend, use --hicache-storage-backend-extra-config to specify: backend_name (custom name), module_path (Python module path), class_name (backend class name).",
+            help="The storage backend for hierarchical KV cache. Built-in backends: file, fast_file, mooncake, kvcr, npu_memcache, hf3fs, nixl, aibrix, tensorcast, seaweedfs, victim_l3. For dynamic backend, use --hicache-storage-backend-extra-config to specify: backend_name (custom name), module_path (Python module path), class_name (backend class name).",
             choices=[
                 "file",
                 "fast_file",
@@ -184,6 +184,7 @@ class Memory(msgspec.Struct):
                 "shm",
                 "tensorcast",
                 "seaweedfs",
+                "victim_l3",
             ],
         ),
     ] = None
@@ -222,6 +223,37 @@ class Memory(msgspec.Struct):
             ),
         ),
     ] = 8
+    enable_hicache_write_back_device_anchor_lookup: A[
+        bool,
+        Arg(
+            help=(
+                "With --hicache-write-policy write_back and a storage backend "
+                "in --hicache-host-memory-mode cache, also issue the storage "
+                "lookup when the matched prefix ends on a node with no host "
+                "copy. write_back backs up only evicted nodes, so the rest of "
+                "the prompt can be in storage while its prefix is still on the "
+                "device; without this flag that part is recomputed. Applies to "
+                "non-disaggregated and prefill servers; a decode server's prefix "
+                "match still issues the storage lookup only from a node with a "
+                "host copy or from the root."
+            ),
+        ),
+    ] = False
+    enable_hicache_exclusive_l3: A[
+        bool,
+        Arg(
+            help=(
+                "With --hicache-write-policy write_back and a storage backend "
+                "in --hicache-host-memory-mode cache, write a page to storage "
+                "when it is about to leave the host tier instead of when it "
+                "enters it, so storage holds what the host evicted and its "
+                "capacity adds to the host's. Pages the host evicts before "
+                "their write lands are dropped. Pair it with "
+                "--enable-hicache-write-back-device-anchor-lookup so a prefix "
+                "still on the device can reach its continuation in storage."
+            ),
+        ),
+    ] = False
 
     hicache_storage_key_scheme: A[
         str,

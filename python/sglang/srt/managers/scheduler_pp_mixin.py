@@ -17,6 +17,7 @@ from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     all_reduce_flags,
+    defers_decode_allocation,
     is_aborted,
     poll_and_all_reduce_attn_cp_tp_group,
 )
@@ -365,8 +366,7 @@ class SchedulerPPMixin:
             and isinstance(self.tree_cache, UnifiedRadixCache)
             and not kv_mgr.is_hybrid_mla_backend
             and set(kv_mgr.kv_args.state_types) <= _PP_PD_EARLY_SEND_STATE_TYPES
-            and get_disagg().disaggregation_decode_allocation_policy
-            != "prefill_complete"
+            and not defers_decode_allocation()
             and self.kv_checksum_computer is None
             and not self.enable_staging
             and not self.enable_unified_cache_external_linker
@@ -663,6 +663,7 @@ class SchedulerPPMixin:
                     prefill_plan = self.get_new_batch_prefill(self.running_batch)
                     batch = prefill_plan.batch_to_run
                     self.running_batch = prefill_plan.running_batch
+                    self.pace_decode_readiness(batch)
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
@@ -1189,12 +1190,9 @@ class SchedulerPPMixin:
         )
 
     def process_bootstrapped_queue(self: Scheduler):
-        # Local-result eligibility shares the bootstrap poll with parked requests.
-        if (
-            self._pp_pd_local_result_on
-            or get_disagg().disaggregation_decode_allocation_policy
-            == "prefill_complete"
-        ):
+        # Local-result eligibility shares the bootstrap poll with parked requests;
+        # under PP, only deferred decode allocation keeps optimistic prefill.
+        if self._pp_pd_local_result_on or defers_decode_allocation():
             self.move_bootstrapped_and_resolve_parked_pp(self.waiting_queue)
         else:
             self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
