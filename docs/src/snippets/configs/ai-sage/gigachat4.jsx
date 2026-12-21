@@ -26,7 +26,7 @@ export const config = {
   },
   latencyPercentile: "P50",
   runModes: ["python"],
-  dockerImages: { h100: "lmsysorg/sglang:dev", h200: "lmsysorg/sglang:dev" },
+  dockerImages: { h100: "lmsysorg/sglang-nightly:dev", h200: "lmsysorg/sglang-nightly:dev" },
   github: { cookbookModel: "ai-sage/GigaChat4-708B-A41B" },
   playgroundFeatures: {
     attention: {

@@ -412,7 +412,7 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         runner._captured_attn_metadata_max_bs = 2
         runner.prefer_eager_mixed_prefill = False
         runner.prefill_backend_name = Backend.BREAKABLE
-        runner.has_mha_companion_layers = False
+        runner._captured_mha_companion = False
         runner._has_uncapturable_chunked_prefix.return_value = False
         runner.max_num_tokens = 64
         runner.capture_num_tokens = [64]
@@ -449,6 +449,84 @@ class TestPrefillCudaGraphVote(CustomTestCase):
             with self.subTest(mode=mode):
                 self.assertTrue(vote(mode, batch_size=2))
                 self.assertFalse(vote(mode, batch_size=3))
+
+    def test_decode_vote_judges_the_converted_prefix(self):
+        """A runner whose captured breaks went through the MHA companion
+        replays only prefix-free batches. The vote used to judge a decode batch
+        with no prefix, so this rank voted to replay and, once converted to a
+        prefix-carrying extend, ran eager at forward time while its peers
+        replayed. Other runners never read the prefix, so the vote does not
+        build it on their scheduler hot path."""
+        runner_cls = dp_attn.PrefillCudaGraphRunner
+        runner = Mock(spec=runner_cls)
+        runner.enable_lora = False
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._backend_vote_prefill_cuda_graph = None
+        runner._is_full_backend = False
+        runner._captured_attn_metadata_max_bs = None
+        runner.prefer_eager_mixed_prefill = False
+        runner._has_uncapturable_chunked_prefix.return_value = False
+        runner.capture_hidden_mode = None
+        runner.max_num_tokens = 64
+        runner.capture_num_tokens = [2, 64]
+        runner._pad_to_bucket = runner_cls._pad_to_bucket
+        runner.can_replay_locally.side_effect = lambda **kwargs: (
+            runner_cls.can_replay_locally(self=runner, **kwargs)
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=lambda: 2,
+            return_logprob=False,
+            has_grammar=False,
+            multimodal_inputs=None,
+            reqs=[SimpleNamespace(beam_group=None), SimpleNamespace(beam_group=None)],
+            decode_to_extend_prefix_lens=Mock(return_value=[4, 6]),
+        )
+
+        def vote(companion):
+            runner._captured_mha_companion = companion
+            runner.captured_mha_companion = companion
+            with (
+                patch.object(
+                    dp_attn,
+                    "get_moe_a2a_backend",
+                    return_value=Mock(is_none=lambda: True),
+                ),
+                patch.object(dp_attn, "uses_ssm_state", return_value=False),
+                patch.object(
+                    dp_attn,
+                    "get_memory",
+                    return_value=SimpleNamespace(enable_hisparse=False),
+                ),
+                patch.object(
+                    dp_attn,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        overlap=SimpleNamespace(enable_two_batch_overlap=False)
+                    ),
+                ),
+                patch.object(dp_attn, "get_cp_strategy", return_value=None),
+            ):
+                return dp_attn._local_prefill_cuda_graph_vote(
+                    local_batch=batch,
+                    num_tokens=2,
+                    prefill_graph_runner=runner,
+                    coordinated_prefill=True,
+                    breakable_prefill=True,
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                    model_config=object(),
+                )
+
+        self.assertFalse(vote(companion=True))
+        self.assertEqual(
+            runner.can_replay_locally.call_args.kwargs["prefix_lens"], [4, 6]
+        )
+        batch.decode_to_extend_prefix_lens.reset_mock()
+        self.assertTrue(vote(companion=False))
+        batch.decode_to_extend_prefix_lens.assert_not_called()
+        self.assertIsNone(runner.can_replay_locally.call_args.kwargs["prefix_lens"])
 
 
 # The ring path (2), primes, an even non-power-of-two, and two powers of two
@@ -592,7 +670,7 @@ class TestDPStepCounter(CustomTestCase):
     on every rank, from that step's MLP-sync gather."""
 
     @staticmethod
-    def _adapter(last_step_id: int = 0):
+    def _adapter(last_step_id: int = 0, **callbacks):
         adapter = dp_attn.SchedulerDPAttnAdapter(
             model_runner=SimpleNamespace(
                 prefill_cuda_graph_runner=None,
@@ -606,6 +684,7 @@ class TestDPStepCounter(CustomTestCase):
             model_config=None,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             get_require_mlp_sync=lambda: True,
+            **callbacks,
         )
         adapter.step_counter.last = last_step_id
         return adapter
@@ -630,6 +709,7 @@ class TestDPStepCounter(CustomTestCase):
         *,
         peer_tokens: int,
         peer_last_step_id: int,
+        peer_active: bool = True,
         num_dp_ranks: int = 2,
         attn_dp_size: int = 2,
         pp_size: int = 1,
@@ -658,7 +738,7 @@ class TestDPStepCounter(CustomTestCase):
             device_group=object(),
             device="cpu",
             cpu_group=object(),
-            active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+            active_ranks_cpu=torch.tensor([1, int(peer_active)]),
         )
         with (
             envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(skip_gather),
@@ -747,6 +827,19 @@ class TestDPStepCounter(CustomTestCase):
         self.assertTrue(batch.inner_idle_batch.forward_mode.is_idle())
         self.assertEqual(batch.dp_step_id, 6)
 
+    def test_absent_slot_holds_the_profiler_decode_start(self):
+        on_hold = Mock()
+        adapter = self._adapter(
+            get_profiler_decode_hold=lambda batch: False,
+            on_profiler_decode_hold=on_hold,
+        )
+        batch = self._batch(ForwardMode.DECODE)
+        self._gather(adapter, batch, peer_tokens=1, peer_last_step_id=0)
+        self._gather(
+            adapter, batch, peer_tokens=1, peer_last_step_id=1, peer_active=False
+        )
+        self.assertEqual(on_hold.call_args_list, [((1, False),), ((2, True),)])
+
     def test_no_id_without_a_gather_across_attention_dp_ranks(self):
         # No other rank is known to launch the same step, so a consumer must
         # not be told to pair it: the batch loses the id of its previous step
@@ -769,6 +862,75 @@ class TestDPStepCounter(CustomTestCase):
                 )
                 self.assertIsNone(batch.dp_step_id)
                 self.assertEqual(adapter.step_counter.last, 4)
+
+
+class TestDPAlignedProfilerDecodeWindow(CustomTestCase):
+    @staticmethod
+    def _run(rank1_mode):
+        """Two ranks over 6 numbered steps; rank 1 gets /start_profile a step
+        later and runs ``rank1_mode`` batches. Returns each rank's events."""
+        from sglang.srt.managers.scheduler_components import profiler_manager
+
+        manager_cls = profiler_manager.SchedulerProfilerManager
+        events = ([], [])
+        step = rank = 0
+
+        def start(mgr, stage=None):
+            mgr.profile_in_progress = True
+            events[rank].append((f"start {stage.name}", step))
+
+        def stop(mgr, stage=None):
+            mgr.profile_in_progress = False
+            events[rank].append((f"stop {stage.name}", step))
+
+        group = SimpleNamespace(cpu_group=None)
+        with (
+            envs.SGLANG_PROFILE_V2.override(False),
+            dp_attn.get_parallel().override(
+                tp_group=group, attn_tp_group=group, attn_dp_enabled=True
+            ),
+            patch.object(manager_cls, "_start_profile", start),
+            patch.object(manager_cls, "_stop_profile", stop),
+            patch.object(
+                profiler_manager.torch.distributed,
+                "barrier",
+                lambda group: events[rank].append(("barrier", step)),
+            ),
+        ):
+            managers = [manager_cls(get_forward_ct=lambda: 0) for _ in range(2)]
+            for step in range(1, 7):
+                for rank, mgr in enumerate(managers):
+                    if step == rank + 1:
+                        mgr._init_profile(
+                            "/tmp", None, 2, ["CPU"], False, False, True, "test"
+                        )
+                batches = [
+                    SimpleNamespace(
+                        forward_mode=mode, batch_size=lambda: 1, dp_step_id=step
+                    )
+                    for mode in (ForwardMode.DECODE, rank1_mode)
+                ]
+                any_hold = any(
+                    mgr._holds_dp_decode_start(b) for mgr, b in zip(managers, batches)
+                )
+                for rank, (mgr, batch) in enumerate(zip(managers, batches)):
+                    mgr._on_dp_decode_hold(step, any_hold)
+                    mgr._profile_batch_predicate(batch)
+                    # A step only this rank launches does not count.
+                    mgr._profile_batch_predicate(
+                        SimpleNamespace(forward_mode=ForwardMode.IDLE, dp_step_id=None)
+                    )
+        return events
+
+    def test_ranks_ready_at_different_steps_start_and_stop_together(self):
+        expected = [("start DECODE", 2), ("barrier", 2), ("stop DECODE", 4)]
+        self.assertEqual(self._run(ForwardMode.DECODE), (expected, expected))
+
+    def test_idle_rank_holds_the_start_only_under_the_min_bs_gate(self):
+        expected = [("start DECODE", 2), ("barrier", 2), ("stop DECODE", 4)]
+        self.assertEqual(self._run(ForwardMode.IDLE), (expected, expected))
+        with envs.SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS.override(1):
+            self.assertEqual(self._run(ForwardMode.IDLE), ([], []))
 
 
 _EXCHANGE_WORLDS = (2, 3, 4, 5, 6, 8)
