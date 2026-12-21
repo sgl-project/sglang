@@ -90,7 +90,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.utils import configure_eagle3_capture
-from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel, get_stream
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -550,6 +550,14 @@ class Glm4MoeSparseMoeBlock(nn.Module):
             or get_moe_a2a_backend().is_flashinfer()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
+        shared_experts = getattr(self, "shared_experts", None)
+        self.supports_topk_sum_deferred_finalize = (
+            self.tp_size > 1
+            and not self._enable_a2a_moe
+            and not self._fuse_shared_experts_inside_sbo
+            and (shared_experts is None or not shared_experts.is_replicated)
+            and self.experts.supports_topk_sum_deferred_finalize
+        )
 
     def get_moe_weights(self):
         return [
@@ -585,6 +593,12 @@ class Glm4MoeSparseMoeBlock(nn.Module):
     ) -> torch.Tensor:
         # TODO: CUDA-graph-capture-only path (gated by get_is_capture_mode()); CPU has
         # no CUDA graph capture so torch.cuda.current_stream() below is never reached.
+        defer_topk = (
+            get_forward().defer_moe_finalize
+            and self.supports_topk_sum_deferred_finalize
+            and not self.experts._dwdp_bound
+            and hidden_states.shape[0] > 0
+        )
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
         shared_output = self._forward_shared_experts(hidden_states)
@@ -593,13 +607,35 @@ class Glm4MoeSparseMoeBlock(nn.Module):
             # router_logits: (num_tokens, n_experts)
             router_logits = self.gate(hidden_states)
             topk_output = self.topk(hidden_states, router_logits)
-            final_hidden_states = self.experts(hidden_states, topk_output)
-            if (
-                not _is_cuda or isinstance(self.experts.quant_method, KTEPWrapperMethod)
-            ) and not self.routed_scaling_fused_in_topk:
-                final_hidden_states *= self.routed_scaling_factor
+            if defer_topk:
+                final_hidden_states = self.experts.forward_deferred_finalize(
+                    hidden_states, topk_output
+                )
+            else:
+                final_hidden_states = self.experts(hidden_states, topk_output)
+                if (
+                    not _is_cuda
+                    or isinstance(self.experts.quant_method, KTEPWrapperMethod)
+                ) and not self.routed_scaling_fused_in_topk:
+                    final_hidden_states *= self.routed_scaling_factor
 
         current_stream.wait_stream(self.alt_stream)
+        if defer_topk:
+            from sglang.srt.layers.layer_boundary.fusions.moe_finalize import (
+                MoeDeferredFinalize,
+            )
+            from sglang.srt.layers.moe.utils import sum_post_experts_output
+
+            return MoeDeferredFinalize.from_topk_sum(
+                final_hidden_states,
+                routed_scaling_factor=(
+                    1.0
+                    if self.routed_scaling_fused_in_topk
+                    else self.routed_scaling_factor
+                ),
+                shared_output=shared_output,
+                reduce=sum_post_experts_output,
+            )
         final_hidden_states += shared_output
         return final_hidden_states
 
@@ -607,6 +643,12 @@ class Glm4MoeSparseMoeBlock(nn.Module):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
+        defer_topk = (
+            get_forward().defer_moe_finalize
+            and self.supports_topk_sum_deferred_finalize
+            and not self.experts._dwdp_bound
+            and hidden_states.shape[0] > 0
+        )
         if hidden_states.shape[0] > 0:
             shared_output = self._forward_shared_experts(hidden_states)
             # router_logits: (num_tokens, n_experts)
@@ -615,6 +657,26 @@ class Glm4MoeSparseMoeBlock(nn.Module):
         else:
             shared_output = None
             topk_output = self.topk.empty_topk_output(hidden_states.device)
+
+        if defer_topk:
+            from sglang.srt.layers.layer_boundary.fusions.moe_finalize import (
+                MoeDeferredFinalize,
+            )
+            from sglang.srt.layers.moe.utils import sum_post_experts_output
+
+            final_hidden_states = self.experts.forward_deferred_finalize(
+                hidden_states, topk_output
+            )
+            return MoeDeferredFinalize.from_topk_sum(
+                final_hidden_states,
+                routed_scaling_factor=(
+                    1.0
+                    if self.routed_scaling_fused_in_topk
+                    else self.routed_scaling_factor
+                ),
+                shared_output=shared_output,
+                reduce=sum_post_experts_output,
+            )
 
         final_hidden_states = self.experts(hidden_states, topk_output)
         if not _is_cuda and not self.routed_scaling_fused_in_topk:
@@ -759,9 +821,25 @@ class Glm4MoeDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
+        options = {}
+        if not is_nextn:
+            from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+                CustomAllReduceFusion,
+                uses_push_plane_fusion,
+            )
+
+            if uses_push_plane_fusion(config.hidden_size):
+                options["fusions"] = CustomAllReduceFusion(
+                    hidden_size=config.hidden_size,
+                    defers_finalize=(
+                        self.is_layer_sparse
+                        and self.mlp.supports_topk_sum_deferred_finalize
+                    ),
+                )
+
         self.attn_boundary, self.ffn_boundary = append_stages(
-            (attn, self.input_layernorm),
-            (ffn, self.post_attention_layernorm),
+            (attn, self.input_layernorm, options),
+            (ffn, self.post_attention_layernorm, options),
         )
 
         # Detect if QKV uses aiter FP8 per-token quant so we can fuse
@@ -856,8 +934,9 @@ class Glm4MoeDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
-        hidden_states = self.mlp(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+        with self.ffn_boundary.exit(forward_batch) as ffn_exit:
+            hidden_states = self.mlp(hidden_states, forward_batch)
+        hidden_states = ffn_exit.finish(hidden_states)
 
         return hidden_states
 
@@ -909,6 +988,17 @@ class Glm4MoeModel(nn.Module):
             self.norm = PPMissingLayer(return_tuple=True)
 
         self.layers_to_capture = []
+        self.finalize_norm = None
+        if self.pp_group.is_last_rank:
+            from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+                install_terminal_finalize,
+                uses_push_plane_fusion,
+            )
+
+            if uses_push_plane_fusion(self.config.hidden_size):
+                self.finalize_norm = install_terminal_finalize(
+                    self.layers[self.start_layer : self.end_layer], self.norm
+                )
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
@@ -968,12 +1058,15 @@ class Glm4MoeModel(nn.Module):
 
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
+        elif not forward_batch.forward_mode.is_idle():
+            hidden_states = residual_batch.final_norm(
+                hidden_states,
+                forward_batch,
+                self.norm,
+                finalize_norm=self.finalize_norm,
+            )
         else:
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
-            if not forward_batch.forward_mode.is_idle():
-                hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.norm
-                )
         if len(aux_hidden_states) == 0:
             return hidden_states
         return hidden_states, aux_hidden_states
@@ -1037,6 +1130,18 @@ class Glm4MoeForCausalLM(nn.Module):
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
+
+    def precompile_kernels_after_loading(self) -> None:
+        from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+            uses_push_plane_fusion,
+        )
+
+        if uses_push_plane_fusion(self.config.hidden_size):
+            from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+                register_fused_all_reduce_comm,
+            )
+
+            register_fused_all_reduce_comm(max_push_size=4 * 1024 * 1024)
 
     @torch.no_grad()
     def forward(
@@ -1279,6 +1384,7 @@ class GlmMoeDsaForCausalLM(DeepseekV2ForCausalLM):
         return hf_config.n_shared_experts or 0
 
     def precompile_kernels_after_loading(self) -> None:
+        super().precompile_kernels_after_loading()
         if precompile_sm107_splitk_tactics():
             logger.info("Precompiled SM107 BF16 split-K GEMM tactics for GLM-5")
 

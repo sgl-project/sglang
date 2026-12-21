@@ -1283,6 +1283,7 @@ class Qwen2MoeModel(nn.Module):
 
         # For EAGLE3 support
         self.layers_to_capture = []
+        self.finalize_norm = None
 
     def set_eagle3_layers_to_capture(self, layers_to_capture: List[int]):
         self.layers_to_capture = layers_to_capture
@@ -1340,7 +1341,11 @@ class Qwen2MoeModel(nn.Module):
             return residual_batch.to_pp(hidden_states, forward_batch)
         else:
             hidden_states = residual_batch.final_norm(
-                hidden_states, forward_batch, self.norm, skip_empty=True
+                hidden_states,
+                forward_batch,
+                self.norm,
+                finalize_norm=self.finalize_norm,
+                skip_empty=True,
             )
 
         if len(aux_hidden_states) == 0:

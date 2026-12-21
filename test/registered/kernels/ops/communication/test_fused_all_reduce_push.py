@@ -34,7 +34,7 @@ register_cuda_ci(est_time=120, stage="extra-b", runner_config="4-gpu-b200")
 
 EPS = 1e-6
 # CTAs per row's cluster, as the callers launch them (the ops take it explicitly)
-CLUSTER = {6144: 6, 5120: 5, 3584: 7, 2560: 2}
+CLUSTER = {7168: 7, 6144: 6, 5120: 5, 4096: 4, 3584: 7, 2560: 2}
 # MiniMax M3's 2-shot threshold at world size 4 (the ops take `two_shot` explicitly)
 TWO_SHOT_MIN_ROWS = 44
 
@@ -60,6 +60,7 @@ def _init():
         max_push_blocks=512,
     )
     assert not comm.disabled
+    assert comm._ipc_manager is None
     register_comm_cleanup(comm)
     return coord, comm
 
@@ -379,6 +380,19 @@ def test_empty_batch():
         two_shot=False,
     )
     assert out.shape == (0, h)
+    z3 = torch.empty(0, 8, h, dtype=torch.bfloat16, device="cuda")
+    out, res = fused_all_reduce.push.topk_sum_all_reduce_residual_norm(
+        c,
+        z3,
+        2.5,
+        None,
+        z.clone(),
+        gamma,
+        EPS,
+        cluster_size=CLUSTER[h],
+        two_shot=False,
+    )
+    assert out.shape == (0, h) and res.shape == (0, h)
     x = torch.empty(0, 5120, dtype=torch.bfloat16, device="cuda")
     res4 = torch.empty(0, 4, 5120, dtype=torch.bfloat16, device="cuda")
     mix = torch.empty(0, 4, device="cuda")
@@ -502,6 +516,125 @@ def test_sandwich_norm(rows, top_k, next_norm, cluster_size, transport):
     else:
         assert normalized is None
     _check(outs, refs)
+
+
+def _topk_sum_ref(branch, routed_scale, shared):
+    """fp32 sum in expert order, scaled, rounded once to bf16, then bf16 add with shared."""
+    rows, top_k, hidden = branch.shape
+    acc = torch.zeros(rows, hidden, device="cuda")
+    for k in range(top_k):
+        acc += branch[:, k].float()
+    partial = (acc * routed_scale).bfloat16()
+    if shared is not None:
+        partial = (partial.float() + shared.float()).bfloat16()
+    return partial
+
+
+@pytest.mark.parametrize(
+    "rows,two_shot",
+    [(1, False), (7, False), (23, False), (24, True), (44, True), (256, True)],
+)
+@pytest.mark.parametrize("hidden", [4096, 7168])
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("transport", ["unicast", "multicast"])
+def test_topk_sum_all_reduce_residual_norm(rows, two_shot, hidden, shared, transport):
+    if two_shot and transport == "multicast":
+        pytest.skip("2-shot path uses unicast push")
+    plane = _beam_planes()[transport]
+    if plane is None:
+        pytest.skip("no multicast VA on this plane")
+    top_k, routed_scale = 8, 2.5
+    branch = _rand(rows, top_k, hidden, scale=0.1)
+    sh = _rand(rows, hidden) if shared else None
+    residual, gamma = _rand(rows, hidden, same=True), _gamma(hidden)
+    out = fused_all_reduce.push.topk_sum_all_reduce_residual_norm(
+        plane,
+        branch,
+        routed_scale,
+        sh,
+        residual.clone(),
+        gamma,
+        EPS,
+        cluster_size=CLUSTER[hidden],
+        two_shot=two_shot,
+    )
+    partial = _topk_sum_ref(branch, routed_scale, sh)
+    _check(out, _residual_norm_ref(_all_reduce(partial), residual, gamma))
+
+
+@pytest.mark.parametrize("rows", [1, 16])
+@pytest.mark.parametrize("transport", ["unicast", "multicast"])
+def test_all_reduce_residual_norm_transport(rows, transport):
+    plane = _beam_planes()[transport]
+    if plane is None:
+        pytest.skip("no multicast VA on this plane")
+    hidden = 7168
+    x, residual, gamma = (
+        _rand(rows, hidden),
+        _rand(rows, hidden, same=True),
+        _gamma(hidden),
+    )
+    out = fused_all_reduce.push.all_reduce_residual_norm(
+        plane,
+        x,
+        residual.clone(),
+        gamma,
+        EPS,
+        cluster_size=CLUSTER[hidden],
+        two_shot=False,
+    )
+    _check(out, _residual_norm_ref(_all_reduce(x), residual, gamma))
+
+
+def test_topk_sum_all_reduce_residual_norm_cuda_graph():
+    """CUDA graph capture & multi-step replay across push double-buffered epochs."""
+    _, comm = _init()
+    rows, top_k, hidden, routed_scale = 16, 8, 7168, 2.5
+    branch = _rand(rows, top_k, hidden, scale=0.1)
+    sh = _rand(rows, hidden)
+    residual = _rand(rows, hidden, same=True)
+    residual_out = torch.empty_like(residual)
+    gamma = _gamma(hidden)
+
+    # Warm up JIT module before graph capture.
+    fused_all_reduce.push.topk_sum_all_reduce_residual_norm(
+        comm.obj,
+        branch,
+        routed_scale,
+        sh,
+        residual,
+        gamma,
+        EPS,
+        cluster_size=CLUSTER[hidden],
+        two_shot=False,
+        residual_out=residual_out,
+    )
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        normed, updated = fused_all_reduce.push.topk_sum_all_reduce_residual_norm(
+            comm.obj,
+            branch,
+            routed_scale,
+            sh,
+            residual,
+            gamma,
+            EPS,
+            cluster_size=CLUSTER[hidden],
+            two_shot=False,
+            residual_out=residual_out,
+        )
+
+    for step in range(4):
+        branch.copy_(_rand(rows, top_k, hidden, scale=0.1 * (step + 1)))
+        sh.copy_(_rand(rows, hidden, scale=0.5 * (step + 1)))
+        residual.copy_(_rand(rows, hidden, scale=0.25 * (step + 1), same=True))
+        graph.replay()
+        partial = _topk_sum_ref(branch, routed_scale, sh)
+        _check(
+            (normed, updated), _residual_norm_ref(_all_reduce(partial), residual, gamma)
+        )
 
 
 if __name__ == "__main__":

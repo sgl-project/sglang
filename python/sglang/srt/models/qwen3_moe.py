@@ -68,7 +68,7 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang.srt.models.qwen2_moe import Qwen2MoeMLP as Qwen3MoeMLP
 from sglang.srt.models.qwen2_moe import Qwen2MoeModel
 from sglang.srt.models.utils import is_non_idle_and_non_empty
-from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel, get_stream
 from sglang.srt.utils import (
     LazyValue,
     is_cpu,
@@ -299,6 +299,14 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         self._mega_top_k = config.num_experts_per_tok
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size
+        self.supports_topk_sum_deferred_finalize = (
+            get_parallel().tp_size > 1
+            and not self._use_mega_moe
+            and not self.moe_a2a_backend.is_deepep_class()
+            and not self.moe_a2a_backend.is_ascend_ops()
+            and not self.moe_a2a_backend.is_ascend_fuseep()
+            and self.experts.supports_topk_sum_deferred_finalize
+        )
 
     def _make_topk(
         self, config: Qwen3MoeConfig, layer_id: int, norm_topk_prob: bool
@@ -343,6 +351,25 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             topk_output = self.topk(hidden_states, router_logits)
         else:
             topk_output = self.topk.empty_topk_output(hidden_states.device)
+        if (
+            type(self) is Qwen3MoeSparseMoeBlock
+            and get_forward().defer_moe_finalize
+            and self.supports_topk_sum_deferred_finalize
+            and not self.experts._dwdp_bound
+            and hidden_states.shape[0] > 0
+        ):
+            from sglang.srt.layers.layer_boundary.fusions.moe_finalize import (
+                MoeDeferredFinalize,
+            )
+            from sglang.srt.layers.moe.utils import sum_post_experts_output
+
+            partial = self.experts.forward_deferred_finalize(hidden_states, topk_output)
+            return MoeDeferredFinalize.from_topk_sum(
+                partial,
+                routed_scaling_factor=self.experts.moe_runner_config.routed_scaling_factor,
+                shared_output=None,
+                reduce=sum_post_experts_output,
+            )
         final_hidden_states = self.experts(hidden_states, topk_output)
         return final_hidden_states.view(num_tokens, hidden_dim)
 
@@ -820,9 +847,24 @@ class Qwen3MoeDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
+        options = {}
+        from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+            CustomAllReduceFusion,
+            uses_push_plane_fusion,
+        )
+
+        if uses_push_plane_fusion(config.hidden_size):
+            options["fusions"] = CustomAllReduceFusion(
+                hidden_size=config.hidden_size,
+                defers_finalize=(
+                    type(self.mlp) is Qwen3MoeSparseMoeBlock
+                    and self.mlp.supports_topk_sum_deferred_finalize
+                ),
+            )
+
         self.attn_boundary, self.ffn_boundary = append_stages(
-            (attn, self.input_layernorm),
-            (ffn, self.post_attention_layernorm),
+            (attn, self.input_layernorm, options),
+            (ffn, self.post_attention_layernorm, options),
         )
 
     def _make_attention(
@@ -897,8 +939,9 @@ class Qwen3MoeDecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
-        hidden_states = self.mlp(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+        with self.ffn_boundary.exit(forward_batch) as ffn_exit:
+            hidden_states = self.mlp(hidden_states, forward_batch)
+        hidden_states = ffn_exit.finish(hidden_states)
 
         return hidden_states
 
@@ -967,6 +1010,16 @@ class Qwen3MoeModel(Qwen2MoeModel):
             decoder_layer_type=decoder_layer_type,
             alt_stream=alt_stream,
         )
+        if self.pp_group.is_last_rank:
+            from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+                install_terminal_finalize,
+                uses_push_plane_fusion,
+            )
+
+            if uses_push_plane_fusion(config.hidden_size):
+                self.finalize_norm = install_terminal_finalize(
+                    self.layers[self.start_layer : self.end_layer], self.norm
+                )
 
     def set_dflash_layers_to_capture(self, layers_to_capture: List[int]):
         self.layers_to_capture = layers_to_capture
@@ -1027,6 +1080,18 @@ class Qwen3MoeForCausalLM(nn.Module):
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
+
+    def precompile_kernels_after_loading(self) -> None:
+        from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+            uses_push_plane_fusion,
+        )
+
+        if uses_push_plane_fusion(self.config.hidden_size):
+            from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+                register_fused_all_reduce_comm,
+            )
+
+            register_fused_all_reduce_comm(max_push_size=4 * 1024 * 1024)
 
     @torch.no_grad()
     def forward(

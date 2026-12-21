@@ -22,9 +22,14 @@ if TYPE_CHECKING:
 
 _COMMS = CommRegistry("ar_fusion")
 
-# 2-shot from this many rows; measured on GB300 at hidden 6144.
+# 2-shot crossover:
+# - SM100+ (GB300): measured in rows at hidden 6144 ({4: 44, 8: 17}).
+# - SM90 (Hopper, H20/H200): byte-based threshold matching _sm90_configs
+#   (128 KB at TP4 -> M>=16 @ H=4096, M>=10 @ H=7168; 64 KB at TP8).
 _TWO_SHOT_MIN_TOKENS = {4: 44, 8: 17}
 _TWO_SHOT_MIN_TOKENS_DEFAULT = 44
+_TWO_SHOT_MIN_BYTES_SM90 = {4: 128 * 1024, 8: 64 * 1024}
+_TWO_SHOT_MIN_BYTES_SM90_DEFAULT = 128 * 1024
 
 _MAX_CLUSTER_SIZE = 8  # portable cluster size limit
 
@@ -66,10 +71,31 @@ def get_cluster_size(hidden_size: int) -> int:
     return min(candidates, key=lambda c: (abs(row_vecs // c - 128), c))
 
 
-def _two_shot(world_size: int, num_tokens: int) -> bool:
-    return num_tokens >= _TWO_SHOT_MIN_TOKENS.get(
-        world_size, _TWO_SHOT_MIN_TOKENS_DEFAULT
+def supports_hidden_size(hidden_size: int) -> bool:
+    """Whether ``get_cluster_size(hidden_size)`` succeeds for this hidden size."""
+    if hidden_size <= 0 or hidden_size % 256 != 0:
+        return False
+    row_vecs = hidden_size // 8
+    return any(
+        row_vecs % c == 0 and (row_vecs // c) % 32 == 0 and row_vecs // c <= 1024
+        for c in range(1, _MAX_CLUSTER_SIZE + 1)
     )
+
+
+def _two_shot_min_tokens(world_size: int, hidden_size: int = 6144) -> int:
+    from sglang.srt.runtime_context import get_platform
+
+    if get_platform().device_sm == 90:
+        min_bytes = _TWO_SHOT_MIN_BYTES_SM90.get(
+            world_size, _TWO_SHOT_MIN_BYTES_SM90_DEFAULT
+        )
+        row_bytes = hidden_size * 2
+        return max(1, (min_bytes + row_bytes - 1) // row_bytes)
+    return _TWO_SHOT_MIN_TOKENS.get(world_size, _TWO_SHOT_MIN_TOKENS_DEFAULT)
+
+
+def _two_shot(world_size: int, num_tokens: int, hidden_size: int = 6144) -> bool:
+    return num_tokens >= _two_shot_min_tokens(world_size, hidden_size)
 
 
 # Residual + RMSNorm epilogue (MiniMax M3). The fakes mirror their op's signature,
@@ -85,6 +111,18 @@ def _moe_residual_norm_fake(
     gemm2_out,
     expanded_idx_to_permuted_idx,
     expert_weights,
+    shared_output,
+    residual,
+    norm_weight,
+    eps,
+):
+    return torch.empty_like(residual), torch.empty_like(residual)
+
+
+def _topk_sum_residual_norm_fake(
+    world_size,
+    partial,
+    routed_scale,
     shared_output,
     residual,
     norm_weight,
@@ -112,7 +150,7 @@ def all_reduce_residual_norm(
         norm_weight,
         eps,
         cluster_size=get_cluster_size(hidden_size),
-        two_shot=_two_shot(world_size, num_tokens),
+        two_shot=_two_shot(world_size, num_tokens, hidden_size),
         residual_out=torch.empty_like(residual),
     )
 
@@ -144,7 +182,37 @@ def moe_finalize_all_reduce_residual_norm(
         norm_weight,
         eps,
         cluster_size=get_cluster_size(hidden_size),
-        two_shot=_two_shot(world_size, num_tokens),
+        two_shot=_two_shot(world_size, num_tokens, hidden_size),
+        residual_out=torch.empty_like(residual),
+    )
+
+
+@register_custom_op(
+    op_name="push_topk_sum_all_reduce_residual_norm",
+    fake_impl=_topk_sum_residual_norm_fake,
+)
+def topk_sum_all_reduce_residual_norm(
+    world_size: int,
+    partial: torch.Tensor,
+    routed_scale: float,
+    shared_output: Optional[torch.Tensor],
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`all_reduce_residual_norm` of ``bf16(routed_scale * sum_k partial[:, k])``,
+    plus ``shared_output`` when given."""
+    num_tokens, hidden_size = residual.shape
+    return fused_all_reduce.push.topk_sum_all_reduce_residual_norm(
+        _COMMS.get(world_size),
+        partial,
+        routed_scale,
+        shared_output,
+        residual,
+        norm_weight,
+        eps,
+        cluster_size=get_cluster_size(hidden_size),
+        two_shot=_two_shot(world_size, num_tokens, hidden_size),
         residual_out=torch.empty_like(residual),
     )
 

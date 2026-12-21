@@ -24,7 +24,7 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.fusions.moe_finalize import MoeDeferredFinalize
 from sglang.srt.layers.layer_boundary.fusions.norm import fused_norm_gamma
-from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
 )
@@ -32,12 +32,88 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
+
+
+def _batch_num_tokens(forward_batch: ForwardBatch) -> Optional[int]:
+    if forward_batch.input_ids is not None:
+        return int(forward_batch.input_ids.shape[0])
+    positions = getattr(forward_batch, "positions", None)
+    if positions is not None:
+        return int(positions.shape[0])
+    return None
+
+
+def _moe_reduces_over_tp_group() -> bool:
+    """Whether an MoE deferred finalize owes exactly one all-reduce over tp_group."""
+    parallel = get_parallel()
+    if getattr(parallel, "dwdp_size", 1) > 1 or getattr(parallel, "moe_dp_size", 1) > 1:
+        return False
+    if hasattr(parallel, "moe_ep_group") and hasattr(parallel, "moe_tp_group"):
+        from sglang.srt.layers.moe.utils import (
+            post_experts_output_is_complete,
+            post_experts_reduction_group,
+        )
+
+        if post_experts_output_is_complete(
+            is_tp_path=True
+        ) or post_experts_output_is_complete(is_tp_path=False):
+            return False
+        red_group = post_experts_reduction_group()
+        tp_group = getattr(parallel, "tp_group", None)
+        if red_group is None or tp_group is None:
+            return False
+        red_ranks = getattr(red_group, "ranks", None)
+        tp_ranks = getattr(tp_group, "ranks", None)
+        return red_group is tp_group or (
+            red_ranks is not None and red_ranks == tp_ranks
+        )
+    return True
 
 
 def _bf16_norm_gamma(norm: torch.nn.Module) -> Optional[torch.Tensor]:
+    if isinstance(norm, RMSNorm) and (
+        norm.fp32_residual
+        or norm.variance_size_override is not None
+        or norm.cast_x_before_out_mul
+        or norm.override_orig_dtype not in (None, torch.bfloat16)
+    ):
+        return None
     gamma = fused_norm_gamma(norm)
     return gamma if gamma is not None and gamma.dtype == torch.bfloat16 else None
+
+
+def uses_push_plane_fusion(hidden_size: Optional[int] = None) -> bool:
+    """Whether this process can fuse TP layer boundaries on the push plane (SM90+)."""
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.layers.layer_boundary import is_dense_ffn_fully_dp
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+    from sglang.srt.utils import is_cuda
+
+    parallel = get_parallel()
+    exec_ctx = get_exec()
+    comm = exec_ctx.comm
+    deterministic = getattr(exec_ctx, "deterministic", None)
+    return bool(
+        is_cuda()
+        and get_platform().device_sm >= 90
+        and parallel.tp_size > 1
+        and parallel.attn_tp_size == parallel.tp_size
+        and parallel.attn_cp_size == 1
+        and parallel.pp_size == 1
+        and not parallel.enable_prefill_cp
+        and not is_dp_attention_enabled()
+        and not is_dense_ffn_fully_dp()
+        and not comm.disable_custom_all_reduce
+        and comm.flashinfer_allreduce_fusion_backend is None
+        and get_moe_a2a_backend().is_none()
+        and not is_batch_invariant_mode_enabled()
+        and not (
+            deterministic is not None and deterministic.enable_deterministic_inference
+        )
+        and (hidden_size is None or ar_fusion.supports_hidden_size(hidden_size))
+    )
 
 
 class CustomAllReduceFusion:
@@ -79,10 +155,13 @@ class CustomAllReduceFusion:
         return False
 
     def can_defer_finalize(self, plan, forward_batch: ForwardBatch) -> bool:
+        m = _batch_num_tokens(forward_batch)
         return (
             self.defers_finalize
+            and m is not None
             and (not plan.terminal or self.final_norm_eps is not None)
-            and self._eligible(plan, forward_batch, forward_batch.input_ids.shape[0])
+            and _moe_reduces_over_tp_group()
+            and self._eligible(plan, forward_batch, m)
         )
 
     def finalize(
@@ -100,6 +179,7 @@ class CustomAllReduceFusion:
         if (
             gamma is None
             or residual is None
+            or not _moe_reduces_over_tp_group()
             or any(
                 tensor is not None and tensor.dtype != torch.bfloat16
                 for tensor in (
@@ -158,7 +238,17 @@ class CustomAllReduceFusion:
             eps=plan.norm.variance_epsilon,
         )
 
-    def _run_finalize(self, handoff, residual, gamma, eps):
+    def _run_finalize(self, handoff: MoeDeferredFinalize, residual, gamma, eps):
+        if handoff.is_topk_sum:
+            return ar_fusion.topk_sum_all_reduce_residual_norm(
+                world_size=get_parallel().tp_size,
+                partial=handoff.routed_output,
+                routed_scale=handoff.routed_scaling_factor,
+                shared_output=handoff.gated_shared_output,
+                residual=residual,
+                norm_weight=gamma,
+                eps=eps,
+            )
         return ar_fusion.moe_finalize_all_reduce_residual_norm(
             world_size=get_parallel().tp_size,
             gemm2_out=handoff.routed_output,
@@ -195,10 +285,12 @@ def install_terminal_finalize(
 ) -> Optional[CustomAllReduceFusion]:
     """Let the last of ``layers`` hand its finalize to ``final_norm``; returns
     the adapter to pass as ``final_norm(finalize_norm=...)``, or None.
-    final_norm() reads gemma_weight, so only a GemmaRMSNorm takes it."""
+    Supports both ``GemmaRMSNorm`` and ``RMSNorm`` with BF16 weights."""
+    if not layers:
+        return None
     fusion = getattr(layers[-1].__dict__.get("ffn_boundary"), "fusions", None)
     if not isinstance(fusion, CustomAllReduceFusion) or not isinstance(
-        final_norm, GemmaRMSNorm
+        final_norm, (GemmaRMSNorm, RMSNorm)
     ):
         return None
     if _bf16_norm_gamma(final_norm) is None:

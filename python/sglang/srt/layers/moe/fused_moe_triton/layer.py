@@ -57,6 +57,8 @@ from sglang.srt.layers.moe.utils import (
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
     is_w4a4_mxfp4_megamoe_enabled,
+    post_experts_output_is_complete,
+    post_experts_reduction_group,
     uses_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import (
@@ -82,6 +84,7 @@ from sglang.srt.model_loader.weight_utils import narrow_padded_param_and_loaded_
 from sglang.srt.runtime_context import (
     get_exec,
     get_global_dwdp_manager,
+    get_lora,
     get_parallel,
     get_server_args,
     process_model_config,
@@ -89,6 +92,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import (
     get_bool_env_var,
     is_cpu,
+    is_cuda,
     is_hip,
     is_npu,
     is_sail,
@@ -97,6 +101,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
+_is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_sail = is_sail()
 _is_cpu = is_cpu()
@@ -107,6 +112,26 @@ _use_aiter = use_aiter()
 # layers can resolve to different quant methods, so print_info_once (keyed on the
 # full message) would otherwise fire once per distinct quant method.
 _deferred_finalize_info_logged = False
+
+
+def _post_experts_reduces_over_tp_group() -> bool:
+    """Whether post-experts MoE output owes exactly one all-reduce over tp_group."""
+    parallel = get_parallel()
+    if (
+        parallel.tp_size <= 1
+        or parallel.moe_dp_size != 1
+        or parallel.dwdp_size != 1
+        or post_experts_output_is_complete(is_tp_path=True)
+        or post_experts_output_is_complete(is_tp_path=False)
+    ):
+        return False
+    red_group = post_experts_reduction_group()
+    tp_group = parallel.tp_group
+    if red_group is None or tp_group is None:
+        return False
+    red_ranks = getattr(red_group, "ranks", None)
+    tp_ranks = getattr(tp_group, "ranks", None)
+    return red_group is tp_group or (red_ranks is not None and red_ranks == tp_ranks)
 
 
 def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
@@ -716,6 +741,33 @@ class FusedMoE(torch.nn.Module):
             # No deferred consumer rescales, so the top-k weights must carry it.
             and _fuses_routed_scaling_factor_in_topk(
                 self.quant_method, self.runner_backend
+            )
+        )
+        # Triton BF16 / FP8 W8A8 can return routing-weighted [M, K, H] partials
+        # (defer_sum=True) for push-plane TopKSum + AR + residual + RMSNorm fusion.
+        # Only safe when the owed post-experts reduction is a single all-reduce
+        # over the full TP group (i.e. moe_dp_size == 1, dwdp_size == 1, and
+        # post_experts_reduction_group() covers tp_group.ranks).
+        self.supports_topk_sum_deferred_finalize = (
+            _is_cuda
+            and envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
+            and _post_experts_reduces_over_tp_group()
+            and self.runner_backend is not None
+            and self.runner_backend.is_triton()
+            and get_moe_a2a_backend().is_none()
+            and not get_lora().enable_lora
+            and not no_combine
+            and not apply_router_weight_on_input
+            and self.hidden_size == self.hidden_size_unpadded
+            and params_dtype == torch.bfloat16
+            and (
+                isinstance(self.quant_method, UnquantizedFusedMoEMethod)
+                or (
+                    isinstance(self.quant_method, Fp8MoEMethod)
+                    and not self.quant_method.use_mxfp8
+                    and not self.quant_method.is_fp4_expert
+                    and not getattr(self.quant_method, "use_marlin", False)
+                )
             )
         )
         global _deferred_finalize_info_logged
@@ -2043,15 +2095,25 @@ class FusedMoE(torch.nn.Module):
         pre_quant_input: Optional[Tuple] = None,
     ):
         assert self.quant_method is not None
-        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-            flashinfer_trtllm_deferred_finalize_context,
-        )
 
         dispatch_output = self._dispatch_with_pre_quant(
             hidden_states, topk_output, pre_quant_input
         )
 
-        with flashinfer_trtllm_deferred_finalize_context():
+        if self.supports_topk_sum_deferred_finalize:
+            from sglang.srt.layers.moe.moe_runner.triton import (
+                triton_deferred_sum_context,
+            )
+
+            ctx = triton_deferred_sum_context()
+        else:
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                flashinfer_trtllm_deferred_finalize_context,
+            )
+
+            ctx = flashinfer_trtllm_deferred_finalize_context()
+
+        with ctx:
             combine_input = self.run_moe_core(dispatch_output=dispatch_output)
 
         return self.dispatcher.combine(combine_input=combine_input)
