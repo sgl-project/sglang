@@ -38,6 +38,7 @@ from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_utils import dspark_split_accept_group
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
 )
@@ -308,6 +309,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self.draft_model = bundle.draft_model
         self._draft_sampler = None
+        self._draft_sampler_buffers = None
 
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dspark_quarot import (
@@ -347,6 +349,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         parallel = get_parallel()
         self._tp_sync = SpecTpSync(get_dp_tp_group())
+        self._split_accept_group = dspark_split_accept_group()
         self._draft_graph_group = (
             self.draft_parallel_layout.tp_group or parallel.tp_group
         )
@@ -481,6 +484,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
+        self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
         static_mode = (
             self._verify_planner.mode_value == "static"
             and not get_parallel().attn_dp_enabled
@@ -569,6 +573,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
+            split_accept_group=self._split_accept_group,
         )
 
         self._need_mamba_verify_commit = False
@@ -794,6 +799,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
 
+    def set_draft_sampler_buffers(self, buffers) -> None:
+        self._draft_sampler_buffers = buffers
+
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(
             draft_model=self.draft_model,
@@ -811,9 +819,44 @@ class DSparkWorkerV2(BaseSpecWorker):
                 if self._verify_epilogue is not None
                 else None
             ),
+            buffers=self._draft_sampler_buffers,
             acceptance_estimator=self._acceptance_estimator,
             base_logits_layout=self._proposer.base_logits_layout,
+            verify_ids_out=self._target_verify_input_ids(),
         )
+
+    def _target_verify_input_ids(self) -> Optional[torch.Tensor]:
+        """The target verify graphs' input_ids slot as the mid fold's
+        [max_bs, gamma + 1] verify ids, so the verify replay copies none; or None."""
+        if not envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get():
+            return None
+        runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
+        width = self.gamma + 1
+        input_ids = None if runner is None else runner.buffers.input_ids
+        eligible = (
+            input_ids is not None
+            and runner.private_input_ids
+            and runner.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not runner.ragged_verify_mode
+            and runner.captured_req_width == width
+            and self.verify_num_draft_tokens == width
+            and input_ids.dtype == torch.int64
+            and input_ids.is_contiguous()
+            and input_ids.numel() >= max_bs * width
+        )
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DSpark verify ids written in place into the verify graph inputs: %s.",
+                (
+                    "on"
+                    if eligible
+                    else "off (no private input_ids slot of the verify layout)"
+                ),
+            )
+        if not eligible:
+            return None
+        return input_ids[: max_bs * width].view(max_bs, width)
 
     def clear_cache_pool(self):
         if not self._hosts_draft:
@@ -1250,6 +1293,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
+        if not run_compact and self._target_is_ergo:
+            with self._draft_context():
+                self._verify_executor.begin_commit_projection(
+                    logits_output=logits_output,
+                    verify_window=verify_window,
+                    bs=bs,
+                    run_compact=run_compact,
+                )
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
             fold_eligible

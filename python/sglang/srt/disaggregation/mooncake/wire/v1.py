@@ -166,7 +166,7 @@ def parse_transfer(inbound: Inbound, *, session_id: str) -> TransferInfo:
         mooncake_session_id=session_id,
         dst_kv_indices=indices.kv,
         dst_aux_index=indices.aux,
-        dst_state_indices=indices.state,
+        dst_state_indices=[state.tolist() for state in indices.state],
         required_dst_info_num=transfer.required_dst_info_num,
         is_dummy=transfer.is_dummy,
         decode_prefix_len=transfer.decode_prefix_len,

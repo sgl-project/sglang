@@ -61,6 +61,10 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             send_record=MagicMock(),
             _send_records={},
             note_send_enqueued=MagicMock(),
+            # Read as __init__ reads it, so these cases still cover the env var.
+            enable_room_queue_sharding=(
+                envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get()
+            ),
         )
         manager.check_status = lambda room: manager.request_status[room]
         manager._hold_until_transfer_info = partial(
@@ -81,6 +85,9 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             is_last_chunk=False,
         )
 
+    def test_room_queue_sharding_is_off_by_default(self):
+        self.assertIs(envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get(), False)
+
     def test_without_room_queue_sharding_same_sessions_share_one_queue(self):
         # Off by default: the dst sessions' port sum picks the queue.
         rooms = range(100, 132)
@@ -98,9 +105,9 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
         queue_count = 4
         # These rooms model one DP shard: their low queue bits are identical.
         rooms = range(100, 100 + room_count * queue_count, queue_count)
-        manager, queued_rooms = self._make_manager(rooms, queue_count)
 
         with envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.override(True):
+            manager, queued_rooms = self._make_manager(rooms, queue_count)
             for room in rooms:
                 self._enqueue(manager, room)
 
@@ -109,15 +116,32 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
 
     def test_chunks_from_same_room_stay_on_one_queue(self):
         room = 100
-        manager, queued_rooms = self._make_manager([room])
 
         with envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.override(True):
+            manager, queued_rooms = self._make_manager([room])
             self._enqueue(manager, room)
             self._enqueue(manager, room)
 
         used_queues = [items for items in queued_rooms if items]
         self.assertEqual(len(used_queues), 1)
         self.assertEqual(used_queues[0], [room, room])
+
+    def test_room_torn_down_before_the_queue_pick_does_not_raise(self):
+        room = 100
+        manager, queued_rooms = self._make_manager([room])
+        chunk = TransferKVChunk(
+            room=room,
+            prefill_kv_indices=np.array([room], dtype=np.int32),
+            index_slice=slice(None),
+            is_last_chunk=False,
+            prefill_aux_index=None,
+            state_indices=None,
+        )
+        manager.transfer_infos.pop(room)
+
+        manager._queue_transfer_chunk(chunk)
+
+        self.assertEqual([items for items in queued_rooms if items], [[room]])
 
     def test_failed_session_skips_chunk_from_another_queue(self):
         """A session failed by one worker must be skipped by every other worker."""
@@ -683,7 +707,7 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
                 side_effect=lambda **kwargs: pack(**{"pack_offset_bytes": 0, **kwargs}),
             ),
             concurrent.futures.ThreadPoolExecutor() as executor,
@@ -900,7 +924,7 @@ class TestDcpPackLifetime(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
                 return_value=([1000, 2000], np.array([0], dtype=np.int64)),
             ),
             concurrent.futures.ThreadPoolExecutor(max_workers=2) as transfers,
@@ -973,10 +997,12 @@ class TestMooncakeEarlySend(CustomTestCase):
             dst_kv_ptrs=[1000],
             dst_kv_layer_ids=[0],
             dst_kv_item_len=16,
+            dst_kv_item_lens=[16],
             dst_attn_tp_size=1,
             dst_aux_ptrs=[2000],
             dst_aux_item_lens=[16],
             num_draft_entries=None,
+            has_elided_dst_kv=False,
         )
         manager = SimpleNamespace(
             enable_trace=False,
