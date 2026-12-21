@@ -1404,3 +1404,9 @@ class ExecDeterministic(msgspec.Struct):
             choices=RL_ON_POLICY_TARGET_CHOICES,
         ),
     ] = None
+    flashinfer_batch_invariant_attention = Derived(
+        fn="sglang.srt.layers.attention.flashinfer_batch_invariant.flashinfer_batch_invariant_attention_of",
+        doc="Whether deterministic inference runs FlashInfer's batch-invariant "
+        "attention, which keeps the radix cache and needs no chunk alignment, "
+        "rather than fixed-split FA2.",
+    )
