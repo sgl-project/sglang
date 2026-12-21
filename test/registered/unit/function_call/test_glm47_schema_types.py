@@ -85,6 +85,35 @@ class TestGlm47SchemaTypes(CustomTestCase):
         )
         self.check_arguments({"additionalProperties": True}, {"enabled": True})
 
+    def test_pattern_and_additional_property_types(self):
+        self.check_arguments(
+            {
+                "properties": {"limit": {"type": "integer"}},
+                "patternProperties": {"^x_": {"type": "integer"}},
+                "additionalProperties": {"type": "string"},
+            },
+            {"limit": 3, "x_n": 7, "count": "5"},
+            raw_values={"x_n": '"7"'},
+        )
+        self.check_arguments(
+            {
+                "patternProperties": {
+                    "^x_": {"type": ["string", "integer"]},
+                    "_code$": {"type": "string"},
+                },
+                "additionalProperties": {"type": "integer"},
+            },
+            {"x_code": "123", "region_code": "42", "count": 5},
+            raw_values={"count": '"5"'},
+        )
+        self.check_arguments(
+            {
+                "patternProperties": {"[": {"type": "string"}},
+                "additionalProperties": {"type": "string"},
+            },
+            {"count": 5},
+        )
+
     def test_field_types(self):
         cases = [
             ({"type": ["integer", "string"]}, "auto"),

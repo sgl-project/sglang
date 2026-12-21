@@ -5,6 +5,8 @@ from enum import Enum
 from functools import lru_cache
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
+import regex
+
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
 from sglang.srt.function_call.base_format_detector import (
     BaseFormatDetector,
@@ -112,13 +114,29 @@ def _argument_types(
             pass
     if key is not None:
         properties = schema.get("properties", {})
-        field = properties.get(key)
-        # A pattern may cover the key, in which case the fallback does not apply.
-        if key not in properties and not schema.get("patternProperties"):
-            field = schema.get("additionalProperties")
-        types = _argument_types(field, root, seen=seen, value=value)
-        if types is not None:
-            constraints.append(types)
+        fields = [properties[key]] if key in properties else []
+        patterns = schema.get("patternProperties", {})
+        if isinstance(patterns, dict):
+            for pattern, field in patterns.items():
+                try:
+                    # JSON Schema patterns are unanchored and supplied by the caller.
+                    if regex.search(pattern, key, timeout=0.01):
+                        fields.append(field)
+                except (
+                    regex.error,
+                    TimeoutError,
+                    TypeError,
+                    OverflowError,
+                    RecursionError,
+                ):
+                    # An unreadable pattern may cover this key. Avoid guessing a fallback.
+                    fields.append(None)
+        if not fields:
+            fields.append(schema.get("additionalProperties"))
+        for field in fields:
+            types = _argument_types(field, root, seen=seen, value=value)
+            if types is not None:
+                constraints.append(types)
     else:
         types = schema.get("type")
         if isinstance(types, str):
