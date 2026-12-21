@@ -88,7 +88,7 @@ modelscope download --model sgl-npu/MiniMax-M2.5-eagel-model-0318 \
 
 Before launching, run `ip -brief address` and select an interface available inside the container for both HCCL and Gloo. The selector defaults to `lo` for this single-node setup.
 
-For comparable performance, use the host settings from the [selected 8-card reference](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/minimax_m2_5#minimax-m2-5-w8a8-8p-in3k5-out1k5-50ms). These affect the whole host; apply them on the dedicated benchmark server before running the generated command:
+For comparable performance, use the host settings from the [selected 8-card reference](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/minimax_m2_5#minimax-m2-5-w8a8-8cards-in3k5-out1k5-50ms). These affect the whole host; apply them on the dedicated benchmark server before running the generated command:
 
 ```bash Command
 echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
@@ -181,7 +181,7 @@ This section provides deployment configurations optimized for different hardware
 
 ### 3.3 Ascend A3 configuration (verified recipe)
 
-The generated A3 command follows the [8-card throughput reference](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/minimax_m2_5#minimax-m2-5-w8a8-8p-in3k5-out1k5-50ms). Keep the environment variables and server arguments together when reproducing that workload.
+The generated A3 command follows the [8-card throughput reference](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/minimax_m2_5#minimax-m2-5-w8a8-8cards-in3k5-out1k5-50ms). Keep the environment variables and server arguments together when reproducing that workload.
 
 | Setting | A3 preset | Purpose |
 | --- | --- | --- |
@@ -1196,7 +1196,7 @@ Use the A3 command generated in section 3 for both accuracy and performance eval
 
 #### 5.3.1 Throughput workload
 
-The [Ascend reference](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/minimax_m2_5#minimax-m2-5-w8a8-8p-in3k5-out1k5-50ms) lists **50 ms TPOT** for 8 A3 cards, W8A8, PD co-located, and 3.5k input / 1.5k output tokens. This is a reference value, not a measurement from a different allocation or software build. The reference table does not specify the TPOT percentile.
+The [Ascend reference](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/minimax_m2_5#minimax-m2-5-w8a8-8cards-in3k5-out1k5-50ms) lists **50ms TPOT** for 8 A3 cards, W8A8, PD co-located, and 3.5k input / 1.5k output tokens. This is a reference value, not a measurement from a different allocation or software build. The reference table does not specify the TPOT percentile.
 
 After warm-up, run the reference workload from the same container:
 
