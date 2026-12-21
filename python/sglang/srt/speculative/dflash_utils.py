@@ -1027,6 +1027,10 @@ def can_dflash_slice_qkv_weight(qkv_proj: Any) -> Tuple[bool, str]:
         )
     if not hasattr(qkv_proj, "weight"):
         return False, "qkv weight tensor is missing"
+    from sglang.srt.utils.device import use_intel_amx_backend
+
+    if use_intel_amx_backend(qkv_proj):
+        return False, "Intel AMX prepacked qkv_proj weight cannot be sliced for F.linear"
     return True, ""
 
 
