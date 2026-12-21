@@ -73,6 +73,13 @@ jobs:
 
   run-pr-tests-xeon:
     needs: bump-sglang-version
+    # Grants what pr-test-xeon.yml requests; a called workflow cannot exceed its caller.
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
     uses: ./.github/workflows/pr-test-xeon.yml
     with:
       ref: ${{ needs.bump-sglang-version.outputs.branch_name }}

@@ -273,7 +273,10 @@ class LLaDAImageTextEncoderRunner:
         from sglang.srt.managers.overlap_utils import resolve_forward_inputs
         from sglang.srt.managers.req import Req as SRTReq
         from sglang.srt.managers.schedule_batch import ScheduleBatch
-        from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            AddReqResult,
+            PrefillAdder,
+        )
         from sglang.srt.mem_cache.common import release_kv_cache
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
         from sglang.srt.model_executor.forward_mode import ForwardMode

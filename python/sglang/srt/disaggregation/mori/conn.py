@@ -3,7 +3,6 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
-import struct
 import threading
 import time
 import uuid
@@ -14,27 +13,34 @@ import msgspec
 import numpy as np
 import numpy.typing as npt
 import zmq
-from mori.io import EngineDesc, MemoryDesc
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
-from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
 )
-from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG, ABORT_TAG
-from sglang.srt.disaggregation.common.messages import AbortNotification, AckTarget
+from sglang.srt.disaggregation.common.dcp.plan import build_dcp_token_transfer_plan
+from sglang.srt.disaggregation.common.header import has_wire_header
+from sglang.srt.disaggregation.common.messages import (
+    AbortAck,
+    AbortNotification,
+    AckTarget,
+    Inbound,
+    KvStatus,
+    WireAuxData,
+    WireRegister,
+    WireTransfer,
+)
+from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
     FastQueue,
     TransferKVChunk,
-    build_dcp_token_transfer_plan,
     group_concurrent_contiguous,
-    pack_int_lists,
     run_on_device,
-    unpack_int_lists,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mori.buffers import (
@@ -43,10 +49,21 @@ from sglang.srt.disaggregation.mori.buffers import (
     MoriBufferKey,
     copy_ranges,
 )
+from sglang.srt.disaggregation.mori.peer_info import (
+    KVArgsRegisterInfo,
+    TransferInfo,
+)
 from sglang.srt.disaggregation.mori.transport import (
     MoriHandle,
     MoriRemoteBuffers,
     MoriTransport,
+)
+from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
+from sglang.srt.disaggregation.mori.wire import v1 as mori_v1
+from sglang.srt.disaggregation.mori.wire.legacy import (
+    AuxData,
+    DecodeInbound,
+    PrefillInbound,
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import Copy, Status
@@ -63,7 +80,6 @@ from sglang.srt.utils import is_gfx95_supported
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 logger = logging.getLogger(__name__)
-MORI_GUARD = b"MoriMsgGuard"
 
 
 def _normalize_state_indices_per_component(
@@ -78,201 +94,6 @@ def _normalize_state_indices_per_component(
         else:
             out.append(np.asarray(entry, dtype=np.int32).ravel())
     return out
-
-
-def _pack_state_indices(
-    state_indices: Optional[List[Optional[npt.NDArray[np.int32]]]],
-) -> bytes:
-    if not state_indices:
-        return b""
-    lists = [(arr.tolist() if arr is not None else []) for arr in state_indices]
-    return pack_int_lists(lists, "i")
-
-
-def _unpack_state_indices(buf: bytes) -> List[npt.NDArray[np.int32]]:
-    if not buf:
-        return []
-    return [np.asarray(lst, dtype=np.int32) for lst in unpack_int_lists(buf, "i")]
-
-
-def _pack_mem_desc_list(packed_descs: List[Optional[bytes]]) -> bytes:
-    if not packed_descs:
-        return b""
-    return msgspec.msgpack.encode(packed_descs)
-
-
-def _unpack_mem_desc_list(blob: bytes) -> List[MemoryDesc]:
-    if not blob:
-        return []
-    desc_blobs = msgspec.msgpack.decode(blob)
-    return [MemoryDesc.unpack(b) for b in desc_blobs]
-
-
-def _pack_mem_desc_lists(packed_descs_per_comp: List[List[Optional[bytes]]]) -> bytes:
-    if not packed_descs_per_comp:
-        return b""
-    return msgspec.msgpack.encode(packed_descs_per_comp)
-
-
-def _unpack_mem_desc_lists(blob: bytes) -> List[List[MemoryDesc]]:
-    if not blob:
-        return []
-    nested = msgspec.msgpack.decode(blob)
-    return [
-        [None if b is None else MemoryDesc.unpack(b) for b in comp] for comp in nested
-    ]
-
-
-@dataclasses.dataclass
-class TransferInfo:
-    room: int
-    endpoint: str
-    dst_port: int
-    engine_key: str
-    dst_kv_indices: npt.NDArray[np.int32]
-    dst_aux_index: int
-    dst_state_indices: List[npt.NDArray[np.int32]]
-    required_dst_info_num: int
-    is_dummy: bool
-    # Number of tokens decode already holds in its radix cache; prefill should
-    # only send pages beyond this prefix. None means the receiver did not
-    # populate this field (older receiver or radix-cache feature off) -> treat
-    # as 0 (no prefix hit, full send) for backward compatibility.
-    decode_prefix_len: Optional[int] = None
-
-    @classmethod
-    def from_zmq(cls, payload: List[bytes]) -> TransferInfo:
-        room = int(payload[0].decode("ascii"))
-        endpoint = payload[1].decode("ascii")
-        dst_port = int(payload[2].decode("ascii"))
-        engine_key = payload[3].decode("ascii")
-
-        if payload[4]:
-            dst_kv_indices = np.frombuffer(payload[4], dtype=np.int32)
-        else:
-            dst_kv_indices = np.array([], dtype=np.int32)
-
-        if payload[5]:
-            dst_aux_index = int(payload[5].decode("ascii"))
-        else:
-            dst_aux_index = -1
-
-        if len(payload) > 6 and payload[6]:
-            dst_state_indices = _unpack_state_indices(payload[6])
-        else:
-            dst_state_indices = []
-
-        required_dst_info_num = (
-            int(payload[7].decode("ascii")) if len(payload) > 7 else 1
-        )
-
-        if len(payload) > 8 and payload[8]:
-            decode_prefix_len: Optional[int] = int(payload[8].decode("ascii"))
-        else:
-            decode_prefix_len = None
-
-        # A transfer is "dummy" only when the receiver does not need any
-        # kv/aux/state delivered. When decode_prefix_len > 0 and the delta is
-        # exactly zero (full prefix hit), dst_kv_indices is empty but aux is
-        # still needed -> not dummy.
-        is_dummy = (
-            dst_kv_indices.size == 0 and dst_aux_index < 0 and not decode_prefix_len
-        )
-        return cls(
-            room=room,
-            endpoint=endpoint,
-            dst_port=dst_port,
-            engine_key=engine_key,
-            dst_kv_indices=dst_kv_indices,
-            dst_aux_index=dst_aux_index,
-            dst_state_indices=dst_state_indices,
-            required_dst_info_num=required_dst_info_num,
-            is_dummy=is_dummy,
-            decode_prefix_len=decode_prefix_len,
-        )
-
-
-@dataclasses.dataclass
-class KVArgsRegisterInfo:
-    endpoint: str
-    dst_port: int
-    engine_desc: EngineDesc
-    dst_kv_mem_descs: List[MemoryDesc]
-    dst_aux_mem_descs: List[MemoryDesc]
-    dst_state_mem_descs: List[List[MemoryDesc]]
-    gpu_id: int
-    decode_tp_size: int
-    decode_tp_rank: int
-    dst_kv_item_len: int
-    dst_state_item_lens: List[List[int]]
-    dst_state_dim_per_tensor: List[List[int]]
-    dst_dcp_size: int = 1
-    dst_dcp_rank: int = 0
-    dst_state_layer_ids: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_kv_layer_ids: List[int] = dataclasses.field(default_factory=list)
-    requires_dcp_relayout: bool = False
-    dcp_token_item_lens: Optional[List[int]] = None
-
-    @property
-    def engine_key(self) -> str:
-        return self.engine_desc.key
-
-    @classmethod
-    def from_zmq(cls, payload: List[bytes]) -> KVArgsRegisterInfo:
-        endpoint = payload[1].decode("ascii")
-        dst_port = int(payload[2].decode("ascii"))
-        engine_desc = EngineDesc.unpack(payload[3])
-        dst_kv_mem_descs = _unpack_mem_desc_list(payload[4])
-        dst_aux_mem_descs = _unpack_mem_desc_list(payload[5])
-        dst_state_mem_descs = _unpack_mem_desc_lists(payload[6])
-        gpu_id = int(payload[7].decode("ascii"))
-        decode_tp_size = int(payload[8].decode("ascii"))
-        decode_tp_rank = int(payload[9].decode("ascii"))
-        dst_kv_item_len = int(payload[10].decode("ascii"))
-        dst_state_item_lens = (
-            unpack_int_lists(payload[11], "I")
-            if len(payload) > 11 and payload[11]
-            else []
-        )
-        dst_state_dim_per_tensor = (
-            unpack_int_lists(payload[12], "I")
-            if len(payload) > 12 and payload[12]
-            else []
-        )
-        dst_dcp_size = (
-            int(payload[13].decode("ascii")) if len(payload) > 13 and payload[13] else 1
-        )
-        dst_dcp_rank = (
-            int(payload[14].decode("ascii")) if len(payload) > 14 and payload[14] else 0
-        )
-        dst_state_layer_ids = (
-            unpack_int_lists(payload[15], "I")
-            if len(payload) > 15 and payload[15]
-            else []
-        )
-        dst_kv_layer_ids = (
-            list(struct.unpack(f"<{len(payload[16]) // 4}I", payload[16]))
-            if len(payload) > 16 and payload[16]
-            else []
-        )
-        return cls(
-            endpoint=endpoint,
-            dst_port=dst_port,
-            engine_desc=engine_desc,
-            dst_kv_mem_descs=dst_kv_mem_descs,
-            dst_aux_mem_descs=dst_aux_mem_descs,
-            dst_state_mem_descs=dst_state_mem_descs,
-            gpu_id=gpu_id,
-            decode_tp_size=decode_tp_size,
-            decode_tp_rank=decode_tp_rank,
-            dst_kv_item_len=dst_kv_item_len,
-            dst_state_item_lens=dst_state_item_lens,
-            dst_state_dim_per_tensor=dst_state_dim_per_tensor,
-            dst_dcp_size=dst_dcp_size,
-            dst_dcp_rank=dst_dcp_rank,
-            dst_state_layer_ids=dst_state_layer_ids,
-            dst_kv_layer_ids=dst_kv_layer_ids,
-        )
 
 
 @dataclasses.dataclass
@@ -365,7 +186,6 @@ class _SubmissionLocal(threading.local):
 
 
 class MoriKVManager(CommonKVManager):
-    AUX_DATA_HEADER = b"AUX_DATA"
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True
     # The ABORT ack is held until the transfer worker or drainer quiesces the room.
@@ -373,8 +193,10 @@ class MoriKVManager(CommonKVManager):
 
     # The bootstrap socket carries several message kinds, so the status message
     # is tagged. Mori has always shipped the failure reason with it.
-    kv_status_msg_tag = MORI_GUARD
+    kv_status_msg_tag = mori_legacy.GUARD
     kv_status_msg_carries_reason = True
+    supported_versions = {0: (0, 0), 1: (1, 1)}
+    wire_bodies = mori_v1.BODIES
 
     def __init__(
         self,
@@ -392,10 +214,12 @@ class MoriKVManager(CommonKVManager):
         )
         # Prefill only: decode peers by engine key.
         self._peers: Dict[str, PeerBuffers] = {}
+        # Prefill control thread only: the engine key each decode rank (host, port)
+        # registered in hv1, whose messages name the rank by that address.
+        self._peer_engines: Dict[Tuple[str, int], str] = {}
         self.transfer_lock = threading.Lock()
         self._submission_local = _SubmissionLocal()
         self._zmq_ctx = zmq.Context()
-        self._socket_local = threading.local()
         # Set by teardown() to make worker threads exit (PoC: P<->D role switch).
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
@@ -779,39 +603,9 @@ class MoriKVManager(CommonKVManager):
             )
         )
 
-    def _connect_threadsafe(self, endpoint: str, is_ipv6: bool = False):
-        """Thread-local ZMQ socket cache with shared Context.
-
-        Each worker thread gets its own PUSH socket (ZMQ sockets are not
-        thread-safe), but all sockets share a single process-level Context
-        to avoid creating excessive I/O threads and TCP connections.
-        """
-        cache = getattr(self._socket_local, "socket_cache", None)
-        if cache is None:
-            cache = {}
-            self._socket_local.socket_cache = cache
-        if endpoint not in cache:
-            sock = self._zmq_ctx.socket(zmq.PUSH)
-            sock.setsockopt(zmq.SNDHWM, 0)
-            sock.setsockopt(zmq.SNDTIMEO, 5000)
-            sock.setsockopt(zmq.LINGER, 0)
-            if is_ipv6:
-                sock.setsockopt(zmq.IPV6, 1)
-            sock.connect(endpoint)
-            cache[endpoint] = sock
-        return cache[endpoint]
-
-    def _handle_register_message(self, payload: List[bytes]) -> None:
-        try:
-            register_info = KVArgsRegisterInfo.from_zmq(payload)
-            self._add_remote_peer(register_info)
-        except Exception:
-            logger.exception("Failed to register remote peer")
-
-    def _handle_transfer_message(self, payload: List[bytes]) -> None:
-        try:
-            transfer_info = TransferInfo.from_zmq(payload)
-            with self.transfer_lock:
+    def _on_transfer(self, transfer_info: TransferInfo) -> None:
+        with self.transfer_lock:
+            with self._status_lock:
                 # Accept metadata when room is not yet created (None) or
                 # in Bootstrapping. Reject for active/terminal states where
                 # the worker may already be using transfer_infos.
@@ -825,45 +619,36 @@ class MoriKVManager(CommonKVManager):
                         current,
                     )
                     return
-                infos = self.transfer_infos.setdefault(transfer_info.room, {})
-                infos[transfer_info.engine_key] = transfer_info
+                chosen_prefix_len = self._record_transfer_info_locked(
+                    transfer_info.room,
+                    transfer_info.engine_key,
+                    transfer_info,
+                    transfer_info.required_dst_info_num,
+                )
+                if chosen_prefix_len is None:
+                    return
+                num_infos = len(self.transfer_infos[transfer_info.room])
 
-                if len(infos) >= transfer_info.required_dst_info_num:
-                    chosen_prefix_len = self._on_transfer_info_ready(transfer_info.room)
-                    # 0 means "no prefix hit", which is the same as "feature off".
-                    if chosen_prefix_len > 0:
-                        # Surface incremental KV transfer at INFO so it's
-                        # visible without bumping the global log level.
-                        logger.info(
-                            "MoriKV incremental: room=%s prefix_len=%s peers=%s",
-                            transfer_info.room,
-                            chosen_prefix_len,
-                            len(infos),
-                        )
-                    else:
-                        logger.debug(
-                            "Bootstrap room %s got enough transfer info (%s), "
-                            "decode_prefix_len=0",
-                            transfer_info.room,
-                            len(infos),
-                        )
-        except Exception:
-            logger.exception("Failed to parse transfer info message")
+            # 0 means "no prefix hit", which is the same as "feature off".
+            if chosen_prefix_len > 0:
+                # Surface incremental KV transfer at INFO so it's
+                # visible without bumping the global log level.
+                logger.info(
+                    "MoriKV incremental: room=%s prefix_len=%s peers=%s",
+                    transfer_info.room,
+                    chosen_prefix_len,
+                    num_infos,
+                )
+            else:
+                logger.debug(
+                    "Bootstrap room %s got enough transfer info (%s), "
+                    "decode_prefix_len=0",
+                    transfer_info.room,
+                    num_infos,
+                )
 
-    def _validate_message(self, msg: List[bytes]) -> Optional[List[bytes]]:
-        if not msg or msg[0] != MORI_GUARD:
-            logger.warning("Received malformed bootstrap message")
-            return None
-        payload = msg[1:]
-        if not payload:
-            return None
-        return payload
-
-    def _handle_abort_message(self, msg: List[bytes]) -> None:
+    def _on_abort_notification(self, notification: AbortNotification) -> None:
         """Handle ABORT and defer its ACK until this rank's writes drain."""
-        notification = legacy.parse_abort(msg)
-        if notification is None:
-            return
         bootstrap_room = notification.room
 
         with self.transfer_lock:
@@ -901,71 +686,140 @@ class MoriKVManager(CommonKVManager):
                 return
         self._send_abort_ack(bootstrap_room, ack_target)
 
-    def _start_bootstrap_thread(self) -> None:
-        recv = self._make_worker_recv(self.server_socket)
-
-        def bootstrap_worker():
-            while not self._stopped:
+    def _serve_control_messages(self, recv, parse, handle) -> None:
+        """Overrides CommonKVManager: log handler errors and keep serving,
+        since _add_remote_peer rejects incompatible peers by raising."""
+        while not self._stopped:
+            try:
+                msg = recv()
+                if msg is None:
+                    continue
                 try:
-                    msg = recv()
-                    if msg is None:
-                        continue
+                    parsed = parse(msg)
+                except ValueError as e:
+                    # WireError, msgspec.DecodeError, and the UnicodeDecodeError
+                    # msgspec before 0.23 raises for a str field that is not UTF-8.
+                    logger.error("Dropping a PD control message: %s", e)
+                    continue
+                if parsed is not None:
+                    handle(parsed)
+            except Exception:
+                if self._stopped:
+                    break
+                logger.exception("Failed to handle a PD control message")
 
-                    tag = msg[0]
-                    if tag == ABORT_TAG:
-                        self._handle_abort_message(msg)
-                        continue
+    def _parse_prefill_inbound(self, msg: List[bytes]) -> Optional[PrefillInbound]:
+        """A message to this prefill rank, as the handlers take it; None or
+        ValueError when it is to be dropped. Notes the version the sending
+        decode rank speaks, which replies to it use."""
+        if not msg or not has_wire_header(msg[0]):
+            body = mori_legacy.parse_to_prefill(msg)
+            self._note_sender_wire_version(body, LEGACY_WIRE)
+            return body
+        inbound = self.wire_codec.decode(msg)
+        self._note_sender_wire_version(inbound.body, inbound.version)
+        return self._from_versioned_to_prefill(inbound)
 
-                    payload = self._validate_message(msg)
-                    if payload is None:
-                        continue
-                    room = payload[0].decode("ascii")
+    def _note_sender_wire_version(self, body, version: WireVersion) -> None:
+        if isinstance(body, (WireRegister, WireTransfer)):
+            self.note_peer_wire_version(host=body.host, port=body.port, version=version)
+        elif isinstance(body, (KVArgsRegisterInfo, TransferInfo)):
+            self.note_peer_wire_version(
+                host=body.endpoint, port=body.dst_port, version=version
+            )
+        elif isinstance(body, AbortNotification):
+            # An ABORT can precede the decode rank's REGISTER.
+            if body.decode_ip is not None and body.decode_port is not None:
+                self.note_peer_wire_version(
+                    host=body.decode_ip, port=body.decode_port, version=version
+                )
 
-                    if room == "None":
-                        self._handle_register_message(payload)
-                    else:
-                        self._handle_transfer_message(payload)
-                except Exception:
-                    if self._stopped:
-                        break
-                    logger.exception("Bootstrap worker failed")
+    def _from_versioned_to_prefill(self, inbound: Inbound) -> Optional[PrefillInbound]:
+        """An hv1 message to this prefill rank as its legacy parse would give
+        it; a decode rank's address stands in for its engine key."""
+        body = inbound.body
+        if isinstance(body, WireRegister):
+            return mori_v1.parse_register(inbound)
+        if isinstance(body, WireTransfer):
+            engine_key = self._peer_engines.get((body.host, body.port))
+            if engine_key is None:
+                self.drop_from_unregistered(body)
+                return None
+            return mori_v1.parse_transfer(inbound, engine_key=engine_key)
+        return body
 
-        t = threading.Thread(target=bootstrap_worker, daemon=True)
+    def _on_prefill_inbound(self, body: PrefillInbound) -> None:
+        if isinstance(body, AbortNotification):
+            self._on_abort_notification(body)
+        elif isinstance(body, KVArgsRegisterInfo):
+            self._add_remote_peer(body)
+            addr = (body.endpoint, body.dst_port)
+            if (
+                self.peer_wire_version(
+                    host=body.endpoint, port=body.dst_port
+                ).header_ver
+                > 0
+            ):
+                self._peer_engines[addr] = body.engine_key
+            else:
+                self._peer_engines.pop(addr, None)
+        elif isinstance(body, TransferInfo):
+            self._on_transfer(body)
+        else:
+            logger.error(
+                "Dropping unexpected %s on a prefill rank", type(body).__name__
+            )
+
+    def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[DecodeInbound]:
+        """A message to this decode rank, as the handlers take it; None or
+        ValueError when it is to be dropped."""
+        if msg and has_wire_header(msg[0]):
+            return self._from_versioned_to_decode(self.wire_codec.decode(msg))
+        return mori_legacy.parse_to_decode(
+            msg,
+            accept_abort_ack=self.enable_deferred_decode_kv_release,
+            parse_kv_status=self.parse_legacy_kv_status,
+        )
+
+    def _from_versioned_to_decode(self, inbound: Inbound) -> Optional[DecodeInbound]:
+        """An hv1 message to this decode rank as its legacy parse would give it."""
+        if isinstance(inbound.body, WireAuxData):
+            return mori_v1.parse_aux_data(inbound)
+        return inbound.body
+
+    def _on_decode_inbound(self, body: DecodeInbound) -> None:
+        if isinstance(body, AuxData):
+            self._on_aux_data(body)
+        elif isinstance(body, AbortAck):
+            self.on_abort_ack(body)
+        elif isinstance(body, KvStatus):
+            self.apply_kv_status(body)
+        else:
+            logger.error("Dropping unexpected %s on a decode rank", type(body).__name__)
+
+    def _start_bootstrap_thread(self) -> None:
+        t = threading.Thread(
+            target=self._serve_control_messages,
+            args=(
+                self._make_worker_recv(self.server_socket),
+                self._parse_prefill_inbound,
+                self._on_prefill_inbound,
+            ),
+            daemon=True,
+        )
         t.start()
         self._worker_threads.append(t)
 
     def _start_decode_thread(self) -> None:
-        recv = self._make_worker_recv(self.server_socket)
-
-        def decode_worker():
-            while not self._stopped:
-                try:
-                    msg = recv()
-                    if msg is None:
-                        continue
-                    if msg and msg[0] == MoriKVManager.AUX_DATA_HEADER:
-                        self._handle_aux_data(msg)
-                        continue
-                    if msg and msg[0] == ABORT_ACK_TAG:
-                        if self.enable_deferred_decode_kv_release:
-                            ack = legacy.parse_abort_ack(msg)
-                            if ack is not None:
-                                self.on_abort_ack(ack)
-                        continue
-
-                    status = self.parse_legacy_kv_status(msg)
-                    if status is None:
-                        logger.warning(
-                            "Received malformed status message on decode worker"
-                        )
-                        continue
-                    self.apply_kv_status(status)
-                except Exception:
-                    if self._stopped:
-                        break
-                    logger.exception("Decode status worker failed")
-
-        t = threading.Thread(target=decode_worker, daemon=True)
+        t = threading.Thread(
+            target=self._serve_control_messages,
+            args=(
+                self._make_worker_recv(self.server_socket),
+                self._parse_decode_inbound,
+                self._on_decode_inbound,
+            ),
+            daemon=True,
+        )
         t.start()
         self._worker_threads.append(t)
 
@@ -1007,8 +861,8 @@ class MoriKVManager(CommonKVManager):
             self.server_socket.close(linger=0)
         except Exception:
             logger.exception("Failed to close mori server_socket during teardown")
-        # destroy() force-closes every socket in the context (incl. per-thread
-        # cached PUSH sockets); plain term() would block waiting on them.
+        # destroy() force-closes every socket in the context (incl. cached PUSH
+        # sockets); plain term() would block waiting on them.
         try:
             self._zmq_ctx.destroy(linger=0)
         except Exception:
@@ -1057,6 +911,12 @@ class MoriKVManager(CommonKVManager):
             self.check_peer_aux_buffer_count(
                 engine_key, len(register_info.dst_aux_mem_descs)
             )
+            try:
+                self.validate_aux_buffers(
+                    register_info.dst_aux_mem_descs, register_info.dst_aux_item_lens
+                )
+            except ValueError as exc:
+                register_info.aux_layout_error = str(exc)
         self.decode_kv_args_table[engine_key] = register_info
         logger.debug(
             "Registered decode peer %s (%s:%s)",
@@ -1140,16 +1000,14 @@ class MoriKVManager(CommonKVManager):
                 "Destination KV descriptors do not match prefill pp configuration"
             )
         dst_k_keys = dst_keys[start_layer:end_layer]
-        if (
-            num_local_layers < dst_total_layers
-            and dst_total_layers % num_local_layers != 0
-        ):
-            # Decode has draft-model KV while Prefill has target-model KV only:
-            # [K_main..., V_main..., draft_K..., draft_V...].
-            multiplier_ratio = dst_total_layers // num_local_layers
-            dst_v_offset = num_local_layers * multiplier_ratio
-        else:
-            dst_v_offset = dst_total_layers
+        # Decode layout: [K_main..., V_main..., draft_K..., draft_V...]. V_main starts
+        # after the model's layers, which a PP stage cannot count from its own keys.
+        num_main_layers = (
+            num_local_layers if self.pp_size == 1 else self.kv_args.hidden_kv_layers
+        )
+        # An SWA-hybrid pool lists full-attention layers only, fewer than the model
+        # has: with no decode draft, V_main starts at the list's midpoint.
+        dst_v_offset = min(num_main_layers, dst_total_layers)
         dst_v_keys = dst_keys[dst_v_offset + start_layer : dst_v_offset + end_layer]
         return src_k_keys, src_v_keys, dst_k_keys, dst_v_keys, num_local_layers
 
@@ -1480,13 +1338,18 @@ class MoriKVManager(CommonKVManager):
         dst_aux_index: int,
         room: int,
     ) -> List[MoriHandle]:
-        if not self._local_keys.aux or len(self._local_keys.aux) != len(
-            peer_info.dst_aux_mem_descs
+        if (
+            not self._local_keys.aux
+            or len(self._local_keys.aux) != len(peer_info.dst_aux_mem_descs)
+            or peer_info.dst_aux_item_lens is None
         ):
             return self.send_aux_tcp(peer_info, prefill_aux_index, dst_aux_index, room)
 
         peer = self._peers[peer_info.engine_key]
         copies = []
+        # validate_aux_buffers admits a decode whose hidden-states row is longer
+        # than ours.
+        dst_item_lens = peer_info.dst_aux_item_lens
         for i in range(len(self._local_keys.aux)):
             item_len = self.kv_args.aux_item_lens[i]
             copies.append(
@@ -1497,7 +1360,7 @@ class MoriKVManager(CommonKVManager):
                         [
                             (
                                 prefill_aux_index * item_len,
-                                dst_aux_index * item_len,
+                                dst_aux_index * dst_item_lens[i],
                                 item_len,
                             )
                         ]
@@ -1537,17 +1400,17 @@ class MoriKVManager(CommonKVManager):
         self, remote, dst_port, room, buffer_index, aux_index, data
     ):
         na = NetworkAddress(remote, dst_port)
-        socket = self._connect_threadsafe(na.to_tcp(), is_ipv6=na.is_ipv6)
-        socket.send_multipart(
-            [
-                MoriKVManager.AUX_DATA_HEADER,
-                str(room).encode("ascii"),
-                str(buffer_index).encode("ascii"),
-                str(aux_index).encode("ascii"),
-                struct.pack(">I", len(data)),
-                data,
-            ]
+        aux = AuxData(
+            room=room, buffer_index=buffer_index, aux_index=aux_index, data=data
         )
+        version = self.peer_wire_version(host=remote, port=dst_port)
+        if version.header_ver == 0:
+            frames = mori_legacy.encode_aux_data(aux)
+        else:
+            body, blobs = mori_v1.encode_aux_data(aux)
+            frames = self.wire_codec.encode(body, version=version, blobs=blobs)
+        # Share the status PUSH socket so AUX_DATA stays ordered before Success.
+        self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
 
     def send_state(
         self,
@@ -1919,7 +1782,12 @@ class MoriKVManager(CommonKVManager):
                 )
         for i, j in pairs:
             state_item_len = src_state_item_lens[i]
-            if is_elided_entry(state_item_len, dst_state_item_lens, j):
+            if is_elided_entry(
+                state_item_len,
+                dst_state_item_lens,
+                j,
+                allow_dst_elision=state_type == StateType.DSA,
+            ):
                 # DSA index-K elision gives every shared-topk layer a 0-row
                 # buffer; either peer eliding it means nothing moves, and the
                 # descriptor describes an empty allocation. Skipping keeps the
@@ -1939,20 +1807,12 @@ class MoriKVManager(CommonKVManager):
 
         return statuses
 
-    def _handle_aux_data(self, msg: List[bytes]):
-        """Handle AUX_DATA messages received by the decode thread (legacy TCP path)."""
-        room = int(msg[1].decode("ascii"))
-        buffer_index = int(msg[2].decode("ascii"))
-        aux_index = int(msg[3].decode("ascii"))
-        data_length = struct.unpack(">I", msg[4])[0]
-        data = msg[5]
-
-        if len(data) != data_length:
-            logger.error(f"AUX_DATA length mismatch for bootstrap_room {room}")
-            return
-
-        AuxDataCodec.deserialize_data_to_buffer(
-            self.kv_args, buffer_index, aux_index, data
+    def _on_aux_data(self, aux: AuxData) -> None:
+        self._store_aux_row(
+            room=aux.room,
+            buffer_index=aux.buffer_index,
+            aux_index=aux.aux_index,
+            data=aux.data,
         )
 
     def _submit_kv_transfer(
@@ -1992,6 +1852,8 @@ class MoriKVManager(CommonKVManager):
                     raise RuntimeError(
                         f"Peer info missing for engine {info.engine_key}"
                     )
+                if peer_info.aux_layout_error is not None:
+                    raise ValueError(peer_info.aux_layout_error)
                 targets.append(TransferTarget(info=info, peer_info=peer_info))
 
         result_statuses: List[MoriHandle] = []
@@ -2049,53 +1911,59 @@ class MoriKVManager(CommonKVManager):
 
         return result_statuses
 
-    def build_receiver_registration_message(self) -> List[bytes]:
-        engine_desc_blob = self.transport.engine_desc_blob
-        packed_kv_descs = _pack_mem_desc_list(
-            self.transport.mem_desc_blobs(self._local_keys.kv)
+    def _registration(self) -> KVArgsRegisterInfo:
+        """This decode rank's own REGISTER contents."""
+        kv_args = self.kv_args
+        transport = self.transport
+        return KVArgsRegisterInfo(
+            endpoint=self.local_ip,
+            dst_port=self.rank_port,
+            engine_key=transport.engine_key,
+            engine_desc=transport.engine_desc_blob,
+            dst_kv_mem_descs=transport.mem_desc_blobs(self._local_keys.kv),
+            dst_aux_mem_descs=transport.mem_desc_blobs(self._local_keys.aux),
+            dst_state_mem_descs=[
+                transport.mem_desc_blobs(keys) for keys in self._local_keys.state
+            ],
+            gpu_id=kv_args.gpu_id,
+            decode_tp_size=self.attn_tp_size,
+            decode_tp_rank=kv_args.engine_rank,
+            dst_kv_item_len=kv_args.kv_item_lens[0],
+            dst_state_item_lens=kv_args.state_item_lens,
+            dst_state_dim_per_tensor=kv_args.state_dim_per_tensor,
+            dst_dcp_size=self.dcp_size,
+            dst_dcp_rank=self.dcp_rank,
+            dst_state_layer_ids=kv_args.state_layer_ids,
+            dst_kv_layer_ids=kv_args.kv_layer_ids,
+            dst_aux_item_lens=list(kv_args.aux_item_lens),
         )
-        packed_aux_descs = _pack_mem_desc_list(
-            self.transport.mem_desc_blobs(self._local_keys.aux)
-        )
-        packed_state_descs = _pack_mem_desc_lists(
-            [self.transport.mem_desc_blobs(keys) for keys in self._local_keys.state]
-        )
-        gpu_id = str(self.kv_args.gpu_id).encode("ascii")
-        decode_tp_size = str(self.attn_tp_size).encode("ascii")
-        decode_tp_rank = str(self.kv_args.engine_rank).encode("ascii")
-        kv_item_len = str(self.kv_args.kv_item_lens[0]).encode("ascii")
-        packed_state_item_lens = pack_int_lists(self.kv_args.state_item_lens, "I")
-        packed_state_dim_per_tensor = pack_int_lists(
-            self.kv_args.state_dim_per_tensor, "I"
-        )
-        packed_state_layer_ids = pack_int_lists(self.kv_args.state_layer_ids, "I")
-        packed_kv_layer_ids = struct.pack(
-            f"<{len(self.kv_args.kv_layer_ids)}I",
-            *self.kv_args.kv_layer_ids,
-        )
-        dcp_size = str(self.dcp_size).encode("ascii")
-        dcp_rank = str(self.dcp_rank).encode("ascii")
 
-        return [
-            MORI_GUARD,
-            "None".encode("ascii"),
-            self.local_ip.encode("ascii"),
-            str(self.rank_port).encode("ascii"),
-            engine_desc_blob,
-            packed_kv_descs,
-            packed_aux_descs,
-            packed_state_descs,
-            gpu_id,
-            decode_tp_size,
-            decode_tp_rank,
-            kv_item_len,
-            packed_state_item_lens,
-            packed_state_dim_per_tensor,
-            dcp_size,
-            dcp_rank,
-            packed_state_layer_ids,
-            packed_kv_layer_ids,
-        ]
+    def build_receiver_registration_message(self) -> List[bytes]:
+        return mori_legacy.encode_register(self._registration())
+
+    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+        if version.header_ver == 0:
+            return self.build_receiver_registration_message()
+        body, blobs = mori_v1.encode_register(self._registration())
+        return self.wire_codec.encode(body, version=version, blobs=blobs)
+
+    def build_transfer_frames(
+        self,
+        *,
+        version: WireVersion,
+        bootstrap_room: int,
+        device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        **fields,
+    ) -> List[bytes]:
+        # Mori prefill never reads device KV indices, so neither format sends them.
+        if version.header_ver == 0:
+            return self.build_receiver_metadata_message(
+                bootstrap_room=bootstrap_room, **fields
+            )
+        body, blobs = common_v1.encode_transfer(
+            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
+        )
+        return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_receiver_metadata_message(
         self,
@@ -2109,38 +1977,22 @@ class MoriKVManager(CommonKVManager):
         is_dummy: bool,
         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
     ) -> List[bytes]:
-        if is_dummy:
-            kv_indices_bytes = aux_bytes = state_bytes = b""
-        else:
-            kv_indices_bytes = (
-                np.asarray(kv_indices, dtype=np.int32).tobytes()
-                if kv_indices.size
-                else b""
-            )
-            aux_bytes = str(aux_index).encode("ascii") if aux_index is not None else b""
-            normalized_state = _normalize_state_indices_per_component(state_indices)
-            state_bytes = (
-                _pack_state_indices(normalized_state)
-                if normalized_state is not None
-                else b""
-            )
-        decode_prefix_bytes = (
-            str(int(decode_prefix_len)).encode("ascii")
-            if decode_prefix_len is not None and decode_prefix_len > 0
-            else b""
+        return mori_legacy.encode_transfer(
+            room=bootstrap_room,
+            host=self.local_ip,
+            port=self.rank_port,
+            engine_key=self.transport.engine_key,
+            kv_indices=kv_indices,
+            aux_index=aux_index,
+            state_indices=(
+                None
+                if is_dummy
+                else _normalize_state_indices_per_component(state_indices)
+            ),
+            required_dst_info_num=required_dst_info_num,
+            decode_prefix_len=decode_prefix_len,
+            is_dummy=is_dummy,
         )
-        return [
-            MORI_GUARD,
-            str(bootstrap_room).encode("ascii"),
-            self.local_ip.encode("ascii"),
-            str(self.rank_port).encode("ascii"),
-            self.transport.engine_key.encode("ascii"),
-            kv_indices_bytes,
-            aux_bytes,
-            state_bytes,
-            str(required_dst_info_num).encode("ascii"),
-            decode_prefix_bytes,
-        ]
 
 
 class MoriKVSender(CommonKVSender):
