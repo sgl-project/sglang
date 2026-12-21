@@ -18,6 +18,7 @@ from sglang.multimodal_gen.configs.sample.minimax_h3 import (
     FastH3OmniSamplingParams,
     MiniMaxH3SamplingParams,
 )
+from sglang.multimodal_gen.configs.sample.minimax_h3_vdn import VDNH3SamplingParams
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
     keyframe_encoding,
@@ -64,6 +65,20 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
             (2048, 2048),
             "reference_image_short_edge_v1",
         ),
+        (
+            "canvas",
+            (512, 512),
+            (1344, 768),
+            (768, 768),
+            "reference_image_canvas_v1",
+        ),
+        (
+            "canvas",
+            (1080, 1920),
+            (1344, 768),
+            (768, 1376),
+            "reference_image_canvas_v1",
+        ),
     ],
 )
 def test_reference_image_resize_modes(
@@ -80,7 +95,7 @@ def test_reference_image_resize_modes(
     assert (resolved["width"], resolved["height"]) == expected_size
     assert resolved["shape_policy_version"] == policy_version
     assert resolved["reference_resize_mode"] == mode
-    assert resolved["allow_upscale"] is (mode == "diffusers")
+    assert resolved["allow_upscale"] is (mode in ("diffusers", "canvas"))
 
 
 @pytest.mark.parametrize(
@@ -111,8 +126,9 @@ def test_reference_image_resize_default_does_not_upscale(source_size, expected_s
     [
         (MiniMaxH3SamplingParams, (576, 1024)),
         (FastH3OmniSamplingParams, (2048, 3584)),
+        (VDNH3SamplingParams, (768, 1344)),
     ],
-    ids=["native-h3", "fasth3-omni"],
+    ids=["native-h3", "fasth3-omni", "vdn-h3"],
 )
 def test_checkpoint_resize_defaults_produce_expected_reference_geometry(
     sampling_params_class, expected_size
@@ -545,3 +561,28 @@ def test_plain_base64_material_skips_the_per_character_loop(tmp_path, monkeypatc
         condition_index=0,
     )
     assert Path(path).read_bytes() == data
+
+
+def test_reference_pcm_limit_rejects_longer_clip_and_preserves_shorter_one(
+    tmp_path, monkeypatch
+):
+    import wave
+
+    from sglang.srt.multimodal import media_budget
+
+    path = tmp_path / "reference.wav"
+    with wave.open(str(path), "wb") as source:
+        source.setnchannels(2)
+        source.setsampwidth(2)
+        source.setframerate(8000)
+        source.writeframes(bytes(800 * 2 * 2))
+    # 3200 bytes fit exactly 400 stereo float32 frames at this sample rate.
+    monkeypatch.setattr(reference_encoding, "MAX_DECODED_BYTES", 3200)
+    monkeypatch.setattr(media_budget, "MAX_DECODED_BYTES", 3200)
+    kwargs = {"material_chain": "audio", "source_sample_rate": 8000}
+    output, rate = reference_encoding._load_waveform(
+        str(path), max_duration_seconds=0.05, **kwargs
+    )
+    assert rate == 8000 and output.shape == (2, 400)
+    with pytest.raises(media_budget.MediaBudgetExceeded):
+        reference_encoding._load_waveform(str(path), **kwargs)

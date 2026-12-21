@@ -1,13 +1,16 @@
 ---
 title: Kandinsky ImageSR 2.0
 description: "Restore and upscale an image at x1, x2 or x4 with native SGLang inference."
+modalities: [image]
+use_cases: [image-generation]
+capabilities: [i2i, upscaling]
+highlights: ["Flash 2B", "4B", "x1, x2, x4"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=i2i">I2I</a><a href="/cookbook/browse/by-modality?tag=upscaling">Upscaling</a><span>Flash 2B</span><span>4B</span><span>x1, x2, x4</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Kandinsky/kandinsky-imagesr.jsx';
-
-<DiffusionModelTags tags={["image editing", "super-resolution", "prompt-free", "one step"]} />
 
 ## 1. Quick start
 
@@ -19,7 +22,7 @@ then install from the repository root.
 uv pip install -e "python[diffusion]" --prerelease=allow
 ```
 
-The resident recipe has been tested on one H100 with PyTorch SDPA. HTTP requests
+The 4B resident recipe has been tested on one H100 with PyTorch SDPA. HTTP requests
 were verified at all three scales. The layerwise-offload
 HTTP recipe remains unverified.
 

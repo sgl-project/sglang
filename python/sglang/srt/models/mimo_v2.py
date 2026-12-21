@@ -71,6 +71,7 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     is_deepep_class_backend,
+    is_draft_moe_model,
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -100,11 +101,10 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.mimo_audio import AudioEncoderMixin, MiMoAudioEncoderConfig
 from sglang.srt.models.mimo_vl import MiMoVisionTransformer, MiMoVLVisionConfig
-from sglang.srt.models.utils import is_non_idle_and_non_empty
+from sglang.srt.models.utils import configure_dflash_capture, is_non_idle_and_non_empty
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_forward,
     get_parallel,
 )
@@ -188,13 +188,16 @@ def load_mimo_v2_qkv_proj_weight(
 
 
 def _get_ckpt_qkv_shard_sizes(config, layer_name, ckpt_tp):
-    m = re.search(r"layers\.(\d+)\.", layer_name)
-    if m is None:
-        return None
-    layer_id = int(m.group(1))
+    if ".mtp_block." in layer_name:
+        # The MTP draft block (MiMoV2MTPLayer) is a sliding-window attention layer.
+        is_swa = True
+    else:
+        m = re.search(r"layers\.(\d+)\.", layer_name)
+        if m is None:
+            return None
+        layer_id = int(m.group(1))
 
-    pattern = getattr(config, "hybrid_layer_pattern", None)
-    is_swa = pattern is not None and pattern[layer_id] == 1
+        is_swa = config.hybrid_layer_pattern[layer_id] == 1
 
     if is_swa:
         nh = config.swa_num_attention_heads
@@ -498,11 +501,11 @@ class MiMoV2MoE(nn.Module):
             self.experts.quant_method, Mxfp4FlashinferTrtllmMoEMethod
         )
         self._uses_expert_remap = (
-            not get_flags().moe.in_speculative_scope and is_expert_remapping_enabled()
+            not is_draft_moe_model() and is_expert_remapping_enabled()
         )
         use_bypassed_topk = (
             uses_cutedsl_ar_fusion()
-            and not get_flags().moe.in_speculative_scope
+            and not is_draft_moe_model()
             and not self._uses_expert_remap
             and not get_exec().features.enable_return_routed_experts
             and get_exec().moe.expert_distribution_recorder_mode is None
@@ -969,7 +972,7 @@ class MiMoV2DecoderLayer(nn.Module):
         attn, ffn = self.stage_facts(config, layer_id)
         fusions = (
             CuteDSLFusion()
-            if uses_cutedsl_ar_fusion() and not get_flags().moe.in_speculative_scope
+            if uses_cutedsl_ar_fusion() and not is_draft_moe_model()
             else None
         )
         self.attn_boundary, self.ffn_boundary = append_stages(
@@ -1507,15 +1510,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         if not self.pp_group.is_last_rank:
             return
 
-        if layer_ids is None:
-            raise ValueError(
-                "DFLASH requires explicit layer_ids for aux hidden capture."
-            )
-
-        self.capture_aux_hidden_states = True
-        # target_layer_ids are "after layer X" ids; capture before layer X+1,
-        # matching the draft's extract_context_feature (offset=1).
-        self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_dflash_capture(self, layer_ids)
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
