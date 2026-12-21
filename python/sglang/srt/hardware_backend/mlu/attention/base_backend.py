@@ -44,7 +44,7 @@ class MLUAttentionBackend(AttentionBackend):
                 f"MLU full graph attention only supports decode, got {mode}"
             )
         bs = forward_batch.batch_size
-        if in_capture:
+        if in_capture and bs not in self.decode_cuda_graph_metadata:
             # Capture-time binding: cache views of the persistent graph buffers.
             self.decode_cuda_graph_metadata[bs] = self.metadata_cls(
                 block_tables=self.decode_cuda_graph_metadata["block_tables"][:bs],
