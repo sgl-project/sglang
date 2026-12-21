@@ -9,6 +9,15 @@ from sglang.srt.utils import is_gfx95_supported, is_hip
 
 REL_WORKERS = 4
 
+
+def _prologue_launch(verify, unsheared, gfx950):
+    """(rel workers, num_warps) of _attention_prologue. gfx950 verify without a shear:
+    one wave and 2 rel workers (bitwise equal to 4 waves and 4 workers in replay)."""
+    if verify and unsheared and gfx950:
+        return 2, 1
+    return REL_WORKERS, 4
+
+
 _is_hip = is_hip()
 _IS_HIP = tl.constexpr(_is_hip)
 
@@ -950,9 +959,9 @@ def attention_prologue(
     if tokens:
         k_conv = torch.empty((tokens, kv_width), device=device, dtype=dtype)
         v_conv = torch.empty_like(k_conv)
-        # gfx950 verify: one wave and 2 rel workers (bitwise equal to 4 waves and 4 workers in replay)
-        tuned = verify and shear is None and is_gfx95_supported()
-        rel_workers = 2 if tuned else REL_WORKERS
+        rel_workers, num_warps = _prologue_launch(
+            verify, shear is None, is_gfx95_supported()
+        )
         _attention_prologue[(tokens, 2 + rel_workers)](
             q_in,
             k_in,
@@ -1017,7 +1026,7 @@ def attention_prologue(
                 if kv_pool is not None
                 else ()
             ),
-            num_warps=1 if tuned else 4,
+            num_warps=num_warps,
             enable_fp_fusion=False,
             WindowRows=verify_window_rows,
             WINDOW_ROWS=verify_window_rows is not None,
