@@ -94,7 +94,7 @@ def run_point(a, num_requests, flush):
     cache = pool.mamba_cache
     hk, hv, d, n = a.k_heads, a.v_heads, a.head_dim, num_requests
     slots = torch.randperm(a.state_slots, device="cuda")[:n].int()
-    rows = torch.randperm(a.request_rows - 1, device="cuda")[:n] + 1
+    rows = torch.randperm(a.request_rows, device="cuda")[:n] + 1
     cache.temporal[:, slots.long()] = (
         torch.randn(a.layers, n, hv, d, d, device="cuda") * 0.05
     ).bfloat16()
@@ -256,6 +256,11 @@ def main():
     p.add_argument("--reps", type=int, default=25)
     p.add_argument("--out")
     a = p.parse_args()
+    capacity = min(a.request_rows, a.state_slots)
+    if not all(1 <= n <= capacity for n in a.requests):
+        p.error(
+            f"--requests must be 1 to min(--request-rows, --state-slots) = {capacity}"
+        )
     flush = torch.empty(128 * 1024 * 1024, device="cuda")
     results = {n: run_point(a, n, flush) for n in a.requests}
     if a.out:
