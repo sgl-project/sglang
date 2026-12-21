@@ -877,6 +877,8 @@ class ModelConfig:
         self._maybe_pull_model_for_runai(self.model_path)
         self._maybe_pull_model_tokenizer_from_remote()
         self.model_override_args = json.loads(model_override_args)
+        if self.is_draft_quantization_explicit and self.quantization is None:
+            self.model_override_args.pop("quantization_config", None)
         kwargs = {}
         if override_config_file and override_config_file.strip():
             kwargs["_configuration_file"] = override_config_file.strip()
