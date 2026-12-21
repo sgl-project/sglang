@@ -142,7 +142,8 @@ def _layer_norm_fwd_1pass_kernel(
         tl.extra.cuda.gdc_wait()
 
     # Map the program id to the starting row of X and Y it should compute.
-    row_start = tl.program_id(0) * ROWS_PER_BLOCK
+    # int64: rows * stride overflows int32.
+    row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
     group = tl.program_id(1)
 
     # Create 2D tile: [ROWS_PER_BLOCK, BLOCK_N]
@@ -621,11 +622,13 @@ class RMSNorm(BaseFusedOp):
         assert (
             self.norm_before_gate
             and self.group_size is None
-            and self.activation == "swish"
+            and self.activation in ("swish", "silu", "sigmoid")
         ), (
-            "CPU rmsnorm_gated currently only supports norm before gate without group size or activation other than swish"
+            "CPU rmsnorm_gated currently only supports norm before gate without group size and silu/swish/sigmoid activation"
         )
-        return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(x, self.weight, z, self.eps)
+        return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
+            x, self.weight, z, self.eps, self.activation
+        )
 
     def forward_triton(self, x, z=None):
         return layernorm_fn(

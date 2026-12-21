@@ -9,7 +9,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _load_megamoe_module(monkeypatch):
@@ -41,6 +41,7 @@ def _load_megamoe_module(monkeypatch):
             "sglang.srt.layers.moe.token_dispatcher"
         ),
         "sglang.srt.runtime_context": types.ModuleType("sglang.srt.runtime_context"),
+        "sglang.srt.utils.device": types.ModuleType("sglang.srt.utils.device"),
         "deep_gemm": types.ModuleType("deep_gemm"),
         "deep_gemm.utils": types.ModuleType("deep_gemm.utils"),
         "deep_gemm.utils.math": types.ModuleType("deep_gemm.utils.math"),
@@ -77,6 +78,8 @@ def _load_megamoe_module(monkeypatch):
     runtime_context.get_forward = lambda: forward_flags
     resources = types.SimpleNamespace(flashinfer_megamoe_workspaces={})
     runtime_context.get_resources = lambda: resources
+    runtime_context.get_platform = lambda: types.SimpleNamespace(is_sm120=False)
+    fake_modules["sglang.srt.utils.device"].get_device_sm = lambda: 100
     base = fake_modules["sglang.srt.layers.moe.moe_runner.base"]
     base.MoeQuantInfo = MoeQuantInfo
     base.MoeRunnerConfig = MoeRunnerConfig
@@ -116,6 +119,16 @@ def _load_autotune_module(monkeypatch):
     monkeypatch.setitem(sys.modules, name, module)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_weight_binding(monkeypatch, adapter):
+    spec = importlib.util.spec_from_file_location(
+        "sglang.srt.layers.utils.common",
+        Path(adapter.__file__).parents[1] / "utils/common.py",
+    )
+    common = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, common)
+    spec.loader.exec_module(common)
 
 
 def _profile_fixture(monkeypatch, world_size=1, num_tokens=3):
@@ -487,22 +500,16 @@ def test_autotune_geometry_key_serializes_enum_and_skips_tensor():
 @pytest.mark.parametrize(
     "activation,situ_linear_beta", [("silu", None), ("situ", 25.0), ("situ", None)]
 )
-@pytest.mark.parametrize("use_w4a16", [False, True])
+@pytest.mark.parametrize("sm,use_w4a16", [(100, False), (100, True), (107, False)])
 def test_nvfp4_reload_preserves_layer_and_prepared_weight_storage(
-    monkeypatch, activation, situ_linear_beta, use_w4a16
+    monkeypatch, activation, situ_linear_beta, sm, use_w4a16
 ):
     module = _load_megamoe_module(monkeypatch)
+    monkeypatch.setattr(module, "get_device_sm", lambda: sm)
     monkeypatch.setattr(
         module.envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16, "get", lambda: use_w4a16
     )
-    # Import the real parameter-binding helper without the full runtime.
-    spec = importlib.util.spec_from_file_location(
-        "sglang.srt.layers.utils.common",
-        Path(module.__file__).parents[1] / "utils/common.py",
-    )
-    common = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, common)
-    spec.loader.exec_module(common)
+    _load_weight_binding(monkeypatch, module)
     hidden, intermediate = (32, 64) if use_w4a16 else (128, 128)
     layer = torch.nn.Module()
     layer.hidden_size = hidden
@@ -559,7 +566,7 @@ def test_nvfp4_reload_preserves_layer_and_prepared_weight_storage(
                 2, ((scale[0].numel() + 511) // 512) * 512, dtype=scale.dtype
             )
             padded[:, : scale[0].numel()].copy_(scale.flatten(1))
-            scale_dtype = torch.float8_e4m3fn if use_w4a16 else torch.uint8
+            scale_dtype = torch.float8_e4m3fn if use_w4a16 or sm == 107 else torch.uint8
             # W4A4 FC2 preprocessing returns a view of the canonical bytes.
             prepared_weight = (
                 weight if not use_w4a16 and weight is weights.w2 else weight.clone()
@@ -580,7 +587,10 @@ def test_nvfp4_reload_preserves_layer_and_prepared_weight_storage(
     fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
     fake_moe_ep.MoEWeightPack = make_weight_pack
     fake_moe_ep.preprocess_bf16_nvfp4_cutedsl_mega_weights = preprocess
-    fake_moe_ep.preprocess_nvfp4_cutedsl_mega_weights = preprocess
+    if sm == 107:
+        fake_moe_ep.preprocess_sm107_nvfp4_mega_weights = preprocess
+    else:
+        fake_moe_ep.preprocess_nvfp4_cutedsl_mega_weights = preprocess
     monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
     module.prepare_nvfp4_moe_weights_for_flashinfer_megamoe(layer)
     prepared = {
@@ -626,6 +636,289 @@ def test_nvfp4_reload_preserves_layer_and_prepared_weight_storage(
         assert layer._flashinfer_megamoe_layer is mega
         assert layer._flashinfer_megamoe_forward is forward
         assert layer._flashinfer_megamoe_input_norm_const == 1.0
+
+
+def _install_fake_fp4_moe_ep(monkeypatch, calls):
+    """flashinfer.moe_ep with the FP8 x FP4 (DeepGEMM) and SM107 MXFP4 x MXFP4
+    MegaMoE pieces the FP4-expert path uses."""
+    fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
+
+    def deepgemm_preprocess(weights, *, intermediate_size, hidden_size):
+        calls.append(("deepgemm", weights, intermediate_size, hidden_size))
+        return (weights.w13, weights.w13_scale), (weights.w2, weights.w2_scale)
+
+    def deepgemm_config(*, intermediate_size, top_k, activation_clamp=None):
+        return types.SimpleNamespace(
+            kernel_name="sm100_fp8_fp4_bf16_deepgemm",
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            activation_clamp=activation_clamp,
+        )
+
+    class Mega:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    fake_moe_ep.MoEWeightPack = lambda **kwargs: types.SimpleNamespace(**kwargs)
+    fake_moe_ep.preprocess_mega_weights = deepgemm_preprocess
+    fake_moe_ep.DeepGemmMegaMoeConfig = deepgemm_config
+    fake_moe_ep.BootstrapConfig = types.SimpleNamespace
+    fake_moe_ep.FleetParams = types.SimpleNamespace
+    fake_moe_ep.MegaConfig = types.SimpleNamespace
+    fake_moe_ep.MoEEpMegaLayer = Mega
+    monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
+    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
+
+    def sm107_config(*, intermediate_size, top_k, gate_up_clamp=None, knobs=None):
+        return types.SimpleNamespace(
+            kernel_name="sm107_mxfp4_mxfp4_bf16_cutedsl",
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            gate_up_clamp=gate_up_clamp,
+            knobs=knobs,
+        )
+
+    def sm107_preprocess(weights, *, intermediate_size, hidden_size):
+        calls.append(("sm107", weights, intermediate_size, hidden_size))
+        # FlashInfer returns logical [E, K/2, N] weights and flat scale planes.
+        return (
+            (weights.w13.clone().transpose(1, 2), weights.w13_sf.clone().flatten(1)),
+            (weights.w2.clone().transpose(1, 2), weights.w2_sf.clone().flatten(1)),
+        )
+
+    fake_moe_ep.PrequantizedMoEWeights = lambda w13, w2, w13_sf, w2_sf: (
+        types.SimpleNamespace(w13=w13, w2=w2, w13_sf=w13_sf, w2_sf=w2_sf)
+    )
+    fake_moe_ep.Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig = sm107_config
+    fake_moe_ep.preprocess_sm107_mxfp4_mega_weights = sm107_preprocess
+
+
+def _fp4_expert_layer(*, w4a4, num_local=2, hidden=256, intermediate=128):
+    param = lambda t: torch.nn.Parameter(t, requires_grad=False)  # noqa: E731
+    return types.SimpleNamespace(
+        layer_id=3,
+        hidden_size=hidden,
+        num_experts=num_local,
+        moe_ep_size=1,
+        moe_ep_rank=0,
+        intermediate_size_per_partition=intermediate,
+        top_k=2,
+        _mega_moe_w4a4=w4a4,
+        moe_runner_config=types.SimpleNamespace(
+            is_gated=True, activation="silu", swiglu_limit=10.0
+        ),
+        # FP4 weights packed two per byte; FP32 power-of-two scales per 32 values.
+        w13_weight=param(
+            torch.zeros(num_local, 2 * intermediate, hidden // 2, dtype=torch.uint8)
+        ),
+        w2_weight=param(
+            torch.zeros(num_local, hidden, intermediate // 2, dtype=torch.uint8)
+        ),
+        w13_weight_scale_inv=param(
+            torch.full((num_local, 2 * intermediate, hidden // 32), 0.5)
+        ),
+        w2_weight_scale_inv=param(
+            torch.full((num_local, hidden, intermediate // 32), 4.0)
+        ),
+    )
+
+
+def test_mxfp4_w4a4_runs_sm107_megamoe_on_expert_byte_views(monkeypatch):
+    module = _load_megamoe_module(monkeypatch)
+    calls = []
+    _install_fake_fp4_moe_ep(monkeypatch, calls)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    layer = _fp4_expert_layer(w4a4=True)
+
+    module.prepare_fp4_moe_weights_for_flashinfer_megamoe(layer)
+
+    ((kind, weights, intermediate, hidden),) = calls
+    assert (kind, intermediate, hidden) == ("sm107", 128, 256)
+    # FP32 scales reach FlashInfer as E8M0 exponents: 0.5 -> 126, 4.0 -> 129.
+    assert weights.w13_sf.dtype == weights.w2_sf.dtype == torch.float8_e8m0fnu
+    assert bool((weights.w13_sf.view(torch.uint8) == 126).all())
+    assert bool((weights.w2_sf.view(torch.uint8) == 129).all())
+
+    # Each routed-expert parameter is an (E, bytes) view of FlashInfer's tensor,
+    # so an EPLB copy into one expert's row moves the kernel's weights.
+    transformed = layer._flashinfer_megamoe_mxfp4_weights
+    (l1_w, l1_sf), (l2_w, l2_sf) = transformed
+    for view, tensor in (
+        (layer.w13_weight, l1_w),
+        (layer.w13_weight_scale_inv, l1_sf),
+        (layer.w2_weight, l2_w),
+        (layer.w2_weight_scale_inv, l2_sf),
+    ):
+        assert view.dtype == torch.uint8
+        assert tuple(view.shape) == (2, tensor[0].numel())
+        assert view.is_contiguous()
+        for expert in range(2):
+            assert view[expert].data_ptr() == tensor[expert].data_ptr()
+        first = tensor[0].view(torch.uint8).clone()
+        view.data[1].fill_(7)
+        assert bool((tensor[1].view(torch.uint8) == 7).all())
+        assert torch.equal(tensor[0].view(torch.uint8), first)
+
+    mega = module.ensure_fp4_moe_layer_for_flashinfer_megamoe(layer)
+    config = mega.backend.megakernel
+    assert config.kernel_name == "sm107_mxfp4_mxfp4_bf16_cutedsl"
+    assert (config.intermediate_size, config.top_k) == (128, 2)
+    assert config.gate_up_clamp == 10.0
+    # knobs=None: the backend's startup tuning picks them per capacity profile.
+    assert config.knobs is None
+    assert isinstance(layer._flashinfer_megamoe_forward, module.MegaMoeTunedForward)
+    # The kernel gets FlashInfer's own tensors, not the byte views.
+    assert mega.backend.transformed_weights is transformed
+    assert mega.backend.preprocess_weights is False
+    assert mega.fleet_params.max_tokens_per_rank == 2048
+    assert module.ensure_fp4_moe_layer_for_flashinfer_megamoe(layer) is mega
+
+
+def test_fp4_experts_without_w4a4_keep_deepgemm_megamoe(monkeypatch):
+    module = _load_megamoe_module(monkeypatch)
+    calls = []
+    _install_fake_fp4_moe_ep(monkeypatch, calls)
+    # Import the real parameter-binding helper without the full runtime.
+    spec = importlib.util.spec_from_file_location(
+        "sglang.srt.layers.utils.common",
+        Path(module.__file__).parents[1] / "utils/common.py",
+    )
+    common = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, common)
+    spec.loader.exec_module(common)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    layer = _fp4_expert_layer(w4a4=False)
+    w13 = layer.w13_weight.data
+
+    module.prepare_fp4_moe_weights_for_flashinfer_megamoe(layer)
+    mega = module.ensure_fp4_moe_layer_for_flashinfer_megamoe(layer)
+
+    assert [call[0] for call in calls] == ["deepgemm"]
+    assert layer._flashinfer_megamoe_mxfp4_weights is None
+    assert mega.backend.megakernel.kernel_name == "sm100_fp8_fp4_bf16_deepgemm"
+    assert mega.backend.megakernel.activation_clamp == 10.0
+    (fc1_w, _), _ = mega.backend.transformed_weights
+    assert fc1_w.data_ptr() == w13.data_ptr()
+
+
+@pytest.mark.parametrize("weight_format", ["mxfp4", "mxfp8"])
+@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float32])
+def test_rubin_mx_uses_sm107_kernel_and_preserves_encoded_weights(
+    monkeypatch, weight_format, scale_dtype
+):
+    adapter = _load_megamoe_module(monkeypatch)
+    monkeypatch.setattr(adapter, "get_device_sm", lambda: 107)
+    packed_fp4 = weight_format == "mxfp4"
+    scale_byte = torch.full((1, 128, 4), 124, dtype=torch.uint8)
+    scale = (
+        scale_byte
+        if scale_dtype == torch.uint8
+        else scale_byte.new_full(scale_byte.shape, 0.125, dtype=torch.float32)
+    )
+    weight = torch.full((1, 128, 64 if packed_fp4 else 128), -97, dtype=torch.int8)
+    if not packed_fp4:
+        weight = weight.view(torch.float8_e4m3fn)
+    layer = types.SimpleNamespace(
+        moe_runner_config=types.SimpleNamespace(
+            is_gated=True, activation="silu", swiglu_limit=10.0
+        ),
+        num_experts=1,
+        moe_ep_size=1,
+        intermediate_size_per_partition=128,
+        hidden_size=128,
+        top_k=1,
+        _mega_moe_w4a4=False,
+        w13_weight=weight,
+        w2_weight=weight,
+        w13_weight_scale_inv=scale,
+        w2_weight_scale_inv=scale,
+    )
+
+    def preprocess(weights, *, intermediate_size, hidden_size):
+        assert (intermediate_size, hidden_size) == (128, 128)
+        for data, sf in (
+            (weights.w13, weights.w13_scale),
+            (weights.w2, weights.w2_scale),
+        ):
+            assert data.dtype == (torch.uint8 if packed_fp4 else torch.float8_e4m3fn)
+            assert data.data_ptr() == weight.data_ptr()
+            assert sf.dtype == torch.float8_e8m0fnu
+            assert torch.equal(sf.view(torch.uint8), scale_byte)
+        return weights
+
+    # Init keywords the adapter may pass to FlashInfer's SM107 config classes;
+    # only the MXFP8 class takes `kind`, and an unknown keyword raises TypeError.
+    def mxfp4_config(
+        *, intermediate_size, top_k, gate_up_clamp=None, in_kernel_fc2_reduce=False
+    ):
+        return types.SimpleNamespace(
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            gate_up_clamp=gate_up_clamp,
+        )
+
+    def mxfp8_config(*, kind="mxfp8_e4m3", **kwargs):
+        return mxfp4_config(**kwargs)
+
+    fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
+    fake_moe_ep.MoEWeightPack = types.SimpleNamespace
+    fake_moe_ep.preprocess_sm107_mxfp4_mega_weights = preprocess
+    fake_moe_ep.preprocess_sm107_mxfp8_mega_weights = preprocess
+    config_name = (
+        "Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig"
+        if packed_fp4
+        else "Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig"
+    )
+    setattr(fake_moe_ep, config_name, mxfp4_config if packed_fp4 else mxfp8_config)
+    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
+    monkeypatch.setattr(adapter, "_bind_transformed_weights", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        adapter,
+        "_ensure_flashinfer_megamoe_layer",
+        lambda _, **kw: kw["megakernel_config"],
+    )
+    prepare = getattr(
+        adapter,
+        f"prepare_{'fp4' if packed_fp4 else 'mxfp8'}_moe_weights_for_flashinfer_megamoe",
+    )
+    ensure = getattr(
+        adapter,
+        f"ensure_{'fp4' if packed_fp4 else 'mxfp8'}_moe_layer_for_flashinfer_megamoe",
+    )
+    prepare(layer)
+    config = ensure(layer)
+    assert config.intermediate_size == 128 and config.top_k == 1
+    assert config.gate_up_clamp == 10.0
+
+
+def test_megamoe_binding_preserves_kernel_stride_for_square_weights(monkeypatch):
+    adapter = _load_megamoe_module(monkeypatch)
+    _load_weight_binding(monkeypatch, adapter)
+    layer = torch.nn.Module()
+    weight = torch.nn.Parameter(
+        torch.zeros(1, 32, 32, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    layer.w13_weight = weight
+    scale = torch.empty(1, 32, dtype=torch.uint8)
+
+    def bind(prepared):
+        adapter._bind_transformed_weights(
+            layer,
+            ((prepared, scale), (prepared, scale)),
+            w13_scale_name="w13_weight_scale",
+            w2_scale_name="w2_weight_scale",
+        )
+
+    prepared = torch.empty_like(weight).transpose(1, 2)
+    bind(prepared)
+    assert layer.w13_weight is weight
+    assert weight.stride() == prepared.stride()
+    assert weight.data_ptr() == prepared.data_ptr()
+
+    reloaded = torch.full_like(prepared, 0.5)
+    bind(reloaded)
+    assert weight.data_ptr() == prepared.data_ptr()
+    assert torch.equal(weight.float(), reloaded.float())
 
 
 if __name__ == "__main__":

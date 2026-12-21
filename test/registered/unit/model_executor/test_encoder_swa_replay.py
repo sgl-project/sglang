@@ -42,7 +42,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 # The fake request window's zero row: past every slot the fixtures use.
 _ZERO_ROW = 64 * 2 * SWA_WINDOW
@@ -195,6 +195,7 @@ class TestFoldedExtendRows(CustomTestCase):
         folded = _fold_batch(batch=fx.batch, runner=fx.runner, rows=HITS)
         fb = SimpleNamespace(
             mm_inputs=folded.batch.multimodal_inputs,
+            rids=None,
             extend_prefix_lens_cpu=folded.batch.prefix_lens,
             extend_seq_lens_cpu=folded.batch.extend_lens,
             mm_input_embeds=None,

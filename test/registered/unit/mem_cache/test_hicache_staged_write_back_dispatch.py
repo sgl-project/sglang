@@ -8,11 +8,15 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import CacheOperation, HiCacheController
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache import l2_transfer as transfer_module
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
-from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
+from sglang.srt.mem_cache.buffer_mode.pipeline import (
+    BufferModePipeline,
+    _StagedPrefetch,
+)
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -23,9 +27,15 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
-from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.mha import (
+    AsymmetricMHATokenToKVPoolHost,
+    HiSparseMHATokenToKVPoolHost,
+    MHATokenToKVPoolHost,
+)
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -39,7 +49,7 @@ def _window_hit(req):
     return max(Req.window_host_hit_lengths.fget(req).values(), default=0)
 
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 MEMORY_POOL_HOST_MODULE = "sglang.srt.mem_cache.memory_pool_host"
 DSA_POOL_HOST_MODULE = "sglang.srt.mem_cache.pool_host.dsa"
@@ -323,7 +333,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         }
         pipeline.release_staged_hold = mock.Mock(return_value=True)
         pipeline.staged_prefetches = {
-            handle: SimpleNamespace(
+            handle: _StagedPrefetch(
                 request=handle,
                 key_tokens=array("q", range(8)),
                 extra_key=None,
@@ -362,6 +372,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                         rid="r",
                         cache_request_handle=handle,
                         prefix_len=0,
+                        bidir_prefix_len=-1,
                         kv=ReqKvInfo(cache_protected_len=0),
                     )
                     self.assertTrue(pipeline.prepare_staged_prefetch(req))
@@ -396,6 +407,100 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
             ],
             [0, 1],
         )
+
+    def _ascend_pool(self, layout, *, page_aligned_only=False):
+        with (
+            host_memory_budget_scope(1024),
+            mock.patch(f"{MEMORY_POOL_HOST_MODULE}._is_npu", True),
+        ):
+            return DeepSeekV4PagedHostPool(
+                pool_name="test",
+                device_buffers=[
+                    torch.empty(4, slots, 1, 2 // slots, dtype=torch.uint8)
+                    for slots in (2, 1, 2)
+                ],
+                item_bytes=2,
+                num_host_pages=2,
+                slot_page_size=4,
+                layout=layout,
+                pin_memory=False,
+                page_aligned_only=page_aligned_only,
+            )
+
+    def test_ascend_h2d_partial_pages_keep_token_indices(self):
+        host, device = _indices(1, 3), _indices(5, 7)
+        load = self._ascend_pool("layer_first").make_host_to_device_layer_loader()
+        with mock.patch(f"{MEMORY_POOL_HOST_MODULE}.transfer_cache_dsv4_mla") as copy:
+            load(None, host, device, 0, "kernel_ascend")
+        torch.testing.assert_close(copy.call_args.kwargs["src_indices"], host)
+        torch.testing.assert_close(copy.call_args.kwargs["dst_indices"], device)
+
+        pages = self._ascend_pool("layer_first", page_aligned_only=True)
+        with self.assertRaisesRegex(ValueError, "expects page-aligned indices"):
+            pages.make_host_to_device_layer_loader()(
+                None, host, device, 0, "kernel_ascend"
+            )
+
+    def test_ascend_h2d_reuses_page_slots_only_within_one_transfer(self):
+        """Layers can share slots only for the same page width and physical rows."""
+        for layout, op in (
+            ("layer_first", "transfer_kv_per_layer_kv_split"),
+            ("page_first", "transfer_kv_per_layer_kv_split_pf_lf"),
+        ):
+            with self.subTest(layout=layout):
+                self._check_ascend_h2d_reuse(layout, op)
+
+    def _check_ascend_h2d_reuse(self, layout, op):
+        pool = self._ascend_pool(layout)
+        offset = 8
+        first = L2Transfer(
+            pool,
+            None,
+            _indices(0, 4),
+            _indices(0, 4),
+            device_translate=lambda i: i + offset,
+        )
+        second = L2Transfer(pool, None, _indices(4, 8), _indices(12, 16))
+        with (
+            mock.patch.object(transfer_module, "device_module", _FakeDeviceModule),
+            mock.patch(f"{MEMORY_POOL_HOST_MODULE}.{op}", create=True) as copy,
+        ):
+            engine = L2TransferEngine("kernel_ascend")
+            engine.submit_host_to_device([first, second], transfer_layer_id_max=3)
+            # The same virtual page moves before the next submission.
+            offset = 4
+            engine.submit_host_to_device([first], transfer_layer_id_max=1)
+
+        calls = [call.kwargs for call in copy.call_args_list]
+        self.assertEqual(
+            [(c["host_indices"].tolist(), c["device_indices"].tolist()) for c in calls],
+            [
+                ([0, 1], [4, 5]),
+                ([2, 3], [6, 7]),
+                ([0], [2]),
+                ([1], [3]),
+                ([0, 1], [4, 5]),
+                ([2, 3], [6, 7]),
+                ([0, 1], [2, 3]),
+            ],
+        )
+        for key in ("host_indices", "device_indices"):
+            self.assertIs(calls[0][key], calls[4][key])
+            self.assertIs(calls[1][key], calls[5][key])
+        # Views follow the layer, independent of the transfer's physical rows.
+        for layer, call in enumerate(calls[:6:2]):
+            host = (
+                pool.kv_buffer[layer]
+                if layout == "layer_first"
+                else pool.kv_buffer[:, layer]
+            )
+            self.assertEqual(call["host_k"].data_ptr(), host.data_ptr())
+            self.assertEqual(
+                call["device_k"].data_ptr(), pool.device_buffers[layer].data_ptr()
+            )
+        for key in ("host_k", "device_k", "host_v", "device_v"):
+            self.assertIs(calls[0][key], calls[1][key])
+            self.assertIs(calls[0][key], calls[6][key])
 
     def test_packed_draft_load_is_flattened_into_l2_transfers(self):
         host_pool = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
@@ -516,6 +621,77 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
                 create=True,
             ),
         )
+
+    def test_mha_load_block_quota_needs_a_jit_layout(self):
+        """SGLANG_HICACHE_LOAD_BLOCK_QUOTA sets the CTA quota of the per-layer JIT
+        load for layer_first / page_first pools whose JIT kernel builds at that
+        quota; anything else, including pools whose load is an AOT kernel, keeps
+        the stock quota."""
+        quota_env = envs.SGLANG_HICACHE_LOAD_BLOCK_QUOTA
+
+        def resolve(
+            *,
+            quota,
+            layout="page_first",
+            jit=True,
+            builds=True,
+            pool_cls=MHATokenToKVPoolHost,
+        ):
+            host = pool_cls.__new__(pool_cls)
+            host.layout, host.can_use_jit = layout, jit
+            host.page_size, host.element_dim, host.dtype = 64, 512, torch.bfloat16
+            with (
+                quota_env.override(quota),
+                mock.patch(f"{MHA_POOL_HOST_MODULE}._is_cuda", True),
+                mock.patch(
+                    f"{MHA_POOL_HOST_MODULE}.can_use_hicache_jit_kernel",
+                    return_value=builds,
+                ) as can_use,
+                mock.patch(
+                    f"{MHA_POOL_HOST_MODULE}.use_hicache_tma_kernel",
+                    return_value=True,
+                ),
+            ):
+                return host._resolve_load_block_quota(), can_use
+
+        quota, can_use = resolve(quota=8)
+        self.assertEqual(quota, 8)
+        can_use.assert_called_once_with(page_size=64, element_size=1024, block_quota=8)
+        self.assertEqual(resolve(quota=8, layout="layer_first")[0], 8)
+        for kwargs in (
+            dict(quota=None),
+            dict(quota=8, layout="page_unified"),
+            dict(quota=8, jit=False),
+            dict(quota=8, builds=False),
+            dict(quota=8, layout="layer_first", pool_cls=HiSparseMHATokenToKVPoolHost),
+            dict(quota=8, pool_cls=AsymmetricMHATokenToKVPoolHost),
+        ):
+            with self.subTest(**kwargs):
+                self.assertIsNone(resolve(**kwargs)[0])
+        with self.assertRaisesRegex(ValueError, "positive CTA count"):
+            resolve(quota=0)
+
+    def test_mha_load_passes_its_block_quota_to_the_jit_load(self):
+        device_k = torch.zeros(8, 4, dtype=torch.uint8)
+        device_v = torch.zeros(8, 4, dtype=torch.uint8)
+        for layout in ("layer_first", "page_first"):
+            host = MHATokenToKVPoolHost.__new__(MHATokenToKVPoolHost)
+            host.target_layer_num = 1
+            host.device_k_buffers, host.device_v_buffers = (device_k,), (device_v,)
+            host.layout, host.can_use_jit, host.page_size = layout, True, 1
+            host.element_dim = 4
+            host.kv_buffer = torch.zeros(2, 8, 1, 1, 4, dtype=torch.uint8)
+            host.k_data_refs = [host.k_buffer.transpose(0, 1)[0]]
+            host.v_data_refs = [host.v_buffer.transpose(0, 1)[0]]
+            host.load_block_quota = 6
+            with mock.patch(
+                f"{MHA_POOL_HOST_MODULE}.jit_transfer_hicache_one_layer"
+            ) as load:
+                host.load_to_device_per_layer(
+                    None, _indices(0, 2), _indices(2, 4), 0, io_backend="kernel"
+                )
+            with self.subTest(layout=layout):
+                self.assertEqual(load.call_args.kwargs["block_quota"], 6)
 
     def test_npu_mha_transfer_uses_contiguous_hicache_backing(self):
         """FIA views and packed drafts restore through their current backing."""

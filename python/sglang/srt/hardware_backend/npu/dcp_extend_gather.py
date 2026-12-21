@@ -25,9 +25,15 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
-from sglang.srt.layers.dcp.layout import dcp_local_row, get_dcp_lens
+from sglang.srt.layers.dcp.layout import (
+    DcpPackedReadPlan,
+    dcp_local_row,
+    get_dcp_lens,
+    plan_dcp_packed_read,
+)
 from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import print_info_once
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -67,10 +73,40 @@ class DcpExtendGatherPlan(NamedTuple):
 class NPUDecodeContextParallelMetadata(DecodeContextParallelMetadata):
     # Set once per forward by build_dcp_extend_gather_plan and only read by the
     # layers. None means this forward takes the query gather instead.
-    extend_gather_plan: Optional[DcpExtendGatherPlan] = None
+    extend_gather_plan: Optional[DcpExtendGatherPlan | DcpPackedReadPlan] = None
     # The current layer's gathered (latent, rope) KV. NPU keeps the two apart
     # in the pool and in npu_sparse_flash_attention, so not dcp_kv_buffer.
     extend_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+    # Whether the gathered-KV operator may drop its causal crop (sparse_mode
+    # 0), computed once at prepare: only when every prefix reaches index_topk.
+    # The token shard, the packed read and the sparse operator read it.
+    extend_crop_free: bool = False
+    # The next packed prefix and the event that makes it readable.
+    packed_pending: Optional[Tuple[int, torch.Tensor, torch.Tensor, torch.Event]] = None
+    packed_started: bool = False
+    # Keep logical positions for index sharing and reuse their packed mapping.
+    packed_topk: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+    # Cached rank-major kv lens for the packed read; see dcp_packed_kv_lens.
+    packed_kv_lens: Optional[torch.Tensor] = None
+
+
+def dcp_extend_crop_free(prefix_lens: Sequence[int], index_topk: Optional[int]) -> bool:
+    """May an extend over the gathered KV drop the operator's causal crop?
+
+    Only if every prefix reaches ``index_topk``: below it the top-k takes every
+    key, so the crop is what keeps the result causal.
+    """
+    ok = bool(
+        index_topk is not None
+        and prefix_lens
+        and all(p + 1 >= index_topk for p in prefix_lens)
+    )
+    if not ok and index_topk is not None and prefix_lens:
+        print_info_once(
+            f"DCP extend keeps the operator's causal crop: a request here has a "
+            f"prefix under index_topk={index_topk} (shortest {min(prefix_lens)})"
+        )
+    return ok
 
 
 # Above this many new tokens a DSA extend gathers the KV whatever the bytes say.
@@ -148,7 +184,7 @@ def build_dcp_extend_gather_plan(
     forward_batch: "ForwardBatch",
     interleave_size: int,
     device: torch.device,
-) -> Optional[DcpExtendGatherPlan]:
+) -> Optional[DcpExtendGatherPlan | DcpPackedReadPlan]:
     """This rank's plan if this forward gathers the prefix KV, else None.
 
     The one place that decides per forward; the layers only test the result,
@@ -160,12 +196,26 @@ def build_dcp_extend_gather_plan(
         not mode.is_extend()
         or mode.is_target_verify()
         or dsa_use_prefill_cp(forward_batch)
+        or not forward_batch.extend_seq_lens_cpu
+        or forward_batch.extend_prefix_lens_cpu is None
     ):
         return None
     parallel = get_parallel()
+    prefix_lens = forward_batch.extend_prefix_lens_cpu
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    metadata = forward_batch.attn_dcp_metadata
+    if (
+        isinstance(metadata, NPUDecodeContextParallelMetadata)
+        and metadata.extend_crop_free
+        and len(extend_lens) == len(prefix_lens) == 1
+        and prefix_lens[0] > 0
+    ):
+        return plan_dcp_packed_read(
+            prefix_lens[0], extend_lens[0], parallel.dcp_size, interleave_size
+        )
     plan = plan_dcp_extend_gather(
-        forward_batch.extend_prefix_lens_cpu,
-        forward_batch.extend_seq_lens_cpu,
+        prefix_lens,
+        extend_lens,
         parallel.dcp_size,
         parallel.dcp_rank,
         DCP_EXTEND_GATHER_PIECE_ROWS,
@@ -310,3 +360,107 @@ def _dcp_extend_gather_piece(
         index=torch.cat(index),
         scratch_rows=gathered_rows + extend_end - extend_start,
     )
+
+
+def dcp_packed_kv_lens(forward_batch, plan: DcpPackedReadPlan, device) -> torch.Tensor:
+    """The operator's ``actual_seq_lengths_kv`` for a packed read, built once.
+
+    One request, so one entry, and it is the whole buffer: with the causal crop
+    off there is nothing to shorten, and the padding rows the ranks sent to keep
+    their sends equal are never named by any remapped index.
+
+    Cached on the DCP metadata rather than built where it is used, because that
+    use is once per layer and ``torch.tensor(list, device=npu)`` is a blocking
+    host-to-device copy -- 78 of them a forward, each draining the queue.
+    """
+    md = forward_batch.attn_dcp_metadata
+    cached = md.packed_kv_lens
+    if cached is None:
+        cached = torch.tensor([plan.rows], dtype=torch.int32, device=device)
+        md.packed_kv_lens = cached
+    return cached
+
+
+def dcp_issue_gather_chunks(
+    group, out: torch.Tensor, send: torch.Tensor, plan: DcpPackedReadPlan
+) -> None:
+    """Fill ``out``'s prefix region with the all-gather of ``send``.
+
+    D2v2: ``plan.chunks > 1`` issues one sub-all-gather per chunk instead of
+    one monolithic collective. Chunk k moves local rows [st, st + sz) of every
+    rank -- the first chunks-1 hold q = send_rows // chunks rows, the last
+    q + send_rows % chunks -- and each lands in the CONTIGUOUS slice
+    ``out[C*st : C*(st + sz)]`` of the very buffer the packed read expects
+    (chunk-major, see DcpPackedReadPlan), so no extra buffer and no copy. With
+    ``plan.chunks == 1`` this is exactly the old single collective.
+
+    The point is not the bytes (they are the same) but the AIV episode: the
+    monolithic gather was one 9-16 ms AIV kernel (93% MTE2) that starved the
+    compute stream's own AIV work for its whole flight; N sub-collectives of
+    roughly 1-2 ms leave the inter-collective windows in which that work runs.
+    See _DCP_GATHER_CHUNKS in layers/dcp/layout.py for the measurement.
+
+    Wait for each chunk on the calling stream before it records the ready
+    event. HCCL's default wait enqueues a completion dependency on that stream.
+    """
+    c = plan.dcp_size
+    if plan.chunks <= 1:
+        group.all_gather_into_tensor(out[: plan.gathered_rows], send)
+        return
+    q, rem = divmod(plan.send_rows, plan.chunks)
+    n = plan.chunks
+    works = []
+    st = 0
+    for k in range(n):
+        sz = q + (rem if k == n - 1 else 0)
+        works.append(
+            torch.distributed.all_gather_into_tensor(
+                out[c * st : c * (st + sz)],
+                send[st : st + sz],
+                group=group.device_group,
+                async_op=True,
+            )
+        )
+        st += sz
+    for work in works:
+        if work is not None:
+            work.wait()
+
+
+def runtime_gather_reserve_bytes(
+    model,
+    tokens,
+    *,
+    context_tokens=0,
+    kv_element_size=2,
+    page_size=128,
+):
+    """Device bytes the DCP extend gather needs beyond the KV pool, so the
+    pool sizing leaves them free. The caller gates on DCP enabled.
+    """
+    row_bytes = 0
+    prefix_row_bytes = 0
+    for layer in model.modules():
+        projection = getattr(layer, "w_vc", None)
+        if projection is not None and getattr(layer, "use_dsa", False):
+            hidden = layer.o_proj.output_size
+            row_bytes = max(row_bytes, 2 * tokens * hidden * projection.element_size())
+            prefix_row_bytes = max(
+                prefix_row_bytes,
+                (layer.kv_lora_rank + layer.qk_rope_head_dim) * kv_element_size,
+            )
+    if not prefix_row_bytes or not context_tokens:
+        return 0
+    parallel = get_parallel()
+    # Only one request uses the packed buffers. Charge both persistent slots
+    # and their transient local reads/padding alongside the existing budget
+    # for the position-ordered fallback.
+    dcp_size = parallel.dcp_size
+    cycle = page_size * dcp_size
+    padded_context = context_tokens + page_size * (dcp_size - 1)
+    local_rows = ((context_tokens + cycle - 1) // cycle) * page_size
+    prefix_bytes = 2 * padded_context * prefix_row_bytes
+    local_sends = 4 * local_rows * prefix_row_bytes
+    # Native EP kernels also need non-Torch memory.
+    native_headroom = (1 << 30) if parallel.moe_ep_size > 1 else 0
+    return row_bytes + prefix_bytes + local_sends + native_headroom

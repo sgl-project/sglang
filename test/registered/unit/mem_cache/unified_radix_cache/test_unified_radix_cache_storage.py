@@ -11,14 +11,18 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.disaggregation.decode_hicache_mixin import DecodeHiCachePreallocMixin
+from sglang.srt.disaggregation.decode_hicache_mixin import (
+    DecodeHiCachePreallocMixin,
+    DecodePrefixMatch,
+)
 from sglang.srt.disaggregation.kv_events import (
     BlockRemoved,
     BlockStored,
     StorageMedium,
 )
 from sglang.srt.environ import envs
-from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
@@ -38,7 +42,6 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.pool_host import PoolEntry
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import CacheTransferPhase
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
@@ -46,7 +49,10 @@ from sglang.srt.mem_cache.unified_radix_cache import (
     UnifiedRadixCache,
     _OngoingPrefetch,
 )
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.multimodal.cache.prefix_identity import (
+    MediaCacheSpan,
+    MediaPrefixIdentity,
+)
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.unified_radix_cache.config import (
@@ -69,9 +75,6 @@ from sglang.test.kits.unified_radix_cache.fixtures import (
     node_token_ids,
     write_backup,
 )
-from sglang.test.kits.unified_radix_cache.kv_events import (
-    UnifiedRadixCacheKVEventsFixtures,
-)
 from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
 from sglang.test.kits.unified_radix_cache.storage import (
     AnchorLockOutcomePolicyFixtures,
@@ -84,15 +87,7 @@ from sglang.test.kits.unified_radix_cache.storage import (
 from sglang.test.mem_cache_utils import finish_req
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import FAMILY_OF, window_evictable
-
-
-def _window_hit(req):
-    """The one window's ``Req.window_host_hit_lengths`` entry, read off a
-    stand-in request."""
-    from sglang.srt.managers.req import Req
-
-    return max(Req.window_host_hit_lengths.fget(req).values(), default=0)
-
+from sglang.test.unified_radix_cache_storage_utils import window_hit
 
 register_cuda_ci(est_time=28, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=28, suite="base-b-test-1-gpu-small-amd")
@@ -102,270 +97,84 @@ register_amd_ci(est_time=28, suite="base-b-test-1-gpu-small-amd")
 GPU_STALL_CYCLES = 300_000_000
 
 
-class TestUnifiedRadixCacheEagleHiCacheStorageKey(
-    UnifiedRadixCacheStorageFixtures, CustomTestCase
-):
+class TestMediaPrefixHiCacheRoundtrip(UnifiedRadixCacheStorageFixtures, CustomTestCase):
     cfg = CacheConfig(
         page_size=4,
         components=(ComponentType.FULL,),
-        is_eagle=True,
         kv_size=64,
         max_context_len=64,
     )
 
-    def test_l3_prefetch_uses_bigram_radix_key(self):
-        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
-            PrefetchSubmission,
+    def test_media_identity_survives_storage_and_buffer_load_back(self):
+        """Changing media invalidates its suffix even after a real L3 roundtrip."""
+        tokens = array("q", [7] * 32)
+        first = MediaCacheSpan(8, 9, b"a" * 32)
+        identity = MediaPrefixIdentity.from_spans([first])
+        appended = MediaPrefixIdentity.from_spans(
+            [first, MediaCacheSpan(24, 25, b"b" * 32)]
         )
-        from sglang.srt.mem_cache.utils import get_hash_str
-
-        cache, allocator, _ = build_fixture(self.cfg)
-        cache.enable_storage = True
-        cache.prefetch_threshold = 1
-        tokens = array("q", [1, 2, 3, 4, 5, 6, 7, 8, 9])
-
-        value = allocator.alloc(len(tokens) - 1)
-        self.assertIsNotNone(value)
-        cache.insert(InsertParams(key=RadixKey(tokens), value=value))
-        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(tokens)))
-        leaf = match.last_device_node
-        self.assertTrue(cache.tree_core.is_node_key_bigram(leaf))
-        self.assertEqual(cache.tree_core.get_node_token_ids(leaf), list(tokens))
-        self.assertEqual(len(cache.tree_core.get_hash_values(leaf)), 2)
-
-        class FakeHostPool:
-            def alloc(self, num_tokens):
-                return torch.arange(num_tokens, dtype=torch.int64)
-
-        class FakeCacheController:
-            def __init__(self):
-                self.mem_pool_host = FakeHostPool()
-                self.prefetch_tokens_occupied = 0
-                self.prefetch_args = None
-                self.write_policy = "write_through"
-
-            def prefetch_rate_limited(self):
-                return False
-
-            def get_prefetch_submission(self, rid):
-                return None
-
-            def submit_prefetch(
-                self,
-                handle,
-                prefetch_key,
-                last_hash,
-                prefix_keys,
-                matched_prefix_tokens,
-                pool_transfers,
-                assume_stored=False,
-                *,
-                storage_read_metadata=None,
-            ):
-                self.prefetch_args = (
-                    handle,
-                    prefetch_key,
-                    last_hash,
-                    prefix_keys,
-                    matched_prefix_tokens,
-                    pool_transfers,
+        changed = MediaPrefixIdentity.from_spans(
+            [MediaCacheSpan(8, 9, b"a" * 31 + b"b")]
+        )
+        key = RadixKey(tokens, media_identity=identity)
+        for backend in ("python", "rust"):
+            with self.subTest(backend=backend):
+                storage_dir = self._make_storage_dir()
+                producer, allocator, _ = build_fixture(
+                    self.cfg, tree_core_backend=backend, enable_media_prefix=True
                 )
-                return PrefetchSubmission(
-                    operation=mock.Mock(assume_stored=assume_stored)
+                self._init_buffer_hicache(producer, storage_dir)
+                value = allocator.alloc(len(key))
+                self.assertIsNotNone(value)
+                producer.insert(InsertParams(key=key, value=value))
+                leaf = producer.match_prefix(
+                    MatchPrefixParams(key=key)
+                ).last_device_node
+                indices = producer.path_device_indices(leaf)
+                self._fill_full_kv(allocator, indices, marker=7)
+                expected = self._snapshot_full_kv(allocator, indices)
+                self._buffer_backup_and_wait(producer, leaf)
+
+                consumer, consumer_allocator, _ = build_fixture(
+                    self.cfg, tree_core_backend=backend, enable_media_prefix=True
                 )
-
-        controller = FakeCacheController()
-        cache.cache_controller = controller
-        cache.prefetch_from_storage(
-            CacheRequestHandle("req", 0), cache.root_node_handle(), tokens
-        )
-
-        _, storage_key, _, _, _, _ = controller.prefetch_args
-        self.assertIsInstance(storage_key, RadixKey)
-        self.assertTrue(storage_key.is_bigram)
-        self.assertEqual(len(storage_key), len(tokens) - 1)
-
-        queried_hashes = []
-        running_hash = None
-        for start in range(0, len(storage_key), cache.page_size):
-            running_hash = get_hash_str(
-                storage_key[start : start + cache.page_size], running_hash
-            )
-            queried_hashes.append(running_hash)
-        self.assertEqual(queried_hashes, cache.tree_core.get_hash_values(leaf))
-
-        canonical_hashes = []
-        running_hash = None
-        for start in range(0, len(tokens) - 1, cache.page_size):
-            running_hash = get_hash_str(
-                tokens[start : start + cache.page_size], running_hash
-            )
-            canonical_hashes.append(running_hash)
-        self.assertNotEqual(canonical_hashes, cache.tree_core.get_hash_values(leaf))
-
-    def test_decode_restore_rematch_covers_bigram_prefix(self):
-        from sglang.srt.disaggregation.decode_hicache_mixin import (
-            DecodeHiCacheTransferMixin,
-            DecodePrefixMatch,
-            HiCacheRestoreResult,
-        )
-        from sglang.srt.mem_cache.common import match_kv_cache
-
-        cache, allocator, pool = build_fixture(self.cfg)
-        UnifiedRadixCacheKVEventsFixtures._init_hicache(self, cache)
-        stored = array("q", range(1, 18))
-        value = allocator.alloc(len(stored) - 1)
-        cache.insert(InsertParams(key=RadixKey(stored), value=value))
-        leaf = cache.match_prefix(MatchPrefixParams(key=RadixKey(stored)))
-        UnifiedRadixCacheKVEventsFixtures._backup_node(
-            self, cache, leaf.last_device_node
-        )
-        cache.evict(EvictParams(num_tokens=len(stored) - 1))
-
-        req = Req(
-            rid="decode-eagle-restore",
-            origin_input_text="",
-            origin_input_ids=stored + array("q", range(100, 104)),
-            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
-        )
-        acquire_rows(pool, pool.state, [req])
-        first = match_kv_cache(req, cache, req.origin_input_ids, cow_mamba=False)
-        self.assertEqual((first.device_prefix_len, first.host_hit_length), (0, 16))
-        req.lock = cache.lock(first.last_device_node)
-        decode_req = SimpleNamespace(
-            req=req,
-            prefix_match=DecodePrefixMatch(
-                prefix_indices=cache.prefix_device_indices(req),
-                l2_host_hit_length=first.host_hit_length,
-                l3_storage_hit_length=0,
-                last_device_node=first.last_device_node,
-            ),
-            hicache_restore_status=HiCacheRestoreResult.PENDING,
-            hicache_restore_lock=None,
-        )
-
-        queued = DecodeHiCacheTransferMixin._try_hicache_queue_load_back(
-            SimpleNamespace(tree_cache=cache), decode_req
-        )
-
-        self.assertTrue(queued)
-        self.assertEqual(
-            decode_req.hicache_restore_status, HiCacheRestoreResult.PENDING
-        )
-        self.assertEqual(len(decode_req.hicache_restored_kv_indices), 16)
-        cache.ready_to_load_host_cache()
-        for ack in list(cache.cache_controller.ack_load_queue):
-            ack.finish_event.synchronize()
-        cache.loading_check()
-        cache.unlock(decode_req.hicache_restore_lock)
-        cache.unlock(req.lock)
-        cache.sanity_check()
-
-    def test_buffer_anchor_rematch_preserves_bigram_boundary(self):
-        cache, allocator, _ = self._build_buffer_hicache_fixture(
-            self._make_storage_dir()
-        )
-        pipeline = cache.buffer_pipeline
-        extra_key = "adapter-a"
-        cache_salt = "tenant-a"
-        prefix_tokens = array("q", [1, 2, 3, 4, 5])
-        value = allocator.alloc(len(prefix_tokens) - 1)
-        self.assertIsNotNone(value)
-        key = RadixKey(prefix_tokens, extra_key=extra_key, cache_salt=cache_salt)
-        cache.insert(InsertParams(key=key, value=value))
-        match = cache.match_prefix(MatchPrefixParams(key=key))
-        self.assertEqual(match.device_prefix_len, len(prefix_tokens) - 1)
-        req_id = CacheRequestHandle("bigram-anchor", 0)
-        # What prefetch_from_storage registers for a bigram request anchored
-        # at the matched node: the suffix key starts at the boundary token.
-        cache.ongoing_prefetch[req_id] = _OngoingPrefetch(
-            anchor_node_id=match.last_device_node,
-            prefetch_key=RadixKey(
-                array("q", [prefix_tokens[-1], 6, 7, 8, 9]),
-                extra_key=extra_key,
-                is_bigram=True,
-                cache_salt=cache_salt,
-            ),
-            host_indices=None,
-            operation=None,
-            anchor_lock_params=None,
-            comp_xfers={},
-        )
-        pipeline.set_prefix_ctx(
-            req_id, list(prefix_tokens[:-1]), extra_key=extra_key, cache_salt=cache_salt
-        )
-        lock_ref = node_device_lock_ref(
-            cache, match.last_device_node, ComponentType.FULL
-        )
-        self.assertEqual(
-            pipeline.try_lock_anchor(req_id, remaining_full_tokens=1), ("locked", 4)
-        )
-        self.assertEqual(pipeline.anchor_locks[req_id].node_id, match.last_device_node)
-        self.assertEqual(
-            node_device_lock_ref(cache, match.last_device_node, ComponentType.FULL),
-            lock_ref + 1,
-        )
-        pipeline.release_anchor_lock(req_id)
-        pipeline.pop_prefix_ctx(req_id)
-        cache.ongoing_prefetch.pop(req_id)
-        self.assertEqual(
-            node_device_lock_ref(cache, match.last_device_node, ComponentType.FULL),
-            lock_ref,
-        )
-        cache.sanity_check()
-
-    def test_buffer_backup_snapshot_preserves_raw_bigram_key_and_namespace(self):
-        """The raw N+1 bigram tokens, the bigram flag and the (extra_key,
-        cache_salt) namespace all feed the storage hash, so a snapshot that
-        drops any of them backs the node up under a key no prefetch will find.
-        The snapshot also owns its copy of the key: the backup runs detached
-        from the tree, so a caller mutating it must not reach a later one."""
-        cache, allocator, _ = build_fixture(self.cfg)
-        cache.enable_storage = True
-        tokens = array("q", [1, 2, 3, 4, 5, 6, 7, 8, 9])
-        expected_tokens = tuple(tokens)
-        key = RadixKey(tokens, extra_key="adapter-a", cache_salt="tenant-a")
-        value = allocator.alloc(len(tokens) - 1)
-        self.assertIsNotNone(value)
-        cache.insert(InsertParams(key=key, value=value))
-        leaf_id = cache.match_prefix(MatchPrefixParams(key=key)).last_device_node
-
-        snapshot = cache.tree_core.snapshot_buffer_backup(
-            leaf_id, pass_prefix_keys=True
-        )
-        self.assertIsNotNone(snapshot)
-        self.assertEqual(snapshot.key.token_ids, tokens)
-        self.assertTrue(snapshot.key.is_bigram)
-        self.assertEqual(snapshot.key.extra_key, "adapter-a")
-        self.assertEqual(snapshot.key.cache_salt, "tenant-a")
-        self.assertEqual(snapshot.prefix_keys, [])
-
-        snapshot.key.token_ids[0] = -1
-        fresh_snapshot = cache.tree_core.snapshot_buffer_backup(
-            leaf_id, pass_prefix_keys=True
-        )
-        self.assertEqual(tuple(fresh_snapshot.key.token_ids), expected_tokens)
-
-    def test_sanity_check_reads_buffer_backup_node_id_from_snapshot(self):
-        """A buffer-mode backup entry keeps its node id inside the detached
-        snapshot; sanity_check must read it from there while the write is in
-        flight."""
-        cache, allocator, _ = self._build_buffer_hicache_fixture(
-            self._make_storage_dir()
-        )
-        tokens = array("q", [1, 2, 3, 4, 5, 6, 7, 8, 9])
-        value = allocator.alloc(len(tokens) - 1)
-        self.assertIsNotNone(value)
-        cache.insert(InsertParams(key=RadixKey(tokens), value=value))
-        leaf = cache.match_prefix(
-            MatchPrefixParams(key=RadixKey(tokens))
-        ).last_device_node
-        write_backup(cache, leaf)
-        cache.buffer_pipeline.flush_pending_writes()
-        self.assertTrue(cache.buffer_pipeline.ongoing_write_through)
-        cache.sanity_check()
-        self._drain_buffer_writes(cache)
-        cache.sanity_check()
+                self._init_buffer_hicache(consumer, storage_dir)
+                root = consumer.root_node_handle()
+                # unchanged token IDs deliberately collide; only full media
+                # history distinguishes these stored prefixes
+                for media, expected_hit in (
+                    (identity, 32),
+                    (appended, 24),
+                    (changed, 8),
+                ):
+                    self.assertEqual(
+                        consumer.query_storage_hit_length(
+                            root, tokens, media_identity=media
+                        ),
+                        expected_hit,
+                    )
+                request = CacheRequestHandle(f"media-storage-{backend}", 0)
+                consumer.prefetch_from_storage(
+                    request, root, tokens, media_identity=identity
+                )
+                self._run_prefetch_to_completion(consumer, request)
+                for media, expected_hit in (
+                    (identity, 32),
+                    (appended, 24),
+                    (changed, 8),
+                ):
+                    match = consumer.match_prefix(
+                        MatchPrefixParams(key=RadixKey(tokens, media_identity=media))
+                    )
+                    self.assertEqual(match.device_prefix_len, expected_hit)
+                match = consumer.match_prefix(MatchPrefixParams(key=key))
+                actual = self._snapshot_full_kv(
+                    consumer_allocator,
+                    consumer.path_device_indices(match.last_device_node),
+                )
+                for loaded, original in zip(actual, expected, strict=True):
+                    self.assertTrue(torch.equal(loaded, original))
+                self.assertEqual(consumer.cache_controller.prefetch_tokens_occupied, 0)
 
 
 class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
@@ -1804,7 +1613,11 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         "one FULL page_size=4 fixture covers namespace routing",
     )
     def test_buffer_only_cache_salt_uses_the_request_namespace(self):
+        for entrypoint in ("prefill", "decode"):
+            with self.subTest(entrypoint=entrypoint):
+                self._check_buffer_prefetch_namespace(entrypoint)
 
+    def _check_buffer_prefetch_namespace(self, entrypoint):
         storage_dir = self._make_storage_dir()
 
         extra_key = "adapter-a"
@@ -1815,7 +1628,11 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         )
 
         # A root anchor has no namespace; probe and prefetch must use the request's.
-        cons, _, _ = self._build_buffer_hicache_fixture(storage_dir)
+        cons, _, cons_rtp = build_fixture(
+            self.cfg, enable_kv_cache_events=True, dynamo_kv_event_format=True
+        )
+        self._init_buffer_hicache(cons, storage_dir)
+        cons.take_events()
         self.assertEqual(
             cons.query_storage_hit_length(
                 cons.root_node_handle(),
@@ -1825,16 +1642,30 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             ),
             len(seq),
         )
-        root_req = CacheRequestHandle("salted-root-prefetch", 0)
-        cons.prefetch_from_storage(
-            root_req,
-            cons.root_node_handle(),
-            array("q", seq),
-            None,
-            None,
-            extra_key=extra_key,
-            cache_salt=cache_salt,
-        )
+        req = self._make_req(cons_rtp)
+        req.origin_input_ids = array("q", seq + [100001])
+        req.extra_key = extra_key
+        req.cache_salt = cache_salt
+        req._user_cache_salt = "client-a"
+        root_req = req.cache_request_handle
+        if entrypoint == "prefill":
+            scheduler = SimpleNamespace(
+                enable_unified_cache_external_linker=False,
+                enable_hicache_storage=True,
+                tree_cache=cons,
+            )
+            Scheduler._prefetch_kvcache(scheduler, req, storage_hit_end=len(seq))
+        else:
+            match = DecodePrefixMatch(
+                prefix_indices=torch.empty(0, dtype=torch.int64),
+                l2_host_hit_length=0,
+                l3_storage_hit_length=len(seq),
+                last_device_node=cons.root_node_handle(),
+                last_host_node=cons.root_node_handle(),
+            )
+            DecodeHiCachePreallocMixin._start_hicache_prefetch(
+                SimpleNamespace(tree_cache=cons), req, match
+            )
         self._pump_hicache_until(
             cons,
             lambda: (
@@ -1845,6 +1676,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         )
         held = cons.buffer_pipeline.staged_prefetches[root_req]
         self.assertEqual((held.extra_key, held.cache_salt), (extra_key, cache_salt))
+        self.assertEqual(held.request_cache_salt, "client-a")
         self.assertNotIn(root_req, cons.buffer_pipeline.anchor_locks)
         loaded = self._consume_staged_prefetch(
             cons,
@@ -1857,6 +1689,9 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         self.assertEqual(
             cons.match_prefix(MatchPrefixParams(key=key)).device_prefix_len, len(seq)
         )
+        stored = [e for e in cons.take_events() if isinstance(e, BlockStored)]
+        self.assertTrue(stored)
+        self.assertTrue(all(e.request_cache_salt == "client-a" for e in stored))
         for miss in (
             RadixKey(array("q", seq)),
             RadixKey(array("q", seq), extra_key=extra_key, cache_salt="tenant-b"),
@@ -2086,10 +1921,11 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             rid=req_id.rid,
             cache_request_handle=req_id,
             prefix_len=cons.tree_core.empty_match_result.device_prefix_len,
+            bidir_prefix_len=-1,
             kv=ReqKvInfo(cache_protected_len=0),
         )
         self.assertTrue(cons.buffer_pipeline.prepare_staged_prefetch(req))
-        surfaced_swa_hit = _window_hit(req)
+        surfaced_swa_hit = window_hit(req)
         reserved = (
             max(extend_need - window, 0)
             + min(extend_need + max_new, window)
@@ -2246,7 +2082,9 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         """The admission lock must cover every window row a staged repair keeps,
         even when the FULL match ends inside a longer node: the reclaim the
         admission runs before the load may not strip those rows."""
-        from sglang.srt.managers.schedule_policy import PrefillAdder
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            PrefillAdder,
+        )
         from sglang.srt.mem_cache.base_prefix_cache import InitLoadBackParams
 
         page_size = self.cfg.page_size
@@ -2606,7 +2444,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         self.assertEqual(
             (
                 req.host_hit_length,
-                _window_hit(req),
+                window_hit(req),
             ),
             (0, 0),
         )
@@ -3040,6 +2878,7 @@ class TestPrefetchCommitOrdering(CustomTestCase):
                 cache.host_memory_mode = "cache"
                 cache.page_size = 4
                 cache.prefetch_threshold = 4
+                cache._prefetch_rotation_base.return_value = None
                 cc = cache.cache_controller
                 cc.page_size = cache.page_size
                 cc.mem_pool_host.anchor_entry.host_pool = object()
@@ -3500,6 +3339,25 @@ class TestUnifiedRadixCacheStorageAttachBackfill(
             all(h for h in self._hashes_by_token_ids(cache).values()),
             "every node must carry a hash chain once storage is enabled",
         )
+
+    def test_prefetch_threshold_applies_page_floor_only_to_sharded_storage(self):
+        for sharded, threshold in ((False, 0), (True, 4)):
+            cache = SimpleNamespace(
+                enable_storage=True,
+                page_size=4,
+                _uses_sharded_storage=mock.Mock(return_value=sharded),
+            )
+            StorageAttachment(cache).apply_runtime_config(
+                storage_backend="file",
+                prefetch_threshold=0,
+                prefetch_timeout_base=1.0,
+                prefetch_timeout_per_ki_token=0.25,
+                hicache_storage_pass_prefix_keys=False,
+                enable_storage=True,
+                enable_storage_metrics=False,
+                extra_metric_labels=None,
+            )
+            self.assertEqual(cache.prefetch_threshold, threshold)
 
 
 class TestAnchorLockOutcomePolicy(AnchorLockOutcomePolicyFixtures, CustomTestCase):
