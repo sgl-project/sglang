@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import struct
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
@@ -270,6 +271,10 @@ class OpenAIServingEmbedding(OpenAIServingBase):
         embedding: List[float], encoding_format: str
     ) -> Union[List[float], str]:
         if encoding_format == "float":
+            # JSON would silently replace NaN and infinity with null. Base64
+            # can represent them directly as IEEE 754 float32 values.
+            if not all(map(math.isfinite, embedding)):
+                raise FloatingPointError("Embedding contains non-finite values")
             return embedding
 
         # OpenAI-compatible base64 embeddings contain contiguous little-endian

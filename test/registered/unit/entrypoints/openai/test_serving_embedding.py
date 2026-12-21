@@ -2,10 +2,12 @@
 Unit tests for the OpenAIServingEmbedding class from serving_embedding.py.
 """
 
+import asyncio
 import base64
 import importlib
 import importlib.abc
 import importlib.machinery
+import math
 import struct
 import sys
 import types
@@ -338,6 +340,30 @@ class ServingEmbeddingTestCase(unittest.TestCase):
             struct.unpack("<2f", base64.b64decode(encoded_embedding)), (0.25, -1.5)
         )
         self.assertEqual(response.usage.prompt_tokens, 2)
+
+    def test_nonfinite_embedding_fails_json_but_round_trips_in_base64(self):
+        self.tokenizer_manager.request_logger = Mock(log_requests=False)
+
+        async def generate(request, raw_request):
+            yield [{"embedding": [0.25]}, {"embedding": [value]}]
+
+        self.tokenizer_manager.generate_request = generate
+        for value in (math.nan, math.inf, -math.inf):
+            with self.subTest(value=value):
+                response = asyncio.run(
+                    self.serving_embedding.handle_request(self.list_req, self.request)
+                )
+                self.assertEqual(response.status_code, 500)
+                self.assertIn(b"non-finite", response.body)
+
+                request = self.list_req.model_copy(update={"encoding_format": "base64"})
+                encoded = asyncio.run(
+                    self.serving_embedding.handle_request(request, self.request)
+                )
+                self.assertEqual(
+                    base64.b64decode(encoded.data[1].embedding),
+                    struct.pack("<f", value),
+                )
 
     def test_rejects_unknown_embedding_encoding_format(self):
         invalid_request = EmbeddingRequest(
