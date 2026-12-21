@@ -33,11 +33,10 @@ logger = logging.getLogger(__name__)
 
 
 def torch_reference_conflicts_with_decode_graph(device: torch.device) -> bool:
-    """Whether ``device`` would capture a decode graph over host-syncing canary launches.
+    """Whether ``device`` would capture a decode graph over the canary torch reference.
 
-    install_canary runs before capture, and the torch references and the XPU tensor
-    fallback both do host work and D2H, so their launches never land in the graph and
-    every replayed decode verifies clean.
+    install_canary runs before capture, and the reference does host work and D2H, so its
+    launches never land in the graph and every replayed decode verifies clean.
     """
     # An unpublished cuda_graph_config reads as "not disabled" here, so this refuses rather
     # than waves through: a startup error beats a canary that reports clean forever.
@@ -67,7 +66,7 @@ def install_canary(
     device = torch.device(model_runner.device)
     if torch_reference_conflicts_with_decode_graph(device):
         raise ValueError(
-            f"kv-canary: {device.type} has no canary CUDA kernels and its fallback canary ops "
+            f"kv-canary: {device.type} has no canary CUDA kernels and its torch reference "
             "cannot be graph-captured; pass --disable-decode-cuda-graph --disable-prefill-cuda-graph (or "
             "--cuda-graph-backend-decode=disabled) when canary is enabled"
         )

@@ -52,8 +52,13 @@ def launch_plan_entries_kernel(
             "kv-canary: launch_plan_entries_kernel requires "
             "req_to_verify_expected_tokens_valid_lens when req_to_verify_expected_tokens is set"
         )
-    module = _jit_plan_entries_module(has_swa_lut, has_verify_expected_token_pool)
-    module.plan_entries(
+    if out_verify_slot_indices.device.type == "xpu":
+        from sgl_kernel import kv_canary_plan_entries as launch
+    else:
+        launch = _jit_plan_entries_module(
+            has_swa_lut, has_verify_expected_token_pool
+        ).plan_entries
+    launch(
         req_pool_indices,
         prefix_lens,
         req_to_token,

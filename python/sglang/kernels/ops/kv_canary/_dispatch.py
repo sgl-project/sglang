@@ -4,20 +4,9 @@ import torch
 
 
 def use_torch_reference(device: torch.device) -> bool:
-    """Whether ``device`` lacks the graph-capturable CUDA-JIT canary kernels.
+    """Whether a canary launcher must fall back to its byte-equal torch reference.
 
-    The write / verify / plan-entries kernels are CUDA-JIT only; HIP keeps them
-    since torch reports it as ``"cuda"``. Every other device falls back to host-syncing
-    code (the torch references, or the XPU tensor fallback), so this also gates the
-    decode-graph refusal in ``srt/kv_canary/api.py``.
+    The canary kernels are CUDA-JIT on CUDA (HIP keeps them since torch reports it
+    as ``"cuda"``) and AOT ops in sgl-kernel-xpu on XPU. CPU / anything else falls back.
     """
-    return device.type != "cuda"
-
-
-def use_tensor_fallback(device: torch.device) -> bool:
-    """Whether ``device`` runs the on-device tensor fallback instead of the torch references.
-
-    Implies ``use_torch_reference(device)``: the fallback host-syncs on every launch, so it
-    is no more graph-capturable than the references are.
-    """
-    return device.type == "xpu"
+    return device.type not in ("cuda", "xpu")

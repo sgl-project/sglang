@@ -7,10 +7,7 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.ops.kv_canary import consts
-from sglang.kernels.ops.kv_canary._dispatch import (
-    use_tensor_fallback,
-    use_torch_reference,
-)
+from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 from sglang.kernels.ops.kv_canary.verify import (
     VerifyOrWriteContext,
     _assert_contiguous,
@@ -207,16 +204,11 @@ def launch_canary_write_kernel(
         )
 
     if use_torch_reference(canary_buf.device):
-        if use_tensor_fallback(canary_buf.device):
-            from sglang.kernels.ops.kv_canary._tensor_fallback import (
-                launch_canary_write_kernel_tensor_fallback as launch,
-            )
-        else:
-            from sglang.kernels.ops.kv_canary.write_ref import (
-                launch_canary_write_kernel_torch_reference as launch,
-            )
+        from sglang.kernels.ops.kv_canary.write_ref import (
+            launch_canary_write_kernel_torch_reference,
+        )
 
-        launch(
+        launch_canary_write_kernel_torch_reference(
             context=context,
             plan=plan,
             input_ids=input_ids,
@@ -259,8 +251,11 @@ def launch_canary_write_kernel(
         real_kv_sources=real_kv_sources, device=canary_buf.device
     )
 
-    module = _jit_canary_write_module()
-    module.canary_write_step_cuda(
+    if canary_buf.device.type == "xpu":
+        from sgl_kernel import kv_canary_write as launch
+    else:
+        launch = _jit_canary_write_module().canary_write_step_cuda
+    launch(
         canary_buf,
         plan.write_offsets,
         plan.write_seed_slot_indices,

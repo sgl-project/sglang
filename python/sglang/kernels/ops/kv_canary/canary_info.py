@@ -68,7 +68,11 @@ def launch_canary_info_kernel(
         )
         return
 
-    _jit_canary_info_module().canary_info_cuda(
+    if canary_buf.device.type == "xpu":
+        from sgl_kernel import kv_canary_info as launch
+    else:
+        launch = _jit_canary_info_module().canary_info_cuda
+    launch(
         canary_buf,
         out_cache_loc,
         next_token_ids,
