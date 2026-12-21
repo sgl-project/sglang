@@ -5,17 +5,18 @@ all-reduce of a size runs there, and the push workspace it may lease."""
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 import torch
 
-from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
-    CustomAllReduceV2,
-    choose_algo,
-)
 from sglang.srt.distributed.device_communicators.symm_workspace import WorkspaceLease
 from sglang.srt.runtime_context import get_parallel
+
+if TYPE_CHECKING:
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
 
 
 class LamportTwoShotView(msgspec.Struct, frozen=True, kw_only=True):
@@ -40,6 +41,12 @@ class LamportTwoShotView(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def _custom_all_reduce(group: Any) -> Optional[CustomAllReduceV2]:
+    # Imported here: custom_all_reduce_v2 imports tvm_ffi, which XPU lacks, and
+    # binding.py imports this module on every platform.
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
     comm = (get_parallel().tp_group if group is None else group).ca_comm
     if not isinstance(comm, CustomAllReduceV2) or comm.disabled:
         return None
@@ -66,6 +73,10 @@ def lamport_two_shot_view(*, group: Any = None) -> Optional[LamportTwoShotView]:
 def uses_lamport_two_shot(nbytes: int, *, group: Any = None) -> bool:
     """Whether group's (default: TP) all-reduce of a bf16 tensor of nbytes runs
     lamport_two_shot now (eager, or inside its graph capture)."""
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        choose_algo,
+    )
+
     comm = _custom_all_reduce(group)
     if (
         comm is None
