@@ -557,7 +557,9 @@ pub struct AffinityArgs {
     #[arg(long, value_enum)]
     pub affinity_balanced_by: Option<BalancedBy>,
 
-    /// Reorg balanced affinity: switch only above this load ratio (>= 1, default 2).
+    /// Reorg balanced affinity: switch only above this load ratio (>= 1, default 4).
+    /// The alternative's load includes the whole prompt, so the bar scales with
+    /// prompt length; long-prompt or agentic traffic wants a higher value.
     #[arg(long)]
     pub affinity_load_factor: Option<f64>,
 

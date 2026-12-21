@@ -212,9 +212,16 @@ when there is no preferred engine or it fails admission. With
 `--affinity-mode prefer` (default) the preferred engine wins whenever it is
 admitted. With `--affinity-mode balanced` the router also samples an
 alternative and switches only when the preferred engine's load exceeds both
-`alternative * --affinity-load-factor` (default 2) and
+`alternative * --affinity-load-factor` (default 4) and
 `alternative + --affinity-load-gap`, measured by `--affinity-balanced-by`
 (`prefill-tokens` by default, or `running-requests`).
+
+Under `prefill-tokens` both sides include this request's own uncached tokens,
+which on the alternative is the whole prompt, so the bar is roughly
+`--affinity-load-factor * (alternative_waiting + prompt_tokens)` and scales with
+prompt length, as does the cost of a wrong move: one full re-prefill.
+Long-prompt, high-reuse traffic wants a higher factor than the default; see the
+tuning section of the [DP/DPA router guide](https://docs.sglang.ai/docs/advanced_features/dp_dpa_router_guide#tuning-balanced-affinity).
 
 Admission flags set per-engine caps; an engine at a cap is skipped:
 
