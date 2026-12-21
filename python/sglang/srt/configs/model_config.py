@@ -2628,6 +2628,25 @@ class ModelConfig:
             "Step 2: Deploy the exported model."
         )
 
+    def _is_online_mxfp4_moe_draft(
+        self, checkpoint_quant_method: str, quant_cfg: Optional[dict]
+    ) -> bool:
+        """An explicit mxfp4 draft over a quark checkpoint whose MTP layer ships
+        BF16 experts (GLM-5.2 MXFP4): Mxfp4Config quantizes the draft's FusedMoE
+        experts online and keeps every linear layer BF16 on HIP. A checkpoint that
+        already quantizes them (GLM-5.3 MXFP4) keeps its quark draft."""
+        return (
+            self.is_draft_model
+            and self.is_draft_quantization_explicit
+            and is_hip()
+            and self.quantization == "mxfp4"
+            and checkpoint_quant_method == "quark"
+            and any(
+                ".mlp.experts." in name
+                for name in (quant_cfg or {}).get("exclude") or ()
+            )
+        )
+
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:
         # Deferred: the registry imports every quantization method's kernels.
@@ -2763,9 +2782,14 @@ class ModelConfig:
                     )
                 elif self.is_draft_model and not (
                     self.is_draft_quantization_explicit
-                    and self.quantization in REQUANTIZATION_METHODS
                     and is_hip()
-                    and is_qwen3_5_mtp_draft(self.hf_config)
+                    and (
+                        (
+                            self.quantization in REQUANTIZATION_METHODS
+                            and is_qwen3_5_mtp_draft(self.hf_config)
+                        )
+                        or self._is_online_mxfp4_moe_draft(quant_method, quant_cfg)
+                    )
                 ):
                     # Allow auto-detection of quantization from checkpoint for draft model
                     # only if the CLI quantization is not compatible. An explicit
@@ -2777,6 +2801,12 @@ class ModelConfig:
                         f"Using draft model's detected quantization: {quant_method}"
                     )
                     self.quantization = quant_method
+                elif self._is_online_mxfp4_moe_draft(quant_method, quant_cfg):
+                    logger.info(
+                        "Draft model: quantizing its BF16 MoE experts to MXFP4 online "
+                        f"(--speculative-draft-model-quantization mxfp4 over a "
+                        f"{quant_method} checkpoint); dense layers stay BF16."
+                    )
                 elif self.quantization in REQUANTIZATION_METHODS:
                     logger.info_once(
                         f"Requantizing from quant_method='{quant_method}' to the requested online quantization='{self.quantization}'. Beware that requantization may incur a loss in accuracy, the requantized model should be re-validated/re-evaluated. More details at https://docs.sglang.io/advanced_features/quantization.html#online-quantization."
