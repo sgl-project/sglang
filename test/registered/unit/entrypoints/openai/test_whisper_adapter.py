@@ -181,6 +181,39 @@ class TestWhisperChunkedVerboseResponse(CustomTestCase):
 
     TS = WhisperAdapter.TIMESTAMP_BASE_TOKEN_ID  # <|0.00|>
 
+    def test_verbose_text_preserves_decoded_segment_boundaries(self):
+        from unittest.mock import Mock
+
+        from sglang.srt.entrypoints.openai.protocol import TranscriptionUsage
+
+        for first, second, expected in (
+            ("你好", "世界", "你好世界"),
+            (" Hello", ", world!", "Hello, world!"),
+            (" Hello", " world", "Hello world"),
+        ):
+            for closed in (True, False):
+                with self.subTest(expected=expected, closed=closed):
+                    tokenizer = Mock(eos_token_id=50257)
+                    tokenizer.decode.side_effect = [first, second]
+                    ids = [100, self.TS + 50, 101]
+                    if closed:
+                        ids.append(self.TS + 100)
+                    response = WhisperAdapter().build_verbose_response(
+                        TranscriptionRequest(audio_duration_s=2.0),
+                        expected,
+                        {"output_ids": ids},
+                        tokenizer,
+                        TranscriptionUsage(seconds=2),
+                    )
+                    self.assertEqual(response.text, expected)
+                    self.assertEqual(
+                        [(s.text, s.start, s.end) for s in response.segments],
+                        [
+                            (first.strip(), 0.0, 1.0),
+                            (second.strip(), 1.0, 2.0 if closed else 1.0),
+                        ],
+                    )
+
     def test_segments_offset_by_chunk_start(self):
         request = TranscriptionRequest(
             model="whisper", language="en", audio_duration_s=57.06

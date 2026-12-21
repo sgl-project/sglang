@@ -330,6 +330,8 @@ class WhisperAdapter(TranscriptionAdapter):
         ts_step = WhisperAdapter.TIMESTAMP_BASE_OFFSET
 
         segments: list[TranscriptionSegment] = []
+        # Keep the whitespace the tokenizer decoded at each timestamp boundary.
+        # Trimming individual segment labels must not change the full transcript.
         full_text_parts: list[str] = []
         current_text_tokens: list[int] = []
         # First segment starts at the chunk start (prompt anchors <|0.00|>)
@@ -341,9 +343,11 @@ class WhisperAdapter(TranscriptionAdapter):
                 timestamp = (token_id - ts_base) * ts_step + time_offset_s
 
                 if current_text_tokens:
-                    seg_text = tokenizer.decode(
+                    decoded = tokenizer.decode(
                         current_text_tokens, skip_special_tokens=True
-                    ).strip()
+                    )
+                    full_text_parts.append(decoded)
+                    seg_text = decoded.strip()
                     if seg_text:
                         segments.append(
                             TranscriptionSegment(
@@ -353,7 +357,6 @@ class WhisperAdapter(TranscriptionAdapter):
                                 text=seg_text,
                             )
                         )
-                        full_text_parts.append(seg_text)
                         seg_id += 1
                     current_text_tokens = []
 
@@ -365,9 +368,9 @@ class WhisperAdapter(TranscriptionAdapter):
                 current_text_tokens.append(token_id)
 
         if current_text_tokens:
-            seg_text = tokenizer.decode(
-                current_text_tokens, skip_special_tokens=True
-            ).strip()
+            decoded = tokenizer.decode(current_text_tokens, skip_special_tokens=True)
+            full_text_parts.append(decoded)
+            seg_text = decoded.strip()
             if seg_text:
                 segments.append(
                     TranscriptionSegment(
@@ -377,6 +380,5 @@ class WhisperAdapter(TranscriptionAdapter):
                         text=seg_text,
                     )
                 )
-                full_text_parts.append(seg_text)
 
-        return " ".join(full_text_parts), segments
+        return "".join(full_text_parts).strip(), segments
