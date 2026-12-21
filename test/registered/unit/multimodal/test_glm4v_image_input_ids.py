@@ -4,7 +4,6 @@
 import asyncio
 from types import SimpleNamespace
 
-import pytest
 import torch
 from PIL import Image
 from transformers.image_processing_utils import BaseImageProcessor
@@ -13,6 +12,9 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class _StubTokenizer:
@@ -22,11 +24,15 @@ class _StubTokenizer:
 
     def decode(self, *args, **kwargs):
         self.decode_calls += 1
-        raise AssertionError("tokenizer.decode must not be called on pre-tokenized image path")
+        raise AssertionError(
+            "tokenizer.decode must not be called on pre-tokenized image path"
+        )
 
     def __call__(self, *args, **kwargs):
         self.encode_calls += 1
-        raise AssertionError("tokenizer.__call__ must not be called on pre-tokenized image path")
+        raise AssertionError(
+            "tokenizer.__call__ must not be called on pre-tokenized image path"
+        )
 
 
 class _StubImageProcessor(BaseImageProcessor):
@@ -50,16 +56,25 @@ class _StubImageProcessor(BaseImageProcessor):
 class _StubHFProcessor:
     def __init__(self, *, fail_first_on_gpu: bool = False):
         self.tokenizer = _StubTokenizer()
-        self.image_processor = _StubImageProcessor(fail_first_on_gpu=fail_first_on_gpu)
+        self.image_processor = _StubImageProcessor(
+            fail_first_on_gpu=fail_first_on_gpu
+        )
         self.call_count = 0
 
     def __call__(self, *args, **kwargs):
         self.call_count += 1
-        raise AssertionError("HF processor.__call__ must not be called on pre-tokenized image path")
+        raise AssertionError(
+            "HF processor.__call__ must not be called on pre-tokenized image path"
+        )
 
 
-def _make_processor(monkeypatch, tmp_path, *, fail_first_on_gpu: bool = False) -> Glm4vImageProcessor:
-    (tmp_path / "config.json").write_text('{"model_type": "glm4v"}')
+def _make_processor(
+    monkeypatch,
+    *,
+    fail_first_on_gpu: bool = False,
+    use_mrope: bool = True,
+) -> Glm4vImageProcessor:
+    rope_parameters = {"mrope_section": [8, 12, 12]} if use_mrope else None
     hf_config = SimpleNamespace(
         model_type="glm4v",
         architectures=["Glm4vForConditionalGeneration"],
@@ -69,6 +84,7 @@ def _make_processor(monkeypatch, tmp_path, *, fail_first_on_gpu: bool = False) -
         image_end_token_id=151340,
         video_start_token_id=151341,
         video_end_token_id=151342,
+        rope_parameters=rope_parameters,
         vision_config=SimpleNamespace(spatial_merge_size=2, patch_size=14),
         to_dict=lambda: {"model_type": "glm4v"},
     )
@@ -94,13 +110,12 @@ def _make_processor(monkeypatch, tmp_path, *, fail_first_on_gpu: bool = False) -
     return proc
 
 
-def test_glm4v_image_input_ids_skips_decode_and_retokenize(monkeypatch, tmp_path):
-    proc = _make_processor(monkeypatch, tmp_path)
+def test_glm4v_image_input_ids_skips_decode_and_retokenize(monkeypatch):
+    proc = _make_processor(monkeypatch, use_mrope=True)
     assert proc.input_ids_modalities == frozenset({Modality.IMAGE})
 
     img = Image.new("RGB", (64, 64), color=(10, 20, 30))
     req = SimpleNamespace(video_data=None)
-    # 1 image placeholder (151343) surrounded by start/end + text tokens.
     prompt_ids = [10, 151339, 151343, 151340, 20]
 
     out = asyncio.run(proc.process_mm_data_async([img], prompt_ids, req))
@@ -108,14 +123,28 @@ def test_glm4v_image_input_ids_skips_decode_and_retokenize(monkeypatch, tmp_path
     assert proc._processor.call_count == 0
     assert proc._processor.tokenizer.decode_calls == 0
     assert proc._processor.tokenizer.encode_calls == 0
-    # grid [1, 4, 4] with merge_size=2 -> 4 image tokens.
     assert out.input_ids == [10, 151339, 151343, 151343, 151343, 151343, 151340, 20]
     assert len(out.mm_items) == 1
     assert out.mm_items[0].offsets == [(2, 5)]
+    assert out.mrope_positions is not None
+    assert out.mrope_position_delta is not None
 
 
-def test_glm4v_image_input_ids_gpu_oom_retries_on_cpu(monkeypatch, tmp_path):
-    proc = _make_processor(monkeypatch, tmp_path, fail_first_on_gpu=True)
+def test_glm4v_image_input_ids_respects_non_mrope_config(monkeypatch):
+    proc = _make_processor(monkeypatch, use_mrope=False)
+
+    img = Image.new("RGB", (64, 64), color=(10, 20, 30))
+    req = SimpleNamespace(video_data=None)
+    prompt_ids = [10, 151339, 151343, 151340, 20]
+
+    out = asyncio.run(proc.process_mm_data_async([img], prompt_ids, req))
+
+    assert out.mrope_positions is None
+    assert out.mrope_position_delta is None
+
+
+def test_glm4v_image_input_ids_gpu_oom_retries_on_cpu(monkeypatch):
+    proc = _make_processor(monkeypatch, fail_first_on_gpu=True)
     proc.mm_processor_executor = None
     monkeypatch.setattr(proc, "_fast_image_processor_device", lambda _p: "cuda:0")
 

@@ -718,15 +718,21 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         mm_items = get_new_expanded_mm_items(mm_items)
         mm_items = self._finalize_mm_items(mm_items, images=images)
 
-        attention_mask = torch.ones_like(input_ids).unsqueeze(0)
-        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
-            input_ids=input_ids.unsqueeze(0),
-            hf_config=self.hf_config,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=None,
-            attention_mask=attention_mask,
-        )
-        mrope_positions = mrope_positions.squeeze(1)
+        if _glm4v_uses_mrope(self.hf_config):
+            attention_mask = torch.ones_like(input_ids).unsqueeze(0)
+            mrope_positions, mrope_position_delta = (
+                MRotaryEmbedding.get_rope_index_glm4v(
+                    input_ids=input_ids.unsqueeze(0),
+                    hf_config=self.hf_config,
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=None,
+                    attention_mask=attention_mask,
+                )
+            )
+            mrope_positions = mrope_positions.squeeze(1)
+        else:
+            mrope_positions = None
+            mrope_position_delta = None
 
         return MultimodalProcessorOutput(
             input_ids=input_ids.tolist(),
