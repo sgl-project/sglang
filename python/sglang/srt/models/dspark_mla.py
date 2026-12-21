@@ -564,7 +564,10 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
         # Direct tensor updates write param.data without going through load_weights.
         self._refresh_derived_weights()
 
-    prune_to_ctx_kv_injection = DSparkDraftModel.prune_to_ctx_kv_injection
+    def prune_to_ctx_kv_injection(self) -> None:
+        for layer in self.layers:
+            layer.self_attn._q_kv_a_fp8 = None
+        DSparkDraftModel.prune_to_ctx_kv_injection(self)
 
     def write_target_hidden_kv(
         self,

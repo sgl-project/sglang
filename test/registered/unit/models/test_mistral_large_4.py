@@ -479,7 +479,13 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
         model = _ml4_dspark_draft()
         model.fc = linear_mod.ReplicatedLinear(16, 8, bias=False)
         model._stacked_kv_a_weight = torch.randn(8, 16)
+        attn = model.layers[0].self_attn
+        attn._q_kv_a_fp8 = object()
+        stacked = object()
+        model._stacked_kv_a_fp8 = stacked
         model.prune_to_ctx_kv_injection()
+        self.assertIsNone(attn._q_kv_a_fp8)
+        self.assertIs(model._stacked_kv_a_fp8, stacked)
 
         new_w = torch.randn(8, 16)
         with (
