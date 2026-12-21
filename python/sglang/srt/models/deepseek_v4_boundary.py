@@ -36,7 +36,7 @@ from sglang.srt.models.deepseek_common.moe_transport import (
     MoeRowTransport,
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
 _is_gfx95_supported = is_gfx95_supported()
@@ -225,7 +225,15 @@ class HcReadCall(HcRead):
             if (
                 self.attention
                 and stream is not None
-                and layer.self_attn.use_mega_attention
+                and (
+                    layer.self_attn.use_mega_attention
+                    or (
+                        streams.shape[0] in (5, 6)
+                        and get_platform().is_sm90
+                        and layer.self_attn.is_dsv41
+                        and self.batch.forward_mode.is_target_verify()
+                    )
+                )
             ):
                 mhc.defer_attn_stats_fork(stream)
             else:
