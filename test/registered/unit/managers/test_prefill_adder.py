@@ -821,6 +821,17 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.preempt_list, [running[0]])
         self.assertEqual(adder.memory_budget.total_offset, before)
 
+    def test_prefill_request_limit_ends_pass_on_last_admission(self):
+        self.mock_token_allocator.available_size.return_value = 1000
+        adder = self.create_adder(self.create_running_batch(), prefill_max_requests=2)
+        first = self._create_delayer_req(16, rid="first")
+        second = self._create_delayer_req(16, rid="second")
+
+        self.assertEqual(adder.add_one_req(first, False, None), AddReqResult.CONTINUE)
+        self.assertEqual(adder.add_one_req(second, False, None), AddReqResult.OTHER)
+        self.assertEqual(adder.can_run_list, [first, second])
+        self.assertGreater(adder.rem_input_tokens, 0)
+
     def test_mixed_chunk_prefill_budgets(self):
         """Mixed decode rows share the chunk with the prefill: the verdict says
         CONTINUE while chunk budget remains and OTHER once it is spent."""
