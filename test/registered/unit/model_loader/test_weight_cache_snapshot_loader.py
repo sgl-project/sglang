@@ -54,6 +54,16 @@ _CPU = DeviceConfig("cpu")
 _GROUP = SimpleNamespace(rank_in_group=0, world_size=2)
 
 
+def _mock_snapshot_install():
+    return mock.patch.object(
+        load_diff,
+        "install",
+        side_effect=lambda *, skeleton, manifest, storages, spec, dry_run=False: (
+            skeleton
+        ),
+    )
+
+
 def _model_config(**overrides):
     return SimpleNamespace(
         hf_config=PretrainedConfig(),
@@ -429,13 +439,7 @@ class TestSnapshotLoader(CustomTestCase):
             mock.patch.object(
                 snapshot_loader, "build_load_spec", wraps=build_load_spec
             ) as build,
-            mock.patch.object(
-                load_diff,
-                "install",
-                side_effect=lambda *, skeleton, manifest, storages, spec, dry_run=False: (
-                    skeleton
-                ),
-            ),
+            _mock_snapshot_install(),
             mock.patch.object(validator, "validate"),
         ):
             _, manifest = self._publish(owner, transport, model_config)
@@ -459,13 +463,7 @@ class TestSnapshotLoader(CustomTestCase):
         with (
             _topology(),
             mock.patch.object(snapshot_loader, "sync_ranks", _sync_failing_at()),
-            mock.patch.object(
-                load_diff,
-                "install",
-                side_effect=lambda *, skeleton, manifest, storages, spec, dry_run=False: (
-                    skeleton
-                ),
-            ),
+            _mock_snapshot_install(),
             mock.patch.multiple(
                 validator,
                 check_format=lambda **kw: None,
@@ -543,13 +541,7 @@ class TestSnapshotLoader(CustomTestCase):
         staged, commits = {}, {}
         with (
             self._owner_parts(sync_ranks=sync_ranks),
-            mock.patch.object(
-                load_diff,
-                "install",
-                side_effect=lambda *, skeleton, manifest, storages, spec, dry_run=False: (
-                    skeleton
-                ),
-            ),
+            _mock_snapshot_install(),
             mock.patch.object(validator, "validate"),
         ):
             for rank in (0, 1):  # two shards that each decide alone
@@ -587,13 +579,7 @@ class TestSnapshotLoader(CustomTestCase):
                 with (
                     self._owner_parts(sync_ranks=sync_ranks),
                     _topology(tp_size=1),
-                    mock.patch.object(
-                        load_diff,
-                        "install",
-                        side_effect=lambda *, skeleton, manifest, storages, spec, dry_run=False: (
-                            skeleton
-                        ),
-                    ),
+                    _mock_snapshot_install(),
                     mock.patch.object(validator, "validate"),
                 ):
                     source.load_model(model_config=_model_config(), device_config=_CPU)
@@ -1322,13 +1308,7 @@ class TestSnapshotLoader(CustomTestCase):
         with (
             self._owner_parts(sync_ranks=sync_ranks),
             _topology(tp_rank=1),
-            mock.patch.object(
-                load_diff,
-                "install",
-                side_effect=lambda *, skeleton, manifest, storages, spec, dry_run=False: (
-                    skeleton
-                ),
-            ),
+            _mock_snapshot_install(),
             mock.patch.object(validator, "validate"),
         ):
             return (
