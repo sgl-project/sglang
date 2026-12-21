@@ -1935,8 +1935,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
 
         extra = {}
-        tokenizer = getattr(self, "tokenizer", None)
-        chat_template = getattr(tokenizer, "chat_template", None)
+        chat_template = None
+        try:
+            default_kwargs = get_serving().default_chat_template_kwargs or {}
+            chat_template = default_kwargs.get("chat_template")
+        except Exception:
+            chat_template = None
+        if not isinstance(chat_template, str) or not chat_template:
+            tokenizer = getattr(self, "tokenizer", None)
+            chat_template = getattr(tokenizer, "chat_template", None)
         if isinstance(chat_template, str) and chat_template:
             extra["chat_template_sha256"] = hashlib.sha256(
                 chat_template.encode("utf-8")
