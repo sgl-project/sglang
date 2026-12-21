@@ -101,6 +101,7 @@ def _cp_backend(**attrs):
     backend.forward_metadata = _forward_metadata()
     backend._dsv4_has_c4 = True
     backend._dsv4_has_c128 = False
+    backend._dsv4_has_low_ratio = False
     backend._dsv4_index_topk = 2
     backend._dsv4_sliding_window_size = 4
     backend._kernel_metadata_from_parts = MagicMock(return_value={"c1a": 1})
@@ -135,6 +136,7 @@ class TestPrepareDsv4CpMetadata(CustomTestCase):
 
     def test_selects_local_rows_and_records_metadata(self):
         backend = _cp_backend()
+        full_tables = backend.forward_metadata.block_tables
         positions = torch.arange(_TOKENS, dtype=torch.int64)
         batch = self._run(backend, _forward_batch(positions=positions))
 
@@ -146,7 +148,7 @@ class TestPrepareDsv4CpMetadata(CustomTestCase):
         self.assertEqual(fm.actual_seq_lengths_q_pa.tolist(), [0, 1, 2])
         self.assertEqual(tuple(fm.c4_topk_indices.shape), (2, 2))
         self.assertTrue(fm.c4_topk_indices.eq(-1).all().item())
-        self.assertTrue(batch.dsv4_cp_metadata_prepared)
+        self.assertIs(fm.dsv4_cp_full_fields["block_tables"], full_tables)
         self.assertTrue(torch.equal(batch.dsv4_cp_local_positions, positions[[0, 2]]))
 
     def test_empty_local_selection_keeps_empty_tables(self):
@@ -155,21 +157,24 @@ class TestPrepareDsv4CpMetadata(CustomTestCase):
                 return torch.zeros(0, dtype=torch.long)
 
         backend = _cp_backend()
-        batch = self._run(
+        self._run(
             backend,
             _forward_batch(positions=torch.arange(_TOKENS)),
             strategy=_EmptyStrategy(),
         )
 
         self.assertEqual(tuple(backend.forward_metadata.block_tables.shape), (0, 3))
-        self.assertTrue(batch.dsv4_cp_metadata_prepared)
+        full_fields = backend.forward_metadata.dsv4_cp_full_fields
+        self.assertEqual(tuple(full_fields["block_tables"].shape), (2, 3))
 
     def test_short_circuits(self):
         backend = _cp_backend()
         batch = _forward_batch(positions=torch.arange(_TOKENS))
-        batch.dsv4_cp_metadata_prepared = True
         self._run(backend, batch)
-        self.assertFalse(hasattr(backend.forward_metadata, "dsv4_cp_full_fields"))
+        full_fields = backend.forward_metadata.dsv4_cp_full_fields
+        self._run(backend, batch)
+        self.assertIs(backend.forward_metadata.dsv4_cp_full_fields, full_fields)
+        backend._kernel_metadata_from_parts.assert_called_once()
 
         backend = _cp_backend()
         batch = _forward_batch(positions=torch.arange(_TOKENS))
