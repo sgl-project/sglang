@@ -8,11 +8,15 @@ use crate::discovery::ModelId;
 /// full chat-template renders, and raw-text fallback extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenSource {
-    /// Caller supplied `input_ids` directly. `unexpanded_image_placeholders`
-    /// is non-zero when `ids` contains isolated single image placeholder tokens
-    /// (not yet expanded into contiguous runs of visual tokens).
+    /// Caller supplied `input_ids` directly. Tracks both total placeholder count
+    /// (for pure unexpanded sequences including adjacent `[IMG, IMG]`) and run
+    /// statistics (for mixed already-expanded + single placeholder sequences
+    /// like `[IMG*202, IMG]`).
     CallerInputIds {
         unexpanded_image_placeholders: usize,
+        placeholder_run_count: usize,
+        already_expanded_placeholder_tokens: usize,
+        single_placeholder_runs: usize,
     },
     /// Router rendered the full chat template (with `image_placeholders` media
     /// placeholder tokens; 0 for text-only chats).
@@ -67,14 +71,21 @@ pub(crate) fn request_tokens_for_worker(
         // else yields none, leaving validation to the engine.
         let ids: Vec<u32> = serde::Deserialize::deserialize(&value["input_ids"]).ok()?;
         let prompt_token_count = ids.len();
-        let unexpanded_image_placeholders =
-            count_unexpanded_placeholders(&ids, tokenizers.media_token_ids());
+        let runs = count_placeholder_runs(&ids, tokenizers.media_token_ids());
+        let unexpanded_image_placeholders: usize = runs.iter().sum();
+        let placeholder_run_count = runs.len();
+        let already_expanded_placeholder_tokens: usize =
+            runs.iter().copied().filter(|&len| len > 1).sum();
+        let single_placeholder_runs = runs.iter().filter(|&&len| len == 1).count();
         return Some(RequestTokens {
             ids,
             prompt_token_count,
             rendered_from_chat: false,
             source: TokenSource::CallerInputIds {
                 unexpanded_image_placeholders,
+                placeholder_run_count,
+                already_expanded_placeholder_tokens,
+                single_placeholder_runs,
             },
         });
     }
@@ -181,6 +192,27 @@ pub(crate) fn extract_prompt_text_from_value(v: &serde_json::Value) -> Option<St
     None
 }
 
+/// Return the length of each contiguous run of image placeholder tokens in `ids`.
+pub(crate) fn count_placeholder_runs(ids: &[u32], media_token_ids: &[u32]) -> Vec<usize> {
+    if media_token_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    let mut current = 0usize;
+    for &id in ids {
+        if media_token_ids.contains(&id) {
+            current += 1;
+        } else if current > 0 {
+            runs.push(current);
+            current = 0;
+        }
+    }
+    if current > 0 {
+        runs.push(current);
+    }
+    runs
+}
+
 /// Count image placeholder tokens in caller-supplied `ids`.
 ///
 /// The caller compares this total against the request's image count: when they
@@ -188,8 +220,7 @@ pub(crate) fn extract_prompt_text_from_value(v: &serde_json::Value) -> Option<St
 /// unexpanded placeholder (including adjacent images such as `[IMG, IMG]`);
 /// already-expanded sequences have `count >> image_count` and are left untouched.
 pub(crate) fn count_unexpanded_placeholders(ids: &[u32], media_token_ids: &[u32]) -> usize {
-    if media_token_ids.is_empty() {
-        return 0;
-    }
-    ids.iter().filter(|id| media_token_ids.contains(id)).count()
+    count_placeholder_runs(ids, media_token_ids)
+        .into_iter()
+        .sum()
 }

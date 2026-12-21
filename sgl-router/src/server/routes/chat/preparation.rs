@@ -431,6 +431,9 @@ impl Preprocessor {
                             rendered_from_chat: false,
                             source: TokenSource::CallerInputIds {
                                 unexpanded_image_placeholders: 0,
+                                placeholder_run_count: 0,
+                                already_expanded_placeholder_tokens: 0,
+                                single_placeholder_runs: 0,
                             },
                         }
                     })
@@ -844,44 +847,63 @@ impl PreparedRequest {
         let per_seq_output = self
             .expected_peak_sequence_tokens
             .map(|peak| peak.saturating_sub(self.sequence_token_count as u64));
-        let (base_text_tokens, placeholders_to_subtract, text_is_exact) = match &self.tokens {
-            Some(tokens) => match tokens.source {
-                // Caller supplied `input_ids` directly: only expand when the
-                // sequence contains isolated single image placeholders matching
-                // the request's image count; already-expanded or placeholder-free
-                // sequences keep their caller-provided length untouched.
-                TokenSource::CallerInputIds {
-                    unexpanded_image_placeholders,
-                } => {
-                    if unexpanded_image_placeholders == est.image_count {
-                        (
-                            tokens.prompt_token_count,
-                            unexpanded_image_placeholders,
-                            true,
-                        )
-                    } else {
-                        return;
+        let (base_text_tokens, placeholders_to_subtract, text_is_exact, already_expanded_tokens) =
+            match &self.tokens {
+                Some(tokens) => match tokens.source {
+                    // Caller supplied `input_ids` directly:
+                    // 1) All images represented as single placeholders (`count == image_count`),
+                    //    including adjacent `[IMG, IMG]`.
+                    // 2) Mixed already-expanded runs (`len > 1`) + unexpanded single placeholders
+                    //    (`len == 1`) with `placeholder_runs.len() == image_count`: only the
+                    //    unexpanded runs remain to be expanded on the engine.
+                    TokenSource::CallerInputIds {
+                        unexpanded_image_placeholders,
+                        placeholder_run_count,
+                        already_expanded_placeholder_tokens,
+                        single_placeholder_runs,
+                    } => {
+                        if unexpanded_image_placeholders == est.image_count {
+                            (
+                                tokens.prompt_token_count,
+                                unexpanded_image_placeholders,
+                                true,
+                                0usize,
+                            )
+                        } else if placeholder_run_count == est.image_count
+                            && single_placeholder_runs > 0
+                        {
+                            (
+                                tokens.prompt_token_count,
+                                single_placeholder_runs,
+                                true,
+                                already_expanded_placeholder_tokens,
+                            )
+                        } else {
+                            return;
+                        }
                     }
+                    TokenSource::RenderedChat { image_placeholders } => (
+                        tokens.prompt_token_count,
+                        image_placeholders.min(est.image_count),
+                        image_placeholders == est.image_count,
+                        0usize,
+                    ),
+                    TokenSource::ExtractedTextFallback => {
+                        (tokens.prompt_token_count, 0, false, 0usize)
+                    }
+                },
+                // Untokenized request: strip raw JSON `image_url` string bytes
+                // (including JSON escapes like `\/` or `\u002b`) before estimating
+                // text tokens from `body.len()`.
+                None => {
+                    let text_bytes = self.body.len().saturating_sub(self.raw_image_url_bytes);
+                    let est_text = (text_bytes / BYTES_PER_TOKEN_ESTIMATE).max(1);
+                    (est_text, 0, false, 0usize)
                 }
-                TokenSource::RenderedChat { image_placeholders } => (
-                    tokens.prompt_token_count,
-                    image_placeholders.min(est.image_count),
-                    image_placeholders == est.image_count,
-                ),
-                TokenSource::ExtractedTextFallback => (tokens.prompt_token_count, 0, false),
-            },
-            // Untokenized request: strip raw JSON `image_url` string bytes
-            // (including JSON escapes like `\/` or `\u002b`) before estimating
-            // text tokens from `body.len()`.
-            None => {
-                let text_bytes = self.body.len().saturating_sub(self.raw_image_url_bytes);
-                let est_text = (text_bytes / BYTES_PER_TOKEN_ESTIMATE).max(1);
-                (est_text, 0, false)
-            }
-        };
+            };
         let load_total = base_text_tokens
             .saturating_sub(placeholders_to_subtract)
-            .saturating_add(est.estimated_tokens)
+            .saturating_add(est.estimated_tokens.saturating_sub(already_expanded_tokens))
             .max(1);
         // Preserve confirmed exact visual tokens as a lower bound for bucket
         // selection even when text fell back to heuristic or another image is
@@ -894,7 +916,7 @@ impl PreparedRequest {
             };
             base_text_tokens
                 .saturating_sub(subtract)
-                .saturating_add(est.exact_tokens)
+                .saturating_add(est.exact_tokens.saturating_sub(already_expanded_tokens))
                 .max(1)
         } else {
             base_text_tokens.max(1)
@@ -3662,6 +3684,9 @@ mod tests {
             rendered_from_chat: false,
             source: TokenSource::CallerInputIds {
                 unexpanded_image_placeholders: 2,
+                placeholder_run_count: 1,
+                already_expanded_placeholder_tokens: 2,
+                single_placeholder_runs: 0,
             },
         });
         adjacent_caller.apply_image_token_estimate(RequestImageTokenEstimate {
@@ -3674,6 +3699,31 @@ mod tests {
         assert_eq!(adjacent_caller.input_token_count, 406);
         assert_eq!(adjacent_caller.sequence_token_count, 406);
 
+        // Mixed already-expanded run (202) + single unexpanded placeholder (1)
+        // expands from 206 to 407 for both load and bucket selection.
+        let mut mixed_caller =
+            PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[206]);
+        mixed_caller.tokens = Some(RequestTokens {
+            ids: vec![1; 206],
+            prompt_token_count: 206,
+            rendered_from_chat: false,
+            source: TokenSource::CallerInputIds {
+                unexpanded_image_placeholders: 203,
+                placeholder_run_count: 2,
+                already_expanded_placeholder_tokens: 202,
+                single_placeholder_runs: 1,
+            },
+        });
+        mixed_caller.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 2,
+            estimated_tokens: 404,
+            exact_image_count: 2,
+            exact_tokens: 404,
+            all_exact: true,
+        });
+        assert_eq!(mixed_caller.input_token_count, 407);
+        assert_eq!(mixed_caller.sequence_token_count, 407);
+
         // Case 1b: caller-supplied `input_ids` without unexpanded placeholders
         // (e.g. already expanded or text-only) skips visual token addition.
         let mut caller =
@@ -3684,6 +3734,9 @@ mod tests {
             rendered_from_chat: false,
             source: TokenSource::CallerInputIds {
                 unexpanded_image_placeholders: 0,
+                placeholder_run_count: 0,
+                already_expanded_placeholder_tokens: 0,
+                single_placeholder_runs: 0,
             },
         });
         caller.apply_image_token_estimate(RequestImageTokenEstimate {
@@ -3706,6 +3759,9 @@ mod tests {
             rendered_from_chat: false,
             source: TokenSource::CallerInputIds {
                 unexpanded_image_placeholders: 1,
+                placeholder_run_count: 1,
+                already_expanded_placeholder_tokens: 0,
+                single_placeholder_runs: 1,
             },
         });
         caller_placeholder.apply_image_token_estimate(RequestImageTokenEstimate {
