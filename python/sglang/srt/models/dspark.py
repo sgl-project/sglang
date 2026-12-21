@@ -33,7 +33,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_gfx95_supported, is_npu
 from sglang.srt.utils.invariants import Bucket, InClosedRange, Invariant, expect
 
 if TYPE_CHECKING:
@@ -62,7 +62,14 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
         w_fp8, w_scale = _fp8_quant_per_row(weight)  # [N,K], [N,1]
         lm_head._fp8_weight_cache = w_fp8
         lm_head._fp8_wscale_cache = w_scale
-    h_fp8, h_scale = _fp8_quant_per_row(hidden)  # [M,K], [M,1]
+    if hidden.dim() == 2 and hidden.stride(1) == 1 and is_gfx95_supported():
+        from sglang.kernels.ops.quantization.fp8_per_row_quant import (
+            fp8_quant_per_row,
+        )
+
+        h_fp8, h_scale = fp8_quant_per_row(hidden, _FP8_DTYPE, _FP8_MAX)
+    else:
+        h_fp8, h_scale = _fp8_quant_per_row(hidden)  # [M,K], [M,1]
     # a=[M,K] fp8, b=[K,N] fp8 (col-major via .t()); scale_a per-row [M,1],
     # scale_b per-col [1,N]. Output cast back to hidden dtype.
     return torch._scaled_mm(
