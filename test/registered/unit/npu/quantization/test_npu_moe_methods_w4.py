@@ -1,14 +1,18 @@
 """Unit tests for Ascend W4A4 and W4A8 MoE weight post-processing."""
 
 import unittest
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import torch
 import torch_npu
 
 import sglang.srt.layers.quantization  # noqa: F401
-from sglang.srt.hardware_backend.npu.moe import standard_dispatch
+from sglang.srt import runtime_context
+from sglang.srt.hardware_backend.npu.eplb import _ExpertWeightAdapter
+from sglang.srt.hardware_backend.npu.moe import mega_moe, standard_dispatch
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A4Int4MoEMethod,
     NPUW4A8Int8MoEMethod,
@@ -170,6 +174,105 @@ class TestW4A8ProcessScale(CustomTestCase):
 
 
 class TestW4A8MegaMoEWeights(CustomTestCase):
+    def _load_experts(self, method, layer, prefix, seed):
+        segments = 16 if prefix == "w2" else 1
+        source = (
+            (torch.arange(3 * 32 * 64) + seed)
+            .remainder(251)
+            .to(torch.int8)
+            .reshape(3, 32, 64)
+        )
+        scales = (torch.arange(3 * 64, dtype=torch.float32) - seed).reshape(3, 64, 1)
+        bias = (
+            torch.arange(3 * 64 * segments, dtype=torch.float32).reshape(
+                3, 64, segments
+            )
+            + seed
+        )
+        for suffix, values in (
+            ("weight", source),
+            ("weight_scale", scales),
+            ("scale_bias", bias),
+        ):
+            setattr(
+                layer,
+                f"{prefix}_{suffix}",
+                torch.nn.Parameter(values.npu(), requires_grad=False),
+            )
+        method.process_weights_after_loading(layer, prefix)
+        words = scales[:, :, 0].numpy().view(np.uint32).astype(np.int64) | (1 << 46)
+        return source.transpose(1, 2), torch.from_numpy(words), bias.sum(-1)
+
+    def _check_migration(self, layer, operands, expected):
+        routed = [param.data[:2] for param in layer.parameters()]
+        self.assertEqual([param.shape[0] for param in routed], [2, 2, 2])
+        adapter = _ExpertWeightAdapter({0: routed}, [0], 0)
+        for view in adapter.make_weight_views(routed):
+            view[0].copy_(view[1])
+        weights, scales, biases = operands
+        for dest, origin in enumerate((1, 1, 2)):
+            self.assertEqual(weights[dest].storage_offset(), 0)
+            matrix = torch_npu.npu_format_cast(
+                weights[dest].view(torch.int8), int(NPUACLFormat.ACL_FORMAT_ND)
+            )
+            torch.testing.assert_close(matrix.cpu(), expected[0][origin])
+            torch.testing.assert_close(
+                scales[dest].view(torch.int64).cpu(), expected[1][origin]
+            )
+            torch.testing.assert_close(biases[dest].cpu(), expected[2][origin])
+
+    def test_expert_migration_and_reload_use_the_same_rows(self):
+        init_npu_backend()
+        if not torch.npu.get_device_name().startswith("Ascend910_93"):
+            self.skipTest("Requires an A3 device")
+        method = NPUW4A8Int8MoEMethod(is_per_channel_weight=True)
+        model = SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="deepseek_v41")
+        )
+        context = self.enterContext(patch.object(runtime_context, "get_context"))
+        context.return_value.is_config_namespace_published.return_value = True
+        self.enterContext(
+            patch.object(runtime_context, "process_model_config", return_value=model)
+        )
+        for prefix in ("w13", "w2"):
+            with self.subTest(prefix=prefix):
+                layer = _Layer()
+                layer.moe_tp_size = 1
+                layer.moe_tp_rank = 0
+                layer.dispatcher.moe_ascend_ops_config = AscendOpsConfig(
+                    prefill="fused_op", decode="fused_op"
+                )
+                expected = self._load_experts(method, layer, prefix, 3)
+                operands = mega_moe._arch22_expert_args(layer, prefix, True, True)
+                self._check_migration(layer, operands, expected)
+                reloaded = self._load_experts(method, layer, prefix, 17)
+                self.assertIs(
+                    mega_moe._arch22_expert_args(layer, prefix, True, True), operands
+                )
+                self._check_migration(layer, operands, reloaded)
+
+    def test_w4a8_packing_is_limited_to_both_v41_fused_phases(self):
+        layer = _Layer()
+        config = AscendOpsConfig(prefill="fused_op", decode="fused_op")
+        layer.dispatcher.moe_ascend_ops_config = config
+        context = self.enterContext(patch.object(runtime_context, "get_context"))
+        context.return_value.is_config_namespace_published.return_value = False
+        self.assertFalse(mega_moe.can_pack_w4a8_experts(layer, "w13"))
+        context.return_value.is_config_namespace_published.return_value = True
+        model = SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="deepseek_v4")
+        )
+        self.enterContext(
+            patch.object(runtime_context, "process_model_config", return_value=model)
+        )
+        self.assertFalse(mega_moe.can_pack_w4a8_experts(layer, "w13"))
+        model.hf_text_config.model_type = "deepseek_v41"
+        for field, mode in (("prefill", "alltoallv"), ("decode", "low_latency")):
+            with patch.object(config, field, mode):
+                self.assertFalse(mega_moe.can_pack_w4a8_experts(layer, "w13"))
+        with patch.object(torch.npu, "get_device_name", return_value="Ascend910B1"):
+            self.assertFalse(mega_moe.can_pack_w4a8_experts(layer, "w13"))
+
     def test_each_expert_owns_one_nz_matrix(self):
         """A contiguous expert slice can retain the entire stack during NZ conversion."""
         init_npu_backend()

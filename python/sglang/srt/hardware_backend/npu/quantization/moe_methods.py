@@ -20,6 +20,8 @@ from sglang.srt.hardware_backend.npu.moe.matmul import (
     GroupedMatmulSwigluQuant,
 )
 from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+    can_pack_w4a8_experts,
+    pack_w4a8_experts,
     prepare_mega_moe_arch22_weights,
     release_mega_moe_stacked_weight,
 )
@@ -954,6 +956,18 @@ class NPUW4A8Int8MoEMethod(_NPUInt8MoEMethod):
         scale = getattr(layer, f"{weight_prefix}_weight_scale")
         scale_second = getattr(layer, f"{weight_prefix}_weight_scale_second", None)
         bias = getattr(layer, f"{weight_prefix}_bias", None)
+
+        if (
+            self.is_per_channel_weight
+            and not self.activation_use_clip
+            and scale_second is None
+            and can_pack_w4a8_experts(layer, weight_prefix)
+        ):
+            self._update_bias(layer, weight_prefix)
+            pack_w4a8_experts(layer, weight_prefix)
+            if weight_prefix == "w13":
+                self._set_moe_dispatch_dtype(layer, "int8")
+            return
 
         if not self.activation_use_clip:
             # Process scale according to per-channel or per-group
