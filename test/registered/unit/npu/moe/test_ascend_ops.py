@@ -35,6 +35,7 @@ def _dispatcher(**attrs):
     dispatcher.ep_rank = 0
     dispatcher.num_experts = 2
     dispatcher.num_local_experts = 2
+    dispatcher.copy_expert_num = 0
     dispatcher.top_k = 1
     dispatcher.hidden_size = _HIDDEN
     dispatcher.quant_config = None
