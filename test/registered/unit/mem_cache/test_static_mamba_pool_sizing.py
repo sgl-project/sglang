@@ -1,12 +1,16 @@
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.srt.mem_cache.allocation_sizing import fit_mamba_requests
+from sglang.srt.mem_cache.allocation_sizing import (
+    fit_mamba_requests,
+    full_context_kv_tokens,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -43,6 +47,21 @@ class TestStaticMambaPoolSizing(CustomTestCase):
     def test_no_requests_fit(self):
         self.assertEqual(self._fit(537), 0)
 
+    def test_kv_floor_covers_every_prompt_split(self):
+        for page in (1, 4, 64):
+            for headroom in (0.5, 1.0, 1.25):
+                with self.subTest(page=page, headroom=headroom):
+                    context = 127
+                    floor = full_context_kv_tokens(context, page, 1, headroom)
+                    peak = max(
+                        (prompt + page - 1) // page * page
+                        + page
+                        + (context - prompt + 1) * max(headroom, 1.0)
+                        for prompt in range(1, context)
+                    )
+                    self.assertGreater(floor, peak)
+                    self.assertLessEqual(floor - 1, peak)
+
 
 class TestStaticMambaPoolConfigurator(CustomTestCase):
     @staticmethod
@@ -60,7 +79,9 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         cell_size=8,
         sparse=False,
         max_total_tokens=None,
-        context_len=64,
+        context_len=59,  # 59 + two pages + one strict admission token = 68.
+        page_size=4,
+        budget_bytes=7648,
         speculative=True,
         explicit_size=None,
         explicit_ratio=None,
@@ -68,6 +89,11 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         replay_row_bytes=0,
         extra_row_bytes=0,
         reserved_kv_bytes=32,
+        int8_checkpoint=False,
+        decode_replay=False,
+        ple=False,
+        npu=False,
+        kda=False,
     ):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload import (
             config as sparse_config,
@@ -92,10 +118,17 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
 
         hybrid = SimpleNamespace(
             full_attention_layer_ids=[0],
+            ple_layer_ids=[1] if ple else [],
             mamba2_cache_params=SimpleNamespace(
                 layers=[1],
                 mamba_cache_per_req=32,
                 is_mamba2_ssd=False,
+                is_kda=kda,
+                shape=SimpleNamespace(
+                    conv=[(3, 2) if kda else (2, 3)],
+                    disable_conv_window_dedup=True,
+                ),
+                dtype=SimpleNamespace(conv=torch.bfloat16),
                 replayssm_ring_bytes_per_req=lambda *, record_len: replay_row_bytes,
             ),
         )
@@ -109,12 +142,16 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         )
         with (
             patch.object(kcc, "mambaish_config", return_value=hybrid),
-            patch.object(kcc, "hybrid_gdn_config", return_value=hybrid),
-            patch.object(kcc, "hybrid_kda_config", return_value=None),
+            patch.object(
+                kcc, "hybrid_gdn_config", return_value=None if kda else hybrid
+            ),
+            patch.object(
+                kcc, "hybrid_kda_config", return_value=hybrid if kda else None
+            ),
             patch.object(kcc, "make_page_shard_spec", return_value=None),
         ):
             configurator = kcc.KVCacheConfigurator(
-                device="cpu",
+                device="npu" if npu else "cpu",
                 gpu_id=0,
                 attn_dp_size=attn_dp_size,
                 pp_size=1,
@@ -124,7 +161,7 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 server_args=server_args,
                 kv_cache_dtype=torch.bfloat16,
                 model_dtype=torch.bfloat16,
-                page_size=4,
+                page_size=page_size,
                 sliding_window_size=None,
                 spec_algorithm=(
                     SpeculativeAlgorithm.EAGLE
@@ -152,6 +189,8 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         disagg = SimpleNamespace(disaggregation_mode=mode, enable_pd_role_switch=False)
         toggles = SimpleNamespace(
             mamba=SimpleNamespace(
+                enable_int8_mamba_checkpoint=int8_checkpoint,
+                enable_linear_replayssm=decode_replay,
                 enable_linear_replayssm_spec=bool(replay_row_bytes),
                 decode_state_free_radix=False,
                 linear_replayssm_cache_len=4,
@@ -175,9 +214,16 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
             patch.object(
                 kcc,
                 "get_spec",
-                return_value=SimpleNamespace(speculative_num_draft_tokens=4),
+                return_value=SimpleNamespace(
+                    speculative_num_draft_tokens=4 if speculative else None,
+                    speculative_eagle_topk=1,
+                ),
             ),
-            patch.object(kcc, "max_speculative_num_draft_tokens", return_value=4),
+            patch.object(
+                kcc,
+                "max_speculative_num_draft_tokens",
+                return_value=4 if speculative else None,
+            ),
             patch.object(kcc, "get_decode_ahead", return_value=decode_ahead),
             patch.object(kcc, "pp_spec_stable_rows_enabled", return_value=False),
             patch.object(kcc, "_pd_prefill_skips_mamba_spec_state", return_value=False),
@@ -212,14 +258,14 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 configurator._mamba_sized_after_capture()
             )
             remaining_gib = configurator._handle_max_mamba_cache(
-                7648 / (1 << 30), reserved_kv_bytes=reserved_kv_bytes
+                budget_bytes / (1 << 30), reserved_kv_bytes=reserved_kv_bytes
             )
         remaining_bytes = int(remaining_gib * (1 << 30)) - reserved_kv_bytes
         return schedule.max_mamba_cache_size, remaining_bytes
 
     def test_concurrency_allocates_slots_and_preserves_kv(self):
         # 120 + 1 state slots, 24 + 1 verify rows of four snapshots, and
-        # a draft ring leave 68 KV tokens, including one prefill page.
+        # a draft ring leave 68 KV tokens, including admission headroom.
         self.assertEqual(self._size(), (120, 544))
 
     def test_extra_kv_reservation_reduces_fitted_requests(self):
@@ -227,10 +273,84 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         self.assertEqual(self._size(reserved_kv_bytes=33), (115, 831))
 
     def test_large_decode_lookahead_reserves_more_than_one_prefill_page(self):
-        self.assertEqual(self._size(decode_ahead=8), (115, 832))
+        self.assertEqual(self._size(decode_ahead=12), (115, 832))
 
     def test_request_scoped_replay_ring_scales_with_fitted_requests(self):
-        self.assertEqual(self._size(replay_row_bytes=400), (55, 1024))
+        # Each row also keeps 4 draft windows of 2 * 3 BF16 values.
+        self.assertEqual(self._size(replay_row_bytes=400), (50, 1056))
+
+    def test_npu_widens_persistent_conv_slots_only(self):
+        # Three extra columns of two BF16 channels cost 12 bytes per slot.
+        # Verify rows still cost 4 * 32 bytes, without the widening.
+        for kda in (False, True):
+            with self.subTest(kda=kda):
+                self.assertEqual(self._size(npu=True, kda=kda), (95, 832))
+        self.assertEqual(self._size(npu=True, speculative=False), (120, 3744))
+
+    def test_side_pools_keep_ratio_sizing(self):
+        self.assertEqual(self._size(int8_checkpoint=True), (60, 4000))
+        self.assertEqual(self._size(ple=True), (60, 4000))
+        self.assertEqual(self._size(decode_replay=True, speculative=False), (112, 4000))
+
+    def test_full_context_ignore_eos_prefill_fits_an_idle_pool(self):
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            PrefillAdder,
+        )
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.radix_cache import RadixCache
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        # Two requests would leave 4160 KV tokens. The allocator clips the
+        # aligned prompt's decode to 63 and admission rejects the exact tie.
+        slots, remaining = self._size(
+            requested=2,
+            context_len=4096,
+            page_size=64,
+            cell_size=1,
+            budget_bytes=4160 + 11 * 32 + 32,
+            speculative=False,
+        )
+        for prompt in (4032, 4033):
+            with self.subTest(prompt=prompt), published_topology():
+                allocator = PagedTokenToKVPoolAllocator(
+                    remaining, 64, torch.bfloat16, "cpu", None, False
+                )
+                cache = RadixCache.create_simulated(
+                    mock_allocator=allocator, page_size=64
+                )
+                output = allocator.max_new_tokens_for_memory(
+                    prompt,
+                    4096 - prompt,
+                    token_capacity=allocator.available_size(),
+                    sliding_window_size=None,
+                    chunk_size=None,
+                    prefill_retire_lag=0,
+                    eviction_interval=1,
+                )
+                req = Req(
+                    "full",
+                    None,
+                    array("q", [1] * prompt),
+                    SamplingParams(max_new_tokens=output, ignore_eos=True),
+                )
+                req.init_next_round_input(cache)
+                adder = PrefillAdder(
+                    page_size=64,
+                    tree_cache=cache,
+                    token_to_kv_pool_allocator=allocator,
+                    running_batch=None,
+                    new_token_ratio=1.0,
+                    rem_input_tokens=8192,
+                    rem_chunk_tokens=8192,
+                )
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertEqual(len(adder.can_run_list), 1)
+                self.assertIs(adder.can_run_list[0], req)
+                self.assertEqual(output, 4096 - prompt)
+        self.assertEqual(slots, 5)
 
     def test_extra_request_rows_scale_with_fitted_requests(self):
         self.assertEqual(self._size(extra_row_bytes=200), (65, 912))

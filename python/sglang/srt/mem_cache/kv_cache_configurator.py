@@ -55,6 +55,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 )
 from sglang.srt.mem_cache.allocation_sizing import (
     fit_mamba_requests,
+    full_context_kv_tokens,
     get_decode_ahead,
     get_mamba_tracking_slots,
     get_req_to_token_row_width,
@@ -4396,8 +4397,11 @@ class KVCacheConfigurator:
 
         requested = max(1, schedule.max_running_requests // self.attn_dp_size)
         max_requests = requested
-        context_tokens = self.model_config.context_len + max(
-            self.page_size, get_decode_ahead()
+        context_tokens = full_context_kv_tokens(
+            self.model_config.context_len,
+            self.page_size,
+            get_decode_ahead(),
+            envs.SGLANG_DECODE_PROJECTION_HEADROOM.get(),
         )
         if schedule.max_total_tokens is not None:
             token_cap = schedule.max_total_tokens // self.page_size * self.page_size
@@ -4586,6 +4590,7 @@ class KVCacheConfigurator:
         # Only replace the generic ratio fallback. A model may set its own
         # ratio, and an explicitly supplied ratio can equal the generic default.
         schedule = get_schedule()
+        mamba = get_exec().mamba
         fit = None
         if (
             schedule.max_mamba_cache_size is None
@@ -4596,11 +4601,16 @@ class KVCacheConfigurator:
             and not disagg.enable_pd_role_switch
             and self.pp_size == 1
             and get_parallel().attn_dcp_size == 1
+            and self.kv_shard_size == 1
             and not self.post_capture_kv_active
             and not self.is_draft_worker
             and not self.is_hybrid_swa
             and not get_memory().disable_radix_cache
-            and not get_exec().mamba.decode_state_free_radix
+            and not mamba.decode_state_free_radix
+            # These pools grow with the slot count outside the costs below.
+            and not mamba.enable_int8_mamba_checkpoint
+            and not (mamba.enable_linear_replayssm and not replayssm_active)
+            and not getattr(config, "ple_layer_ids", None)
             and resolving_view(self.server_args).mamba_full_memory_ratio is None
         ):
             row_bytes = extra_request_row_bytes
@@ -4610,11 +4620,36 @@ class KVCacheConfigurator:
                 row_bytes += self._spec_intermediate_bytes(
                     1, stage_per_req, pp_layer_scale
                 )
+            params = config.mamba2_cache_params
+            draft_tokens = max_speculative_num_draft_tokens() if has_spec_dec else None
+            if draft_tokens and not reserves_spec_state:
+                # Replay and runners owning their SSM still need conv rollback.
+                row_bytes += spec_intermediate_bytes_per_req(
+                    params,
+                    draft_tokens,
+                    speculative_eagle_topk=get_spec().speculative_eagle_topk,
+                    allocate_intermediate_ssm=False,
+                )
+            # _init_npu_conv_state widens the persistent window only. Keep
+            # verify rows at their original width and include the padding slot.
+            widening = 0
+            if self.device == "npu" and draft_tokens:
+                channels = sum(
+                    shape[1 if params.is_kda else 0] for shape in params.shape.conv
+                )
+                widening = (
+                    (draft_tokens - 1)
+                    * channels
+                    * params.dtype.conv.itemsize
+                    * len(params.layers)
+                )
             fit = self._fit_mamba_cache_requests(
                 int(total_rest_memory * (1 << 30)) - reserved_kv_bytes,
-                state_bytes_per_slot=stage_per_req + extra_per_slot,
+                state_bytes_per_slot=stage_per_req + extra_per_slot + widening,
                 row_bytes=row_bytes,
             )
+            if fit is not None:
+                extra_per_slot += widening
 
         if fit is not None:
             slots, fixed_state_bytes = fit

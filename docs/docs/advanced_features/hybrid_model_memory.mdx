@@ -17,7 +17,11 @@ Hybrid models mix full-attention layers with linear-attention layers (Mamba, Gat
 
 When you set `--max-running-requests` and leave both Mamba sizing options unset, SGLang can size the static state pool from the available memory. It fits as many requests as possible up to the per-worker limit, including speculative state, while reserving KV space for one full context subject to `--max-total-tokens`. For example, a limit of 24 requests on one worker at five slots per request gives 120 state slots if they fit.
 
-This applies to aggregated serving with the standard fixed-cost KV pool, radix caching, pre-capture sizing, and both pipeline parallelism and attention DCP set to 1. A model-specific ratio takes precedence. If the limit is inferred or even one request cannot fit with the KV reservation, SGLang keeps the existing memory split.
+The KV reservation covers prompt page rounding, prefill admission for `ignore_eos` requests, and decode lookahead. An explicit `--max-total-tokens` cap still limits the reservation. A low cap can prevent a full-context request from fitting.
+
+Automatic sizing applies to aggregated serving with a standard unsharded, fixed-cost KV pool, radix caching, pre-capture sizing, and both pipeline parallelism and attention DCP set to 1. A model-specific ratio takes precedence. SGLang keeps the existing memory split when it infers the request limit or cannot fit one request alongside the KV reservation.
+
+INT8 Mamba checkpoints, decode-only ReplaySSM, and Qwen4-Exp models with PLE side states also keep the existing split. For speculative ReplaySSM, automatic sizing includes the replay ring and convolution rollback windows. On Ascend, it also accounts for the wider persistent convolution state used during speculative decoding.
 
 For workloads that retain many idle sessions, set `--max-mamba-cache-size` or `--mamba-full-memory-ratio` explicitly to allow room for additional checkpoints.
 

@@ -62,6 +62,7 @@ from sglang.srt.managers.schedule_batch import (
     split_cached_prefix_by_tier,
 )
 from sglang.srt.mem_cache.allocation import retire_window
+from sglang.srt.mem_cache.allocation_sizing import IGNORE_EOS_RESERVE_TOKENS
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -99,7 +100,6 @@ def _use_exact_chunk_fill() -> bool:
     return is_gfx95_supported()
 
 
-IGNORE_EOS_RESERVE_TOKENS = 1
 # AMD/HIP-only: the prefill tile-budget admission control is part of the AMD
 # compact extend-attention work and is gated on HIP (see _check_prefill_tile_budget),
 # so non-AMD vendors keep the exact legacy scheduler behavior.

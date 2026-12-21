@@ -209,6 +209,7 @@ def spec_intermediate_bytes_per_req(
     *,
     speculative_eagle_topk: Optional[int] = None,
     enable_linear_lossless_verify: bool = False,
+    allocate_intermediate_ssm: bool = True,
 ) -> int:
     """Bytes of per-request target-verify scratch that MambaPool really allocates.
 
@@ -222,8 +223,8 @@ def spec_intermediate_bytes_per_req(
       * conv: the deduplicated sliding window keeps (D + Kconv - 2) shared
         columns instead of D separate (Kconv - 1)-wide windows.
 
-    Mirrors MambaPool.__init__ exactly; keep the two in sync. Not used under
-    --enable-linear-replayssm-spec (that path has its own ring accounting).
+    ReplaySSM accounts for the ring separately. It still needs the conv
+    windows, so callers disable only the intermediate SSM charge.
     """
     d = int(speculative_num_draft_tokens)
     shape = cache_params.shape
@@ -239,6 +240,9 @@ def spec_intermediate_bytes_per_req(
         conv_numel = sum(dim * (d + width - 1) for dim, width in shape.conv)
     else:
         conv_numel = sum(dim * width * d for dim, width in shape.conv)
+
+    if not allocate_intermediate_ssm:
+        return conv_numel * conv_itemsize * num_layers
 
     hv, v_dim, k_dim = shape.temporal
     if enable_linear_lossless_verify:
