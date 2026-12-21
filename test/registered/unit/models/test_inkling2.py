@@ -2,6 +2,7 @@
 
 import base64
 import copy
+import hashlib
 import io
 import json
 import sys
@@ -1557,6 +1558,66 @@ def test_rejects_non_permutation(tmp_path, placement_cache):
             placement.expert_slots_for_layer(
                 layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
             )
+
+
+def _peer_digest_group(monkeypatch, peer_digest):
+    """Make the placement load see an EP group whose other rank contributes peer_digest."""
+    joined = []
+
+    def fake_all_reduce(tensor, op, group):
+        assert op == torch.distributed.ReduceOp.MAX
+        joined.append(tensor.clone())
+        peer = torch.tensor([peer_digest, -peer_digest], dtype=torch.int64)
+        tensor.copy_(torch.maximum(tensor, peer))
+
+    monkeypatch.setattr(placement, "_ep_cpu_group", lambda: object())
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+    return joined
+
+
+def _write_identity_placement(tmp_path):
+    path = tmp_path / "placement.json"
+    path.write_text(json.dumps({"slots": {"0": list(range(PLACE_EXPERTS))}}))
+    return path
+
+
+def _file_digest(path):
+    return int.from_bytes(hashlib.sha256(path.read_bytes()).digest()[:8], "big") >> 1
+
+
+def test_placement_ranks_must_read_the_same_file(
+    tmp_path, placement_cache, monkeypatch
+):
+    """Ranks that read different contents at one path would route tokens to slots holding
+    other experts without any error, so every rank compares digests and raises."""
+    path = _write_identity_placement(tmp_path)
+    load = lambda: placement.expert_slots_for_layer(
+        layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
+    )
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+        joined = _peer_digest_group(monkeypatch, _file_digest(path))
+        assert load().tolist() == list(range(PLACE_EXPERTS))
+        assert len(joined) == 1
+
+        placement._load_placement.cache_clear()
+        _peer_digest_group(monkeypatch, _file_digest(path) + 1)
+        with pytest.raises(RuntimeError, match="different contents"):
+            load()
+
+
+def test_placement_unreadable_file_fails_every_rank(
+    tmp_path, placement_cache, monkeypatch
+):
+    """A rank that cannot read the file still joins the collective, so its peers raise
+    instead of waiting for it, and it raises its own read error."""
+    path = tmp_path / "missing.json"
+    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
+        joined = _peer_digest_group(monkeypatch, 12345)
+        with pytest.raises(FileNotFoundError):
+            placement.expert_slots_for_layer(
+                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
+            )
+        assert joined[0].tolist() == [-1, 1]
 
 
 def test_balance_keeps_shard_size_and_lowers_max_load():
