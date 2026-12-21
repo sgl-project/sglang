@@ -1,7 +1,7 @@
 """Tests of the communicator scan: which classes are planned, left out by name, how a forwarding class is read, and
 whether the image imports the source that was scanned. CPU only, nothing is scanned except a temporary source file:
 
-    python3 test/registered/unit/auto_tune/test_aiter_comms.py
+    python3 test/registered/unit/auto_tune/test_scan_comms.py
 """
 
 import contextlib
@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sglang.auto_tune.aiter_comms import (
+from sglang.auto_tune.scan_comms import (
     AiterScan,
     backend_plan,
     classification_rows,
