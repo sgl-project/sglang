@@ -526,11 +526,22 @@ class MLUDSABackend(MLUMLABackend):
         v = None
         output_token_count = q.shape[0]
         active_token_count = output_token_count
+        out_buffer = None
         if is_prefill:
             active_token_count = metadata.query_len_sum
             q = q[:active_token_count]
             k = k[:active_token_count]
             topk_indices = topk_indices[:active_token_count]
+            # Write directly into the active rows of the BCG output buffer.
+            attn_out = getattr(forward_batch, "_attn_output", None)
+            heads, head_dim = layer.tp_q_head_num, layer.v_head_dim
+            if (
+                attn_out is not None
+                and attn_out.shape == (active_token_count, heads * head_dim)
+                and attn_out.dtype == q.dtype
+                and attn_out.is_contiguous()
+            ):
+                out_buffer = attn_out.view(active_token_count, 1, heads, head_dim)
         if save_kv_cache:
             self.token_to_kv_pool.set_kv_buffer(
                 layer=layer,
@@ -576,6 +587,7 @@ class MLUDSABackend(MLUMLABackend):
             block_tables=physical_slots,
             context_lens=sparse_context_lens,
             max_context_len=physical_slots.shape[1],
+            out=out_buffer,
         )
         if active_token_count == output_token_count:
             return out
