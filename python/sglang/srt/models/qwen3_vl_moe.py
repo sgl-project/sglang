@@ -205,6 +205,11 @@ QWEN_VL_IGNORE_SUFFIXES = (
 
 
 class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
+    # Same Qwen3VLMoeVisionModel as Qwen3-VL: vision attention, position
+    # embedding and rotary are per temporal patch, so a long video can be
+    # encoded one temporal patch per frame group.
+    video_frame_group_temporal_patches = 1
+
     def __init__(
         self,
         config: Qwen3VLMoeConfig,

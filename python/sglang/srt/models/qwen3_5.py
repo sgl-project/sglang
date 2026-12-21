@@ -2411,6 +2411,11 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
 
 
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
+    # Qwen3.5 uses the same Qwen3VLMoeVisionModel as Qwen3-VL, whose vision
+    # attention, position embedding and rotary are per temporal patch. Declare
+    # it here so long videos can be encoded by temporal-patch frame groups.
+    video_frame_group_temporal_patches = 1
+
     is_unused_checkpoint_weight = staticmethod(
         Qwen3_5ForCausalLM.is_unused_checkpoint_weight
     )
@@ -2623,6 +2628,10 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
     """Qwen3.5 MoE Vision-Language Model."""
+
+    # Same Qwen3VLMoeVisionModel and per-temporal-patch vision attention,
+    # position embedding and rotary as the dense Qwen3.5 model.
+    video_frame_group_temporal_patches = 1
 
     is_unused_checkpoint_weight = staticmethod(
         Qwen3_5ForCausalLM.is_unused_checkpoint_weight
