@@ -1493,10 +1493,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         when the step's accept is the sharded sampling accept, which reads only this rank's columns, instead of
         all-gathering the whole fp32 vocab inside the target forward. Sets the target LogitsProcessor's deferred
         gather; a step that needs the whole vocab gathers it after the forward (TargetVerifyExecutor.target_logits_on_shard). Off unless
-        every rank can: the sharded accept, no verify epilogue (it reads the logits inside the verify graph), no
-        attention DP or PP, no observer that reads the whole-vocab logits, a plain deferrable gather, the draft's
-        vocab shard being the target LM head's, and a row alignment for the shard that gives the accept the Triton
-        specialization it has on the gathered logits on every rank (bitwise the same accept)."""
+        every rank can, and unless some step could use the shard (a configuration where every step would gather
+        after the forward is slower than the knob off): the sharded accept, no verify epilogue (it reads the logits
+        inside the verify graph), no compact verify (it gathers after every forward), no block verification or
+        simulated acceptance (they read the whole vocab), no attention DP or PP, no observer that reads the
+        whole-vocab logits, fp32 LM-head logits (the sharded accept reads fp32), a plain deferrable gather, the
+        draft's vocab shard being the target LM head's, and a row alignment for the shard that gives the accept the
+        Triton specialization it has on the gathered logits on every rank (bitwise the same accept)."""
         if not envs.SGLANG_INKLING2_DSPARK_SHARDED_VERIFY.get():
             return None
         processors = [
@@ -1515,6 +1518,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             reason = "the sampling accept does not run on the vocab shards"
         elif self._verify_epilogue is not None:
             reason = "the verify epilogue reads the logits inside the verify graph"
+        elif self._verify_planner.is_compact_mode:
+            reason = "compact verify gathers the logits after every forward"
+        elif get_spec().speculative_use_block_verification:
+            reason = "block verification accepts on the whole vocab"
+        elif self._simulated_num_correct_drafts is not None:
+            reason = "simulated acceptance reads the whole-vocab logits"
         elif parallel.attn_dp_enabled:
             reason = "attention DP"
         elif parallel.pp_size != 1 or not self._hosts_draft:
@@ -1529,6 +1538,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             reason = f"{len(processors)} target LogitsProcessors"
         elif processor.final_logit_softcapping:
             reason = "the logits softcap follows the gather"
+        elif not (processor.use_fp32_lm_head or processor.use_fp32_lm_head_output):
+            reason = "the LM head does not output fp32 logits"
         elif (
             not processor.do_tensor_parallel_all_gather
             or processor.use_attn_tp_group
