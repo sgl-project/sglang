@@ -53,23 +53,34 @@ class TestShardedAcceptTargetOffset(CustomTestCase):
         # width % 16 != 0 on a 16-aligned gathered row: hint 8 gives the shard the gathered rows' vectorization
         self._run(vocab=2016, start=0, width=504, align=8, temps=temps)
 
-    def test_default_reads_whole_vocab_at_vocab_start(self):
+    def _accept(self, **kw):
         from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
             accept_sampling_sharded,
         )
 
+        args = dict(
+            candidates=torch.zeros(1, 2, dtype=torch.int64, device="cuda"),
+            target_logits=torch.zeros(2, 8, device="cuda"),
+            draft_logits=torch.zeros(1, 1, 8, device="cuda"),
+            temperatures=torch.ones(1, device="cuda"),
+            vocab_start=4,
+            width=8,
+            gather_stacked=lambda x: x,
+            key=1,
+            offset=torch.zeros(1, dtype=torch.int64, device="cuda"),
+        )
+        return accept_sampling_sharded(**{**args, **kw})
+
+    def test_default_reads_whole_vocab_at_vocab_start(self):
         with self.assertRaises(AssertionError):
-            accept_sampling_sharded(
-                candidates=torch.zeros(1, 2, dtype=torch.int64, device="cuda"),
-                target_logits=torch.zeros(2, 8, device="cuda"),
-                draft_logits=torch.zeros(1, 1, 8, device="cuda"),
-                temperatures=torch.ones(1, device="cuda"),
-                vocab_start=4,
-                width=8,
-                gather_stacked=lambda x: x,
-                key=1,
-                offset=torch.zeros(1, dtype=torch.int64, device="cuda"),
-            )
+            self._accept()
+
+    def test_rejects_negative_offset_and_row_align_below_one(self):
+        with self.assertRaises(AssertionError):
+            self._accept(vocab_start=0, target_col_offset=-4, width=4)
+        for align in (0, -8):
+            with self.assertRaises(AssertionError):
+                self._accept(vocab_start=0, target_col_offset=0, target_row_align=align)
 
 
 if __name__ == "__main__":

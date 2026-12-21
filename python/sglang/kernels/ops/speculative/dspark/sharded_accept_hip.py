@@ -242,7 +242,8 @@ def accept_sampling_sharded(
     assert candidates.is_contiguous() and draft_logits.is_contiguous()
     assert vocab_start % 4 == 0, vocab_start
     target_off = vocab_start if target_col_offset is None else int(target_col_offset)
-    assert target_logits.shape[1] >= target_off + width
+    assert 0 <= target_off <= target_logits.shape[1] - width, target_off
+    assert target_row_align >= 1, target_row_align
     assert target_row_align == 1 or (
         target_logits.stride(0) % target_row_align == 0
         and target_off % target_row_align == 0
