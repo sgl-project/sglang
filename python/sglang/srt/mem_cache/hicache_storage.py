@@ -183,6 +183,9 @@ class PoolName(str, Enum):
     DRAFT = "draft"
     DRAFT_INDEXER = "draft_indexer"
     DRAFT_SWA = "draft_swa"
+    # PLE side states, addressed by the request's Mamba slot
+    SHORT_CONV = "short_conv"
+    NGRAM = "ngram"
 
     def __str__(self) -> str:
         return self.value
