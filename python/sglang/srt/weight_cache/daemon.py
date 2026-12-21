@@ -199,6 +199,8 @@ class WeightCacheDaemon:
 
     publication_id: Optional[str] = None
 
+    snapshot_publisher = None
+
     def __init__(
         self,
         server_args: "ServerArgs",
@@ -306,7 +308,18 @@ class WeightCacheDaemon:
 
         # A raw loader can run its own collectives. Only the local export is
         # safe to catch and report to the other owners.
-        spec, memory_before_load = self._load_weights()
+        spec, memory_before_load, snapshot_loader = self._load_weights()
+        if snapshot_loader is not None:
+            current_platform.synchronize()
+            self._release_vmm_model()
+            manifest = snapshot_loader.publish_snapshot()
+            self.publication_id = manifest.version
+            logger.info(
+                "Published VMM snapshot %s (%d storages)",
+                manifest.version,
+                len(manifest.storages),
+            )
+            return
         try:
             check_export_placement(spec)
             self._export_weights(memory_before_load, spec.quant_method)
@@ -344,10 +357,6 @@ class WeightCacheDaemon:
         if self.transport_name == TORCH_IPC_BACKEND:
             self._assert_ipc_compatible_allocator()
         current_platform.set_device(current_platform.get_device(self.gpu_id))
-        # Pick the transport before loading, so an unusable one fails fast.
-        self.transport_backend = create_daemon_transport_backend(
-            self.transport_name, self.gpu_id
-        )
 
         # Reduce thread contention during multi-process loading
         torch.set_num_threads(1)
@@ -374,7 +383,7 @@ class WeightCacheDaemon:
         from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
         from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 
-        from .config import build_load_spec, path_checkpoint_id
+        from .config import build_load_spec, path_checkpoint_id, supports_vmm_snapshot
 
         # Weight post-processing reads these process-wide kernel choices (such as
         # the AITER expert shuffle), so set them as the scheduler does before loading.
@@ -424,7 +433,22 @@ class WeightCacheDaemon:
                 device=torch.device(current_platform.device_type, self.gpu_id),
             )
             # Two formats can select the same files but use different collectives.
+            use_snapshot = (
+                self.transport_name == VMM_FD_BACKEND
+                and supports_vmm_snapshot(spec, self.load_format)
+            )
+            # Probe the selected implementation before any rank loads weights.
+            if use_snapshot:
+                from .local_daemon import LocalDaemonPublisher
+
+                self.snapshot_publisher = LocalDaemonPublisher.for_device(self.gpu_id)
+            else:
+                self.transport_backend = create_daemon_transport_backend(
+                    self.transport_name, self.gpu_id
+                )
             settings = (
+                self.transport_name,
+                use_snapshot,
                 spec.digest(include_rank=False),
                 load_format_identity(self.load_format),
             )
@@ -457,7 +481,20 @@ class WeightCacheDaemon:
 
         # No runner selects this model's values: bind its layout for the build.
         shared_experts = resolve_model_shared_experts(model_config, load_config)
-        loader = get_model_loader(load_config=load_config, model_config=model_config)
+        if use_snapshot:
+            from .snapshot_loader import SnapshotLoader, SnapshotSelection
+
+            loader = SnapshotLoader(
+                dataclasses.replace(
+                    load_config, fallback_load_format=load_config.load_format
+                ),
+                publisher=self.snapshot_publisher,
+                selection=SnapshotSelection(spec, version=None),
+            )
+        else:
+            loader = get_model_loader(
+                load_config=load_config, model_config=model_config
+            )
         with get_model().override(shared_experts=shared_experts):
             self.model = loader.load_model(
                 model_config=model_config,
@@ -470,7 +507,7 @@ class WeightCacheDaemon:
             f"Model loaded from disk in {elapsed:.2f}s"
         )
 
-        return spec, memory_before_load
+        return spec, memory_before_load, loader if use_snapshot else None
 
     def _export_weights(self, memory_before_load: int, quant_method: str) -> None:
         # Ensure every post-processing kernel has retired before we export the
@@ -554,6 +591,19 @@ class WeightCacheDaemon:
                         f"engine itself), or use --weight-cache-transport vmm_fd."
                     )
 
+    def _release_vmm_model(self):
+        # Packing consumes detached storage aliases. The daemon never runs
+        # the model, so release its object graph before moving any bytes.
+        if hasattr(self.model, "release_moe_layer_registry"):
+            self.model.release_moe_layer_registry()
+        self.model = None
+        from sglang.srt.layers.rotary_embedding.factory import _ROPE_DICT
+
+        # This process-wide cache also owns model buffers. The standalone
+        # daemon loads one model and does not need to construct another.
+        _ROPE_DICT.clear()
+        gc.collect()
+
     def _export_state(self, *, preserve_aiter_shuffle=False):
         """Export model state entries through the selected transport backend."""
         self.state_entries.clear()
@@ -591,17 +641,7 @@ class WeightCacheDaemon:
         non_persistent_count = len(state_tensors) - len(state_dict_names)
 
         if self.transport_name == VMM_FD_BACKEND:
-            # Packing consumes detached storage aliases. The daemon never runs
-            # the model, so release its object graph before moving any bytes.
-            if hasattr(self.model, "release_moe_layer_registry"):
-                self.model.release_moe_layer_registry()
-            self.model = None
-            from sglang.srt.layers.rotary_embedding.factory import _ROPE_DICT
-
-            # This process-wide cache also owns model buffers. The standalone
-            # daemon loads one model and does not need to construct another.
-            _ROPE_DICT.clear()
-            gc.collect()
+            self._release_vmm_model()
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
         if preserve_aiter_shuffle:
             for name, entry in self.state_entries.items():
@@ -730,6 +770,7 @@ class WeightCacheDaemon:
     def _handle_connection(self, conn: socket.socket):
         """Handle a single client connection."""
         req = recv_msg(conn)
+        publisher = self.snapshot_publisher
 
         try:
             if req.get("type") == "handshake":
@@ -739,13 +780,17 @@ class WeightCacheDaemon:
                     {
                         "status": "ok",
                         "protocol_version": PROTOCOL_VERSION,
-                        "transport_backend": self.transport_backend.name,
+                        "transport_backend": (
+                            publisher.backend_name
+                            if publisher is not None
+                            else self.transport_backend.name
+                        ),
                         "publication_id": self.publication_id,
                     },
                 )
                 req = recv_msg(conn)
 
-            if req.get("type") == "fetch_state":
+            if req.get("type") in ("fetch_state", "fetch_snapshot"):
                 # Reject legacy clients before they reach config or IPC handling.
                 check_protocol_version(req.get("protocol_version"))
         except ProtocolVersionError as e:
@@ -760,15 +805,28 @@ class WeightCacheDaemon:
             return
 
         if req.get("type") == "query_config":
-            # Client asks for config without requesting handles
-            send_msg(
-                conn,
-                {
-                    "status": "ok",
-                    "config": self.config,
-                    "publication_id": self.publication_id,
-                },
-            )
+            # Configuration probes need no payload. A reader may opt into
+            # receiving the manifest with this reply, before rank agreement.
+            reply = {
+                "status": "ok",
+                "config": self.config,
+                "publication_id": self.publication_id,
+                "snapshot": publisher is not None,
+            }
+            if publisher is not None and req.get("accept_snapshot"):
+                reply.update(manifest=publisher.encoded_manifest, pid=os.getpid())
+            send_msg(conn, reply)
+
+        elif req.get("type") == "fetch_snapshot":
+            if (
+                publisher is None
+                or req.get("version") != self.publication_id
+                or req.get("spec_digest") != publisher.spec_digest
+            ):
+                send_msg(conn, {"status": "error", "message": "Unknown VMM snapshot"})
+                return
+            send_msg(conn, {"status": "ok", "version": self.publication_id})
+            publisher.transport.send(conn)
 
         elif req.get("type") == "fetch_state":
             # Client requests full state with IPC handles
@@ -780,6 +838,29 @@ class WeightCacheDaemon:
                     f"Config mismatch: {mismatches}"
                 )
                 send_msg(conn, {"status": "mismatch", "daemon_config": self.config})
+                return
+
+            if publisher is not None:
+                if not req.get("accept_snapshot"):
+                    send_msg(
+                        conn,
+                        {
+                            "status": "error",
+                            "message": "Upgrade the client to load VMM snapshots",
+                        },
+                    )
+                    return
+                send_msg(
+                    conn,
+                    {
+                        "status": "ok",
+                        "config": self.config,
+                        "transport_backend": publisher.backend_name,
+                        "manifest": publisher.encoded_manifest,
+                        "pid": os.getpid(),
+                        "publication_id": self.publication_id,
+                    },
+                )
                 return
 
             logger.info(
@@ -819,6 +900,9 @@ class WeightCacheDaemon:
             del self.model
             self.model = None
         self.state_entries.clear()
+        if self.snapshot_publisher is not None:
+            self.snapshot_publisher.transport.close()
+            self.snapshot_publisher = None
         if self.transport_backend is not None:
             # Release any model references before closing transport resources.
             self.transport_backend.close()

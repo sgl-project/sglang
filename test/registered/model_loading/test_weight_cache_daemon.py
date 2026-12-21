@@ -555,7 +555,7 @@ class _VmmFdVariant:
     stay what they were right before the kill.
     """
 
-    # The torch_ipc fixture it matches is compared with a disk load already.
+    # Dense TP2 also checks the VMM snapshot against a raw checkpoint below.
     compare_with_disk = False
 
     @classmethod
@@ -574,12 +574,19 @@ class _VmmFdVariant:
             super().setUpClass()
             super().tearDownClass()
         cls.reference_outputs = _GREEDY_OUTPUTS[key]
+        cls.compare_with_disk = model == DEFAULT_MODEL and cls.tp_size == 2
         cls.daemon_args = daemon_args + VMM_FD_ARGS
         cls.server_args = server_args + VMM_FD_ARGS
         super().setUpClass()
 
     def test_loaded_via_vmm_fd(self):
         logs = _read_logs(self.log_files)
+        if self.model == DEFAULT_MODEL and current_platform.is_cuda():
+            self.assertEqual(
+                logs.count("Loaded model via IPC using VMM snapshot"),
+                self.tp_size,
+                "Expected every Qwen3 rank to install and validate a snapshot.",
+            )
         self.assertEqual(
             logs.count("vmm_fd: mapped"),
             self.tp_size,

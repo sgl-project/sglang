@@ -28,6 +28,7 @@ from sglang.srt.platforms import current_platform
 
 from .config import build_load_spec, path_checkpoint_id
 from .coordinator import RankMessage, sync_ranks, sync_result
+from .local_daemon import LocalDaemonSource
 from .protocol import (
     PROTOCOL_VERSION,
     check_ipc_quant_support,
@@ -38,6 +39,7 @@ from .protocol import (
     resolve_cache_quantization,
     send_msg,
 )
+from .snapshot_loader import SnapshotLoader
 from .transport import (
     AUTO_BACKEND,
     TORCH_IPC_BACKEND,
@@ -121,6 +123,7 @@ class WeightCacheModelLoader(BaseModelLoader):
         In client mode, falls back to DefaultModelLoader.
         """
         self.preloaded_weights_bytes = 0
+        self.has_shared_weights = False
         tic = time.perf_counter()
 
         group = resolve_load_group(self.load_config.load_group)
@@ -139,6 +142,22 @@ class WeightCacheModelLoader(BaseModelLoader):
                 "[WeightCacheModelLoader] No rank found a daemon, loading from disk"
             )
             return self._fallback_load(model_config, device_config)
+
+        if isinstance(prepared, LocalDaemonSource):
+            loader = SnapshotLoader(
+                self.load_config, sources=(prepared,), selection=prepared.selection
+            )
+            model = loader.load_model(
+                model_config=model_config,
+                device_config=device_config,
+            )
+            self.preloaded_weights_bytes = loader.preloaded_weights_bytes
+            self.has_shared_weights = loader.has_shared_weights
+            self._start_daemon_liveness_watchdog(prepared.pid, fatal=False)
+            logger.info(
+                "Loaded model via IPC using VMM snapshot %s", prepared.selection.version
+            )
+            return model
 
         cache_data, preloaded_bytes, quant_config = prepared
         # Constructors can use collectives. All peers must have finished
@@ -160,7 +179,7 @@ class WeightCacheModelLoader(BaseModelLoader):
     def _prepare_load(self, group, model_config, device_config):
         """Choose a publication before requesting handles, then prepare the local model."""
         collective = group is not None and group.world_size > 1
-        spec, publication = None, None
+        spec, publication, backend = None, None, None
         try:
             # Check quantization even on a miss. Keep the single-rank fast path
             # on its original connection, with the handshake before spec creation.
@@ -173,7 +192,7 @@ class WeightCacheModelLoader(BaseModelLoader):
                 device=getattr(device_config, "device", None),
             )
             if collective:
-                spec, publication, backend = self._query_publication(
+                spec, publication, backend, source = self._query_publication(
                     model_config, device_config
                 )
                 if publication is None and self.weight_cache_mode == "daemon":
@@ -183,6 +202,7 @@ class WeightCacheModelLoader(BaseModelLoader):
                         spec.digest(include_rank=False) if spec is not None else None,
                         publication,
                         backend,
+                        source is not None,
                         self.weight_cache_mode,
                         load_format_identity(self._fallback_load_format),
                     )
@@ -193,14 +213,18 @@ class WeightCacheModelLoader(BaseModelLoader):
             raise
         if collective:
             sync_ranks(group=group, message=RankMessage(agree=agree))
-            if publication is None:
-                return None
+            if publication is None or source is not None:
+                return source
 
         previous = self._transport_backend
         try:
             with sync_result(group=group):
                 result = self._fetch_from_cache(
-                    model_config, device_config, spec=spec, publication=publication
+                    model_config,
+                    device_config,
+                    spec=spec,
+                    publication=publication,
+                    expected_backend=backend,
                 )
                 if result is None:
                     if publication is not None:
@@ -208,6 +232,8 @@ class WeightCacheModelLoader(BaseModelLoader):
                             "Weight cache daemon disappeared after lookup"
                         )
                     return None
+                if isinstance(result, LocalDaemonSource):
+                    return result
                 return self._prepare_install(model_config, result)
         except BaseException:
             # An earlier successful load can still own the previous mappings.
@@ -218,22 +244,11 @@ class WeightCacheModelLoader(BaseModelLoader):
     def _query_publication(self, model_config, device_config):
         sock = self._connect_to_daemon(device_config)
         if sock is None:
-            return None, None, None
+            return None, None, None, None
         # Each daemon serves one connection at a time. Holding the socket
         # across a collective could deadlock two engines loading concurrently.
         with sock:
-            backend = handshake_with_daemon(sock)
-            send_msg(sock, {"type": "query_config"})
-            reply = recv_msg(sock)
-        publication = reply.get("publication_id")
-        if (
-            reply.get("status") != "ok"
-            or not isinstance(publication, str)
-            or not publication
-        ):
-            raise RuntimeError(
-                "Multi-rank loading requires a daemon with a publication ID"
-            )
+            backend, reply = LocalDaemonSource.query(sock)
         # Only fingerprint a hit. The disk loader can support checkpoint
         # layouts that the IPC fingerprint cannot describe.
         spec = self._build_spec(model_config, device_config)
@@ -242,7 +257,15 @@ class WeightCacheModelLoader(BaseModelLoader):
             raise RuntimeError(f"Daemon config mismatch: {mismatches}")
         check_served_transport(self.weight_cache_transport, backend)
         check_hip_vmm_support(backend, spec.quant_method)
-        return spec, publication, backend
+        source = None
+        if reply.get("snapshot"):
+            source = LocalDaemonSource.from_reply(
+                spec=spec,
+                backend=backend,
+                reply=reply,
+                connect=lambda: self._connect_to_daemon(device_config),
+            )
+        return spec, reply["publication_id"], backend, source
 
     def _prepare_install(self, model_config, cache_data):
         from sglang.srt.model_loader.loader import _get_quantization_config
@@ -611,8 +634,14 @@ class WeightCacheModelLoader(BaseModelLoader):
         )
 
     def _fetch_from_cache(
-        self, model_config, device_config, *, spec=None, publication=None
-    ) -> Optional[dict]:
+        self,
+        model_config,
+        device_config,
+        *,
+        spec=None,
+        publication=None,
+        expected_backend=None,
+    ) -> Optional[dict | LocalDaemonSource]:
         sock = self._connect_to_daemon(device_config)
         if sock is None:
             return None
@@ -620,6 +649,8 @@ class WeightCacheModelLoader(BaseModelLoader):
             announced_transport = handshake_with_daemon(
                 sock, expected_publication=publication
             )
+            if publication is not None and announced_transport != expected_backend:
+                raise RuntimeError("Daemon changed transport after selection")
             if spec is None:
                 spec = self._build_spec(model_config, device_config)
 
@@ -638,6 +669,7 @@ class WeightCacheModelLoader(BaseModelLoader):
                 sock,
                 {
                     "type": "fetch_state",
+                    "accept_snapshot": publication is None,
                     "protocol_version": PROTOCOL_VERSION,
                     "config": engine_config,
                 },
@@ -676,6 +708,15 @@ class WeightCacheModelLoader(BaseModelLoader):
                     "to verify the unquantized weight layout. Upgrade the daemon."
                 )
             check_hip_vmm_support(backend_name, spec.quant_method)
+            if "manifest" in result:
+                if publication is not None:
+                    raise RuntimeError("Daemon changed snapshot format after selection")
+                return LocalDaemonSource.from_reply(
+                    spec=spec,
+                    backend=announced_transport,
+                    reply=result,
+                    connect=lambda: self._connect_to_daemon(device_config),
+                )
             self._transport_backend = get_client_transport_backend(backend_name)
             result = self._transport_backend.recv_fetch_state_response(sock, result)
             return result
