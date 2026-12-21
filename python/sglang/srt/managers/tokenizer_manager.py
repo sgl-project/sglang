@@ -5504,13 +5504,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not obj.lora_path:
             return
 
-        if not self.enable_lora:
-            first_adapter = (
-                obj.lora_path
-                if isinstance(obj.lora_path, str)
-                else next((a for a in obj.lora_path if a), None)
-            )
+        first_adapter = (
+            obj.lora_path
+            if isinstance(obj.lora_path, str)
+            else next((a for a in obj.lora_path if a is not None), None)
+        )
+        if first_adapter is None:
+            return
 
+        if not self.enable_lora:
             raise ValueError(
                 f"LoRA adapter '{first_adapter}' was requested, but LoRA is not enabled. "
                 "Please launch the server with --enable-lora flag and preload adapters "
@@ -5521,9 +5523,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     async def _resolve_lora_path(self, obj: Union[GenerateReqInput, EmbeddingReqInput]):
         if isinstance(obj.lora_path, str):
-            unique_lora_paths = set([obj.lora_path])
+            unique_lora_paths = {obj.lora_path}
         else:
-            unique_lora_paths = set(obj.lora_path)
+            unique_lora_paths = {p for p in obj.lora_path if p is not None}
+
+        if not unique_lora_paths:
+            return
 
         if (
             get_lora().max_host_loras is not None
