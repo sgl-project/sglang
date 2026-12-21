@@ -31,7 +31,6 @@ def _make_qsa_pool(
     *,
     dtype: torch.dtype = torch.bfloat16,
     num_device_pages: int = 16,
-    index_pages_total: int = 48,
     layers: list[int] = _LAYERS,
     head_num: int = 2,
     head_dim: int = 256,
@@ -54,7 +53,8 @@ def _make_qsa_pool(
         qsa_token_topk=qsa_token_topk,
         num_request_slots=8,
         qsa_indexer_dtype=qsa_indexer_dtype,
-        qsa_index_buf_size=_PAGE * index_pages_total,
+        # Device and 2x host pools each reserve one padding page.
+        qsa_index_buf_size=_PAGE * (3 * num_device_pages + 2),
     )
 
 
@@ -130,7 +130,7 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
         self.addCleanup(reset_context)
 
     def test_qsa_preserve_index_and_indexer_page_table_across_demoted_pages(self):
-        pool = _make_qsa_pool(num_device_pages=16, index_pages_total=48)
+        pool = _make_qsa_pool()
         req_pool = ReqToTokenPool(
             size=4, row_width=512, device="cuda", enable_memory_saver=False
         )
@@ -167,9 +167,12 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
             buf.view(torch.uint8)[rows] = vals.view(torch.uint8)
             expected_idx.append(vals)
 
-        # Demote pages 0..2 to host pages [5, 8, 12]; keep page 3 resident on GPU.
+        # Include the last host page in the demotion and keep page 4 resident.
         demote_dev = dev_tokens[: 3 * _PAGE]
-        host_pages = torch.tensor([5, 8, 12], dtype=torch.int64, device="cuda")
+        last_host_page = host_pool.size // _PAGE - 1
+        host_pages = torch.tensor(
+            [5, 8, last_host_page], dtype=torch.int64, device="cuda"
+        )
         demote_host = (
             host_pages[:, None] * _PAGE + torch.arange(_PAGE, device="cuda")
         ).reshape(-1)
@@ -186,7 +189,7 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
         expected_pages = [
             cache.base_pages + 5,
             cache.base_pages + 8,
-            cache.base_pages + 12,
+            pool.qsa_index_pages - 1,
             4,
         ]
         self.assertEqual(table[0].tolist(), expected_pages)
@@ -701,11 +704,16 @@ class TestQSAHiSparseGlobalLRU(CustomTestCase):
             max_host_slots=1024,
             device="cuda",
         )
+        with self.assertRaisesRegex(ValueError, "index expansion"):
+            cache.attach_host_pool(
+                SimpleNamespace(layout="layer_first", size=34 * _PAGE)
+            )
         with self.assertRaisesRegex(ValueError, "page_head"):
-            cache.attach_host_pool(SimpleNamespace(layout="page_head"))
+            cache.attach_host_pool(SimpleNamespace(layout="page_head", size=1024))
 
         unpinned = SimpleNamespace(
             layout="layer_first",
+            size=1024,
             k_data_refs=[
                 torch.zeros((1024, 2, 256), dtype=torch.bfloat16) for _ in range(2)
             ],
