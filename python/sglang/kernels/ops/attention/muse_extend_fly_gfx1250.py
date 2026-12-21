@@ -107,6 +107,10 @@ from flydsl.expr.rocdl import tdm_ops
 from flydsl.expr.typing import T
 from flydsl.expr.utils.arith import _to_raw as _raw
 
+from sglang.kernels.ops.attention.muse_extend_gfx1250 import (
+    _q_fp8_from_partials_kernel,
+)
+
 # ============================================================================
 # Threadgroup / arch constants
 # ============================================================================
@@ -3546,37 +3550,6 @@ def _kv_store_q_absmax_kernel(
     tl.store(VC + cache, v, mask=(slot >= 0)[:, None])
 
 
-@triton.jit
-def _q_fp8_from_partials_kernel(
-    Q,
-    PART,
-    OUT,
-    DESCALE,
-    n,
-    n_part,
-    q_stride,
-    QW: tl.constexpr,
-    BQW: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BP: tl.constexpr,
-):
-    # quantize_q_fp8's per-tensor scale and rounding, from the partial maxima.
-    pid = tl.program_id(0)
-    p = tl.arange(0, BP)
-    amax = tl.max(tl.load(PART + p, mask=p < n_part, other=0.0), axis=0)
-    descale = tl.maximum(amax * (1.0 / 448.0), 1e-12)
-    if pid == 0:
-        tl.store(DESCALE, descale)
-    t = pid * BLOCK_T + tl.arange(0, BLOCK_T)
-    c = tl.arange(0, BQW)
-    mask = (t < n)[:, None] & (c < QW)[None, :]
-    q = tl.load(Q + t[:, None] * q_stride + c[None, :], mask=mask, other=0.0).to(
-        tl.float32
-    )
-    q = tl.math.div_rn(q, descale).to(tl.float8e4nv, fp_downcast_rounding="rtne")
-    tl.store(OUT + t.to(tl.int64)[:, None] * QW + c[None, :], q, mask=mask)
-
-
 def muse_extend_attention_fly_gfx1250(
     q,
     k,
@@ -3594,52 +3567,63 @@ def muse_extend_attention_fly_gfx1250(
     window=0,
     block_t=8,
     warps=4,
+    stored=None,
 ):
     """Prefix-free extend (every request's KV is exactly its query tokens) from this step's BF16 ``q [tokens, heads *
     64]`` and ``k`` / ``v [tokens, KV heads, 64]`` (rows may be strided): stores FP8 K/V at ``cache_loc`` (through
     ``swa_mapping`` when given) of the cache [slots, KV heads, 64], quantizes Q per tensor as ``quantize_q_fp8`` does,
     and runs the FlyDSL kernel on contiguous FP8 copies of K/V; ``window`` > 0 = sliding (key visible when
-    q - window < key <= q). Writes ``out [tokens, heads, 64]`` BF16."""
+    q - window < key <= q). Writes ``out [tokens, heads, 64]`` BF16.
+
+    ``stored`` = (k8, v8, partials): a producer (``fused_qk_norm_kv_store``) already wrote this step's FP8 K/V
+    into the cache and into the contiguous copies ``k8`` / ``v8`` [tokens, KV heads * 64] and reduced ``q``'s
+    per-block |q| maxima into ``partials`` [cdiv(tokens, block_t)]; the store / absmax kernel is skipped and
+    ``k`` / ``v`` / ``cache_loc`` are not read."""
     n, hk, d = k.shape
     q = q.reshape(n, -1)
     qw, kw = q.shape[1], hk * d
-    assert (
-        q.stride(1) == 1
-        and k.stride(1) == v.stride(1) == d
-        and k.stride(2) == v.stride(2) == 1
-    )
-    assert k_cache.is_contiguous() and v_cache.is_contiguous()
-    k8 = torch.empty((n, hk, d), dtype=k_cache.dtype, device=q.device)
-    v8 = torch.empty_like(k8)
+    assert q.stride(1) == 1
     q8 = torch.empty((n, qw), dtype=torch.float8_e4m3fn, device=q.device)
     q_descale = torch.empty(1, dtype=torch.float32, device=q.device)
     n_part = triton.cdiv(n, block_t)
-    part = torch.empty(n_part, dtype=torch.float32, device=q.device)
     bqw = triton.next_power_of_2(qw)
-    _kv_store_q_absmax_kernel[(n_part,)](
-        q,
-        k,
-        v,
-        k_cache,
-        v_cache,
-        k8,
-        v8,
-        cache_loc,
-        swa_mapping,
-        k_descale,
-        v_descale,
-        part,
-        n,
-        q.stride(0),
-        k.stride(0),
-        v.stride(0),
-        QW=qw,
-        BQW=bqw,
-        KW=kw,
-        BLOCK_T=block_t,
-        HAS_MAP=swa_mapping is not None,
-        num_warps=warps,
-    )
+    if stored is not None:
+        k8, v8, part = stored
+        assert k8.shape == v8.shape == (n, kw) and part.numel() == n_part
+        assert k8.dtype == v8.dtype == k_cache.dtype and k8.is_contiguous()
+        assert v8.is_contiguous() and part.dtype == torch.float32
+        k8 = k8.view(n, hk, d)
+        v8 = v8.view(n, hk, d)
+    else:
+        assert k.stride(1) == v.stride(1) == d and k.stride(2) == v.stride(2) == 1
+        assert k_cache.is_contiguous() and v_cache.is_contiguous()
+        k8 = torch.empty((n, hk, d), dtype=k_cache.dtype, device=q.device)
+        v8 = torch.empty_like(k8)
+        part = torch.empty(n_part, dtype=torch.float32, device=q.device)
+        _kv_store_q_absmax_kernel[(n_part,)](
+            q,
+            k,
+            v,
+            k_cache,
+            v_cache,
+            k8,
+            v8,
+            cache_loc,
+            swa_mapping,
+            k_descale,
+            v_descale,
+            part,
+            n,
+            q.stride(0),
+            k.stride(0),
+            v.stride(0),
+            QW=qw,
+            BQW=bqw,
+            KW=kw,
+            BLOCK_T=block_t,
+            HAS_MAP=swa_mapping is not None,
+            num_warps=warps,
+        )
     _q_fp8_from_partials_kernel[(n_part,)](
         q,
         part,
@@ -3648,9 +3632,9 @@ def muse_extend_attention_fly_gfx1250(
         n,
         n_part,
         q.stride(0),
-        QW=qw,
-        BQW=bqw,
-        BLOCK_T=block_t,
+        W=qw,
+        BW=bqw,
+        BLOCK_R=block_t,
         BP=triton.next_power_of_2(n_part),
         num_warps=warps,
     )

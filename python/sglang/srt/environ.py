@@ -2790,6 +2790,10 @@ class Envs:
     SGLANG_ROCM_MUSE_QK_ROPE_CACHE = EnvBool(True)
     # Row cap of the fused QK norm / RoPE / cache-write kernel (one program per row and Q head, no limit of its own).
     SGLANG_ROCM_MUSE_QK_ROPE_CACHE_MAX_ROWS = EnvInt(512)
+    # gfx1250 prefill extends on the FP8 NHD pool: QK norm + RoPE + FP8 K/V store + |q| maxima in one kernel and the
+    # FP8 Q quantization of the extend from those maxima (2 launches for the former norm/RoPE, cache store, absmax
+    # and quant kernels). Off until validated.
+    SGLANG_ROCM_MUSE_PREFILL_QK_FUSED = EnvBool(False)
     # Row cap of the joint router + pooler GEMM; above 64 rows only the joint form (BM 128 row-major tile) serves.
     SGLANG_ROCM_MUSE_JOINT_ROUTER_MAX_ROWS = EnvInt(128)
     SGLANG_ROCM_MUSE_FUSED_UNPOOL_BOUNDARY = EnvBool(True)

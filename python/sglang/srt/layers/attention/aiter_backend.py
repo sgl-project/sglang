@@ -11,7 +11,7 @@ import inspect
 import logging
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 import triton
@@ -105,11 +105,13 @@ try:
         muse_extend_attention_gfx1250,
         muse_extend_gfx1250_applies,
         quantize_q_fp8,
+        quantize_q_fp8_from_partials,
     )
 except ImportError:
     muse_extend_attention_gfx1250 = None
     muse_extend_gfx1250_applies = None
     quantize_q_fp8 = None
+    quantize_q_fp8_from_partials = None
 try:
     from sglang.kernels.ops.attention.muse_extend_fly_gfx1250 import (
         muse_extend_attention_fly_gfx1250,
@@ -322,6 +324,55 @@ intra_batch_mode = True if _use_mla_ps_kernel else False
 
 # Muse Spark extend: FP8 Q on full layers from this many query tokens.
 _MUSE_EXTEND_FP8_MIN_Q = 256
+
+
+class MusePrefillQAbsmax:
+    """Hand-off from the Muse prefill QK-norm / RoPE / FP8 KV-store kernel (rocm_muse_spark.attention_kv_write) to
+    the extend: the per-block |q| maxima of the BF16 Q that kernel wrote, so ``_forward_extend_unified`` skips
+    its absmax pass, and, when that kernel also left this step's FP8 K/V as the contiguous copies the FlyDSL
+    extend reads (``fp8_kv`` = (k8, v8) [tokens, KV heads * 64]), those copies, so ``_muse_extend_fly`` skips its
+    own store / absmax kernel and still serves the batch. Matched on the Q storage, so a Q that was copied,
+    sliced or replaced on the way (padded rows, a non-dense view) takes the unfused path."""
+
+    def __init__(self):
+        self.q: Optional[torch.Tensor] = None
+        self.partials: Optional[torch.Tensor] = None
+        self.fp8_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+
+    def offer(
+        self,
+        q: torch.Tensor,
+        partials: torch.Tensor,
+        fp8_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> None:
+        self.q, self.partials, self.fp8_kv = q, partials, fp8_kv
+
+    def clear(self) -> None:
+        self.q = self.partials = self.fp8_kv = None
+
+    def _matches(self, q: torch.Tensor) -> bool:
+        offered = self.q
+        return not (
+            offered is None
+            or q.dtype != offered.dtype
+            or q.numel() != offered.numel()
+            or q.data_ptr() != offered.data_ptr()
+        )
+
+    def take(self, q: torch.Tensor) -> Optional[torch.Tensor]:
+        """The |q| partial maxima offered for ``q``, or None."""
+        return self.partials if self._matches(q) else None
+
+    def take_stored(
+        self, q: torch.Tensor
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """(k8, v8, partials) for the FlyDSL extend of ``q`` when the producer left the FP8 copies, or None."""
+        if self.fp8_kv is None or not self._matches(q):
+            return None
+        return self.fp8_kv[0], self.fp8_kv[1], self.partials
+
+
+MUSE_PREFILL_Q_ABSMAX = MusePrefillQAbsmax()
 # Full-layer GQA-folded verify (when the two-KV-head kernel is off): batch
 # floor, splits, BN, warps. 12 x 20K-120K contexts: 166 us vs 238 us for the 3D path.
 _MUSE_VERIFY_FULL_GQA = (8, 64, 64, 4)
@@ -1961,12 +2012,42 @@ class AiterAttnBackend(AttentionBackend):
         )
         return page_table, swa_page_table
 
+    def fly_serves_extend(
+        self, layer: RadixAttention, forward_batch: ForwardBatch, num_tokens: int
+    ) -> bool:
+        """Whether this batch's full extend of ``layer`` goes through the FlyDSL gfx1250 kernel
+        (``_muse_extend_fly``), whose values differ from the Triton kernel's at rounding level: a prefix-free
+        plain extend of at least ``_MUSE_EXTEND_FP8_MIN_Q`` tokens on a full layer or the 2047-key sliding
+        layer (the static gates of ``_muse_extend_fly`` assumed)."""
+        if not self.muse_extend_fly_gfx1250:
+            return False
+        window = layer.sliding_window_size
+        return (
+            forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch.spec_info is None
+            and forward_batch.extend_prefix_lens_cpu is not None
+            and not any(forward_batch.extend_prefix_lens_cpu)
+            and num_tokens >= _MUSE_EXTEND_FP8_MIN_Q
+            and (window is None or window <= -1 or window == 2047)
+        )
+
     def _muse_extend_fly(
-        self, q, k, v, layer, forward_batch, cache_loc, k_descale, v_descale, sinks
+        self,
+        q,
+        k,
+        v,
+        layer,
+        forward_batch,
+        cache_loc,
+        k_descale,
+        v_descale,
+        sinks,
+        stored=None,
     ):
         """Prefix-free FP8 extend on the gfx1250 FlyDSL kernel, which also stores this step's K/V where the
         ``launch_reshape_and_cache_flash`` path of ``forward_extend`` would and quantizes Q as
-        ``_forward_extend_unified`` does; None when that path does not apply."""
+        ``_forward_extend_unified`` does; None when that path does not apply. ``stored`` = (k8, v8, partials)
+        from the fused prefill producer: K/V are in the cache already, the kernel reads these copies."""
         window = 0
         if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
             if layer.sliding_window_size != 2047:
@@ -2036,6 +2117,7 @@ class AiterAttnBackend(AttentionBackend):
             max(forward_batch.extend_seq_lens_cpu),
             layer.scaling,
             window=window,
+            stored=stored,
         )
         return o.view(-1, hq * d)
 
@@ -2134,7 +2216,17 @@ class AiterAttnBackend(AttentionBackend):
             # Muse Spark A8 extend: FP8 Q with a per-tensor scale computed on the
             # device (no host sync) against the FP8 KV cache, as B200's trtllm_mha
             # runs it when the KV cache is FP8.
-            if quantize_q_fp8 is not None and fp8_dtype == torch.float8_e4m3fn:
+            q_absmax = (
+                MUSE_PREFILL_Q_ABSMAX.take(q_u)
+                if quantize_q_fp8_from_partials is not None
+                else None
+            )
+            if q_absmax is not None and fp8_dtype == torch.float8_e4m3fn:
+                # the fused prefill QK kernel already reduced |q| per token block
+                q_u, q_descale = quantize_q_fp8_from_partials(
+                    q_u.view(q_u.shape[0], -1), layer.tp_q_head_num, q_absmax
+                )
+            elif quantize_q_fp8 is not None and fp8_dtype == torch.float8_e4m3fn:
                 q_u, q_descale = quantize_q_fp8(
                     q_u.view(q_u.shape[0], -1), layer.tp_q_head_num
                 )
@@ -4969,12 +5061,26 @@ class AiterAttnBackend(AttentionBackend):
             k_descale = layer.k_scale if layer.k_scale is not None else self.k_scale
             v_descale = layer.v_scale if layer.v_scale is not None else self.v_scale
 
-        if save_kv_cache and k is not None and self.muse_extend_fly_gfx1250:
-            o = self._muse_extend_fly(
-                q, k, v, layer, forward_batch, cache_loc, k_descale, v_descale, sinks
-            )
-            if o is not None:
-                return o
+        if k is not None and self.muse_extend_fly_gfx1250:
+            # Without the store (the fused prefill producer of rocm_muse_spark.attention_kv_write already wrote
+            # this step's K/V) the FlyDSL kernel runs on the FP8 copies that producer left; a producer that
+            # left none hands the batch to the Triton extend over the stored pool.
+            stored = None if save_kv_cache else MUSE_PREFILL_Q_ABSMAX.take_stored(q)
+            if save_kv_cache or stored is not None:
+                o = self._muse_extend_fly(
+                    q,
+                    k,
+                    v,
+                    layer,
+                    forward_batch,
+                    cache_loc,
+                    k_descale,
+                    v_descale,
+                    sinks,
+                    stored=stored,
+                )
+                if o is not None:
+                    return o
 
         if k is not None:
             assert v is not None

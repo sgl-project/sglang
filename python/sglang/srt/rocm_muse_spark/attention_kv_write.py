@@ -11,10 +11,17 @@ attention layer with ``save_kv_cache=False``, the usual SGLang pattern for produ
 Both write exactly where and what the backend's own store would (FP8 with the layer's per-tensor scales, through
 the full -> SWA slot mapping on sliding layers), so they only engage when the backend reads K/V from the
 16-token NHD FP8 pages of the aiter unified-attention backend.
+
+* ``prefill_qk_norm_rope_kv_write`` (``SGLANG_ROCM_MUSE_PREFILL_QK_FUSED``, gfx1250): the prefill form for any row
+  count (plain TP and the Ulysses head-major rows alike). ``fused_qk_norm_kv_store`` does the norm / RoPE, the
+  FP8 K/V store, the per-block |q| maxima and, when the FlyDSL extend serves the batch, that kernel's
+  contiguous FP8 K/V copies in one launch; maxima and copies are handed to the backend
+  (``MUSE_PREFILL_Q_ABSMAX``) so its FP8 Q quantization for the extend kernel is one launch instead of two.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import NamedTuple
 
@@ -25,16 +32,27 @@ from sglang.kernels.ops.attention.qk_norm_rope_cache import (
     qkv_proj_qk_norm_rope_cache,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
+from sglang.srt.layers.attention.aiter_backend import (
+    MUSE_PREFILL_Q_ABSMAX,
+    AiterAttnBackend,
+)
+from sglang.srt.layers.attention.graph_utils import padded_extend_real_tokens
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
+from sglang.srt.rocm_muse_spark.muse_qk_norm import fused_qk_norm_kv_store
+from sglang.srt.utils.device import is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
 
 QK_ROPE_CACHE = envs.SGLANG_ROCM_MUSE_QK_ROPE_CACHE.get()
 FUSED_QKV_CACHE = envs.SGLANG_ROCM_MUSE_FUSED_QKV_CACHE.get()
 QK_ROPE_CACHE_MAX_ROWS = envs.SGLANG_ROCM_MUSE_QK_ROPE_CACHE_MAX_ROWS.get()
+PREFILL_QK_FUSED = envs.SGLANG_ROCM_MUSE_PREFILL_QK_FUSED.get()
 _logged: set = set()
+_gfx1250: bool | None = None
 
 
 class _KVWriteTarget(NamedTuple):
@@ -202,3 +220,112 @@ def qk_norm_rope_kv_write(
         target.k_scale,
         target.v_scale,
     )
+
+
+def _is_gfx1250() -> bool:
+    global _gfx1250
+    if _gfx1250 is None:
+        _gfx1250 = torch.version.hip is not None and is_gfx1250_supported()
+    return _gfx1250
+
+
+def _prefill_shape_ok(attention, forward_batch: ForwardBatch, rows: int) -> bool:
+    # The backend's own extend store (forward_extend -> launch_reshape_and_cache_flash at out_cache_loc) and the
+    # FP8 Q extend kernels (head_dim 64, EXTEND / MIXED without spec rows) are what this replaces.
+    mode = forward_batch.forward_mode
+    return (
+        attention.head_dim == 64
+        and attention.use_qk_norm
+        and not attention.use_attn_temperature_tuning
+        and mode.is_extend_or_draft_extend_or_mixed()
+        and forward_batch.spec_info is None
+        and not forward_batch.attn_attend_prefix_cache
+        and forward_batch.dcp_kv_mask is None
+        and forward_batch.out_cache_loc is not None
+        and forward_batch.out_cache_loc.numel() == rows
+        and not is_in_prefill_graph_scope()
+        and padded_extend_real_tokens(rows, forward_batch) is None
+    )
+
+
+def prefill_qk_norm_rope_kv_write(
+    attention,
+    positions: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    forward_batch: ForwardBatch,
+):
+    """(q, k, |q| block maxima, FP8 K/V copies or None) with K/V already in the FP8 cache, or None when the fused
+    prefill kernel does not apply (then the caller runs the unfused sequence). ``q`` / ``k`` / ``v``
+    [rows, heads * 64] may be strided row views of one buffer (the QKV projection or the Ulysses all-to-all
+    result). The copies (k8, v8) [rows, KV heads * 64] are written when the backend's FlyDSL extend serves this
+    batch (``fly_serves_extend``): they are that kernel's operands, so it keeps serving the batch instead of
+    giving way to the Triton extend because the K/V store it fuses has already happened."""
+    rows = q.shape[0]
+    if not (
+        PREFILL_QK_FUSED
+        and _is_gfx1250()
+        and rows > 0
+        and q.dim() == k.dim() == v.dim() == 2
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and q.stride(1) == k.stride(1) == v.stride(1) == 1
+        and k.shape == v.shape
+        and k.shape[0] == rows
+        and q.shape[1] == attention.num_heads * 64
+        and k.shape[1] == attention.num_kv_heads * 64
+        and positions.dim() == 1
+        and positions.shape[0] == rows
+        and _prefill_shape_ok(attention, forward_batch, rows)
+    ):
+        return None
+    rope = None
+    if attention.rotary_emb is not None:
+        rope = attention._fused_rope(positions)
+        if rope is None:
+            return None
+    target = _kv_write_target(attention, forward_batch)
+    if target is None:
+        return None
+    fly = getattr(get_attn_backend(), "fly_serves_extend", None)
+    fp8_copies = fly is not None and bool(fly(attention.attn, forward_batch, rows))
+    _note(
+        "prefill QK norm/RoPE/FP8 cache/|q| max"
+        + (" + FP8 K/V copies for the FlyDSL extend" if fp8_copies else ""),
+        rows,
+    )
+    return fused_qk_norm_kv_store(
+        q,
+        k,
+        v,
+        attention.head_dim,
+        attention.norm_eps,
+        attention.scale_query_by,
+        rope,
+        target.k_cache,
+        target.v_cache,
+        target.locations,
+        target.swa_mapping,
+        target.k_scale,
+        target.v_scale,
+        fp8_copies=fp8_copies,
+    )
+
+
+@contextlib.contextmanager
+def offered_q_absmax(
+    q: torch.Tensor,
+    partials: torch.Tensor | None,
+    fp8_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+):
+    """While active, the backend's extend may quantize this ``q`` from ``partials`` and, with ``fp8_kv`` (the
+    producer's FP8 K/V copies), run the FlyDSL extend on them (``MUSE_PREFILL_Q_ABSMAX``); a no-op without
+    partials."""
+    if partials is None:
+        yield
+        return
+    MUSE_PREFILL_Q_ABSMAX.offer(q, partials, fp8_kv)
+    try:
+        yield
+    finally:
+        MUSE_PREFILL_Q_ABSMAX.clear()

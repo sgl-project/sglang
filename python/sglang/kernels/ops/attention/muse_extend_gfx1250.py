@@ -328,6 +328,64 @@ def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8):
     return out.view(n, heads, w // heads), descale
 
 
+@triton.jit
+def _q_fp8_from_partials_kernel(
+    Q,
+    PART,
+    OUT,
+    DESCALE,
+    n_rows,
+    n_part,
+    stride_q,
+    W: tl.constexpr,
+    BW: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BP: tl.constexpr,
+):
+    # _q_fp8_kernel with the tensor maximum reduced from per-block partial maxima (max is exact in any order);
+    # also the Q quantization of muse_extend_fly_gfx1250 (its own partials).
+    pid = tl.program_id(0)
+    p = tl.arange(0, BP)
+    amax = tl.max(tl.load(PART + p, mask=p < n_part, other=0.0), axis=0)
+    descale = tl.maximum(amax * (1.0 / 448.0), 1e-12)
+    if pid == 0:
+        tl.store(DESCALE, descale)
+    r = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+    r64 = r.to(tl.int64)
+    c = tl.arange(0, BW)
+    mask = (r < n_rows)[:, None] & (c < W)[None, :]
+    q = tl.load(Q + r64[:, None] * stride_q + c[None, :], mask=mask, other=0.0).to(
+        tl.float32
+    )
+    q = tl.math.div_rn(q, descale).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+    tl.store(OUT + r64[:, None] * W + c[None, :], q, mask=mask)
+
+
+def quantize_q_fp8_from_partials(
+    q: torch.Tensor, heads: int, partials: torch.Tensor, block_rows: int = 8
+):
+    """``quantize_q_fp8`` whose |q| maximum comes from ``partials`` [P] fp32 (per-block maxima of ``q``, e.g. the
+    side output of ``fused_qk_norm_kv_store``) instead of an absmax pass over ``q``: one launch, the same bytes."""
+    n, w = q.shape
+    descale = torch.empty(1, dtype=torch.float32, device=q.device)
+    out = torch.empty((n, w), dtype=torch.float8_e4m3fn, device=q.device)
+    n_part = partials.numel()
+    _q_fp8_from_partials_kernel[(triton.cdiv(n, block_rows),)](
+        q,
+        partials,
+        out,
+        descale,
+        n,
+        n_part,
+        q.stride(0),
+        W=w,
+        BW=triton.next_power_of_2(w),
+        BLOCK_R=block_rows,
+        BP=triton.next_power_of_2(n_part),
+    )
+    return out.view(n, heads, w // heads), descale
+
+
 def muse_extend_gfx1250_applies(q: torch.Tensor, k_cache: torch.Tensor) -> bool:
     """FP8 Q [tokens, 8 * KV heads, 64] over a paged FP8 KV cache [pages, page, KV heads, 64]."""
     return (
