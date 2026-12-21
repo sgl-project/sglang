@@ -154,6 +154,14 @@ ensure_httpx() {
   install_with_retry docker exec "$CI_CONTAINER_NAME" pip install --cache-dir=/sgl-data/pip-cache --upgrade 'httpx>=0.25.0'
 }
 
+# What this job runs on: every pip package, with the commit of the ones
+# installed from git. Never fails the job.
+print_env() {
+  echo "::group::pip freeze"
+  docker exec "$CI_CONTAINER_NAME" pip freeze || true
+  echo "::endgroup::"
+}
+
 # shellcheck source=scripts/ci/utils/git_clone_with_retry.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../utils/git_clone_with_retry.sh"
 
@@ -350,6 +358,7 @@ fi
 
 if [[ -n "${SKIP_AITER_BUILD}" ]]; then
   ensure_httpx
+  print_env
   exit 0
 fi
 
@@ -529,6 +538,8 @@ echo "[CI-AITER-CHECK] === AITER VERSION CHECK END ==="
 # Must be the final pip operation: force httpx>=0.25.0 so the anthropic SDK can
 # construct its httpx transport (see ensure_httpx definition above).
 ensure_httpx
+
+print_env
 
 
 # # Clear pre-built AITER kernels from Docker image to avoid segfaults

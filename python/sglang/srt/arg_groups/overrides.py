@@ -177,6 +177,10 @@ def record_foreign_defaults(
     return result
 
 
+def caller_supplied(server_args: Any, field: str) -> bool:
+    return server_args._raw_input[field] is not None
+
+
 def resolution_result(server_args: Any, field: str, default: Any = None) -> Any:
     """Read the last declaration, then raw input, then the declared fallback.
 
@@ -336,6 +340,39 @@ def _muse_spark_overrides(server_args: Any, hf_config: Any) -> dict:
     return overrides
 
 
+@_register_for("ZayaForCausalLM")
+def _zaya_overrides(server_args: Any, hf_config: Any) -> dict:
+    from sglang.srt.configs.zaya import ZayaConfig
+
+    cfg = resolving_view(server_args)
+    if attn_dp_enabled_of(cfg):
+        raise ValueError(
+            "ZayaForCausalLM does not support data-parallel attention "
+            "(--enable-dp-attention). Disable DP attention or use tensor parallelism."
+        )
+    zaya_use_eda = hf_config.zaya_use_eda if isinstance(hf_config, ZayaConfig) else True
+    if cfg.pp_size > 1 and zaya_use_eda:
+        raise ValueError(
+            "ZayaForCausalLM with EDA routing (zaya_use_eda=True) does not "
+            "support pipeline parallelism (--pp-size > 1)."
+        )
+    # Zaya's no-buffer convolution state requires unit pages. The SM100
+    # defaults (TRTLLM MHA and FA4) both force larger pages.
+    if get_platform().is_sm100 and not cfg.disable_radix_cache:
+        if "fa4" in (
+            cfg.attention_backend,
+            cfg.prefill_attention_backend,
+            cfg.decode_attention_backend,
+        ):
+            raise ValueError(
+                "Zaya requires page size 1 with radix caching on SM100. "
+                "Use --attention-backend triton instead of fa4."
+            )
+        if cfg.attention_backend is None:
+            return {"attention_backend": "triton"}
+    return {}
+
+
 @register_model_override_predicate(
     lambda arch: (
         "Step3p5ForCausalLM" in arch or "Step3p7ForConditionalGeneration" in arch
@@ -458,15 +495,19 @@ def supports_mamba_cache_extra_buffer(view: Any, hf_config: Any) -> bool:
     """Whether the model of ``hf_config`` supports the extra_buffer strategy on
     the configured linear-attention backend (pure read)."""
     from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_spec
+    from sglang.srt.platforms import current_platform
 
     if hf_config.architectures[0] == "Lfm3ForCausalLM" and get_platform().is_hip:
         # HIP has no extra-buffer hand-off for LFM3 conv-state checkpointing.
         return False
     spec = get_linear_attn_spec(hf_config)
-    if hf_config.architectures[0] in _MAMBA_EXTRA_BUFFER_ARCHS or (
+    model_arch = hf_config.architectures[0]
+    if model_arch in _MAMBA_EXTRA_BUFFER_ARCHS or (
         spec is not None and spec.support_mamba_cache_extra_buffer
     ):
-        return view.linear_attn_backend == "triton"
+        return current_platform.supports_linear_attn_extra_buffer(
+            view.linear_attn_backend, hf_config
+        )
     return False
 
 
@@ -498,7 +539,10 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
     declared: Dict[str, Any] = {"uses_mamba_radix_cache": True}
     if view.mamba_radix_cache_strategy == "auto":
         wants_overlap = not view.disable_overlap_schedule
-        wants_paging = view.page_size is not None and view.page_size > 1
+        # The backend page-size snaps run later in the pass chain, so a page-1
+        # request on e.g. FlashMLA still lands on a paged cache.
+        page_size = _backend_snapped_page_size(view)
+        wants_paging = page_size is not None and page_size > 1
         if (
             wants_overlap or wants_paging or _intel_xpu_pages_by_default(view)
         ) and supports_mamba_cache_extra_buffer(view, hf_config):
@@ -554,9 +598,14 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
 
     kv_cache_dtype = view.kv_cache_dtype
     has_attention_sinks = bool(getattr(hf_config, "learnable_sink", False))
-    if has_attention_sinks and kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
+    if has_attention_sinks and kv_cache_dtype not in (
+        "auto",
+        "bf16",
+        "bfloat16",
+        "fp8_e4m3",
+    ):
         raise ValueError(
-            "Learnable DSA attention sinks require a bfloat16 KV cache; "
+            "Learnable DSA attention sinks require a bfloat16 or fp8_e4m3 KV cache; "
             f"got kv_cache_dtype={kv_cache_dtype}."
         )
     if kv_cache_dtype == "auto":
@@ -680,6 +729,85 @@ def _check_dsa_backend_constraints(
         raise ValueError("CUDA TileLang FP8 KV requires SM89 or newer.")
 
 
+# FlashInfer v0.7.0.post1-v0.7.4 TllmGenFmhaRunner (fmhaRunner.cuh) accepts only these SMs;
+# SM12x has a separate sparse MLA backend that the DSA trtllm path does not request.
+_TRTLLM_GEN_CAPABILITIES = frozenset({(10, 0), (10, 3), (10, 7)})
+
+
+def _reject_unsupported_sink_fp8_kv(
+    view: Any, *, model_arch: str, capability: tuple[int, int]
+) -> None:
+    unsupported = []
+    if capability not in _TRTLLM_GEN_CAPABILITIES:
+        unsupported.append("SM{}{}".format(*capability))
+    if (getattr(view, "dcp_size", 1) or 1) > 1:
+        unsupported.append(f"dcp_size={view.dcp_size!r}")
+    if view.enable_prefill_cp:
+        unsupported.append("--enable-prefill-cp")
+    if unsupported:
+        raise ValueError(
+            f"--kv-cache-dtype fp8_e4m3 for {model_arch} with learnable attention "
+            "sinks is supported only on SM100, SM103 and SM107, where the TRT-LLM-gen "
+            "sparse MLA kernel reads the FP8 cache, and without decode or prefill "
+            "context parallelism. Got " + ", ".join(unsupported) + "."
+        )
+
+
+def _learnable_sink_dsa_backends(
+    view: Any, *, model_arch: str, kv_cache_dtype: str, capability: tuple[int, int]
+) -> dict:
+    fp8_kv = kv_cache_dtype == "fp8_e4m3"
+    if fp8_kv:
+        _reject_unsupported_sink_fp8_kv(
+            view, model_arch=model_arch, capability=capability
+        )
+    dcp = (getattr(view, "dcp_size", 1) or 1) > 1
+    # Only TRT-LLM returns the LSE that DCP merges the sink through, and it is the
+    # only sink backend that reads FP8 KV; flashmla_sparse decode reads it as bf16.
+    trtllm_only = dcp or fp8_kv
+    backend = "trtllm" if trtllm_only else "flashmla_sparse"
+    allowed = ("trtllm",) if trtllm_only else ("flashmla_sparse", "trtllm")
+    if dcp:
+        condition = " under --dcp-size > 1"
+    elif fp8_kv:
+        condition = " with --kv-cache-dtype fp8_e4m3"
+    else:
+        condition = ""
+    for field in ("dsa_prefill_backend", "dsa_decode_backend"):
+        value = getattr(view, field)
+        if value is not None and value not in allowed:
+            option = "--" + field.replace("_", "-")
+            raise ValueError(
+                f"{model_arch} uses learnable attention sinks and requires "
+                f"{option} in {allowed!r}{condition}; got {value!r}"
+            )
+    declared: Dict[str, Any] = {}
+    if view.dsa_prefill_backend is None:
+        declared["dsa_prefill_backend"] = backend
+    if view.dsa_decode_backend is None:
+        declared["dsa_decode_backend"] = backend
+    prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
+    decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
+    if "trtllm" in (prefill, decode) and capability not in _TRTLLM_GEN_CAPABILITIES:
+        remedy = (
+            "drop --dcp-size, since no other sink backend returns the LSE the DCP "
+            "merge needs"
+            if dcp
+            else "use the default flashmla_sparse DSA backends"
+        )
+        raise ValueError(
+            f"{model_arch} uses learnable attention sinks and resolved DSA backends "
+            f"prefill={prefill}, decode={decode}{condition}, but the TRT-LLM-gen "
+            "sparse MLA kernel runs only on SM100, SM103 and SM107. "
+            f"Got SM{capability[0]}{capability[1]}; {remedy}."
+        )
+    logger.warning(
+        "Set DSA backends for learnable attention sinks: "
+        f"prefill={prefill}, decode={decode}."
+    )
+    return declared
+
+
 @register_post_process
 def _dsa_split_backend_resolution(view: Any) -> dict:
     """Resolve DSA split backends from KV-cache dtype and device capability.
@@ -688,6 +816,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     """
     from sglang.srt.configs.model_config import (
         dsa_shared_kv_providers,
+        get_dsa_index_kpool,
         is_deepseek_dsa,
         is_kimi_k31,
     )
@@ -717,7 +846,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
 
     import torch
 
-    major, _ = torch.cuda.get_device_capability()
+    major, minor = torch.cuda.get_device_capability()
     if kimi_k31:
         return _kimi_k31_dsa_backends(view)
 
@@ -733,24 +862,22 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         and not get_platform().is_hip
     )
 
-    if getattr(hf_config, "learnable_sink", False):
-        backend = "flashmla_sparse"
-        declared = _pin_dsa_backends(
-            view,
-            backend,
-            lambda option, value: (
-                f"{model_arch} uses learnable attention sinks and requires "
-                f"{option} {backend!r}; got {value!r}"
-            ),
-        )
-        logger.warning(
-            "Set DSA backends for learnable attention sinks: "
-            f"prefill={declared.get('dsa_prefill_backend', view.dsa_prefill_backend)}, "
-            f"decode={declared.get('dsa_decode_backend', view.dsa_decode_backend)}."
-        )
-        return declared
+    hisparse_fp8_kpool = (
+        view.enable_hisparse
+        and kv_cache_dtype == "fp8_e4m3"
+        and not get_platform().is_hip
+        and get_dsa_index_kpool(hf_config) > 1
+    )
 
-    if is_glm_sm12_fp8:
+    if getattr(hf_config, "learnable_sink", False):
+        return _learnable_sink_dsa_backends(
+            view,
+            model_arch=model_arch,
+            kv_cache_dtype=kv_cache_dtype,
+            capability=(major, minor),
+        )
+
+    if is_glm_sm12_fp8 and not hisparse_fp8_kpool:
         backend = "flashinfer_sparse_mla"
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = backend
@@ -765,22 +892,28 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     if view.enable_hisparse:
         from sglang.srt.arg_groups.hisparse_hook import _hisparse_default_backend
 
-        backend = _hisparse_default_backend(kv_cache_dtype)
+        # KPool appends tail columns that the packed-FP8 decode paths do not
+        # consume. Use the raw-FP8 TileLang layout for both phases instead.
+        backend = (
+            "tilelang"
+            if hisparse_fp8_kpool
+            else _hisparse_default_backend(kv_cache_dtype)
+        )
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = backend
         if not user_set_decode:
             declared["dsa_decode_backend"] = backend
         prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
         decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
-        if (
-            not get_platform().is_hip
-            and kv_cache_dtype == "fp8_e4m3"
-            and "tilelang" in (prefill, decode)
-        ):
-            raise ValueError("CUDA TileLang FP8 KV does not support HiSparse.")
-        # The hisparse allow-list in hisparse_hook is platform- but not
-        # dtype-aware, so an explicitly requested backend still has to clear the
-        # shared backend/kv-cache-dtype rules before this arm returns early.
+        if hisparse_fp8_kpool and (prefill != "tilelang" or decode != "tilelang"):
+            raise ValueError(
+                "CUDA HiSparse with FP8 KV and index_kpool > 1 requires both DSA "
+                "backends to be tilelang: packed-FP8 backends do not support KPool "
+                "tail columns in this path. Use --dsa-prefill-backend tilelang "
+                "--dsa-decode-backend tilelang; "
+                f"got prefill={prefill!r}, decode={decode!r}."
+            )
+        # HiSparse also requires compatible KV layouts on both DSA backends.
         _check_dsa_backend_constraints(
             kv_cache_dtype,
             prefill,
@@ -951,6 +1084,7 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
         "Glm5NextForConditionalGeneration",
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",
+        "HYV4VLForConditionalGeneration",
         "HYV4FlashForConditionalGeneration",
         "LongcatFlashForCausalLM",
         "LongcatFlashForCausalLMNextN",
@@ -1162,6 +1296,8 @@ _FLASHINFER_ALLREDUCE_FUSION_ARCHS = frozenset(
 @register_post_process
 def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
     """Enable supported FlashInfer AllReduce fusion after CP and A2A resolution."""
+    from sglang.srt.configs.model_config import is_mistral_large_4
+
     model_config = model_config_of(view)
     hf_config = model_config.hf_config
     model_arch = hf_config.architectures[0]
@@ -1190,7 +1326,11 @@ def _flashinfer_allreduce_fusion_auto_enable(view: Any) -> dict:
     )
     if (
         view.flashinfer_allreduce_fusion_backend is None
-        and (is_mimo or model_arch in _FLASHINFER_ALLREDUCE_FUSION_ARCHS)
+        and (
+            is_mimo
+            or model_arch in _FLASHINFER_ALLREDUCE_FUSION_ARCHS
+            or is_mistral_large_4(hf_config)
+        )
         and not prefer_custom_dsv41
         # SM90 is left out: on H200 the custom all-reduce plus fused add-RMSNorm
         # was as fast or faster for the MoE models measured; opt in via the flag.
@@ -1262,6 +1402,7 @@ def _deterministic_is_deepseek_model(view: Any) -> bool:
             "DeepseekV3ForCausalLM",
             "DeepseekV32ForCausalLM",
             "MistralLarge3ForCausalLM",
+            "MistralLarge4ForCausalLM",
             "PixtralForConditionalGeneration",
             "GlmMoeDsaForCausalLM",
             "Glm4MoeLiteForCausalLM",
@@ -1336,18 +1477,27 @@ def _deterministic_attention_backend(view: Any) -> dict:
     decode_note = ""
     if decode_backend == "aiter":
         # AITER paged decode reduces fixed 256-token KV partitions per request, so it is
-        # batch-invariant (verified on gfx950); MLA decode sizes its KV splits by batch
-        # size, and speculative decoding would run AITER's unverified verify kernels.
+        # batch-invariant (verified on gfx950). MLA decode is too with a fixed KV split
+        # count, which the backend sets in deterministic mode; verified for the bf16
+        # KV cache without decode context parallelism. Speculative decoding would run
+        # AITER's unverified verify kernels.
         if (
             is_gfx95_supported()
-            and not use_mla_backend(view)
+            and (
+                not use_mla_backend(view)
+                or (
+                    view.kv_cache_dtype in ("auto", "bf16", "bfloat16")
+                    and view.dcp_size == 1
+                )
+            )
             and view.speculative_algorithm is None
         ):
             decode_choices.append("aiter")
         else:
             decode_note = (
-                " (aiter decode is accepted only on gfx950, for non-MLA models and "
-                "without speculative decoding)"
+                " (aiter decode is accepted only on gfx950, without speculative "
+                "decoding, and for MLA models only with a bf16 KV cache and no "
+                "--dcp-size)"
             )
 
     prefill_choices = list(DETERMINISTIC_ATTENTION_BACKEND_CHOICES)
@@ -1446,24 +1596,25 @@ def _attention_backend_default(view: Any) -> dict:
     return {}
 
 
-@register_post_process
-def _mla_backend_page_constraints(view: Any) -> dict:
-    """Resolve MLA/TRTLLM page-size constraints, chaining adjustments on the local value."""
+def _backend_snapped_page_size(
+    view: Any, warn: Callable[[str], None] = lambda _: None
+) -> Optional[int]:
+    """The page size _mla_backend_page_constraints settles on for the chosen backends."""
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
     page_size = view.page_size
     if (
         view.attention_backend == "flashmla"
         or view.decode_attention_backend == "flashmla"
     ):
-        logger.warning(
-            "FlashMLA only supports a page_size of 64, change page_size to 64."
-        )
+        warn("FlashMLA only supports a page_size of 64, change page_size to 64.")
         page_size = 64
     if (
         view.attention_backend == "trtllm_mla"
         or view.decode_attention_backend == "trtllm_mla"
     ):
         if page_size not in [32, 64]:
-            logger.warning(
+            warn(
                 f"TensorRT-LLM MLA only supports page_size of 32 or 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
@@ -1473,7 +1624,7 @@ def _mla_backend_page_constraints(view: Any) -> dict:
         or view.prefill_attention_backend == "cutedsl_mla"
     ):
         if page_size not in [32, 64]:
-            logger.warning(
+            warn(
                 f"CuteDSL MLA only supports page_size of 32 or 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
@@ -1485,9 +1636,15 @@ def _mla_backend_page_constraints(view: Any) -> dict:
     ):
         # 128 runs on trtllm-gen's dynamic tokens-per-page kernels (flashinfer
         # >= 0.6.12), which require GQA and equal QK/V head dims — validated at
-        # TRTLLMHAAttnBackend init where the model config is known.
-        if page_size not in [16, 32, 64, 128]:
-            logger.warning(
+        # TRTLLMHAAttnBackend init where the model config is known. A DSA
+        # model keeps its 64 * index_kpool page; the backend reads it as
+        # 64-token pages.
+        if page_size not in [16, 32, 64, 128] and not (
+            page_size is not None
+            and page_size % 64 == 0
+            and is_deepseek_dsa(model_config_of(view).hf_config)
+        ):
+            warn(
                 f"TensorRT-LLM MHA only supports page_size of 16, 32, 64 or 128, changing page_size from {page_size} to 64."
             )
             page_size = 64
@@ -1497,10 +1654,17 @@ def _mla_backend_page_constraints(view: Any) -> dict:
         or view.prefill_attention_backend == "hpc_ops"
     ):
         if page_size != 64:
-            logger.warning(
+            warn(
                 f"HPC-Ops attention only supports a page_size of 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
+    return page_size
+
+
+@register_post_process
+def _mla_backend_page_constraints(view: Any) -> dict:
+    """Resolve MLA/TRTLLM page-size constraints, chaining adjustments on the local value."""
+    page_size = _backend_snapped_page_size(view, warn=logger.warning)
     if page_size != view.page_size:
         return {"page_size": page_size}
     return {}
@@ -2118,8 +2282,27 @@ def _dllm_overlap_disable(view: Any) -> dict:
         return {}
     if view.disable_overlap_schedule:
         return {}
+    from sglang.srt.dllm.algorithm import get_algorithm_cls
+    from sglang.srt.dllm.algorithm.base import DeviceStepAlgorithm
+
+    algorithm = get_algorithm_cls(view.dllm_algorithm)
+    supports_overlap = (
+        callable(getattr(algorithm, "run_overlap", None))
+        if algorithm.requires_separate_context_encoding
+        else issubclass(algorithm, DeviceStepAlgorithm)
+    )
+    if (
+        supports_overlap
+        and view.dllm_fdfo
+        and view.device == "cuda"
+        and get_platform().is_cuda
+        and view.speculative_algorithm is None
+        and not attn_dp_enabled_of(view)
+    ):
+        return {}
     logger.warning(
-        "Overlap schedule is disabled because of using diffusion LLM inference"
+        "Disabling overlap scheduling for the current dLLM configuration (%s)",
+        view.dllm_algorithm,
     )
     return {"disable_overlap_schedule": True}
 
@@ -2183,80 +2366,6 @@ def _hrm_text_attention_force(view: Any) -> dict:
 def should_report_expert_balancedness(server_args: Any) -> bool:
     cfg = resolving_view(server_args)
     return cfg.expert_balancedness_report_mode != "off"
-
-
-def post_capture_kv_sizing_planned(server_args: Any) -> bool:
-    """Whether the mem_fraction heuristic may skip the graph reserve; must be
-    False for any config the runtime won't post-capture-size, else it gets an
-    under-reserved fraction."""
-    cfg = resolving_view(server_args)
-    # Logical-page sharding always runs prefill eagerly. This predicate runs
-    # before the sharding hook disables prefill capture, so gate on the feature
-    # itself to retain eager activation headroom in the memory heuristic.
-    if cfg.enable_kv_cache_sharding:
-        return False
-
-    mla_enabled = use_mla_backend(server_args)
-    if not envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.get():
-        return False
-    if cfg.device != "cuda":
-        return False
-    if cfg.dcp_size != 1 and not cfg.enable_unified_memory:
-        return False
-    if mla_enabled and not cfg.enable_unified_memory:
-        return False
-    if cfg.prefill_only_disable_kv_cache:
-        return False
-    if cfg.enable_memory_saver:
-        return False
-    if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() is not None:
-        return False
-    # NIXL registers each unified arena as one region; post-capture VMM backing can
-    # span multiple CUDA allocations, not qualified with our UCX registration.
-    if (
-        cfg.enable_unified_memory
-        and cfg.disaggregation_mode != "null"
-        and cfg.disaggregation_transfer_backend == "nixl"
-    ):
-        return False
-    # Mooncake over EFA cannot register the CUDA VMM allocation used by
-    # post-capture KV sizing. Fall back to the regular cudaMalloc-backed pool.
-    if (
-        cfg.disaggregation_transfer_backend == "mooncake"
-        and envs.MOONCAKE_PROTOCOL.get().lower() == "efa"
-    ):
-        return False
-
-    model_config = model_config_of(server_args)
-
-    if (
-        cfg.disaggregation_mode != "prefill"
-        and cfg.cuda_graph_config.decode.backend == Backend.DISABLED
-    ):
-        return False
-
-    if cfg.disaggregation_mode != "decode":
-        prefill_cfg = cfg.cuda_graph_config.prefill
-        # We can only skip eager activation headroom when the largest
-        # prefill forward batch size is already graph-captured. Otherwise,
-        # an eager forward will need more memory and lead to OOM.
-        if (
-            prefill_cfg.backend == Backend.DISABLED
-            or cfg.chunked_prefill_size <= 0
-            or max_prefill_buffer_tokens(server_args) > max(prefill_cfg.bs or (0,))
-        ):
-            return False
-
-    from sglang.srt.configs.model_config import (
-        is_minimax_sparse,
-        uses_compressed_kv_attention,
-    )
-
-    hf_config = model_config.hf_config
-    if uses_compressed_kv_attention(hf_config) or is_minimax_sparse(hf_config):
-        return False
-
-    return True
 
 
 def max_prefill_buffer_tokens(server_args: Any) -> int:

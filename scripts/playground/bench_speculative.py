@@ -21,7 +21,8 @@ from transformers import AutoTokenizer
 
 from sglang.benchmark.datasets import DatasetRow
 from sglang.benchmark.datasets.mmmu import sample_mmmu_requests
-from sglang.benchmark.serving import benchmark, set_global_args
+from sglang.benchmark.server_traffic import benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.srt.arg_groups.overrides import resolution_projection
 from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import (
@@ -76,43 +77,21 @@ def send_one_batch(base_url, num_prompts, batch_size, processor, is_multimodal):
         api_url = f"{base_url}/generate"
         tokenizer = processor
 
-    # We need to set some dummy values in order to call `benchmark` below.
-    args = SimpleNamespace(
-        disable_ignore_eos=False,
-        disable_stream=False,
-        return_logprob=False,
-        return_routed_experts=False,
-        plot_throughput=False,
-        backend=backend,
-        dataset_name="custom",
-        num_prompts=None,
-        sharegpt_output_len=None,
-        random_input_len=None,
-        random_output_len=None,
-        random_range_ratio=None,
-        output_file=None,
-        warmup_requests=1,
-        output_details=False,
-    )
-    set_global_args(args)
-
     # Run benchmark
     results = asyncio.run(
         benchmark(
-            backend=backend,
             api_url=api_url,
             base_url=base_url,
             model_id="default",
             tokenizer=tokenizer,
             input_requests=input_requests,
-            request_rate=float("inf"),
-            max_concurrency=batch_size,
-            disable_tqdm=False,
-            lora_names=None,
-            lora_request_distribution=None,
-            lora_zipf_alpha=None,
             extra_request_body={},
-            profile=None,
+            args=TrafficArgs(
+                backend=backend,
+                dataset_name="custom",
+                num_prompts=num_prompts,
+                max_concurrency=batch_size,
+            ),
         )
     )
 

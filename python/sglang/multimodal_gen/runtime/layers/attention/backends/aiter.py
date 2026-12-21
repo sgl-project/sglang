@@ -23,6 +23,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.aiter import (
     USE_AITER_GFX95,
+    USE_AITER_GFX942,
     USE_AITER_GFX1250,
 )
 
@@ -261,6 +262,11 @@ def _load_mha_v4():
 
 
 _MHA_V4 = _load_mha_v4()
+# SGLANG_ROCM_MHA_V4=1 is set on the serve command line by whoever wants MHA v4 for
+# BF16 head-dim-128 dense attention on ROCm (Wan2.2 A14B). It is off by default
+# because its output differs from fmha v3 at BF16 rounding, and a 40-step Wan2.2 run
+# has not matched the default path yet.
+_ROCM_MHA_V4_ENABLED = os.environ.get("SGLANG_ROCM_MHA_V4", "0") == "1"
 
 # fmha v3 and MHA v4 run one 256-row query tile per CU per wave. When the last
 # wave holds only a few tiles (Pika H3 Flex 5 s on 8 GPUs: 7 heads x 148 tiles
@@ -582,6 +588,17 @@ class AITerImpl(AttentionImpl):
         value: torch.Tensor,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if (
+            _ROCM_MHA_V4_ENABLED
+            and _MHA_V4 is not None
+            and not return_lse
+            and not self.causal
+            and self.dropout_p == 0.0
+            and query.dtype == torch.bfloat16
+            and query.shape[-1] == 128
+            and key.shape[2] == query.shape[2]
+        ):
+            return _flash(query, key, value, self.softmax_scale)
         output = aiter.flash_attn_func(
             query,
             key,
@@ -637,6 +654,8 @@ class AITerImpl(AttentionImpl):
             is not None
         )
 
+    supports_asymmetric_varlen: bool = True
+
     @torch.compiler.disable
     def forward_varlen(
         self,
@@ -647,11 +666,20 @@ class AITerImpl(AttentionImpl):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         cu_seqlens_host: tuple[int, ...] | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        max_seqlen_k: int | None = None,
+        cu_seqlens_k_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
+        del cu_seqlens_k_host
+        is_asymmetric = cu_seqlens_k is not None
         used = None
-        # gfx950 only: the batch kernels and the key split were measured there;
-        # other architectures keep the varlen kernel
-        if USE_AITER_GFX95 and cu_seqlens_host is not None:
+        # gfx942 and gfx950 only: the batch kernels and the key split were
+        # measured there; other architectures keep the varlen kernel
+        if (
+            not is_asymmetric
+            and (USE_AITER_GFX942 or USE_AITER_GFX95)
+            and cu_seqlens_host is not None
+        ):
             if tuple(cu_seqlens_host) == (0, query.shape[0]):
                 used = query.shape[0]
             elif self.packed_trailing_padding:
@@ -695,15 +723,23 @@ class AITerImpl(AttentionImpl):
             return output
         attention_func = aiter.flash_attn_varlen_func
 
-        cu_seqlens = cu_seqlens.to(device=query.device, dtype=torch.int32).contiguous()
+        cu_seqlens_q = cu_seqlens.to(
+            device=query.device, dtype=torch.int32
+        ).contiguous()
+        eff_cu_k = (
+            cu_seqlens_q
+            if cu_seqlens_k is None
+            else cu_seqlens_k.to(device=query.device, dtype=torch.int32).contiguous()
+        )
+        eff_max_k = max_seqlen if max_seqlen_k is None else max_seqlen_k
         output = attention_func(
             q=query.contiguous(),
             k=key.contiguous(),
             v=value.contiguous(),
-            cu_seqlens_q=cu_seqlens,
-            cu_seqlens_k=cu_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=eff_cu_k,
             max_seqlen_q=max_seqlen,
-            max_seqlen_k=max_seqlen,
+            max_seqlen_k=eff_max_k,
             softmax_scale=self.softmax_scale,
             causal=self.causal,
             how_v3_bf16_cvt=AITER_BF16_CVT_MODE,
