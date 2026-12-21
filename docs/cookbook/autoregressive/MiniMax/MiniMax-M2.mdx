@@ -59,7 +59,7 @@ mv /sgl-workspace/sglang/python/sglang/srt/models/transformers.py \
 ```
 
 #### 2.1.3 Fix torch compile
-Comment out the following line: @torch.compile(dynamic=True, backend=get_compiler_backend()) in /sgl-workspace/sglang/python/sglang/srt/models/minimax_m2.py
+Comment out the following line: `@torch.compile(dynamic=True, backend=get_compiler_backend())` in `/sgl-workspace/sglang/python/sglang/srt/models/minimax_m2.py`
 ```shell Command
 #@torch.compile(dynamic=True, backend=get_compiler_backend())
 ```
