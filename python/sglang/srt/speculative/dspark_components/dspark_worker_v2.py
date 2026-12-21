@@ -38,6 +38,7 @@ from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_utils import dspark_split_accept_group
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
 )
@@ -308,6 +309,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self.draft_model = bundle.draft_model
         self._draft_sampler = None
+        self._draft_sampler_buffers = None
 
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dspark_quarot import (
@@ -347,6 +349,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         parallel = get_parallel()
         self._tp_sync = SpecTpSync(get_dp_tp_group())
+        self._split_accept_group = dspark_split_accept_group()
         self._draft_graph_group = (
             self.draft_parallel_layout.tp_group or parallel.tp_group
         )
@@ -570,6 +573,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
+            split_accept_group=self._split_accept_group,
         )
 
         self._need_mamba_verify_commit = False
@@ -795,6 +799,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
 
+    def set_draft_sampler_buffers(self, buffers) -> None:
+        self._draft_sampler_buffers = buffers
+
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(
             draft_model=self.draft_model,
@@ -812,6 +819,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 if self._verify_epilogue is not None
                 else None
             ),
+            buffers=self._draft_sampler_buffers,
             acceptance_estimator=self._acceptance_estimator,
             base_logits_layout=self._proposer.base_logits_layout,
             verify_ids_out=self._target_verify_input_ids(),
