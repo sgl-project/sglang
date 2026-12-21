@@ -6,6 +6,10 @@ name: Build and Publish Multi-Arch Docker Images
 on:
   workflow_call:
     inputs:
+      amd64_only:
+        description: "Build and publish only linux/amd64"
+        type: boolean
+        default: false
       docker_target:
         description: "Dockerfile target stage (framework or runtime)"
         required: true
@@ -187,7 +191,7 @@ jobs:
 
   build-arm64:
     needs: resolve-sources
-    if: github.repository == 'sgl-project/sglang'
+    if: github.repository == 'sgl-project/sglang' && !inputs.amd64_only
     environment: ${{ inputs.use_environment || null }}
     runs-on: arm-docker-build-node
     env:
@@ -269,7 +273,10 @@ jobs:
   create-manifests:
     runs-on: ubuntu-latest
     needs: [build-x86, build-arm64]
-    if: github.repository == 'sgl-project/sglang'
+    if: >-
+      !cancelled() && github.repository == 'sgl-project/sglang' &&
+      needs.build-x86.result == 'success' &&
+      (inputs.amd64_only || needs.build-arm64.result == 'success')
     environment: ${{ inputs.use_environment || null }}
     steps:
       - name: Set up Docker Buildx
@@ -281,13 +288,14 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Create multi-arch manifests
+      - name: Publish image manifests
         env:
           TAG_CONFIG: ${{ inputs.tag_config }}
           SGL_VERSION: ${{ inputs.sgl_version }}
           IMAGE_REPO: ${{ inputs.image_repo }}
           X86_CU134: ${{ needs.build-x86.outputs.digest-cu134 }}
           ARM64_CU134: ${{ needs.build-arm64.outputs.digest-cu134 }}
+          AMD64_ONLY: ${{ inputs.amd64_only }}
           SHORT_SHA: ${{ github.sha }}
         run: |
           echo "${TAG_CONFIG}" | jq -c '.[]' | while read -r entry; do
@@ -303,10 +311,11 @@ jobs:
               TAG_ARGS="${TAG_ARGS} -t ${IMAGE_REPO}:${tag}"
             done
 
-            docker buildx imagetools create \
-              ${TAG_ARGS} \
-              ${IMAGE_REPO}@${X86_DIGEST} \
-              ${IMAGE_REPO}@${ARM64_DIGEST}
+            SOURCES=("${IMAGE_REPO}@${X86_DIGEST}")
+            if [[ "${AMD64_ONLY}" != true ]]; then
+              SOURCES+=("${IMAGE_REPO}@${ARM64_DIGEST}")
+            fi
+            docker buildx imagetools create ${TAG_ARGS} "${SOURCES[@]}"
 
             echo "Published:${TAG_ARGS}"
           done
