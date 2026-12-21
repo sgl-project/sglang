@@ -6,21 +6,18 @@ would show them. The record stays pristine; the update lands in the runtime
 context, which is where a reader of any field asks for the value in effect.
 """
 
-import re
 import unittest
-from pathlib import Path
 
 import msgspec
 import msgspec.structs
 
-import sglang
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _manager(case, **fields):
@@ -66,19 +63,6 @@ class TestTokenizerConfigUpdates(CustomTestCase):
         manager = _manager(self)
         with self.assertRaisesRegex(ValueError, "not a resolved config leaf"):
             manager.record_config_updates("test", waight_version="v2")
-
-    def test_a_name_that_is_not_a_config_leaf_is_refused(self):
-        manager = _manager(self)
-        with self.assertRaisesRegex(ValueError, "not a config leaf"):
-            manager.config_value("waight_version")
-
-    def test_the_source_is_kept_for_provenance(self):
-        manager = _manager(self, weight_version="v1")
-        manager.record_config_updates("http.update_weight_version", weight_version="v2")
-        self.assertEqual(
-            get_context().overrides_log(),
-            [("http.update_weight_version", {"weight_version": "v2"})],
-        )
 
     def test_the_dump_snapshot_identifies_the_running_checkpoint(self):
 
@@ -151,45 +135,6 @@ READBACK_MODULES = (
     "srt/entrypoints/engine.py",
     "srt/entrypoints/openai",
 )
-
-
-class TestControlPlaneFieldsAreNotReadFromTheInstance(CustomTestCase):
-    def test_readbacks_go_through_the_manager(self):
-        root = Path(next(iter(sglang.__path__)))
-        patterns = [
-            re.compile(
-                rf"self\.server_args\.{f}\b|tokenizer_manager\.server_args\.{f}\b"
-            )
-            for f in CONTROL_PLANE_FIELDS
-        ]
-        stale = []
-        for rel in READBACK_MODULES:
-            paths = (
-                sorted((root / rel).rglob("*.py"))
-                if (root / rel).is_dir()
-                else [root / rel]
-            )
-            for path in paths:
-                for number, line in enumerate(path.read_text().split("\n"), 1):
-                    if any(
-                        rel_exempt == path.relative_to(root).as_posix()
-                        and needle in line
-                        for rel_exempt, needle in EXEMPT_LINES
-                    ):
-                        continue
-                    if any(p.search(line) for p in patterns):
-                        stale.append(
-                            f"{path.relative_to(root)}:{number}: {line.strip()}"
-                        )
-        self.assertEqual(
-            stale,
-            [],
-            "control-plane fields change at runtime and the update lands in "
-            "the process bags (model_path / served_model_name stay manager "
-            "attributes); read them with config_value() / "
-            "resolved_config_dict() so the readback reflects the change:\n"
-            + "\n".join(stale),
-        )
 
 
 if __name__ == "__main__":

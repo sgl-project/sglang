@@ -9,7 +9,12 @@ import os
 from contextlib import contextmanager, nullcontext
 from io import BytesIO
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from sglang.multimodal_gen.runtime.pipelines.flux3_image_package import (
+        Flux3ImagePackageConfig,
+    )
 
 import numpy as np
 import torch
@@ -23,7 +28,6 @@ from sglang.multimodal_gen.runtime.cache.conditioning import (
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
-    get_tp_group,
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
@@ -52,9 +56,6 @@ from sglang.multimodal_gen.runtime.models.dits.flux3_image import (
     pack,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import use_vae_fast_path
-from sglang.multimodal_gen.runtime.pipelines.flux3_image_package import (
-    Flux3ImagePackageConfig,
-)
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     normalize_output_seeds,
 )

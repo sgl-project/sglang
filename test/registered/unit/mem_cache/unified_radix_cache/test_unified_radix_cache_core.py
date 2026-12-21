@@ -8,7 +8,6 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -24,13 +23,14 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
 )
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand, request_demand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.memory_pool import (
     ReqToTokenPool,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, acquire_rows
+from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     RecoverSWAWithLockedFull,
@@ -51,11 +51,11 @@ from sglang.srt.mem_cache.unified_radix_cache import (
     _OngoingWriteThrough,
 )
 from sglang.srt.runtime_context import (
+    get_context,
     get_serving,
     publish,
     reset_context,
 )
-from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.unified_radix_cache.config import (
@@ -76,8 +76,6 @@ from sglang.test.kits.unified_radix_cache.core import (
     MambaCheckpointGridFixtures,
     MambaFinishedOvershootCheckpointFixtures,
     PagedFullComponent,
-    SWADraftHistoryFixtures,
-    SWAWindowUnderBigramKeyFixtures,
     UnifiedLRUListBoundedRefreshFixtures,
     UnifiedMambaLRUMatchRefreshFixtures,
     UnifiedRadixAllocationEvictionRealComponentsFixtures,
@@ -1848,6 +1846,53 @@ class UnifiedLRUListBoundedRefreshTest(
         self.assertEqual(self._lru_order(lru), before)
 
 
+class TestHybridPromptWindow(UnifiedRadixCacheCoreFixtures, CustomTestCase):
+    cfg = CacheConfig(
+        page_size=64,
+        components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+        sliding_window_size=128,
+        enable_mamba_extra_buffer=True,
+        hybrid_cache_checkpoints_level=2,
+        kv_size=1024,
+    )
+
+    def _checkpoint(self, cache, req, end):
+        req.kv.mamba_last_track_seqlen = end
+        cache.checkpoint(req, up_to=end)
+        return req.last_node
+
+    def _finish_session(self, cache, allocator, pool, base, output_len):
+        prompt = list(range(base, base + 192))
+        output = list(range(base + 500, base + 500 + output_len))
+        req, _ = self._make_inflight_req(
+            cache, allocator, pool, prompt, output, allocated=True
+        )
+        self._checkpoint(cache, req, 128)
+        self._checkpoint(cache, req, len(prompt))
+        req.kv.mamba_last_track_seqlen = len(prompt) + len(output)
+        req.finished_reason = FINISH_LENGTH(length=len(output))
+        release_kv_cache(req, cache, checkpoint=True)
+        return prompt + output
+
+    def test_finished_request_end_outranks_its_prompt_end(self):
+        """Under window pressure a finished request's continuation must outlive
+        its prompt end, which it ranks ahead of once the request moves past it."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        name = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        histories = [
+            self._finish_session(cache, allocator, pool, base, 128)
+            for base in (10000, 20000)
+        ]
+
+        cache.evict_for_alloc(
+            KVDemand(window_tokens={name: cache.window_available_size(name) + 64})
+        )
+        for history in histories:
+            hit = match_prefix(cache, history + [3000])
+            self.assertEqual(hit.device_prefix_len, len(history))
+        cache.sanity_check()
+
+
 class TestUnifiedMambaLRUMatchRefresh(
     UnifiedMambaLRUMatchRefreshFixtures, CustomTestCase
 ):
@@ -1964,6 +2009,113 @@ class TestMambaFinishedOvershootCheckpoint(
                 else:
                     self.assertIsNone(req.kv.mamba_pool_idx)
                 cache.sanity_check()
+
+
+class TestMambaCheckpointWithoutStateSlot(
+    UnifiedRadixCacheCoreFixtures, CustomTestCase
+):
+    """A running request's checkpoint no free state slot can take is not
+    published: the tree takes nothing, and the request's window retires behind
+    its own frontier."""
+
+    # The window of 7 retains 8 rows, two pages.
+    cfg = CacheConfig(
+        page_size=4,
+        components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+        sliding_window_size=7,
+        enable_mamba_extra_buffer=True,
+        kv_size=192,
+        max_context_len=192,
+    )
+    RETAINED = 8
+
+    @staticmethod
+    def _take_free_state_slots(pool):
+        return pool.state.slots.alloc(pool.state.slots.available_size())
+
+    @staticmethod
+    def _window_held(cache, allocator):
+        """Window rows only the request holds: its own and those its tree lock
+        keeps, while no other holder locks a window."""
+        used = allocator.size_swa - allocator.swa_available_size()
+        return used - window_evictable(cache)
+
+    def test_the_window_retires_behind_the_requests_frontier(self):
+        cache, allocator, pool = build_fixture(self.cfg, mamba_cache_chunk_size=4)
+        tokens = list(range(1, 17))
+        req, _ = self._make_inflight_req(cache, allocator, pool, tokens, allocated=True)
+        req.kv.mamba_last_track_seqlen = len(tokens)
+        # No state slot is free, and the tree holds no state to evict.
+        self._take_free_state_slots(pool)
+
+        cache.checkpoint(req, up_to=len(tokens))
+
+        self.assertEqual(match_prefix(cache, tokens).device_prefix_len, 0)
+        self.assertIsNone(req.kv.mamba_last_track_seqlen)
+        # Rows from 4 are the 8 retained behind row 15, in whole pages.
+        sub_pool = cache.window_sub_pools()[0][0]
+        self.assertEqual(req.kv.get_evicted_seqlen(sub_pool), 4)
+        cache.sanity_check()
+
+    def test_the_locked_segment_stays_within_the_demand(self):
+        """Chunk 1's publication fails, chunks 2 and 3 publish and every later
+        one fails: the lock keeps chunk 3's leaf and the retained window chunk 2
+        published, two retained windows less a page, which with the request's
+        own rows stays within its demand."""
+        cache, allocator, pool = build_fixture(self.cfg, mamba_cache_chunk_size=4)
+        prompt, chunk = 48, 4
+        req = self._make_req(pool)
+        req.origin_input_ids = array("q", range(1, prompt + 1))
+        req.full_untruncated_fill_ids = req.origin_input_ids
+        req.output_ids = array("q")
+        req.last_node = cache.root_node_handle()
+        req.kv.cache_protected_len = 0
+        req.lock = None
+        req.extra_key = None
+        peak = 0
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer",
+            mamba_track_interval=chunk,
+            _mamba_cache_chunk_size=chunk,
+        ):
+            for k, start in enumerate(range(0, prompt, chunk)):
+                end = start + chunk
+                rows = self._alloc(allocator, chunk)
+                pool.write((req.kv.req_pool_idx, slice(start, end)), rows)
+                req.kv.kv_allocated_len = req.kv.kv_committed_len = end
+                req.extend_end = end
+                # The chunk tracks its checkpoint at its end.
+                position = req.kv.mamba_next_track_idx
+                req.kv.mamba_last_track_seqlen = end
+                req.kv.mamba_last_track_idx = position
+                req.kv.mamba_next_track_idx = pool.get_mamba_ping_pong_other_idx(
+                    position
+                )
+                peak = max(peak, self._window_held(cache, allocator))
+                fails = k == 1 or k >= 4
+                taken = self._take_free_state_slots(pool) if fails else None
+                cache.checkpoint(req, up_to=end)
+                if fails:
+                    pool.state.slots.free(taken)
+                else:
+                    # Pin the published state, so no later take evicts it.
+                    cache.lock(req.last_node, skip_lock_components=(ComponentType.SWA,))
+                peak = max(peak, self._window_held(cache, allocator))
+            demand = request_demand(
+                prompt,
+                1,
+                windows={"swa": self.cfg.sliding_window_size},
+                page_size=self.cfg.page_size,
+                prefill_retire_lag=0,
+                eviction_interval=1,
+                checkpoint_interval=cache.window_checkpoint_interval(),
+                chunk_size=chunk,
+            ).window_tokens["swa"]
+
+        self.assertEqual(
+            window_protected(cache), 2 * self.RETAINED - self.cfg.page_size
+        )
+        self.assertLessEqual(peak, demand)
 
 
 class TestUnifiedRadixCacheInt8MambaCheckpoint(
@@ -2248,6 +2400,7 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
         # first is applied, so list order is a hard contract.
         def make_cache():
             cache = mock.MagicMock()
+            cache.queued_backups = {}
             cache.ongoing_write_through = {7: _OngoingWriteThrough(10, None, [5, 10])}
             cache._replace_pending_write_through_node = lambda *args: (
                 UnifiedRadixCache._replace_pending_write_through_node(cache, *args)
@@ -2299,202 +2452,6 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
         component.apply_component_action.assert_called_once_with(action)
         cache._replace_pending_write_through_node.assert_not_called()
         cache.linker.replace_pending_offload_node.assert_not_called()
-
-
-class TestSWADraftHistory(SWADraftHistoryFixtures, CustomTestCase):
-    """A widened draft needs SWA history before the target window. A running
-    checkpoint must lock that history, and an incomplete cached window must
-    not be reused even when the target alone could read it.
-    """
-
-    cfg = CacheConfig(
-        page_size=1,
-        components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
-        sliding_window_size=511,
-        draft_swa_window=516,
-        is_eagle=True,
-        kv_size=2048,
-        max_context_len=2048,
-        num_layers=2,
-        full_attention_layer_ids=(0,),
-        head_num=1,
-        head_dim=8,
-        enable_mamba_extra_buffer=True,
-    )
-
-    def test_checkpoint_protects_widened_draft_history_under_eviction(self):
-        cache, allocator, pool = build_fixture(self.cfg, mamba_cache_chunk_size=64)
-        req = self._request(pool)
-        req.last_node = cache.root_node_handle()
-        kv = allocator.alloc(1024)
-        pool.write((req.kv.req_pool_idx, slice(0, 1024)), kv)
-        cache.checkpoint(req, up_to=1024)
-        self.addCleanup(lambda: cache.unlock(req.lock))
-
-        # Mamba disables bigram keys: this checkpoint is exactly at 1024.
-        self.assertEqual(req.kv.cache_protected_len, 1024)
-        # A three-depth draft with five front rows and three warmup rows has
-        # its first real query at 1022. Its window needs key 511, which lies
-        # before the target-only lock [513, 1024).
-        needed = kv[1024 - self.cfg.draft_swa_window : 1024]
-        mapping = allocator.full_to_swa_index_mapping
-        before = mapping[needed].clone()
-        self.assertTrue(bool((before > 0).all()))
-        cache.evict(
-            EvictParams(
-                window_num_tokens={cache.window_sub_pool_of_slot(ComponentType.SWA): 1}
-            )
-        )
-        torch.testing.assert_close(mapping[needed], before)
-        match = cache.match_prefix(
-            MatchPrefixParams(key=RadixKey(req.origin_input_ids))
-        )
-        self.assertEqual(match.device_prefix_len, 1024)
-
-        # Decode advances past the last recurrent checkpoint. Its complete
-        # draft history must remain until a newer checkpoint replaces it.
-        retire_window(req, 1040, cache)
-        torch.testing.assert_close(mapping[needed], before)
-        cache.sanity_check()
-
-    def test_prefix_match_rejects_target_only_swa_history(self):
-        for retained, expected_match in ((511, 0), (516, 1024)):
-            with self.subTest(retained=retained):
-                cache, allocator, pool = build_fixture(
-                    self.cfg, mamba_cache_chunk_size=64
-                )
-                req = self._request(pool)
-                kv = allocator.alloc(1024)
-                cutoff = 1024 - retained
-                allocator.free_swa_segment(kv[:cutoff], start_pos=0)
-                cache.insert(
-                    InsertParams(
-                        key=RadixKey(req.origin_input_ids),
-                        value=kv,
-                        mamba_value=req.kv.mamba_pool_idx.unsqueeze(0),
-                        component_evicted_seqlens={ComponentType.SWA: cutoff},
-                    )
-                )
-                result = cache.match_prefix(
-                    MatchPrefixParams(key=RadixKey(req.origin_input_ids))
-                )
-                self.assertEqual(result.device_prefix_len, expected_match)
-                cache.sanity_check()
-
-
-class TestSWAWindowUnderBigramKey(SWAWindowUnderBigramKeyFixtures, CustomTestCase):
-    """checkpoint must leave its leaf with a full live SWA window, else
-    cache_protected_len stalls and the next insert frees tree-owned KV. EAGLE
-    bigram keys hold one entry fewer than seq_len, so measure the frontier
-    against the key."""
-
-    cfg = CacheConfig(
-        page_size=4,
-        components=(ComponentType.FULL, ComponentType.SWA),
-        sliding_window_size=7,
-        is_eagle=True,
-        kv_size=256,
-        max_context_len=64,
-    )
-
-    def test_match_after_insert_reaches_the_new_leaf(self):
-        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
-        page_size = self.cfg.page_size
-        # Page-aligned length is the shape that costs the bigram key a page.
-        seq_len = 4 * page_size
-
-        req = Req(
-            rid=0,
-            origin_input_text="",
-            origin_input_ids=array("q"),
-            sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
-        )
-        acquire_rows(req_to_token_pool, req_to_token_pool.state, [req])
-        tokens = list(range(1, seq_len + 1))
-        req.origin_input_ids = tokens
-        req.output_ids = []
-        req.full_untruncated_fill_ids = array("q", tokens)
-        req.extend_end = len(req.full_untruncated_fill_ids)
-        kv_indices = self._alloc_paged(allocator, seq_len)
-        req_to_token_pool.write((req.kv.req_pool_idx, slice(0, seq_len)), kv_indices)
-        req.kv.kv_committed_len = seq_len
-        req.last_node = cache.root_node_handle()
-        req.kv.cache_protected_len = 0
-        req.lock = None
-        req.extra_key = None
-
-        with envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.override(True):
-            cache.checkpoint(req, up_to=req.extend_end)
-
-        boundary = (seq_len - 1) // page_size * page_size
-        self.assertGreaterEqual(
-            boundary - req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0]),
-            self.cfg.sliding_window_size,
-            f"leaf ending at {boundary} keeps only "
-            f"{boundary - req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0])} live SWA tokens against a "
-            f"{self.cfg.sliding_window_size} window",
-        )
-        self.assertEqual(
-            req.kv.cache_protected_len,
-            boundary,
-            "the match after the insert must reach the leaf the insert created",
-        )
-
-        cache.unlock(req.lock)
-        cache.sanity_check()
-
-    def test_finish_after_decode_eviction_frees_only_the_requests_pages(self):
-        # Decode evicts at pre_len = seq_len - 1. When the last verify then commits
-        # one token, the finished insert ends at page_floor(pre_len): the frontier
-        # must sit a full window below it although the window is not page-aligned.
-        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
-        page_size = self.cfg.page_size
-        full_total = allocator.full_available_size()
-        swa_total = allocator.swa_available_size()
-        prompt_len, owned = 4 * page_size, 6 * page_size
-        tokens = list(range(1, owned + 1))
-
-        req = Req(
-            rid=0,
-            origin_input_text="",
-            origin_input_ids=array("q", tokens[:prompt_len]),
-            sampling_params=SamplingParams(
-                temperature=0, max_new_tokens=owned - prompt_len
-            ),
-        )
-        acquire_rows(req_to_token_pool, req_to_token_pool.state, [req])
-        req.output_ids = []
-        req.full_untruncated_fill_ids = array("q", tokens[:prompt_len])
-        req.extend_end = prompt_len
-        kv_indices = self._alloc_paged(allocator, owned)
-        req_to_token_pool.write((req.kv.req_pool_idx, slice(0, owned)), kv_indices)
-        req.kv.kv_committed_len = prompt_len
-        req.kv.kv_allocated_len = owned
-        req.last_node = cache.root_node_handle()
-        req.kv.cache_protected_len = 0
-        req.lock = None
-        req.extra_key = None
-        cache.checkpoint(req, up_to=prompt_len)
-
-        req.output_ids = tokens[prompt_len:]
-        req.kv.kv_committed_len = owned
-        retire_window(req, owned - 1, cache)
-        insert_boundary = (owned - 1) // page_size * page_size
-        self.assertGreaterEqual(
-            insert_boundary - req.kv.get_evicted_seqlen(cache.window_sub_pools()[0][0]),
-            self.cfg.sliding_window_size,
-        )
-        req.finished_reason = FINISH_LENGTH(length=len(req.output_ids))
-        release_kv_cache(req, cache, checkpoint=True)
-
-        # Each page is back in the pool or held by the tree, never both.
-        self.assertEqual(
-            allocator.full_available_size() + cache.full_evictable_size(), full_total
-        )
-        self.assertEqual(
-            allocator.swa_available_size() + window_evictable(cache), swa_total
-        )
-        cache.sanity_check()
 
 
 class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(

@@ -104,6 +104,7 @@ class TestDSparkResolverStages(unittest.TestCase):
         target = SimpleNamespace(
             hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
             hf_text_config=SimpleNamespace(num_hidden_layers=43),
+            hidden_size=4096,
         )
         spec = SimpleNamespace(
             speculative_draft_model_path="/draft",
@@ -118,7 +119,9 @@ class TestDSparkResolverStages(unittest.TestCase):
                 server_args=None,
                 model_config=target,
                 spec_algorithm=SimpleNamespace(
-                    is_dflash_family=lambda: True, is_dspark=lambda: True
+                    is_dflash_family=lambda: True,
+                    uses_block_verify=lambda: True,
+                    is_dspark=lambda: True,
                 ),
                 is_draft_worker=False,
             )

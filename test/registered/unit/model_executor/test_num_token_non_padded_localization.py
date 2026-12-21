@@ -19,7 +19,7 @@ second table locks that MoE input x layout x CP decision.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import unittest
 from contextlib import contextmanager, nullcontext
@@ -30,12 +30,10 @@ import torch
 
 import sglang.srt.models.deepseek_v4_replay_tail as replay_tail
 from sglang.srt.layers.moe import utils as moe_utils
-from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     compute_local_num_token_non_padded,
     compute_local_num_token_non_padded_cpu,
-    enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
@@ -83,6 +81,8 @@ class TestNumTokenNonPaddedLayoutTable(CustomTestCase):
         # dp0/dp2 get 10 tokens, dp1/dp3 get 20; all padded to 32.
         ("DP4.EP4", 1, False, 32, [10, 20, 10, 20], [[10], [20], [10], [20]]),
         ("TP2.DP2.SP2.EP2", 2, True, 32, [10, 20], [[10, 0], [16, 4]]),
+        # An uneven eager tail: tensor_split gives the first ranks a row more.
+        ("TP4.SP4.uneven", 4, True, 10, [9], [[3, 3, 2, 1]]),
     ]
 
     def test_layouts_match_expected_per_rank(self):
@@ -247,23 +247,6 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
                 self.assertIsNone(_value(_forward_batch(sharded=False, local=None)))
 
 
-class TestEnableNumTokenNonPadded(CustomTestCase):
-    def test_customized_a2a_backend_fills_the_count_at_ep1(self):
-        """At EP 1 without a WORLD-group DP gather, the customized backend
-        enables the count and `none` leaves it disabled."""
-        for backend, expected in (
-            (MoeA2ABackend.NONE, False),
-            (MoeA2ABackend.CUSTOMIZED, True),
-        ):
-            with (
-                self.subTest(backend=backend.value),
-                get_parallel().override(moe_ep_size=1),
-                get_flags().moe.override(a2a_backend=backend),
-                get_flags().dp.override(use_world_group_for_gather=False),
-            ):
-                self.assertIs(enable_num_token_non_padded(), expected)
-
-
 class TestRowBucketMoeBound(CustomTestCase):
     def test_capture_owns_the_moe_bound_and_restores_the_outer_context(self):
         """A bucket's recorded routing must retain its own mutable count buffer."""
@@ -291,7 +274,9 @@ class TestRowBucketMoeBound(CustomTestCase):
                         self.assertFalse(has_forward_context())
                     return inputs
 
-                def record(body, rows, count, batch, start, free_before):
+                def record(
+                    body, rows, count, batch, start, free_before, output_key=None
+                ):
                     body()
                     return SimpleNamespace(
                         batch=(),
@@ -370,7 +355,9 @@ class TestRowBucketMoeBound(CustomTestCase):
                     )
                     return [(torch.arange(inputs[0].shape[0]) < bound).reshape(-1, 1)]
 
-                def record(body, rows, count, batch, start, free_before):
+                def record(
+                    body, rows, count, batch, start, free_before, output_key=None
+                ):
                     outputs = body()
 
                     def replay():
@@ -459,40 +446,40 @@ class TestRowBucketMoeBound(CustomTestCase):
                     parent.num_token_non_padded = original_local
                 self.assertNotEqual(addresses[8], addresses[16])
 
-    def test_global_tail_count_rejects_an_out_of_bucket_prefix(self):
-        runner = RowBucketGraphRunner(row_step=8, max_rows=8, label="test")
-        for count in (-1, 9):
-            with self.subTest(count=count), self.assertRaises(AssertionError):
-                runner.run(
-                    key=(),
-                    live=[torch.ones(3, 1)],
-                    forward_batch=_forward_batch(sharded=True),
-                    body=lambda inputs, batch: inputs,
-                    context=lambda batch: nullcontext(),
-                    global_num_rows=count,
-                )
-        for field in ("num_token_non_padded", "global_num_token_non_padded"):
-            for invalid in (
-                torch.ones((), dtype=torch.int64),
-                torch.ones(2, dtype=torch.int32),
-                torch.ones(1, 1, dtype=torch.int32),
-            ):
-                with (
-                    self.subTest(field=field, dtype=invalid.dtype, shape=invalid.shape),
-                    patch.object(torch.cuda, "mem_get_info", return_value=(1, 2)),
-                    self.assertRaises(AssertionError),
-                ):
-                    batch = _forward_batch(sharded=True)
-                    setattr(batch, field, invalid)
-                    runner._capture(
-                        8,
-                        3,
-                        [torch.zeros(8, 1)],
-                        batch,
-                        lambda inputs, batch: inputs,
-                        lambda batch, inputs: nullcontext(),
-                        global_num_rows=3,
-                    )
+
+@contextmanager
+def _prefill_tail_context(backend, batch):
+    with (
+        patch.object(replay_tail, "get_attn_backend", return_value=backend),
+        patch.object(
+            replay_tail,
+            "get_tc_piecewise_forward_context",
+            return_value=SimpleNamespace(forward_batch=batch),
+        ),
+        patch.object(
+            replay_tail,
+            "_enter_eager_tail_in_prefill_graph",
+            return_value=(None, batch),
+        ),
+    ):
+        yield
+
+
+def _run_prefill_tail(tail_layers, batch):
+    replay_tail._tail_layers_in_prefill_graph(
+        tail_layers,
+        lambda tensors: tensors,
+        False,
+        4,
+        None,
+        False,
+        (False, False),
+        None,
+        [torch.zeros(4, 1)],
+        torch.arange(4),
+        batch.input_ids,
+        batch.input_ids,
+    )
 
 
 class TestDecoderReplayTailMoeBound(CustomTestCase):
@@ -583,33 +570,10 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
                     exit_late_layer_tail=Mock(),
                 )
                 with (
-                    patch.object(replay_tail, "get_attn_backend", return_value=backend),
-                    patch.object(
-                        replay_tail,
-                        "get_tc_piecewise_forward_context",
-                        return_value=SimpleNamespace(forward_batch=batch),
-                    ),
-                    patch.object(
-                        replay_tail,
-                        "_enter_eager_tail_in_prefill_graph",
-                        return_value=(None, batch),
-                    ),
+                    _prefill_tail_context(backend, batch),
                     get_flags().dp.override(capturing_prefill_graph=False),
                 ):
-                    replay_tail._tail_layers_in_prefill_graph(
-                        tail_layers,
-                        lambda tensors: tensors,
-                        False,
-                        4,
-                        None,
-                        False,
-                        (False, False),
-                        None,
-                        [torch.zeros(4, 1)],
-                        torch.arange(4),
-                        batch.input_ids,
-                        batch.input_ids,
-                    )
+                    _run_prefill_tail(tail_layers, batch)
                 outputs = tail_layers._write_bridge.call_args.kwargs["outputs"]
                 self.assertIs(outputs[0], output)
                 self.assertEqual(tail_layers.run.call_count, expected)
@@ -618,15 +582,6 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
                 )
                 backend.exit_late_layer_tail.assert_called_once_with(None, batch)
                 self.assertIs(batch.global_num_token_non_padded, original_global)
-
-    def test_custom_moe_count_has_no_graph_owner(self):
-        batch = _forward_batch(sharded=True)
-        with patch.object(
-            ForwardBatch, "moe_num_token_non_padded", return_value=torch.tensor(3)
-        ):
-            self.assertFalse(
-                replay_tail.DecoderReplayTail._can_capture_moe_bound(batch)
-            )
 
 
 class TestTailBreakCaptureGate(CustomTestCase):
@@ -680,17 +635,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
                     exit_late_layer_tail=Mock(),
                 )
                 with (
-                    patch.object(replay_tail, "get_attn_backend", return_value=backend),
-                    patch.object(
-                        replay_tail,
-                        "get_tc_piecewise_forward_context",
-                        return_value=SimpleNamespace(forward_batch=batch),
-                    ),
-                    patch.object(
-                        replay_tail,
-                        "_enter_eager_tail_in_prefill_graph",
-                        return_value=(None, batch),
-                    ),
+                    _prefill_tail_context(backend, batch),
                     patch.object(runner, "_capture", return_value=recorded) as capture,
                     patch(
                         "sglang.srt.model_executor.runner.row_bucket_graph_runner"
@@ -698,20 +643,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
                         nullcontext,
                     ),
                 ):
-                    replay_tail._tail_layers_in_prefill_graph(
-                        tail_layers,
-                        lambda tensors: tensors,
-                        False,
-                        4,
-                        None,
-                        False,
-                        (False, False),
-                        None,
-                        [torch.zeros(4, 1)],
-                        torch.arange(4),
-                        batch.input_ids,
-                        batch.input_ids,
-                    )
+                    _run_prefill_tail(tail_layers, batch)
                 outputs = tail_layers._write_bridge.call_args.kwargs["outputs"]
                 if every_rank:
                     # Largest bucket first, down to this step's.

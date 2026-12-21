@@ -59,7 +59,6 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_lora,
-    get_model,
     get_parallel,
     get_schedule,
     get_spec,
@@ -853,6 +852,7 @@ def register_fake_ops(tp_size: int):
         num_fused_shared_experts,
         routed_scaling_factor,
         num_token_non_padded,
+        shared_expert_weight=1.0,
     ):
         num_tokens = hidden_states.shape[0]
         shape = (num_tokens, topk)
@@ -898,6 +898,21 @@ def register_fake_ops(tp_size: int):
         return (
             torch.empty(shape, device=hidden_states.device, dtype=torch.float),
             torch.empty(shape, device=hidden_states.device, dtype=torch.int),
+        )
+
+    @register_cpu_compile_fake("topk_sqrtsoftplus_cpu")
+    def _(
+        hidden_states,
+        gating_output,
+        topk,
+        renormalize,
+        correction_bias=None,
+    ):
+        num_tokens = hidden_states.shape[0]
+        shape = (num_tokens, topk)
+        return (
+            torch.empty(shape, device=hidden_states.device, dtype=torch.float32),
+            torch.empty(shape, device=hidden_states.device, dtype=torch.int32),
         )
 
     for act_op in [
@@ -1009,6 +1024,13 @@ def register_fake_ops(tp_size: int):
         use_qk_l2norm_in_kernel,
         softplus_beta=1.0,
         softplus_threshold=20.0,
+        is_kda=False,
+        lower_bound=None,
+        disable_state_update=False,
+        intermediate_states_buffer=None,
+        intermediate_state_indices=None,
+        cache_steps=None,
+        retrieve_parent_token=None,
     ):
         assert q.dim() == 4
         assert v.dim() == 4
@@ -1016,6 +1038,8 @@ def register_fake_ops(tp_size: int):
         seq_len = q.shape[0]
         v_num_heads = v.shape[2]
         v_head_dim = v.shape[3]
+        if is_kda:
+            return q.new_empty(seq_len, batch_size, v_num_heads, v_head_dim)
         return q.new_empty(batch_size, seq_len, v_num_heads, v_head_dim)
 
     @register_cpu_compile_fake("fused_gdn_gating_cpu")
@@ -1076,6 +1100,7 @@ class CPUGraphRunner:
     prefill_dynamic_graph: Optional[Callable] = None
     prefill_dynamic_graph_bs1: Optional[Callable] = None
     capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
+    skip_guard_eval_on_replay: bool = False
 
     def __init__(self, model_runner: ModelRunner):
         # Parse args
@@ -1106,6 +1131,7 @@ class CPUGraphRunner:
         self.enable_dynamic_graph = envs.SGLANG_TORCH_DYNAMIC_SHAPE.get()
         self.disable_padding = get_exec().graph.disable_cuda_graph_padding
         self.is_encoder_decoder = model_runner.model_config.is_encoder_decoder
+        self.skip_guard_eval_on_replay = self._init_skip_guard_eval()
         self.model_is_mrope = model_runner.model_config.model_is_mrope
         self.require_gathered_buffer = require_gathered_buffer()
         self.require_mlp_tp_gather = require_mlp_tp_gather()
@@ -1325,6 +1351,25 @@ class CPUGraphRunner:
                 f"Capture CPU graph failed: {e}\n{CPU_GRAPH_CAPTURE_FAILED_MSG}"
             )
 
+    def _init_skip_guard_eval(self) -> bool:
+        if not self.enable_torch_compile:
+            return False
+        if not envs.SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE.get():
+            return False
+
+        logger.warning(
+            "CPUGraphRunner: SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE is enabled. "
+            "Dynamo guard evaluation is skipped during static CPU decode graph replay. "
+            "Ensure input shapes, dtypes, strides, and control flow match capture exactly, "
+            "or silent numerical errors / crashes may occur."
+        )
+        return True
+
+    def _get_skip_guard_context(self):
+        if self.skip_guard_eval_on_replay:
+            return torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+        return empty_context()
+
     def _get_skip_cross_attention(self, forward_batch: ForwardBatch) -> bool:
         """Return True when cross-attention layers should be skipped.
 
@@ -1362,9 +1407,7 @@ class CPUGraphRunner:
         )
 
     def capture(self) -> None:
-        with get_model().override(
-            shared_experts=self.model_runner.model.shared_experts_config
-        ):
+        with self.model_runner.model_context():
             self._capture()
 
     def _capture(self) -> None:
@@ -1391,11 +1434,17 @@ class CPUGraphRunner:
                 )
                 self.graphs[bs] = graph
                 self.output_buffers[bs] = output_buffers
-                if self.is_encoder_decoder:
-                    # Capture a second graph with cross-attention enabled
-                    # (used when the batch contains images).
+            if self.is_encoder_decoder:
+                # Use a separate compile wrapper so skip_guard_eval_unsafe cannot
+                # reuse the text-only graph for the cross-attention branch.
+                with patch_model(
+                    self.model_runner.model,
+                    bs in self.capture_bs,
+                    tp_group=get_parallel().tp_group,
+                    dynamic=False,
+                ) as forward_cross:
                     graph_cross, _ = self.capture_one_batch_size(
-                        bs, forward, skip_cross_attention=False
+                        bs, forward_cross, skip_cross_attention=False
                     )
                     self.graphs_cross[bs] = graph_cross
 
@@ -1902,15 +1951,31 @@ class CPUGraphRunner:
                     prepared_forward_batch = self.prepare_replay(
                         forward_batch, skip=skip
                     )
-                    with forward_context(
-                        ForwardContext(attn_backend=self.model_runner.attn_backend),
-                        forward_batch=prepared_forward_batch,
-                    ):
-                        output = graphs[prepared_forward_batch.batch_size](
-                            prepared_forward_batch.input_ids,
-                            prepared_forward_batch.positions,
-                            prepared_forward_batch,
-                        )
+                    try:
+                        with (
+                            forward_context(
+                                ForwardContext(
+                                    attn_backend=self.model_runner.attn_backend
+                                ),
+                                forward_batch=prepared_forward_batch,
+                            ),
+                            self._get_skip_guard_context(),
+                        ):
+                            output = graphs[prepared_forward_batch.batch_size](
+                                prepared_forward_batch.input_ids,
+                                prepared_forward_batch.positions,
+                                prepared_forward_batch,
+                            )
+                    except RuntimeError as e:
+                        if "skip_guard_eval_unsafe" in str(e):
+                            logger.error(
+                                "Unexpected recompilation triggered while replaying static CPU decode graph "
+                                "with skip_guard_eval_unsafe enabled (batch_size=%s). This usually indicates "
+                                "an uncompiled control-flow branch or dynamo cache invalidation during replay. "
+                                "Disable SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE to diagnose.",
+                                prepared_forward_batch.batch_size,
+                            )
+                        raise
             if forward_batch.batch_size in graphs:
                 return output
 

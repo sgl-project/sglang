@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import torch
@@ -18,14 +18,22 @@ from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER,
     MiniMaxH3Qwen3VLConfig,
 )
+from sglang.multimodal_gen.runtime.cache.conditioning import DeferredCudaInput
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
+    SrtTextWeightLoader,
+    srt_text_param_name,
+)
 from sglang.multimodal_gen.runtime.weights.source import (
     materialize_weight,
     resolve_weight,
+)
+from sglang.srt.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding as SrtVocabParallelEmbedding,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -215,6 +223,7 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
 
     supports_dp_encode = True
     param_names_mapping = _PARAM_NAMES_MAPPING
+    weight_updates_use_load_weights = True
     _vision_attention_kernels_built = False
     # Comfy packs the vision tower across whole tensors rather than rows. Keep
     # its language/vocabulary matrices packed and restore this smaller tower.
@@ -270,7 +279,9 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
             and not _is_unconsumed_checkpoint_weight(name, self.selected_lm_layer)
         )
 
-    def __init__(self, config: MiniMaxH3Qwen3VLConfig) -> None:
+    def __init__(
+        self, config: MiniMaxH3Qwen3VLConfig, *, map_text_layers: bool = False
+    ) -> None:
         super().__init__(config)
         arch = config.arch_config
         selected_layer = int(arch.text_config.num_hidden_layers)
@@ -279,18 +290,20 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                 "MiniMax H3 Qwen3-VL language-layer configuration is "
                 f"inconsistent: {selected_layer} vs {int(arch.num_hidden_layers)}"
             )
+        self.map_text_layers = map_text_layers
         self.model = Qwen3VLModel(
             arch,
             quant_config=config.quant_config,
-            use_tensor_parallel=True,
             prefix="model",
+            separate_text_projections=map_text_layers,
             vision_replicated=config.vision_replicated,
         )
         if config.vision_replicated and get_parallel().tp_size > 1:
             # stream the three full-width mergers along with the replicated blocks
             self.layer_names = [*self.layer_names, "model.visual.deepstack_merger_list"]
         # H3 and ClipProj consume an unnormalized intermediate residual stream.
-        self.model.language_model.norm = nn.Identity()
+        language_model = self.model.language_model
+        language_model.drop_final_norm()
         self.image_token_id = int(arch.image_token_id)
         self.video_token_id = int(arch.video_token_id)
         self.selected_lm_layer = selected_layer
@@ -357,20 +370,35 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
         return BaseEncoderOutput(last_hidden_state=outputs.last_hidden_state)
 
     @torch.no_grad()
+    def encode_image_features(self, pixels: torch.Tensor, grid: torch.Tensor):
+        return self.model._get_flat_visual_features(
+            pixels.to(self.device, torch.bfloat16), grid
+        )
+
+    def _prepare_encoder_kwargs(self, kwargs):
+        if isinstance(kwargs.get("input_ids"), DeferredCudaInput):
+            return DeferredCudaInput.upload(kwargs)
+        return kwargs
+
+    @torch.no_grad()
     def encode_ids(
         self,
         input_ids: torch.Tensor,
         *,
         pixel_values: torch.Tensor | None = None,
         image_grid_thw: torch.Tensor | None = None,
+        image_features: tuple[torch.Tensor, list[torch.Tensor]] | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if input_ids.dim() != 1:
             raise ValueError(f"input_ids must be 1-D, got {list(input_ids.shape)}")
-        if (pixel_values is None) != (image_grid_thw is None):
-            raise ValueError("pixel_values and image_grid_thw must be given together")
+        has_image = pixel_values is not None or image_features is not None
+        if has_image != (image_grid_thw is not None):
+            raise ValueError("an image input and image_grid_thw must be given together")
+        if image_features is not None and pixel_values is not None:
+            raise ValueError("give either image_features or pixel_values")
         if (pixel_values_videos is None) != (video_grid_thw is None):
             raise ValueError(
                 "pixel_values_videos and video_grid_thw must be given together"
@@ -399,22 +427,60 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                 host_video_grid_thw,
                 attention_mask=torch.ones_like(host_ids),
             )
-        ids = host_ids.to(self.device)
+        device = self.device
+        # Only Ref2VA's plain CPU video inputs are eligible. Keep FSDP/cache
+        # bypass, precomputed image features and other device inputs on their
+        # normal path. The model and its forward hooks only see real tensors.
+        defer_video = (
+            pixel_values_videos is not None
+            and not has_image
+            and device.type == "cuda"
+            and pixel_values_videos.dtype in (torch.float32, torch.bfloat16)
+            and DeferredCudaInput.enabled(self)
+            and all(
+                type(t) is torch.Tensor
+                and t.device.type == "cpu"
+                and t.is_contiguous()
+                and not t.requires_grad
+                and not t.is_conj()
+                and not t.is_neg()
+                for t in (host_ids, pixel_values_videos, position_ids)
+                if t is not None
+            )
+        )
+        input_device = torch.device("cpu") if defer_video else device
+        ids = host_ids.to(input_device)
         call_kwargs: dict[str, Any] = {
             "input_ids": ids,
             "attention_mask": torch.ones_like(ids),
         }
         if position_ids is not None:
-            call_kwargs["position_ids"] = position_ids.to(self.device)
+            call_kwargs["position_ids"] = position_ids.to(input_device)
         if pixel_values is not None:
             call_kwargs["pixel_values"] = pixel_values.to(self.device, torch.bfloat16)
+        if has_image:
             call_kwargs["image_grid_thw"] = host_image_grid_thw
+        if image_features is not None:
+            call_kwargs["image_features"] = image_features
         if pixel_values_videos is not None:
-            call_kwargs["pixel_values_videos"] = pixel_values_videos.to(
-                self.device, torch.bfloat16
+            call_kwargs["pixel_values_videos"] = (
+                pixel_values_videos
+                if defer_video
+                else pixel_values_videos.to(device, torch.bfloat16)
             )
             call_kwargs["video_grid_thw"] = host_video_grid_thw
 
+        if defer_video:
+            target = (
+                device
+                if device.index is not None
+                else torch.device("cuda", torch.cuda.current_device())
+            )
+            # video_grid_thw stays on CPU in the original forward.
+            for key in call_kwargs.keys() - {"video_grid_thw"}:
+                value = call_kwargs[key]
+                dtype = torch.bfloat16 if key == "pixel_values_videos" else value.dtype
+                call_kwargs[key] = DeferredCudaInput(value, target, dtype)
         hidden = self(**call_kwargs).last_hidden_state[0]
         if self.conditioning_projection is not None:
             hidden = self.conditioning_projection(hidden)
@@ -427,15 +493,59 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
             )
         return hidden
 
+    def checkpoint_parameter_name(self, name: str, params: Mapping) -> str | None:
+        """The parameter of ``params`` a checkpoint tensor fills whole, or None
+        when it is a shard of one: a live update hands such a tensor over as it
+        is, so a file-mapped text layer stays mapped as at startup."""
+        name = _map_checkpoint_name(name)
+        if not self.should_materialize_checkpoint_weight(name):
+            return None
+        if not name.startswith("model.language_model."):
+            return name
+        target, shard_id = srt_text_param_name(params, name)
+        return target if shard_id is None else None
+
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
+        params: Mapping | None = None,
     ) -> set[str]:
-        params = dict(self.named_parameters(remove_duplicate=False))
+        """Load checkpoint tensors; a live weight update passes the parameters
+        to write as ``params``."""
+        # only the startup load places parameters on the checkpoint's storage
+        keep_mapping = params is None and getattr(
+            self, "_keep_checkpoint_mapping", False
+        )
+        map_layers = params is None and getattr(self, "map_text_layers", False)
+        if params is None:
+            params = dict(self.named_parameters(remove_duplicate=False))
         loaded: set[str] = set()
+        load_text = SrtTextWeightLoader(params)
+        language_model = getattr(self.model, "language_model", None)
+        table = getattr(language_model, "embed_tokens", None)
+        # a whole, unquantized vocabulary table can keep the checkpoint's pages
+        map_table = bool(
+            keep_mapping
+            and isinstance(table, SrtVocabParallelEmbedding)
+            and table.tp_size == 1
+        )
         for name, loaded_weight in weights:
             name = _map_checkpoint_name(name)
             if not self.should_materialize_checkpoint_weight(name):
+                continue
+            if name.startswith("model.language_model."):
+                param_name = load_text(
+                    name,
+                    loaded_weight,
+                    keep_mapping=(
+                        map_layers and name.startswith("model.language_model.layers.")
+                    )
+                    or (
+                        map_table and name == "model.language_model.embed_tokens.weight"
+                    ),
+                )
+                if param_name is not None:
+                    loaded.add(param_name)
                 continue
             param_name = name
             param = params.get(param_name)
@@ -455,7 +565,7 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
                     # H3 GGUF folds the Conv3D output and input channel axes.
                     loaded_weight = loaded_weight.reshape(param.shape)
                 can_keep_checkpoint_tensor = bool(
-                    getattr(self, "_keep_checkpoint_mapping", False)
+                    keep_mapping
                     and weight_loader is default_weight_loader
                     and param.device.type == "cpu"
                     and loaded_weight.device.type == "cpu"

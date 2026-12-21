@@ -49,13 +49,7 @@ from sglang.multimodal_gen.runtime.ipc_array import (
     spill_large_arrays_to_file_refs,
 )
 from sglang.multimodal_gen.runtime.managers.cpu_worker import CPUWorker
-from sglang.multimodal_gen.runtime.managers.dynamic_batch_admission import (
-    BatchAdmissionController,
-)
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
-from sglang.multimodal_gen.runtime.managers.pi05_segment_scheduler import (
-    Pi05SegmentSchedulerMixin,
-)
 from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     get_progress_reporter,
     init_progress_reporter,
@@ -64,12 +58,25 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import (
     init_request_cancel,
     poll_cancellations,
 )
-from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.scheduler_components.dynamic_batch_admission import (
+    BatchAdmissionController,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.pi05_segment_scheduler import (
+    Pi05SegmentSchedulerMixin,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+    request_gc,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     init_execution_reporter,
     install_stack_dump_handler,
 )
 from sglang.multimodal_gen.runtime.observability.metrics import DiffusionMetrics
+from sglang.multimodal_gen.runtime.observability.profiler import maybe_record_function
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    DiffStage,
+    trace_slice,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     normalize_output_seeds,
@@ -90,16 +97,14 @@ from sglang.multimodal_gen.runtime.server_args import (
     configure_media_url_policy,
     set_global_server_args,
 )
-from sglang.multimodal_gen.runtime.server_warmup import (
+from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.warmup.server import (
     SchedulerWarmupMixin,
     get_first_generation_req,
     is_warmup_req,
     should_return_warmup_result,
 )
-from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import DiffStage, trace_slice
 
 logger = init_logger(__name__)
 
@@ -1557,6 +1562,14 @@ class Scheduler(
                     self.worker.tp_group.rank,
                     self.worker.tp_cpu_group,
                     src=self.worker.tp_group.ranks[0],
+                )
+
+            if self.server_args.pp_size > 1:
+                recv_reqs = broadcast_pyobj(
+                    recv_reqs,
+                    self.worker.pp_group.rank,
+                    self.worker.pp_cpu_group,
+                    src=self.worker.pp_group.ranks[0],
                 )
 
         assert recv_reqs is not None

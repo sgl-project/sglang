@@ -227,6 +227,14 @@ class NomasLatentSession:
                     hide_cached_action_tails=True,
                 )
                 kwargs["_context"] = context
+                if (
+                    graph_predict is None
+                    and condition.camera_embedding is not None
+                    and self.steps > 1
+                ):
+                    kwargs["_camera_residuals"] = self.model.prepare_camera_residuals(
+                        latent, condition.camera_embedding, condition.camera_has_mask
+                    )
                 for index in range(self.steps):
                     timestep = (sigmas[index : index + 1] * 1000).to(p.device)
                     if graph_predict is None:

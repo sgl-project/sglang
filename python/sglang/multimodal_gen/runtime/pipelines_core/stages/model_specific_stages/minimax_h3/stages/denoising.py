@@ -14,6 +14,9 @@ from typing import Any
 
 import torch
 
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+    in_warmup_forward,
+)
 from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     CacheDitConfig,
     disable_cache_on_transformer,
@@ -32,11 +35,17 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
     is_fsdp_managed_module,
 )
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    maybe_nvtx_range,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
+from sglang.multimodal_gen.runtime.pipelines_core.preview import LatentPreviewer
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     DenoisingStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+    MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY,
     MINIMAX_H3_HIGH_QUALITY_CACHE_DIT_PHASES,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
@@ -57,8 +66,6 @@ from sglang.multimodal_gen.runtime.platforms import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 
 logger = init_logger(__name__)
 
@@ -992,6 +999,23 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     if not batch.is_warmup:
                         self.step_profile()
 
+                previewer = LatentPreviewer.for_request(
+                    batch,
+                    num_steps=len(sigmas_video) - 1,
+                    component_name="video_vae",
+                )
+
+                def on_denoised(step, target_rows):
+                    if previewer.due(step):
+                        previewer.submit(
+                            step, _target_rows_to_latents(ctx, target_rows.clone())
+                        )
+
+                prewarm_sigmas = (
+                    batch.extra.get(MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY)
+                    if batch.is_warmup
+                    else None
+                )
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     model=model,
                     model_forward=partial(
@@ -1009,6 +1033,12 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     audio_ref_rows=ctx.audio_ref_rows,
                     sigmas_video=sigmas_video,
                     sigmas_audio=[float(v) for v in ctx.sigmas["audio"]],
+                    adaln_prewarm_sigmas_video=(
+                        prewarm_sigmas.get("video") if prewarm_sigmas else None
+                    ),
+                    adaln_prewarm_sigmas_audio=(
+                        prewarm_sigmas.get("audio") if prewarm_sigmas else None
+                    ),
                     device=device,
                     imgvid_cond_noise_aug_for_inference=float(imgvid_noise_aug),
                     audio_cond_noise_aug_for_inference=float(audio_noise_aug),
@@ -1020,6 +1050,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     ),
                     rollout_ctx=rollout_ctx,
                     renoise_generator=renoise_generator,
+                    on_denoised=on_denoised if previewer is not None else None,
                 )
                 if rollout_ctx is not None:
                     batch.rollout_trajectory_data = (
@@ -1263,6 +1294,14 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 video, audio, features = model(**call_kwargs, return_dwd_features=True)
                 batch.extra[MINIMAX_H3_DWD_FEATURES_EXTRA_KEY] = features
                 return video, audio
+            if getattr(batch, "enable_spectrum", False) or getattr(
+                getattr(batch, "sampling_params", None), "enable_spectrum", False
+            ):
+                # Spectrum switches on forward_batch.enable_spectrum inside
+                # MiniMaxH3DiTModel.forward() and skips the block stack on
+                # forecast steps; replaying a graph warmed with Spectrum off
+                # would skip begin_spectrum_step() and run the full blocks.
+                return model(**call_kwargs)
             runner = self._maybe_get_bcg_runner(model)
             if runner is None:
                 return model(**call_kwargs)
@@ -1291,7 +1330,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             call_kwargs.pop("adaln_timestep_bits", None)
             token = live_packed_prompt.set(packed_branches[key])
             try:
-                if capture_bcg and not self._bcg_is_warmup():
+                if capture_bcg and not in_warmup_forward():
                     padded = self._bcg_pad_prompt_kwargs(
                         call_kwargs, current_model=model
                     )
@@ -1747,6 +1786,20 @@ def _scale_pdd_initial_noise(
     return initial_video, initial_audio
 
 
+def _target_rows_to_latents(
+    ctx: _FullLoopContext, target_rows: torch.Tensor
+) -> torch.Tensor:
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
+        minimax_h3_unpatchify_video_tokens,
+    )
+
+    return minimax_h3_unpatchify_video_tokens(
+        target_rows,
+        latent_shape=[ctx.latent_t, ctx.latent_h // 2, ctx.latent_w // 2, 24],
+        patch_size=[1, 2, 2],
+    )
+
+
 def _publish_full_loop_outputs(
     ctx: _FullLoopContext,
     *,
@@ -1759,16 +1812,12 @@ def _publish_full_loop_outputs(
 
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
         minimax_h3_unpack_audio_tokens,
-        minimax_h3_unpatchify_video_tokens,
     )
 
-    target_rows = video_rows[positive.video_target_slice]
     # Keep latents on CUDA so decode can reuse them without a device round-trip;
     # decode autocast is enabled only for CUDA inputs.
-    batch.latents = minimax_h3_unpatchify_video_tokens(
-        target_rows,
-        latent_shape=[ctx.latent_t, ctx.latent_h // 2, ctx.latent_w // 2, 24],
-        patch_size=[1, 2, 2],
+    batch.latents = _target_rows_to_latents(
+        ctx, video_rows[positive.video_target_slice]
     )
     audio_target_rows = audio_rows[positive.audio_target_slice]
     batch.audio_latents = minimax_h3_unpack_audio_tokens(

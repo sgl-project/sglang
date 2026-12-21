@@ -1,4 +1,5 @@
 import argparse
+import ast
 import json
 import logging
 import os
@@ -8,6 +9,7 @@ import string
 import subprocess
 import time
 import uuid
+from pathlib import Path
 
 import psutil
 import yaml
@@ -32,6 +34,60 @@ rbac_api = client.RbacAuthorizationV1Api()
 
 LOCAL_TIMEOUT = 12600
 
+# A container that keeps crashing otherwise stays in CrashLoopBackOff until the
+# workflow step timeout: restartPolicy=OnFailure has no restart cap, and Volcano
+# cannot see the failure while the pod phase stays Running. Abort once a
+# container has restarted this many times and dump its previous logs instead.
+MAX_POD_RESTARTS = int(os.environ.get("NPU_E2E_MAX_POD_RESTARTS", "2"))
+
+
+def _dump_previous_container_logs(namespace, pod_name, container_name, tail_lines=200):
+    """Print the tail of the crashed (previous) container instance."""
+    try:
+        logs = core_api.read_namespaced_pod_log(
+            name=pod_name,
+            namespace=namespace,
+            container=container_name,
+            previous=True,
+            tail_lines=tail_lines,
+        )
+    except ApiException as exc:
+        logger.error(
+            f"Could not read previous logs for {pod_name}/{container_name}: {exc}"
+        )
+        return
+    logger.error(
+        f"----- previous container logs: {pod_name}/{container_name} "
+        f"(last {tail_lines} lines) -----"
+    )
+    for line in (logs or "").splitlines():
+        logger.error(line)
+    logger.error("----- end previous container logs -----")
+
+
+def find_restart_looping_containers(pods, pod_name_key_str, max_restarts=None):
+    """Return (pod, container, restart_count) for containers that restarted too often."""
+    if max_restarts is None:
+        max_restarts = MAX_POD_RESTARTS
+    offenders = []
+    for pod in pods.items:
+        pod_name = pod.metadata.name
+        if pod_name_key_str not in pod_name:
+            continue
+        status = pod.status
+        if status is None:
+            continue
+        container_statuses = list(status.container_statuses or []) + list(
+            status.init_container_statuses or []
+        )
+        for container_status in container_statuses:
+            if container_status.restart_count >= max_restarts:
+                offenders.append(
+                    (pod_name, container_status.name, container_status.restart_count)
+                )
+    return offenders
+
+
 script_path = os.path.dirname(os.path.abspath(__file__))
 
 KUBE_JOB_SINGLE = "single"
@@ -46,6 +102,71 @@ KUBE_YAML_TEMPLATE = {
     KUBE_JOB_MULTI_PD_SEPARATION: f"{script_path}/k8s_multi_pd_separation.yaml.jinja2",
     KUBE_JOB_MULTI_PD_SEPARATION_GREEN: f"{script_path}/k8s_multi_pd_separation_green.yaml.jinja2",
 }
+
+# A test case may declare its multi-node topology as a module-level mapping::
+#
+#     NPU_TEST_RESOURCE_INFO = {
+#         "prefill_decode_deployment": "separation",
+#         "prefill_size": 1,
+#         "decode_size": 1,
+#         "router_size": 1,
+#     }
+#
+# The runner image has no NPU/torch stack, so the case module cannot be
+# imported; the mapping is read with ast.literal_eval instead. Values given on
+# the command line still win, so a workflow can override the case for a run.
+TEST_RESOURCE_INFO_NAME = "NPU_TEST_RESOURCE_INFO"
+DEPLOYMENT_TO_KUBE_JOB_TYPE = {
+    "separation": KUBE_JOB_MULTI_PD_SEPARATION,
+    "mix": KUBE_JOB_MULTI_PD_MIX,
+}
+
+
+def _find_repo_root():
+    """Return the checkout root that contains test/registered, if any."""
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "test" / "registered").is_dir():
+            return parent
+    return None
+
+
+def load_test_case_resource_info(test_case: str) -> dict:
+    """Read ``NPU_TEST_RESOURCE_INFO`` from the test case file.
+
+    Only plain literals are accepted (``ast.literal_eval``), so nothing in the
+    case executes here. Returns an empty dict when the case does not declare
+    the mapping, which keeps the existing command-line-driven callers working.
+    """
+    case_path = Path(test_case)
+    if not case_path.is_absolute():
+        repo_root = _find_repo_root()
+        if repo_root is None:
+            return {}
+        case_path = repo_root / case_path
+    if not case_path.is_file():
+        return {}
+
+    tree = ast.parse(case_path.read_text(encoding="utf-8"), filename=str(case_path))
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else []
+        if not any(
+            isinstance(target, ast.Name) and target.id == TEST_RESOURCE_INFO_NAME
+            for target in targets
+        ):
+            continue
+        try:
+            resource_info = ast.literal_eval(node.value)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                f"{TEST_RESOURCE_INFO_NAME} in {case_path} must be a literal dict"
+            ) from exc
+        if not isinstance(resource_info, dict):
+            raise ValueError(
+                f"{TEST_RESOURCE_INFO_NAME} in {case_path} must be a dict, "
+                f"got {type(resource_info).__name__}"
+            )
+        return resource_info
+    return {}
 
 
 def get_unique_random_string(length: int = 16, add_random: bool = True) -> str:
@@ -239,6 +360,23 @@ def check_pods_ready(namespace, pod_name_key_str, timeout=300):
             time.sleep(5)
             continue
 
+        offenders = find_restart_looping_containers(pods, pod_name_key_str)
+        if offenders:
+            details = []
+            for pod_name, container_name, restart_count in offenders:
+                details.append(f"{pod_name}/{container_name}={restart_count}")
+                logger.error(
+                    f"Pod {pod_name} container {container_name} has restarted "
+                    f"{restart_count} times (limit {MAX_POD_RESTARTS}); its "
+                    "process keeps crashing."
+                )
+                _dump_previous_container_logs(namespace, pod_name, container_name)
+            raise RuntimeError(
+                "Pods are crash-looping before the test starts "
+                f"({', '.join(details)}); aborting instead of waiting for the "
+                f"{timeout}s timeout. See the previous container logs above."
+            )
+
         all_running = True
         sglang_pods_found = False
         for pod in pods.items:
@@ -403,6 +541,13 @@ def monitor_pod_logs(
         # Shared variables
         match_event = threading.Event()
         pod_error_event = threading.Event()
+        reported_restarts = set()
+        pod_error_detail = []
+
+        def _error(message):
+            if not pod_error_detail:
+                return message
+            return f"{message}: {'; '.join(pod_error_detail)}"
 
         def read_logs():
             """Thread function to read logs continuously"""
@@ -449,10 +594,27 @@ def monitor_pod_logs(
                     pod_error_event.set()
 
         def check_pods_running(namespace, pod_name_key_str):
-            """check pods are running"""
+            """check pods are running and not crash-looping"""
             pods = core_api.list_namespaced_pod(namespace=namespace)
             if len(pods.items) == 0:
                 logger.warning(f"No pods found in the namespace {namespace}")
+                return False
+
+            offenders = find_restart_looping_containers(pods, pod_name_key_str)
+            for pod_name, container_name, restart_count in offenders:
+                if (pod_name, container_name) in reported_restarts:
+                    continue
+                reported_restarts.add((pod_name, container_name))
+                logger.error(
+                    f"Pod {pod_name} container {container_name} restarted "
+                    f"{restart_count} times (limit {MAX_POD_RESTARTS}); its "
+                    "process keeps crashing."
+                )
+                _dump_previous_container_logs(namespace, pod_name, container_name)
+                pod_error_detail.append(
+                    f"{pod_name}/{container_name} restarted {restart_count} times"
+                )
+            if offenders:
                 return False
 
             for pod in pods.items:
@@ -463,6 +625,7 @@ def monitor_pod_logs(
                 phase = status.phase
                 if phase != "Running":
                     logger.error(f"Pod {pod_name} is not running, status: {phase}")
+                    pod_error_detail.append(f"{pod_name} is {phase}")
                     return False
 
             return True
@@ -507,7 +670,7 @@ def monitor_pod_logs(
         while not match_event.is_set() and not pod_error_event.is_set():
             if time.time() - start_time > timeout:
                 raise Exception(
-                    f"Timeout exceeded, the thread is {timeout} seconds long."
+                    _error(f"Timeout exceeded, the thread is {timeout} seconds long.")
                 )
             time.sleep(0.1)
 
@@ -521,10 +684,12 @@ def monitor_pod_logs(
                     raise Exception(f"kubectl command error: {stderr_output}")
                 else:
                     raise Exception(
-                        "Pod logs ended but target pattern was not detected"
+                        _error("Pod logs ended but target pattern was not detected")
                     )
             else:
-                raise Exception("Monitoring ended but target pattern was not detected")
+                raise Exception(
+                    _error("Monitoring ended but target pattern was not detected")
+                )
         elif not is_success:
             raise Exception("The test result was FAILED!")
         else:
@@ -931,32 +1096,36 @@ if __name__ == "__main__":
         "--prefill-size",
         type=int,
         required=False,
-        default=1,
-        help="Number of prefill nodes",
+        default=None,
+        help="Number of prefill nodes. Defaults to the test case's "
+        f"{TEST_RESOURCE_INFO_NAME}, then 1.",
     )
 
     parser.add_argument(
         "--decode-size",
         type=int,
         required=False,
-        default=1,
-        help="Number of decode nodes",
+        default=None,
+        help="Number of decode nodes. Defaults to the test case's "
+        f"{TEST_RESOURCE_INFO_NAME}, then 1.",
     )
 
     parser.add_argument(
         "--router-size",
         type=int,
         required=False,
-        default=1,
-        help="Number of router nodes",
+        default=None,
+        help="Number of router nodes. Defaults to the test case's "
+        f"{TEST_RESOURCE_INFO_NAME}, then 1.",
     )
 
     parser.add_argument(
         "--node-size",
         type=int,
         required=False,
-        default=2,
-        help="Number of nodes for multi-node-pd-mix scenario",
+        default=None,
+        help="Number of nodes for multi-node-pd-mix scenario. Defaults to the "
+        f"test case's {TEST_RESOURCE_INFO_NAME}, then 2.",
     )
 
     parser.add_argument(
@@ -1006,8 +1175,11 @@ if __name__ == "__main__":
         "--kube-job-type",
         type=str,
         choices=[KUBE_JOB_SINGLE, KUBE_JOB_MULTI_PD_MIX, KUBE_JOB_MULTI_PD_SEPARATION],
-        required=True,
-        help=f"K8s job type [{KUBE_JOB_SINGLE}, {KUBE_JOB_MULTI_PD_MIX}, {KUBE_JOB_MULTI_PD_SEPARATION}]",
+        required=False,
+        default="",
+        help=f"K8s job type [{KUBE_JOB_SINGLE}, {KUBE_JOB_MULTI_PD_MIX}, {KUBE_JOB_MULTI_PD_SEPARATION}]. "
+        f"Defaults to the test case's {TEST_RESOURCE_INFO_NAME}"
+        "['prefill_decode_deployment'].",
     )
 
     parser.add_argument(
@@ -1090,10 +1262,6 @@ if __name__ == "__main__":
 
     docker_image_url = args.image
     npu_size = int(args.npu_size)
-    node_size = int(args.node_size)
-    prefill_size = int(args.prefill_size)
-    decode_size = int(args.decode_size)
-    router_size = int(args.router_size)
     sglang_source_relative_path = args.sglang_source_relative_path
     metrics_data_file = args.metrics_data_file
     test_case = args.test_case
@@ -1110,6 +1278,41 @@ if __name__ == "__main__":
     kube_name_space = args.kube_name_space
     kube_job_type = args.kube_job_type
     kube_job_name_prefix = args.kube_job_name_prefix
+
+    # Case-level topology, overridden by any explicit command-line value.
+    case_resource_info = load_test_case_resource_info(test_case)
+    if case_resource_info:
+        logger.info(f"Test case resource info: {case_resource_info}")
+
+    if not kube_job_type:
+        deployment = case_resource_info.get("prefill_decode_deployment")
+        kube_job_type = DEPLOYMENT_TO_KUBE_JOB_TYPE.get(deployment, "")
+        if not kube_job_type:
+            parser.error(
+                "no --kube-job-type given and the test case does not declare a "
+                f"usable {TEST_RESOURCE_INFO_NAME}['prefill_decode_deployment'] "
+                f"(expected one of {sorted(DEPLOYMENT_TO_KUBE_JOB_TYPE)})"
+            )
+        logger.info(f"Using kube job type {kube_job_type} from {test_case}")
+
+    def resolve_size(cli_value, key, default):
+        if cli_value is not None:
+            return cli_value
+        value = case_resource_info.get(key)
+        return default if value is None else int(value)
+
+    node_size = resolve_size(args.node_size, "node_size", 2)
+    prefill_size = resolve_size(args.prefill_size, "prefill_size", 1)
+    decode_size = resolve_size(args.decode_size, "decode_size", 1)
+    router_size = resolve_size(args.router_size, "router_size", 1)
+
+    if kube_job_type == KUBE_JOB_MULTI_PD_SEPARATION and (
+        prefill_size < 1 or decode_size < 1 or router_size < 0
+    ):
+        parser.error(
+            f"pd-separation needs prefill_size>=1, decode_size>=1, router_size>=0; "
+            f"got prefill={prefill_size}, decode={decode_size}, router={router_size}"
+        )
 
     resource_info_dict = {
         KUBE_JOB_SINGLE: {"npu_size": npu_size},
