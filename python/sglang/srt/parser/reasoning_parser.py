@@ -207,18 +207,15 @@ class BaseReasoningFormatDetector:
     def _split_leading_whitespace_before_think_start(
         self, text: str, think_start_text: str
     ) -> Tuple[str, str]:
-        """Drop an opening marker that is preceded only by whitespace.
+        """Strip opening markers after optional leading whitespace.
 
-        ``startswith`` strips the marker at index 0 only, so a leading newline
-        or spaces before the marker used to leave the literal marker itself
-        inside ``reasoning_text``. The whitespace before it is reasoning
-        when the block was already open and content otherwise, which is where
-        the streaming path routes it. Returns ``(processed_text, leading_text)``
-        with ``leading_text`` to be emitted as normal text.
+        Return the remaining text and any whitespace to prepend to content.
+        When reasoning is already open, keep the whitespace in the block.
+        This follows the base parser's character-by-character streaming behavior.
         """
         stripped = text.lstrip()
         leading = text[: len(text) - len(stripped)]
-        if not leading or not stripped.startswith(think_start_text):
+        if not think_start_text or not stripped.startswith(think_start_text):
             return text, ""
 
         rest = stripped
@@ -239,42 +236,31 @@ class BaseReasoningFormatDetector:
         processed_text, leading_normal_text = (
             self._split_leading_whitespace_before_think_start(text, think_start_text)
         )
-        while processed_text.startswith(think_start_text):
-            processed_text = processed_text[len(think_start_text) :]
-
-        end_idx = processed_text.find(self.think_end_token)
+        reasoning_text, end_token, normal_text = processed_text.partition(
+            self.think_end_token
+        )
         if self._in_reasoning or self.think_end_token not in self.previous_content:
-            # Check for tool_start_token interruption. A marker before the think end
-            # still ends the block: streaming and the grammar cannot see that end yet.
+            # A tool call before the end token also closes reasoning.
             tool_idx = self._find_tool_start(processed_text)
-            if tool_idx != -1 and (end_idx == -1 or tool_idx < end_idx):
+            if tool_idx != -1 and tool_idx < len(reasoning_text):
                 reasoning_text = processed_text[:tool_idx]
-                # Preserve tool_start_token in normal text
-                normal_text = leading_normal_text + processed_text[tool_idx:]
-                return StreamingParseResult(
-                    normal_text=normal_text, reasoning_text=reasoning_text
-                )
-            if end_idx == -1:
-                # Assume reasoning was truncated before end token
-                return StreamingParseResult(
-                    normal_text=leading_normal_text,
-                    reasoning_text=self._strip_partial_tool_start(processed_text),
-                )
-
-        # Extract reasoning content
-        if end_idx != -1:
-            splits = processed_text.split(self.think_end_token, maxsplit=1)
-            reasoning_text = splits[0]
-            normal_text = leading_normal_text + splits[1]
-
+                normal_text = processed_text[tool_idx:]
+            elif not end_token:
+                reasoning_text = self._strip_partial_tool_start(reasoning_text)
+        elif not end_token:
+            # Reasoning already ended in the prefix. Keep indented literal tags.
             return StreamingParseResult(
-                normal_text=normal_text, reasoning_text=reasoning_text
+                normal_text=text if leading_normal_text else processed_text
             )
+
+        # A whitespace prefix alone must not suppress the reasoning-only fallback.
+        if self._force_nonempty_content and not normal_text:
+            reasoning_text = leading_normal_text + reasoning_text
         else:
-            # think_end_token is in self.previous_content for continue_final_message=True case
-            return StreamingParseResult(
-                normal_text=leading_normal_text + processed_text
-            )
+            normal_text = leading_normal_text + normal_text
+        return StreamingParseResult(
+            normal_text=normal_text, reasoning_text=reasoning_text
+        )
 
     def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
         """

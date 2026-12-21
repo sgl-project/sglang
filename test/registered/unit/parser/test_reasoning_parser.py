@@ -494,6 +494,13 @@ class TestStep5Detector(CustomTestCase):
         self.assertEqual(result.reasoning_text, "")
         self.assertEqual(result.normal_text, "Use <think> here.")
 
+    def test_leading_whitespace_after_closed_prefix_preserves_literal_tag(self):
+        detector = _continued_step5("plan</think>Use the literal tag:")
+        text = "\n  <think>literal"
+        result = detector.detect_and_parse(text)
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, text)
+
     def test_think_in_tool_arguments_of_the_first_chunk_is_kept(self):
         result = Step5Detector().parse_streaming_increment(
             'plan<tool_call>{"code": "<think>x"}</tool_call>'
@@ -849,6 +856,17 @@ class TestReasoningParser(CustomTestCase):
         reasoning, normal = parser.parse_non_stream(text)
         self.assertEqual(reasoning, "")
         self.assertEqual(normal, text)
+
+    def test_leading_whitespace_does_not_suppress_content_fallback(self):
+        for detector in (
+            Ling3Detector(),
+            GraniteThinkingDetector(force_nonempty_content=True),
+        ):
+            for suffix in ("", "</think>"):
+                with self.subTest(detector=type(detector).__name__, suffix=suffix):
+                    result = detector.detect_and_parse("\n<think>answer" + suffix)
+                    self.assertEqual(result.reasoning_text, "")
+                    self.assertEqual(result.normal_text, "\nanswer")
 
     def test_parse_non_stream_preserves_payload_whitespace(self):
         """Non-streaming parsing must not rewrite text inside or after reasoning."""
@@ -1533,6 +1551,12 @@ class TestGraniteThinkingDetector(CustomTestCase):
         detector = GraniteThinkingDetector(force_nonempty_content=True)
         text = "<think>reasoning</think>\n\n"
         result = detector.detect_and_parse(text)
+        self.assertEqual(result.reasoning_text, "reasoning")
+        self.assertEqual(result.normal_text, "")
+
+    def test_leading_whitespace_keeps_newline_only_content_exception(self):
+        detector = GraniteThinkingDetector(force_nonempty_content=True)
+        result = detector.detect_and_parse("\n<think>reasoning</think>\n")
         self.assertEqual(result.reasoning_text, "reasoning")
         self.assertEqual(result.normal_text, "")
 
