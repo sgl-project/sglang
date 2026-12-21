@@ -26,6 +26,7 @@ from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=7, stage="base-c", runner_config="4-gpu-gb300")
 register_cuda_ci(est_time=5, stage="base-c", runner_config="4-gpu-b200")
+register_cpu_ci(est_time=4, stage="nightly", runner_config="cpu-intel-ut")
 
 
 # Pin _is_xpu=False so these cases still reach the mocked pynvml on a real XPU

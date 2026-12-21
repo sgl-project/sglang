@@ -13,6 +13,7 @@ from sglang.srt.mem_cache.pool_host import _kvcacheio
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, stage="nightly", runner_config="cpu-intel-ut")
 
 # The ops `_kvcacheio` binds on XPU, read from its `_bind("...")` calls: off XPU
 # (CPU CI) the module binds nothing.

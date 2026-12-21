@@ -5,7 +5,11 @@ import unittest
 import torch
 
 from sglang.srt.kv_canary.sweep_plan_builder import build_verify_plan_radix_sweep
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
     make_req_to_token_pool,
@@ -15,6 +19,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=14, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, suite="extra-a-test-1-gpu-small-amd")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestSelfUnitSweepPlanBuilder(CustomTestCase):

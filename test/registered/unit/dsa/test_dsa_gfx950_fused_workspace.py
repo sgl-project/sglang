@@ -13,6 +13,7 @@ NUM_LAYERS = 79
 
 
 register_cpu_ci(est_time=0, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class CountingWorkspace:

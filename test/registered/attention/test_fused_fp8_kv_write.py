@@ -5,10 +5,11 @@ import unittest
 
 import torch
 
-from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.mem_cache_utils import routed
 
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 _HAS_CUDA = torch.cuda.is_available()
 

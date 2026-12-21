@@ -58,6 +58,7 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 # handler would never fail the CPU registration alone.
 register_cuda_ci(est_time=24, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
+register_cpu_ci(est_time=24, stage="nightly", runner_config="cpu-intel-ut")
 
 _MINI_CONFIG = {
     "architectures": ["LlamaForCausalLM"],

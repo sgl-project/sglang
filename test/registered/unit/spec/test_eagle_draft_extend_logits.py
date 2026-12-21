@@ -8,6 +8,7 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestEagleDraftExtendLogitsPruning(unittest.TestCase):

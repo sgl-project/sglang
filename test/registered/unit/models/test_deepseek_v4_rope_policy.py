@@ -18,6 +18,7 @@ from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class _ModuleStub(nn.Module):

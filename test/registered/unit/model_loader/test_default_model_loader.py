@@ -18,6 +18,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestDefaultCheckpointSelection(CustomTestCase):
@@ -384,7 +385,11 @@ class TestModelOptLoaderSelection(CustomTestCase):
                     }
                 )
             )
-            quant_config = get_quant_config(config, LoadConfig(), {})
+            # Test metadata parsing independently of AMX's quantization allowlist.
+            with patch(
+                "sglang.srt.layers.quantization.cpu_has_amx_support", return_value=False
+            ):
+                quant_config = get_quant_config(config, LoadConfig(), {})
             self.assertTrue(quant_config.is_checkpoint_fp8_serialized)
             for load_format, expected in _shard_loaders():
                 with self.subTest(load_format=load_format):

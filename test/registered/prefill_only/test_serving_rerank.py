@@ -15,11 +15,16 @@ from sglang.srt.configs.embedding_model_spec import (
 )
 from sglang.srt.entrypoints.openai.protocol import V1RerankReqInput
 from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 
 # Keep consistent with other openai_server/basic unit tests.
 register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd")
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 try:
     from sglang.srt.entrypoints.openai.serving_rerank import (

@@ -23,10 +23,11 @@ from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=15, stage="base-b", runner_config="4-gpu-b200")
+register_cpu_ci(est_time=9, stage="nightly", runner_config="cpu-intel-ut")
 
 NUM_DRAFT_TOKENS = 8
 DCP_SIZE = 4

@@ -15,6 +15,7 @@ from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_
 from sglang.srt.server_args import ServerArgs
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestParallelConsumers(CustomTestCase):

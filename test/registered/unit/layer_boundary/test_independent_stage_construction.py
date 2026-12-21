@@ -33,6 +33,7 @@ from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=14, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def next_layer():

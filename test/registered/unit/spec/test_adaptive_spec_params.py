@@ -12,6 +12,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
+register_cpu_ci(est_time=7, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestAdaptiveStepSlot(CustomTestCase):

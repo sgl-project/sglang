@@ -10,11 +10,13 @@ import torch.nn.functional as F
 
 from sglang.srt.runtime_context import SpawnRanks, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.utils import is_cpu
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.parallel_groups import parallel_scope, publish, rank_size
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=15, stage="nightly", runner_config="1-gpu-small")
+register_cpu_ci(est_time=10, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def build_mla(model, variant, reduce_results=False, width=8, quant_config=None):
@@ -216,6 +218,7 @@ class TestMLAParallelGroups(CustomTestCase):
                             )
                             self.assertEqual(attention.n_local_groups, 2)
 
+    @unittest.skipIf(is_cpu(), "Batch-invariant mode requires CUDA or XPU")
     def test_deepseek_v4_wo_b_predicate_decides_the_quant_method_first(self):
         """`use_flashinfer_mxfp8_wo_b` consults the deterministic mode only for
         a FlashInfer MXFP8 wo_b. A GGUF wo_b registers `qweight`, never

@@ -6,6 +6,7 @@ from sglang.srt.debug_utils.source_patcher.types import EditSpec, PatchApplicati
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, stage="weekly", runner_config="cpu")
+register_cpu_ci(est_time=1, stage="nightly", runner_config="cpu-intel-ut")
 
 
 def _replacement(match: str, replacement: str) -> list[EditSpec]:

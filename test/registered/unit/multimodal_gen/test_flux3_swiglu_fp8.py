@@ -10,10 +10,11 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.multimodal_gen.runtime.models.dits.flux3 import Flux3Fp8RowwiseLinear
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cpu_ci(est_time=10, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestFlux3SwiGLUFp8(CustomTestCase):

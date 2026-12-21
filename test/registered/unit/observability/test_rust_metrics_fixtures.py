@@ -11,6 +11,7 @@ regenerate them as each builder's docstring says, then update the Rust side.
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, stage="nightly", runner_config="cpu-intel-ut")
 
 import json
 import os

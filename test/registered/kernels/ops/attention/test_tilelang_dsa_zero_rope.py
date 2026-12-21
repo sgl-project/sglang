@@ -13,11 +13,16 @@ from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
 )
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_sm90_supported
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 register_amd_ci(est_time=180, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_cpu_ci(est_time=7, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestPackedRowInference(CustomTestCase):

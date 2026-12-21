@@ -23,10 +23,11 @@ from sglang.srt.layers.quantization.fp8_utils import (
     transform_scale_ue8m0,
 )
 from sglang.srt.runtime_context import get_platform
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-large")
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 
 class TestFlashinferBmmPrequantContract(unittest.TestCase):
@@ -181,6 +182,7 @@ class TestMxfp8MoeScaleLayout(CustomTestCase):
         self.assertEqual(tuple(layer.w2_weight_scale_inv.shape), (2, 32, 1))
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA tensors")
 class TestInverseTransformScaleUe8m0(CustomTestCase):
     def test_round_trip(self):
         for _ in range(100):

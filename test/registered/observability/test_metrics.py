@@ -19,7 +19,11 @@ from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_CATEGORIES,
 )
 from sglang.srt.utils import kill_process_tree
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -30,6 +34,7 @@ from sglang.test.test_utils import (
 
 register_cuda_ci(est_time=146, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=32, suite="base-b-test-1-gpu-small-amd")
+register_cpu_ci(est_time=8, stage="nightly", runner_config="cpu-intel-ut")
 
 _MODEL_NAME = "Qwen/Qwen3-0.6B"
 _GRAPH_PHASES = {
