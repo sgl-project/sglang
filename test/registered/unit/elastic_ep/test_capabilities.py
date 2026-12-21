@@ -146,9 +146,7 @@ class TestElasticEPScaleMappingAndSlots(CustomTestCase):
         self.assertEqual(uninit_initial.recoverable_inactive_ranks, ())
         self.assertEqual(uninit_initial.appendable_ranks, (4, 5, 6, 7))
         self.assertFalse(uninit_initial.mask_valid)
-        self.assertEqual(
-            uninit_initial.status_source, ACTIVE_MASK_SOURCE_UNINITIALIZED
-        )
+        self.assertEqual(uninit_initial.status_source, ACTIVE_MASK_SOURCE_UNINITIALIZED)
 
         # Initial launch with observed health mask: 4 active, 0 recoverable, 4 appendable.
         initial = classify_ep_slots(
@@ -1164,9 +1162,7 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
             )
         )
         self.assertEqual(fail_mgr.elastic_active_mask, [1, 0, 1, 1, 0, 0, 0, 0])
-        self.assertEqual(
-            fail_mgr.elastic_active_mask_source, ACTIVE_MASK_SOURCE_STALE
-        )
+        self.assertEqual(fail_mgr.elastic_active_mask_source, ACTIVE_MASK_SOURCE_STALE)
         self.assertEqual(fail_mgr.elastic_active_mask_version, 6)
 
         # Failed shrink after ranks departed (4 -> 2): clears departed tail [2, 3]
@@ -1174,7 +1170,9 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
         fail_depart_mgr = _ScaleManager(
             worker_count=4, replica_size=1, mask=[1, 1, 1, 1, 0, 0, 0, 0]
         )
-        fail_depart_mgr.elastic_active_mask_source = ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL
+        fail_depart_mgr.elastic_active_mask_source = (
+            ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL
+        )
         fail_depart_mgr.forward_elastic_scale_update(
             ElasticScaleUpdateReq(
                 success=False,
@@ -1588,11 +1586,11 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
             tp_worker=SimpleNamespace(model_runner=fake_runner),
             is_fully_idle=lambda **kw: True,
         )
-        fake_scheduler._publish_pending_elastic_scale = (
-            lambda mr: Scheduler._publish_pending_elastic_scale(fake_scheduler, mr)
+        fake_scheduler._publish_pending_elastic_scale = lambda mr: (
+            Scheduler._publish_pending_elastic_scale(fake_scheduler, mr)
         )
-        fake_scheduler._maybe_report_active_ranks = (
-            lambda **kw: Scheduler._maybe_report_active_ranks(fake_scheduler, **kw)
+        fake_scheduler._maybe_report_active_ranks = lambda **kw: (
+            Scheduler._maybe_report_active_ranks(fake_scheduler, **kw)
         )
 
         fake_state = SimpleNamespace(
@@ -1701,12 +1699,8 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
                 return_value=SimpleNamespace(tokenizer_worker_num=1),
             ),
             patch.object(ElasticEPStateManager, "instance", return_value=fake_state),
-            patch.object(
-                ElasticEPStateManager, "get_scale_phase", return_value="idle"
-            ),
-            patch.object(
-                ElasticEPStateManager, "settle_warmup", return_value=None
-            ),
+            patch.object(ElasticEPStateManager, "get_scale_phase", return_value="idle"),
+            patch.object(ElasticEPStateManager, "settle_warmup", return_value=None),
         ):
             # 1. Initial idle tick populates observed_physical [0, 1, 2, 3].
             Scheduler.tick_elastic_scale(fake_scheduler)
