@@ -39,15 +39,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     NunchakuConfig,
 )
 from sglang.multimodal_gen.runtime.loader.utils import BYTES_PER_GB
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
-    COMPONENT_OFFLOAD,
-    LAYERWISE_OFFLOAD,
-    RESIDENT,
-    SNAPSHOT_OFFLOAD,
-    normalize_component_residency,
-    resolve_component_residency_mode,
-    resolve_diffusers_pipeline_offload,
-)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
     LAYERWISE_OFFLOAD_ALL_COMPONENTS,
     LAYERWISE_OFFLOAD_DIT_GROUP,
@@ -70,7 +61,16 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     normalize_cpu_offload_components,
     normalize_layerwise_offload_components,
 )
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+    LAYERWISE_OFFLOAD,
+    RESIDENT,
+    SNAPSHOT_OFFLOAD,
+    normalize_component_residency,
+    resolve_component_residency_mode,
+    resolve_diffusers_pipeline_offload,
+)
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     parse_request_time_limits,
 )
 from sglang.multimodal_gen.runtime.observability.logging import (
@@ -107,7 +107,7 @@ from sglang.srt.utils.network import is_valid_ipv6_address
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
-    from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
         HostPinBudget,
     )
 
@@ -550,7 +550,7 @@ class ServerArgs(DisaggServerArgsMixin):
     host: str | None = "127.0.0.1"
     port: int | None = 30000
     http_graceful_shutdown_timeout: int | None = None
-    # Request watchdog (runtime/managers/request_watchdog.py): SECONDS or TASK=SECONDS
+    # Request watchdog (runtime/managers/scheduler_components/request_watchdog.py): SECONDS or TASK=SECONDS
     # entries; a request executing longer turns /health unhealthy. Unset: off.
     request_time_limit: list[str] | None = None
     enable_metrics: bool = False
@@ -2107,7 +2107,7 @@ class ServerArgs(DisaggServerArgsMixin):
         Kept out of the dataclass fields so serialization and logging of
         ServerArgs stay unchanged.
         """
-        from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+        from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
             HostPinBudget,
         )
 
