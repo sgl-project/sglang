@@ -320,22 +320,26 @@ class SchedulerRequestReceiver:
         tokenized_reqs = []
         for req in recv_reqs:
             if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
-                tokenized_reqs.append(req)
+                if isinstance(
+                    req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)
+                ):
+                    tokenized_reqs.append(req)
             elif isinstance(
                 req,
                 (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput),
             ):
-                tokenized_reqs.extend(req.batch)
+                tokenized_reqs.extend(
+                    sub_req
+                    for sub_req in req.batch
+                    if isinstance(
+                        sub_req.mm_inputs,
+                        (MultimodalProcessorOutput, MultimodalInputs),
+                    )
+                )
         if not tokenized_reqs:
             return
         shm = has_shm_features(tokenized_reqs)
-        if not shm and (
-            self.mm_input_validator is None
-            or not any(
-                isinstance(req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs))
-                for req in tokenized_reqs
-            )
-        ):
+        if not shm and self.mm_input_validator is None:
             return
 
         # Validation reads broadcast metadata, so every rank reaches the same

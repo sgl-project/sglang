@@ -1,6 +1,7 @@
 import functools
 import logging
 import math
+import weakref
 from array import array
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple, Union
@@ -172,6 +173,7 @@ from sglang.srt.utils.log_utils import log_info_on_rank0
 
 _is_cuda = is_cuda()
 _device_sm = get_device_sm()
+_VALIDATED_GRID_SIGNATURE_ATTR = "_glm5_validated_grid_signature"
 _use_aiter_gfx95 = use_aiter_gfx95()
 
 if _use_aiter_gfx95:
@@ -2109,8 +2111,42 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         f"Multimodal feature row count ({shape[0]}) does not "
                         f"match {grid_attr} patch count ({expected_rows})"
                     )
+                item_dict = getattr(item, "__dict__", None)
+                if isinstance(item_dict, dict):
+                    # Keep validation state off model_specific_data so item
+                    # identity hashing and msgpack encoding stay unchanged.
+                    item_dict[_VALIDATED_GRID_SIGNATURE_ATTR] = (
+                        grid_attr,
+                        weakref.ref(grid),
+                        grid._version,
+                        expected_rows,
+                    )
 
         return _validate
+
+    @staticmethod
+    def _has_valid_grid_signature(
+        item: MultimodalDataItem,
+        grid_attr: str,
+        feature: object,
+        grid: object,
+    ) -> bool:
+        item_dict = getattr(item, "__dict__", None)
+        if not item_dict:
+            return False
+        sig = item_dict.get(_VALIDATED_GRID_SIGNATURE_ATTR)
+        if sig is None:
+            return False
+        sig_attr, grid_ref, grid_version, expected_rows = sig
+        return (
+            sig_attr == grid_attr
+            and isinstance(feature, torch.Tensor)
+            and feature.dim() == 2
+            and feature.shape[0] == expected_rows
+            and isinstance(grid, torch.Tensor)
+            and grid_ref() is grid
+            and grid._version == grid_version
+        )
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
@@ -2135,6 +2171,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
     def _validate_item_grid_and_feature(
         item: MultimodalDataItem,
         grid_attr: str,
+        *,
+        check_positive: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         feature = item.feature
         grid = getattr(item, grid_attr)
@@ -2158,7 +2196,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 f"Malformed GLM-5-Next {grid_attr}/feature shapes: "
                 f"feature={tuple(feature.shape)}, {grid_attr}={tuple(grid.shape)}"
             )
-        if not bool((grid > 0).all().item()):
+        if check_positive and not bool((grid > 0).all().item()):
             raise ValueError(f"Non-positive dimension in {grid_attr}")
         return feature, grid
 
@@ -2174,14 +2212,26 @@ class Glm5NextForConditionalGeneration(nn.Module):
         unit_spans: List[Tuple[int, int, int]] = []
         grid_thw_list: List[List[int]] = []
         for item_idx, item in enumerate(items):
-            feature, grid = (
-                Glm5NextForConditionalGeneration._validate_item_grid_and_feature(
-                    item, grid_attr
+            feature = item.feature
+            grid = getattr(item, grid_attr, None)
+            prevalidated = (
+                Glm5NextForConditionalGeneration._has_valid_grid_signature(
+                    item, grid_attr, feature, grid
                 )
             )
+            if not prevalidated:
+                feature, grid = (
+                    Glm5NextForConditionalGeneration._validate_item_grid_and_feature(
+                        item, grid_attr, check_positive=False
+                    )
+                )
             features.append(feature)
             local_pos = 0
             for t, h, w in grid.tolist():
+                if not prevalidated and (t <= 0 or h <= 0 or w <= 0):
+                    raise ValueError(
+                        f"Non-positive dimension in {grid_attr}: {(t, h, w)}"
+                    )
                 if flatten_temporal:
                     frame_patches = h * w
                     for _ in range(t):
@@ -2194,7 +2244,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     unit_spans.append((item_idx, local_pos, next_pos))
                     grid_thw_list.append([t, h, w])
                     local_pos = next_pos
-            if feature.shape[0] != local_pos:
+            if not prevalidated and feature.shape[0] != local_pos:
                 raise ValueError(
                     f"Multimodal feature row count ({feature.shape[0]}) does not "
                     f"match {grid_attr} patch count ({local_pos}) for item {item_idx}"
@@ -2244,6 +2294,13 @@ class Glm5NextForConditionalGeneration(nn.Module):
     ) -> List[torch.Tensor]:
         features: List[torch.Tensor] = []
         for item_idx, item in enumerate(items):
+            feature = item.feature
+            grid = getattr(item, grid_attr, None)
+            if Glm5NextForConditionalGeneration._has_valid_grid_signature(
+                item, grid_attr, feature, grid
+            ):
+                features.append(feature)
+                continue
             feature, grid = (
                 Glm5NextForConditionalGeneration._validate_item_grid_and_feature(
                     item, grid_attr

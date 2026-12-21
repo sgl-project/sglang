@@ -1,5 +1,6 @@
 """Regression tests for GLM-5-Next multimodal feature materialization."""
 
+import copy
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -364,38 +365,167 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
             mm_input_validator=mm_input_validator,
         )
 
+    def test_ingress_validation_reused_for_unchanged_items_and_rechecked_on_mutation(
+        self,
+    ):
+        from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+        from sglang.srt.multimodal.modality import Modality
+
+        hf_cfg = SimpleNamespace(
+            vision_config=SimpleNamespace(
+                in_channels=3, temporal_patch_size=2, patch_size=1
+            )
+        )
+        validator = Glm5NextForConditionalGeneration.build_mm_input_validator(hf_cfg)
+        grid = torch.tensor([[1, 2, 2]])
+        feat = torch.randn(4, 6)
+        item = MultimodalDataItem(
+            feature=feat,
+            modality=Modality.IMAGE,
+            model_specific_data={"image_grid_thw": grid},
+        )
+        identity_before = item.cache_key
+        validator(MultimodalInputs(mm_items=[item]))
+        self.assertEqual(set(item.model_specific_data.keys()), {"image_grid_thw"})
+        item.clear_identity()
+        self.assertEqual(item.cache_key, identity_before)
+        # Ensure pickling for PP relay does not fail on cached __dict__ state.
+        import pickle
+
+        unpickled = pickle.loads(pickle.dumps(item))
+        self.assertEqual(unpickled.image_grid_thw.tolist(), [[1, 2, 2]])
+
+        visual = _RecordingVisual()
+        non_dp_model = self._model(visual, use_data_parallel=False)
+        dp_model = self._model(visual, use_data_parallel=True)
+
+        with patch.object(
+            Glm5NextForConditionalGeneration,
+            "_validate_item_grid_and_feature",
+            side_effect=AssertionError("unchanged prevalidated item must skip recheck"),
+        ):
+            out = non_dp_model.get_image_feature([item])
+            self.assertTrue(torch.equal(out, feat.type(visual.dtype)))
+            with patch.object(
+                glm5_next,
+                "run_dp_sharded_mrope_vision_model",
+                side_effect=lambda _v, _p, _g, **kw: kw["load_local_pixel_values"]([0]),
+            ):
+                dp_out = dp_model.get_image_feature([item])
+                self.assertTrue(torch.equal(dp_out, feat.type(visual.dtype)))
+
+        # Copy+slice (as in _expand_mm_items) drops __dict__ and re-validates.
+        sliced_copy = copy.copy(item)
+        sliced_copy.feature = feat[:3]
+        with self.assertRaisesRegex(ValueError, "does not match image_grid_thw"):
+            non_dp_model.get_image_feature([sliced_copy])
+
+        # In-place feature slice with signature still present must fail row-count check.
+        item.feature = feat[:3]
+        with self.assertRaisesRegex(ValueError, "does not match image_grid_thw"):
+            non_dp_model.get_image_feature([item])
+        item.feature = feat
+
+        # In-place grid replacement with signature still present must fail identity check.
+        item.model_specific_data = {"image_grid_thw": torch.tensor([[-1, -2, 2]])}
+        with self.assertRaisesRegex(ValueError, "Non-positive dimension"):
+            non_dp_model.get_image_feature([item])
+        item.model_specific_data = {"image_grid_thw": grid}
+
+        # In-place mutation bumps grid._version and invalidates the cached signature.
+        grid[0, 0] = -1
+        grid[0, 1] = -2
+        with self.assertRaisesRegex(ValueError, "Non-positive dimension"):
+            non_dp_model.get_image_feature([item])
+        with self.assertRaisesRegex(ValueError, "Non-positive dimension"):
+            dp_model.get_image_feature([item])
+
     def test_finalize_shm_features_returns_early_for_text_only_batch(self):
         from array import array
 
-        from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+        from sglang.srt.managers.io_struct import (
+            BatchTokenizedGenerateReqInput,
+            TokenizedGenerateReqInput,
+        )
+        from sglang.srt.managers.req_types import (
+            MultimodalDataItem,
+            MultimodalProcessorOutput,
+        )
+        from sglang.srt.multimodal.modality import Modality
         from sglang.srt.sampling.sampling_params import SamplingParams
+
+        def _make_req(rid: str, mm_inputs=None):
+            return TokenizedGenerateReqInput(
+                rid=rid,
+                input_text="hello",
+                input_ids=array("q", [1, 2, 3]),
+                input_embeds=None,
+                mm_inputs=mm_inputs,
+                token_type_ids=None,
+                sampling_params=SamplingParams(max_new_tokens=4),
+                return_logprob=False,
+                logprob_start_len=-1,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+                bootstrap_port=1,
+            )
 
         called = []
         receiver = self._receiver(lambda mm: called.append(mm))
-        text_req = TokenizedGenerateReqInput(
-            rid="text-only",
-            input_text="hello",
-            input_ids=array("q", [1, 2, 3]),
-            input_embeds=None,
-            mm_inputs=None,
-            token_type_ids=None,
-            sampling_params=SamplingParams(max_new_tokens=4),
-            return_logprob=False,
-            logprob_start_len=-1,
-            top_logprobs_num=0,
-            token_ids_logprob=None,
-            stream=False,
-            bootstrap_port=1,
+        text_req = _make_req("text-only")
+        text_batch = BatchTokenizedGenerateReqInput(
+            batch=[_make_req("batch-text-1"), _make_req("batch-text-2")]
         )
 
-        with patch(
-            "sglang.srt.managers.scheduler_components.request_receiver.torch.zeros",
-            side_effect=AssertionError("text-only batch must return early"),
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
+                side_effect=AssertionError("text-only batch must skip has_shm_features"),
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.request_receiver.torch.zeros",
+                side_effect=AssertionError("text-only batch must return early"),
+            ),
         ):
-            receiver._finalize_shm_features([text_req])
+            receiver._finalize_shm_features([text_req, text_batch])
 
         self.assertEqual(called, [])
         self.assertIsNone(text_req.mm_inputs)
+
+        # Mixed batch filters out text requests before has_shm_features and validation.
+        mm_out = MultimodalProcessorOutput(
+            mm_items=[
+                MultimodalDataItem(
+                    feature=torch.randn(4, 6),
+                    modality=Modality.IMAGE,
+                    model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+                )
+            ]
+        )
+        mm_req = _make_req("mm-1", mm_inputs=mm_out)
+        seen_has_shm = []
+
+        def fake_has_shm(reqs):
+            seen_has_shm.append([r.rid for r in reqs])
+            return False
+
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
+                side_effect=fake_has_shm,
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+                return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
+            ),
+        ):
+            receiver._finalize_shm_features(
+                [text_req, BatchTokenizedGenerateReqInput(batch=[text_req, mm_req])]
+            )
+
+        self.assertEqual(seen_has_shm, [["mm-1"], ["mm-1"]])
+        self.assertEqual(called, [mm_out])
 
     def test_session_append_with_bos_rejects_mm_input_process_error(self):
         from array import array

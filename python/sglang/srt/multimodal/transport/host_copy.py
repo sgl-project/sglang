@@ -3,7 +3,6 @@
 import ctypes
 import logging
 import math
-import mmap
 import os
 import platform
 import re
@@ -108,7 +107,7 @@ def _pinned_staging() -> Optional[torch.Tensor]:
     return _staging.buffer
 
 
-def track_shm_mapping(*, tensor: torch.Tensor, mapping: mmap.mmap) -> None:
+def track_shm_mapping(*, tensor: torch.Tensor, mapping: object) -> None:
     """Record that ``tensor`` views the whole of ``mapping``, fresh and untouched.
 
     Callers track only mappings of at least ``MIN_STAGED_H2D_BYTES``.

@@ -3,6 +3,7 @@ Multi-modality utils
 """
 
 import copy
+import ctypes
 import hashlib
 import logging
 import mmap
@@ -65,6 +66,81 @@ _GPU_FEATURE_BUFFER: Optional[torch.Tensor] = None
 _BUFFER_OFFSET = 0
 
 _is_default_tensor_transport = None
+
+_MAP_FAILED = ctypes.c_void_p(-1).value
+_libc = None
+if sys.platform == "linux":
+    try:
+        _lib = ctypes.CDLL(None, use_errno=True)
+        _lib.mmap.restype = ctypes.c_void_p
+        _lib.mmap.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_long,
+        ]
+        _lib.munmap.restype = ctypes.c_int
+        _lib.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        _libc = _lib
+    except (AttributeError, OSError):
+        _libc = None
+
+
+class _OwnedPrivateMmap:
+    """Private COW mapping backed by libc mmap/munmap without retaining an FD.
+
+    Python's ``mmap.mmap(fd, ...)`` duplicates ``fd`` for the mapping lifetime,
+    which lets long-lived sessions with deferred-move VLMs exhaust RLIMIT_NOFILE.
+    POSIX ``mmap(2)`` retains the kernel file reference internally, so closing
+    the SHM FD immediately keeps pages shared copy-on-write with zero open FDs.
+    """
+
+    def __init__(self, addr: int, nbytes: int, munmap_fn) -> None:
+        self._addr = addr
+        self._nbytes = nbytes
+        self._munmap = munmap_fn
+        self.__array_interface__ = {
+            "data": (addr, False),
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "version": 3,
+        }
+
+    def close(self) -> None:
+        addr = self._addr
+        if addr:
+            self._addr = 0
+            self.__array_interface__ = None
+            self._munmap(addr, self._nbytes)
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def _map_private_shm(fd: int, nbytes: int) -> Tuple[Any, Any]:
+    """Create a private COW mapping of ``fd`` and return ``(owner, buffer)``."""
+    if _libc is not None:
+        addr = _libc.mmap(
+            None,
+            nbytes,
+            mmap.PROT_READ | mmap.PROT_WRITE,
+            mmap.MAP_PRIVATE,
+            fd,
+            0,
+        )
+        if addr is None or addr == _MAP_FAILED:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        owned = _OwnedPrivateMmap(addr, nbytes, _libc.munmap)
+        try:
+            return owned, np.asarray(owned)
+        except BaseException:
+            owned.close()
+            raise
+    owned = mmap.mmap(fd, nbytes, access=mmap.ACCESS_COPY)
+    return owned, owned
 
 
 def init_feature_buffer(device):
@@ -1530,11 +1606,11 @@ class ShmPointerMMData:
                 raise RuntimeError(self._materialization_error)
             if sys.platform == "linux":
                 nbytes = self.tensor.numel() * self.tensor.element_size()
-                owned = mmap.mmap(self._shm_handle._fd, nbytes, access=mmap.ACCESS_COPY)
+                if nbytes == 0:
+                    return torch.empty(self.shape, dtype=self.dtype)
+                owned, buf = _map_private_shm(self._shm_handle._fd, nbytes)
                 try:
-                    tensor = torch.frombuffer(owned, dtype=self.dtype).reshape(
-                        self.shape
-                    )
+                    tensor = torch.frombuffer(buf, dtype=self.dtype).reshape(self.shape)
                 except BaseException:
                     owned.close()
                     raise

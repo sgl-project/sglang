@@ -1,6 +1,7 @@
 import copy
 import gc
 import glob
+import os
 import pickle
 import sys
 import unittest
@@ -363,7 +364,7 @@ class TestShmPointerFailureCleanup(CustomTestCase):
         name, handle = pointer.shm_name, pointer._shm_handle
         with (
             patch(
-                "sglang.srt.managers.mm_utils.mmap.mmap",
+                "sglang.srt.managers.mm_utils._map_private_shm",
                 side_effect=OSError("map failed"),
             ),
             self.assertRaisesRegex(OSError, "map failed"),
@@ -372,6 +373,57 @@ class TestShmPointerFailureCleanup(CustomTestCase):
         self.assertEqual(handle._fd, -1)
         with self.assertRaises(FileNotFoundError):
             shared_memory.SharedMemory(name=name)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux private mappings")
+    def test_linux_materialize_releases_fds_while_keeping_cow_sharing(self):
+        from multiprocessing import resource_tracker
+
+        from sglang.srt.multimodal.transport import host_copy
+
+        # Start resource_tracker before snapshotting FD count so its permanent
+        # pipe FD does not skew the delta when this test runs in isolation.
+        resource_tracker.ensure_running()
+        source = torch.arange(1024, dtype=torch.bfloat16)
+        pointers = []
+        receivers = []
+        tensors = []
+        gc.collect()
+        fd_baseline = len(os.listdir("/proc/self/fd"))
+        try:
+            with (
+                patch("sglang.srt.managers.mm_utils.MIN_STAGED_H2D_BYTES", 1),
+                patch.object(host_copy, "_STAGES_H2D_ON_HOST", True),
+                patch.object(torch.version, "cuda", "13.0"),
+            ):
+                for _ in range(8):
+                    pointer = ShmPointerMMData(source)
+                    pointers.append(pointer)
+                    wire = pickle.dumps(pointer)
+                    recv_a = pickle.loads(wire)
+                    recv_b = pickle.loads(wire)
+                    receivers.extend((recv_a, recv_b))
+                    tensor_a = recv_a.materialize()
+                    tensor_b = recv_b.materialize()
+                    pointer.close_and_unlink()
+                    self.assertTrue(torch.equal(tensor_a, source))
+                    self.assertTrue(torch.equal(tensor_b, source))
+                    tensor_a[0] = -1.0
+                    self.assertEqual(float(tensor_b[0]), 0.0)
+                    self.assertIn(tensor_a.data_ptr(), host_copy._shm_mappings)
+                    tensors.extend((tensor_a, tensor_b))
+                    tensor_a = tensor_b = None
+
+            gc.collect()
+            self.assertEqual(len(os.listdir("/proc/self/fd")), fd_baseline)
+
+            addrs = [t.data_ptr() for t in tensors]
+            tensors.clear()
+            gc.collect()
+            for addr in addrs:
+                self.assertNotIn(addr, host_copy._shm_mappings)
+        finally:
+            for obj in (*receivers, *pointers):
+                obj.close_and_unlink()
 
 
 class TestModelSpecificDataShmWrap(CustomTestCase):
