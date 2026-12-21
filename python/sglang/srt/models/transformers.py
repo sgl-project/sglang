@@ -306,6 +306,13 @@ def replace_rms_norm_class(rms_norm: nn.Module, hidden_size: int) -> nn.Module:
     return norm
 
 
+def _normalize_logit_cap(softcap: Optional[float]) -> float:
+    if softcap is None:
+        return 0.0
+    cap = float(softcap)
+    return cap if cap > 0.0 else 0.0
+
+
 def sglang_flash_attention_forward(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -320,6 +327,10 @@ def sglang_flash_attention_forward(
     self_attn: RadixAttention = attention_instances[module.layer_idx]
     if scaling is not None:
         self_attn.scaling = float(scaling)
+    if "softcap" in kwargs:
+        logit_cap = _normalize_logit_cap(kwargs["softcap"])
+        if self_attn.logit_cap != logit_cap:
+            self_attn.logit_cap = logit_cap
     hidden = query.shape[-2]
     query, key, value = (x.transpose(1, 2) for x in (query, key, value))
     query, key, value = (x.reshape(hidden, -1) for x in (query, key, value))
@@ -917,6 +928,12 @@ class TransformersBase(nn.Module):
         global_sliding_window = getattr(
             self.text_config, "sliding_window", None
         ) or getattr(self.config, "sliding_window", None)
+        raw_softcap = (
+            self.text_config.attn_logit_softcapping
+            if hasattr(self.text_config, "attn_logit_softcapping")
+            else getattr(self.config, "attn_logit_softcapping", None)
+        )
+        logit_cap = _normalize_logit_cap(raw_softcap)
 
         # Detect encoder-only models (non-causal attention everywhere)
         is_encoder_only = any(
@@ -950,6 +967,7 @@ class TransformersBase(nn.Module):
                 scaling=head_dim**-0.5,
                 num_kv_heads=divide(num_kv_heads, tp_size),
                 layer_id=idx,
+                logit_cap=logit_cap,
                 quant_config=self.quant_config,
                 sliding_window_size=per_layer_sliding_window,
                 is_cross_attention=is_encoder_only,
