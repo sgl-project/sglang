@@ -252,7 +252,6 @@ def _prescale_router_weight_on_input(
 def _prepare_input(
     dispatch_output,
     quant_info: FlashInferCutlassMoeQuantInfo,
-    runner_config: MoeRunnerConfig,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.dtype, int]:
     x = dispatch_output.hidden_states
     x_sf = dispatch_output.hidden_states_scale
@@ -266,7 +265,8 @@ def _prepare_input(
     elif quant_info.quant_type == "fp4":
         output_dtype = quant_info.output_dtype or torch.bfloat16
         output_col = x.shape[1]
-        if x_sf is not None and runner_config.is_gated:
+        if x_sf is not None:
+            # Each byte contains two NVFP4 values, regardless of the activation.
             output_col *= 2
     else:
         assert quant_info.quant_type == "bf16"
@@ -309,9 +309,7 @@ def _run_flashinfer_cutlass(
     topk_output = dispatch_output.topk_output
     topk_weights = topk_output.topk_weights.to(torch.float32)
     topk_ids = topk_output.topk_ids
-    x, x_sf, output_dtype, output_col = _prepare_input(
-        dispatch_output, quant_info, runner_config
-    )
+    x, x_sf, output_dtype, output_col = _prepare_input(dispatch_output, quant_info)
 
     if (
         quant_info.quant_type == "fp4"
