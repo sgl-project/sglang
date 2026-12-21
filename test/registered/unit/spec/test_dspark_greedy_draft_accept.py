@@ -203,7 +203,9 @@ class TestAcceptSamplingPrimitives(CustomTestCase):
 
         self.assertTrue(seen["u_contig"])
         self.assertTrue(seen["u_final_contig"])
-        self.assertTrue(torch.equal(seen["u"], u))
+        # The NPU verifier strides over the root slot as well as the drafts.
+        expected_u = torch.nn.functional.pad(u, (0, 1)) if dspark_accept._is_npu else u
+        self.assertTrue(torch.equal(seen["u"], expected_u))
         self.assertTrue(torch.equal(seen["u_final"], u_final))
         self.assertTrue(torch.equal(after_next, expected_next))
         torch.testing.assert_close(seen["target_probs"], expected_probs)
