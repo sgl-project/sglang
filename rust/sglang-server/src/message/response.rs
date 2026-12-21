@@ -1289,12 +1289,7 @@ mod tests {
         // The whole reason survives msgpack (type + matched), not just the type.
         assert_eq!(
             events[1].finish_reason,
-            Some(
-                FinishKind::Stop {
-                    matched: Some(Matched::Token(5))
-                }
-                .into()
-            )
+            Some(FinishKind::stop(Some(Matched::Token(5))).into())
         );
         assert_eq!(events[2].rid, Rid::from("3"));
         assert_eq!(events[2].token_ids, vec![12]);

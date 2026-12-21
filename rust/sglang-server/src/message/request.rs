@@ -182,6 +182,7 @@ pub fn into_requests(
         routing_key,
         priority,
         require_reasoning,
+        initial_reasoning_state,
         max_thinking_tokens,
         kv_hints,
         extra_key,
@@ -211,6 +212,13 @@ pub fn into_requests(
         // accepts it.
         routed_experts_start_len: _,
     } = req;
+    if let Some(state) = initial_reasoning_state.as_deref()
+        && !matches!(state, "closed" | "open" | "self_opened")
+    {
+        return Err(Error::Validation(format!(
+            "invalid initial_reasoning_state {state:?}; expected 'closed', 'open', or 'self_opened'"
+        )));
+    }
     // The gRPC service moves it to `return_hidden_states` before this point;
     // anywhere else (an HTTP body) it is refused.
     if legacy_return_hidden_states.is_some() {
@@ -635,6 +643,7 @@ pub fn into_requests(
                 routing_key: routing_key.clone(),
                 priority,
                 require_reasoning: require_reasoning.unwrap_or(false),
+                initial_reasoning_state: initial_reasoning_state.clone(),
                 prompt_token_ids: return_prompt_token_ids.then(PromptTokenIdsSlot::default),
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
@@ -901,6 +910,7 @@ pub struct GenerateRequest {
     pub routing_key: Option<String>,
     pub priority: Option<i64>,
     pub require_reasoning: bool,
+    pub initial_reasoning_state: Option<String>,
     /// Set when the request asked for its prompt ids
     /// (`return_prompt_token_ids`): where intake leaves the final ids, which
     /// its core call reports on every frame.

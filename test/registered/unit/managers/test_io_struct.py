@@ -787,39 +787,31 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         self.assertEqual(req[0].sampling_logprobs_mode, "selected")
         self.assertEqual(req[1].sampling_logprobs_mode, "support")
 
+    def _normalize_image_pair(self, req, *, second_size=1):
+        req.normalize_batch_and_arguments()
+        self.assertEqual(len(req.image_data), 2)
+        self.assertEqual(len(req.image_data[0]), 1)
+        self.assertEqual(len(req.image_data[1]), second_size)
+
+    def _assert_single_images(self, req, first, second):
+        self._normalize_image_pair(req)
+        self.assertEqual(req.image_data[0][0], first)
+        self.assertEqual(req.image_data[1][0], second)
+        self.assertEqual(req.modalities, ["image", "image"])
+
     def test_single_image_to_list_of_lists(self):
         """Test that a single image is converted to a list of single-image lists."""
         req = copy.deepcopy(self.base_req)
         req.image_data = "single_image.jpg"  # A single image (non-list)
 
-        req.normalize_batch_and_arguments()
-
-        # Should be converted to [[image], [image]]
-        self.assertEqual(len(req.image_data), 2)
-        self.assertEqual(len(req.image_data[0]), 1)
-        self.assertEqual(len(req.image_data[1]), 1)
-        self.assertEqual(req.image_data[0][0], "single_image.jpg")
-        self.assertEqual(req.image_data[1][0], "single_image.jpg")
-
-        # Check modalities
-        self.assertEqual(req.modalities, ["image", "image"])
+        self._assert_single_images(req, "single_image.jpg", "single_image.jpg")
 
     def test_list_of_images_to_list_of_lists(self):
         """Test that a list of images is converted to a list of single-image lists."""
         req = copy.deepcopy(self.base_req)
         req.image_data = ["image1.jpg", "image2.jpg"]  # List of images
 
-        req.normalize_batch_and_arguments()
-
-        # Should be converted to [[image1], [image2]]
-        self.assertEqual(len(req.image_data), 2)
-        self.assertEqual(len(req.image_data[0]), 1)
-        self.assertEqual(len(req.image_data[1]), 1)
-        self.assertEqual(req.image_data[0][0], "image1.jpg")
-        self.assertEqual(req.image_data[1][0], "image2.jpg")
-
-        # Check modalities
-        self.assertEqual(req.modalities, ["image", "image"])
+        self._assert_single_images(req, "image1.jpg", "image2.jpg")
 
     def test_list_of_lists_with_different_modalities(self):
         """Test handling of list of lists of images with different modalities."""
@@ -829,12 +821,7 @@ class TestGenerateReqInputNormalization(CustomTestCase):
             ["image2.jpg", "image3.jpg"],  # Multiple images (multi-images modality)
         ]
 
-        req.normalize_batch_and_arguments()
-
-        # Structure should remain the same
-        self.assertEqual(len(req.image_data), 2)
-        self.assertEqual(len(req.image_data[0]), 1)
-        self.assertEqual(len(req.image_data[1]), 2)
+        self._normalize_image_pair(req, second_size=2)
 
         # Check modalities
         self.assertEqual(req.modalities, ["image", "multi-images"])
@@ -847,12 +834,7 @@ class TestGenerateReqInputNormalization(CustomTestCase):
             ["image.jpg"],  # Single image
         ]
 
-        req.normalize_batch_and_arguments()
-
-        # Structure should remain the same
-        self.assertEqual(len(req.image_data), 2)
-        self.assertEqual(len(req.image_data[0]), 1)
-        self.assertEqual(len(req.image_data[1]), 1)
+        self._normalize_image_pair(req)
 
         # Check modalities
         self.assertEqual(req.modalities, [None, "image"])
@@ -891,6 +873,15 @@ class TestGenerateReqInputNormalization(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "n must be an integer"):
                     req.normalize_batch_and_arguments()
 
+    def _assert_parallel_samples(
+        self, req, expected_images, expected_modalities, expected_text
+    ):
+        req.normalize_batch_and_arguments()
+        self.assertEqual(len(req.image_data), 6)
+        self.assertEqual(req.image_data, expected_images)
+        self.assertEqual(req.modalities, expected_modalities)
+        self.assertEqual(req.text, expected_text)
+
     def test_expanding_parallel_sample_correlation(self):
         """Test that when expanding with parallel samples, prompts, images and modalities are properly correlated."""
         req = copy.deepcopy(self.base_req)
@@ -906,19 +897,9 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         expected_images = req.image_data * 3
         expected_modalities = ["image", "multi-images"] * 3
 
-        req.normalize_batch_and_arguments()
-
-        # Should be expanded to 6 items (2 original * 3 parallel)
-        self.assertEqual(len(req.image_data), 6)
-
-        # Check that images are properly expanded
-        self.assertEqual(req.image_data, expected_images)
-
-        # Check modalities
-        self.assertEqual(req.modalities, expected_modalities)
-
-        # Ensure that text items are properly duplicated too
-        self.assertEqual(req.text, expected_text)
+        self._assert_parallel_samples(
+            req, expected_images, expected_modalities, expected_text
+        )
 
     def test_parallel_sampling_with_empty_media(self):
         """Empty media must yield one empty entry per sample, not a zero-size batch."""
@@ -1109,19 +1090,9 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         expected_modalities = ["image", None, "multi-images"] * 2
         expected_text = req.text * 2
 
-        req.normalize_batch_and_arguments()
-
-        # Should be expanded to 6 items (3 original * 2 parallel)
-        self.assertEqual(len(req.image_data), 6)
-
-        # Check image data
-        self.assertEqual(req.image_data, expected_images)
-
-        # Check modalities
-        self.assertEqual(req.modalities, expected_modalities)
-
-        # Check text expansion
-        self.assertEqual(req.text, expected_text)
+        self._assert_parallel_samples(
+            req, expected_images, expected_modalities, expected_text
+        )
 
     def test_correlation_with_sampling_params(self):
         """Test that sampling parameters are correctly correlated with prompts during expansion."""

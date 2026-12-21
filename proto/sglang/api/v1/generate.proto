@@ -93,6 +93,9 @@ message GenerateRequest {
   // already asked to encode this request's media, so the worker only registers
   // its receive address there. Requires unexpanded input_ids and a rid.
   optional string encoder_handoff = 41 [(sglang.json.v1.field_json).raw_json = true];
+  // Single-source initial reasoning boundary ("closed" | "open" | "self_opened")
+  // kept separate from `require_reasoning` (grammar gate).
+  optional string initial_reasoning_state = 42;
   // true: every position. false: none. "last": the final position's
   // vector only. The schema takes any string; the server checks it.
   BoolOrStringOrList return_hidden_states = 43;

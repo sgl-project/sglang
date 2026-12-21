@@ -290,6 +290,9 @@ impl TryFrom<api::SamplingParams> for SamplingParams {
                 .spaces_between_special_tokens
                 .unwrap_or(defaults.spaces_between_special_tokens),
             no_stop_trim: p.no_stop_trim.unwrap_or(defaults.no_stop_trim),
+            ignore_stop_in_reasoning: p
+                .ignore_stop_in_reasoning
+                .unwrap_or(defaults.ignore_stop_in_reasoning),
             stream_interval: p.stream_interval,
             logit_bias: (!p.logit_bias.is_empty()).then(|| p.logit_bias.into_iter().collect()),
             sampling_seed: p.sampling_seed,

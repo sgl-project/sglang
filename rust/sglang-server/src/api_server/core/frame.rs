@@ -594,8 +594,8 @@ fn hidden_states(values: &[f32], lengths: &[u32], kinds: &[u32]) -> api::HiddenS
 fn finish_reason(reason: &FinishReason) -> api::FinishReason {
     use api::finish_reason::Kind;
     let kind = match reason {
-        FinishReason::Known(FinishKind::Stop { matched }) => Kind::Stop(api::FinishStop {
-            matched: matched.as_ref().map(matched_value),
+        FinishReason::Known(FinishKind::Stop(stop)) => Kind::Stop(api::FinishStop {
+            matched: stop.matched.as_ref().map(matched_value),
         }),
         FinishReason::Known(FinishKind::Length {
             length,
