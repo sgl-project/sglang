@@ -391,14 +391,9 @@ class Gemma4Detector(BaseFormatDetector):
                 else:
                     # Inside tool call block
 
-                    # An empty block before any call is a literal mention.
-                    if current_slice.startswith(self.tool_call_end_token):
-                        if not self.current_func_name and (
-                            not self.call_parsed_in_block
-                        ):
-                            normal_text_chunks.append(TOOL_CALL_START)
-                            self.is_inside_tool_call = False
-                            continue
+                    if current_slice.startswith(self.tool_call_end_token) and (
+                        self.current_func_name or self.call_parsed_in_block
+                    ):
                         self.parsed_pos += len(self.tool_call_end_token)
                         self.is_inside_tool_call = False
                         self.current_func_name = None
