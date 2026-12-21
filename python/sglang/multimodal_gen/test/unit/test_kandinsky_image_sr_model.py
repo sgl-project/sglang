@@ -19,6 +19,10 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.models.dits.kandinsky_image_sr import (
     KandinskyImageSRBakedTransformer3DModel,
 )
+from sglang.multimodal_gen.runtime.models.dits.kandinsky_image_sr_flash import (
+    flash_rope,
+    neighborhood_sdpa,
+)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 pytestmark = pytest.mark.usefixtures("single_process_model_parallel")
@@ -144,3 +148,48 @@ def test_incompatible_baked_buffer_fails_before_materialization(
         checkpoint[name] = checkpoint[name].bfloat16()
     with pytest.raises(ValueError, match="xattn_bias_table"):
         _load(checkpoint)
+
+
+def test_flash_variable_widths_and_bridge() -> None:
+    config = KandinskyImageSRDiTConfig()
+    layout = [[2, 32]] * 35 + [[1, 16]] * 12
+    config.update_model_arch(
+        {**_TINY_CONFIG, "num_visual_blocks": 47, "flash_layout": layout}
+    )
+    with torch.device("meta"):
+        model = KandinskyImageSRBakedTransformer3DModel(config, {})
+    state = model.state_dict()
+    assert state["bridge.weight"].shape == (16, 16)
+    assert state["bridge_bias"].dtype == torch.float32
+    assert state["visual_transformer_blocks.34.self_attention.qkv.weight"].shape == (
+        48,
+        16,
+    )
+    assert state["visual_transformer_blocks.35.self_attention.qkv.weight"].shape == (
+        24,
+        16,
+    )
+    assert state["visual_transformer_blocks.35.feed_forward.in_layer.weight"].shape == (
+        16,
+        16,
+    )
+    with pytest.raises(ValueError, match="47"):
+        config.update_model_arch({"flash_layout": layout[:-1]})
+
+
+def test_flash_shifted_neighborhood_matches_full_mask() -> None:
+    h, w = 17, 19
+    positions = torch.arange(h * w)
+    rows, cols = positions // w, positions % w
+    mask = (rows - (rows[:, None].clamp(2, h - 3))).abs() <= 2
+    mask &= (cols - (cols[:, None].clamp(2, w - 3))).abs() <= 2
+    x = torch.arange(h * w * 8).reshape(1, h, w, 2, 4).float()
+    inputs = (x.sin(), x.cos(), (x * 0.23).sin())
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        *(t.flatten(1, 2).transpose(1, 2) for t in inputs), attn_mask=mask
+    )
+    actual = neighborhood_sdpa(*inputs, window=5)
+    torch.testing.assert_close(actual.flatten(1, 2).transpose(1, 2), expected)
+    rope = flash_rope(31, 129, (32, 48, 48), torch.device("cpu"))
+    assert rope.shape == (1, 31 * 129, 1, 64, 2, 2)
+    torch.testing.assert_close(rope[0, 128, 0, 40, 0, 0], torch.tensor(128.0).cos())

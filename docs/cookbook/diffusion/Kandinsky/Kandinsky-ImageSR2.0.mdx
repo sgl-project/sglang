@@ -30,14 +30,16 @@ PNG, or use the [Python client example](#4-http-edits).
 
 ## 2. Model capabilities
 
-The native SGLang pipeline loads the public
+The native SGLang pipeline loads the original 4B
 [`kandinskylab/Kandinsky-ImageSR-2.0`](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0)
-checkpoint directly. It restores a single image without a text prompt. Use x1
+checkpoint or the smaller [Flash 2B](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash) model. It restores a single image without a text prompt. Use x1
 to keep the original size or x2 and x4 to increase both dimensions. The output
 uses RGB and follows the orientation-corrected input dimensions.
 
-The model applies one latent correction per 1024-pixel output tile and blends
-the results across 25% overlap. Creativity selects a calibrated timestep for
+The 4B model corrects each 1024-pixel output tile and blends the results across
+25% overlap. Flash tiles only the VAE, runs the transformer once on the shared
+latent, then restores low-frequency color from the input. Its activation memory
+grows with the output area. Creativity selects a calibrated timestep for
 the chosen scale. Higher levels give the model more freedom to change detail.
 The pipeline converts the input to RGB and discards alpha.
 
@@ -64,6 +66,36 @@ sglang generate \
   --image-path input.png \
   --seed 8888 --save-output --output-path imagesr-output
 ```
+
+### Flash 2B
+
+For BF16, use the command above with `--model-path kandinskylab/Kandinsky-ImageSR-2.0-Flash`.
+Use one GPU per replica and leave transformer compilation disabled. Flash uses
+31×31 neighborhood attention. A compatible NATTEN installation enables the
+accelerated kernel. PyTorch SDPA is the fallback.
+
+For [GGUF Q8_0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-GGUF),
+keep the Flash base model for its configuration and VAE. Supply the transformer
+file with `--transformer-weights-path`. SGLang reads the quantization from the file.
+
+```bash Flash with GGUF Q8_0
+hf download kandinskylab/Kandinsky-ImageSR-2.0-Flash-GGUF \
+  Kandinsky-ImageSR-2.0-Flash-Q8_0.gguf --local-dir weights
+sglang generate \
+  --model-path kandinskylab/Kandinsky-ImageSR-2.0-Flash \
+  --transformer-weights-path weights/Kandinsky-ImageSR-2.0-Flash-Q8_0.gguf \
+  --num-gpus 1 --performance-mode speed \
+  --attention-backend torch_sdpa --warmup-mode off \
+  --image-path input.png --seed 8888 --save-output --output-path flash-output
+```
+
+For [INT8 ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot)
+or [W4A8 ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-W4A8-ConvRot),
+download the corresponding `.safetensors` file and pass its local path in the same
+flag. Install `comfy-kitchen>=0.2.27` for W4A8. The loader checks that the embedded
+transformer configuration matches the Flash bundle.
+
+### Scale and creativity
 
 To change ImageSR settings in the CLI, save the numeric options as top-level keys
 in a YAML or JSON file and pass it to `--config`. For x2 with creativity 3, save
@@ -141,7 +173,7 @@ with open("input.png", "rb") as source:
 Path("output.png").write_bytes(base64.b64decode(result.data[0].b64_json))
 ```
 
-## 5. Memory and parallelism
+## 5. Memory and parallelism for the 4B model
 
 Use `--layerwise-offload-components all` to stream the transformer and VAE
 layers when GPU memory is limited. Offload uses host RAM and adds transfers
@@ -169,10 +201,10 @@ these configurations.
 
 ## 6. Checkpoint and request limits
 
-Use the original ImageSR repository ID above. The separate
+Use the 4B or Flash BF16 repository ID as the base model. The separate
 `Kandinsky-ImageSR-2.0-Diffusers` repository has a different component layout.
 
 One request accepts one image and produces one image. Masked edits, extra
 Real-ESRGAN upscaling (`enable_upscaling`), CFG parallelism, live text
-conditioning, quantized checkpoints and disaggregated deployment are outside
+conditioning and disaggregated deployment are outside
 this model's supported contract.

@@ -13,6 +13,7 @@ from PIL import Image
 from sglang.cli.main import main
 from sglang.multimodal_gen.configs.models.vaes.flux import FluxVAEConfig
 from sglang.multimodal_gen.configs.pipeline_configs.kandinsky_image_sr import (
+    IMAGE_SR_FLASH_MODEL_ID,
     IMAGE_SR_MODEL_ID,
     IMAGE_SR_PIPELINE_NAME,
     KandinskyImageSRPipelineConfig,
@@ -110,8 +111,9 @@ def test_file_only_result_preserves_image_sr_output_size() -> None:
     assert result["size"] == (190, 1026, 1)
 
 
+@pytest.mark.parametrize("override", [None, "flash.gguf"])
 def test_public_bundle_uses_cached_weights_without_demo_assets(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, override: str | None
 ) -> None:
     """Resolve a pinned offline bundle even when its promo video is absent."""
     revision = "44f95143faaac940723baba66e82ad01e8f0cba7"
@@ -130,11 +132,14 @@ def test_public_bundle_uses_cached_weights_without_demo_assets(
         "scale_factor": [1.0, 1.0, 1.0],
     }
     (tmp_path / "model_index.json").write_text(json.dumps(model_index))
+    model_id = IMAGE_SR_FLASH_MODEL_ID if override else IMAGE_SR_MODEL_ID
     cached_files = ["model_index.json"]
     for name in ("transformer", "vae"):
         component_path = tmp_path / name
         component_path.mkdir()
         for filename in ("config.json", "diffusion_pytorch_model.safetensors"):
+            if override and name == "transformer" and filename.endswith(".safetensors"):
+                continue
             (component_path / filename).touch()
             cached_files.append(f"{name}/{filename}")
 
@@ -145,13 +150,16 @@ def test_public_bundle_uses_cached_weights_without_demo_assets(
         local_files_only: bool = False,
         **kwargs: object,
     ) -> str:
-        assert repo_id == IMAGE_SR_MODEL_ID
+        assert repo_id == model_id
         assert kwargs["revision"] == revision
         assert local_files_only
         assert (
             list(
                 filter_repo_objects(
-                    [*cached_files, "assets/promo.mp4"], allow_patterns=allow_patterns
+                    [*cached_files, "assets/promo.mp4", "transformer/extra.safetensors"]
+                    if override
+                    else [*cached_files, "assets/promo.mp4"],
+                    allow_patterns=allow_patterns,
                 )
             )
             == cached_files
@@ -165,12 +173,13 @@ def test_public_bundle_uses_cached_weights_without_demo_assets(
         lambda *_args, **_kwargs: None,
     )
     pipeline = KandinskyImageSRPipeline.__new__(KandinskyImageSRPipeline)
-    pipeline.model_path = IMAGE_SR_MODEL_ID
+    pipeline.model_path = model_id
     pipeline.server_args = SimpleNamespace(
         component_precisions={},
         disable_autocast=False,
         enable_cfg_parallel=False,
         model_subfolder=None,
+        transformer_weights_path=override,
         pipeline_config=KandinskyImageSRPipelineConfig(),
         revision=revision,
     )
@@ -305,3 +314,28 @@ def test_vae_tiling_splits_nominal_tile_before_native_decode() -> None:
     config.parallel_decode_mode = "spatial_shard"
     with pytest.raises(ValueError, match="cannot combine"):
         _configure_tiled_vae(vae, output_tile_size=16)
+
+
+def test_flash_vae_overlap_preserves_rectangular_latent_and_image() -> None:
+    pixels = torch.linspace(0, 1, 80 * 144).reshape(1, 1, 80, 144)
+
+    def encode(tile: torch.Tensor) -> torch.Tensor:
+        return tile[..., ::8, ::8].expand(-1, 16, -1, -1)
+
+    def decode(tile: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.interpolate(
+            tile[:, :3], scale_factor=8, mode="nearest"
+        )
+
+    latent = kandinsky_image_sr_image.flash_vae_pass(
+        encode, pixels, 64, 0.25, encode=True
+    )
+    torch.testing.assert_close(latent, encode(pixels))
+    output = kandinsky_image_sr_image.flash_vae_pass(
+        decode, latent, 64, 0.25, encode=False
+    )
+    torch.testing.assert_close(output, decode(encode(pixels)))
+    restored = kandinsky_image_sr_image.flash_color_correction(
+        output * 0.5, output * 0.5 + 0.25
+    )
+    torch.testing.assert_close(restored, output * 0.5 + 0.25)
