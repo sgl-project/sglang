@@ -15,6 +15,9 @@ REQ_POOL_IDX_PADDING: Final[int] = 0
 # instead of treating unfilled entries as real KV slots.
 TOKEN_TO_KV_SLOT_PADDING: Final[int] = 0
 
+# An ID with no valid label row in this band. Never use it as a tensor index.
+UNBOUND_ROW: Final[int] = -2
+
 CANARY_FIELDS_PER_SLOT: Final[int] = 4
 CANARY_FIELD_TOKEN: Final[int] = 0
 CANARY_FIELD_POSITION: Final[int] = 1
