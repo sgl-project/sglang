@@ -200,7 +200,7 @@ def _preload_mindiesd(server_args: ServerArgs) -> None:
     for roles in server_args.component_attention_backend_roles.values():
         backends.update(roles.values())
     precision = (server_args.attention_backend_config or {}).get("precision")
-    if "ascend_sparse_attn" in backends or (
+    if backends & {"ascend_sparse_attn", "laser_attn"} or (
         "fa" in backends and precision not in (None, "bf16")
     ):
         import mindiesd  # noqa: F401
