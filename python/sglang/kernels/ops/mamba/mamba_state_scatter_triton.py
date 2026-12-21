@@ -839,7 +839,11 @@ def _conv_v3_row(src_ptr, dst_ptr, layer, src_idx, step_idx, dst_idx, s_l, s_r, 
         tl.store(dst + e, tl.load(src + e, mask=m), mask=m)
 
 
-@triton.jit
+# Per-step counts and index pointers stay unspecialized: no recompile per batch size.
+# State pointers and strides stay specialized: the 16-byte copies need their alignment.
+@triton.jit(
+    do_not_specialize=["idx1_ptr", "step1_ptr", "idx2_ptr", "step2_ptr", "n1", "n2"]
+)
 def _conv_window_scatter_v3_kernel(
     S0, S1, S2, S3, S4, S5, D0, D1, D2, D3, D4, D5,
     sl0, sr0, ss0, dl0, dr0, sl1, sr1, ss1, dl1, dr1, sl2, sr2, ss2, dl2, dr2,
@@ -865,16 +869,16 @@ def _conv_window_scatter_v3_kernel(
         if b < n:
             step_idx = tl.load(step_ptr + b).to(tl.int64)
             dst_idx = tl.load(idx_ptr + b).to(tl.int64)
-            if (step_idx >= 0) & (dst_idx >= 0) & (dst_idx < dst_req_size) & (b < src_req_size) & (step_idx < src_step_size):
+            if (step_idx >= 0) & (dst_idx >= 0) & (dst_idx < dst_req_size) & (b < src_req_size) & (step_idx < src_step_size):  # fmt: skip
                 if z == 0:
-                    _conv_v3_row(S0, D0, layer, b, step_idx, dst_idx, sl0, sr0, ss0, dl0, dr0, 0, EK, BLOCK, True)
-                    _conv_v3_row(S1, D1, layer, b, step_idx, dst_idx, sl1, sr1, ss1, dl1, dr1, 0, EK, BLOCK, True)
-                    _conv_v3_row(S2, D2, layer, b, step_idx, dst_idx, sl2, sr2, ss2, dl2, dr2, 0, EK, BLOCK, True)
-                    _conv_v3_row(S3, D3, layer, b, step_idx, dst_idx, sl3, sr3, ss3, dl3, dr3, 0, EK, BLOCK, True)
+                    _conv_v3_row(S0, D0, layer, b, step_idx, dst_idx, sl0, sr0, ss0, dl0, dr0, 0, EK, BLOCK, True)  # fmt: skip
+                    _conv_v3_row(S1, D1, layer, b, step_idx, dst_idx, sl1, sr1, ss1, dl1, dr1, 0, EK, BLOCK, True)  # fmt: skip
+                    _conv_v3_row(S2, D2, layer, b, step_idx, dst_idx, sl2, sr2, ss2, dl2, dr2, 0, EK, BLOCK, True)  # fmt: skip
+                    _conv_v3_row(S3, D3, layer, b, step_idx, dst_idx, sl3, sr3, ss3, dl3, dr3, 0, EK, BLOCK, True)  # fmt: skip
                 elif z <= NCH:
-                    _conv_v3_row(S4, D4, layer, b, step_idx, dst_idx, sl4, sr4, ss4, dl4, dr4, z - 1, ES, BLOCK, False)
+                    _conv_v3_row(S4, D4, layer, b, step_idx, dst_idx, sl4, sr4, ss4, dl4, dr4, z - 1, ES, BLOCK, False)  # fmt: skip
                 else:
-                    _conv_v3_row(S5, D5, layer, b, step_idx, dst_idx, sl5, sr5, ss5, dl5, dr5, z - 1 - NCH, ES, BLOCK, False)
+                    _conv_v3_row(S5, D5, layer, b, step_idx, dst_idx, sl5, sr5, ss5, dl5, dr5, z - 1 - NCH, ES, BLOCK, False)  # fmt: skip
 
 
 def _conv_v3_eligible(pairs) -> bool:
@@ -883,7 +887,7 @@ def _conv_v3_eligible(pairs) -> bool:
     if len(pairs) != 6:
         return False
     widths = [dst.shape[3] for dst, _ in pairs]
-    if len(set(widths[:4])) != 1 or len(set(widths[4:])) != 1 or len({dst.shape[2] for dst, _ in pairs}) != 1:
+    if len(set(widths[:4])) != 1 or len(set(widths[4:])) != 1 or len({dst.shape[2] for dst, _ in pairs}) != 1:  # fmt: skip
         return False
     return all(src.stride(4) == 1 and src.stride(3) == src.shape[4] for _, src in pairs)
 
@@ -910,7 +914,7 @@ def fused_conv_window_scatter_v3(
         idx2, st2 = idx1, st1
     strides = []
     for dst, src in pairs:
-        strides += [src.stride(0), src.stride(1), src.stride(2), dst.stride(0), dst.stride(1)]
+        strides += [src.stride(0), src.stride(1), src.stride(2), dst.stride(0), dst.stride(1)]  # fmt: skip
     dst0, src0 = pairs[0]
     ek = dst0.shape[2] * dst0.shape[3]
     es = pairs[4][0].shape[2] * pairs[4][0].shape[3]
@@ -1003,7 +1007,7 @@ def scatter_conv_windows_after_mtp_verify(
         assert mamba_steps_to_track is not None
     if src_indices_raw is None and _conv_multi_eligible(pairs):
         if (
-            envs.SGLANG_INKLING2_CONV_SCATTER_V3.get()
+            envs.SGLANG_OPT_USE_INKLING2_ROWWISE_CONV_SCATTER.get()
             and is_gfx95_supported()
             and _conv_v3_eligible(pairs)
         ):
