@@ -61,6 +61,8 @@ def handle_mlu_backends(server_args: Any):
 
         if model_config_of(server_args).dtype != torch.bfloat16:
             raise NotImplementedError("MLU DSA requires BF16 model dtype.")
+        if getattr(model_config_of(server_args), "has_attention_sinks", False):
+            raise NotImplementedError("MLU DSA does not support attention sinks.")
         for option, default in (
             ("dsa_paged_mqa_logits_backend", "auto"),
             ("dsa_topk_backend", "sgl-kernel"),
