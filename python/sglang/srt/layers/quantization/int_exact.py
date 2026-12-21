@@ -268,9 +268,27 @@ class _CacheProxy:
         return getattr(self._module, name)
 
 
+def _plain_rope_table(rope: torch.nn.Module) -> torch.Tensor:
+    """The plain RoPE table in float64, rounded once to fp32: the same bits with every torch
+    build (fp32 CPU pow / cos / sin differ between builds in ~13% of Qwen3-8B's entries)."""
+    n = rope.cos_sin_cache.shape[0]
+    inv_freq = 1.0 / (
+        float(rope.base)
+        ** (torch.arange(0, rope.rotary_dim, 2, dtype=torch.float64) / rope.rotary_dim)
+    )
+    t = torch.arange(rope.position_start, rope.position_start + n, dtype=torch.float64)
+    freqs = t[:, None] * inv_freq[None, :]
+    return torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(torch.float32)
+
+
 def _build_cos_sin_table(rope: torch.nn.Module) -> torch.Tensor:
-    """The fp32 cos / sin table with the class's own formula, computed on the CPU so it is
-    the same on every device (SGLang's cache is built with the device's pow / cos)."""
+    """The fp32 cos / sin table, computed on the CPU so it is the same on every device
+    (SGLang's cache is built with the device's pow / cos). Scaled variants (subclasses) use
+    their own fp32 formula, which follows the torch build's CPU math."""
+    from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+
+    if type(rope) is RotaryEmbedding:
+        return _plain_rope_table(rope)
     own_device = "device" in rope.__dict__
     saved = rope.__dict__.get("device")
     try:
