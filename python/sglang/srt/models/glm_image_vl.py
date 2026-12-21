@@ -810,8 +810,8 @@ class GlmImageTextModel(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
         forward_batch: ForwardBatch,
-        positions: torch.Tensor | None = None,
         input_embeds: torch.Tensor | None = None,
         output_hidden_states: bool | None = None,
     ) -> torch.Tensor:

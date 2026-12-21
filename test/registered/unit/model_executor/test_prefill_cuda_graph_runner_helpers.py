@@ -114,6 +114,37 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             )
             assert len(recorded_ops) == 1
 
+    def test_glm_image_prefill_body_matches_eager_argument_order(self):
+        from sglang.srt.models.glm_image_vl import GlmImageTextModel
+
+        positions = torch.arange(2).expand(3, -1)
+        embeds = torch.ones(2, 4)
+        batch = SimpleNamespace(input_embeds=embeds, mrope_positions=positions)
+
+        def layer(pos, hidden, fb):
+            self.assertIs(pos, positions)
+            self.assertIs(fb, batch)
+            return hidden
+
+        body = SimpleNamespace(
+            config=SimpleNamespace(output_hidden_states=False),
+            layers=[layer],
+            norm=torch.nn.Identity(),
+        )
+        # The multimodal wrapper passes keywords, while prefill graph capture
+        # invokes the inner decoder with three positional arguments.
+        eager = GlmImageTextModel.forward(
+            body,
+            input_ids=None,
+            forward_batch=batch,
+            positions=positions,
+            input_embeds=embeds,
+        )
+        captured = GlmImageTextModel.forward(
+            body, None, positions, batch, input_embeds=embeds
+        )
+        torch.testing.assert_close(captured, eager)
+
     def test_attention_padding_respects_cuda_moe_and_quantization(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._is_full_backend = True
