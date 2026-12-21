@@ -59,4 +59,5 @@ TOOL_CALL_PARSER_NAMES = [
     "iquest_q1",
     "response_template",
     "xing4_0",
+    "zyphra_xml",
 ]

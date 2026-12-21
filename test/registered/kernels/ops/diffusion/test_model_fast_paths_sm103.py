@@ -126,6 +126,50 @@ def test_anima_gated_residual_norm_matches_eager_and_observes_hooks():
         assert torch.equal(actual, expected)
 
 
+@torch.inference_mode()
+def test_anima_erf_gelu_cold_capture_falls_back(monkeypatch):
+    from sglang.kernels.ops.diffusion.activation import gelu_erf_lookup_triton as gelu
+    from sglang.multimodal_gen.runtime.models.dits import anima
+
+    gate = anima.BitExactFusionGate("cold GELU", per_signature=True)
+    monkeypatch.setattr(anima, "_ANIMA_GELU", gate)
+    monkeypatch.setattr(gelu, "_TABLES", {})
+    x = torch.randn((1, 4096, 8192), device="cuda", dtype=torch.bfloat16)
+    F.gelu(x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = anima._ffn_gelu(x)
+    x.normal_()
+    graph.replay()
+    assert not gate.verified and not gelu._TABLES
+    assert torch.equal(out.view(torch.int16), F.gelu(x).view(torch.int16))
+
+
+@torch.inference_mode()
+def test_anima_erf_gelu_uses_all_bf16_encodings(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.dits import anima
+
+    gate = anima.BitExactFusionGate("test GELU", per_signature=True)
+    monkeypatch.setattr(anima, "_ANIMA_GELU", gate)
+    bits = torch.arange(65536, device="cuda", dtype=torch.int32).short()
+    x = bits.view(torch.bfloat16).repeat(512).view(1, 4096, 8192)
+    expected = F.gelu(x)
+    actual = anima._ffn_gelu(x)
+    assert gate.is_verified((x.device, x.shape))
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    for other in (x[:, :1], x.transpose(1, 2), x._neg_view(), x.half()):
+        assert anima.try_gelu_erf_lookup(other) is None
+    tail = x.new_empty(x.numel() + 1)
+    assert anima.try_gelu_erf_lookup(tail) is None
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = anima._ffn_gelu(x)
+    x.normal_()
+    graph.replay()
+    assert torch.equal(out.view(torch.int16), F.gelu(x).view(torch.int16))
+
+
 def test_flux2_token_cat_nvfp4_matches_flashinfer():
     import flashinfer
 
@@ -145,6 +189,77 @@ def test_flux2_token_cat_nvfp4_matches_flashinfer():
     assert torch.equal(
         actual_scales.view(torch.uint8), expected_scales.view(torch.uint8)
     )
+
+
+@pytest.mark.parametrize("heads,tokens", [(8, 37), (16, 257), (16, 513)])
+@torch.inference_mode()
+def test_anima_rmsnorm_and_rotary_rounding(heads, tokens):
+    from sglang.kernels.ops.diffusion import prepare_rmsnorm_rope_rotate_half_fp32
+    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+    from sglang.multimodal_gen.runtime.models.dits.anima import _anima_rope_eager
+
+    generator = torch.Generator(device="cuda").manual_seed(1101)
+    shape = (2, tokens, heads, 128)
+    q, k = [
+        torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+        for _ in range(2)
+    ]
+    q[..., 0] = -0.0
+    k[..., 64] = -0.0
+    norms = [RMSNorm(128, eps=1e-6).to(device="cuda", dtype=q.dtype) for _ in range(2)]
+    for norm in norms:
+        norm.weight.normal_(generator=generator)
+    theta = torch.randn(tokens, 128, generator=generator, device="cuda")
+    cos, sin = theta.cos(), theta.sin()
+    reference = _anima_rope_eager(norms[0](q), norms[1](k), cos, sin)
+    wq, wk = (norm.weight for norm in norms)
+    launch = prepare_rmsnorm_rope_rotate_half_fp32(q, k, wq, wk, cos, sin, 1e-6)
+    assert launch is not None
+    result = launch()
+    assert (
+        prepare_rmsnorm_rope_rotate_half_fp32(q, k, wq[:-1], wk, cos, sin, 1e-6) is None
+    )
+    for actual, expected in zip(result, reference):
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@torch.inference_mode()
+def test_anima_rotary_preserves_rmsnorm_forward_hook(monkeypatch):
+    from types import SimpleNamespace
+
+    import sglang.multimodal_gen.runtime.models.dits.anima as anima
+    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+
+    q = torch.ones(1, 7, 8, 128, device="cuda", dtype=torch.bfloat16)
+    k = -q
+    q_norm, k_norm = [
+        RMSNorm(128, eps=1e-6).to(device="cuda", dtype=q.dtype) for _ in range(2)
+    ]
+    site = SimpleNamespace(norm_q=q_norm, norm_k=k_norm)
+    cos = torch.ones(7, 128, device="cuda")
+    sin = torch.zeros_like(cos)
+    calls = []
+
+    gate = anima.BitExactFusionGate("Anima test", per_signature=True)
+    monkeypatch.setattr(anima, "_ANIMA_NORM_ROPE", gate)
+    anima.AnimaAttention._norm_rope(site, q, k, cos, sin)
+    assert gate.verified and not gate.disabled
+
+    def modify_q(module, args, output):
+        calls.append("q")
+        return output + 1
+
+    with k_norm.register_forward_hook(lambda *args: calls.append("k")):
+        with q_norm.register_forward_hook(modify_q):
+            actual = anima.AnimaAttention._norm_rope(site, q, k, cos, sin)
+    expected = anima._anima_rope_eager(q_norm(q) + 1, k_norm(k), cos, sin)
+    assert calls == ["k", "q"]
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected))
+
+    site.norm_k = torch.nn.Identity()
+    actual = anima.AnimaAttention._norm_rope(site, q, k, cos, sin)
+    expected = anima._anima_rope_eager(q_norm(q), k, cos, sin)
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected))
 
 
 @torch.no_grad()

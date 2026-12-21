@@ -86,7 +86,7 @@ def _make_pool(
     """Pool with only the fields the shape pickers read (`__init__` needs a
     real model); the EP fields follow the `__init__` rule."""
     pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-    pool.max_loras_per_batch = max_loras
+    pool.max_device_loras = max_loras
     pool.tp_size = tp_size
     pool.tp_rank = 0
     pool.attn_tp_size = attn_tp_size
