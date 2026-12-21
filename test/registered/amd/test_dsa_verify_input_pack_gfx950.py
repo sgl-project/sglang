@@ -113,13 +113,20 @@ def _backend_config(**overrides):
     return config
 
 
+class _VerifyRouteBackend(DeepseekSparseAttnBackend):
+    """DeepseekSparseAttnBackend over the attributes forward_extend reads on its
+    tilelang target-verify route. The real constructor needs a model runner."""
+
+    def __init__(self, **attrs):
+        self.__dict__.update(attrs)
+
+
 def _backend(metadata, kv, **overrides):
     """The attributes forward_extend reads on its tilelang target-verify route."""
     from sglang.srt.layers.attention.dsa import dsa_backend_hip
 
-    backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
-    backend.__dict__.update(
-        _backend_config(**overrides),
+    backend = _VerifyRouteBackend(
+        **_backend_config(**overrides),
         forward_metadata=metadata,
         token_to_kv_pool=_routed(SimpleNamespace(get_key_buffer=lambda _: kv)),
     )
