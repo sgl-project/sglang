@@ -4,6 +4,10 @@
 #include <ATen/Dispatch.h>
 #include <ATen/Parallel.h>
 
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -512,5 +516,68 @@ template <typename T>
 inline T* conditional_data_ptr(const std::optional<at::Tensor>& opt) {
   return opt.has_value() ? opt.value().data_ptr<T>() : nullptr;
 }
+
+// [NB]: Thread-safe cache for prepacked CPU weights keyed by data_ptr with weak StorageImpl validation.
+//   * Uses shared_mutex so cache hits take only a shared lock.
+//   * Holds weak_intrusive_ptr<StorageImpl> so freed+reallocated buffers (ABA) cannot false-hit.
+//   * Automatically invalidates on in-place weight updates via PyTorch's tensor version counter.
+class PackedWeightCache {
+ public:
+  template <typename PackFn>
+  at::Tensor get_or_pack(const at::Tensor& weight, PackFn&& pack_fn) {
+    const void* data_ptr = weight.data_ptr();
+    c10::StorageImpl* storage_impl = weight.storage().unsafeGetStorageImpl();
+    const uint32_t version = weight.unsafeGetTensorImpl()->version_counter().current_version();
+    const int64_t numel = weight.numel();
+    const at::ScalarType dtype = weight.scalar_type();
+
+    {
+      std::shared_lock<std::shared_mutex> lock(mu_);
+      auto it = cache_.find(data_ptr);
+      if (it != cache_.end()) {
+        const auto& e = it->second;
+        if (!e.storage_weak.expired() && e.storage_impl == storage_impl && e.version == version && e.numel == numel &&
+            e.dtype == dtype) {
+          return e.packed;
+        }
+      }
+    }
+
+    at::Tensor packed = pack_fn(weight);
+    {
+      std::unique_lock<std::shared_mutex> lock(mu_);
+      auto it = cache_.find(data_ptr);
+      if (it != cache_.end()) {
+        const auto& e = it->second;
+        if (!e.storage_weak.expired() && e.storage_impl == storage_impl && e.version == version && e.numel == numel &&
+            e.dtype == dtype) {
+          return e.packed;
+        }
+      }
+      CacheEntry entry{
+          c10::weak_intrusive_ptr<c10::StorageImpl>(c10::intrusive_ptr<c10::StorageImpl>::reclaim_copy(storage_impl)),
+          storage_impl,
+          version,
+          numel,
+          dtype,
+          std::move(packed)};
+      auto [inserted_it, _] = cache_.insert_or_assign(data_ptr, std::move(entry));
+      return inserted_it->second.packed;
+    }
+  }
+
+ private:
+  struct CacheEntry {
+    c10::weak_intrusive_ptr<c10::StorageImpl> storage_weak;
+    c10::StorageImpl* storage_impl = nullptr;
+    uint32_t version = 0;
+    int64_t numel = 0;
+    at::ScalarType dtype = at::ScalarType::Undefined;
+    at::Tensor packed;
+  };
+
+  std::shared_mutex mu_;
+  std::unordered_map<const void*, CacheEntry> cache_;
+};
 
 }  // anonymous namespace

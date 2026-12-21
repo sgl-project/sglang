@@ -57,8 +57,9 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_xpu
+from sglang.srt.utils import is_cpu, is_gfx95_supported, is_hip, is_xpu
 
+_is_cpu = is_cpu()
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
 _model_ops = current_platform.get_dsv4_model_ops()
@@ -421,6 +422,17 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
         torch.version.cuda is not None
         and (get_platform().is_blackwell or hopper_fused_stats)
     )
+    if _is_cpu and x.is_cpu and cfg.mult == 4:
+        return hc_mix_stats_sinkhorn(
+            x_flat,
+            hc.fn,
+            hc.scale,
+            hc.base,
+            cfg.mult,
+            cfg.sinkhorn_iters,
+            cfg.rms_eps,
+            cfg.eps,
+        )
     if x.is_cuda and use_fused_stats and x.dtype == torch.bfloat16:
         # The default split-K/Sinkhorn fusion preserves batch invariance;
         # compensated projections above are disabled in batch-invariant mode.
@@ -649,6 +661,11 @@ def post(
         y = _hip.hc_post(cfg, x, residual, post_mix, comb)
         if y is not None:
             return y
+
+    if _is_cpu and x.is_cpu and cfg.mult == 4:
+        from sglang.kernels.ops.layernorm.mhc import mhc_post
+
+        return mhc_post(x, residual, post_mix, comb)
 
     if envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
         from flashinfer.mhc import mhc_post

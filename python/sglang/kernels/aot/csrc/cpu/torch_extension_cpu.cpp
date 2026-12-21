@@ -43,6 +43,56 @@ at::Tensor gemma4_rmsnorm_cpu(at::Tensor& input, at::Tensor& weight, double eps,
 at::Tensor
 layernorm_cpu(const at::Tensor& input, const at::Tensor& weight, const std::optional<at::Tensor>& bias, double eps);
 
+// mhc
+std::tuple<at::Tensor, at::Tensor, at::Tensor> mhc_pre_cpu(
+    const at::Tensor& residual,
+    const at::Tensor& fn,
+    const at::Tensor& hc_scale,
+    const at::Tensor& hc_base,
+    double rms_eps,
+    double hc_pre_eps,
+    double hc_sinkhorn_eps,
+    double hc_post_mult_value,
+    int64_t sinkhorn_repeat,
+    const std::optional<at::Tensor>& norm_weight,
+    const std::optional<double>& norm_eps,
+    bool eps_outside_sqrt,
+    int64_t n_splits_pre);
+
+at::Tensor mhc_post_cpu(
+    const at::Tensor& x, const at::Tensor& residual, const at::Tensor& post_layer_mix, const at::Tensor& comb_res_mix);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mhc_fused_post_pre_cpu(
+    const at::Tensor& x,
+    const at::Tensor& residual,
+    const at::Tensor& post_layer_mix,
+    const at::Tensor& comb_res_mix,
+    const at::Tensor& fn,
+    const at::Tensor& hc_scale,
+    const at::Tensor& hc_base,
+    double rms_eps,
+    double hc_pre_eps,
+    double hc_sinkhorn_eps,
+    double hc_post_mult_value,
+    int64_t sinkhorn_repeat,
+    const std::optional<at::Tensor>& norm_weight,
+    const std::optional<double>& norm_eps,
+    bool eps_outside_sqrt);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_split_sinkhorn_cpu(
+    const at::Tensor& mixes, const at::Tensor& hc_scale, const at::Tensor& hc_base, int64_t sinkhorn_iters, double eps);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_mix_stats_sinkhorn_cpu(
+    const at::Tensor& x_flat,
+    const at::Tensor& fn,
+    const at::Tensor& hc_scale,
+    const at::Tensor& hc_base,
+    int64_t sinkhorn_iters,
+    double rms_eps,
+    double hc_eps);
+
+at::Tensor hc_combine_cpu(const at::Tensor& x_flat, const at::Tensor& pre);
+
 // fused_scale_shift
 at::Tensor
 fused_scale_shift_cpu(const at::Tensor& input, const at::Tensor& scale, const at::Tensor& shift, double scale_constant);
@@ -758,6 +808,33 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("gemma4_rmsnorm_cpu", torch::kCPU, &gemma4_rmsnorm_cpu);
   m.def("layernorm_cpu(Tensor input, Tensor weight, Tensor? bias, float eps) -> Tensor");
   m.impl("layernorm_cpu", torch::kCPU, &layernorm_cpu);
+
+  // mhc
+  m.def(
+      "mhc_pre_cpu(Tensor residual, Tensor fn, Tensor hc_scale, Tensor hc_base, "
+      "float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float hc_post_mult_value, "
+      "int sinkhorn_repeat, Tensor? norm_weight=None, float? norm_eps=None, "
+      "bool eps_outside_sqrt=False, int n_splits_pre=32) -> (Tensor, Tensor, Tensor)");
+  m.impl("mhc_pre_cpu", torch::kCPU, &mhc_pre_cpu);
+  m.def("mhc_post_cpu(Tensor x, Tensor residual, Tensor post_layer_mix, Tensor comb_res_mix) -> Tensor");
+  m.impl("mhc_post_cpu", torch::kCPU, &mhc_post_cpu);
+  m.def(
+      "mhc_fused_post_pre_cpu(Tensor x, Tensor residual, Tensor post_layer_mix, Tensor comb_res_mix, "
+      "Tensor fn, Tensor hc_scale, Tensor hc_base, "
+      "float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float hc_post_mult_value, "
+      "int sinkhorn_repeat, Tensor? norm_weight=None, float? norm_eps=None, "
+      "bool eps_outside_sqrt=False) -> (Tensor, Tensor, Tensor, Tensor)");
+  m.impl("mhc_fused_post_pre_cpu", torch::kCPU, &mhc_fused_post_pre_cpu);
+  m.def(
+      "hc_split_sinkhorn_cpu(Tensor mixes, Tensor hc_scale, Tensor hc_base, "
+      "int sinkhorn_iters, float eps) -> (Tensor, Tensor, Tensor)");
+  m.impl("hc_split_sinkhorn_cpu", torch::kCPU, &hc_split_sinkhorn_cpu);
+  m.def(
+      "hc_mix_stats_sinkhorn_cpu(Tensor x_flat, Tensor fn, Tensor hc_scale, Tensor hc_base, "
+      "int sinkhorn_iters, float rms_eps, float hc_eps) -> (Tensor, Tensor, Tensor)");
+  m.impl("hc_mix_stats_sinkhorn_cpu", torch::kCPU, &hc_mix_stats_sinkhorn_cpu);
+  m.def("hc_combine_cpu(Tensor x_flat, Tensor pre) -> Tensor");
+  m.impl("hc_combine_cpu", torch::kCPU, &hc_combine_cpu);
   m.def("l2norm_cpu(Tensor input, float eps) -> Tensor");
   m.impl("l2norm_cpu", torch::kCPU, &l2norm_cpu);
   m.def(

@@ -624,6 +624,89 @@ def register_fake_ops(tp_size: int):
     def _(x, residual, w1, w2, eps):
         return torch.empty_like(x), torch.empty_like(x)
 
+    @register_cpu_compile_fake("mhc_pre_cpu")
+    def _(
+        residual,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_weight=None,
+        norm_eps=None,
+        eps_outside_sqrt=False,
+        n_splits_pre=32,
+    ):
+        num_tokens, hc_mult, hidden_size = residual.shape
+        post_mix = residual.new_empty((num_tokens, hc_mult, 1), dtype=torch.float32)
+        comb_mix = residual.new_empty(
+            (num_tokens, hc_mult, hc_mult), dtype=torch.float32
+        )
+        layer_input = residual.new_empty((num_tokens, hidden_size))
+        return post_mix, comb_mix, layer_input
+
+    @register_cpu_compile_fake("mhc_post_cpu")
+    def _(x, residual, post_layer_mix, comb_res_mix):
+        return torch.empty_like(residual)
+
+    @register_cpu_compile_fake("mhc_fused_post_pre_cpu")
+    def _(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        norm_weight=None,
+        norm_eps=None,
+        eps_outside_sqrt=False,
+    ):
+        num_tokens, hc_mult, hidden_size = residual.shape
+        cur_residual = torch.empty_like(residual)
+        post_mix = residual.new_empty((num_tokens, hc_mult, 1), dtype=torch.float32)
+        comb_mix = residual.new_empty(
+            (num_tokens, hc_mult, hc_mult), dtype=torch.float32
+        )
+        layer_input = residual.new_empty((num_tokens, hidden_size))
+        return cur_residual, post_mix, comb_mix, layer_input
+
+    @register_cpu_compile_fake("hc_split_sinkhorn_cpu")
+    def _(mixes, hc_scale, hc_base, sinkhorn_iters, eps):
+        b, s, _ = mixes.shape
+        pre = mixes.new_empty((b, s, 4), dtype=torch.float32)
+        post = mixes.new_empty((b, s, 4), dtype=torch.float32)
+        comb = mixes.new_empty((b, s, 4, 4), dtype=torch.float32)
+        return pre, post, comb
+
+    @register_cpu_compile_fake("hc_mix_stats_sinkhorn_cpu")
+    def _(
+        x_flat,
+        fn,
+        hc_scale,
+        hc_base,
+        sinkhorn_iters,
+        rms_eps,
+        hc_eps,
+    ):
+        num_tokens = x_flat.shape[0]
+        pre = x_flat.new_empty((num_tokens, 4), dtype=torch.float32)
+        post = x_flat.new_empty((num_tokens, 4), dtype=torch.float32)
+        comb = x_flat.new_empty((num_tokens, 4, 4), dtype=torch.float32)
+        return pre, post, comb
+
+    @register_cpu_compile_fake("hc_combine_cpu")
+    def _(x_flat, pre):
+        return x_flat.new_empty((x_flat.shape[0], x_flat.shape[1] // 4))
+
     @register_cpu_compile_fake("fused_qk_gemma_rmsnorm_cpu")
     def _(q, k, q_weight, k_weight, eps, head_dim):
         return torch.empty_like(q), torch.empty_like(k)

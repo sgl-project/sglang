@@ -21,9 +21,10 @@ from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.utils.common import strict_contiguous
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
-from sglang.srt.utils.device import is_gfx1250_supported, is_npu
+from sglang.srt.utils.device import is_cpu, is_gfx1250_supported, is_npu
 
 _is_hip = is_hip()
+_is_cpu = is_cpu()
 if _is_hip:
     from sglang.kernels.ops.layernorm.mhc_boundary_hip import (
         hc_mix_reduce_sinkhorn_vec,
@@ -443,6 +444,10 @@ def hc_split_sinkhorn(
     sinkhorn_iters: int = 20,
     eps: float = 1e-6,
 ):
+    if _is_cpu and mixes.is_cpu and hc_mult == 4:
+        return torch.ops.sgl_kernel.hc_split_sinkhorn_cpu(
+            mixes, hc_scale, hc_base, sinkhorn_iters, eps
+        )
     b, s, _ = mixes.size()
     if b * s == 0:
         # DP attention's idle forward carries no tokens, and every backend below
@@ -1936,6 +1941,14 @@ def _mhc_post_torch(
     return out.type_as(x)
 
 
+if _is_cpu:
+    import sgl_kernel  # noqa: F401
+
+    mhc_pre = torch.ops.sgl_kernel.mhc_pre_cpu
+    mhc_post = torch.ops.sgl_kernel.mhc_post_cpu
+    mhc_fused_post_pre = torch.ops.sgl_kernel.mhc_fused_post_pre_cpu
+
+
 @torch._dynamo.disable
 def _mhc_pre_dispatch(
     residual: torch.Tensor,
@@ -1990,7 +2003,7 @@ def _mhc_pre_dispatch(
             post_mix, comb_mix, layer_input = result
             return post_mix, comb_mix, layer_input, norm_weight is not None
 
-    if not _use_tilelang_mhc_pre():
+    if not _is_cpu and not _use_tilelang_mhc_pre():
         post_mix, comb_mix, layer_input = _mhc_pre_torch(
             residual=residual,
             fn=fn,
@@ -2044,7 +2057,7 @@ def _mhc_post_dispatch(
         from sgl_kernel_npu.operators.hyper_conn import mhc_post as npu_mhc_post
 
         return npu_mhc_post(residual, comb_res_mix, x, post_layer_mix.squeeze(-1))
-    if not _use_tilelang_mhc_post():
+    if not _is_cpu and not _use_tilelang_mhc_post():
         return _mhc_post_torch(x, residual, post_layer_mix, comb_res_mix)
     return mhc_post(x, residual, post_layer_mix, comb_res_mix)
 
@@ -2510,6 +2523,16 @@ def hc_mix_stats_sinkhorn(
     The split-K kernel fixes the reduction order; sinkhorn uses the Triton port's
     transcendental lowering, which differs from TileLang.
     """
+    if _is_cpu and x_flat.is_cpu and hc_mult == 4:
+        return torch.ops.sgl_kernel.hc_mix_stats_sinkhorn_cpu(
+            x_flat,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            sinkhorn_iters,
+            rms_eps,
+            hc_eps,
+        )
     assert x_flat.dim() == 2 and hc_fn.dim() == 2
     assert x_flat.stride(1) == 1 and hc_fn.stride(1) == 1
     assert hc_fn.dtype == torch.float32
@@ -2844,6 +2867,8 @@ def mhc_combine(
     x_flat: torch.Tensor, pre: torch.Tensor, hc: int, out_dtype: torch.dtype
 ) -> torch.Tensor:
     """Fused y[m, h] = sum_k pre[m, k] * x_flat[m, k*H + h]."""
+    if _is_cpu and x_flat.is_cpu and hc == 4:
+        return torch.ops.sgl_kernel.hc_combine_cpu(x_flat, pre).to(out_dtype)
     assert x_flat.stride(1) == 1
     m = x_flat.shape[0]
     h = x_flat.shape[1] // hc

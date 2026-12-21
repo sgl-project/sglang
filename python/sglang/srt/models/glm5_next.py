@@ -1264,9 +1264,8 @@ class Glm5NextDecoderLayer(nn.Module):
         # The fused boundary is used only up to a token count, so in batch-invariant
         # mode a token's kernels would follow its batch size.
         if (
-            num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS
-            or is_batch_invariant_mode_enabled()
-        ):
+            not hidden_states.is_cpu and num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS
+        ) or is_batch_invariant_mode_enabled():
             return None
         hc_mult = self.config.hc_mult
         fused = apply_mhc_post_pre_boundary(
