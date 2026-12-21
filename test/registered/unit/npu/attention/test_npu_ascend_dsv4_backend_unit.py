@@ -119,6 +119,138 @@ def _forward_batch(*, positions=None, extend_lens=(2, 2), total_seq_lens=4) -> A
     )
 
 
+class TestDecoderSwaReplay(CustomTestCase):
+    def test_return_routed_experts_requires_full_prefill(self):
+        """A compact tail cannot populate the prompt's per-token route buffer."""
+        from sglang.srt.arg_groups import deepseek_v4_hook as hook
+        from sglang.srt.model_executor.cuda_graph_config import (
+            CudaGraphConfig,
+            PhaseConfig,
+        )
+        from sglang.srt.server_args import ServerArgs
+
+        model = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41"))
+        with (
+            patch.object(hook, "model_config_of", return_value=model),
+            patch.object(hook, "is_npu", return_value=True),
+        ):
+            args = dict(
+                model_path="dummy",
+                cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig()),
+                enable_decoder_swa_bounded_replay=True,
+            )
+            hook.validate_deepseek_v41_features(ServerArgs(**args))
+            with self.assertRaisesRegex(ValueError, "--enable-return-routed-experts"):
+                hook.validate_deepseek_v41_features(
+                    ServerArgs(**args, enable_return_routed_experts=True)
+                )
+
+    def test_tail_shard_bound(self):
+        """TP padding must stay masked whether or not the DP widths change."""
+        from sglang.srt.hardware_backend.npu.dsv4.decoder_replay import build_tail
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+        from sglang.srt.models.deepseek_common import (
+            decoder_swa_bounded_replay as replay,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        # A four-token window leaves five real rows for both batches.
+        for n, rank, expected in ((4, 0, 3), (4, 1, 2), (132, 1, 2)):
+            with (
+                self.subTest(n=n, rank=rank),
+                get_parallel().override(
+                    attn_tp_rank=rank, attn_tp_size=2, attn_dp_rank=0
+                ),
+                patch.object(replay, "set_dp_buffer_len_from_batch"),
+            ):
+                fb = ForwardBatch(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=2,
+                    input_ids=torch.arange(n + 2),
+                    positions=torch.cat(
+                        [torch.arange(n), torch.zeros(2, dtype=torch.long)]
+                    ),
+                    req_pool_indices=torch.tensor([1, 2]),
+                    out_cache_loc=torch.cat(
+                        [torch.arange(128, 128 + n), torch.tensor([384, 0])]
+                    ),
+                    seq_lens=torch.tensor([n, 1]),
+                    seq_lens_cpu=torch.tensor([n, 1]),
+                    seq_lens_sum=n + 1,
+                    extend_seq_lens_cpu=[n, 1],
+                    attn_tp_sequence_sharded=True,
+                    global_num_tokens_padded_cpu=[n + 2, 6],
+                    global_num_tokens_gpu=torch.tensor([n + 2, 6]),
+                    global_late_layer_num_tokens_cpu=[6, 6],
+                    global_num_token_non_padded_cpu=n + 1,
+                    global_num_token_non_padded=torch.tensor(n + 1),
+                    num_token_non_padded=torch.tensor(n // 2 + 1 - rank),
+                )
+                backend = _cp_backend()
+                backend.forward_metadata.swa_page_table = torch.tensor([[1, 2], [3, 0]])
+                backend.tail_forward_metadata = build_tail(
+                    fb, backend.forward_metadata, 4, 128, 2, False
+                )
+                counts = replay.late_layer_dp_counts(fb, 6, in_graph=False)
+                self.assertEqual(counts, None if n == 4 else [6, 6])
+                original = fb.num_token_non_padded
+                saved = backend.enter_late_layer_tail(fb)
+                if counts is not None:
+                    saved_dp = replay.enter_late_layer_dp(fb, counts)
+                self.assertEqual(fb.num_token_non_padded.item(), expected)
+                self.assertEqual(fb.global_num_token_non_padded_cpu, 5)
+                self.assertEqual(
+                    fb.out_cache_loc.tolist(), [*range(124 + n, 128 + n), 384, 0]
+                )
+                if counts is not None:
+                    replay.exit_late_layer_dp(fb, saved_dp)
+                backend.exit_late_layer_tail(saved, fb)
+                self.assertIs(fb.num_token_non_padded, original)
+
+    def test_synthetic_buckets_do_not_record_experts(self):
+        """Warmup and capture bypass the model's per-layer recording scope."""
+        from contextlib import nullcontext
+
+        from sglang.srt.eplb.expert_distribution import _ExpertDistributionRecorderReal
+        from sglang.srt.hardware_backend.npu.dsv4 import tail_graph
+        from sglang.srt.layers import dp_attention
+        from sglang.srt.runtime_context import get_parallel, get_resources
+
+        recorder = object.__new__(_ExpertDistributionRecorderReal)
+        recorder._disable_all = False
+        recorder._recording = True
+        graph = tail_graph.AscendTailGraph()
+        graph.buffers = tail_graph._Buffers(
+            SimpleNamespace(mult=4, hidden=8), "cpu", 128
+        )
+        runner = MagicMock()
+        runner.attn_tp_sequence_sharded.return_value = True
+        observed = []
+
+        def run_layers(*args):
+            observed.append(recorder._hook_enabled())
+
+        with (
+            patch.object(get_resources(), "expert_distribution_recorder", recorder),
+            get_parallel().override(
+                attn_tp_size=2, attn_dp_size=2, tp_group=MagicMock()
+            ),
+            patch.object(torch, "npu", create=True) as npu,
+            patch.object(dp_attention, "set_dp_buffer_len_from_batch"),
+            patch.object(
+                tail_graph, "BreakableCUDAGraphCapture", return_value=nullcontext()
+            ),
+            patch.object(tail_graph, "_run_layers", run_layers),
+        ):
+            npu.mem_get_info.return_value = (2**30, 2**30)
+            for warmup in (True, False):
+                observed.clear()
+                graph._run_bucket(None, 1, runner, 128, None, None, warmup=warmup)
+                self.assertTrue(observed)
+                self.assertFalse(any(observed))
+                self.assertTrue(recorder._hook_enabled())
+
+
 class TestPrepareDsv4CpMetadata(CustomTestCase):
     def _run(self, backend, batch, strategy=_UNSET):
         if strategy is _UNSET:
@@ -672,7 +804,7 @@ class TestStoreCache(CustomTestCase):
         backend.token_to_kv_pool = pool
         backend.store_cache(layer_id=3, swa_k="k", forward_batch=_fb())
         pool.set_swa_buffer.assert_called_once_with(
-            layer_id=3, loc="loc", cache="k", cp_gathered_full=False
+            layer_id=3, loc="loc", cache="k", cp_gathered_full=False, replay_write=None
         )
 
 
@@ -1674,7 +1806,9 @@ class TestComputeCompressLocs(CustomTestCase):
 
     def test_decode_builds_locs_and_page_tables(self):
         backend = self._comp_backend()
-        result = backend._compute_compress_locs(**self._args())
+        # The BF16 path reserves slot zero. Arch35 uses -1 for skipped rows.
+        with patch.object(dsv4, "is_npu_arch35", return_value=False):
+            result = backend._compute_compress_locs(**self._args())
         self.assertEqual(result["c4_loc"].tolist(), [10, 11])
         self.assertEqual(result["c128_loc"].tolist(), [20, 0])
         # c4 page table: two decode slots (0, 16) per request
@@ -3414,7 +3548,10 @@ class TestDs41IndexQ(CustomTestCase):
             freqs_cis=torch.zeros(2),
             rotary_emb=None,
         )
-        rope = SimpleNamespace(get_cos_sin=MagicMock(return_value=(None, None)))
+        cos = torch.ones(2, 1, 1, 2, dtype=torch.bfloat16)
+        rope = SimpleNamespace(
+            get_cos_sin=MagicMock(return_value=(cos, torch.zeros_like(cos)))
+        )
         with (
             patch.object(dsv4.Dsv4NpuRoPE, "for_freqs", return_value=rope),
             patch.object(dsv4.Dsv4NpuRoPE, "apply_rotary_mul_inplace"),
@@ -3429,7 +3566,7 @@ class TestDs41IndexQ(CustomTestCase):
             ),
         ):
             q_packed, descale_q, w = backend._dsv41_index_q(
-                layer, torch.zeros(2, 4), torch.zeros(2, 4), torch.zeros(2)
+                layer, torch.zeros(2, 4), torch.zeros(2, 4), torch.arange(2), _fb()
             )
         self.assertEqual(q_packed.shape, (2, 2, 4))
         self.assertEqual(descale_q.shape, (2, 2, 2, 2))

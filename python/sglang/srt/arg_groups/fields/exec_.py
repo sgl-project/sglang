@@ -221,7 +221,8 @@ class ExecFeatures(msgspec.Struct):
         Optional[bool],
         Arg(
             help="Enable DeepSeek-V4.1 decoder SWA bounded replay. Defaults on "
-            "for supported configurations. Not numerically equivalent to full "
+            "for supported configurations. On Ascend A2, opt in on the eager "
+            "prefill server with CANN 9.2. Not numerically equivalent to full "
             "prefill; requests for prompt logprobs compute every prompt row. Use "
             "--no-enable-decoder-swa-bounded-replay to retain full prefill, e.g. "
             "for RL rollouts whose logprobs must match the trainer.",

@@ -15,6 +15,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.hardware_backend.npu.dsv4.decoder_replay import ReplaySwaWrite
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
 )
@@ -653,6 +654,7 @@ class LayerSplitDSV4NPUTokenToKVPool(NPULayerSplitMixin, DSV4NPUTokenToKVPool):
         loc: torch.Tensor,
         cache: torch.Tensor,
         cp_gathered_full: bool = False,
+        replay_write: ReplaySwaWrite | None = None,
     ) -> None:
         st = self._split_state(KIND_SWA)
         prefix_broadcast_pending = (
@@ -664,14 +666,14 @@ class LayerSplitDSV4NPUTokenToKVPool(NPULayerSplitMixin, DSV4NPUTokenToKVPool):
         self._invalidate_kind_cache(KIND_SWA, layer_id)
         if cp_gathered_full or prefix_broadcast_pending or had_remote_copy:
             if self._is_layer_owned(layer_id):
-                super().set_swa_buffer(layer_id, loc, cache)
+                super().set_swa_buffer(layer_id, loc, cache, replay_write=replay_write)
             else:
                 self._seed_swa_scratch(loc, cache)
             st.remote_layer_id = layer_id
             return
         if not self._is_layer_owned(layer_id):
             return
-        super().set_swa_buffer(layer_id, loc, cache)
+        super().set_swa_buffer(layer_id, loc, cache, replay_write=replay_write)
 
     def _seed_swa_scratch(self, loc: torch.Tensor, cache: torch.Tensor) -> None:
         """Scatter the CP-gathered rows into the SWA scratch (patch-write)."""

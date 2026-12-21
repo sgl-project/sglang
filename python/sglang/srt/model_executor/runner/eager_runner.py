@@ -141,6 +141,12 @@ class EagerRunner(BaseRunner):
         # Eager has no capture step, so warm up here (run-once via mr._kernel_warmed_up).
         if run_warmup:
             self.warmup()
+            if is_npu() and not mr.is_draft_worker:
+                model = getattr(mr.model, "model", None)
+                tail_graph = getattr(model, "npu_tail_graph", None)
+                if tail_graph is not None:
+                    with self.model_context():
+                        tail_graph.capture(model, mr)
 
     def _autotune_buffers(self) -> Tuple[Any, int]:
         """Decode-shaped dummy buffers (bs * num_tokens_per_req) for the warmup

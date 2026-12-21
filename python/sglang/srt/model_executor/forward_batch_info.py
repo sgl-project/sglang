@@ -2234,7 +2234,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.forward_mode.is_idle()
                     or self.forward_mode.is_extend_without_speculative()
                 )
-                late_layout = torch.empty(2 * sync_group_size, dtype=torch.int64)
+                # Attention TP ranks share one request batch and report the same
+                # tail length. The collective still receives every rank's vote.
+                late_layout = torch.empty(
+                    2 * sync_group_size * attn_tp_size, dtype=torch.int64
+                )
                 all_gather_single(
                     late_layout,
                     torch.tensor(
@@ -2242,7 +2246,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     ),
                     group=get_parallel().tp_group.cpu_group,
                 )
-                late_rows, tail_graph_votes = late_layout.view(-1, 2).T.tolist()
+                late_rows, tail_graph_votes = late_layout.view(sync_group_size, -1, 2)[
+                    :, 0
+                ].T.tolist()
                 self.global_late_layer_num_tokens_cpu = late_rows
                 self.global_late_layer_tail_graph_compatible = all(tail_graph_votes)
 

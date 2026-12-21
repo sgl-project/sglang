@@ -8,7 +8,7 @@ mscale: cos/sin stored in freqs_cis must already be pre-multiplied by the YARN
 mscale at precompute time (see precompute_freqs_cis). We just read what's stored.
 """
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 
@@ -209,31 +209,57 @@ def draft_query_rope(q, positions, freqs_cis, rope_dim, norm_weight, eps, q_out)
     return q if q_out is None else q_out.copy_(q)
 
 
-# Per-forward memo of position-gathered (cos, sin), stashed on the ForwardBatch
-# under this attribute by prime_rope_cos_sin (the single writer).
-_ROPE_MEMO_ATTR = "_dsv4_npu_rope_memo"
+class _PositionRoPE(NamedTuple):
+    table: Dsv4NpuRoPE
+    positions: torch.Tensor
+    cos: torch.Tensor
+    sin: torch.Tensor
+    inverse_sin: torch.Tensor
+
+    @classmethod
+    def gather(cls, table, positions):
+        cos, sin = table.get_cos_sin(
+            positions, torch.bfloat16, view_4d=True, allow_build=False
+        )
+        return cls(table, positions, cos, sin, -sin)
 
 
 def prime_rope_cos_sin(attn_modules, forward_batch, positions) -> None:
     memo: dict = {}
     for attn in attn_modules:
         freqs_cis = attn.freqs_cis
-        fwd_key = (id(freqs_cis), torch.bfloat16, False)
-        if fwd_key in memo:
+        key = id(freqs_cis)
+        if key in memo:
             continue
-        cos, sin = Dsv4NpuRoPE.for_freqs(
-            freqs_cis, getattr(attn, "rotary_emb", None)
-        ).get_cos_sin(
-            positions,
-            torch.bfloat16,
-            view_4d=True,
-            inverse=False,
-            allow_build=False,
-            cache_dtype=torch.bfloat16,
-        )
-        memo[fwd_key] = (positions, cos, sin)
-        memo[(id(freqs_cis), torch.bfloat16, True)] = (positions, cos, -sin)
-    setattr(forward_batch, _ROPE_MEMO_ATTR, memo)
+        table = Dsv4NpuRoPE.for_freqs(freqs_cis, getattr(attn, "rotary_emb", None))
+        memo[key] = _PositionRoPE.gather(table, positions)
+    forward_batch._dsv4_npu_rope_memo = memo
+
+
+def prime_tail_rope_cos_sin(forward_batch, tail):
+    """Switch to the compact positions before any decoder side stream starts."""
+    full = getattr(forward_batch, "_dsv4_npu_rope_memo", None)
+    if not full:
+        return full
+    memo = {}
+    for key, entry in full.items():
+        if (
+            tail.contiguous_start is not None
+            and not tail.pad_rows
+            and entry.positions is forward_batch.positions
+        ):
+            memo[key] = _PositionRoPE(
+                entry.table,
+                tail.positions,
+                tail.real_rows(entry.cos),
+                tail.real_rows(entry.sin),
+                tail.real_rows(entry.inverse_sin),
+            )
+        else:
+            # Padding uses position zero, whose cosine need not be zero.
+            memo[key] = _PositionRoPE.gather(entry.table, tail.positions)
+    forward_batch._dsv4_npu_rope_memo = memo
+    return full
 
 
 def rope_cos_sin(
@@ -245,10 +271,11 @@ def rope_cos_sin(
     *,
     inverse: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    memo = getattr(forward_batch, _ROPE_MEMO_ATTR, None)
-    entry = memo.get((id(freqs_cis), dtype, inverse)) if memo is not None else None
-    if entry is not None and entry[0] is positions:
-        return entry[1], entry[2]
+    memo = getattr(forward_batch, "_dsv4_npu_rope_memo", None)
+    if memo is not None and dtype == torch.bfloat16:
+        entry = memo.get(id(freqs_cis))
+        if entry is not None and entry.positions is positions:
+            return entry.cos, entry.inverse_sin if inverse else entry.sin
     # bf16 tables are ensured at layer init; gathering in the activation dtype
     # skips the fp32-gather + cast pair. Bit-identical values: rounding the
     # table once equals rounding each gathered element.

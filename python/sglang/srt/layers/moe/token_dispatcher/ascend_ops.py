@@ -6,6 +6,7 @@ AllGather, AllToAllV and MC2 communication paths and selects the fused MegaMoE p
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Optional
 
@@ -64,6 +65,53 @@ _QUANT_MODES = {
     "routing": ROUTING_QUANT_MODES,
     "mc2": _MC2_QUANT_MODE,
 }
+
+
+_reported_packed_gather = False
+
+
+def _gather_packed_bf16(hidden, weights, ids, sizes, group):
+    """One int32 wire image per row. Preserve all three dtypes bit for bit."""
+    global _reported_packed_gather
+    width = hidden.shape[1] // 2
+    k = weights.shape[1]
+    rows = max(sizes)
+    payload = torch.cat(
+        (
+            hidden.contiguous().view(torch.int32),
+            weights.float().contiguous().view(torch.int32),
+            ids.int(),
+        ),
+        dim=1,
+    )
+    if payload.shape[0] < rows:
+        payload = torch.nn.functional.pad(payload, (0, 0, 0, rows - payload.shape[0]))
+    gathered = payload.new_empty((len(sizes) * rows, payload.shape[1]))
+    dist.all_gather_into_tensor(gathered, payload, group=group)
+    if not _reported_packed_gather:
+        logging.getLogger(__name__).info(
+            "DSV41 NPU packed MoE AllGather active, rows=%s", sizes
+        )
+        _reported_packed_gather = True
+    if min(sizes) != rows:
+        # Idle ranks contribute no expert rows. A single active TP shard pair
+        # is contiguous, so no per-tensor, per-rank repacking is needed.
+        spans = []
+        for rank, count in enumerate(sizes):
+            if count:
+                start = rank * rows
+                if spans and spans[-1][1] == start:
+                    start = spans.pop()[0]
+                spans.append((start, rank * rows + count))
+        parts = [gathered[start:end] for start, end in spans]
+        gathered = parts[0] if len(parts) == 1 else torch.cat(parts)
+    x, w, i = gathered.split((width, k, k), dim=1)
+    return (
+        x.contiguous().view(torch.bfloat16),
+        w.contiguous().view(torch.float32),
+        i.contiguous(),
+    )
+
 
 # MC2 expects an ATen ScalarType integer for ``y_dtype``.
 _TORCH_DTYPE_TO_ATEN = {
@@ -645,11 +693,28 @@ class AscendOpsDispatcher(BaseDispatcher):
             row_sizes=row_sizes,
             input_dtype=input_dtype,
         )
+        if (
+            max_rows <= 1024  # Up to eight 128-token V4.1 SWA windows.
+            and scales is None
+            and input_dtype == torch.bfloat16
+            and hidden_states.shape[-1] % 2 == 0
+            and envs.SGLANG_OPT_NPU_DSV41_PACK_MOE.get()
+            and get_forward().ascend_pack_tail_moe
+        ):
+            x, weights, ids = _gather_packed_bf16(
+                hidden_states, topk_weights, topk_ids, row_sizes, group
+            )
+        else:
+            x = gather_rows(hidden_states)
+            if scales is not None:
+                scales = gather_rows(scales)
+            weights = gather_rows(topk_weights.float())
+            ids = gather_rows(topk_ids.to(torch.int32))
         return AscendOpsDispatchOutput(
-            hidden_states=gather_rows(hidden_states),
-            hidden_states_scale=gather_rows(scales) if scales is not None else None,
-            topk_weights=gather_rows(topk_weights.float()),
-            topk_ids=gather_rows(topk_ids.to(torch.int32)),
+            hidden_states=x,
+            hidden_states_scale=scales,
+            topk_weights=weights,
+            topk_ids=ids,
             expert_tokens=None,
             group_list_type=1,
             exec_mode="allgather",

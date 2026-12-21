@@ -987,6 +987,24 @@ def _engram_image_token_id(config) -> Optional[int]:
     return None
 
 
+@contextmanager
+def _npu_tail_graph_hicache():
+    counter = get_token_to_kv_pool().layer_transfer_counter
+    if counter is None or counter.consumer_index < 0:
+        yield
+        return
+
+    # HiCache records events outside capture. Replay skips the Python KV
+    # accessors, so wait for this batch's last layer before either path.
+    slot = counter.consumer_index
+    counter.wait_until(counter.num_layers - 1)
+    counter.set_consumer(-1)
+    try:
+        yield
+    finally:
+        counter.set_consumer(slot)
+
+
 def deepseek_v4_enter_late_layer_tail() -> None:
     # Decoder SWA bounded replay under the prefill CUDA graph: swap the attention
     # backend onto the tail metadata of the *live* batch.
@@ -2582,7 +2600,13 @@ class MQALayer(MqaAttentionBase):
                 swa_k=kv_for_cache,
                 forward_batch=forward_batch,
             )
-            kv = None
+            # The replay reader can use this layer's post-RoPE rows directly.
+            # The store above still populates the original pages for decode.
+            window = getattr(attn_backend.forward_metadata, "replay_window", None)
+            if (window is None or window.slots is None) and not hasattr(
+                forward_batch, "_npu_tail_capture"
+            ):
+                kv = None
             if q_out is not None:
                 q_out.copy_(q)
         else:
@@ -2992,13 +3016,9 @@ class MQALayer(MqaAttentionBase):
             )
             return self._project_wo_b(o, defer_all_reduce)
 
-        # save_kv_cache = kv is not None selects who writes the ring. When kv is
-        # None the store was already fused into _forward_prepare* (decode) or
-        # done inline, so the backend skips its own store_cache; pass `q` as a
-        # sentinel for the `k is v` assert (attention won't read it once
-        # save_kv_cache=False). When kv is not None (target-verify, or DSA-CP),
-        # _forward_prepare* deliberately left the store off and the backend does
-        # its normal causally-indexed store from attn_k = kv.
+        # Unified mode delegates the ring write when KV is present. NPU replay
+        # already wrote the cache and passes KV for the attention read only.
+        # With no KV, Q is a sentinel for the backend's k is v check.
         attn_k = kv if kv is not None else q
 
         # HIP: the attention kernel may apply the inverse RoPE itself; the else-branch below keeps it
@@ -4038,6 +4058,7 @@ class DeepseekV4Model(nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level defaults for instances built without running __init__.
     decoder_replay_tail: Optional[DecoderReplayTail] = None
+    npu_tail_graph = None
     lora_bounded_replay = False
     engram_kv_stream = None
 
@@ -4213,6 +4234,34 @@ class DeepseekV4Model(nn.Module):
         )
         if not self.lora_bounded_replay:
             self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+        if (
+            _is_npu
+            and self.late_layer_start is not None
+            and self.hc_pre_from_prev_sublayer
+            and envs.SGLANG_OPT_NPU_DSV41_TAIL_GRAPH.get()
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.tail_graph import AscendTailGraph
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+            from sglang.srt.layers.moe import get_moe_ascend_ops_config
+
+            if (
+                not is_npu_arch35()
+                and self.moe_a2a_backend.is_ascend_ops()
+                and get_moe_ascend_ops_config().prefill == "allgather"
+                and self.pp_group.world_size == 1
+                and get_parallel().attn_dp_size > 1
+                and get_parallel().attn_cp_size == 1
+                and not self.late_layer_vl_routing
+                and all(
+                    self.layers[i].engram is None
+                    for i in range(self.late_layer_start, self.end_layer)
+                )
+            ):
+                self.npu_tail_graph = AscendTailGraph()
+            else:
+                logger.warning(
+                    "DSV41 NPU tail graph unsupported for this configuration, using eager"
+                )
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4395,7 +4444,7 @@ class DeepseekV4Model(nn.Module):
             late_dp_counts = late_layer_dp_counts(
                 forward_batch,
                 (
-                    tail.token_indices.shape[0]
+                    tail.token_indices.shape[0] + (tail.pad_rows if _is_npu else 0)
                     if tail is not None
                     else hidden_states.shape[0]
                 ),
@@ -4423,6 +4472,28 @@ class DeepseekV4Model(nn.Module):
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
         for i in range(self.start_layer, self.end_layer):
+            if (
+                self.npu_tail_graph is not None
+                and i == self.late_layer_start + 1
+                and forward_batch.global_late_layer_num_tokens_cpu is not None
+            ):
+                # The KV and index source always runs eagerly, publishing this
+                # step's candidate blocks and first TopK before graph replay.
+                with _npu_tail_graph_hicache():
+                    output = self.npu_tail_graph.run(
+                        get_attn_backend(),
+                        forward_batch,
+                        state,
+                        positions,
+                        input_ids,
+                        tail,
+                    )
+                if output is not None:
+                    residual, pre, aux = output
+                    if capture_dspark:
+                        dspark_aux_hidden_states.extend(aux)
+                    state = mhc.HcState(residual, pre)
+                    break
             if _is_cuda:
                 layer = self.layers[i]
                 if (

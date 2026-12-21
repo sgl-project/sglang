@@ -109,10 +109,9 @@ def enter_late_layer_dp(forward_batch: ForwardBatch, counts: List[int]) -> tuple
     fb.global_num_tokens_for_logprob_cpu = counts
     fb.global_num_tokens_for_logprob_gpu = fb.global_num_tokens_gpu
     fb.global_dp_buffer_len = sum(counts)
-    # Tail rows are real rows only, so the late layers gather variable lengths.
+    # Each DP rank contributes its own tail width, including any TP padding.
     fb.dp_padding_mode = DpPaddingMode.SUM_LEN
     fb.dp_local_start_pos = fb.dp_local_num_tokens = None
-    # With attention TP=1 the invariant scalar also describes local MoE rows.
     # Preserve an idle peer's zero bound even when it carries fabricated rows.
     local_rows = counts[get_parallel().attn_dp_rank if len(counts) > 1 else 0]
     fb.global_num_token_non_padded_cpu = min(
@@ -123,7 +122,9 @@ def enter_late_layer_dp(forward_batch: ForwardBatch, counts: List[int]) -> tuple
         fb.global_num_token_non_padded = torch.clamp(
             fb.global_num_token_non_padded, max=local_rows
         )
-        fb.num_token_non_padded = fb.global_num_token_non_padded
+        # A sharded tail already has its per-rank bound from enter_late_layer_tail.
+        if get_parallel().attn_tp_size == 1 or not fb.attn_tp_sequence_sharded:
+            fb.num_token_non_padded = fb.global_num_token_non_padded
     set_dp_buffer_len_from_batch(fb)
     return saved
 
