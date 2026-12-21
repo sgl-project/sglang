@@ -439,6 +439,8 @@ class WeightUpdater:
             attn = getattr(module, "attn", None)
             if isinstance(attn, RadixLinearAttention):
                 conv1d = getattr(module, "conv1d", None)
+                if conv1d is None:
+                    conv1d = getattr(module, "qkv_conv1d", None)
                 if conv1d is not None:
                     attn.refresh_conv_weights(conv1d.weight)
 
@@ -582,9 +584,11 @@ class WeightUpdater:
             error = _unpaired_weight_halves_error(model)
             if error is not None:
                 logger.error(error)
-            elif loaded:
+            if loaded:
+                # Other weights can have been written even if a fused pair is incomplete.
                 self._refresh_npu_conv_weights(model)
-                model._weights_invalid_error = None
+                if error is None:
+                    model._weights_invalid_error = None
             return True, "IPC weight update completed successfully"
         except ImportError as e:
             return False, f"IPC weight update failed: ImportError {e}"

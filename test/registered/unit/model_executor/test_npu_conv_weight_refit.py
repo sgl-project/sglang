@@ -80,6 +80,23 @@ class TestNpuConvWeightRefit(unittest.TestCase):
             self.updater.end_weight_update(run_post_load=False)
         self._check_new_weights()
 
+    def test_kda_refreshes_qkv_conv_with_bf16_cache(self):
+        self.model.qkv_conv1d = self.model.conv1d
+        del self.model.conv1d
+        # Ascend KDA casts the FP32 convolution weights to the kernel input dtype.
+        with torch.inference_mode():
+            captured = self.captured.to(torch.bfloat16)
+        self.model.attn._conv_weights_t = captured
+        self.model.qkv_conv1d.weight.data = self.replacement
+
+        self.updater._refresh_npu_conv_weights(self.model)
+
+        self.assertIs(self.model.attn._conv_weights_t, captured)
+        torch.testing.assert_close(captured, self.replacement[:, 0, :].T.bfloat16())
+        self.assertEqual(
+            self.model.attn.conv_weights.data_ptr(), self.replacement.data_ptr()
+        )
+
     def test_disk_rollback_refreshes_sharded_conv_cache(self):
         # The server started from sharded checkpoint A, then hot-refitted to B.
         original = self.model.conv1d.weight.data.clone()
@@ -150,7 +167,7 @@ class TestNpuConvWeightRefit(unittest.TestCase):
         )
         self.assertIsNone(self.model._weights_invalid_error)
 
-    def test_ipc_refreshes_before_reporting_success(self):
+    def _update_from_ipc(self):
         module = "sglang.srt.checkpoint_engine.checkpoint_engine_worker"
         worker = Mock()
         worker.update_weights_from_ipc.side_effect = self._replace_storage
@@ -172,10 +189,26 @@ class TestNpuConvWeightRefit(unittest.TestCase):
                 return_value=None,
             ),
         ):
-            success, message = self.updater.update_weights_from_ipc(
-                SimpleNamespace(zmq_handles={})
-            )
+            return self.updater.update_weights_from_ipc(SimpleNamespace(zmq_handles={}))
+
+    def test_ipc_refreshes_before_reporting_success(self):
+        self.model._weights_invalid_error = "previous update failed"
+        success, message = self._update_from_ipc()
         self.assertTrue(success, message)
+        self.assertIsNone(self.model._weights_invalid_error)
+        self._check_new_weights()
+
+    def test_ipc_refreshes_when_a_fused_pair_is_incomplete(self):
+        self.model.discard_pending_weight_halves = Mock(
+            side_effect=[[], ["example.fused_weight"]]
+        )
+        self.model._weights_invalid_error = "previous update failed"
+        with self.assertLogs(weight_updater.logger, level="ERROR") as logs:
+            success, message = self._update_from_ipc()
+
+        self.assertTrue(success, message)
+        self.assertIn("example.fused_weight", logs.output[0])
+        self.assertEqual(self.model._weights_invalid_error, "previous update failed")
         self._check_new_weights()
 
 
