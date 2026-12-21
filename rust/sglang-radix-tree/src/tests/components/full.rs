@@ -3901,7 +3901,8 @@ fn host_drive_repeated_tail_trims_bound_retained_storage_and_drain_exact_slots()
     tc.take_events();
 
     let leaf_idx = tc.arena.resolve(leaf_handle).unwrap();
-    let mut compactions = 0usize;
+    let initial_host_ptr = tc.arena.node(leaf_idx).host_value(FULL).data_ptr();
+    let mut compaction_pages = Vec::new();
     for remaining_pages in (1..total_pages).rev() {
         let keep_len = remaining_pages * page_size;
         let step = tc.drive_host_eviction(FULL, page_size);
@@ -3919,8 +3920,11 @@ fn host_drive_repeated_tail_trims_bound_retained_storage_and_drain_exact_slots()
             node.key.capacity(),
             keep_len
         );
+        if remaining_pages >= total_pages / 2 {
+            assert_eq!(node.host_value(FULL).data_ptr(), initial_host_ptr);
+        }
         if node.host_value_backing_len == 0 {
-            compactions += 1;
+            compaction_pages.push(remaining_pages);
         } else {
             assert!(
                 node.host_value_backing_len <= keep_len * 2,
@@ -3936,11 +3940,8 @@ fn host_drive_repeated_tail_trims_bound_retained_storage_and_drain_exact_slots()
         assert_eq!(event_hashes.len(), remaining_pages);
         assert!(event_hashes.capacity() <= remaining_pages * 2);
     }
-    // 64 -> 1 pages crosses ~6 halving boundaries, proving geometric compaction fired.
-    assert!(
-        compactions >= 5,
-        "expected geometric compactions, got {compactions}"
-    );
+    // 64 -> 1 pages compacts strictly on geometric halving boundaries (not every trim).
+    assert_eq!(compaction_pages, vec![31, 15, 7, 3, 1]);
 
     // Final page evicts whole.
     let final_step = tc.drive_host_eviction(FULL, page_size);
