@@ -100,7 +100,7 @@ class TestShardedDcpPrimsTs(CustomTestCase):
                 self.assertFalse(o[0].any().item())
             outs.append(o.float())
             lses.append(lse)
-        # (rows, heads, width, packed) plan keys: rows past the exact limit pack
+        # Rows past the exact limit use packed plans.
         packed = rows > _EXACT_PLAN_MAX_ROWS
         self.assertEqual({key[3] for key in runner._plans}, {packed})
         lse = torch.stack(lses)  # natural log
@@ -212,7 +212,7 @@ class TestPrimsTsPrepare(CustomTestCase):
 
             def plan(self, *args, **kwargs):
                 planned.append((args, tuple(sorted(kwargs.items()))))
-                self.workspace_size_bytes = 1024 if args[1] == 5 else 128
+                self.workspace_size_bytes = {5: 480, 9: 960}.get(args[1], 128)
 
             def run(self, *args, **kwargs):
                 pass
@@ -237,9 +237,14 @@ class TestPrimsTsPrepare(CustomTestCase):
                     kv_scale=1.0,
                 )
         self.assertEqual(set(planned), prepared)
-        exact = [w.workspace for key, w in runner._plans.items() if not key[3]]
-        self.assertEqual(exact[0].numel(), 1024)
-        self.assertTrue(all(buf is exact[0] for buf in exact))
+        exact = {key[0]: w.workspace for key, w in runner._plans.items() if not key[3]}
+        # Grow from the first plan's size and cap at the non-monotonic peak.
+        self.assertEqual(exact[1].numel(), 128)
+        self.assertIs(exact[4], exact[1])
+        self.assertEqual(exact[5].numel(), 512)
+        self.assertIs(exact[6], exact[5])
+        self.assertEqual(exact[9].numel(), 960)
+        self.assertIs(exact[10], exact[9])
         self.assertTrue(
             all(w.workspace is None for key, w in runner._plans.items() if key[3])
         )
@@ -252,7 +257,8 @@ class TestPrimsTsPrepare(CustomTestCase):
             ),
         ):
             other, _ = runner._wrapper(rows=1, heads=heads, width=TOPK)
-            self.assertIsNot(other.workspace, exact[0])
+            self.assertEqual(other.workspace.numel(), 128)
+            self.assertIsNot(other.workspace, exact[1])
 
 
 if __name__ == "__main__":
