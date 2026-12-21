@@ -7,6 +7,10 @@ from sglang.kernels.ops.kv_canary.consts import (
     canary_chain_extend_hash,
     to_signed_int64,
 )
+from sglang.kernels.ops.kv_canary.label_rows import (
+    label_rows_on_host,
+    store_label_rows_from_host,
+)
 from sglang.kernels.ops.kv_canary.verify import (
     VerifyOrWriteContext,
 )
@@ -67,18 +71,7 @@ def launch_canary_write_kernel_torch_reference(
     if total_entries <= 0:
         return
 
-    buf_i64 = (
-        canary_buf.detach()
-        .to(device=work_device)
-        .contiguous()
-        .view(torch.int64)
-        .clone()
-    )
-    slot_stride_i64 = int(buf_i64.shape[1])
-    if slot_stride_i64 < 4:
-        raise ValueError(
-            f"kv-canary: canary_buf slot stride must hold at least 4 int64 fields, got {slot_stride_i64}"
-        )
+    buf_i64 = label_rows_on_host(canary_buf)
 
     if enable_write_input_assert:
         if expected_input_tokens is None or expected_input_positions is None:
@@ -205,9 +198,7 @@ def launch_canary_write_kernel_torch_reference(
 
             total_slots_written += 1
 
-    canary_buf.view(torch.int64).copy_(
-        buf_i64.to(canary_buf.device).view(canary_buf.shape[0], slot_stride_i64)
-    )
+    store_label_rows_from_host(canary_buf, buf_i64)
 
     slot_run_counter.add_(total_slots_written)
 

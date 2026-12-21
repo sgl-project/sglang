@@ -9,6 +9,7 @@ from sglang.kernels.ops.kv_canary.consts import (
     sampling_digest_from_values,
     to_signed_int64,
 )
+from sglang.kernels.ops.kv_canary.label_rows import label_rows_on_host
 from sglang.kernels.ops.kv_canary.verify_ref import compute_slot_hash
 
 
@@ -24,7 +25,7 @@ def launch_canary_info_kernel_torch_reference(
     min_ps: torch.Tensor,
     out: torch.Tensor,
 ) -> None:
-    buf_i64 = canary_buf.detach().cpu().contiguous().view(torch.int64)
+    buf_i64 = label_rows_on_host(canary_buf)
     slot_rows = out_cache_loc.detach().cpu().tolist()
     token_rows = next_token_ids.detach().cpu().tolist()
     lengths = None if accept_lens is None else accept_lens.detach().cpu().tolist()
