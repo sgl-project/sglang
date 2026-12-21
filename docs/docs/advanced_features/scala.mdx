@@ -26,8 +26,8 @@ python3 -m sglang.launch_server --model-path "$MODEL_PATH" \
 ```
 
 With this configuration, SCALA captures full decode CUDA graphs for batch
-sizes 1 through 4 without padding. Set `--max-running-requests` to your
-concurrency limit so SCALA can capture every required size. Let SCALA size
+sizes 1 through 4 without padding. If you omit `--max-running-requests`,
+SCALA limits concurrency to the largest configured decode graph. Let SCALA size
 the breakable prefill graphs to cover the entire chunk. If you disable
 chunking, capture must cover `--max-prefill-tokens` instead.
 

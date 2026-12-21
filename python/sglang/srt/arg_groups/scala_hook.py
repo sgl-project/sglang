@@ -251,6 +251,14 @@ def _validate_initial_runtime(cfg) -> None:
         )
 
 
+def _generated_prefill_buckets(max_bs: int) -> list[int]:
+    # The native grid may end below the largest batch SCALA has to replay.
+    buckets = generate_prefill_cuda_graph_batch_sizes(max_bs)
+    if max_bs > 0 and (not buckets or buckets[-1] != max_bs):
+        buckets.append(max_bs)
+    return buckets
+
+
 def _configure_cuda_graph(server_args, cfg, model: _ScalaModel) -> None:
     """Declare the graph defaults required by SCALA's transfer lifecycle."""
     locked = server_args._cuda_graph_config_locked
@@ -283,17 +291,19 @@ def _configure_cuda_graph(server_args, cfg, model: _ScalaModel) -> None:
     if chunked_prefill_size is None:
         chunked_prefill_size = 4096
         declared["chunked_prefill_size"] = chunked_prefill_size
-    if not eager_dcp_prefill and (Phase.PREFILL, "max_bs") not in locked:
-        prefill_max_bs = max(
-            graph.prefill.max_bs or 0,
-            _prefill_capture_tokens(cfg, chunked_prefill_size),
-        )
-        graph = with_phase(graph, Phase.PREFILL, max_bs=prefill_max_bs)
-        if (Phase.PREFILL, "bs") not in locked:
+    if not eager_dcp_prefill:
+        if (Phase.PREFILL, "max_bs") not in locked:
+            prefill_max_bs = max(
+                graph.prefill.max_bs or 0,
+                _prefill_capture_tokens(cfg, chunked_prefill_size),
+            )
+            graph = with_phase(graph, Phase.PREFILL, max_bs=prefill_max_bs)
+        # A locked maximum still needs buckets before generic memory sizing.
+        if (Phase.PREFILL, "bs") not in locked and graph.prefill.max_bs is not None:
             graph = with_phase(
                 graph,
                 Phase.PREFILL,
-                bs=generate_prefill_cuda_graph_batch_sizes(prefill_max_bs),
+                bs=_generated_prefill_buckets(graph.prefill.max_bs),
             )
     if (
         cfg.disaggregation_mode == "decode"
@@ -331,7 +341,7 @@ def apply_scala_prefill_buckets(server_args) -> None:
         return
     buckets = prefill.bs
     if buckets is None and prefill.max_bs is not None:
-        buckets = generate_prefill_cuda_graph_batch_sizes(prefill.max_bs)
+        buckets = _generated_prefill_buckets(prefill.max_bs)
     if buckets is not None and 2 not in buckets:
         buckets = sorted(set(buckets) | {2})
     if buckets is not prefill.bs:
@@ -494,9 +504,9 @@ def _validate_final_cuda_graph(cfg, model: _ScalaModel) -> None:
             "SCALA requires every decode CUDA graph batch size through "
             f"{max(decode_batch_sizes)}"
         )
-    required_max_bs = (
-        cfg.max_running_requests or cfg.cuda_graph_config.decode.max_bs or 1
-    )
+    required_max_bs = cfg.max_running_requests
+    if required_max_bs is None:
+        raise ValueError("SCALA requires a resolved --max-running-requests limit")
     if max(decode_batch_sizes) < required_max_bs:
         raise ValueError(
             "SCALA decode CUDA graph coverage ends at "

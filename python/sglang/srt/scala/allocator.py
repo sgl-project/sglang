@@ -24,6 +24,7 @@ from typing import Optional, Tuple
 import torch
 
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+from sglang.srt.utils.device import async_h2d
 
 
 class ScalaPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
@@ -184,9 +185,7 @@ class ScalaPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
 
     def _release_scala_pages(self, host_page_ids: Iterable[int]) -> None:
         pages = sorted(host_page_ids)
-        self._release_page_ids(
-            torch.tensor(pages, dtype=torch.int64, device=self.device)
-        )
+        self._release_page_ids(async_h2d(pages, dtype=torch.int64, device=self.device))
         if self.need_sort:
             self._scala_release_pages_cpu.extend(pages)
         else:

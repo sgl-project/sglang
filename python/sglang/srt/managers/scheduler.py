@@ -825,6 +825,7 @@ class Scheduler(
 
         # Init chunked prefill
         self.init_chunked_prefill()
+        self.maybe_init_scala_prefill_graph()
         self.maybe_init_dynamic_chunk_sizer()
 
         # Init diffusion LLM
@@ -1723,6 +1724,8 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+
+    def maybe_init_scala_prefill_graph(self) -> None:
         self.scala_prefill_graph = None
         if (
             get_memory().enable_scala

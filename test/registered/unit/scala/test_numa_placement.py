@@ -3,10 +3,15 @@
 
 """SCALA canonical rows bind the memory policy to the GPU's NUMA node while allocating."""
 
+import ctypes
 import unittest
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from sglang.srt.scala import numa
+from sglang.srt.scala.canonical import CanonicalHostStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,6 +28,45 @@ def _fake_libnuma():
 
 
 class TestMembindToGpuNode(CustomTestCase):
+    def test_canonical_allocation_owns_exact_bytes_until_last_layer_view(self):
+        """A non-power-of-two mirror must stay pinned while a transfer owns a view."""
+        backing = torch.full((3, 5, 7), -1, dtype=torch.bfloat16)
+        events = []
+
+        @contextmanager
+        def bind():
+            events.append("bind")
+            yield 1
+            events.append("restore")
+
+        def allocate(size):
+            self.assertEqual(size, backing.nbytes)
+            events.append("allocate")
+            return ctypes.c_void_p(backing.data_ptr())
+
+        with (
+            patch("sglang.srt.scala.canonical.membind_to_gpu_node", bind),
+            patch(
+                "sglang.srt.distributed.device_communicators.cuda_wrapper.CudaRTLibrary"
+            ) as runtime,
+        ):
+            runtime.return_value.cudaHostAlloc.side_effect = allocate
+            runtime.return_value.cudaFreeHost.side_effect = lambda ptr: events.append(
+                ptr.value
+            )
+            storage = CanonicalHostStorage.like(backing[0], layer_count=3)
+        self.assertEqual(storage.nbytes, backing.nbytes)
+        self.assertEqual(storage.buffer.shape, backing.shape)
+        self.assertEqual(storage.buffer.dtype, backing.dtype)
+        self.assertTrue(storage.buffer.is_contiguous())
+        self.assertEqual(backing.count_nonzero().item(), 0)
+        layer = storage.layers[-1]
+        del storage
+        self.assertEqual(events, ["bind", "allocate", "restore"])
+        self.assertEqual(layer.data_ptr(), backing[-1].data_ptr())
+        del layer
+        self.assertEqual(events, ["bind", "allocate", "restore", backing.data_ptr()])
+
     def test_binds_gpu_node_and_restores(self):
         lib = _fake_libnuma()
         with (

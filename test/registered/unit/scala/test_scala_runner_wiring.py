@@ -273,7 +273,7 @@ class TestRunnerRuntimeConstruction(CustomTestCase):
             _init_post_memory_pool_components=lambda: events.append("post_pool"),
         )
         # What the engine is built from, as the runner holds it at that moment.
-        runner._init_scala_runtime = lambda: events.append(
+        runner.maybe_init_scala_runtime = lambda: events.append(
             (
                 "scala_runtime",
                 runner.token_to_kv_pool,

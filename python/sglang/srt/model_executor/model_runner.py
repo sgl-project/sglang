@@ -426,7 +426,7 @@ class ModelRunner:
     # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
     prefill_cuda_graph_runner: Optional[BaseRunner] = None
     decode_cuda_graph_runner: Optional[BaseRunner] = None
-    # SCALA is off until _init_scala_runtime installs an engine. Class-level
+    # SCALA is off until maybe_init_scala_runtime installs an engine. Class-level
     # defaults, so a runner built without __init__ reads the disabled values.
     scala_runtime = None
     pre_launch_hooks = ()
@@ -1261,14 +1261,14 @@ class ModelRunner:
         self.fused_sparse_kv_manager = None
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.memory_pool_config = result.memory_pool_config
-        self._init_scala_runtime()
+        self.maybe_init_scala_runtime()
         if self.is_hybrid_swa:
             self.full_max_total_num_tokens = result.full_max_total_num_tokens
             self.swa_max_total_num_tokens = result.swa_max_total_num_tokens
 
         self._init_post_memory_pool_components()
 
-    def _init_scala_runtime(self) -> None:
+    def maybe_init_scala_runtime(self) -> None:
         if not self.server_args.enable_scala:
             return
         from sglang.srt.scala.build import build_scala_engine

@@ -182,6 +182,14 @@ def handle_gpu_memory_settings(server_args: Any):
             )
         else:
             decode_cuda_graph_config.max_bs = max(decode_cuda_graph_config.bs)
+        # SCALA sizes pools before capture and cannot fall back to eager decode.
+        # Only now is the ceiling known for both GPU defaults and explicit lists.
+        if cfg.enable_scala and cfg.max_running_requests is None:
+            declare_resolution(
+                server_args,
+                "_handle_gpu_memory_settings",
+                max_running_requests=decode_cuda_graph_config.max_bs,
+            )
     else:
         # CPU graphs use torch.compile. An explicit list takes precedence
         # over decode.max_bs, then the torch_compile_max_bs default.

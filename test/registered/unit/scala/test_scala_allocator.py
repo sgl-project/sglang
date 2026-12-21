@@ -19,7 +19,7 @@ properties carry the whole transfer path:
 import random
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
@@ -37,6 +37,7 @@ from sglang.srt.scala.membership import (
     free_row_ranges,
 )
 from sglang.srt.scala.prefill_budget import ScalaPrefillBudget
+from sglang.srt.utils.device import async_h2d
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -273,6 +274,22 @@ class TestHostShadow(unittest.TestCase):
 
 
 class TestQuarantine(unittest.TestCase):
+    def test_retirement_stages_sorted_page_ids_without_a_blocking_device_copy(self):
+        """Releasing pages on the schedule stream must not wait for the next forward."""
+        allocator = _allocator(num_pages=4)
+        allocator.alloc(4 * PAGE)
+        allocator.take_scala_allocated_pages()
+        allocator.free(_rows([3, 1]), host_page_ids=(3, 1))
+        allocator.retire_scala_pages(has_inflight_consumer=True)
+        with patch("sglang.srt.scala.allocator.async_h2d", wraps=async_h2d) as stage:
+            allocator.retire_scala_pages(has_inflight_consumer=True)
+        stage.assert_called_once_with(
+            [1, 3], dtype=torch.int64, device=allocator.device
+        )
+        reused = allocator.alloc(2 * PAGE)
+        self.assertEqual(reused.tolist(), _rows([1, 3]).tolist())
+        self.assertEqual(allocator.take_scala_allocated_pages(), (1, 3))
+
     def test_two_epochs_hold_a_freed_page_from_the_next_two_allocations(self):
         for need_sort in (False, True):
             with self.subTest(need_sort=need_sort):

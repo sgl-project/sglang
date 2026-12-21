@@ -175,6 +175,41 @@ class TestScalaServerArgsSelection(unittest.TestCase):
                 self.assertTrue(resolution_result(args, "disable_cuda_graph_padding"))
                 validate_scala_final_configuration(args)
 
+    def test_unset_running_limit_follows_materialized_decode_graphs(self):
+        """Pre-capture pool sizing would otherwise admit more rows than can replay."""
+        for enabled, overrides, expected in (
+            (True, {}, 512),
+            (True, {"cuda_graph_max_bs_decode": 7}, 7),
+            (True, {"cuda_graph_bs_decode": [1, 2, 3]}, 3),
+            (False, {}, None),
+        ):
+            with self.subTest(enable_scala=enabled, overrides=overrides):
+                args = self._args(
+                    qwen_config(),
+                    enable_scala=enabled,
+                    device="cuda",
+                    max_running_requests=None,
+                    chunked_prefill_size=4096,
+                    **overrides,
+                )
+                args._model_config.attention_arch = AttentionArch.MHA
+                args.resolve_once()
+                self._handle(args)
+                with patch(
+                    "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                    return_value=192 * 1024,
+                ):
+                    handle_gpu_memory_settings(args)
+                apply_scala_prefill_buckets(args)
+                self.assertIsNone(args.max_running_requests)
+                self.assertEqual(
+                    resolution_result(args, "max_running_requests"), expected
+                )
+                if enabled:
+                    decode = resolution_result(args, "cuda_graph_config").decode
+                    self.assertEqual(decode.bs, list(range(1, expected + 1)))
+                    validate_scala_final_configuration(args)
+
     @staticmethod
     def _resolve_prefill(args):
         TestScalaServerArgsSelection._handle(args)
@@ -250,6 +285,24 @@ class TestScalaServerArgsSelection(unittest.TestCase):
                     r"prefill CUDA graphs up to --chunked-prefill-size \(4096\)",
                 ):
                     validate_scala_final_configuration(short)
+
+    def test_generated_prefill_buckets_include_off_grid_maximum(self):
+        """The last regular bucket is 5632, short of a page-aligned 6000-token chunk."""
+        for maximum in (None, 6000):
+            with self.subTest(maximum=maximum):
+                args = self._args(
+                    qwen_config(),
+                    page_size=16,
+                    chunked_prefill_size=6000,
+                    cuda_graph_max_bs_prefill=maximum,
+                )
+                prefill = self._resolve_prefill(args)
+                self.assertEqual(prefill.bs[-2:], [5632, 6000])
+                self.assertEqual(prefill.bs, sorted(set(prefill.bs)))
+                self.assertEqual(
+                    scala_prefill_bucket_gaps(prefill.bs, max_tokens=6000), []
+                )
+                validate_scala_final_configuration(args)
 
     def test_sparse_explicit_prefill_capture_warns_about_uncovered_sizes(self):
         """A locked list that reaches the chunk but skips sizes is accepted with a warning.
@@ -701,7 +754,7 @@ class TestScalaModelRunnerSelection(unittest.TestCase):
                     ),
                     patch("sglang.srt.scala.state.install_runtime") as install_runtime,
                 ):
-                    ModelRunner._init_scala_runtime(runner)
+                    ModelRunner.maybe_init_scala_runtime(runner)
                 build.assert_called_once_with(
                     hf_config=hf_config,
                     token_to_kv_pool=runner.token_to_kv_pool,
@@ -719,7 +772,7 @@ class TestScalaModelRunnerSelection(unittest.TestCase):
         disabled = self._runner(SimpleNamespace(), enable_scala=False)
         sentinel = object()
         disabled.scala_runtime = sentinel
-        ModelRunner._init_scala_runtime(disabled)
+        ModelRunner.maybe_init_scala_runtime(disabled)
         self.assertIs(disabled.scala_runtime, sentinel)
 
 

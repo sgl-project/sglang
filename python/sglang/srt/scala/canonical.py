@@ -11,8 +11,8 @@ slots for recurrent families), so descriptors need no translation table.
 
 from __future__ import annotations
 
+import ctypes
 import logging
-from contextlib import nullcontext as _nullcontext
 
 import torch
 
@@ -33,15 +33,26 @@ class CanonicalHostStorage:
     ) -> None:
         if layer_count <= 0 or rows <= 0:
             raise ValueError("SCALA canonical storage needs layers and rows")
-        # Pinned pages are placed when allocated and never move: allocate them
-        # under a memory policy bound to this rank's GPU NUMA node.
-        with membind_to_gpu_node() if pin_memory else _nullcontext() as node:
-            self.buffer = torch.zeros(
-                (layer_count, rows, *row_shape),
+        shape = (layer_count, rows, *row_shape)
+        if not pin_memory:
+            self.buffer = torch.zeros(shape, dtype=dtype, device="cpu")
+            return
+
+        from sglang.srt.distributed.device_communicators.cuda_wrapper import (
+            CudaRTLibrary,
+        )
+        from sglang.srt.mem_cache.pool_host.common import alloc_owned_host_tensor
+
+        # Torch's pinned allocator can round a whole mirror up to the next
+        # power of two. Pin exactly its bytes and let the last layer view own it.
+        cudart = CudaRTLibrary()
+        with membind_to_gpu_node() as node:
+            self.buffer = alloc_owned_host_tensor(
+                dims=shape,
                 dtype=dtype,
-                device="cpu",
-                pin_memory=pin_memory,
-            )
+                alloc=lambda nbytes: cudart.cudaHostAlloc(nbytes).value,
+                free=lambda ptr: cudart.cudaFreeHost(ctypes.c_void_p(ptr)),
+            ).zero_()
         if node is not None:
             logger.info(
                 "SCALA canonical rows: %.1f GB pinned on NUMA node %d",

@@ -50,6 +50,7 @@ class _AdmissionHarness:
     """Run scheduler intake and admission without a worker or event loop."""
 
     init_chunked_prefill = Scheduler.init_chunked_prefill
+    maybe_init_scala_prefill_graph = Scheduler.maybe_init_scala_prefill_graph
     init_request_retirer = Scheduler.init_request_retirer
     _abort_waiting = Scheduler._abort_waiting
     _abort_chunked = Scheduler._abort_chunked
@@ -137,6 +138,7 @@ def _scheduler(buckets, *, requires_graph=True, radix=False):
         )
     )
     s.init_chunked_prefill()
+    s.maybe_init_scala_prefill_graph()
     s.schedule_planner = SchedulePlanner("fcfs", s.tree_cache, False, False, False)
     s.new_token_ratio_tracker = SimpleNamespace(current=1.0)
     s.enable_unified_cache_external_linker = False
