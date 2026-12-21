@@ -952,6 +952,11 @@ def can_use_xpu_fp8_moe(
     use_mxfp8: bool = False,
 ) -> bool:
     """Check FP8 layouts and runner options supported by native XPU MoE."""
+    if _is_xpu:
+        from sgl_kernel import is_xe3_arch
+
+        if is_xe3_arch():
+            return False
     valid_block = (
         weight_block_size in (None, [1, 32])
         if use_mxfp8
@@ -971,9 +976,27 @@ def can_use_xpu_fp8_moe(
     # clamp op (silu_and_mul_clamp) clamps before SiLU, while gemm1_clamp_limit
     # alone (BailingMoeV3, Step-3.5) clamps after it, as the triton runner does.
     supported_clamp = config.gemm1_clamp_limit is None or config.gemm1_alpha is not None
+    hidden_size = config.hidden_size
+    intermediate_size = config.intermediate_size_per_partition
+    supported_shape = hidden_size is None or intermediate_size is None
+    if not supported_shape:
+        w13_n = intermediate_size * 2 if config.is_gated else intermediate_size
+        supported_shape = (
+            w13_n % 64 == 0 and hidden_size % 64 == 0 and intermediate_size % 32 == 0
+        )
+        if weight_block_size is not None and not use_mxfp8:
+            block_n, block_k = weight_block_size
+            supported_shape = (
+                supported_shape
+                and intermediate_size % block_n == 0
+                and intermediate_size % block_k == 0
+                and hidden_size % block_n == 0
+                and hidden_size % block_k == 0
+            )
     return (
         config.params_dtype == torch.bfloat16
         and valid_block
+        and supported_shape
         and supported_act
         and supported_clamp
         and not config.apply_router_weight_on_input
