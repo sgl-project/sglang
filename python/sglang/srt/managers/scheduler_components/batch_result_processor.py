@@ -216,7 +216,9 @@ def update_req_reasoning_tokens(
     if req._think_end_matcher is None:
         request_think_end_ids = get_request_reasoning_end_token_ids(
             req.sampling_params.custom_params,
-            allowed_sequences=model_config.request_selectable_think_end_id_sequences,
+            allowed_sequences=getattr(
+                model_config, "request_selectable_think_end_id_sequences", None
+            ),
         )
         if request_think_end_ids is not None:
             think_end_ids = request_think_end_ids
@@ -1966,7 +1968,7 @@ class SchedulerBatchResultProcessor:
             get_disagg().disaggregation_decode_enable_offload_kvcache
             and not req.finished()
         ):
-            self.decode_offload_manager.offload_kv_cache(req)
+            self.decode_offload_manager.offload_incremental(req)
 
         if req.finished():
             if not self._mamba_can_cache_finished_req(req, result, i):
@@ -2038,6 +2040,18 @@ class SchedulerBatchResultProcessor:
         """Commit the PD prefill worker's sampled token to a decode request."""
         req.output_ids.append(token_id)
         self._maybe_update_reasoning_tokens(req, token_id)
+        # PREBUILT can replay this handoff after retraction without sampling again.
+        if req.grammar is not None:
+            try:
+                req.grammar.accept_token(token_id)
+            except ValueError as e:
+                # The PREBUILT result handles completion and KV release together.
+                req.request_finish(
+                    FINISH_ABORT(
+                        f"Grammar accept_token failed for req {req.rid} with token {token_id}: {e}",
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
+                )
         if req.return_logprob:
             # Prefill omits token-ids scores; reserve a row for the streaming offset.
             self.logprob_result_processor.append_output_token_logprobs(

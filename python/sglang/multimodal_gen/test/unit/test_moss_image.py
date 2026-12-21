@@ -1262,11 +1262,11 @@ def test_http_size_aligns_to_the_patch_grid(fields, expected):
 def test_warmup_resolution_aligns_to_the_patch_grid():
     from unittest.mock import patch
 
-    from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+    from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 
     server_args = _size_server_args(MOSSImagePipelineConfig())
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=MOSSImageSamplingParams(),
     ):
         reqs = build_warmup_reqs(
