@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
@@ -53,13 +54,14 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
 from sglang.srt.speculative.dflash_candidate_topk import (
     candidate_topk,
     muse_gfx95_like,
@@ -184,6 +186,14 @@ def _get_dflash_layer_attention_params(
 _ROPE_DIM_SUPERSEDED_KEYS = frozenset(
     {"rope_dim", "partial_rotary_factor", "mrope_section", "mrope_interleaved"}
 )
+
+
+def _is_ergo_model() -> bool:
+    try:
+        config = process_model_config()
+    except Exception:
+        return False
+    return getattr(getattr(config, "hf_config", None), "model_type", None) == "ergo"
 
 
 class DFlashAttention(nn.Module):
@@ -323,6 +333,14 @@ class DFlashAttention(nn.Module):
         )
         # Whether the draft block's K/V are also written to the draft KV cache.
         self.save_kv_cache = True
+        self._can_fuse_fp8_kv = (
+            self.use_table_qk_norm_rope
+            and not is_hip()
+            and not muse_gfx95_like
+            and head_dim in (64, 128, 256)
+            and self.v_scale is None
+            and _is_ergo_model()
+        )
 
     def _build_qkv_proj(self, bias: bool, quant_config, prefix: str) -> nn.Module:
         return QKVParallelLinear(
@@ -373,6 +391,19 @@ class DFlashAttention(nn.Module):
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         else:
             qkv, _ = self.qkv_proj(hidden_states)
+            q_fp8 = (
+                self._norm_rope_store_kv(qkv, positions, forward_batch)
+                if self._can_fuse_fp8_kv and qkv.dtype == torch.bfloat16
+                else None
+            )
+            if q_fp8 is not None:
+                kwargs = {"save_kv_cache": False}
+                if self.attention_sink_bias is not None:
+                    kwargs["sinks"] = self.attention_sink_bias
+                attn_output = self.attn(q_fp8, None, None, forward_batch, **kwargs)
+                attn_output = self.apply_attention_output(attn_output, hidden_states)
+                output, _ = self.o_proj(attn_output)
+                return output
             if self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
                 from sglang.kernels.ops.attention.table_qk_norm_rope import (
                     table_qk_norm_rope_,
@@ -440,6 +471,83 @@ class DFlashAttention(nn.Module):
         self, attn_output: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         return attn_output
+
+    def _norm_rope_store_kv(
+        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        if not self._can_fuse_fp8_kv or not self.save_kv_cache or not qkv.is_cuda:
+            return None
+        rope = self.rotary_emb
+        if (
+            torch.cuda.get_device_capability(qkv.device)[0] < 9
+            or qkv.ndim != 2
+            or qkv.stride(1) != 1
+            or qkv.dtype != torch.bfloat16
+            or qkv.shape[1] != (self.num_heads + 2 * self.num_kv_heads) * self.head_dim
+            or self.q_norm.weight.shape != (self.head_dim,)
+            or self.k_norm.weight.shape != (self.head_dim,)
+            or not self.q_norm.weight.is_contiguous()
+            or not self.k_norm.weight.is_contiguous()
+            or rope.cos_sin_cache.shape[1:] != (self.head_dim,)
+            or positions.shape != (qkv.shape[0],)
+            or not positions.is_contiguous()
+            or positions.dtype not in (torch.int32, torch.int64)
+            or positions.device != qkv.device
+            or not rope.cos_sin_cache.is_contiguous()
+            or rope.cos_sin_cache.dtype != torch.float32
+        ):
+            return None
+        fused_kv_write_target = getattr(
+            get_attn_backend(), "fused_kv_write_target", None
+        )
+        target = (
+            fused_kv_write_target(self.attn, forward_batch)
+            if fused_kv_write_target is not None
+            else None
+        )
+        if (
+            target is None
+            or not target.quantize_q
+            or not (
+                target.cache_loc.shape == (qkv.shape[0],)
+                and target.cache_loc.is_contiguous()
+                and target.cache_loc.dtype in (torch.int32, torch.int64)
+                and all(
+                    t.device == qkv.device
+                    for t in (
+                        target.k_cache,
+                        target.v_cache,
+                        target.cache_loc,
+                        target.k_scale,
+                        target.v_scale,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        rope.cos_sin_cache,
+                    )
+                )
+            )
+        ):
+            return None
+        from sglang.kernels.ops.attention.table_qk_norm_rope import (
+            table_qk_norm_rope_fp8_kv,
+        )
+
+        return table_qk_norm_rope_fp8_kv(
+            qkv,
+            positions,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            rope.cos_sin_cache,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.q_norm.variance_epsilon,
+            k_cache=target.k_cache,
+            v_cache=target.v_cache,
+            cache_loc=target.cache_loc,
+            k_scale=target.k_scale,
+            v_scale=target.v_scale,
+        )
 
     def kv_proj_only(
         self, hidden_states: torch.Tensor
@@ -788,6 +896,16 @@ class DFlashGroupedConv(nn.Module):
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
         self.fused = muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
+        # Only extend the existing power-of-two path to Kimi's tested draft shape.
+        self.fused_any_num_groups = False
+        if (
+            self.fused
+            and self.num_groups == 448
+            and self.group_size == 16
+            and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        ):
+            hip = current_arch().hip
+            self.fused_any_num_groups = hip is not None and hip.gcn_arch == "gfx950"
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
         return self.fused and conv_applies(
@@ -795,6 +913,7 @@ class DFlashGroupedConv(nn.Module):
             block_size=self.block_size,
             taps=self.taps,
             num_groups=self.num_groups,
+            any_num_groups=self.fused_any_num_groups,
         )
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
