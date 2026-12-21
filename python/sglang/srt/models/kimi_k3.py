@@ -99,7 +99,7 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
@@ -122,6 +122,7 @@ from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
     prepare_mm_inputs,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -163,6 +164,7 @@ from sglang.srt.runtime_context import (
     linear_attn_parallel_group,
     linear_attn_tp_rank,
     linear_attn_tp_size,
+    should_skip_vision_tower,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu, is_sail
@@ -921,14 +923,7 @@ class KimiK3MoE(nn.Module):
         self._hip = KimiK3MoEHip(self) if _is_gfx95 else None
 
     def get_moe_weights(self):
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def _merge_front_weights(self) -> None:
         """Merge shared gate_up + router gate + latent down_proj weights.
@@ -4607,6 +4602,7 @@ class KimiK3LinearForCausalLM(nn.Module):
 class KimiK3ForConditionalGeneration(nn.Module):
     """K3 multimodal wrapper: MoonViT3d tower + KimiK3LinearForCausalLM."""
 
+    vision_weight_prefixes = ("vision_tower.", "mm_projector.")
     moe_skips_dp_pad_rows = KimiK3LinearForCausalLM.moe_skips_dp_pad_rows
 
     @staticmethod
@@ -4646,10 +4642,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
     )
 
     # Raw HF checkpoint prefixes, before hf_to_sglang_mapper is applied.
-    encoder_only_safetensors_weight_prefixes = (
-        "vision_tower.",
-        "mm_projector.",
-    )
+    encoder_only_safetensors_weight_prefixes = vision_weight_prefixes
 
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -4675,7 +4668,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # shard work across ranks image-wise via the DP runner.
         self.use_data_parallel = True
 
-        self._skip_vision = config.language_only or config.language_model_only
+        self._skip_vision = config.language_only or should_skip_vision_tower(config)
         if not self._skip_vision:
             self.vision_tower = KimiK3VisionTower(config.vision_config)
             self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
@@ -4857,9 +4850,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        if self.vision_tower is None:
-            # The tokenizer refuses images first; this only names a missed path.
-            raise ValueError("Kimi-K3 text-only servers have no vision tower")
+        require_vision_tower(self.vision_tower, type(self).__name__)
         device = self.vision_tower.device
         target_dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_grid_thws = []
@@ -5128,7 +5119,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
         def stream_language_weights():
             for name, loaded_weight in weights:
-                if "vision_tower" in name or "mm_projector" in name:
+                if name.startswith(self.vision_weight_prefixes):
                     if vision_params is None:
                         continue
                     if name not in vision_params:
