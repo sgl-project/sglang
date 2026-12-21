@@ -78,9 +78,9 @@ jobs:
             BASE_TAG="dev"
           fi
           if [ "$BASE_TAG" = "dev" ]; then
-            TAG_CONFIG='[{"cuda":"cu130","tags":["dev","nightly-dev-{date}-{short_sha}"]}]'
+            TAG_CONFIG='[{"cuda":"cu134","tags":["dev","nightly-dev-{date}-{short_sha}"]}]'
           else
-            TAG_CONFIG=$(jq -cn --arg tag "$BASE_TAG" '[{cuda:"cu130",tags:[$tag]}]')
+            TAG_CONFIG=$(jq -cn --arg tag "$BASE_TAG" '[{cuda:"cu134",tags:[$tag]}]')
           fi
           echo "tag_config=${TAG_CONFIG}" >> "$GITHUB_OUTPUT"
 

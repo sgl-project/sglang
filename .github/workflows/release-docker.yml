@@ -51,6 +51,6 @@ jobs:
       image_repo: ${{ inputs.image_repo || 'lmsysorg/sglang' }}
       tag_config: |
         [
-          {"cuda": "cu130", "tags": ["v${{ needs.resolve-version.outputs.version }}", "latest"]}
+          {"cuda": "cu134", "tags": ["v${{ needs.resolve-version.outputs.version }}", "latest"]}
         ]
     secrets: inherit
