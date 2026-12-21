@@ -187,3 +187,60 @@ def test_qsa_speculative_slot_tail(rows, width):
     slots[:, 0] = -1
     graph.replay()
     assert not actual.count_nonzero().item()
+
+
+def test_qsa_causal_prefill_replay():
+    """Check per-query causal lengths, KV groups and request switches in one graph."""
+    from flashinfer.sparse import qsa_sparse_paged_attention
+
+    from sglang.srt.layers.attention.qsa.sparse_attn import flashinfer_fp4_qsa
+
+    if "seq_lens" not in inspect.signature(qsa_sparse_paged_attention).parameters:
+        pytest.skip("FlashInfer with length-masked QSA required")
+    rows = 1024
+    q = torch.zeros(rows, 24, 256, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(2 * rows, 2, 128, device="cuda", dtype=torch.uint8)
+    v = torch.empty_like(k)
+    v[:, 0].fill_(0x22)
+    v[:, 1].fill_(0xAA)
+    scale = torch.ones(2 * rows, 2, 16, device="cuda")
+    scale[::2] = 0.5
+    scale[rows:] = 2.0
+    sf = scale.to(torch.float8_e4m3fn).view(torch.uint8)
+    slots = torch.arange(rows * 2, device="cuda", dtype=torch.int32).view(2, -1)
+    req = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    lengths = torch.arange(1, rows + 1, device="cuda", dtype=torch.int32)
+    cols = torch.arange(2051, device="cuda", dtype=torch.int32)
+    ids = torch.where(cols < lengths[:, None], cols, -1)
+
+    def run():
+        return flashinfer_fp4_qsa(q, (k, v, (sf, sf)), slots, req, ids, lengths, True)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run()
+
+    def compare():
+        graph.replay()
+        # Equal logits give the mean of the visible, scaled values. The second
+        # KV head always has the opposite sign. Count repeated indices twice.
+        valid = (ids >= 0) & (ids < lengths[:, None])
+        physical = slots[req[:, None], ids.clamp(0, rows - 1)]
+        valid &= physical >= 0
+        values = scale[physical.clamp_min(0), 0, 0]
+        mean = (values * valid).sum(1) / valid.sum(1).clamp_min(1)
+        expected = mean[:, None, None].to(q.dtype).expand_as(q).clone()
+        expected[:, 12:].neg_()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    compare()
+    req[1::4] = 1
+    ids[2::4, 0] = -1
+    ids[3::4, -1] = 0
+    lengths[4] = 0
+    slots[0, 5] = -1
+    compare()
+    req.fill_(1)
+    ids.copy_(torch.where(cols < lengths[:, None], cols, -1))
+    compare()
