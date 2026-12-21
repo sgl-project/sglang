@@ -15,13 +15,9 @@ from sglang.test.kernels.utils import multigpu_pytest_main
 register_cuda_ci(est_time=180, stage="base-b", runner_config="2-gpu-large")
 
 
-@pytest.mark.parametrize("spec_algorithm", ["NONE", "EAGLE"])
-def test_cuda_graph_collective_with_capture_only_allocations(
-    spec_algorithm: str,
-) -> None:
-    from sglang.srt.distributed.device_communicators.pynccl_allocator import (
-        use_symmetric_memory,
-    )
+@pytest.fixture(scope="module")
+def tp_group():
+    """Keep the same process groups for both cases in this torchrun rendezvous."""
     from sglang.srt.distributed.parallel_state import (
         destroy_distributed_environment,
         destroy_model_parallel,
@@ -30,12 +26,7 @@ def test_cuda_graph_collective_with_capture_only_allocations(
         initialize_model_parallel,
         set_custom_all_reduce,
     )
-    from sglang.srt.model_executor.runner.shape_key import ShapeKey
-    from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
-        FullCudaGraphBackend,
-    )
     from sglang.srt.runtime_context import reset_context
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
     from sglang.test.test_utils import publish_build_topology
 
     rank = int(os.environ["RANK"])
@@ -43,7 +34,6 @@ def test_cuda_graph_collective_with_capture_only_allocations(
     world_size = int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(local_rank)
 
-    backend = None
     try:
         set_custom_all_reduce(False)
         init_distributed_environment(
@@ -57,8 +47,31 @@ def test_cuda_graph_collective_with_capture_only_allocations(
             tp_size=world_size, world_rank=rank, enable_symm_mem=True
         )
         initialize_model_parallel(enable_symm_mem=True)
-        tp_group = get_tp_group()
+        yield get_tp_group()
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+        reset_context()
 
+
+@pytest.mark.parametrize("spec_algorithm", ["NONE", "EAGLE"])
+def test_cuda_graph_collective_with_capture_only_allocations(
+    tp_group,
+    spec_algorithm: str,
+) -> None:
+    from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+        use_symmetric_memory,
+    )
+    from sglang.srt.model_executor.runner.shape_key import ShapeKey
+    from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+        FullCudaGraphBackend,
+    )
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    rank = tp_group.rank_in_group
+    world_size = tp_group.world_size
+    backend = None
+    try:
         with use_symmetric_memory(tp_group):
             eager_anchor = torch.empty(
                 16 * 1024 * 1024, dtype=torch.uint8, device="cuda"
@@ -116,9 +129,6 @@ def test_cuda_graph_collective_with_capture_only_allocations(
     finally:
         if backend is not None:
             backend.cleanup()
-        destroy_model_parallel()
-        destroy_distributed_environment()
-        reset_context()
 
 
 if __name__ == "__main__":
