@@ -219,6 +219,30 @@ class CustomToolStreamTestCase(CustomTestCase):
         request = _custom_request(stream=True)
         return StreamFixture(serving, request).run(chunks)
 
+    def test_input_deltas_ignore_nested_keys_and_unrelated_values(self):
+        for arguments in (
+            '{"meta":{"input":"preview"},"input":"actual"}',
+            '{"tag":"input","note":"preview","input":"actual"}',
+        ):
+            with self.subTest(arguments=arguments):
+                emitted = '[{"name":"emit_command","parameters":' + arguments + "}]"
+                events = self._stream(
+                    [
+                        engine_chunk(emitted[:i], i, finish=i == len(emitted))
+                        for i in range(1, len(emitted) + 1)
+                    ]
+                )
+                deltas = "".join(
+                    payload["delta"]
+                    for kind, payload in zip(
+                        event_types(events), event_payloads(events)
+                    )
+                    if kind == "response.custom_tool_call_input.delta"
+                )
+                (item,) = find_completed_event(events)["response"]["output"]
+                self.assertEqual(deltas, "actual")
+                self.assertEqual(item["input"], deltas)
+
     def test_input_deltas_reconstruct_the_final_payload(self):
         emitted = '[{"name": "emit_command", "parameters": {"input": "pwd"}}]'
         chunks = [engine_chunk(emitted[:i], i) for i in range(1, len(emitted))] + [

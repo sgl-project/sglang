@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import zlib
 from typing import Any, Dict, Iterator, Optional, Set, Tuple
 
@@ -140,16 +141,9 @@ def decode_custom_tool_input(arguments: str) -> str:
     return arguments
 
 
-def _payload_start(buffer: str) -> Optional[int]:
-    key = f'"{CUSTOM_TOOL_INPUT_KEY}"'
-    key_at = buffer.find(key)
-    if key_at < 0:
-        return None
-    colon = buffer.find(":", key_at + len(key))
-    if colon < 0:
-        return None
-    quote = buffer.find('"', colon + 1)
-    return quote + 1 if quote >= 0 else None
+# Only stream the shim's leading string field. A nested key or a string
+# value named "input" can otherwise commit the wrong text before final decode.
+_PAYLOAD_PREFIX = re.compile(rf'\s*{{\s*"{CUSTOM_TOOL_INPUT_KEY}"\s*:\s*"')
 
 
 def _unicode_escape(buffer: str, i: int) -> Optional[Tuple[str, int]]:
@@ -179,11 +173,11 @@ def decode_custom_tool_input_prefix(buffer: str) -> str:
     payload is un-escaped incrementally to keep ``custom_tool_call_input``
     deltas in step with the value the item finally reports.
     """
-    start = _payload_start(buffer)
-    if start is None:
+    match = _PAYLOAD_PREFIX.match(buffer)
+    if match is None:
         return ""
     out = []
-    i, n = start, len(buffer)
+    i, n = match.end(), len(buffer)
     while i < n:
         ch = buffer[i]
         if ch == '"':
