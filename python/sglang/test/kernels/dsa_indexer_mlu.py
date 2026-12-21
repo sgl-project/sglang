@@ -86,8 +86,8 @@ def _reference_selection(*, keys, q, weights, slots, lengths, queries):
     return expected
 
 
-def _create_index_cache(*, lengths, page_size):
-    """Populate shuffled cache pages and retain the CPU slots and keys for scoring."""
+def _create_index_cache(*, lengths, prefix_lens, page_size):
+    """Seed only historical keys and keep the full CPU keys for reference scoring."""
     requests = len(lengths)
     width = (max(lengths) + page_size - 1) // page_size * page_size
     # Interleaved, reversed pages expose request and chunk row-offset errors.
@@ -118,7 +118,7 @@ def _create_index_cache(*, lengths, page_size):
     # Reverse token order for the other request so a cross-request read
     # changes rankings rather than merely rescaling the same scores.
     keys = torch.stack([keys if i % 2 == 0 else keys.flip(0) for i in range(requests)])
-    for request, length in enumerate(lengths):
+    for request, length in enumerate(prefix_lens):
         pool.set_index_k_scale_buffer(
             layer_id=0,
             loc=slots[request, :length].to("mlu", torch.int32),
@@ -141,7 +141,10 @@ def create_forward_batch(*, prefill, short=False, lengths=None, page_size=64):
     requests = len(lengths)
     queries = [3 - i % 2 if prefill else 1 for i in range(requests)]
     rows = sum(queries)
-    pool, slots, keys = _create_index_cache(lengths=lengths, page_size=page_size)
+    prefix_lens = [n - count for n, count in zip(lengths, queries)]
+    pool, slots, keys = _create_index_cache(
+        lengths=lengths, prefix_lens=prefix_lens, page_size=page_size
+    )
     q = torch.zeros(rows, 32, 128, dtype=torch.bfloat16)
     q[:, 0, :2] = torch.tensor([128, 1])
     q[:, 0, 1] += torch.arange(rows)
@@ -160,7 +163,7 @@ def create_forward_batch(*, prefill, short=False, lengths=None, page_size=64):
         seq_lens=torch.tensor(lengths, device="mlu"),
         extend_seq_lens_cpu=queries,
         extend_seq_lens=qlens,
-        extend_prefix_lens_cpu=[n - count for n, count in zip(lengths, queries)],
+        extend_prefix_lens_cpu=prefix_lens,
         extend_start_loc=torch.tensor(
             [sum(queries[:i]) for i in range(requests)],
             dtype=torch.int32,

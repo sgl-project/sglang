@@ -28,6 +28,50 @@ register_mlu_ci(est_time=30, suite="extra-test-1-mlu")
 
 
 class TestDSAIndexerMLU(CustomTestCase):
+    def test_k_only_prefill_then_scoring(self):
+        """The first scored chunk must see the key written at the top-k limit."""
+        enter_mlu_indexer_scope(self)
+        indexer = create_indexer()
+        case = create_forward_batch(prefill=True, lengths=[indexer.index_topk + 2])
+        batch = case.batch
+        slots = batch.out_cache_loc
+        prefix = batch.extend_prefix_lens_cpu[0]
+        q, k, weights = (t.to("mlu") for t in (case.q, case.k, case.weights))
+        cache = case.backend.token_to_kv_pool.get_index_k_buffer(0)
+        cache = cache.view(-1, k.shape[-1])
+
+        # Split the three new tokens into K-only prefill and scored prefill.
+        with (
+            forward_context(ForwardContext(attn_backend=case.backend)),
+            patch.multiple(
+                indexer,
+                _get_k_bf16=Mock(return_value=k[:1]),
+                _get_q_k_bf16=Mock(return_value=(q[1:], k[1:], None)),
+                _project_and_scale_head_gates=Mock(return_value=weights[1:]),
+            ),
+        ):
+            for start, end in ((0, 1), (1, 3)):
+                batch.seq_lens_cpu.fill_(prefix + end)
+                batch.seq_lens.fill_(prefix + end)
+                batch.extend_prefix_lens_cpu = [prefix + start]
+                batch.extend_seq_lens_cpu = [end - start]
+                batch.extend_seq_lens.fill_(end - start)
+                batch.out_cache_loc = slots[start:end]
+                case.backend.init_forward_metadata(batch)
+                actual = indexer.forward_mlu(
+                    x=k[start:end],
+                    q_lora=q[start:end],
+                    positions=torch.arange(prefix + start, prefix + end, device="mlu"),
+                    forward_batch=batch,
+                    layer_id=0,
+                )
+                torch.testing.assert_close(
+                    cache[batch.out_cache_loc], k[start:end], rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    actual.cpu().sort(1).values, case.expected[start:end].sort(1).values
+                )
+
     def test_selection_matches_reference(self):
         enter_mlu_indexer_scope(self)
         for page_size in (1, 16, 32, 64, 128):
