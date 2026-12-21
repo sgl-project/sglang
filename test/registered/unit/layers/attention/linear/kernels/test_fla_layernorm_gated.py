@@ -144,6 +144,32 @@ def test_npu_dispatch_uses_fused_path_when_supported_and_fallback_when_legacy(
     assert calls[-1] == (True, (4, 16), "sigmoid")
     torch.testing.assert_close(fused_out, ref)
 
+    # "silu" must reach the fused call unchanged (not rewritten to "swish")
+    # and produce the same result as "swish".
+    silu_out = lg.rms_norm_gated(
+        x=x,
+        weight=weight,
+        bias=None,
+        z=z,
+        eps=1e-6,
+        norm_before_gate=norm_before_gate,
+        is_rms_norm=True,
+        activation="silu",
+    )
+    assert calls[-1] == (True, (4, 16), "silu")
+    swish_out = lg.rms_norm_gated(
+        x=x,
+        weight=weight,
+        bias=None,
+        z=z,
+        eps=1e-6,
+        norm_before_gate=norm_before_gate,
+        is_rms_norm=True,
+        activation="swish",
+    )
+    assert calls[-1] == (True, (4, 16), "swish")
+    torch.testing.assert_close(silu_out, swish_out)
+
     # Legacy sgl-kernel-npu: fallback passes z=None and applies sigmoid outside.
     monkeypatch.setattr(
         lg, "_NPU_FUSED_GATE_ACTIVATIONS", ("swish",), raising=False
