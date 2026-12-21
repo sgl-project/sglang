@@ -629,6 +629,7 @@ pub struct EvictionStepResult {
 /// plus `reset()`.
 pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) arena: NodeArena<K>,
+    pub(crate) page_metrics: Option<Box<crate::page_metrics::PageMetrics>>,
     /// Ordered component registry; each driver reports its own type.
     components: Vec<Arc<dyn TreeComponent<K> + Send + Sync>>,
     /// Prebuilt per-type driver lookup, indexed by `ComponentType::idx`.
@@ -1043,6 +1044,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let arena = NodeArena::new(component_types.clone(), params.page_size);
         let mut tree_core = UnifiedTreeCore {
             arena,
+            page_metrics: None,
             components: Vec::new(),
             components_by_type: Default::default(),
             slot_of_family: Default::default(),
@@ -1126,6 +1128,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// match result.
     pub fn reset(&mut self) {
         self.arena.reset();
+        if let Some(metrics) = &mut self.page_metrics {
+            metrics.reset();
+        }
         if let Some(joint_lru) = &mut self.joint_lru {
             *joint_lru = JointLRU::default();
         }
@@ -2561,6 +2566,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         child.hash_value = child_hash;
         self.arena.node_mut(new_node_id).hash_value = new_node_hash;
         let child_handle = self.arena.node(child_id).id;
+        if let Some(metrics) = &mut self.page_metrics {
+            metrics.split(
+                child_handle,
+                self.arena.node(new_node_id).id,
+                split_len / page_size,
+            );
+        }
         if let Some(mut parent_event_hashes) = self.namespaced_event_hashes.remove(&child_handle) {
             let child_event_hashes = parent_event_hashes.split_off(split_len / self.page_size);
             parent_event_hashes.shrink_to_fit();
@@ -2719,6 +2731,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
         self.update_evictable_leaf_sets_(new_node_id);
         self.update_evictable_leaf_sets_(parent_id);
+        if let Some(metrics) = &mut self.page_metrics {
+            let node = self.arena.node(new_node_id);
+            metrics.adopt(node.id, node.key.atom_len() / self.page_size);
+        }
         self.record_store_event_(new_node_id, StorageMedium::Gpu, session_id);
         new_node_id
     }
@@ -2745,6 +2761,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.update_full_coexisting_host_tracking_(node_id);
         if let Some(parent_id) = self.arena.node(node_id).try_parent() {
             self.update_evictable_leaf_sets_(parent_id);
+        }
+        if let Some(metrics) = &mut self.page_metrics {
+            let node = self.arena.node(node_id);
+            metrics.adopt(node.id, node.key.atom_len() / self.page_size);
         }
         self.record_store_event_(node_id, StorageMedium::Gpu, session_id);
     }
@@ -3576,6 +3596,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             cache_actions,
             EvictLayer::Device,
         );
+        if let Some(metrics) = &mut self.page_metrics {
+            metrics.evict(self.arena.node(node_id).id);
+        }
         self.record_remove_event_(node_id, StorageMedium::Gpu);
 
         // after device eviction, insert aux components into host LRU.
@@ -3718,6 +3741,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             "deleting node {node_id} while it is queued for a write-back demote"
         );
         let node_handle = self.arena.node(node_id).id;
+        if let Some(metrics) = &mut self.page_metrics {
+            metrics.evict(node_handle);
+        }
         // Arena slots are reused, so discard tracking before freeing the node.
         self.full_coexisting_host_nodes.discard(node_id);
         if let Some(joint_lru) = &mut self.joint_lru {

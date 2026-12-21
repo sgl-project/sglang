@@ -343,6 +343,8 @@ class Req(ReqDllmMixin):
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
     dllm_config: Optional[DllmConfig] = None
+    # Set on first committed prefill, even a cache miss. Survives retraction.
+    page_metrics_admitted: bool = False
 
     def __init__(
         self,

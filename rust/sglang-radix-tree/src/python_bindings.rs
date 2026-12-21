@@ -4193,6 +4193,53 @@ macro_rules! unified_tree_core_bindings {
             $name,
             $key,
             {
+                #[pyo3(signature = (rate, draws=None))]
+                fn configure_page_metrics(
+                    &self,
+                    py: Python<'_>,
+                    rate: f64,
+                    draws: Option<Vec<f64>>,
+                ) -> PyResult<()> {
+                    if !(0.0..=1.0).contains(&rate) {
+                        return Err(PyValueError::new_err("page sample rate must be in [0, 1]"));
+                    }
+                    catch_native_panic(|| {
+                        let mut core = self.inner.core_attached(py);
+                        core.configure_page_metrics(rate);
+                        core.set_page_metrics_draws(draws);
+                        Ok(())
+                    })
+                }
+
+                fn set_page_metrics_time(&self, py: Python<'_>, now: f64) -> PyResult<()> {
+                    catch_native_panic(|| {
+                        self.inner.core_attached(py).set_page_metrics_time(now);
+                        Ok(())
+                    })
+                }
+
+                fn record_page_reuse(
+                    &self,
+                    py: Python<'_>,
+                    node_id: NodeId,
+                    prefix_len: usize,
+                ) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+                    catch_native_panic(|| {
+                        Ok(py.detach(|| {
+                            let mut core = self.inner.core();
+                            core.record_page_reuse(node_id, prefix_len);
+                            core.take_page_metrics()
+                        }))
+                    })
+                }
+
+                fn take_page_metrics(
+                    &self,
+                    py: Python<'_>,
+                ) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+                    catch_native_panic(|| Ok(self.inner.core_attached(py).take_page_metrics()))
+                }
+
                 fn start_joint_eviction(&self, py: Python<'_>) -> PyResult<()> {
                     catch_native_panic(|| {
                         self.inner.start_joint_eviction(py);

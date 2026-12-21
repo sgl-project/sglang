@@ -448,14 +448,12 @@ class ParallelContext:
         unknown = set(kwargs) - _parallel_fields()
         if unknown:
             raise ValueError(f"unknown parallel field(s): {sorted(unknown)}")
-        saved = dict(self._overrides)
-        self._overrides.update(kwargs)
+        # snapshot_context holds the current mapping by reference. Keep
+        # temporary ranks out of that snapshot, including in nested scopes.
+        saved = self._overrides
+        self._overrides = {**saved, **kwargs}
         try:
             _validate_parallel(self, "override")
-        except Exception:
-            self._overrides = saved
-            raise
-        try:
             yield self
         finally:
             self._overrides = saved

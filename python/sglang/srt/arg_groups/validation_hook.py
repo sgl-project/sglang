@@ -704,6 +704,16 @@ def validate_mm_preprocessing_device(cfg: Any) -> None:
         )
 
 
+def validate_kv_cache_page_metrics(server_args: Any) -> None:
+    cfg = resolving_view(server_args)
+    if cfg.enable_kv_cache_page_metrics and not cfg.enable_metrics:
+        raise ValueError("--enable-kv-cache-page-metrics requires --enable-metrics")
+    if not 0 <= cfg.kv_cache_page_metrics_sample_rate <= 1:
+        raise ValueError(
+            "--kv-cache-page-metrics-sample-rate must be finite and in [0, 1]"
+        )
+
+
 def validate_metrics_server_port(server_args: Any) -> None:
     """Validate ``--metrics-server-port`` before model loading or dummy short-circuit."""
     cfg = resolving_view(server_args)

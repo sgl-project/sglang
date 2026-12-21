@@ -20,12 +20,14 @@ import logging
 import os
 import time
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Union
 
 import msgspec
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import EnvStr, envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_CATEGORIES,
@@ -2647,6 +2649,68 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             labelnames=list(labels.keys()) + ["reason", "pool"],
         )
 
+    def enable_page_metrics(self) -> None:
+        """Register and bind the rank labels once for all sampled FULL pages."""
+        from prometheus_client import Histogram as _PromHistogram
+
+        Histogram = self._histogram_cls or _PromHistogram
+        buckets = get_histogram_conf_from_env(envs.SGLANG_BUCKET_KV_CACHE_PAGE_DURATION)
+        if buckets is None:
+            buckets = [
+                0.001,
+                0.01,
+                0.1,
+                0.5,
+                1,
+                5,
+                10,
+                30,
+                60,
+                120,
+                300,
+                600,
+                1800,
+                3600,
+                7200,
+                14400,
+            ]
+
+        def histogram(name: str, documentation: str):
+            return Histogram(
+                name=name,
+                documentation=documentation,
+                labelnames=self.labels.keys(),
+                buckets=buckets,
+            ).labels(**self.labels)
+
+        self.page_lifetime_seconds = histogram(
+            "sglang:kv_cache_page_lifetime_seconds",
+            "Seconds from cache adoption of a sampled FULL KV page to device eviction.",
+        )
+        self.page_idle_before_evict_seconds = histogram(
+            "sglang:kv_cache_page_idle_before_evict_seconds",
+            "Seconds from last admitted reuse of a sampled FULL KV page to device "
+            "eviction, measured from adoption if never reused.",
+        )
+        self.page_reuse_gap_seconds = histogram(
+            "sglang:kv_cache_page_reuse_gap_seconds",
+            "Seconds between consecutive admitted reuses of a sampled FULL KV "
+            "page during one device residency.",
+        )
+
+    def observe_page_metrics(
+        self,
+        lifetimes: Sequence[float],
+        idle: Sequence[float],
+        gaps: Sequence[float],
+    ) -> None:
+        for seconds in lifetimes:
+            self.page_lifetime_seconds.observe(seconds)
+        for seconds in idle:
+            self.page_idle_before_evict_seconds.observe(seconds)
+        for seconds in gaps:
+            self.page_reuse_gap_seconds.observe(seconds)
+
     def increment_eviction_num_tokens(self, num_tokens: int) -> None:
         self.eviction_num_tokens.labels(**self.labels).inc(num_tokens)
 
@@ -3044,15 +3108,13 @@ class EncoderMetricsCollector(_StatLoggerDIMixin):
         ).observe(latency_seconds)
 
 
-def get_histogram_conf_from_env(env_var_name: str) -> Optional[List[float]]:
-    """
-    Get the histogram configuration from the environment variable.
-    env value should be like "0.1,0.2,0.5,1,2"
-    """
-    if env_var_name not in os.environ:
-        return None
-    # if the env var is not set or empty, return None
-    env_var_value = os.environ[env_var_name]
+def get_histogram_conf_from_env(env_var_name: EnvStr | str) -> Optional[List[float]]:
+    """Read comma-separated bucket bounds from a setting or a legacy variable name."""
+    env_var_value = (
+        env_var_name.get()
+        if isinstance(env_var_name, EnvStr)
+        else os.environ.get(env_var_name)
+    )
     if not env_var_value:
         return None
     return [float(x) for x in env_var_value.split(",")]

@@ -70,6 +70,14 @@ class Observability(msgspec.Struct):
         "Folder path to dump requests from the last 5 min before a crash (if any). If not specified, crash dumping is disabled.",
     ] = None
     enable_metrics: A[bool, "Enable log prometheus metrics."] = False
+    enable_kv_cache_page_metrics: A[
+        bool,
+        "Measure sampled FULL KV page lifetimes and reuse in the unified radix cache. Requires --enable-metrics.",
+    ] = False
+    kv_cache_page_metrics_sample_rate: A[
+        float,
+        "Probability of sampling each device residency of a KV page, from 0 (disabled) to 1 (all pages).",
+    ] = 0.01
     metrics_server_port: A[
         Optional[int],
         "Dedicated HTTP port for serving Prometheus /metrics. When set (with "

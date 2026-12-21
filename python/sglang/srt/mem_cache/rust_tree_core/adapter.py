@@ -484,6 +484,11 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def _fill_evict_result(self, binding_result, result):
         """Map a binding eviction step into an interface step result; both carry
         this step's deltas, frees, and actions."""
+        if (
+            self._page_metrics_observe is not None
+            and binding_result.new_device_frees.get(self._ids.core(BASE_COMPONENT_TYPE))
+        ):
+            self._observe_page_metrics(self._binding.take_page_metrics())
         for component, delta in binding_result.tracker.items():
             result.tracker[self._ids.tree(component)] = delta
         for component, tensors in binding_result.new_device_frees.items():
@@ -497,6 +502,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def __init__(self, params: CacheInitParams):
         assert params.tree_slots is not None
+        self._page_metrics_observe = None
+        self._page_metrics_clock = None
         self.tree_components = params.tree_components
         families = {slot.family for slot in params.tree_slots}
         # Each family's slot id: the adapter names a slot by its family, never
@@ -689,6 +696,31 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     # ==== Tree API ====
 
+    def configure_page_metrics(
+        self,
+        sample_rate: float,
+        observe: Callable,
+        *,
+        clock: Optional[Callable[[], float]] = None,
+        draws: Optional[list[float]] = None,
+    ) -> None:
+        """Configure native sampling on an empty tree."""
+        self._binding.configure_page_metrics(sample_rate, draws)
+        self._page_metrics_observe = observe if sample_rate else None
+        self._page_metrics_clock = clock if sample_rate else None
+
+    def _observe_page_metrics(self, batch) -> None:
+        # Native calls return owned batches after releasing the tree mutex.
+        if any(batch):
+            self._page_metrics_observe(*batch)
+
+    def record_page_reuse(self, node_id: NodeId, prefix_len: int) -> None:
+        if self._page_metrics_observe is None or prefix_len < self.page_size:
+            return
+        if self._page_metrics_clock is not None:
+            self._binding.set_page_metrics_time(self._page_metrics_clock())
+        self._observe_page_metrics(self._binding.record_page_reuse(node_id, prefix_len))
+
     def reset(self) -> None:
         self._binding.reset()
         # Node handles are never re-minted, so the fresh root gets a new one.
@@ -871,6 +903,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         assert is_write_back == self.is_write_back, (
             "is_write_back must match the core's current config"
         )
+        if self._page_metrics_clock is not None:
+            self._binding.set_page_metrics_time(self._page_metrics_clock())
         binding_result = self._binding.evict_device_leaf(node_id)
         backup = binding_result.backup_kv
         result = EvictDeviceLeafResult(
@@ -887,6 +921,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         return self._binding.mark_write_back_queued(node_id, list(copied))
 
     def demote(self, node_id: NodeId) -> DemoteResult:
+        if self._page_metrics_clock is not None:
+            self._binding.set_page_metrics_time(self._page_metrics_clock())
         binding_result = self._binding.demote(node_id)
         return self._fill_evict_result(binding_result, DemoteResult())
 
@@ -1030,6 +1066,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             self._emit_request_cache_salt
             and key.request_cache_salt is not key.cache_salt
         )
+        if self._page_metrics_clock is not None:
+            self._binding.set_page_metrics_time(self._page_metrics_clock())
         step = self._binding.begin_insert(
             self._bindings.InsertParamsBinding(
                 key=_radix_key_buffer(key),
@@ -1057,6 +1095,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         return self._insert_step_from_binding(step)
 
     def resume_insert(self) -> InsertStepResult:
+        if self._page_metrics_clock is not None:
+            self._binding.set_page_metrics_time(self._page_metrics_clock())
         return self._insert_step_from_binding(self._binding.resume_insert())
 
     def has_ongoing_insert(self) -> bool:
@@ -1410,6 +1450,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         insert_result: Optional[InsertResult] = None,
         pool_storage_result: Optional[PoolTransferResult] = None,
     ) -> None:
+        if self._page_metrics_clock is not None:
+            self._binding.set_page_metrics_time(self._page_metrics_clock())
         actions, mamba_exist = self._binding.commit_hicache_transfers(
             node_id,
             phase.value,
@@ -1458,6 +1500,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         kv_xfer: PoolTransfer,
         comp_xfers: dict[ComponentType, list[PoolTransfer]],
     ) -> list[CacheAction | ComponentAction]:
+        if self._page_metrics_clock is not None:
+            self._binding.set_page_metrics_time(self._page_metrics_clock())
         actions = self._binding.commit_load_back(
             node_id,
             device_indices,
@@ -1467,6 +1511,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         return self._cache_actions_from_tagged(actions)
 
     def drop_subtree_no_host(self, node_id: NodeId) -> DropSubtreeNoHostResult:
+        if self._page_metrics_clock is not None:
+            self._binding.set_page_metrics_time(self._page_metrics_clock())
         binding_result = self._binding.drop_subtree_no_host(node_id)
         result = DropSubtreeNoHostResult(is_dropped=binding_result.dropped)
         return self._fill_evict_result(binding_result, result)

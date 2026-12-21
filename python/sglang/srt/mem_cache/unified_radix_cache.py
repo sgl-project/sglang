@@ -523,6 +523,34 @@ class UnifiedRadixCache(BasePrefixCache):
         }
 
         self.reset()
+        self.page_metrics_enabled = False
+        if (
+            not self.disable
+            and params.enable_kv_cache_page_metrics
+            and params.kv_cache_page_metrics_sample_rate > 0
+            and self.metrics_collector is not None
+        ):
+            # Custom stat loggers may implement only the original eviction metrics.
+            enable = getattr(self.metrics_collector, "enable_page_metrics", None)
+            observe = getattr(self.metrics_collector, "observe_page_metrics", None)
+            if callable(enable) and callable(observe):
+                enable()
+
+                def observe_batch(lifetimes, idle, gaps):
+                    # The callback may run between detaching a victim and
+                    # returning its rows to the allocator. A custom logger
+                    # must never interrupt that transition.
+                    try:
+                        observe(lifetimes, idle, gaps)
+                    except Exception:
+                        logger.warning_once(
+                            "Failed to report KV page metrics", exc_info=True
+                        )
+
+                self.tree_core.configure_page_metrics(
+                    params.kv_cache_page_metrics_sample_rate, observe_batch
+                )
+                self.page_metrics_enabled = True
         logger.info(
             f"Init Unified Radix Cache. Components: {self.tree_components}. "
             f"Tree Core: {type(self.tree_core).__name__}"
@@ -1720,6 +1748,29 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.disable:
             return DecLockRefResult()
         return self.tree_core.dec_lock_ref(node_id, params, skip_swa)
+
+    def record_page_admission(self, req: Req, prefix_len: int) -> None:
+        """Count each request once, after any local load-back commits."""
+        if req.retracted_stain or req.page_metrics_admitted:
+            return
+        req.page_metrics_admitted = True
+        if prefix_len <= 0:
+            return
+        node = req.last_node
+        if is_virtual_node(node):
+            # Later streaming turns borrow the slot's tree lock. The tail
+            # beyond the protected prefix is private to the session.
+            slot = self.session.borrowed_slot(req)
+            if slot is None or slot.lock is None:
+                return
+            node = slot.lock.node
+            prefix_len = min(prefix_len, slot.kv.cache_protected_len)
+        self.record_page_reuse(node, prefix_len)
+
+    def record_page_reuse(self, node_id: NodeId, prefix_len: int) -> None:
+        """Record the admitted device prefix, excluding session-owned KV."""
+        if node_id is not None and not is_virtual_node(node_id) and prefix_len > 0:
+            self.tree_core.record_page_reuse(node_id, prefix_len)
 
     def lock(
         self, node_id: NodeId, skip_lock_components: Sequence[ComponentType] = ()

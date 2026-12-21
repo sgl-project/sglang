@@ -171,6 +171,8 @@ class FullComponent(TreeComponent):
             # both in allocator units (see reclaimable_value_len).
             freed = self.reclaimable_value_len(node)
             self.tree_core.component_evictable_size_[self.component_type] -= freed
+            if self.tree_core.page_metrics is not None:
+                self.tree_core.page_metrics.evict(node.id)
             # NOTE: cd.value = None is deferred to _cascade_evict (Full as trigger)
             # because SWA's free_swa still needs to read Full.value.
             # cd.value = None
@@ -459,6 +461,8 @@ class FullComponent(TreeComponent):
                 cd = n.component_data[ct]
                 n_len = len(cd.host_value)
                 cd.value = device_indices[offset : offset + n_len].clone()
+                if self.tree_core.page_metrics is not None:
+                    self.tree_core.page_metrics.adopt(n)
                 offset += n_len
                 # Full uses leaf sets, not LRU. A value materialized under
                 # lock is protected; the last release moves it to evictable.

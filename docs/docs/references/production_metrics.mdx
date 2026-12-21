@@ -145,6 +145,67 @@ sglang:spec_num_steps{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instru
 sglang:spec_num_draft_tokens{engine_type="unified",model_name="qwen/qwen2.5-0.5b-instruct",moe_ep_rank="0",pp_rank="0",tp_rank="0"} 0.0
 ```
 
+## Sampled KV cache page residency
+
+To measure how long full-attention pages stay on the device, add
+`--enable-metrics --enable-kv-cache-page-metrics` to the server command.
+Both the Python and Rust backends of `UnifiedRadixCache` support these
+Prometheus histograms. The feature is off by default.
+
+| Histogram | Observation |
+| --- | --- |
+| `sglang:kv_cache_page_lifetime_seconds` | Time from cache adoption to device eviction or demotion. |
+| `sglang:kv_cache_page_idle_before_evict_seconds` | Time from the last admitted reuse to eviction or demotion. For a page never reused, this equals its lifetime. |
+| `sglang:kv_cache_page_reuse_gap_seconds` | Time between consecutive admitted reuses of the same resident page. The first reuse starts the clock. |
+
+For example, a page adopted at 0 seconds, reused at 5 and 11 seconds, and
+evicted at 20 seconds contributes a lifetime of 20 seconds, an idle time of
+9 seconds and one reuse gap of 6 seconds.
+
+`--kv-cache-page-metrics-sample-rate` accepts a finite probability from 0 to 1.
+The default of 0.01 samples 1% of page lifetimes on average. Zero disables
+tracking. One tracks every page and can increase CPU and memory use.
+Each logical page gets one sampling decision when the cache adopts it.
+Splitting a radix node preserves that decision and its timestamps. A successful
+HiCache load-back starts a fresh lifetime and the admission consuming the
+restored page counts as its first reuse. Cache reset discards live samples.
+
+Only complete pages in the prefix consumed by an admitted request count.
+Scheduling probes, locks, continuation chunks and readmission after retraction
+do not add reuse events. The histograms exclude sliding-window and recurrent
+state, time in host memory and storage, and allocations outside the cache.
+Lifetime and idle counts cover completed sampled residencies. A frequently
+reused page can contribute many gaps while it is still resident.
+
+All three histograms use finite bucket bounds from 0.001 seconds to 4 hours,
+including 30 minutes, 1 hour, 2 hours and 4 hours. If a quantile falls in the
+`+Inf` bucket, Prometheus returns the highest finite bound.
+
+To replace the bounds for all three histograms, set
+`SGLANG_BUCKET_KV_CACHE_PAGE_DURATION` to an increasing, comma-separated list
+of seconds, for example `0.1,1,10,60,600,1800,3600,7200,14400,28800`.
+Leaving it unset or empty uses the defaults.
+
+The following query estimates the 95th percentile of idle time for pages
+evicted in the last ten minutes on each scheduler rank. The ten-minute window
+applies to eviction events. A page can have been idle for hours.
+
+```promql
+histogram_quantile(
+  0.95,
+  sum by (instance, cache_type, tp_rank, pp_rank, dp_rank, le) (
+    rate(sglang:kv_cache_page_idle_before_evict_seconds_bucket[10m])
+  )
+)
+```
+
+The labels follow the radix cache collector, including any extra metric labels.
+With DP attention, `tp_rank` and `dp_rank` identify attention ranks.
+To combine ranks, sum bucket rates across ranks before computing the quantile
+and keep `le`. Each rank contributes observations for its own shard, so a sum
+of counts across ranks can include multiple observations for the same prefix.
+Use the same bucket bounds and sampling rate across the instances you aggregate.
+
 ## Request-level time per output token (TPOT)
 
 `sglang:request_time_per_output_token_seconds` records TPOT once per successfully finished request:

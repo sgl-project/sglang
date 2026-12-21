@@ -617,5 +617,7 @@ POSITIONAL_FIELD_ORDER = (
     "kv_cache_dtype_skip_layers",
     "enable_xpu_monokernel",
     "mm_decode_slots",
+    "enable_kv_cache_page_metrics",
+    "kv_cache_page_metrics_sample_rate",
 )
 # fmt: on

@@ -729,6 +729,9 @@ class PrefillAdder:
             )
             return
 
+        if getattr(self.tree_cache, "page_metrics_enabled", False):
+            self.tree_cache.record_page_admission(req, prefix_len)
+
         if prefix_len > 0:
             device_hit, host_hit, storage_hit = split_cached_prefix_by_tier(
                 prefix_len=prefix_len,
