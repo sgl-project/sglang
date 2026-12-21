@@ -3627,6 +3627,22 @@ def apply_fp8_linear(
     # When the number of token is 1,
     # per-token scale has shape (1, 1), per-tensor scale has shape (1) or ().
     per_tensor_activations = (x_scale.numel() == 1) and x_scale.dim() < 2
+    if (
+        per_tensor_activations
+        and _use_aiter_ck
+        and USE_ROWWISE_TORCH_SCALED_MM
+        and compressed_tensor_quant
+        and not allow_aiter_preshuffle
+        and use_per_token_if_dynamic
+        and not per_tensor_weights
+        and weight_scale.numel() == weight.shape[1]
+        and weight.shape[0] % 16 == 0
+        and weight.shape[1] % 16 == 0
+    ):
+        # Rowwise GEMM needs one copy of the original scale per quantized row,
+        # including any rows added by activation padding.
+        x_scale = x_scale.reshape(1, 1).expand(qinput.shape[0], 1).contiguous()
+        per_tensor_activations = False
     rowwise_scale_layout_supported = not _is_xpu or (
         x_scale.ndim == 2
         and x_scale.shape[1] == 1
@@ -3644,9 +3660,6 @@ def apply_fp8_linear(
             or _use_aiter_ck
         )
     ):
-        # into this sector means use dynamic per-token-per-channel quant
-        # per-token scale quant for input matrix, every row(one token) have one scale factor
-        # per-channel scale quant for weight matrix, every col(one channel) have one scale factor
         # Must agree with the load-time predicate that decides whether the
         # weight was pre-shuffled; an unshuffled weight through the aiter path
         # (or a shuffled one through torch._scaled_mm) silently returns garbage.

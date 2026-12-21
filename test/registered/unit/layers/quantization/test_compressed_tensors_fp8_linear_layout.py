@@ -37,6 +37,7 @@ class TestCompressedTensorsFP8LinearLayout(unittest.TestCase):
             (96, 256, False, False),
             (512, 256, False, True),
             (512, 256, True, False),
+            (128, 272, True, False),
         ):
             with self.subTest(n=n, k=k, static=static):
                 self._check_forward(n, k, static, preshuffled)
@@ -97,6 +98,7 @@ class TestCompressedTensorsFP8LinearLayout(unittest.TestCase):
                 # Force saturation under the calibrated scale while dynamic
                 # quantization can preserve the largest input in each row.
                 x[:, 0] = 128
+                x[:, 1] = 1.09375
                 calibrated_scale = scale * (2 if is_gfx942_supported() else 1)
                 torch.testing.assert_close(
                     layer.input_scale, calibrated_scale.squeeze()
@@ -106,6 +108,7 @@ class TestCompressedTensorsFP8LinearLayout(unittest.TestCase):
                 bf16_reference = (
                     q_static.to(expected_weight.dtype).float() * calibrated_scale
                 )
+                self.assertTrue((bf16_reference[:, 1] != x[:, 1]).all().item())
                 q_dynamic, dynamic_scale = fp8_utils.scaled_fp8_quant(
                     x, use_per_token_if_dynamic=True
                 )
@@ -152,6 +155,20 @@ class TestCompressedTensorsFP8LinearLayout(unittest.TestCase):
             result = scheme.apply_weights(layer, activation)
 
         self.assertEqual(torch_mm.call_count, int(not preshuffled))
+        if not preshuffled:
+            qinput, _ = torch_mm.call_args.args
+            kwargs = torch_mm.call_args.kwargs
+            self.assertEqual(kwargs["out_dtype"], torch.bfloat16)
+            self.assertEqual(kwargs["scale_a"].shape, (qinput.shape[0], 1))
+            torch.testing.assert_close(kwargs["scale_b"], layer.weight_scale.T)
+            if isinstance(activation, tuple):
+                expected_scale = activation[1].reshape(-1, 1)
+            else:
+                expected_scale = layer.input_scale
+            if expected_scale is not None:
+                torch.testing.assert_close(
+                    kwargs["scale_a"], expected_scale.expand(qinput.shape[0], 1)
+                )
         self.assertEqual(
             ptpc_mm.call_count, int(preshuffled and not isinstance(activation, tuple))
         )
