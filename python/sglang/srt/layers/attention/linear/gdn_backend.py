@@ -1085,6 +1085,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             or pool.linear_replayssm_cache_len == 1
         ):
             return
+        # Decode and verify graph replay views lack logical_forward_mode.
+        if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            return
         # Eager relabels MIXED as EXTEND. A DP-padded decode still runs the
         # decode kernel and has already advanced its cursor.
         mode = forward_batch.logical_forward_mode
