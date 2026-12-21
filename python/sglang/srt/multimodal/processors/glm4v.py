@@ -6,6 +6,7 @@ from typing import List, Tuple, Union
 import numpy as np
 import torch
 from transformers import ProcessorMixin
+from transformers.image_processing_utils import BaseImageProcessor
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
@@ -21,6 +22,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
+    retry_on_cpu_after_gpu_oom,
 )
 from sglang.srt.utils import is_cuda, print_warning_once
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
@@ -624,6 +626,117 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         )
         return mrope_positions.squeeze(1), mrope_position_delta
 
+    def _preprocess_images_direct(self, images, *, processor=None):
+        processor = processor or self._processor
+        image_kwargs = dict(self.image_config or {})
+        image_kwargs["images"] = images
+        image_kwargs["return_tensors"] = "pt"
+
+        processor_device = None
+        if (
+            hasattr(processor, "image_processor")
+            and isinstance(processor.image_processor, BaseImageProcessor)
+            and not self.disable_fast_image_processor
+        ):
+            processor_device = self._fast_image_processor_device(processor)
+            if processor_device is not None:
+                image_kwargs["device"] = processor_device
+
+        def _run(device, run_kwargs):
+            with self._temporary_fast_processor_cuda_pool(device):
+                out = processor.image_processor(**run_kwargs)
+                self._move_processor_output_to_cpu(out)
+            return out
+
+        def _run_cpu():
+            cpu_images = [
+                img.to("cpu") if isinstance(img, torch.Tensor) else img
+                for img in images
+            ]
+            return _run("cpu", {**image_kwargs, "images": cpu_images, "device": "cpu"})
+
+        return retry_on_cpu_after_gpu_oom(
+            lambda: _run(processor_device, image_kwargs),
+            _run_cpu,
+            device=image_kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            what=f"Multimodal preprocessing of {len(images)} image(s)",
+        )
+
+    async def _process_image_input_ids_async(
+        self,
+        image_data: List[Union[str, bytes]],
+        input_ids_list: List[int],
+    ) -> MultimodalProcessorOutput:
+        images, _, _ = await self._load_media_lists(
+            image_data,
+            None,
+            None,
+            audio_sample_rate=None,
+            discard_alpha_channel=True,
+            video_decode_device=self._video_decode_device,
+            gpu_image_decode=self._gpu_image_decode_override,
+        )
+        if self.mm_processor_executor is None:
+            with self._on_base_gpu():
+                ret = self._preprocess_images_direct(images)
+        else:
+            ret = await self.mm_processor_executor.run(
+                self._preprocess_images_direct,
+                images,
+            )
+        image_grid_thw = ret.get("image_grid_thw")
+        if image_grid_thw is None:
+            raise ValueError("GLM image_processor output missing image_grid_thw")
+
+        merge_size = int(
+            getattr(
+                getattr(self._processor, "image_processor", None),
+                "merge_size",
+                GLM_VIDEO_MERGE_SIZE,
+            )
+        )
+        counts = [
+            (int(t) * int(h) * int(w)) // (merge_size * merge_size)
+            for t, h, w in image_grid_thw.tolist()
+        ]
+        expanded = self._expand_input_ids(
+            input_ids_list, counts, self.mm_tokens.image_token_id
+        )
+        input_ids = torch.tensor(expanded, dtype=torch.long)
+
+        mm_items = self.collect_mm_items_from_processor_output(ret)
+        for mm_item in mm_items:
+            if mm_item.offsets is None:
+                mm_item.offsets = self.get_mm_item_offsets(
+                    input_ids=input_ids,
+                    mm_tokens=self.mm_tokens,
+                    modality=mm_item.modality,
+                )
+
+        from sglang.srt.managers.mm_utils import get_new_expanded_mm_items
+
+        mm_items = get_new_expanded_mm_items(mm_items)
+        mm_items = self._finalize_mm_items(mm_items, images=images)
+
+        attention_mask = torch.ones_like(input_ids).unsqueeze(0)
+        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
+            input_ids=input_ids.unsqueeze(0),
+            hf_config=self.hf_config,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=None,
+            attention_mask=attention_mask,
+        )
+        mrope_positions = mrope_positions.squeeze(1)
+
+        return MultimodalProcessorOutput(
+            input_ids=input_ids.tolist(),
+            mm_items=mm_items,
+            im_token_id=self.mm_tokens.image_token_id,
+            video_token_id=self.mm_tokens.video_token_id,
+            mrope_positions=mrope_positions,
+            mrope_position_delta=mrope_position_delta,
+        )
+
     async def process_mm_data_async(
         self,
         image_data: List[Union[str, bytes]],
@@ -634,6 +747,24 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
     ):
         # Bare base64 video must use SGLang's decoder because HF treats it as a path-like string.
         video_urls, video_configs = split_glm_video_items(request_obj.video_data)
+        # Fast path for router-forwarded pre-tokenized image chats: skip both
+        # tokenizer.decode() and HF processor text re-tokenization.
+        if (
+            isinstance(input_text, list)
+            and not video_urls
+            and image_data
+            and all(item is not None and not isinstance(item, dict) for item in image_data)
+        ):
+            placeholder_count = input_text.count(self.mm_tokens.image_token_id)
+            if placeholder_count == 0:
+                raise ValueError(
+                    f"Received {len(image_data)} image(s), but the prompt has no "
+                    f"{self.IMAGE_TOKEN} placeholder. Check the chat template or "
+                    "input token IDs."
+                )
+            if placeholder_count == len(image_data):
+                return await self._process_image_input_ids_async(image_data, input_text)
+
         video_processor = getattr(self._processor, "video_processor", None)
         default_video_config = glm_processor_video_config(video_processor)
         default_video_config.update(self.video_config)
