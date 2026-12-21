@@ -20,6 +20,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
 )
 from sglang.srt.layers.attention.qsa.mqa import (
     HAS_TILELANG,
+    _qsa_decode_padded_heads,
     qsa_mqa_decode,
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
@@ -39,7 +40,6 @@ from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils import is_npu
-from sglang.srt.utils.device import is_gfx95_supported
 
 _is_npu = is_npu()
 
@@ -839,11 +839,7 @@ class QSAIndexer(MultiPlatformOp):
                 )
         q_heads_padded = None
         if is_decode_or_spec:
-            # The tilelang decode MQA kernel needs query heads in multiples of 8.
-            q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
-            if is_gfx95_supported():
-                # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
-                q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
+            q_heads_padded = _qsa_decode_padded_heads(self.index_n_heads)
         layout = indexer_metadata.prefill_tp_layout
         q, token_k, state_stored = self.project_qk(
             hidden_states,
