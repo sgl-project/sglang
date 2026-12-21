@@ -415,7 +415,8 @@ struct AllGatherSegs {
   __quickreduce_device_inline__ static int seg_of(SegTable const& t, uint32_t o) {
     int s = 0;
 #pragma unroll
-    for (int p = 1; p < kMaxSegs; p++) s += o >= t.off[p] ? 1 : 0;
+    for (int p = 1; p < kMaxSegs; p++)
+      s += o >= t.off[p] ? 1 : 0;
     return s;
   }
 
