@@ -1,4 +1,4 @@
-name: Cleanup qwen38-fn-gb300 intermediate Docker Hub tags
+name: Cleanup glm53-fp8kv-rubin intermediate Docker Hub tags
 on:
   push:
     branches: [nvidia/cleanup-qwen38-vr200-tags]
@@ -8,18 +8,18 @@ jobs:
   cleanup:
     runs-on: ubuntu-latest
     steps:
-      - name: Delete intermediate tags (keeps qwen38-fn-gb300-291e2cb)
+      - name: Delete intermediate tags (final image is lmsysorg/sglang-agentx:glm53-fp8kv-rubin-c3a62de)
         env:
           DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          TAGS: "qwen38-fn-gb300-bbbe528 qwen38-fn-gb300-bbbe528-unlabelled qwen38-fn-gb300-c8fee7c qwen38-fn-gb300-c8fee7c-unlabelled qwen38-fn-gb300-1cb9601 qwen38-fn-gb300-1cb9601-unlabelled qwen38-fn-gb300-70d8dfe qwen38-fn-gb300-70d8dfe-unlabelled qwen38-fn-gb300-7bac562 qwen38-fn-gb300-7bac562-unlabelled qwen38-fn-gb300-7b6b75e qwen38-fn-gb300-7b6b75e-unlabelled qwen38-fn-gb300-291e2cb-unlabelled"
+          TAGS: "glm53-fp8kv-rubin-aabb3f7 glm53-fp8kv-rubin-66d7ab0 glm53-fp8kv-rubin-c569263"
         run: |
           set -u
           JWT=$(curl -sf -H 'Content-Type: application/json' -d "{\"username\":\"$DH_USER\",\"password\":\"$DH_TOKEN\"}" https://hub.docker.com/v2/users/login | jq -r .token)
           [ -n "$JWT" ] && [ "$JWT" != null ] || { echo "login failed"; exit 1; }
           fail=0
           for t in $TAGS; do
-            case "$t" in qwen38-fn-gb300-291e2cb) echo "refuse $t"; exit 1;; qwen38-fn-gb300-*) ;; *) echo "refuse $t"; exit 1;; esac
+            case "$t" in glm53-fp8kv-rubin-aabb3f7|glm53-fp8kv-rubin-66d7ab0|glm53-fp8kv-rubin-c569263) ;; *) echo "refuse $t"; exit 1;; esac
             code=$(curl -s -o /tmp/r -w '%{http_code}' -X DELETE -H "Authorization: Bearer $JWT" "https://hub.docker.com/v2/repositories/lmsysorg/sglang/tags/$t/")
             echo "$t $code $(head -c 200 /tmp/r)"
             [ "$code" = 204 ] || [ "$code" = 404 ] || fail=1
