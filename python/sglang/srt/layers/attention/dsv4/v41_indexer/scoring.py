@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_scores import (
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+    VerifyWorkspace,
     finish_paged_indexer_topk,
     finish_prefill_indexer_topk,
     flat_selection_slots,
@@ -363,7 +364,7 @@ def sharded_dense_prefill_topk(
 # ---------- torch ----------
 
 
-# Arbitrary cap on one bf16 [rows, heads, lc] score chunk; transients run ~3x this.
+# Arbitrary soft cap on one BF16 [rows, heads, lc] score chunk.
 _TORCH_SCORE_BUDGET_BYTES = 1 << 30
 
 
@@ -424,27 +425,17 @@ def prefill_requests(
             inputs.req_pool_indices, repeats, output_size=pos.numel()
         )
     assert inputs.seq_lens_cpu is not None
-    # First flattened-K column of each request row, as inputs.k_slots lays them out.
-    k_starts = dict(
-        zip(
-            inputs.req_pool_indices.tolist(),
-            itertools.accumulate((s // ratio for s in inputs.seq_lens_cpu), initial=0),
-        )
-    )
     inputs.reset_outputs()
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
     topk = indexer.index_topk
-    for r in torch.unique_consecutive(req).tolist():
-        tok = (req == r).nonzero().squeeze(1)
-        lens = compress_lens[tok]
-        lc = int(lens.max().item())
+    for k_start, tok, lens, lc in _request_rows(inputs, req, compress_lens):
         if lc == 0:
             continue
         j = torch.arange(lc, device=pos.device)
-        slots = inputs.k_slots[k_starts[r] : k_starts[r] + lc]
+        slots = inputs.k_slots[k_start : k_start + lc]
         # Dequantize only this request's visible K rows; the table is pool-sized.
         index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
         # Keep BF16 GEMM output rows aligned for Hopper tensor-core kernels.
@@ -468,6 +459,38 @@ def prefill_requests(
                 candidate_block_size=candidate_block_size,
             ),
         )
+
+
+def _request_rows(
+    inputs: PrefillInputs,
+    req: torch.Tensor,
+    compress_lens: torch.Tensor,
+) -> Iterator[tuple[int, torch.Tensor, torch.Tensor, int]]:
+    """Yield the K offset, query rows, per-row lengths and visible K width."""
+    widths = [s // inputs.compress_ratio for s in inputs.seq_lens_cpu]
+    starts = itertools.accumulate(widths, initial=0)
+    rows = inputs.rows_per_request
+    if (
+        inputs.rows_grouped
+        and rows is not None
+        and len(rows) == len(widths)
+        and sum(rows) == compress_lens.numel()
+    ):
+        tokens = torch.arange(compress_lens.numel(), device=compress_lens.device)
+        start = 0
+        for k_start, n, width in zip(starts, rows, widths):
+            if n:
+                end = start + n
+                yield k_start, tokens[start:end], compress_lens[start:end], width
+                start = end
+        return
+
+    # A CP rank may not hold the newest row, so use the actual local positions.
+    by_req = dict(zip(inputs.req_pool_indices.tolist(), starts))
+    for r in torch.unique_consecutive(req).tolist():
+        tok = (req == r).nonzero().squeeze(1)
+        lens = compress_lens[tok]
+        yield by_req[r], tok, lens, int(lens.max().item())
 
 
 def _score_chunks(
@@ -571,6 +594,7 @@ def decode_scores(
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
     candidate_mask: Optional[torch.Tensor] = None,
+    workspace: Optional[VerifyWorkspace] = None,
     compute_topk_plan: bool = True,
 ) -> Optional[DecodeScores | PagedDecodeScores]:
     """None when there is no row, or nothing visible yet."""
@@ -612,6 +636,7 @@ def decode_scores(
             lmax,
             ratio,
             candidate_mask,
+            workspace=workspace,
             rows_per_request=(
                 metadata.rows_per_request
                 if inputs.is_verify
