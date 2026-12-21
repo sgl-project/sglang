@@ -155,5 +155,10 @@ class TestStopStrSpeculative(unittest.TestCase):
         req.check_match_stop_str_prefix()
         self.assertEqual(len(calls), 2)
 
+        # A regex-only request has no stop-prefix check to share a tail with.
+        regex_only = _make_req([60, 61], stop_regex=[r"Z$"])
+        regex_only.update_finish_state()
+        self.assertIsNone(regex_only._stop_tail_cache)
+
 if __name__ == "__main__":
     unittest.main()

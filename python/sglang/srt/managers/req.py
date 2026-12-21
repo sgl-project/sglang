@@ -1299,6 +1299,9 @@ class Req(ReqDllmMixin):
 
         tail_len = self._stop_match_tail_len(new_accepted_len)
         tail_ids = self.output_ids[-tail_len:]
+        # Only the stop-prefix check reuses a tail, and it reads only stop strings.
+        if not self.sampling_params.stop_strs:
+            return self.tokenizer.decode(tail_ids)
         cached = self._stop_tail_cache
         if cached is not None and cached[0] == tail_ids:
             return cached[1]
