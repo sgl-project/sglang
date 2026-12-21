@@ -608,6 +608,30 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                 self.assertEqual(checkpoint, expected)
                 self.assertEqual(req.skip_radix_cache_insert, not expected)
 
+    def test_stateless_verify_skips_progress_even_on_finish(self):
+        tree = SimpleNamespace(supports_mamba=lambda: False)
+        processor = replace(_make_processor(), tree_cache=tree)
+        with (
+            get_context().override_server_args(speculative_algorithm="EAGLE"),
+            patch.object(VerifyProgress, "from_result") as progress,
+        ):
+            for finished in (False, True):
+                req = _make_req(1)
+                if finished:
+                    req.finished_reason = FINISH_ABORT()
+                result = _make_result(3, [3], [4, 5, 6])
+                result.num_correct_drafts_per_req_cpu = [2]
+                processor._handle_finish_state_updated_req(
+                    req,
+                    _FakeBatch([req]),
+                    result,
+                    0,
+                    None,
+                    release_ops=[],
+                    output_emitted=True,
+                )
+            progress.assert_not_called()
+
     def test_existing_request_veto_is_preserved(self):
         req = _make_req(1)
         req.finished_reason = FINISH_ABORT()

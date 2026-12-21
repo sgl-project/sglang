@@ -49,6 +49,20 @@ def _storage(batch: ScheduleBatch):
     return kv_storage_of(batch.req_to_token_pool, batch.token_to_kv_pool_allocator)
 
 
+def _pool_tracks_decode_state(batch: ScheduleBatch) -> bool:
+    state = batch.token_to_kv_pool_allocator.state
+    return state is not None and state.tracks_decode_state
+
+
+def needs_verify_progress(
+    tree_cache: BasePrefixCache | None, batch: ScheduleBatch
+) -> bool:
+    """Even without a plan, a live recurrent state may need a publication veto."""
+    return batch.decode_tracking is not None or (
+        tree_cache is not None and tree_cache.supports_mamba()
+    )
+
+
 def decode_tracking_needs_sync(batch: ScheduleBatch, *, max_span: int | None) -> bool:
     """Settle before another launch if both steps could write a checkpoint.
 
@@ -56,7 +70,10 @@ def decode_tracking_needs_sync(batch: ScheduleBatch, *, max_span: int | None) ->
     spanning at most one interval cannot cross twice. Use only rank-invariant
     bounds so idle and busy attention ranks make the same decision.
     """
-    if not get_exec().mamba.enable_mamba_decode_tracking:
+    if (
+        not get_exec().mamba.enable_mamba_decode_tracking
+        or not _pool_tracks_decode_state(batch)
+    ):
         return False
     interval = mamba_track_grid(batch.tree_cache.page_size)
     return max_span is None or 2 * max_span > interval
@@ -71,7 +88,7 @@ def prepare_decode_tracking(batch: ScheduleBatch) -> None:
     interval = mamba_track_grid(batch.tree_cache.page_size)
     remainders = batch.seq_lens_cpu % interval
     mask = remainders == 0
-    if batch.has_bidir_reqs:
+    if batch.has_bidir_reqs and mask.any():
         for i, req in enumerate(batch.reqs):
             if req.bidir_prefix_len >= 0:
                 mask[i] = False
@@ -178,10 +195,7 @@ def _cancel_boundary_slots(batch: ScheduleBatch) -> None:
 def prepare_verify_tracking(batch: ScheduleBatch, *, max_span: int | None) -> None:
     """Bind logical positions before forward isolation snapshots the batch."""
     config = get_exec().mamba
-    if (
-        not config.enable_mamba_extra_buffer
-        or not batch.token_to_kv_pool_allocator.state.tracks_decode_state
-    ):
+    if not config.enable_mamba_extra_buffer or not _pool_tracks_decode_state(batch):
         return
     if config.enable_mamba_extra_buffer_lazy:
         interval = mamba_track_grid(batch.tree_cache.page_size)

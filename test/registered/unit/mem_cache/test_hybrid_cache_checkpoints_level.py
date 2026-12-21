@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows, kv_storage_of
 from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceSlot
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -589,7 +590,13 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
     def test_overlap_bound_includes_the_root_and_idle_ranks(self):
         # A pair of windows spanning exactly one grid can cross only once.
         sched = SimpleNamespace(require_mlp_sync=False, is_mixed_chunk=False)
-        batch = ScheduleBatch(reqs=[], tree_cache=SimpleNamespace(page_size=64))
+        batch = ScheduleBatch(
+            reqs=[],
+            tree_cache=SimpleNamespace(page_size=64),
+            token_to_kv_pool_allocator=SimpleNamespace(
+                state=SimpleNamespace(tracks_decode_state=True)
+            ),
+        )
         for algorithm, width, early in (
             (SpeculativeAlgorithm.DFLASH, 32, False),
             (SpeculativeAlgorithm.DFLASH, 33, True),
@@ -611,11 +618,46 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                     Scheduler.should_process_last_batch_early(sched, batch), early
                 )
 
+    def test_wide_verify_sync_depends_on_the_pool_even_after_prefill(self):
+        sched = SimpleNamespace(require_mlp_sync=False, is_mixed_chunk=False)
+        state = SimpleNamespace(tracks_decode_state=False)
+        batch = ScheduleBatch(
+            reqs=[],
+            tree_cache=SimpleNamespace(page_size=64),
+            token_to_kv_pool_allocator=SimpleNamespace(state=state),
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+        )
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer",
+                mamba_track_interval=64,
+                _mamba_cache_chunk_size=64,
+                speculative_algorithm="DFLASH",
+                speculative_num_draft_tokens=33,
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get",
+                return_value=False,
+            ),
+        ):
+            for mode in (ForwardMode.IDLE, ForwardMode.EXTEND, ForwardMode.DECODE):
+                batch.forward_mode = mode
+                for tracks in (False, True):
+                    with self.subTest(mode=mode, tracks=tracks):
+                        state.tracks_decode_state = tracks
+                        self.assertEqual(
+                            Scheduler.should_process_last_batch_early(sched, batch),
+                            tracks,
+                        )
+
     def test_overlap_uses_the_largest_possible_verify(self):
         sched = SimpleNamespace(require_mlp_sync=False, is_mixed_chunk=False)
         batch = ScheduleBatch(
             reqs=[],
             tree_cache=SimpleNamespace(page_size=64),
+            token_to_kv_pool_allocator=SimpleNamespace(
+                state=SimpleNamespace(tracks_decode_state=True)
+            ),
             spec_algorithm=SpeculativeAlgorithm.EAGLE,
         )
         with get_context().override_server_args(

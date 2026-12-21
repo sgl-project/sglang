@@ -44,6 +44,7 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.decode_tracking import (
+    needs_verify_progress,
     settle_decode_tracking,
     settle_mixed_decode,
 )
@@ -1924,7 +1925,12 @@ class SchedulerBatchResultProcessor:
             req,
             batch,
             i,
-            verify=VerifyProgress.from_result(req, result, i),
+            verify=(
+                VerifyProgress.from_result(req, result, i)
+                if result.num_correct_drafts_per_req_cpu is not None
+                and needs_verify_progress(self.tree_cache, batch)
+                else None
+            ),
         )
 
         if req.finished():

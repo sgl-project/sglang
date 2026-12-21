@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.decode_tracking import (
     DecodeBoundaries,
     DecodeTracking,
     plan_verify_tracking,
+    prepare_decode_tracking,
     resolve_verify_track_indices,
     settle_decode_tracking,
 )
@@ -250,6 +251,32 @@ class TestMambaDecodeTrackingPolicy(unittest.TestCase):
         self.assertEqual(req.kv.mamba_last_track_seqlen, TRACK_INTERVAL)
         self.assertEqual(req.kv.mamba_last_track_idx, 0)
         self.assertEqual(req.kv.mamba_next_track_idx, 1)
+
+    def test_bidir_rows_are_checked_only_on_boundary_steps(self):
+        req, batch = _make_batch()
+        batch.has_bidir_reqs = True
+        batch.req_to_token_pool = SimpleNamespace(
+            req_index_to_mamba_ping_pong_track_buffer_mapping=torch.tensor([[10, 11]])
+        )
+        batch.req_pool_indices = torch.tensor([0])
+        req.kv.mamba_next_track_idx = 0
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer",
+                mamba_track_interval=TRACK_INTERVAL,
+                _mamba_cache_chunk_size=TRACK_INTERVAL,
+            ),
+            patch.object(torch.Tensor, "pin_memory", lambda self: self),
+        ):
+            # A non-boundary pass should not even inspect the per-row prefix.
+            req.bidir_prefix_len = MagicMock()
+            prepare_decode_tracking(batch)
+            self.assertEqual(batch.decode_tracking.boundaries.mask, (False,))
+            batch.seq_lens_cpu.fill_(TRACK_INTERVAL)
+            for prefix, expected in ((1, False), (-1, True)):
+                req.bidir_prefix_len = prefix
+                prepare_decode_tracking(batch)
+                self.assertEqual(batch.decode_tracking.boundaries.mask, (expected,))
 
     def test_prefill_extra_buffer_remains_enabled_when_decode_tracking_is_disabled(
         self,
