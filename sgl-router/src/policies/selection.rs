@@ -1536,6 +1536,7 @@ mod tests {
                         total_prefill_uncached_tokens: 0,
                         total_prefill_busy_us: 0,
                     }),
+                    telemetry: None,
                 };
                 table.set(&worker.url, dp_rank, load, now);
             }
