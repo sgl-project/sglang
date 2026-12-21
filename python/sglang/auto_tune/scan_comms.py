@@ -44,6 +44,19 @@ SCAN_DIRS: Tuple[str, ...] = (
 )
 
 _AR_METHOD = re.compile(r"(all_?reduce|fly_ar)", re.IGNORECASE)
+# Methods that ``all_reduce_worker._pick_collective`` can dispatch.
+CALLABLE_METHODS = frozenset(
+    {
+        "all_reduce",
+        "allreduce",
+        "custom_all_reduce",
+        "quick_all_reduce",
+        "pcie_ipc_all_reduce",
+        "outplace_all_reduce",
+        "fly_ar",
+        "lamport_all_reduce",
+    }
+)
 _EXCLUDE_PREFIXES = ("_", "should", "init", "uses", "supports")
 _EXCLUDE_SUBSTRINGS = ("fused", "rmsnorm")
 _EXCLUDE_SUFFIXES = ("rms", "residual", "add")
@@ -61,7 +74,7 @@ _QUANT_PARAMETER = "quantization"
 
 DEFAULT_OUTPUT_NAME = "scan_comms.csv"
 
-_COMM_NAME = re.compile(r"(AllReduce|Allreduce|Communicator|All2AllManager)$")
+_COMM_NAME = re.compile(r"(AllReduce|Allreduce|Communicator)$")
 
 _QUANT_CLASS = re.compile(r"QuickAllReduce(Int4|INT4|INT8|INT6|INT3|FP8|FP)$")
 
@@ -294,9 +307,31 @@ def run_regimes(item: FoundComm, quant: str) -> Tuple[str, ...]:
     return tuple(dict.fromkeys(name for name in (quant, "FP") if name in regimes))
 
 
+def resolve_kind(methods: Sequence[str], quant_suffix: str = "") -> str:
+    """Map scanned method names (and optional quant suffix) to one backend adapter kind, or ``""``."""
+    names = set(methods)
+    if quant_suffix or ("allreduce" in names and "quick_all_reduce" not in names):
+        return "quant"
+    if "quick_all_reduce" in names:
+        return "quick"
+    if "custom_all_reduce" in names:
+        return "custom"
+    if "pcie_ipc_all_reduce" in names:
+        return "pcie"
+    if "fly_ar" in names:
+        return "fly"
+    if "outplace_all_reduce" in names:
+        return "outplace"
+    if "all_reduce" in names:
+        return "plain"
+    if "lamport_all_reduce" in names:
+        return "lamport"
+    return ""
+
+
 def _call_methods(item: FoundComm) -> bool:
     """Whether the class body defines a collective this tuner can call."""
-    return bool(item.quant or set(item.methods) & _COMM_METHODS)
+    return bool(resolve_kind(item.methods, item.quant))
 
 
 def _entry_matches(qualname: str, entry: str) -> bool:
@@ -330,6 +365,7 @@ class ScannedParams(TypedDict):
     """What the scan knows about one class, before a process group exists."""
 
     qualname: str
+    kind: str
     methods: Tuple[str, ...]
     quant_suffix: str
     quant: str
@@ -399,19 +435,47 @@ def backend_plan(
         lift_cap = (
             ignore_acr_max_size if item.qualname in aiter_names else ignore_scr_max_size
         )
+        primary_methods = tuple(
+            m for m in item.methods if m != "lamport_all_reduce"
+        )
+        primary_kind = resolve_kind(primary_methods, item.quant)
         for regime in running:
-            name = item.qualname if len(running) == 1 else f"{item.qualname}@{regime}"
-            plan[name] = {
+            if primary_kind:
+                name = (
+                    item.qualname
+                    if len(running) == 1
+                    else f"{item.qualname}@{regime}"
+                )
+                plan[name] = {
+                    "opener": "scanned",
+                    "params": {
+                        "qualname": item.qualname,
+                        "kind": primary_kind,
+                        "methods": primary_methods or item.methods,
+                        "quant_suffix": item.quant,
+                        "quant": regime,
+                        "lift_cap": bool(lift_cap),
+                        "cast_bf16_to_fp16": bool(qr_cast_bf16_to_fp16),
+                        "quant_env": item.env,
+                        "cast_env": item.cast_env,
+                    },
+                }
+        if "lamport_all_reduce" in item.methods:
+            lamport_name = (
+                f"{item.qualname}@lamport" if primary_kind else item.qualname
+            )
+            plan[lamport_name] = {
                 "opener": "scanned",
                 "params": {
                     "qualname": item.qualname,
-                    "methods": item.methods,
-                    "quant_suffix": item.quant,
-                    "quant": regime,
-                    "lift_cap": bool(lift_cap),
-                    "cast_bf16_to_fp16": bool(qr_cast_bf16_to_fp16),
-                    "quant_env": item.env,
-                    "cast_env": item.cast_env,
+                    "kind": "lamport",
+                    "methods": ("lamport_all_reduce",),
+                    "quant_suffix": "",
+                    "quant": running[0],
+                    "lift_cap": False,
+                    "cast_bf16_to_fp16": False,
+                    "quant_env": "",
+                    "cast_env": "",
                 },
             }
     return plan, tuple(skipped), tuple(defaulted), tuple(left_out)
@@ -605,8 +669,10 @@ def _select_methods(methods: Sequence[str]) -> Tuple[str, ...]:
     """Select the competition method(s) for a class.
 
     - If an ``outplace*`` method exists alongside others, pick it.
+    - Otherwise preserve specialized entry points (``quick_all_reduce``, ``custom_all_reduce``)
+      before falling back to ``all_reduce`` or the first surviving method, so the worker
+      dispatches the same path the server uses (env setup, cap lifting, graph registration).
     - Keep ``lamport_all_reduce`` as a separate gfx1250 entry when present.
-    - When both ``all_reduce`` and ``custom_all_reduce`` survive, prefer ``all_reduce``.
     """
     out: List[str] = []
     lamport = [m for m in methods if m == "lamport_all_reduce"]
@@ -616,6 +682,10 @@ def _select_methods(methods: Sequence[str]) -> Tuple[str, ...]:
             outplace = [m for m in rest if m.lower().startswith("outplace")]
             if outplace:
                 out.append(outplace[0])
+            elif "quick_all_reduce" in rest:
+                out.append("quick_all_reduce")
+            elif "custom_all_reduce" in rest:
+                out.append("custom_all_reduce")
             elif "all_reduce" in rest:
                 out.append("all_reduce")
             else:

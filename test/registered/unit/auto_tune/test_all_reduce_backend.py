@@ -16,7 +16,9 @@ from pathlib import Path
 from unittest import mock
 
 import torch
+from sglang.auto_tune import all_reduce_backends as backends
 from sglang.auto_tune import all_reduce_worker as worker
+from sglang.auto_tune.scan_comms import resolve_kind
 from sglang.auto_tune.round import COLUMNS, csv_files, read_meta, read_notes
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -381,17 +383,26 @@ class ReadFactsTest(CustomTestCase):
         def close(self):
             pass
 
+    def _params(self, kind="plain", **overrides):
+        base = {
+            "qualname": "fake.Comm",
+            "kind": kind,
+            "methods": ("all_reduce",),
+            "quant_suffix": "",
+            "quant": "FP",
+            "lift_cap": False,
+            "cast_bf16_to_fp16": True,
+            "quant_env": "",
+            "cast_env": "",
+        }
+        base.update(overrides)
+        return base
+
     def test_a_class_that_declares_nothing_gets_the_values_its_caller_assumes(self):
-        facts = worker.read_facts(self.Bare())
-        self.assertEqual(facts.min_bytes, 0)
-        self.assertEqual((facts.disabled, facts.available, facts.device), (None,) * 3)
-        self.assertEqual(
-            (facts.has_preload, facts.has_custom_ar_check, facts.tracks_capturing),
-            (False, False, False),
-        )
-        self.assertTrue(facts.has_plain_all_reduce)
-        self.assertIsNone(facts.capture)
-        facts.close()
+        opened = backends.PlainARBackend(self.Bare(), self._params())
+        self.assertFalse(opened.has_own_capture)
+        self.assertIsNone(opened.check(torch.zeros(4)))
+        opened.close()
 
     class Destroys:
         torn_down = False
@@ -400,21 +411,23 @@ class ReadFactsTest(CustomTestCase):
             type(self).torn_down = True
 
     def test_a_class_that_tears_down_under_destroy_is_closed_by_it(self):
-        worker.read_facts(self.Destroys()).close()
+        backends.PlainARBackend(self.Destroys(), self._params()).close()
         self.assertTrue(self.Destroys.torn_down)
 
     def test_a_class_that_declares_them_is_read_and_not_defaulted(self):
-        facts = worker.read_facts(self.Declared())
-        self.assertEqual(facts.min_bytes, 4096)
-        self.assertIs(facts.disabled, False)
-        self.assertTrue(facts.has_preload)
-        self.assertFalse(facts.has_plain_all_reduce)
+        opened = backends.QuantARBackend(self.Declared(), self._params("quant"))
+        self.assertEqual(opened._floor, 4096)
+        self.assertTrue(opened._has_preload)
+        self.assertEqual(backends.AllReduceBackend.unavailable_reason(self.Declared()), "")
 
     def test_only_a_class_that_keeps_a_state_scope_has_one_to_enter(self):
-        self.assertIsNone(worker.read_facts(self.Bare()).enable)
-        enable = worker.read_facts(OpenBackendTest.StateComm(None, None)).enable
-        self.assertIsNotNone(enable)
-        with enable():
+        bare = backends.PlainARBackend(self.Bare(), self._params())
+        self.assertIsNone(bare._enable)
+        state = backends.PlainARBackend(
+            OpenBackendTest.StateComm(None, None), self._params()
+        )
+        self.assertIsNotNone(state._enable)
+        with state.scope():
             pass
 
 
@@ -433,9 +446,22 @@ class PcieBackendTest(CustomTestCase):
         def pcie_ipc_all_reduce(self, tensor):
             return tensor * 2
 
+    def _params(self):
+        return {
+            "qualname": "fake.Pcie",
+            "kind": "pcie",
+            "methods": ("pcie_ipc_all_reduce",),
+            "quant_suffix": "",
+            "quant": "FP",
+            "lift_cap": False,
+            "cast_bf16_to_fp16": False,
+            "quant_env": "",
+            "cast_env": "",
+        }
+
     def test_the_buffer_is_offered_and_returned_in_the_shape_it_came_in(self):
         comm = self.Comm()
-        opened = worker._pcie_backend(comm)
+        opened = backends.PcieIpcBackend(comm, self._params())
         inp = torch.ones(8)
         self.assertIsNone(opened.check(inp))
         self.assertEqual(comm.offered, [(1, 8)])
@@ -444,7 +470,9 @@ class PcieBackendTest(CustomTestCase):
         self.assertTrue(torch.equal(out, inp * 2))
 
     def test_a_declined_size_names_the_check_that_declined_it(self):
-        why = worker._pcie_backend(self.Comm(accepts=False)).check(torch.ones(8))
+        why = backends.PcieIpcBackend(
+            self.Comm(accepts=False), self._params()
+        ).check(torch.ones(8))
         self.assertIn("should_pcie_ipc_ar", why)
 
 
@@ -463,16 +491,31 @@ class FlyBackendTest(CustomTestCase):
         def fly_ar(self, tensor):
             return tensor * 2
 
+    def _params(self):
+        return {
+            "qualname": "fake.Fly",
+            "kind": "fly",
+            "methods": ("fly_ar",),
+            "quant_suffix": "",
+            "quant": "INT4",
+            "lift_cap": False,
+            "cast_bf16_to_fp16": False,
+            "quant_env": "",
+            "cast_env": "",
+        }
+
     def test_the_buffer_is_offered_and_reduced_as_it_came_in(self):
         comm = self.Comm()
-        opened = worker._fly_backend(comm)
+        opened = backends.FlyDSLBackend(comm, self._params())
         inp = torch.ones(8)
         self.assertIsNone(opened.check(inp))
         self.assertEqual(comm.offered, [(8,)])
         self.assertTrue(torch.equal(opened.call(inp), inp * 2))
 
     def test_a_declined_size_names_the_check_that_declined_it(self):
-        why = worker._fly_backend(self.Comm(accepts=False)).check(torch.ones(8))
+        why = backends.FlyDSLBackend(
+            self.Comm(accepts=False), self._params()
+        ).check(torch.ones(8))
         self.assertIn("should_fly_ar", why)
 
 
@@ -493,7 +536,18 @@ class QuantBackendTest(CustomTestCase):
 
     def open(self):
         comm = self.Comm()
-        return comm, worker._quant_backend(comm, worker.read_facts(comm))
+        params = {
+            "qualname": "fake.Quant",
+            "kind": "quant",
+            "methods": ("allreduce",),
+            "quant_suffix": "INT4",
+            "quant": "INT4",
+            "lift_cap": False,
+            "cast_bf16_to_fp16": False,
+            "quant_env": "",
+            "cast_env": "",
+        }
+        return comm, backends.QuantARBackend(comm, params)
 
     def test_a_size_under_the_declared_floor_is_skipped_and_the_dtype_is_left_to_the_call(
         self,
@@ -540,7 +594,18 @@ class CustomBackendTest(CustomTestCase):
 
     def open(self, cap, lift_cap, pool=1024):
         comm = self.Comm(cap, pool)
-        return comm, worker._custom_backend(comm, worker.read_facts(comm), lift_cap)
+        params = {
+            "qualname": "fake.Custom",
+            "kind": "custom",
+            "methods": ("custom_all_reduce",),
+            "quant_suffix": "",
+            "quant": "FP",
+            "lift_cap": lift_cap,
+            "cast_bf16_to_fp16": False,
+            "quant_env": "",
+            "cast_env": "",
+        }
+        return comm, backends.CustomARBackend(comm, params)
 
     def test_a_size_within_the_cap_is_asked_once_and_runs_the_capped_call(self):
         comm, opened = self.open(cap=64, lift_cap=True)
@@ -639,14 +704,38 @@ class OpenBackendTest(CustomTestCase):
         def all_reduce(self, tensor):
             return None if self.disabled else tensor * 2
 
-    def open(self, methods, disabled=False, quant="INT6", agreed=True, read=("ROCM_QUICK_REDUCE_QUANTIZATION", "ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16"), comm=None):  # fmt: skip
-        params = {"qualname": "fake.Comm", "methods": methods, "quant_suffix": "", "quant": quant, "lift_cap": False,
-                  "cast_bf16_to_fp16": True, "quant_env": read[0], "cast_env": read[1]}  # fmt: skip
+    def open(
+        self,
+        methods,
+        disabled=False,
+        quant="INT6",
+        agreed=True,
+        read=(
+            "ROCM_QUICK_REDUCE_QUANTIZATION",
+            "ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16",
+        ),
+        comm=None,
+    ):
+        params = {
+            "qualname": "fake.Comm",
+            "kind": resolve_kind(methods),
+            "methods": methods,
+            "quant_suffix": "",
+            "quant": quant,
+            "lift_cap": False,
+            "cast_bf16_to_fp16": True,
+            "quant_env": read[0],
+            "cast_env": read[1],
+        }
         self.Comm.disabled = disabled
         module = mock.Mock(Comm=comm or self.Comm)
-        with mock.patch.object(worker.importlib, "import_module", return_value=module), \
-             mock.patch.object(worker, "agree", side_effect=lambda ok, group: ok and agreed):  # fmt: skip
-            return worker.open_backend(params, None, torch.device("cpu"), "mesh")
+        with (
+            mock.patch.object(backends.importlib, "import_module", return_value=module),
+            mock.patch.object(
+                backends, "agree", side_effect=lambda ok, group: ok and agreed
+            ),
+        ):
+            return backends.open_backend(params, None, torch.device("cpu"), "mesh")
 
     def test_a_plain_all_reduce_is_opened_and_named_by_its_class(self):
         opened, why = self.open(("all_reduce",))
@@ -655,7 +744,7 @@ class OpenBackendTest(CustomTestCase):
 
     def test_a_class_without_a_capture_context_of_its_own_brings_none(self):
         opened, _ = self.open(("all_reduce",))
-        self.assertIsNone(opened.capture)
+        self.assertFalse(opened.has_own_capture)
         opened.close()
 
     def test_a_subclass_is_built_from_the_constructor_it_inherited(self):
