@@ -105,6 +105,38 @@ class ImageTransform(object):
         return x
 
 
+def init_vl2_tokenizer(processor, tokenizer, pad_token: str, image_token: str) -> None:
+    processor.tokenizer = tokenizer
+    # Batch inference requires left padding.
+    processor.tokenizer.padding_side = "left"
+
+    # add the pad_token as special token to use 'tokenizer.pad_token' and 'tokenizer.pad_token_id'
+    if tokenizer.pad_token is None:
+        processor.tokenizer.add_special_tokens({"pad_token": pad_token})
+
+    # add image token
+    image_token_id = processor.tokenizer.vocab.get(image_token)
+    if image_token_id is None:
+        special_tokens = [image_token]
+        special_tokens_dict = {"additional_special_tokens": special_tokens}
+        processor.tokenizer.add_special_tokens(special_tokens_dict)
+    processor.image_token_id = processor.tokenizer.vocab.get(image_token)
+
+    # add five special tokens for grounding-related tasks
+    # <|ref|>, <|/ref|>, <|det|>, <|/det|>, <|grounding|>
+    special_tokens = ["<|ref|>", "<|/ref|>", "<|det|>", "<|/det|>", "<|grounding|>"]
+    special_tokens_dict = {"additional_special_tokens": special_tokens}
+    processor.tokenizer.add_special_tokens(special_tokens_dict)
+
+    # add special tokens for SFT data
+    special_tokens = ["<|User|>", "<|Assistant|>"]
+    special_tokens_dict = {"additional_special_tokens": special_tokens}
+    processor.tokenizer.add_special_tokens(special_tokens_dict)
+
+    processor.image_token = image_token
+    processor.pad_token = pad_token
+
+
 class DeepseekVLV2Processor(ProcessorMixin):
     tokenizer_class = ("LlamaTokenizer", "LlamaTokenizerFast")
     attributes = ["tokenizer"]
@@ -138,35 +170,7 @@ class DeepseekVLV2Processor(ProcessorMixin):
         self.image_transform = ImageTransform(
             mean=image_mean, std=image_std, normalize=normalize
         )
-        self.tokenizer = tokenizer
-        # must set this，padding side with make a difference in batch inference
-        self.tokenizer.padding_side = "left"
-
-        # add the pad_token as special token to use 'tokenizer.pad_token' and 'tokenizer.pad_token_id'
-        if tokenizer.pad_token is None:
-            self.tokenizer.add_special_tokens({"pad_token": pad_token})
-
-        # add image token
-        image_token_id = self.tokenizer.vocab.get(image_token)
-        if image_token_id is None:
-            special_tokens = [image_token]
-            special_tokens_dict = {"additional_special_tokens": special_tokens}
-            self.tokenizer.add_special_tokens(special_tokens_dict)
-        self.image_token_id = self.tokenizer.vocab.get(image_token)
-
-        # add five special tokens for grounding-related tasks
-        # <|ref|>, <|/ref|>, <|det|>, <|/det|>, <|grounding|>
-        special_tokens = ["<|ref|>", "<|/ref|>", "<|det|>", "<|/det|>", "<|grounding|>"]
-        special_tokens_dict = {"additional_special_tokens": special_tokens}
-        self.tokenizer.add_special_tokens(special_tokens_dict)
-
-        # add special tokens for SFT data
-        special_tokens = ["<|User|>", "<|Assistant|>"]
-        special_tokens_dict = {"additional_special_tokens": special_tokens}
-        self.tokenizer.add_special_tokens(special_tokens_dict)
-
-        self.image_token = image_token
-        self.pad_token = pad_token
+        init_vl2_tokenizer(self, tokenizer, pad_token, image_token)
         self.add_special_token = add_special_token
         self.sft_format = sft_format
         self.mask_prompt = mask_prompt
