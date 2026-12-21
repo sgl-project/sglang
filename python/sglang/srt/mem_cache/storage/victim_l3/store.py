@@ -2,7 +2,7 @@
 
 Prefill side. HiCache writes host pages here through its normal storage backup:
 batch_set_v1 for KV pages, and batch_set_v2 for sidecar pools such as Mamba state.
-With ``--hicache-storage-backup-policy on_host_evict``,
+With ``--enable-hicache-exclusive-l3``,
 that write covers the host leaves host eviction takes next,
 so the tier holds what host memory drops rather than a second copy of it.
 HiCache keeps those host pages locked until the write returns.
