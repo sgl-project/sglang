@@ -66,10 +66,12 @@ class TestEncoderMessagePack(CustomTestCase):
                 video_audio_embedding=torch.arange(8).reshape(2, 4),
             )
             part._mr_ptr = 123
+            part.local_state = object()
             frame = zmq.Frame(part.encode_metadata())
             decoded = EmbeddingData.decode_metadata(frame)
             self.assertIsNone(decoded.embedding)
             self.assertIsNone(decoded._mr_ptr)
+            self.assertNotIn("local_state", vars(decoded))
             self.assertEqual(decoded.shape, [6, 4])
             self.assertEqual(decoded.dtype, torch.float32)
             self.assertTrue(
@@ -93,6 +95,17 @@ class TestEncoderMessagePack(CustomTestCase):
             {"_mr_ptr": 123},
             {"embedding": None},
             {"shape": [-1, 4]},
+            {"shape": [True, 4]},
+            {"shape": {4, 6}},
+            {"num_parts": True},
+            {"modality": Modality.IMAGE.value},
+            {"error_code": 500},
+            {"error_msg": "failed", "error_code": 500},
+            {"error_msg": 42, "shape": None, "dtype": None},
+            {"grid_dim": "1,2,3"},
+            {"original_image_sizes": [(640,)]},
+            {"video_timestamps": [["1.5"]]},
+            {"video_audio_embedding": [1, 2]},
         ):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 EmbeddingData.decode_metadata(encode_media({**fields, **change}))
@@ -100,6 +113,45 @@ class TestEncoderMessagePack(CustomTestCase):
             EmbeddingData.decode_metadata(encode_media({}))
         with self.assertRaises(msgspec.DecodeError):
             EmbeddingData.decode_metadata(b"not a message")
+
+    def test_encoder_grid_formats(self):
+        for grid in ([[2, 3]], np.array([[2, 3]]), torch.tensor([[2, 3]])):
+            with self.subTest(grid=type(grid)):
+                part = EmbeddingData(
+                    "r", 1, 0, grid, Modality.IMAGE, embedding=torch.ones(6, 4)
+                )
+                decoded = EmbeddingData.decode_metadata(part.encode_metadata())
+                torch.testing.assert_close(decoded.grid_dim, torch.tensor([[2, 3]]))
+
+    def test_model_metadata_round_trip(self):
+        for modality, extra in (
+            (Modality.IMAGE, {"original_image_sizes": [[32, 64]]}),
+            (Modality.VIDEO, {"video_timestamps": [[0.25, 0.75], None]}),
+            (Modality.VIDEO, {"second_per_grid_ts": torch.tensor([0.5])}),
+            (
+                Modality.VIDEO,
+                {
+                    "video_timestamps": [0.25, 0.75],
+                    "video_audio_feature_lens": torch.tensor([3]),
+                    "video_audio_segment_lens_flat": [1, 2],
+                    "video_audio_per_video_num_units": [2],
+                    "video_audio_embedding": torch.ones(3, 4),
+                },
+            ),
+        ):
+            with self.subTest(fields=tuple(extra)):
+                part = EmbeddingData(
+                    "r",
+                    2,
+                    1,
+                    torch.tensor([[1, 2, 3]]),
+                    modality,
+                    embedding=torch.ones(6, 4),
+                    **extra,
+                )
+                restored = EmbeddingData.decode_metadata(part.encode_metadata())
+                for key, value in extra.items():
+                    torch.testing.assert_close(vars(restored)[key], value)
 
     def test_profile_dispatch(self):
         sock = Mock()
