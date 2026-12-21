@@ -5816,13 +5816,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Sampling parameters
         sampling_params = state.obj.sampling_params or {}
 
-        if max_new_tokens := sampling_params.get("max_new_tokens"):
+        if (max_new_tokens := sampling_params.get("max_new_tokens")) is not None:
             span_attrs[SpanAttributes.GEN_AI_REQUEST_MAX_TOKENS] = max_new_tokens
 
         if top_p := sampling_params.get("top_p"):
             span_attrs[SpanAttributes.GEN_AI_REQUEST_TOP_P] = top_p
 
-        if temperature := sampling_params.get("temperature"):
+        if (temperature := sampling_params.get("temperature")) is not None:
             span_attrs[SpanAttributes.GEN_AI_REQUEST_TEMPERATURE] = temperature
 
         if top_k := sampling_params.get("top_k"):

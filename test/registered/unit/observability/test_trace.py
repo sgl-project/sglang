@@ -352,12 +352,12 @@ class TestRequestSpanUsageAttrs(unittest.TestCase):
         cls.BatchEmbeddingOutput = BatchEmbeddingOutput
         cls.TokenizerManager = TokenizerManager
 
-    def _span_attrs(self, recv_obj, enable_trace=True):
+    def _span_attrs(self, recv_obj, enable_trace=True, **sampling_params):
         manager = SimpleNamespace(
             enable_trace=enable_trace, served_model_name="test-model"
         )
         state = SimpleNamespace(
-            obj=SimpleNamespace(rid="req-1", sampling_params={"max_new_tokens": 16})
+            obj=SimpleNamespace(rid="req-1", sampling_params=sampling_params)
         )
         stats = SimpleNamespace(
             prompt_tokens=self.PROMPT_TOKENS, cached_tokens=self.CACHED_TOKENS
@@ -371,6 +371,18 @@ class TestRequestSpanUsageAttrs(unittest.TestCase):
             completion_tokens=[self.COMPLETION_TOKENS],
             finished_reasons=[{"type": "stop"}],
         )
+
+    def test_sampling_attributes_preserve_zero(self):
+        attrs = self._span_attrs(
+            self._generate_output(), temperature=0.0, max_new_tokens=0
+        )
+        self.assertEqual(attrs["gen_ai.request.temperature"], 0.0)
+        self.assertEqual(attrs["gen_ai.request.max_tokens"], 0)
+
+    def test_unset_sampling_attributes_are_omitted(self):
+        attrs = self._span_attrs(self._generate_output(), max_new_tokens=None)
+        self.assertNotIn("gen_ai.request.temperature", attrs)
+        self.assertNotIn("gen_ai.request.max_tokens", attrs)
 
     def test_generate_sets_current_and_legacy_names(self):
         attrs = self._span_attrs(self._generate_output())
