@@ -1429,6 +1429,8 @@ def _mm_dtype_compat(self, mat2, out_dtype):
 _batch_invariant_MODE = False
 _batch_invariant_LIB = None
 _original_torch_bmm = None
+_MISSING = object()
+_original_npu_ops: list[tuple[object, str, object]] = []
 
 
 def is_batch_invariant_mode_enabled():
@@ -1445,54 +1447,84 @@ def enable_batch_invariant_mode(enable_bmm: bool = True):
     _batch_invariant_MODE = True
     _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
 
-    if not _is_npu:
-        # Register for detected device
-        _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl("aten::mm.out", mm_out_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl(
-            "aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key
-        )
-        _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl("aten::rms_norm", _rms_norm_aten_compat, dispatch_key)
-        _batch_invariant_LIB.impl("aten::mm.dtype", _mm_dtype_compat, dispatch_key)
+    try:
+        if not _is_npu:
+            # Register for detected device
+            _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, dispatch_key)
+            _batch_invariant_LIB.impl(
+                "aten::mm.out", mm_out_batch_invariant, dispatch_key
+            )
+            _batch_invariant_LIB.impl(
+                "aten::addmm", addmm_batch_invariant, dispatch_key
+            )
+            _batch_invariant_LIB.impl(
+                "aten::_log_softmax", _log_softmax_batch_invariant, dispatch_key
+            )
+            _batch_invariant_LIB.impl(
+                "aten::mean.dim", mean_batch_invariant, dispatch_key
+            )
+            _batch_invariant_LIB.impl(
+                "aten::rms_norm", _rms_norm_aten_compat, dispatch_key
+            )
+            _batch_invariant_LIB.impl("aten::mm.dtype", _mm_dtype_compat, dispatch_key)
 
-        if enable_bmm:
-            _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, dispatch_key)
-            # Also monkeypatch torch.bmm directly as a fallback
-            _original_torch_bmm = torch.bmm
-            torch.bmm = bmm_batch_invariant
-    else:
-        from sglang.srt.hardware_backend.npu.batch_invariant_ops.npu_batch_invariant_ops import (
-            npu_add_rms_norm_batch_invariant,
-            npu_fia_batch_invariant_get_max_workspace,
-            npu_fused_infer_attention_score_batch_invariant,
-            npu_log_softmax_batch_invariant,
-            npu_matmul_batch_invariant,
-            npu_mean_batch_invariant,
-            npu_mm_batch_invariant,
-        )
+            if enable_bmm:
+                _batch_invariant_LIB.impl(
+                    "aten::bmm", bmm_batch_invariant, dispatch_key
+                )
+                # Also monkeypatch torch.bmm directly as a fallback
+                _original_torch_bmm = torch.bmm
+                torch.bmm = bmm_batch_invariant
+        else:
+            from sglang.srt.hardware_backend.npu.batch_invariant_ops.npu_batch_invariant_ops import (
+                npu_add_rms_norm_batch_invariant,
+                npu_fia_batch_invariant_get_max_workspace,
+                npu_fused_infer_attention_score_batch_invariant,
+                npu_log_softmax_batch_invariant,
+                npu_matmul_batch_invariant,
+                npu_mean_batch_invariant,
+                npu_mm_batch_invariant,
+            )
 
-        _batch_invariant_LIB.impl("aten::mm", npu_mm_batch_invariant, dispatch_key)
-        _batch_invariant_LIB.impl(
-            "aten::matmul", npu_matmul_batch_invariant, dispatch_key
-        )
-        _batch_invariant_LIB.impl(
-            "aten::mean.dim", npu_mean_batch_invariant, dispatch_key
-        )
-        _batch_invariant_LIB.impl(
-            "aten::_log_softmax", npu_log_softmax_batch_invariant, dispatch_key
-        )
-        torch.ops.npu.npu_fused_infer_attention_score = (
-            npu_fused_infer_attention_score_batch_invariant
-        )
-        torch_npu.npu_fused_infer_attention_score = (
-            npu_fused_infer_attention_score_batch_invariant
-        )
-        torch_npu._npu_fused_infer_attention_score_get_max_workspace = (
-            npu_fia_batch_invariant_get_max_workspace
-        )
-        torch_npu.npu_add_rms_norm = npu_add_rms_norm_batch_invariant
+            _batch_invariant_LIB.impl("aten::mm", npu_mm_batch_invariant, dispatch_key)
+            _batch_invariant_LIB.impl(
+                "aten::matmul", npu_matmul_batch_invariant, dispatch_key
+            )
+            _batch_invariant_LIB.impl(
+                "aten::mean.dim", npu_mean_batch_invariant, dispatch_key
+            )
+            _batch_invariant_LIB.impl(
+                "aten::_log_softmax", npu_log_softmax_batch_invariant, dispatch_key
+            )
+            _original_npu_ops.clear()
+            for target, attr, replacement in (
+                (
+                    torch.ops.npu,
+                    "npu_fused_infer_attention_score",
+                    npu_fused_infer_attention_score_batch_invariant,
+                ),
+                (
+                    torch_npu,
+                    "npu_fused_infer_attention_score",
+                    npu_fused_infer_attention_score_batch_invariant,
+                ),
+                (
+                    torch_npu,
+                    "_npu_fused_infer_attention_score_get_max_workspace",
+                    npu_fia_batch_invariant_get_max_workspace,
+                ),
+                (
+                    torch_npu,
+                    "npu_add_rms_norm",
+                    npu_add_rms_norm_batch_invariant,
+                ),
+            ):
+                original = getattr(target, attr, _MISSING)
+                setattr(target, attr, replacement)
+                _original_npu_ops.append((target, attr, original))
+    except Exception:
+        disable_batch_invariant_mode()
+        raise
 
 
 def disable_batch_invariant_mode():
@@ -1502,6 +1534,13 @@ def disable_batch_invariant_mode():
     if _original_torch_bmm is not None:
         torch.bmm = _original_torch_bmm
         _original_torch_bmm = None
+    for target, attr, original in reversed(_original_npu_ops):
+        if original is _MISSING:
+            if hasattr(target, attr):
+                delattr(target, attr)
+        else:
+            setattr(target, attr, original)
+    _original_npu_ops.clear()
     _batch_invariant_MODE = False
     _batch_invariant_LIB = None
 
