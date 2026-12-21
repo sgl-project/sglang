@@ -277,6 +277,7 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
 class TestMistralLarge4DSparkRowParallelReduce(CustomTestCase):
     def test_draft_mlp_reduces_through_tp_group_without_tp_size(self):
         mlp = _ml4_dspark_draft().layers[0].mlp
+        mlp.act_fn._forward_method = mlp.act_fn.forward_native
         mlp.down_proj.reduce_results = True
         for size, expected in (
             (4, dspark_mla_mod.tensor_model_parallel_all_reduce),
