@@ -33,6 +33,25 @@ def _batch():
 
 
 class TestSailQSA(CustomTestCase):
+    def test_grouped_decode_head_alignment(self):
+        for sail, hip, expected in (
+            (False, False, (8, 8, 16)),
+            (False, True, (8, 8, 16)),
+            (True, False, (16, 16, 16)),
+        ):
+            with (
+                self.subTest(sail=sail, hip=hip),
+                patch.object(mqa, "is_sail", return_value=sail),
+                patch.object(mqa, "is_hip", return_value=hip),
+            ):
+                self.assertEqual(
+                    tuple(
+                        mqa._qsa_decode_padded_heads(heads, grouped=True)
+                        for heads in (4, 8, 16)
+                    ),
+                    expected,
+                )
+
     def test_zero_padding_preserves_head_sum_and_reuses_aligned_query(self):
         for sail, hip, heads, padded in (
             (False, False, 8, 8),
