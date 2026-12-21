@@ -70,8 +70,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     normalize_cpu_offload_components,
     normalize_layerwise_offload_components,
 )
-from sglang.multimodal_gen.runtime.managers.request_watchdog import (
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_watchdog import (
     parse_request_time_limits,
+)
+from sglang.multimodal_gen.runtime.observability.logging import (
+    _sanitize_for_logging,
+    configure_logger,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -90,11 +94,7 @@ from sglang.multimodal_gen.runtime.utils.common import (
     is_port_available,
     normalize_gpu_ids,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    _sanitize_for_logging,
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
 from sglang.multimodal_gen.runtime.weights.source import (
     is_explicit_weight_file_reference,
@@ -400,6 +400,10 @@ class ServerArgs(DisaggServerArgsMixin):
     minimax_h3_adaln_cache_path: str | None = None
     # None lets the model choose; False explicitly keeps resident projections.
     minimax_h3_adaln_online: bool | None = None
+    # True only when pipeline config auto-enabled minimax_h3_adaln_online from
+    # None, allowing incompatible checkpoints to fall back cleanly to resident
+    # AdaLN while explicit --minimax-h3-adaln-online true stays fail-closed.
+    minimax_h3_adaln_online_auto: bool = field(default=False, init=False, repr=False)
     # None chooses 2 for image releases, otherwise MINIMAX_H3_ADALN_MAX_PLAN_WIDTH.
     minimax_h3_adaln_plan_width: int | None = None
     # Pinned-host cache for built AdaLN plans (decimal GB, 0 disables). Plans
@@ -546,7 +550,7 @@ class ServerArgs(DisaggServerArgsMixin):
     host: str | None = "127.0.0.1"
     port: int | None = 30000
     http_graceful_shutdown_timeout: int | None = None
-    # Request watchdog (runtime/managers/request_watchdog.py): SECONDS or TASK=SECONDS
+    # Request watchdog (runtime/managers/scheduler_components/request_watchdog.py): SECONDS or TASK=SECONDS
     # entries; a request executing longer turns /health unhealthy. Unset: off.
     request_time_limit: list[str] | None = None
     enable_metrics: bool = False
@@ -744,9 +748,9 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_cfg_parallel()
         self._validate_batching()
         self._validate_breakable_cuda_graph()
-        self._validate_minimax_h3_adaln()
         parse_request_time_limits(self.request_time_limit)
         self.pipeline_config.validate_server_args(self)
+        self._validate_minimax_h3_adaln()
         self._validate_light_decoder()
 
     def _validate_light_decoder(self) -> None:
