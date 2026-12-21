@@ -2,8 +2,10 @@
 
 Drives ``register`` / ``finalize`` / ``maybe_forward`` on two hosted layers with synthetic
 MXFP4 weights at TP 2, with the unfused shared expert appended to the routed experts and
-fp8 communication, at a row count that needs no pad and one that needs a pad row. One
-process per rank. Needs ROCm gfx950, AITER with ``aiter.ops.flydsl.mega_moe_tp`` and 2 GPUs.
+fp8 communication, at a row count that needs no pad and one that needs a pad row. Once with
+plain SiLU and once with GLM-5.3-Flash's clamped SiLU (``swiglu_limit`` 10), on inputs large
+enough that the clamp changes the result. One process per rank. Needs ROCm gfx950, AITER
+with ``aiter.ops.flydsl.mega_moe_tp`` and 2 GPUs.
 
 The kernel is lossy by design (MXFP4 activations, fp8 communication), so the reference
 applies the same activation quantization.
@@ -37,6 +39,10 @@ NUM_LAYERS = 2
 # Measured at this shape on MI355X: rel L2 up to 0.050, row cosine down to 0.997.
 REL_L2 = 0.065
 MIN_COSINE = 0.98
+GLM_SWIGLU_LIMIT = 10.0
+# A power of two scales the MXFP4 input quantization exactly. At 4, about 3% of gate and
+# 7% of up values pass the limit, moving the reference by about 0.3 rel L2.
+CLAMPED_INPUT_SCALE = 4.0
 
 
 def _kernel_available() -> bool:
@@ -73,7 +79,7 @@ def _quant_dequant_mxfp4(x):
     return (quantized.copysign(blocks) * scale).flatten(-2)
 
 
-def _reference_partial(x, ids, weights, w13, w2):
+def _reference_partial(x, ids, weights, w13, w2, swiglu_limit):
     """sum_k w_k * down(silu(gate) * up) over one rank's slice of the intermediate dim.
     w13 [E, 2 * inter, H] and w2 [E, H, inter] are dequantized."""
     quantized_x = _quant_dequant_mxfp4(x)
@@ -83,6 +89,9 @@ def _reference_partial(x, ids, weights, w13, w2):
         if token.numel() == 0:
             continue
         gate, up = (quantized_x[token] @ w13[expert].T).chunk(2, dim=-1)
+        if swiglu_limit is not None:
+            gate = gate.clamp(max=swiglu_limit)
+            up = up.clamp(-swiglu_limit, swiglu_limit)
         activated = _quant_dequant_mxfp4(torch.nn.functional.silu(gate) * up)
         weight = weights[token, slot].unsqueeze(-1)
         out.index_add_(0, token, (activated @ w2[expert].T) * weight)
@@ -115,7 +124,7 @@ def _shard(layer, rank, device):
     return dict(w13=w13, w13_scale=w13_scale, w2=w2, w2_scale=w2_scale)
 
 
-def _block(layer, raw):
+def _block(layer, raw, swiglu_limit):
     """A hosted MoE block as the loader leaves it: the routed experts preshuffled, the
     shared expert in its dense layers' checkpoint layout."""
     from aiter.ops.shuffle import shuffle_weight
@@ -136,7 +145,7 @@ def _block(layer, raw):
         runner_backend=MoeRunnerBackend.AITER,
         with_bias=False,
         moe_runner_config=SimpleNamespace(
-            activation="silu", is_gated=True, top_k=TOPK, swiglu_limit=None
+            activation="silu", is_gated=True, top_k=TOPK, swiglu_limit=swiglu_limit
         ),
     )
     experts.w13_weight, experts.w13_weight_scale = shuffled(
@@ -179,10 +188,12 @@ class _Router:
         return self.staged
 
 
-def _routing(tokens, layer, device):
+def _routing(tokens, layer, device, input_scale):
     """Replicated x, routed ids and weights (broadcast from rank 0)."""
     gen = torch.Generator().manual_seed(7 * tokens + layer)
-    x = torch.randn(tokens, HIDDEN, generator=gen).to(device, torch.bfloat16)
+    x = (torch.randn(tokens, HIDDEN, generator=gen) * input_scale).to(
+        device, torch.bfloat16
+    )
     ids = torch.rand(tokens, ROUTED, generator=gen).topk(TOPK).indices.to(device)
     weights = torch.softmax(torch.randn(tokens, TOPK, generator=gen), dim=-1).to(device)
     for tensor in (x, ids, weights):
@@ -193,7 +204,7 @@ def _routing(tokens, layer, device):
 # --- one rank ---------------------------------------------------------------------
 
 
-def _check(rank):
+def _check(rank, swiglu_limit, input_scale):
     device = torch.device("cuda", rank)
     cpu_group = dist.new_group(backend="gloo")
     mmtp.get_exec = lambda: SimpleNamespace(
@@ -226,7 +237,9 @@ def _check(rank):
         ]
         for layer_shards in shards
     ]
-    blocks = [_block(layer, shards[layer][rank]) for layer in range(NUM_LAYERS)]
+    blocks = [
+        _block(layer, shards[layer][rank], swiglu_limit) for layer in range(NUM_LAYERS)
+    ]
     routers = [_Router() for _ in blocks]
     for block, router in zip(blocks, routers, strict=True):
         block.topk = router
@@ -245,7 +258,7 @@ def _check(rank):
     batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
     for tokens in TOKENS:
         for layer, (block, router) in enumerate(zip(blocks, routers, strict=True)):
-            x, ids, weights = _routing(tokens, layer, device)
+            x, ids, weights = _routing(tokens, layer, device, input_scale)
             router.stage(ids, weights)
             out = mmtp.maybe_forward(block, x, batch)
             assert out is not None, f"{tokens} tokens took the stock path"
@@ -254,7 +267,9 @@ def _check(rank):
             full_ids = torch.cat([ids, torch.full_like(ids[:, :1], ROUTED)], dim=1)
             full_weights = torch.cat([weights, torch.ones_like(weights[:, :1])], dim=1)
             reference = sum(
-                _reference_partial(x, full_ids, full_weights, *dequantized[layer][r])
+                _reference_partial(
+                    x, full_ids, full_weights, *dequantized[layer][r], swiglu_limit
+                )
                 for r in range(WORLD_SIZE)
             )
             error = (out.float() - reference).norm() / reference.norm()
@@ -278,10 +293,20 @@ def _check(rank):
     not _kernel_available(),
     reason="needs ROCm gfx950 with aiter.ops.flydsl.mega_moe_tp",
 )
-def test_mega_moe_tp_matches_the_mxfp4_reference():
+@pytest.mark.parametrize(
+    ("swiglu_limit", "input_scale"),
+    [(None, 1.0), (GLM_SWIGLU_LIMIT, CLAMPED_INPUT_SCALE)],
+    ids=["silu", "glm-clamped-silu"],
+)
+def test_mega_moe_tp_matches_the_mxfp4_reference(swiglu_limit, input_scale):
     if torch.cuda.device_count() < WORLD_SIZE:
         pytest.skip(f"needs {WORLD_SIZE} GPUs")
-    run_distributed_test(_check, world_size=WORLD_SIZE)
+    run_distributed_test(
+        _check,
+        world_size=WORLD_SIZE,
+        swiglu_limit=swiglu_limit,
+        input_scale=input_scale,
+    )
 
 
 if __name__ == "__main__":

@@ -8,8 +8,9 @@ Needs ROCm gfx950, AITER with ``aiter.ops.flydsl.mega_moe_tp`` and at least 2 GP
 
 Shape: hidden 4096, MoE intermediate 2048 split over the TP ranks, 288 routed experts plus
 one shared expert (expert 288, weight 1) so 289 experts and top-k 8 + 1, MXFP4 weights
-(``shuffle_weight`` (16, 16) and ``e8m0_shuffle``). Both arms run the same weights, routing
-and inputs, in the 289-expert layout:
+(``shuffle_weight`` (16, 16) and ``e8m0_shuffle``), SiLU clamped at ``swiglu_limit`` 10.
+These are GLM-5.3-Flash's. Both arms run the same weights, routing, activation and inputs,
+in the 289-expert layout:
 
   stock      ``aiter.fused_moe.fused_moe`` as the Quark MXFP4 MoE scheme calls it on gfx950
              (per_1x32, separated gate/up rows), then ``dist.all_reduce`` (RCCL) of the output.
@@ -36,6 +37,7 @@ HIDDEN = 4096
 MOE_INTER = 2048  # global; each rank holds MOE_INTER // tp
 ROUTED = 288
 TOPK = 8  # routed; the shared expert is a ninth column
+SWIGLU_LIMIT = 10.0
 
 
 def parse_args():
@@ -157,6 +159,7 @@ def main():
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             gate_mode=GateMode.SEPARATED.value,
+            swiglu_limit=SWIGLU_LIMIT,
         )
         dist.all_reduce(out)
         return out
@@ -174,6 +177,7 @@ def main():
             topk=TOPK + 1,
             max_local_tokens=max(rows) // world,
             activation=ActivationType.Silu,
+            swiglu_limit=SWIGLU_LIMIT,
             comm_mode="ar",
             comm_dtype=comm_dtype,
             ar_gather=ar_gather,
