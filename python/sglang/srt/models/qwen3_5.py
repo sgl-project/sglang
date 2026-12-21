@@ -105,6 +105,7 @@ from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     bf16_gemm_dispatch,
+    maybe_pad_weight_for_gfx115,
 )
 from sglang.srt.layers.quantization.utils import validate_quant_param_compatibility
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
@@ -759,8 +760,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
     def finalize_fused_in_proj(self) -> None:
         """Prepare one BF16 or FP8 GEMM for both input projections.
 
-        BF16 parameters alias the packed rows. FP8 keeps the original layouts
-        for the separate path and publishes its derived-cache update constraint.
+        BF16 parameters alias the packed rows, keeping the gfx115x padded row
+        stride. FP8 keeps the original layouts for the separate path and
+        publishes its derived-cache update constraint.
         """
         if not (_is_cuda or _use_aiter) or self._fused_in_proj_weight is not None:
             return
@@ -792,6 +794,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # would remain on the host. Keep the separate-projection path.
             return
         fused = torch.cat([qkvz.weight.data, ba.weight.data], dim=0).contiguous()
+        # The packed buffer starts contiguous, which drops the gfx115x row pad
+        # applied to the individual projections. Restore it on the packed rows.
+        fused = maybe_pad_weight_for_gfx115(fused)
         self._fused_in_proj_qkvz_width = qkvz.weight.shape[0]
         qkvz.weight.data = fused[: self._fused_in_proj_qkvz_width]
         ba.weight.data = fused[self._fused_in_proj_qkvz_width :]

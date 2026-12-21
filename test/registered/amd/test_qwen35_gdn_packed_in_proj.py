@@ -14,7 +14,10 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
+    maybe_pad_weight_for_gfx115,
+)
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -80,18 +83,20 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
         cls.gdn_cls = qwen3_5.Qwen3_5GatedDeltaNet
         torch.manual_seed(0)
         cls.gdn = _GDN(torch.device("cuda", 0))
+        cls._bind_forward_methods(cls.gdn)
+        cls.pre = [
+            m.weight.data.clone() for m in (cls.gdn.in_proj_qkvz, cls.gdn.in_proj_ba)
+        ]
+        cls.gdn_cls.finalize_fused_in_proj(cls.gdn)
+
+    @classmethod
+    def _bind_forward_methods(cls, gdn):
         for name in (
             "_finalize_fused_fp8_in_proj",
             "_fused_fp8_in_proj_sources_valid",
             "_forward_input_proj_fused_quant_amd",
         ):
-            setattr(
-                cls.gdn, name, types.MethodType(getattr(cls.gdn_cls, name), cls.gdn)
-            )
-        cls.pre = [
-            m.weight.data.clone() for m in (cls.gdn.in_proj_qkvz, cls.gdn.in_proj_ba)
-        ]
-        cls.gdn_cls.finalize_fused_in_proj(cls.gdn)
+            setattr(gdn, name, types.MethodType(getattr(cls.gdn_cls, name), gdn))
 
     @staticmethod
     def _scope_gdn(model_type):
@@ -181,18 +186,40 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
         fused = gdn._fused_in_proj_weight
         self.assertIsNotNone(fused)
         self.assertEqual(tuple(fused.shape), (QKVZ + BA, HIDDEN))
-        self.assertTrue(fused.is_contiguous())
+        self.assertEqual(fused.stride(1), 1)
+        # gfx115x adds a 128 B row pad; other arches stay contiguous.
+        self.assertIn(fused.stride(0), (HIDDEN, HIDDEN + 64))
         self.assertEqual(gdn._fused_in_proj_qkvz_width, QKVZ)
         self.assertEqual(gdn.in_proj_qkvz.weight.data_ptr(), fused.data_ptr())
         self.assertEqual(
             gdn.in_proj_ba.weight.data_ptr(),
-            fused.data_ptr() + QKVZ * HIDDEN * fused.element_size(),
+            fused.data_ptr() + QKVZ * fused.stride(0) * fused.element_size(),
         )
         for got, want in zip((gdn.in_proj_qkvz, gdn.in_proj_ba), self.pre):
             self.assertTrue(torch.equal(got.weight.data, want))
         # finalize is idempotent: a second call keeps the packed buffer
         self.gdn_cls.finalize_fused_in_proj(gdn)
         self.assertIs(gdn._fused_in_proj_weight, fused)
+
+    def test_gfx115_packing_restores_row_padding(self):
+        gdn = _GDN(torch.device("cuda", 0))
+        self._bind_forward_methods(gdn)
+        with patch("sglang.srt.layers.quantization.unquant._is_gfx115", True):
+            for proj in (gdn.in_proj_qkvz, gdn.in_proj_ba):
+                proj.weight.data = maybe_pad_weight_for_gfx115(proj.weight.data)
+            expected = [
+                proj.weight.data.clone() for proj in (gdn.in_proj_qkvz, gdn.in_proj_ba)
+            ]
+            self.gdn_cls.finalize_fused_in_proj(gdn)
+        fused = gdn._fused_in_proj_weight
+        self.assertIsNotNone(fused)
+        self.assertEqual(fused.stride(), (HIDDEN + 64, 1))
+        self.assertEqual(
+            gdn.in_proj_ba.weight.data_ptr(),
+            fused.data_ptr() + QKVZ * (HIDDEN + 64) * fused.element_size(),
+        )
+        for got, want in zip((gdn.in_proj_qkvz, gdn.in_proj_ba), expected):
+            self.assertTrue(torch.equal(got.weight.data, want))
 
     def test_packed_and_separate_paths_agree(self):
         gdn = self.gdn
