@@ -5,8 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-import sglang.srt.layers.attention.aiter_backend as aiter_backend
 import torch
+
+import sglang.srt.layers.attention.aiter_backend as aiter_backend
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
