@@ -25,6 +25,8 @@ def _has_sdsa() -> bool:
 
 
 HEADS, HEAD_DIM, INDEX_DIM, TOPK, PAGE = 16, 256, 128, 2048, 64
+_SDSA = "sglang.srt.layers.attention.sdsa_backend"
+_DSA_DCP = "sglang.srt.layers.attention.dsa.dsa_dcp_sharded"
 
 
 @unittest.skipUnless(_has_sdsa(), "needs SM100 and FlashInfer >= 0.7.4 (sdsa)")
@@ -56,6 +58,7 @@ class TestSdsaSparseAttention(CustomTestCase):
 
         backend = SdsaAttnBackend.__new__(SdsaAttnBackend)
         backend.data_type = torch.bfloat16
+        backend.dcp_size = 1
         backend.index_topk = TOPK
         backend.req_to_token = self.req_to_token
         backend.score_width = width
@@ -129,6 +132,69 @@ class TestSdsaSparseAttention(CustomTestCase):
         # kernel also rounds the probabilities to E4M3, hence the wider bound.
         self._use_fp8_cache()
         self._check(list(range(len(self.lens))), self.lens, tol=5e-2)
+
+    def test_dcp_partials_merge_to_the_unsharded_output(self):
+        # Each simulated DCP rank holds the keys with slot % world == rank at row
+        # slot // world and attends with all heads; only the exchange is replaced.
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+
+        world, rows = 4, len(self.lens)
+        local_heads = HEADS // world
+        q = torch.randn(rows, HEADS * HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+        index_q = torch.randn(rows, INDEX_DIM, device="cuda", dtype=torch.bfloat16)
+        sdsa_rows = self.rows_cls(
+            requests=torch.arange(rows, dtype=torch.int32, device="cuda"),
+            context_lens=torch.tensor(self.lens, dtype=torch.int32, device="cuda"),
+        )
+        batch = types.SimpleNamespace(
+            req_pool_indices=torch.tensor(self.pool_rows, device="cuda")
+        )
+        expected = self.backend._sparse_attention(
+            q, self.layer, batch, index_q, sdsa_rows
+        )
+
+        partials, lses = [], []
+
+        def keep_partials(o, lse, group, **kwargs):
+            self.assertFalse(kwargs["is_lse_base_on_e"])
+            partials.append(o.clone())
+            lses.append(lse.clone())
+            return o[:, :local_heads]
+
+        full_k, full_v = self.k, self.v
+        self.backend.dcp_size = world
+        self.layer.tp_q_head_num = local_heads
+        group = types.SimpleNamespace(
+            all_gather=lambda x, dim: q.view(rows, HEADS, HEAD_DIM)
+        )
+        for rank in range(world):
+            self.k, self.v = full_k[rank::world], full_v[rank::world]
+            rank_view = types.SimpleNamespace(
+                dcp_group=group,
+                dcp_comm_backend="a2a",
+                attn_dcp_size=world,
+                attn_dcp_rank=rank,
+            )
+            with (
+                patch(f"{_SDSA}.get_parallel", return_value=rank_view),
+                patch(f"{_DSA_DCP}.get_parallel", return_value=rank_view),
+                patch("sglang.srt.layers.dcp.dcp_a2a_lse_reduce", keep_partials),
+            ):
+                q_local = q[:, rank * local_heads * HEAD_DIM :][
+                    :, : local_heads * HEAD_DIM
+                ]
+                self.backend._sparse_attention(
+                    q_local, self.layer, batch, index_q, sdsa_rows
+                )
+        # Every rank's heads in the same (all-heads) order, as the reduce sees them.
+        merged, _ = dcp_lse_combine_triton(
+            torch.stack(partials), torch.stack(lses), is_lse_base_on_e=False
+        )
+        self.assertTrue(torch.isfinite(merged).all())
+        err = (merged.reshape(rows, -1).float() - expected.float()).norm() / (
+            expected.float().norm()
+        )
+        self.assertLess(err.item(), 2e-2)
 
 
 if __name__ == "__main__":
