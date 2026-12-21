@@ -526,9 +526,7 @@ class DwdpWeights:
             )
             if tp_pair is not None:
                 tp_in_proj, tp_out_proj = tp_pair
-                self._tp_views.append(
-                    (self._unit_index[li], tp_in_proj, tp_out_proj)
-                )
+                self._tp_views.append((self._unit_index[li], tp_in_proj, tp_out_proj))
         self._pending_pairs.clear()
 
     def bind_pair(
@@ -855,9 +853,7 @@ class DenseDwdp:
         if not layouts:
             return False
         total_replicated = sum(
-            spec.shape[0] * spec.shape[1]
-            for layout in layouts
-            for spec in layout.specs
+            spec.shape[0] * spec.shape[1] for layout in layouts for spec in layout.specs
         )
         total_shard = sum(layout.shard_numel for layout in layouts)
         max_slot = max(layout.slot_numel for layout in layouts)

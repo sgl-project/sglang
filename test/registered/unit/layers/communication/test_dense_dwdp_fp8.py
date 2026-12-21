@@ -875,8 +875,12 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             device=torch.device("cpu"),
             dummy_load=False,
         )
-        p0 = _FakeLinear(128, 128, dtype=torch.bfloat16, quant_method=_FakeUnquantMethod())
-        p1 = _FakeLinear(256, 128, dtype=torch.bfloat16, quant_method=_FakeUnquantMethod())
+        p0 = _FakeLinear(
+            128, 128, dtype=torch.bfloat16, quant_method=_FakeUnquantMethod()
+        )
+        p1 = _FakeLinear(
+            256, 128, dtype=torch.bfloat16, quant_method=_FakeUnquantMethod()
+        )
         p0.weight = nn.Parameter(
             torch.empty((128, 128), dtype=torch.bfloat16, device="meta"),
             requires_grad=False,
@@ -887,10 +891,16 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         )
         on_bind_calls = []
         w_small.register(
-            0, owner=nn.Module(), projs=[("proj", "replicated", p0)], on_bind=on_bind_calls.append
+            0,
+            owner=nn.Module(),
+            projs=[("proj", "replicated", p0)],
+            on_bind=on_bind_calls.append,
         )
         w_small.register(
-            1, owner=nn.Module(), projs=[("proj", "replicated", p1)], on_bind=on_bind_calls.append
+            1,
+            owner=nn.Module(),
+            projs=[("proj", "replicated", p1)],
+            on_bind=on_bind_calls.append,
         )
         w_small.commit_registered()
         self.assertFalse(w_small.is_bound)
@@ -915,7 +925,9 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             proj = _FakeLinear(
                 rows, 128, dtype=torch.bfloat16, quant_method=_FakeUnquantMethod()
             )
-            w_outlier.register(li, owner=nn.Module(), projs=[("proj", "replicated", proj)])
+            w_outlier.register(
+                li, owner=nn.Module(), projs=[("proj", "replicated", proj)]
+            )
         w_outlier.commit_registered()
         self.assertFalse(w_outlier.is_bound)
 
@@ -942,8 +954,7 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 for r, c in shapes
             ]
             ref_scales = [
-                torch.rand((r // 128, c // 128), generator=rng) + 0.1
-                for r, c in shapes
+                torch.rand((r // 128, c // 128), generator=rng) + 0.1 for r, c in shapes
             ]
             for rank in range(2):
                 w_fp8 = DwdpWeights(
@@ -990,7 +1001,9 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             # Verify bit-exact rotated gather for BOTH small layer 0 and large layer 3.
             for u in (0, 3):
                 lay = rank_stores[0].layouts[u]
-                slot = torch.zeros(rank_stores[0].slots.shape[1], dtype=torch.float8_e4m3fn)
+                slot = torch.zeros(
+                    rank_stores[0].slots.shape[1], dtype=torch.float8_e4m3fn
+                )
                 for op in lay.copy_ops(rank=1):
                     base = rank_stores[op.src_rank]._unit_offset[u]
                     src = rank_stores[op.src_rank].shard[
@@ -1001,7 +1014,9 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
                 got = slot[
                     spec.slot_offset : spec.slot_offset + spec.shape[0] * spec.shape[1]
                 ].view(*spec.shape)
-                self.assertTrue(torch.equal(got.view(torch.uint8), refs[u].view(torch.uint8)))
+                self.assertTrue(
+                    torch.equal(got.view(torch.uint8), refs[u].view(torch.uint8))
+                )
 
     def test_commit_registered_is_atomic_when_later_layer_scale_is_meta(self):
         with (
