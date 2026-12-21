@@ -184,5 +184,50 @@ def test_min_p_sampling(batch_size, vocab_size, p):
         ]
 
 
+@pytest.mark.parametrize(
+    "op_name,threshold,is_top_k",
+    [
+        ("top_p_renorm_probs", 0.9, False),
+        ("top_k_renorm_probs", 3, True),
+    ],
+)
+def test_renorm_probs_output_contiguity(op_name, threshold, is_top_k):
+    torch.manual_seed(42)
+    batch_size, vocab_size = 4, 8
+    probs = torch.softmax(torch.randn(batch_size, vocab_size, device="cuda:0"), dim=-1)
+    op = getattr(torch.ops.sgl_kernel, op_name)
+
+    sentinel = 7777.0
+    parent = torch.full(
+        (batch_size, vocab_size * 4), sentinel, dtype=probs.dtype, device="cuda:0"
+    )
+    strided_out = parent[..., ::4]
+    assert not strided_out.is_contiguous()
+    with pytest.raises(RuntimeError, match="renorm_probs must be contiguous"):
+        op(probs, strided_out, None, threshold)
+    assert torch.equal(parent, torch.full_like(parent, sentinel))
+
+    strided_probs = torch.repeat_interleave(probs, 2, dim=-1)[..., ::2]
+    assert not strided_probs.is_contiguous()
+    with pytest.raises(RuntimeError, match="probs must be contiguous"):
+        op(strided_probs, torch.empty_like(probs), None, threshold)
+
+    contig_out = torch.empty_like(probs)
+    op(probs, contig_out, None, threshold)
+    if is_top_k:
+        sorted_prob, _ = torch.sort(probs, descending=True)
+        pivot = sorted_prob[:, threshold - 1]
+        mask = (probs >= pivot.unsqueeze(-1)).int()
+    else:
+        sorted_prob, indices = torch.sort(probs, descending=False)
+        cdf = torch.cumsum(sorted_prob, dim=-1)
+        mask = torch.zeros(batch_size, vocab_size, dtype=torch.int32, device="cuda:0")
+        mask.scatter_add_(1, indices, (cdf >= (1 - threshold)).int())
+    ref = probs.clone()
+    ref[mask == 0] = 0
+    ref = ref / ref.sum(dim=-1, keepdim=True)
+    torch.testing.assert_close(ref, contig_out, rtol=1e-3, atol=1e-3)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

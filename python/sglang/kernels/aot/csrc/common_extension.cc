@@ -18,6 +18,24 @@ limitations under the License.
 
 #include "sgl_kernel_ops.h"
 
+namespace {
+
+// Pinned FlashInfer csrc/renorm.cu validates probs contiguity but not
+// renorm_probs contiguity, so guard the output tensor before dispatch.
+void top_k_renorm_probs_checked(
+    at::Tensor probs, at::Tensor renorm_probs, std::optional<at::Tensor> maybe_top_k_arr, int64_t top_k_val) {
+  TORCH_CHECK(renorm_probs.is_contiguous(), "renorm_probs must be contiguous");
+  top_k_renorm_probs(probs, renorm_probs, maybe_top_k_arr, top_k_val);
+}
+
+void top_p_renorm_probs_checked(
+    at::Tensor probs, at::Tensor renorm_probs, std::optional<at::Tensor> maybe_top_p_arr, double top_p_val) {
+  TORCH_CHECK(renorm_probs.is_contiguous(), "renorm_probs must be contiguous");
+  top_p_renorm_probs(probs, renorm_probs, maybe_top_p_arr, top_p_val);
+}
+
+}  // namespace
+
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   /*
    * From csrc/allreduce
@@ -289,10 +307,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
    * From FlashInfer
    */
   m.def("top_k_renorm_probs(Tensor probs, Tensor! renorm_probs, Tensor? maybe_top_k_arr, int top_k_val) -> ()");
-  m.impl("top_k_renorm_probs", torch::kCUDA, &top_k_renorm_probs);
+  m.impl("top_k_renorm_probs", torch::kCUDA, &top_k_renorm_probs_checked);
 
   m.def("top_p_renorm_probs(Tensor probs, Tensor! renorm_probs, Tensor? maybe_top_p_arr, float top_p_val) -> ()");
-  m.impl("top_p_renorm_probs", torch::kCUDA, &top_p_renorm_probs);
+  m.impl("top_p_renorm_probs", torch::kCUDA, &top_p_renorm_probs_checked);
 
   /*
    * From csrc/grammar
