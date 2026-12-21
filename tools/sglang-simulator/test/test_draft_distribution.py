@@ -122,7 +122,6 @@ def test_reserve_correct_drafts_respects_decode_boundaries(mode, expected):
             (0,),
             DecodeBoundaries(
                 mask=(False,),
-                next_mask=(False,) if mode == "overlap" else None,
                 steps=(1,),
                 lazy=False,
             ),
@@ -132,7 +131,9 @@ def test_reserve_correct_drafts_respects_decode_boundaries(mode, expected):
     group = SimpleNamespace(rank_in_group=0, world_size=1)
     with (
         get_context().override_server_args(
-            mamba_track_interval=8, _mamba_cache_chunk_size=8
+            mamba_track_interval=8,
+            _mamba_cache_chunk_size=8,
+            disable_overlap_schedule=mode != "overlap",
         ),
         patch("sglang.srt.mem_cache.allocation.alloc_for_spec_decode") as allocate,
     ):

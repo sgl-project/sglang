@@ -41,8 +41,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.cp.base import disable_cp_strategy
 from sglang.srt.mem_cache.decode_tracking import (
-    DecodeTracking,
-    plan_verify_tracking,
+    prepare_verify_tracking,
     set_mamba_track_indices_from_reqs,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -52,7 +51,6 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
     mamba_track_grid,
-    max_speculative_num_draft_tokens,
 )
 from sglang.srt.utils import (
     is_cuda,
@@ -986,7 +984,12 @@ class VerifyTrackIndices:
         mapping = (
             batch.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping
         )
-        positions = tuple(req.kv.mamba_next_track_idx for req in batch.reqs)
+        positions = tuple(
+            pos if req.kv.mamba_next_track_idx is not None else -1
+            for pos, req in zip(
+                batch.decode_tracking.positions, batch.reqs, strict=True
+            )
+        )
         if (
             req_pool_indices is self._req_pool_indices
             and mapping is self._mapping
@@ -994,12 +997,9 @@ class VerifyTrackIndices:
             and self._versions is not None
             and _versions(req_pool_indices, mapping, self._indices) == self._versions
         ):
-            batch.decode_tracking = DecodeTracking(
-                tuple(0 if p is None else p for p in positions)
-            )
             batch.mamba_track_indices = self._indices
             return
-        set_mamba_track_indices_from_reqs(batch)
+        set_mamba_track_indices_from_reqs(batch, positions)
         self._req_pool_indices, self._mapping = req_pool_indices, mapping
         self._indices, self._positions = batch.mamba_track_indices, positions
         self._versions = _versions(req_pool_indices, mapping, self._indices)
@@ -1022,45 +1022,26 @@ _VERIFY_TRACK_INDICES: Optional[VerifyTrackIndices] = (
 
 
 def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
-    """Rebuild mamba track indices from reqs before a TARGET_VERIFY forward.
+    """Resolve the scheduled positions on the device just before TARGET_VERIFY.
 
-    Spec batches skip the refresh in prepare_for_decode, and filter/merge
-    null these fields, so they must be rebuilt right before verify. Clearing
-    the mask also keeps a stale extend-time mask from triggering in-forward
-    tracking during TARGET_VERIFY; tracking is done in
-    commit_mamba_states_after_verify instead.
-
-    Lazy: gather the positions planned by plan_verify_tracking. Runs
-    inside forward isolation, so it must not mutate req/pool state.
+    Clear the extend mask so only the post-verify commit writes a checkpoint.
     """
     if not get_exec().mamba.enable_mamba_extra_buffer:
         return
     if not batch.token_to_kv_pool_allocator.state.tracks_decode_state:
         batch.mamba_track_indices = batch.mamba_track_mask = None
         return
-    track_positions = None
-    if get_exec().mamba.enable_mamba_extra_buffer_lazy:
-        track_positions = (
-            batch.decode_tracking.positions
-            if batch.decode_tracking is not None
-            else None
-        )
-        assert track_positions is not None and len(track_positions) == len(
-            batch.reqs
-        ), (
-            "lazy spec verify without a track plan: plan_verify_tracking "
-            "must run in prepare_for_decode for every spec decode iteration"
-        )
-    elif batch.has_bidir_reqs:
-        # No slot (-1): a verify must not overwrite the state-block checkpoint.
-        track_positions = [
-            -1 if req.bidir_prefix_len >= 0 else req.kv.mamba_next_track_idx
-            for req in batch.reqs
-        ]
-    if track_positions is None and _VERIFY_TRACK_INDICES is not None:
+    plan = batch.decode_tracking
+    assert plan is not None and len(plan.positions) == len(batch.reqs), (
+        "verify requires a tracking plan for the launched rows"
+    )
+    if (
+        _VERIFY_TRACK_INDICES is not None
+        and not get_exec().mamba.enable_mamba_extra_buffer_lazy
+    ):
         _VERIFY_TRACK_INDICES.set_from_reqs(batch)
     else:
-        set_mamba_track_indices_from_reqs(batch, track_positions)
+        set_mamba_track_indices_from_reqs(batch, plan.positions)
     batch.mamba_track_mask = None
     batch.mamba_track_seqlens = None
     batch.mamba_prefill_track_mask_cpu = None
@@ -1422,16 +1403,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
     """eagle/ngram share a stateless free function; dflash keeps stateful
     prep on its draft input -- the dispatcher routes.
     """
-    if (
-        get_exec().mamba.enable_mamba_extra_buffer_lazy
-        and batch.token_to_kv_pool_allocator.state.tracks_decode_state
-    ):
-        # Scheduler phase (outside forward isolation).
-        batch.decode_tracking = plan_verify_tracking(
-            batch,
-            mamba_track_grid(batch.tree_cache.page_size),
-            max_speculative_num_draft_tokens(),
-        )
+    prepare_verify_tracking(batch)
     if batch.spec_algorithm.uses_block_verify():
         batch.spec_info.prepare_for_decode(batch)
     elif batch.spec_algorithm.is_uno():

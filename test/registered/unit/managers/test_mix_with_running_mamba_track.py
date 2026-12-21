@@ -182,7 +182,7 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
             return_logprob=False,
             mamba_track_indices=torch.tensor([11 if lazy else 12, 6]),
             decode_tracking=DecodeTracking(
-                (1, 0), DecodeBoundaries((True, False), None, (1, 1), lazy=lazy)
+                (1, 0), DecodeBoundaries((True, False), (1, 1), lazy=lazy)
             ),
             mamba_track_mask=torch.tensor([True, False]),
         )
@@ -268,7 +268,7 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
         )
         batch = SimpleNamespace(
             decode_tracking=DecodeTracking(
-                (0,), DecodeBoundaries((False,), (True,), (4,), lazy=True)
+                (0,), DecodeBoundaries((False,), (4,), lazy=True)
             ),
         )
         processor = SimpleNamespace(

@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     Mamba2Metadata,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.decode_tracking import DecodeTracking, prepare_verify_tracking
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.mem_cache.kv.track_slots import resolve_request_track_slots
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -518,7 +519,7 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _prepare(self, batch, reuse, lazy=False):
+    def _prepare(self, batch, reuse, lazy=False, *, plan=None):
         settings = SimpleNamespace(
             mamba=SimpleNamespace(
                 enable_mamba_extra_buffer=True, enable_mamba_extra_buffer_lazy=lazy
@@ -527,8 +528,15 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
         # reuse: the process's indices under SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, None without it
         with (
             patch.object(spec_utils, "get_exec", return_value=settings),
+            patch(
+                "sglang.srt.mem_cache.decode_tracking.get_exec", return_value=settings
+            ),
             patch.object(spec_utils, "_VERIFY_TRACK_INDICES", reuse),
         ):
+            if plan is None:
+                prepare_verify_tracking(batch)
+            else:
+                batch.decode_tracking = plan
             spec_utils.prepare_mamba_track_for_verify(batch)
         return batch.mamba_track_indices.tolist(), list(batch.decode_tracking.positions)
 
@@ -579,15 +587,24 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
                 self.assertEqual(self._prepare(batch, reuse), want)
                 self.assertEqual(self.builds, builds + 1)
 
-    def test_lazy_plan_is_never_reused_over(self):
-        from sglang.srt.mem_cache.decode_tracking import DecodeTracking
+    def test_verify_uses_the_launched_positions_while_still_owned(self):
+        for reuse in (None, spec_utils.VerifyTrackIndices()):
+            batch = make_verify_batch()
+            self._prepare(batch, reuse)
+            plan = batch.decode_tracking
+            batch.reqs[0].kv.mamba_next_track_idx = 1
+            self.assertEqual(self._prepare(batch, reuse, plan=plan)[0], [30, 0, 21])
+            batch.reqs[0].kv.mamba_next_track_idx = None
+            self.assertEqual(self._prepare(batch, reuse, plan=plan)[0], [0, 0, 21])
+            self.assertIs(batch.decode_tracking, plan)
 
+    def test_lazy_plan_is_never_reused_over(self):
         batch, reuse = make_verify_batch(), spec_utils.VerifyTrackIndices()
         self._prepare(batch, reuse)
         # The scheduler installs this launch's plan before verify.
-        batch.decode_tracking = DecodeTracking((1, 0, 0))
+        plan = DecodeTracking((1, 0, 0))
         self.assertEqual(
-            self._prepare(batch, reuse, lazy=True), ([31, 0, 20], [1, 0, 0])
+            self._prepare(batch, reuse, lazy=True, plan=plan), ([31, 0, 20], [1, 0, 0])
         )
 
 

@@ -11,7 +11,11 @@ from sglang.srt.mem_cache.allocation import alloc_tracking_slots
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.kv.track_slots import resolve_request_track_slots
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.runtime_context import get_exec, get_schedule, mamba_track_grid
+from sglang.srt.runtime_context import (
+    get_exec,
+    mamba_track_grid,
+    max_speculative_num_draft_tokens,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -24,7 +28,6 @@ class DecodeBoundaries(msgspec.Struct, frozen=True):
     """Only ordinary decode knows the write mask before the result arrives."""
 
     mask: tuple[bool, ...]
-    next_mask: tuple[bool, ...] | None
     steps: tuple[int, ...]
     lazy: bool
 
@@ -44,6 +47,30 @@ def _storage(batch: ScheduleBatch):
     return kv_storage_of(batch.req_to_token_pool, batch.token_to_kv_pool_allocator)
 
 
+def _max_decode_span(batch: ScheduleBatch, interval: int) -> int:
+    if batch.spec_algorithm.is_none():
+        return 1
+    # With no declared bound, every verify can reach the next checkpoint.
+    width = max_speculative_num_draft_tokens()
+    if width is None:
+        return interval
+    # UNO also commits a root before the verify window.
+    return width + int(batch.spec_algorithm.is_uno())
+
+
+def decode_tracking_needs_sync(batch: ScheduleBatch) -> bool:
+    """Settle before another launch if both steps could write a checkpoint.
+
+    The keep slot and one pending write occupy both positions. Two launches
+    spanning at most one interval cannot cross twice. Use only rank-invariant
+    bounds so idle and busy attention ranks make the same decision.
+    """
+    if not get_exec().mamba.enable_mamba_decode_tracking:
+        return False
+    interval = mamba_track_grid(batch.tree_cache.page_size)
+    return 2 * _max_decode_span(batch, interval) > interval
+
+
 def prepare_decode_tracking(batch: ScheduleBatch) -> None:
     """Bind this decode's device writes and freeze the host evidence for completion."""
     config = get_exec().mamba
@@ -58,15 +85,10 @@ def prepare_decode_tracking(batch: ScheduleBatch) -> None:
     interval = mamba_track_grid(batch.tree_cache.page_size)
     remainders = batch.seq_lens_cpu % interval
     mask = remainders == 0
-    next_mask = (
-        remainders == interval - 1 if get_schedule().launches_before_result else None
-    )
     if batch.has_bidir_reqs:
         for i, req in enumerate(batch.reqs):
             if req.bidir_prefix_len >= 0:
                 mask[i] = False
-                if next_mask is not None:
-                    next_mask[i] = False
 
     lazy = config.enable_mamba_extra_buffer_lazy
     if batch.reqs:
@@ -87,7 +109,6 @@ def prepare_decode_tracking(batch: ScheduleBatch) -> None:
         positions,
         DecodeBoundaries(
             mask=tuple(mask.tolist()),
-            next_mask=None if next_mask is None else tuple(next_mask.tolist()),
             steps=tuple(req.decode_batch_idx for req in batch.reqs),
             lazy=lazy,
         ),
@@ -181,6 +202,30 @@ def _cancel_boundary_slots(batch: ScheduleBatch) -> None:
         )
 
 
+def prepare_verify_tracking(batch: ScheduleBatch) -> None:
+    """Bind logical positions before forward isolation snapshots the batch."""
+    config = get_exec().mamba
+    if (
+        not config.enable_mamba_extra_buffer
+        or not batch.token_to_kv_pool_allocator.state.tracks_decode_state
+    ):
+        return
+    if config.enable_mamba_extra_buffer_lazy:
+        interval = mamba_track_grid(batch.tree_cache.page_size)
+        batch.decode_tracking = plan_verify_tracking(
+            batch, interval, _max_decode_span(batch, interval)
+        )
+        return
+
+    positions = []
+    for req in batch.reqs:
+        position = req.kv.mamba_next_track_idx
+        if position is None or (batch.has_bidir_reqs and req.bidir_prefix_len >= 0):
+            position = -1
+        positions.append(position)
+    batch.decode_tracking = DecodeTracking(tuple(positions))
+
+
 def plan_verify_tracking(
     batch: ScheduleBatch, mamba_track_interval: int, max_draft_tokens: int
 ) -> DecodeTracking:
@@ -238,7 +283,6 @@ def set_mamba_track_indices_from_reqs(
     slots = resolve_request_track_slots(
         batch.req_to_token_pool, batch.req_pool_indices, batch.reqs, track_positions
     )
-    batch.decode_tracking = DecodeTracking(tuple(slots.positions))
     batch.mamba_track_indices = slots.indices
 
 
@@ -260,20 +304,25 @@ def settle_decode_tracking(
         )
         if get_exec().mamba.enable_mamba_extra_buffer_lazy:
             _settle_lazy_verify(tree_cache, req, batch, position, boundary)
-        elif boundary is not None:
-            if position is None:
-                position = req.kv.mamba_next_track_idx
-            _storage(batch).advance(
-                req,
-                tracking=TrackingAdvance(
-                    boundary=boundary,
-                    last_position=position,
-                    preserve_previous=True,
-                    next_position=batch.req_to_token_pool.get_mamba_ping_pong_other_idx(
-                        position
-                    ),
-                ),
-            )
+        elif boundary is not None and position is not None and position >= 0:
+            _publish_checkpoint(req, batch, position=position, boundary=boundary)
+
+
+def _publish_checkpoint(
+    req: Req, batch: ScheduleBatch, *, position: int, boundary: int
+) -> None:
+    """Choose the next writer from the position this launch actually wrote."""
+    _storage(batch).advance(
+        req,
+        tracking=TrackingAdvance(
+            boundary=boundary,
+            last_position=position,
+            preserve_previous=True,
+            next_position=batch.req_to_token_pool.get_mamba_ping_pong_other_idx(
+                position
+            ),
+        ),
+    )
 
 
 def _tracks_state(req: Req, batch: ScheduleBatch) -> bool:
@@ -305,29 +354,11 @@ def _settle_decode_row(
         _settle_lazy_boundary(tree_cache, req, batch, position, written, lookahead)
         return
 
-    # Publication belongs to the finished launch. Rotation belongs to the
-    # latest launch, which can already be one step ahead under overlap.
-    if written:
-        _storage(batch).advance(
-            req,
-            tracking=TrackingAdvance(
-                boundary=req.kv.kv_committed_len - lookahead,
-                last_position=position,
-                preserve_previous=True,
-            ),
-        )
-    if lookahead:
-        assert boundaries.next_mask is not None
-        rotate = boundaries.next_mask[i]
-    else:
-        rotate = written
-    if rotate and _tracks_state(req, batch):
+    if written and _tracks_state(req, batch):
         _check_committed_lookahead(req)
-        assert req.kv.kv_committed_len % mamba_track_grid(tree_cache.page_size) == 0
-        other = batch.req_to_token_pool.get_mamba_ping_pong_other_idx(
-            req.kv.mamba_next_track_idx
-        )
-        _storage(batch).advance(req, tracking=TrackingAdvance(next_position=other))
+        boundary = req.kv.kv_committed_len - lookahead
+        assert boundary % mamba_track_grid(tree_cache.page_size) == 0
+        _publish_checkpoint(req, batch, position=position, boundary=boundary)
 
 
 def _check_committed_lookahead(req: Req) -> None:

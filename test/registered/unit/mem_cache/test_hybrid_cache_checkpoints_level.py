@@ -12,6 +12,7 @@ from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -22,7 +23,6 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
-from sglang.srt.mem_cache.decode_tracking import plan_verify_tracking
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -31,6 +31,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentDeviceS
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     _verify_commit_step_indices,
     prepare_mamba_track_for_verify,
@@ -345,8 +346,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
 
 
 # The decode checkpoint grid is lcm(chunk, page, interval) = the interval. It is
-# twice the draft length so two verifies in a row never both cross a boundary,
-# as with a served model, whose grid is at least the 64-token FLA chunk.
+# twice the default draft width, just small enough to allow overlap.
 SPEC_PAGE = 4
 SPEC_GRID = 8
 SPEC_DRAFT = 4
@@ -466,7 +466,7 @@ class _SpecRequest:
         req.refresh_fill_ids()
         self.cache.checkpoint(req, up_to=len(self.prompt))
 
-    def plan(self, device_seq_len):
+    def launch(self, device_seq_len, accept_len):
         """Launch a verify: pick the slot its boundary crossing writes."""
         batch = ScheduleBatch(reqs=[self.req])
         batch.req_to_token_pool = self.pool
@@ -474,12 +474,12 @@ class _SpecRequest:
         batch.tree_cache = self.cache
         batch.req_pool_indices = torch.tensor([self.req.kv.req_pool_idx])
         batch.seq_lens = torch.tensor([device_seq_len])
-        batch.spec_algorithm = SimpleNamespace(
-            is_none=lambda: False, is_dflash=lambda: False
-        )
-        if self.lazy:
-            batch.decode_tracking = plan_verify_tracking(batch, SPEC_GRID, SPEC_DRAFT)
-        prepare_mamba_track_for_verify(batch)
+        batch.spec_algorithm = SpeculativeAlgorithm.DFLASH
+        batch.spec_info = SimpleNamespace(prepare_for_decode=lambda batch: None)
+        batch.prepare_for_decode()
+        with Scheduler._forward_isolation(self.scheduler, batch, overlap=self.overlap):
+            prepare_mamba_track_for_verify(batch)
+            self.commit(batch, accept_len)
         return batch
 
     def commit(self, batch, accept_len):
@@ -523,20 +523,25 @@ class _SpecRequest:
     def run(self, accept_lens, stop_at):
         self.prefill()
         device_seq_len = len(self.prompt)
-        batch = self.plan(device_seq_len)
+        self.scheduler = SimpleNamespace(
+            record_batch_in_overlap=lambda batch: None,
+            require_mlp_sync=False,
+            is_mixed_chunk=False,
+        )
+        batch = self.launch(device_seq_len, accept_lens[0])
         for step, accept_len in enumerate(accept_lens):
-            self.commit(batch, accept_len)
             device_seq_len += accept_len
             last = step == len(accept_lens) - 1
-            # The overlap scheduler launches the next verify before this result.
-            in_flight = self.plan(device_seq_len) if self.overlap else None
-            self.process(batch, accept_len, stop_at if last else None)
+            next_len = SPEC_DRAFT if last else accept_lens[step + 1]
+            in_flight = None
+            if self.overlap and not Scheduler.should_process_last_batch_early(
+                self.scheduler, batch
+            ):
+                in_flight = self.launch(device_seq_len, next_len)
+            self.process(batch.copy(), accept_len, stop_at if last else None)
             if last:
-                if in_flight is not None:
-                    # It still runs for the finished request.
-                    self.commit(in_flight, SPEC_DRAFT)
                 return
-            batch = in_flight or self.plan(device_seq_len)
+            batch = in_flight or self.launch(device_seq_len, next_len)
 
     def tree_states(self):
         """(key length, tokens the slot's state consumed) for each state on the
@@ -566,7 +571,7 @@ def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop
         mamba_radix_cache_strategy=strategy,
         mamba_track_interval=SPEC_GRID,
         _mamba_cache_chunk_size=SPEC_PAGE,
-        speculative_algorithm="EAGLE",
+        speculative_algorithm="DFLASH",
         speculative_num_draft_tokens=SPEC_DRAFT,
         disable_overlap_schedule=not overlap,
         hybrid_cache_checkpoints_level=level,
@@ -580,6 +585,45 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
     until it finishes, and a stop inside a verify's accepted run finishes it
     mid-run. A state the tree keeps under one length but written at another
     resumes the next turn from the wrong state, with no error."""
+
+    def test_overlap_bound_includes_the_root_and_idle_ranks(self):
+        # A pair of windows spanning exactly one grid can cross only once.
+        sched = SimpleNamespace(require_mlp_sync=False, is_mixed_chunk=False)
+        batch = ScheduleBatch(reqs=[], tree_cache=SimpleNamespace(page_size=64))
+        for algorithm, width, early in (
+            (SpeculativeAlgorithm.DFLASH, 32, False),
+            (SpeculativeAlgorithm.DFLASH, 33, True),
+            (SpeculativeAlgorithm.UNO, 31, False),
+            (SpeculativeAlgorithm.UNO, 32, True),
+        ):
+            batch.spec_algorithm = algorithm
+            with (
+                self.subTest(algorithm=algorithm, width=width),
+                get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    mamba_track_interval=64,
+                    _mamba_cache_chunk_size=64,
+                    speculative_algorithm=algorithm.name,
+                    speculative_num_draft_tokens=width,
+                ),
+            ):
+                self.assertEqual(
+                    Scheduler.should_process_last_batch_early(sched, batch), early
+                )
+
+    def test_consecutive_verify_crossings_preserve_the_stop_checkpoint(self):
+        """A later verify must not overwrite a pending write or move its key."""
+        for strategy in ("extra_buffer", "extra_buffer_lazy"):
+            with self.subTest(strategy=strategy), patch(__name__ + ".SPEC_DRAFT", 5):
+                # 15 -> 20 -> 24 can cross two grids on successive verifies.
+                for runs, expected in (((5,), 16), ((5, 4), 24)):
+                    states = _spec_request_states(
+                        2, strategy, True, 15, runs, runs[-1] - 1
+                    )
+                    if strategy == "extra_buffer_lazy":
+                        # Lazy finish donates the previous, unmodified keep slot.
+                        expected -= SPEC_GRID
+                    self.assertEqual(states, [(expected, expected)])
 
     def test_every_kept_state_holds_its_key(self):
         for level, strategy, overlap in SPEC_CONFIGS:
