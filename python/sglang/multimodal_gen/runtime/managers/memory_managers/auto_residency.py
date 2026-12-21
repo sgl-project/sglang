@@ -401,7 +401,7 @@ def residency_device_growth_bytes(candidate: ResidencyTarget) -> int:
 
 def resolve_default_workload(server_args: ServerArgs) -> DefaultWorkload:
     """Resolve the default request shape the planner is optimized for."""
-    from sglang.multimodal_gen.runtime.warmup_request_builder import (
+    from sglang.multimodal_gen.runtime.warmup.request_builder import (
         get_model_sampling_defaults,
         resolve_default_workload_shape,
     )
