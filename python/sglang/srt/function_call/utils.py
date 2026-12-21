@@ -147,8 +147,12 @@ def resolve_local_ref(
     """Resolve a local JSON Pointer ``#/...`` against ``root_schema``."""
     if not ref.startswith("#/"):
         return None
+    try:
+        pointer = unquote(ref[2:], errors="strict")
+    except UnicodeDecodeError:
+        return None
     value: Any = root_schema
-    for part in ref[2:].split("/"):
+    for part in pointer.split("/"):
         key = part.replace("~1", "/").replace("~0", "~")
         if not isinstance(value, dict) or key not in value:
             return None

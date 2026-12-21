@@ -14,12 +14,38 @@ from sglang.srt.function_call.utils import (
     _get_tool_schema_defs,
     get_json_schema_constraint,
     hoist_json_schema_defs,
+    localize_root_refs,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.function_call_fixtures import function_tool
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(2, "base-a-test-cpu")
 register_cpu_ci(est_time=6, suite="extra-test-cpu-intel")
+
+
+class TestLocalizeRootRefs(CustomTestCase):
+    def test_encoded_property_ref_survives_argument_extraction(self):
+        root = {
+            "properties": {
+                "π / ~": {"type": "integer"},
+                "a%20b": {"type": "integer"},
+                "a b": {"type": "string"},
+            }
+        }
+        for ref in ("#/properties/%CF%80%20~1%20%7E0", "#/properties/a%2520b"):
+            with self.subTest(ref=ref):
+                argument = {"$ref": ref}
+                localized = localize_root_refs(argument, root)
+                validator = jsonschema.Draft202012Validator(localized)
+                self.assertTrue(validator.is_valid(42))
+                self.assertFalse(validator.is_valid("42"))
+                self.assertEqual(argument, {"$ref": ref})
+
+    def test_invalid_utf8_does_not_match_replacement_character(self):
+        root = {"properties": {"\ufffd": {"type": "integer"}}}
+        argument = {"$ref": "#/properties/%FF"}
+        self.assertEqual(localize_root_refs(argument, root), argument)
 
 
 class TestJsonSchemaConstraint(unittest.TestCase):
