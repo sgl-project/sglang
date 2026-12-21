@@ -525,6 +525,16 @@ def state_wire(kv_args: KVArgs) -> Optional[List[List[Optional[str]]]]:
     ]
 
 
+def canary_label_entries(
+    wire: Optional[List[List[Optional[str]]]],
+) -> List[List[Optional[str]]]:
+    """The KV canary label entries of a state wire, as [state type, wire key];
+    none for a peer without a wire."""
+    from sglang.srt.disaggregation.base.conn import KV_CANARY_STATE_TYPES
+
+    return [entry[:2] for entry in wire or [] if entry[0] in KV_CANARY_STATE_TYPES]
+
+
 def check_state_wire(
     prefill_wire: Optional[List[List[Optional[str]]]],
     decode_wire: Optional[List[List[Optional[str]]]],
@@ -562,6 +572,15 @@ def check_state_wire(
             )
     from sglang.srt.disaggregation.base.conn import StateType
 
+    prefill_labels = canary_label_entries(prefill_wire)
+    decode_labels = canary_label_entries(decode_wire)
+    if prefill_labels != decode_labels:
+        raise RuntimeError(
+            "PD state entry mismatch: the prefill server registers KV canary "
+            f"labels {prefill_labels}, the decode server {decode_labels} (state "
+            "type, label format). Run both servers with --kv-canary, the same "
+            "--kv-canary-real-data and the same SGLANG_KV_CANARY_ENABLE_MHA_V."
+        )
     ring_entries = [StateType.DRAFT_RING.value, StateType.REQUEST_ROW.value]
     for role, wire, other in (
         ("prefill", prefill_wire, decode_wire),
@@ -608,16 +627,35 @@ def check_stage_state_wires(
             )
 
 
-def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
-    """Cut each sub-pool window entry to its decode's newest pages: both end at
-    the last token, so a longer prefill tail has its extra pages in front."""
+def align_state_indices(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
+    """Pair state pages before transport-specific empty-list shortcuts.
+
+    Full labels cover exactly the uncached KV suffix. A unified window keeps
+    its newest pages. Static window labels follow their transport's SWA rule.
+    """
     from sglang.srt.disaggregation.base.conn import StateType
 
     sub_pools = getattr(kv_args, "state_sub_pools", None) or []
     state_types = getattr(kv_args, "state_types", None) or []
     aligned = list(prefill_state_indices)
-    for i, (state_type, sub_pool) in enumerate(zip(state_types, sub_pools)):
-        if sub_pool is None or state_type != StateType.SWA:
+    for i, state_type in enumerate(state_types):
+        if state_type == StateType.KV_CANARY:
+            src = aligned[i] if i < len(aligned) else None
+            dst = dst_state_indices[i] if i < len(dst_state_indices) else None
+            n_src = len(src) if src is not None else 0
+            n_dst = len(dst) if dst is not None else 0
+            if n_src != n_dst:
+                raise RuntimeError(
+                    f"KV_CANARY state index length mismatch: prefill={n_src}, dst={n_dst}"
+                )
+            if n_src == 0 and i < len(aligned):
+                aligned[i] = None
+            continue
+        if (
+            state_type not in (StateType.SWA, StateType.KV_CANARY_SWA)
+            or i >= len(sub_pools)
+            or sub_pools[i] is None
+        ):
             continue
         if i >= len(aligned) or i >= len(dst_state_indices):
             continue

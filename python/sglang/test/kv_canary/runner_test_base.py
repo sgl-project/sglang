@@ -8,15 +8,15 @@ import torch
 from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
 from sglang.srt.kv_canary import endpoint as endpoint_module
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.runner import kernel_launcher as kernel_launcher_module
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.kv_canary.storage.api import CanaryBand
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
-    make_buffer_group,
+    make_band,
     make_req_to_token_pool,
 )
 from sglang.test.test_utils import CustomTestCase
@@ -70,7 +70,7 @@ def make_manager(
     device: torch.device,
     config: CanaryConfig | None = None,
     perturb_config: PerturbConfig | None = None,
-    group: CanaryBufferGroup | None = None,
+    group: CanaryBand | None = None,
     req_pool: SimpleNamespace | None = None,
     per_forward_verify_capacity: int = 16,
     speculative_num_steps: int = 1,
@@ -81,13 +81,13 @@ def make_manager(
     if perturb_config is None:
         perturb_config = make_perturb_config()
     if group is None:
-        group = make_buffer_group(device=device)
+        group = make_band(device=device)
     if req_pool is None:
         req_pool = make_req_to_token_pool(device=device, max_reqs=4, max_seq_len=8)
     return CanaryManager(
         config=config,
         perturb_config=perturb_config,
-        buffer_groups=(group,),
+        bands=(group,),
         device=device,
         req_to_token_pool=req_pool,
         launch_capacities=CanaryLaunchCapacities(

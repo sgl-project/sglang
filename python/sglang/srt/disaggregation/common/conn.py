@@ -85,6 +85,7 @@ from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
     MetadataBuffers,
+    canary_label_entries,
     check_stage_state_wires,
     check_state_wire,
     filter_kv_indices_for_cp_rank,
@@ -269,6 +270,16 @@ class SendRecord:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
+
+
+def _paired_stage_wire(info: PrefillServerInfo, *, pp_rank: int):
+    """The state wire of the prefill stage a decode rank at ``pp_rank`` pairs
+    with, for equal PP sizes; None when that stage registers none."""
+    if info.state_wire is not None or not info.state_wires:
+        return info.state_wire
+    if pp_rank < len(info.state_wires):
+        return info.state_wires[pp_rank]
+    return None
 
 
 class CommonKVManager(BaseKVManager):
@@ -473,7 +484,12 @@ class CommonKVManager(BaseKVManager):
         )
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
+            # DSA index rows and the KV canary's labels ride the KV pages, so
+            # a prefill holding the pages holds them too.
+            if any(
+                state not in (StateType.DSA, StateType.KV_CANARY)
+                for state in args.state_types
+            ):
                 raise ValueError(
                     "prefill_complete currently supports full-attention and DSA KV pools only"
                 )
@@ -1993,6 +2009,52 @@ class CommonKVManager(BaseKVManager):
             decode_wire,
         )
 
+    def _check_prefill_canary_labels(self, info: PrefillServerInfo) -> None:
+        """Refuse a prefill whose KV canary labels cannot reach this server's
+        rows: a stage's labels cover its own layers, and across attention TP
+        sizes a decode rank takes one prefill rank's labels for rows another
+        rank wrote. The prefill stage this rank pairs with must register the
+        same label entries as this server, by state type and wire key; a
+        prefill or stage without a state wire registers none."""
+        from sglang.srt.kv_canary.pd_labels import labels_alike_on_every_rank
+
+        decode_labels = canary_label_entries(state_wire(self.kv_args))
+        if not decode_labels:
+            return
+        if info.pp_size != self.pp_size:
+            raise RuntimeError(
+                "PD with --kv-canary needs the same PP size on both servers: "
+                f"prefill pp_size={info.pp_size}, decode pp_size={self.pp_size}."
+            )
+        replicated_rows = self.is_mla_backend or self.is_hybrid_mla_backend
+        if info.attn_tp_size != self.attn_tp_size and not all(
+            labels_alike_on_every_rank(key, replicated_rows=replicated_rows)
+            for _, key in decode_labels
+        ):
+            raise RuntimeError(
+                "PD with --kv-canary across attention TP sizes (prefill "
+                f"attn_tp_size={info.attn_tp_size}, decode attn_tp_size="
+                f"{self.attn_tp_size}) needs labels every rank writes alike, and "
+                "an MHA rank fingerprints only its own heads: run both servers "
+                "with --kv-canary-real-data none."
+            )
+        prefill_labels = canary_label_entries(
+            _paired_stage_wire(info, pp_rank=self.pp_rank)
+        )
+        if not prefill_labels:
+            raise RuntimeError(
+                "PD with --kv-canary: the prefill server registers no canary "
+                f"labels for pipeline stage {self.pp_rank}; run both servers with "
+                "--kv-canary and the same --kv-canary-real-data."
+            )
+        if prefill_labels != decode_labels:
+            raise RuntimeError(
+                "PD with --kv-canary: the prefill server registers canary labels "
+                f"{prefill_labels} for pipeline stage {self.pp_rank}, this decode "
+                f"server {decode_labels} (state type, label format); run both "
+                "servers with --kv-canary and the same --kv-canary-real-data."
+            )
+
     def try_ensure_parallel_info(self, bootstrap_addr: str) -> bool:
         """Single non-blocking attempt to fetch and cache prefill parallel info.
         Returns True if info is available (cached or freshly fetched)."""
@@ -2171,6 +2233,8 @@ class CommonKVManager(BaseKVManager):
                     f"{info.attn_tp_size}, decode attn_tp_size={self.attn_tp_size}, "
                     f"state types {[st.value for st in block_scale_states]}."
                 )
+
+        self._check_prefill_canary_labels(info)
 
         if self.dcp_size > 1:
             if not (self.is_mla_backend or self.is_hybrid_mla_backend):
