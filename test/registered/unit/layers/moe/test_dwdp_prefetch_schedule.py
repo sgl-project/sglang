@@ -829,6 +829,41 @@ class TestDWDPNSlotStateAndBuffer(CustomTestCase):
                 wm.release()
                 self.assertGreater(dummy_stream.sync_calls, sync_before_release)
 
+    def test_cleanup_synchronizes_peers_before_releasing_vmm_slabs(self):
+        """cleanup() drains CUDA and barriers peers BEFORE calling weight_manager.release()."""
+        from sglang.srt.layers.moe.dwdp.dwdp_manager import DwdpManager
+
+        events = []
+        fake_wm = SimpleNamespace(release=lambda: events.append("release"))
+        fake_cpu_group = object()
+        fake_mgr = SimpleNamespace(
+            device_id=0,
+            dwdp_size=4,
+            _group=SimpleNamespace(cpu_group=fake_cpu_group, device_group=None),
+            _weight_manager=fake_wm,
+        )
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.is_initialized", return_value=True),
+            patch(
+                "torch.cuda.synchronize",
+                side_effect=lambda dev: events.append(("cuda_sync", dev)),
+            ),
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch(
+                "torch.distributed.barrier",
+                side_effect=lambda group=None: events.append(("barrier", group)),
+            ),
+        ):
+            DwdpManager.cleanup(fake_mgr)
+
+        self.assertIsNone(fake_mgr._weight_manager)
+        self.assertIsNone(fake_mgr._group)
+        self.assertEqual(
+            events,
+            [("cuda_sync", 0), ("barrier", fake_cpu_group), "release"],
+        )
+
     def test_mismatched_per_weight_remote_ranges_rejected(self):
         """_build_copy_plans rejects weights whose remote expert ranges diverge."""
         import torch

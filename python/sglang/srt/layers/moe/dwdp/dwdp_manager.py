@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
@@ -190,8 +191,29 @@ class DwdpManager:
             if barrier_group is not None:
                 dist.barrier(group=barrier_group)
 
-    def cleanup(self) -> None:
+    def cleanup(self, *, sync_peers: bool = True) -> None:
         if self._weight_manager is not None:
+            # Drain local CUDA work and wait for peers before unmapping local VMM
+            # slabs so no skewed peer still holds an in-flight NVLink copy from us.
+            if (
+                getattr(self, "device_id", None) is not None
+                and torch.cuda.is_available()
+                and torch.cuda.is_initialized()
+            ):
+                torch.cuda.synchronize(self.device_id)
+            group = getattr(self, "_group", None)
+            if (
+                sync_peers
+                and not sys.is_finalizing()
+                and getattr(self, "dwdp_size", 1) > 1
+                and group is not None
+                and dist.is_initialized()
+            ):
+                barrier_group = getattr(group, "cpu_group", None) or getattr(
+                    group, "device_group", None
+                )
+                if barrier_group is not None:
+                    dist.barrier(group=barrier_group)
             self._weight_manager.release()
             self._weight_manager = None
         self._group = None
