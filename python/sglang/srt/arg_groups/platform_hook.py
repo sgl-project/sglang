@@ -64,13 +64,16 @@ def handle_mlu_backends(server_args: Any):
         if getattr(model_config_of(server_args), "has_attention_sinks", False):
             raise NotImplementedError("MLU DSA does not support attention sinks.")
         for option, default in (
+            ("dsa_prefill_backend", None),
+            ("dsa_decode_backend", None),
             ("dsa_paged_mqa_logits_backend", "auto"),
             ("dsa_topk_backend", "sgl-kernel"),
         ):
             if getattr(cfg, option) != default:
+                expected = "unset" if default is None else repr(default)
                 raise ValueError(
                     f"MLU DSA uses TMO kernels; --{option.replace('_', '-')} "
-                    f"must be {default!r}."
+                    f"must be {expected}."
                 )
         if cfg.attention_backend is None:
             declare_resolution(

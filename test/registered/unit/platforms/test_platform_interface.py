@@ -972,6 +972,8 @@ class TestMLUDSABackendValidation(CustomTestCase):
             ("cuda", "GlmMoeDsaForCausalLM"),
         ):
             for option, value in (
+                ("dsa_prefill_backend", "fa3"),
+                ("dsa_decode_backend", "triton"),
                 ("dsa_paged_mqa_logits_backend", "auto"),
                 ("dsa_paged_mqa_logits_backend", "deepgemm"),
                 ("dsa_paged_mqa_logits_backend", "cutedsl"),
