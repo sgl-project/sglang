@@ -48,15 +48,36 @@ class MooncakeHostTensorAllocator(HostTensorAllocator):
     def __init__(self):
         super().__init__()
         from mooncake.store import MooncakeHostMemAllocator
+        from sglang.srt.utils import is_hip
 
         self.allocator = MooncakeHostMemAllocator()
         self.ptr = None
+        self._use_thp_align = is_hip() and not envs.MOONCAKE_STANDALONE_STORAGE.get()
+        self._thp_ptrs: list[int] = []
+        self._libc = None
+
+    def _get_libc(self):
+        if self._libc is None:
+            lib = ctypes.CDLL("libc.so.6", use_errno=True)
+            lib.posix_memalign.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+            ]
+            lib.posix_memalign.restype = ctypes.c_int
+            lib.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            lib.madvise.restype = ctypes.c_int
+            lib.free.argtypes = [ctypes.c_void_p]
+            lib.free.restype = None
+            self._libc = lib
+        return self._libc
 
     def allocate(
         self, dims: tuple, dtype: torch.dtype, device: str = "cpu"
     ) -> torch.Tensor:
         """
-        Allocates memory using MooncakeHostMemAllocator and wraps it in a PyTorch tensor.
+        Allocates memory using MooncakeHostMemAllocator (or 2MB-aligned THP on
+        ROCm/HIP for ionic RDMA MR registration) and wraps it in a PyTorch tensor.
         """
         self.dims = dims
         self.dtype = dtype
@@ -64,19 +85,38 @@ class MooncakeHostTensorAllocator(HostTensorAllocator):
         for d in dims:
             size *= d
         size *= torch.tensor([], dtype=self.dtype).element_size()
-        ptr_int = self.allocator.alloc(size)
-        if not ptr_int:
-            raise RuntimeError(
-                f"MooncakeHostMemAllocator.alloc returned a null pointer for "
-                f"{size / 1024**3:.3f} GB ({size} bytes); the mooncake host memory "
-                f"allocator could not map the segment (check host memory "
-                f"availability and the mooncake allocator logs)."
-            )
-        self.ptr = ptr_int
-        c_type = ctypes.c_byte * size
-        c_array = c_type.from_address(ptr_int)
 
-        tensor = torch.frombuffer(c_array, dtype=torch.uint8, count=size)
+        if self._use_thp_align and size > 0:
+            align = 2 * 1024 * 1024
+            alloc_size = ((size + align - 1) // align) * align
+            lib = self._get_libc()
+            p = ctypes.c_void_p()
+            rc = lib.posix_memalign(ctypes.byref(p), align, alloc_size)
+            if rc != 0 or not p.value:
+                raise RuntimeError(
+                    f"posix_memalign(2MB, {alloc_size}) failed (rc={rc}) for "
+                    f"{size / 1024**3:.3f} GB Mooncake host buffer"
+                )
+            ptr_int = int(p.value)
+            lib.madvise(ctypes.c_void_p(ptr_int), ctypes.c_size_t(alloc_size), 14)  # MADV_HUGEPAGE
+            self._thp_ptrs.append(ptr_int)
+            self.ptr = ptr_int
+            c_array = (ctypes.c_byte * size).from_address(ptr_int)
+            tensor = torch.frombuffer(c_array, dtype=torch.uint8, count=size)
+            tensor[::align] = 0
+        else:
+            ptr_int = self.allocator.alloc(size)
+            if not ptr_int:
+                raise RuntimeError(
+                    f"MooncakeHostMemAllocator.alloc returned a null pointer for "
+                    f"{size / 1024**3:.3f} GB ({size} bytes); the mooncake host memory "
+                    f"allocator could not map the segment (check host memory "
+                    f"availability and the mooncake allocator logs)."
+                )
+            self.ptr = ptr_int
+            c_type = ctypes.c_byte * size
+            c_array = c_type.from_address(ptr_int)
+            tensor = torch.frombuffer(c_array, dtype=torch.uint8, count=size)
 
         if dtype != torch.uint8:
             element_size = torch.tensor([], dtype=dtype).element_size()
@@ -84,6 +124,15 @@ class MooncakeHostTensorAllocator(HostTensorAllocator):
             tensor = tensor.view(dtype)
 
         return tensor.view(dims)
+
+    def __del__(self):
+        if getattr(self, "_libc", None) is not None:
+            for ptr_int in getattr(self, "_thp_ptrs", []):
+                try:
+                    self._libc.free(ctypes.c_void_p(ptr_int))
+                except Exception:
+                    pass
+            self._thp_ptrs.clear()
 
 
 def _parse_global_segment_size(value) -> int:
@@ -215,6 +264,19 @@ class MooncakeStoreConfig:
                 logger.warning("Failed to parse device_name as JSON: %s", device_name)
                 return ""
         return device_name
+
+    def master_address_for_rank(self, tp_rank: int) -> str:
+        master_addr = self.master_server_address
+        if master_addr and master_addr.strip().startswith("{"):
+            try:
+                master_config = json.loads(master_addr)
+                return master_config.get(str(tp_rank), "")
+            except (json.JSONDecodeError, AttributeError):
+                logger.warning(
+                    "Failed to parse master_server_address as JSON: %s", master_addr
+                )
+                return ""
+        return master_addr
 
     @staticmethod
     def from_file() -> "MooncakeStoreConfig":
@@ -714,6 +776,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 self.check_server()
 
             device_name = self.config.device_name_for_rank(storage_config.tp_rank)
+            master_server_address = self.config.master_address_for_rank(
+                storage_config.tp_rank
+            )
             if self.config.standalone_storage:
                 if not isinstance(mem_pool.allocator, MooncakeHostTensorAllocator):
                     raise RuntimeError(
@@ -808,7 +873,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                                 self.config.local_buffer_size,
                                 self.config.protocol,
                                 device_name,
-                                self.config.master_server_address,
+                                master_server_address,
                                 transfer_engine,
                                 **setup_kwargs,
                             )
