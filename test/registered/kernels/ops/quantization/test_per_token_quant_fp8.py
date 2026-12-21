@@ -27,7 +27,7 @@ def _assert_bitwise_equal(actual: torch.Tensor, expected: torch.Tensor):
 
 
 def _warp_dispatch_num_tokens() -> int:
-    return torch.cuda.get_device_properties(0).multi_processor_count * 16
+    return torch.cuda.get_device_properties().multi_processor_count * 16
 
 
 def _persistent_num_tokens() -> int:
