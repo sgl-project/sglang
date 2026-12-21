@@ -1848,24 +1848,11 @@ EOF
     # finish; it does not cover a hard SIGKILL or a severed connection.
     spur_cleanup_on_exit() {
         [[ "${SPUR_LEG_JOB_ID:-}" =~ ^[0-9]+$ ]] || return 0
-        local _nodes
-        # NodeList is compressed (host-p03-g[02,11,16,26]), unlike the job's
-        # SPUR_JOB_NODELIST, and Spur before v0.15.0 has no `scontrol show
-        # hostnames`, so expand it before ssh-ing to each node.
-        _nodes=$(python3 "$SCRIPT_DIR/expand_hostlist.py" \
-            "$(scontrol show job "$SPUR_LEG_JOB_ID" 2>/dev/null \
-                | tr ' ' '\n' | sed -n 's/^NodeList=//p')" || true)
         # This usually runs after the job has ended, and Spur keeps reporting
         # its NodeList, so a node may already be running the next leg's
-        # mi355x_* containers. Remove only this job's, by the spur_job_id label.
-        # Bound each node: `docker rm -f` on a container whose process is stuck
-        # in the GPU driver never returns, and that must not hold up scancel.
-        for _n in $_nodes; do
-            echo "[launch] reaping containers on $_n for spur job $SPUR_LEG_JOB_ID" >&2
-            timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$_n" \
-                "docker ps -aq --filter label=spur_job_id=$SPUR_LEG_JOB_ID | xargs -r docker rm -f" \
-                >/dev/null 2>&1 || true
-        done
+        # mi355x_* containers; spur_reap.sh removes only this job's, by the
+        # spur_job_id label, and bounds each node so scancel is not held up.
+        bash "$SCRIPT_DIR/spur_reap.sh" "$SPUR_LEG_JOB_ID" || true
         scancel "$SPUR_LEG_JOB_ID" 2>/dev/null || true
     }
 

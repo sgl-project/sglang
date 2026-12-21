@@ -205,21 +205,9 @@ jobs:
           if [ -n "$STALE_JOBS" ]; then
             echo "Cancelling stale jobs for ${RUNNER_NAME}: $STALE_JOBS"
             # Servers are detached (-d on spur) docker containers, so scancel
-            # alone leaves them holding GPU memory. Reap them by name first.
-            # NodeList is compressed (host-p03-g[02,11,16,26]) and Spur before
-            # v0.15.0 has no `scontrol show hostnames`, so expand it before
-            # ssh-ing to each node. Remove only that job's containers (they are
-            # labelled spur_job_id), never another leg's same-named ones. Bound
-            # each node: `docker rm -f` on a container stuck in the GPU driver
-            # never returns.
-            for job in $STALE_JOBS; do
-              NODES=$(python3 scripts/ci/slurm/expand_hostlist.py "$(scontrol show job "$job" 2>/dev/null | tr ' ' '\n' | sed -n 's/^NodeList=//p')" || true)
-              for node in $NODES; do
-                timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$node" \
-                  "docker ps -aq --filter label=spur_job_id=$job | xargs -r docker rm -f" \
-                  >/dev/null 2>&1 || true
-              done
-            done
+            # alone leaves them holding GPU memory. Remove each job's containers
+            # (by spur_job_id label) first.
+            bash scripts/ci/slurm/spur_reap.sh $STALE_JOBS
             scancel $STALE_JOBS
           fi
 
@@ -302,6 +290,9 @@ jobs:
           ACTIVE_JOBS=$(squeue --noheader --format="%i %200j" | grep -F "$JOB_TAG" | awk '{print $1}' || true)
           if [ -n "$ACTIVE_JOBS" ]; then
             echo "Cancelling jobs for ${JOB_TAG}: $ACTIVE_JOBS"
+            # On cancel/timeout the runner signals only this step's shell, so
+            # launch_mi355x.sh's exit trap never runs; reap its containers here.
+            bash scripts/ci/slurm/spur_reap.sh $ACTIVE_JOBS
             scancel $ACTIVE_JOBS
           fi
 
