@@ -196,7 +196,7 @@ class TestFlashKDASoftplusCPU(CustomTestCase):
                     expected,
                 )
 
-    def test_softplus_schema_detection_and_legacy_error(self):
+    def test_softplus_schema_detection(self):
         schemas = (
             (
                 "flash_kda::fwd(Tensor q, float? lower_bound, Tensor cu_seqlens) -> ()",
@@ -216,11 +216,33 @@ class TestFlashKDASoftplusCPU(CustomTestCase):
                 )
                 with patch.object(kda_flashkda.torch, "ops", ops):
                     self.assertEqual(kda_flashkda._supports_softplus_schema(), expected)
-        with patch.object(
-            kda_flashkda, "_supports_softplus_schema", return_value=False
+
+    def test_softplus_legacy_abi_falls_back_on_first_eligible_request(self):
+        inputs = _adapter_inputs() | {"extend_seq_lens_cpu": [128]}
+        original = inputs["ssm_states"].clone()
+        output = torch.empty_like(inputs["v"])
+
+        with (
+            patch.object(
+                kda_flashkda.FlashKDAKernel,
+                "_softplus_eligible",
+                return_value=True,
+            ),
+            patch.object(kda_flashkda, "_load_flash_kda") as load,
+            patch.object(kda_flashkda, "_supports_softplus_schema", return_value=False),
+            patch.object(
+                kda_flashkda, "_triton_fallback", return_value=output
+            ) as triton,
         ):
-            with self.assertRaisesRegex(ImportError, "float\\? lower_bound"):
-                kda_flashkda._require_softplus_schema()
+            result = kda_flashkda.FlashKDAKernel().extend(**inputs)
+
+        self.assertIs(result, output)
+        load.assert_called_once()
+        load.return_value.fwd.assert_not_called()
+        triton.assert_called_once()
+        self.assertIsNone(triton.call_args.kwargs["lower_bound"])
+        self.assertTrue(triton.call_args.kwargs["beta_is_raw"])
+        torch.testing.assert_close(inputs["ssm_states"], original, atol=0, rtol=0)
 
     def test_softplus_adapter_raw_beta_int32_and_state_scatter(self):
         inputs = _adapter_inputs()

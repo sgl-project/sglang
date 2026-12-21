@@ -1,8 +1,9 @@
 """Correctness tests for the FlashKDA prefill backend.
 
 The bounded-gate cases accept either the legacy MoonshotAI package or the
-stable vllm-project ABI. Kimi softplus cases require the stable ABI with
-``float? lower_bound`` and int32 offsets, and run only on SM90.
+stable vllm-project ABI. Fused Kimi softplus cases require the stable ABI with
+``float? lower_bound`` and int32 offsets, and run only on SM90. Legacy-ABI
+fallback coverage mocks schema detection and checks the real Triton result.
 
 The optional package is not in the public runner image, so these tests remain
 available for explicit GPU correctness runs.
@@ -46,6 +47,7 @@ from sglang.kernels.ops.attention.fla.index import (  # noqa: E402
     prepare_chunk_offsets,
 )
 from sglang.kernels.ops.attention.fla.kda import chunk_kda  # noqa: E402
+from sglang.srt.layers.attention.linear.kernels import kda_flashkda  # noqa: E402
 from sglang.srt.layers.attention.linear.kernels.kda_flashkda import (  # noqa: E402
     FlashKDAKernel,
 )
@@ -187,6 +189,24 @@ def test_flashkda_softplus_matches_triton_with_raw_beta_and_strided_state(length
     torch.testing.assert_close(
         state_pool[untouched], original[untouched], atol=0, rtol=0
     )
+
+
+def test_flashkda_softplus_legacy_abi_falls_back_to_triton():
+    _require_sm90()
+    torch.manual_seed(101)
+    d = _make_inputs([128], beta_is_raw=True, cache_slot=4)
+    ref_out, ref_state = _chunk_kda_ref(d, None)
+    state_pool = d["pool"].contiguous()
+
+    with (
+        patch.object(kda_flashkda, "_supports_softplus_schema", return_value=False),
+        patch.object(flash_kda, "fwd", side_effect=AssertionError("fused path")),
+    ):
+        out = _run_flashkda(d, state_pool, [128], None)
+
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, ref_out, atol=0, rtol=0)
+    torch.testing.assert_close(state_pool[d["idx"]], ref_state, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
