@@ -32,6 +32,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
 from sglang.srt.layers.cp import base as cp_base
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor import forward_context as fc
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -1250,6 +1251,304 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         self.assertIsNotNone(write.call_args)
         torch.testing.assert_close(write.call_args.kwargs["key"], key)
         torch.testing.assert_close(write.call_args.kwargs["gate_score"], score)
+
+
+class TestAscendEncoderOnlyAttention(CustomTestCase):
+    """Tests bidirectional ENCODER_ONLY routing and page isolation in AscendAttnBackend."""
+
+    @staticmethod
+    def _make_backend(
+        *,
+        use_fia: bool = False,
+        use_fa: bool = False,
+        page_size: int = 4,
+        k_cache: torch.Tensor | None = None,
+        v_cache: torch.Tensor | None = None,
+        req_to_token: torch.Tensor | None = None,
+        block_tables: torch.Tensor | None = None,
+        seq_lens_cpu_int: torch.Tensor | None = None,
+        extend_seq_lens_cpu_int: torch.Tensor | None = None,
+        seq_lens_list_cumsum: list[int] | None = None,
+    ):
+        from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
+            AscendTorchNativeAttnBackend,
+        )
+
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.is_dllm_model = False
+        backend.use_mla = False
+        backend.use_quant_flash_attn = False
+        backend.is_hybrid_swa = False
+        backend.use_fia = use_fia
+        backend.use_fa = use_fa
+        backend.use_alibi = False
+        backend.use_native_sdpa = False
+        backend.attn_cp_size = 1
+        backend.page_size = page_size
+        backend.fia_mask = torch.ones((16, 16), dtype=torch.bool)
+        backend.mask = torch.zeros((16, 16), dtype=torch.float32)
+        backend.native_attn = AscendTorchNativeAttnBackend()
+        backend.req_to_token = req_to_token
+        backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
+        backend.token_to_kv_pool = SimpleNamespace(
+            set_kv_buffer=MagicMock(),
+            get_key_buffer=lambda _: k_cache,
+            get_value_buffer=lambda _: v_cache,
+        )
+        backend.forward_metadata = ForwardMetadata(
+            block_tables=block_tables,
+            seq_lens=seq_lens_cpu_int,
+            seq_lens_cpu_int=seq_lens_cpu_int,
+            extend_seq_lens_cpu_int=extend_seq_lens_cpu_int,
+            seq_lens_list_cumsum=seq_lens_list_cumsum,
+        )
+        return backend
+
+    @staticmethod
+    def _make_layer(
+        *,
+        attn_type: AttentionType,
+        head_dim: int = 128,
+        num_q_heads: int = 2,
+        num_kv_heads: int = 2,
+    ):
+        return SimpleNamespace(
+            layer_id=0,
+            attn_type=attn_type,
+            is_cross_attention=False,
+            sliding_window_size=-1,
+            logit_cap=0.0,
+            logit_capping_method="tanh",
+            tp_q_head_num=num_q_heads,
+            tp_k_head_num=num_kv_heads,
+            tp_v_head_num=num_kv_heads,
+            qk_head_dim=head_dim,
+            v_head_dim=head_dim,
+            scaling=head_dim**-0.5,
+        )
+
+    @staticmethod
+    def _make_forward_batch(seq_lens: list[int]):
+        total_tokens = sum(seq_lens)
+        seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32)
+        return SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            attn_cp_metadata=None,
+            global_num_token_non_padded_cpu=total_tokens,
+            seq_lens=seq_lens_t,
+            extend_seq_lens=seq_lens_t,
+            extend_seq_lens_cpu=seq_lens,
+            extend_prefix_lens=torch.zeros(len(seq_lens), dtype=torch.int32),
+            req_pool_indices=torch.arange(len(seq_lens), dtype=torch.int32),
+            encoder_lens=None,
+        )
+
+    def test_fia_tnd_mask_and_sparse_mode_by_attn_type(self):
+        module = "sglang.srt.hardware_backend.npu.attention.ascend_backend"
+        seq_lens = [3, 5]
+        total_tokens = sum(seq_lens)
+        num_heads, head_dim, page_size = 2, 128, 4
+        k_cache = torch.randn(4, page_size, num_heads, head_dim)
+        v_cache = torch.randn(4, page_size, num_heads, head_dim)
+        block_tables = torch.tensor([[2, 0], [3, 1]], dtype=torch.int32)
+        seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32)
+        backend = self._make_backend(
+            use_fia=True,
+            page_size=page_size,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=block_tables,
+            seq_lens_cpu_int=seq_lens_t,
+            extend_seq_lens_cpu_int=seq_lens_t,
+            seq_lens_list_cumsum=[3, 8],
+        )
+        batch = self._make_forward_batch(seq_lens)
+        q = torch.randn(total_tokens, num_heads * head_dim)
+
+        for attn_type, expected_sparse in (
+            (AttentionType.ENCODER_ONLY, 0),
+            (AttentionType.DECODER, 3),
+        ):
+            with self.subTest(attn_type=attn_type):
+                layer = self._make_layer(attn_type=attn_type, head_dim=head_dim)
+                fake_out = torch.zeros(total_tokens, num_heads, head_dim)
+                with patch(
+                    f"{module}.fused_infer_attention_score",
+                    return_value=(fake_out, None),
+                ) as fia_mock:
+                    out = backend.forward_extend(
+                        q, None, None, layer, batch, save_kv_cache=False
+                    )
+                self.assertEqual(out.shape, (total_tokens, num_heads * head_dim))
+                fia_mock.assert_called_once()
+                kwargs = fia_mock.call_args.kwargs
+                self.assertEqual(kwargs["sparse_mode"], expected_sparse)
+                if attn_type == AttentionType.ENCODER_ONLY:
+                    self.assertIsNone(kwargs["atten_mask"])
+                else:
+                    self.assertIs(kwargs["atten_mask"], backend.fia_mask)
+                self.assertIs(kwargs["block_table"], block_tables)
+                self.assertEqual(kwargs["actual_seq_lengths"], [3, 8])
+                self.assertTrue(
+                    torch.equal(kwargs["actual_seq_lengths_kv"], seq_lens_t)
+                )
+
+    def test_fia_bsnd_mask_and_sparse_mode_by_attn_type(self):
+        module = "sglang.srt.hardware_backend.npu.attention.ascend_backend"
+        seq_lens = [3, 5]
+        total_tokens = sum(seq_lens)
+        num_heads, head_dim, page_size = 2, 64, 4  # head_dim=64 -> BSND path
+        k_cache = torch.randn(4, page_size, num_heads, head_dim)
+        v_cache = torch.randn(4, page_size, num_heads, head_dim)
+        block_tables = torch.tensor([[2, 0], [3, 1]], dtype=torch.int32)
+        seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32)
+        backend = self._make_backend(
+            use_fia=True,
+            page_size=page_size,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=block_tables,
+            seq_lens_cpu_int=seq_lens_t,
+            extend_seq_lens_cpu_int=seq_lens_t,
+        )
+        batch = self._make_forward_batch(seq_lens)
+        q = torch.randn(total_tokens, num_heads * head_dim)
+
+        for attn_type, expected_sparse in (
+            (AttentionType.ENCODER_ONLY, 0),
+            (AttentionType.DECODER, 3),
+        ):
+            with self.subTest(attn_type=attn_type):
+                layer = self._make_layer(attn_type=attn_type, head_dim=head_dim)
+
+                def fake_fia_v2(**kwargs):
+                    return torch.zeros_like(kwargs["query"]), None
+
+                with patch(
+                    f"{module}.fused_infer_attention_score_v2",
+                    side_effect=fake_fia_v2,
+                ) as fia_v2_mock:
+                    out = backend.forward_extend(
+                        q, None, None, layer, batch, save_kv_cache=False
+                    )
+                self.assertEqual(out.shape, (total_tokens, num_heads * head_dim))
+                self.assertEqual(fia_v2_mock.call_count, len(seq_lens))
+                for idx, (call, expected_len) in enumerate(
+                    zip(fia_v2_mock.call_args_list, seq_lens)
+                ):
+                    kwargs = call.kwargs
+                    self.assertEqual(kwargs["sparse_mode"], expected_sparse)
+                    if attn_type == AttentionType.ENCODER_ONLY:
+                        self.assertIsNone(kwargs["atten_mask"])
+                    else:
+                        self.assertIsNotNone(kwargs["atten_mask"])
+                    self.assertEqual(kwargs["actual_seq_qlen"], [expected_len])
+                    self.assertEqual(kwargs["actual_seq_kvlen"], [expected_len])
+                    self.assertTrue(
+                        torch.equal(kwargs["block_table"], block_tables[idx : idx + 1])
+                    )
+
+    def test_fa_causal_flag_by_attn_type(self):
+        seq_lens = [3, 5]
+        total_tokens = sum(seq_lens)
+        num_heads, head_dim, page_size = 2, 128, 4
+        k_cache = torch.randn(4, page_size, num_heads, head_dim)
+        v_cache = torch.randn(4, page_size, num_heads, head_dim)
+        block_tables = torch.tensor([[2, 0], [3, 1]], dtype=torch.int32)
+        seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32)
+        backend = self._make_backend(
+            use_fa=True,
+            page_size=page_size,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=block_tables,
+            seq_lens_cpu_int=seq_lens_t,
+            extend_seq_lens_cpu_int=seq_lens_t,
+        )
+        batch = self._make_forward_batch(seq_lens)
+        q = torch.randn(total_tokens, num_heads * head_dim)
+
+        fake_fa = MagicMock(return_value=torch.zeros(total_tokens, num_heads, head_dim))
+        fake_mod = SimpleNamespace(flash_attn_with_kvcache=fake_fa)
+        with (
+            patch.dict(sys.modules, {"flash_attn_npu_3": fake_mod}),
+            patch.object(torch.Tensor, "npu", lambda self: self, create=True),
+        ):
+            for attn_type, expected_causal in (
+                (AttentionType.ENCODER_ONLY, False),
+                (AttentionType.DECODER, True),
+            ):
+                with self.subTest(attn_type=attn_type):
+                    fake_fa.reset_mock()
+                    layer = self._make_layer(attn_type=attn_type, head_dim=head_dim)
+                    out = backend.forward_extend(
+                        q, None, None, layer, batch, save_kv_cache=False
+                    )
+                    self.assertEqual(out.shape, (total_tokens, num_heads * head_dim))
+                    fake_fa.assert_called_once()
+                    self.assertIs(fake_fa.call_args.kwargs["causal"], expected_causal)
+
+    def test_native_sdpa_bidirectional_variable_length_non_contiguous_pages(self):
+        torch.manual_seed(0)
+        seq_lens = [3, 5]
+        total_tokens = sum(seq_lens)
+        num_q_heads, num_kv_heads, head_dim = 4, 2, 32
+        # Place tokens in scrambled non-contiguous cache slots to verify isolation.
+        slot_req0 = [11, 2, 7]
+        slot_req1 = [14, 5, 0, 9, 4]
+        req_to_token = torch.full((2, 8), 15, dtype=torch.long)
+        req_to_token[0, : len(slot_req0)] = torch.tensor(slot_req0, dtype=torch.long)
+        req_to_token[1, : len(slot_req1)] = torch.tensor(slot_req1, dtype=torch.long)
+
+        k_cache = torch.randn(16, num_kv_heads, head_dim)
+        v_cache = torch.randn(16, num_kv_heads, head_dim)
+        seq_lens_t = torch.tensor(seq_lens, dtype=torch.int32)
+        backend = self._make_backend(
+            use_fia=False,
+            use_fa=False,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            req_to_token=req_to_token,
+            seq_lens_cpu_int=seq_lens_t,
+            extend_seq_lens_cpu_int=seq_lens_t,
+        )
+        batch = self._make_forward_batch(seq_lens)
+        q = torch.randn(total_tokens, num_q_heads * head_dim)
+        layer = self._make_layer(
+            attn_type=AttentionType.ENCODER_ONLY,
+            head_dim=head_dim,
+            num_q_heads=num_q_heads,
+            num_kv_heads=num_kv_heads,
+        )
+
+        out = backend.forward_extend(q, None, None, layer, batch, save_kv_cache=False)
+
+        q_3d = q.view(total_tokens, num_q_heads, head_dim)
+        expected_bidir, expected_causal = [], []
+        offset = 0
+        for slots in (slot_req0, slot_req1):
+            length = len(slots)
+            qi = q_3d[offset : offset + length].transpose(0, 1).unsqueeze(0)
+            ki = k_cache[slots].transpose(0, 1).unsqueeze(0)
+            vi = v_cache[slots].transpose(0, 1).unsqueeze(0)
+            ref_bidir = torch.nn.functional.scaled_dot_product_attention(
+                qi, ki, vi, scale=layer.scaling, is_causal=False, enable_gqa=True
+            )
+            ref_causal = torch.nn.functional.scaled_dot_product_attention(
+                qi, ki, vi, scale=layer.scaling, is_causal=True, enable_gqa=True
+            )
+            expected_bidir.append(
+                ref_bidir.squeeze(0).transpose(0, 1).reshape(length, -1)
+            )
+            expected_causal.append(
+                ref_causal.squeeze(0).transpose(0, 1).reshape(length, -1)
+            )
+            offset += length
+
+        torch.testing.assert_close(out, torch.cat(expected_bidir, dim=0))
+        self.assertGreater(
+            (out - torch.cat(expected_causal, dim=0)).abs().max().item(), 1e-2
+        )
 
 
 if __name__ == "__main__":
