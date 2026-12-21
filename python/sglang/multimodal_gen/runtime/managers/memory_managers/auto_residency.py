@@ -26,6 +26,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_
     is_fsdp_managed_module,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    HOST_COPY_RESERVE_BYTES,
+    host_memory_available_bytes,
     tensor_storage_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
@@ -399,7 +401,7 @@ def residency_device_growth_bytes(candidate: ResidencyTarget) -> int:
 
 def resolve_default_workload(server_args: ServerArgs) -> DefaultWorkload:
     """Resolve the default request shape the planner is optimized for."""
-    from sglang.multimodal_gen.runtime.warmup_request_builder import (
+    from sglang.multimodal_gen.runtime.warmup.request_builder import (
         get_model_sampling_defaults,
         resolve_default_workload_shape,
     )
@@ -3688,6 +3690,464 @@ def plan_auto_residency(*, reports: list[RankResidencyReport]) -> AutoResidencyP
     )
 
 
+def apply_residency_changes(
+    *,
+    plan: AutoResidencyPlan,
+    modules: Mapping[str, object],
+    server_args: ServerArgs,
+    rank: int | None = None,
+) -> list[AppliedResidencyChange]:
+    """Apply complete target states transactionally on this rank.
+
+    Component-offload targets move back to CPU immediately; resident targets
+    materialize on the local device before validation. Layerwise targets may
+    change resident counts and HostPin placement or disable the streaming
+    hooks entirely. Because targets can move in either direction, a later
+    calibration round can replace an earlier placement.
+
+    Raises on failure after undoing the changes already applied, so a
+    caller observing an exception knows this rank is back on the original
+    strategy -- unless the undo itself fails, which raises
+    ``AutoResidencyRollbackError`` (the rank is in a mixed state and startup
+    must abort).
+    """
+    applied: list[AppliedResidencyChange] = []
+    previous_host_pin_budget_state = None
+    try:
+        ordered_changes = sorted(plan.changes, key=_apply_order_key)
+        resident_only = bool(ordered_changes) and all(
+            candidate.target_mode() == RESIDENT for candidate in ordered_changes
+        )
+        if rank is not None and rank in plan.host_pin_target_bytes_by_rank:
+            previous_host_pin_budget_state = (
+                server_args.host_pin_budget().set_spendable_capacity(
+                    plan.host_pin_target_bytes_by_rank[rank]
+                )
+            )
+        snapshots: dict[str, AppliedResidencyChange] = {}
+        for candidate in ordered_changes:
+            if candidate.component_name in snapshots:
+                raise RuntimeError(
+                    f"multiple placement options selected for "
+                    f"{candidate.component_name!r}"
+                )
+            snapshots[candidate.component_name] = _snapshot_before_change(
+                candidate,
+                module=modules.get(candidate.component_name),
+                server_args=server_args,
+                previous_host_pin_budget_state=previous_host_pin_budget_state,
+            )
+        pinning_changes = [
+            candidate
+            for candidate in ordered_changes
+            if _is_layerwise_transition(candidate)
+            and snapshots[candidate.component_name].previous_layerwise_configured
+            and not (resident_only and candidate.target_mode() == RESIDENT)
+            and candidate.target_layerwise_pinned_layers
+            != snapshots[candidate.component_name].previous_layerwise_pinned_layers
+        ]
+        _check_host_transition_headroom(ordered_changes)
+        # Release every old allowance and flush cached pinned blocks before any
+        # new pin, so a handoff between components never oversubscribes HostPin.
+        for candidate in pinning_changes:
+            snapshot = snapshots[candidate.component_name]
+            applied.append(snapshot)
+            module = snapshot.module_ref
+            assert isinstance(module, LayerwiseOffloadableModuleMixin)
+            module.release_layerwise_pins_outside(
+                candidate.target_layerwise_pinned_layers or ()
+            )
+        if pinning_changes:
+            release_unused_pinned_memory()
+        unpinned_first = {candidate.component_name for candidate in pinning_changes}
+        for candidate in ordered_changes:
+            snapshot = snapshots[candidate.component_name]
+            if candidate.component_name not in unpinned_first:
+                applied.append(snapshot)
+            if _is_layerwise_transition(candidate):
+                _apply_layerwise_target(
+                    candidate,
+                    module=snapshot.module_ref,
+                    configure=not snapshot.previous_layerwise_configured,
+                    keep_pins=resident_only,
+                    server_args=server_args,
+                )
+            else:
+                _apply_component_target(
+                    candidate, module=snapshot.module_ref, server_args=server_args
+                )
+    except Exception as apply_error:
+        try:
+            rollback_residency_changes(
+                applied=applied, modules=modules, server_args=server_args
+            )
+            if previous_host_pin_budget_state is not None and not applied:
+                server_args.host_pin_budget().restore_capacity(
+                    previous_host_pin_budget_state
+                )
+        except Exception as rollback_error:
+            raise AutoResidencyRollbackError(
+                f"residency adjustment failed ({describe_error(apply_error)}) and rollback "
+                f"failed ({describe_error(rollback_error)})"
+            ) from apply_error
+        raise
+    return applied
+
+
+def _apply_order_key(candidate: ResidencyTarget) -> tuple:
+    # device-freeing changes first, so later ones materialize into freed memory
+    return (
+        candidate.device_transition_delta_bytes,
+        max(candidate.active_device_delta_bytes, candidate.inactive_device_delta_bytes),
+        candidate.pinned_host_delta_bytes,
+        candidate.option_key(),
+    )
+
+
+def _is_layerwise_transition(candidate: ResidencyTarget) -> bool:
+    return LAYERWISE_OFFLOAD in (candidate.residency_mode, candidate.target_mode())
+
+
+def _snapshot_before_change(
+    candidate: ResidencyTarget,
+    *,
+    module: object,
+    server_args: ServerArgs,
+    previous_host_pin_budget_state: tuple[int, int] | None,
+) -> AppliedResidencyChange:
+    """Check one target against its module and record what rollback restores."""
+    name = candidate.component_name
+    if not isinstance(module, nn.Module):
+        raise RuntimeError(f"residency target {name!r} is missing")
+    layerwise_transition = _is_layerwise_transition(candidate)
+    if layerwise_transition and not isinstance(module, LayerwiseOffloadableModuleMixin):
+        raise RuntimeError(
+            f"residency target {name!r} lost its "
+            "layerwise offload capability between planning and apply"
+        )
+    if candidate.residency_mode == COMPONENT_OFFLOAD and (
+        is_layerwise_offloaded_module(module)
+    ):
+        raise RuntimeError(
+            f"residency target {name!r} became "
+            "layerwise-managed between planning and apply"
+        )
+    common = dict(
+        component_name=name,
+        residency_mode=candidate.residency_mode,
+        module_ref=module,
+        previous_auto_residency_mode=server_args.auto_residency_mode(name),
+        previous_host_pin_budget_state=previous_host_pin_budget_state,
+        applied_device_delta_bytes=residency_device_growth_bytes(candidate),
+    )
+    if not layerwise_transition:
+        return AppliedResidencyChange(**common)
+    configured = bool(module.layerwise_offload_managers)
+    managers = module.layerwise_offload_managers if configured else ()
+    enabled = {manager.enabled for manager in managers} if configured else {False}
+    if len(enabled) != 1:
+        raise RuntimeError(
+            f"placement target {name!r} has mixed layerwise manager states"
+        )
+    if candidate.target_layerwise_pinned_layers is None:
+        raise RuntimeError(
+            f"layerwise placement {candidate.option_key()!r} has no host pin target"
+        )
+    previous_pinned = module.layerwise_pinned_layers() if configured else ()
+    return AppliedResidencyChange(
+        **common,
+        previous_layerwise_resident_layers=tuple(
+            manager.resident_layers for manager in managers
+        ),
+        previous_layerwise_residency_policies=(
+            module.layerwise_residency_policies() if configured else ()
+        ),
+        previous_layerwise_pinned_layers=previous_pinned,
+        previous_layerwise_offload_enabled=enabled.pop(),
+        previous_layerwise_configured=configured,
+        pinned_host_changed=(
+            candidate.target_layerwise_pinned_layers != previous_pinned
+            if configured
+            else any(candidate.target_layerwise_pinned_layers)
+        ),
+    )
+
+
+def _check_host_transition_headroom(changes: Sequence[ResidencyTarget]) -> None:
+    changes = [
+        candidate
+        for candidate in changes
+        if candidate.host_unpin_scratch_bytes
+        or candidate.host_pin_scratch_bytes
+        or candidate.host_materialize_scratch_bytes
+    ]
+    if not changes:
+        return
+    host_headroom = max(0, host_memory_available_bytes() - HOST_COPY_RESERVE_BYTES)
+    required_host_headroom = max(
+        sum(candidate.host_unpin_scratch_bytes for candidate in changes),
+        sum(candidate.host_pin_scratch_bytes for candidate in changes),
+        sum(candidate.host_materialize_scratch_bytes for candidate in changes),
+    )
+    if required_host_headroom > host_headroom:
+        raise MemoryError(
+            "host memory changed after planning: placement transition needs "
+            f"{required_host_headroom / GIB_BYTES:.2f} GiB "
+            f"but {host_headroom / GIB_BYTES:.2f} GiB is available"
+        )
+
+
+def _apply_layerwise_target(
+    candidate: ResidencyTarget,
+    *,
+    module: object,
+    configure: bool,
+    keep_pins: bool,
+    server_args: ServerArgs,
+) -> None:
+    name = candidate.component_name
+    target_mode = candidate.target_mode()
+    assert isinstance(module, LayerwiseOffloadableModuleMixin)
+    if configure:
+        module.configure_layerwise_offload(
+            server_args,
+            pin_budget=server_args.host_pin_budget(),
+            component_name=name,
+            pin_during_initialization=False,
+        )
+        if not module.layerwise_offload_managers:
+            raise RuntimeError(
+                f"residency target {name!r} did not configure any layerwise groups"
+            )
+    # A resident-only round keeps the host stores pinned until commit, so a
+    # failed validation can stream again without re-pinning.
+    if not (keep_pins and target_mode == RESIDENT):
+        module.set_layerwise_pinned_layers(
+            candidate.target_layerwise_pinned_layers or ()
+        )
+    if target_mode == COMPONENT_OFFLOAD:
+        module.remove_layerwise_offload(to_cpu=True)
+        server_args.set_auto_residency_mode(name, COMPONENT_OFFLOAD)
+        return
+    if target_mode == RESIDENT:
+        server_args.set_auto_residency_mode(name, RESIDENT)
+        if is_layerwise_offloaded_module(module):
+            module.restore_non_layer_weights()
+            module.disable_offload()
+        return
+    if not is_layerwise_offloaded_module(module):
+        module.enable_offload()
+    server_args.set_auto_residency_mode(name, LAYERWISE_OFFLOAD)
+    if candidate.target_layerwise_resident_layers is None:
+        raise RuntimeError(
+            f"layerwise placement {candidate.option_key()!r} has no "
+            "resident-layer target"
+        )
+    module.set_layerwise_residency_layout(
+        candidate.target_layerwise_resident_layers,
+        candidate.target_layerwise_residency_policies
+        or module.layerwise_residency_policies(),
+    )
+
+
+def _apply_component_target(
+    candidate: ResidencyTarget, *, module: object, server_args: ServerArgs
+) -> None:
+    name = candidate.component_name
+    target_mode = candidate.target_mode()
+    assert isinstance(module, nn.Module)
+    if target_mode == RESIDENT:
+        server_args.set_auto_residency_mode(name, RESIDENT)
+        if not is_fsdp_managed_module(module):
+            module.to(current_platform.get_local_torch_device(), non_blocking=True)
+    elif target_mode == COMPONENT_OFFLOAD:
+        server_args.set_auto_residency_mode(name, COMPONENT_OFFLOAD)
+        module.to("cpu")
+    else:
+        raise RuntimeError(f"unsupported target mode {target_mode!r} for {name!r}")
+
+
+def commit_residency_changes(
+    *,
+    applied: Iterable[AppliedResidencyChange],
+    modules: Mapping[str, object],
+    server_args: ServerArgs,
+) -> None:
+    """Release rollback-only stores after post-adjustment validation succeeds."""
+    for adjustment in applied:
+        if (
+            adjustment.previous_layerwise_resident_layers is None
+            or server_args.residency_mode(adjustment.component_name) != RESIDENT
+        ):
+            continue
+        module = _adjusted_module(adjustment, modules)
+        if not isinstance(module, LayerwiseOffloadableModuleMixin):
+            raise RuntimeError(
+                f"residency target {adjustment.component_name!r} lost its "
+                "layerwise offload capability before commit"
+            )
+        module.finalize_resident_layerwise_placement()
+
+
+def rollback_residency_changes(
+    *,
+    applied: Iterable[AppliedResidencyChange],
+    modules: Mapping[str, object],
+    server_args: ServerArgs,
+) -> None:
+    """Restore the exact placement that preceded a target-state change.
+
+    Every change is undone even when one of them fails; the collected
+    failures are re-raised at the end so one broken component cannot leave
+    the later (earlier-applied) ones adjusted.
+    """
+    applied = list(applied)
+    errors: list[str] = []
+    previous_host_pin_budget_states = {
+        adjustment.previous_host_pin_budget_state
+        for adjustment in applied
+        if adjustment.previous_host_pin_budget_state is not None
+    }
+    if len(previous_host_pin_budget_states) > 1:
+        errors.append("host pin capacity history is inconsistent")
+    elif previous_host_pin_budget_states:
+        try:
+            server_args.host_pin_budget().restore_capacity(
+                previous_host_pin_budget_states.pop()
+            )
+        except Exception as e:
+            errors.append(f"host pin capacity: {describe_error(e)}")
+    # As in apply: every new owner unpins before an old owner pins again.
+    pinning_changes = [
+        adjustment
+        for adjustment in applied
+        if adjustment.pinned_host_changed
+        and adjustment.previous_layerwise_pinned_layers is not None
+    ]
+    for adjustment in pinning_changes:
+        try:
+            module = _adjusted_module(adjustment, modules)
+            if not isinstance(module, LayerwiseOffloadableModuleMixin):
+                raise RuntimeError("lost layerwise offload capability")
+            if not module.layerwise_offload_managers:
+                continue
+            previous_pins = adjustment.previous_layerwise_pinned_layers
+            if not adjustment.previous_layerwise_configured:
+                # Lazy groups had no pins before apply. Release them before
+                # another component reclaims the same shared pin budget.
+                previous_pins = tuple(() for _ in module.layerwise_offload_managers)
+            module.release_layerwise_pins_outside(previous_pins)
+        except Exception as e:
+            errors.append(f"{adjustment.component_name}: {describe_error(e)}")
+    if pinning_changes:
+        release_unused_pinned_memory()
+    # Undo device growth first so restoring resident layers cannot OOM.
+    reverse_apply_order = list(reversed(applied))
+    release_first = [
+        adjustment
+        for adjustment in reverse_apply_order
+        if adjustment.applied_device_delta_bytes > 0
+    ]
+    remaining = [
+        adjustment
+        for adjustment in reverse_apply_order
+        if adjustment.applied_device_delta_bytes <= 0
+    ]
+    for index, adjustment in enumerate(release_first + remaining):
+        if (
+            index == len(release_first)
+            and release_first
+            and torch.get_device_module().is_available()
+        ):
+            torch.get_device_module().empty_cache()
+        try:
+            module = _adjusted_module(adjustment, modules)
+            if adjustment.previous_layerwise_resident_layers is not None:
+                _rollback_layerwise_change(
+                    adjustment, module=module, server_args=server_args
+                )
+                continue
+            _restore_auto_residency_mode(adjustment, server_args=server_args)
+            # A layerwise manager owns this placement (e.g. the
+            # offload_during_compile window); moving it would strand its state.
+            if (
+                isinstance(module, nn.Module)
+                and not is_layerwise_offloaded_module(module)
+                and server_args.residency_mode(adjustment.component_name) != RESIDENT
+            ):
+                module.to("cpu")
+        except Exception as e:
+            errors.append(f"{adjustment.component_name}: {describe_error(e)}")
+    if torch.get_device_module().is_available():
+        torch.get_device_module().empty_cache()
+    if errors:
+        raise RuntimeError("; ".join(errors))
+
+
+def _adjusted_module(
+    adjustment: AppliedResidencyChange, modules: Mapping[str, object]
+) -> object:
+    if adjustment.module_ref is not None:
+        return adjustment.module_ref
+    return modules.get(adjustment.component_name)
+
+
+def _restore_auto_residency_mode(
+    adjustment: AppliedResidencyChange, *, server_args: ServerArgs
+) -> None:
+    if adjustment.previous_auto_residency_mode is None:
+        server_args.clear_auto_residency_mode(adjustment.component_name)
+    else:
+        server_args.set_auto_residency_mode(
+            adjustment.component_name, adjustment.previous_auto_residency_mode
+        )
+
+
+def _rollback_layerwise_change(
+    adjustment: AppliedResidencyChange, *, module: object, server_args: ServerArgs
+) -> None:
+    if not isinstance(module, LayerwiseOffloadableModuleMixin):
+        raise RuntimeError("lost layerwise offload capability")
+    name = adjustment.component_name
+    if not adjustment.previous_layerwise_configured:
+        _restore_auto_residency_mode(adjustment, server_args=server_args)
+        module.remove_layerwise_offload(
+            to_cpu=server_args.residency_mode(name) != RESIDENT
+        )
+        return
+    currently_enabled = {
+        manager.enabled for manager in module.layerwise_offload_managers
+    }
+    if not currently_enabled:
+        # an offload target was applied, which removed the managers
+        module.configure_layerwise_offload(
+            server_args,
+            pin_budget=server_args.host_pin_budget(),
+            component_name=name,
+            pin_during_initialization=False,
+        )
+        currently_enabled = {
+            manager.enabled for manager in module.layerwise_offload_managers
+        }
+    if len(currently_enabled) != 1:
+        raise RuntimeError("layerwise managers have mixed enabled states")
+    current_enabled = currently_enabled.pop()
+    previous_enabled = adjustment.previous_layerwise_offload_enabled
+    if previous_enabled and not current_enabled:
+        module.enable_offload()
+    elif not previous_enabled and current_enabled:
+        module.disable_offload()
+    _restore_auto_residency_mode(adjustment, server_args=server_args)
+    module.restore_layerwise_residency_layout(
+        adjustment.previous_layerwise_resident_layers,
+        adjustment.previous_layerwise_residency_policies
+        or module.layerwise_residency_policies(),
+    )
+    if adjustment.previous_layerwise_pinned_layers is None:
+        raise RuntimeError("lost previous layerwise host placement")
+    module.restore_layerwise_pinned_layers(adjustment.previous_layerwise_pinned_layers)
+
+
 def format_plan_summary(
     *,
     plan: AutoResidencyPlan,
@@ -3719,6 +4179,35 @@ def format_plan_summary(
         f"budget={plan.budget_bytes / GIB_BYTES:.1f} GiB, "
         f"changes=[{changes}]"
     )
+
+
+def format_applied_changes(*, plan: AutoResidencyPlan) -> str:
+    """Describe runtime transitions without claiming startup equivalence."""
+    changes = "; ".join(
+        _format_residency_change(candidate) for candidate in plan.changes
+    )
+    return (
+        f"Auto residency: adjusted {changes}. Startup flags may use a different "
+        f"load path; disable with SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY=1."
+    )
+
+
+def _format_residency_change(candidate: ResidencyTarget) -> str:
+    target_mode = candidate.target_mode()
+    if (
+        target_mode == LAYERWISE_OFFLOAD
+        and candidate.target_layerwise_resident_layers is not None
+    ):
+        pin_counts = tuple(
+            len(indices) for indices in candidate.target_layerwise_pinned_layers or ()
+        )
+        return (
+            f"{candidate.component_name}: layerwise resident layers="
+            f"{candidate.target_layerwise_resident_layers}, pinned layers="
+            f"{pin_counts}, policies="
+            f"{candidate.target_layerwise_residency_policies or 'unchanged'}"
+        )
+    return f"{candidate.component_name}: {candidate.residency_mode} -> {target_mode}"
 
 
 def _format_candidate_summary(candidate: ResidencyTarget) -> str:
