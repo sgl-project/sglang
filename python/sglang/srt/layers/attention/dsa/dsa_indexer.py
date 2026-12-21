@@ -3672,6 +3672,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             topk_result[:active_token_count].copy_(selected)
             return topk_result
 
+        metadata.prepare_scored_context_lens(layer_id=layer_id, topk=self.index_topk)
         weights = self._project_and_scale_head_gates(x) * self.softmax_scale
         weights = weights.contiguous().unsqueeze(-1)
         if is_prefill:

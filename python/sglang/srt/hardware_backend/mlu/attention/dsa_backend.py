@@ -17,6 +17,7 @@ from sglang.srt.hardware_backend.mlu.attention.metadata import (
 from sglang.srt.hardware_backend.mlu.attention.mla_backend import MLUMLABackend
 from sglang.srt.hardware_backend.mlu.attention.utils import validate_attention
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
+from sglang.srt.layers.attention.dsa.utils import compute_dsa_seqlens
 from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_needs_budget_check,
     mqa_logits_row_bytes,
@@ -72,6 +73,10 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
     row_ends: torch.Tensor | None = None
     row_lengths: torch.Tensor | None = None
     topk_indices_offset: torch.Tensor | None = None
+    # Scored Indexer layers select min(visible length, topk) slots per row.
+    scored_layer_id: int | None = None
+    scored_topk: int = 0
+    scored_context_lens: torch.Tensor | None = None
     # Adjacent IndexShare layers consume the same selection and valid lengths.
     sparse_context_lens: torch.Tensor | None = None
     sparse_context_lens_layer_id: int = -1
@@ -123,6 +128,15 @@ class MLUDSAIndexerMetadata(
     def get_seqlens_expanded(self) -> torch.Tensor:
         lengths = self.attn_metadata.row_lengths
         return lengths if lengths is not None else self.attn_metadata.seq_lens
+
+    def prepare_scored_context_lens(self, layer_id: int, topk: int) -> None:
+        meta = self.attn_metadata
+        if meta.scored_context_lens is None or meta.scored_topk != topk:
+            meta.scored_context_lens = compute_dsa_seqlens(
+                self.get_seqlens_expanded(), dsa_index_topk=topk
+            )
+            meta.scored_topk = topk
+        meta.scored_layer_id = layer_id
 
     def get_indexer_kvcache_range(self) -> tuple[torch.Tensor, torch.Tensor]:
         return self.attn_metadata.row_starts, self.attn_metadata.row_ends
@@ -408,6 +422,7 @@ class MLUDSABackend(MLUMLABackend):
         self, layer_id: int, forward_batch: ForwardBatch
     ) -> MLUDSAIndexerMetadata:
         # A new Indexer selection invalidates lengths, even with the same layout.
+        self.forward_metadata.scored_layer_id = None
         self.forward_metadata.sparse_context_lens = None
         return MLUDSAIndexerMetadata(attn_metadata=self.forward_metadata)
 
@@ -490,7 +505,8 @@ class MLUDSABackend(MLUMLABackend):
             return
         super().init_forward_metadata_in_graph(forward_batch)
         metadata = self.forward_metadata
-        # Record the casts during capture instead of reusing warmup tensors.
+        # Record these operations during capture instead of reusing warmup tensors.
+        metadata.scored_context_lens = None
         metadata.indexer_positions = None
         metadata.slot_mapping = None
         seq_lens = metadata.seq_lens
@@ -572,11 +588,19 @@ class MLUDSABackend(MLUMLABackend):
                 and metadata.k_only_slots is not None
                 and physical_slots.shape == metadata.k_only_slots.shape
             )
-            metadata.sparse_context_lens = (
-                metadata.row_lengths
-                if is_k_only
-                else (physical_slots >= 0).sum(dim=1, dtype=torch.int32)
-            )
+            scored_lens = metadata.scored_context_lens
+            if is_k_only:
+                metadata.sparse_context_lens = metadata.row_lengths
+            elif (
+                metadata.scored_layer_id == layer.layer_id
+                and scored_lens is not None
+                and physical_slots.shape == (scored_lens.numel(), metadata.scored_topk)
+            ):
+                metadata.sparse_context_lens = scored_lens
+            else:
+                metadata.sparse_context_lens = (physical_slots >= 0).sum(
+                    dim=1, dtype=torch.int32
+                )
             metadata.sparse_context_lens_layout = slot_layout
         metadata.sparse_context_lens_layer_id = layer.layer_id
         sparse_context_lens = metadata.sparse_context_lens
