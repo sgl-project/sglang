@@ -35,6 +35,40 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 
 
+def _batch_num_tokens(forward_batch: ForwardBatch) -> Optional[int]:
+    if forward_batch.input_ids is not None:
+        return int(forward_batch.input_ids.shape[0])
+    positions = getattr(forward_batch, "positions", None)
+    if positions is not None:
+        return int(positions.shape[0])
+    return None
+
+
+def _moe_reduces_over_tp_group() -> bool:
+    """Whether an MoE deferred finalize owes exactly one all-reduce over tp_group."""
+    parallel = get_parallel()
+    if getattr(parallel, "dwdp_size", 1) > 1 or getattr(parallel, "moe_dp_size", 1) > 1:
+        return False
+    if hasattr(parallel, "moe_ep_group") and hasattr(parallel, "moe_tp_group"):
+        from sglang.srt.layers.moe.utils import (
+            post_experts_output_is_complete,
+            post_experts_reduction_group,
+        )
+
+        if post_experts_output_is_complete(
+            is_tp_path=True
+        ) or post_experts_output_is_complete(is_tp_path=False):
+            return False
+        red_group = post_experts_reduction_group()
+        tp_group = getattr(parallel, "tp_group", None)
+        if red_group is None or tp_group is None:
+            return False
+        return red_group is tp_group or getattr(red_group, "ranks", None) == getattr(
+            tp_group, "ranks", None
+        )
+    return True
+
+
 def _bf16_norm_gamma(norm: torch.nn.Module) -> Optional[torch.Tensor]:
     if isinstance(norm, RMSNorm) and (
         norm.fp32_residual
@@ -119,10 +153,13 @@ class CustomAllReduceFusion:
         return False
 
     def can_defer_finalize(self, plan, forward_batch: ForwardBatch) -> bool:
+        m = _batch_num_tokens(forward_batch)
         return (
             self.defers_finalize
+            and m is not None
             and (not plan.terminal or self.final_norm_eps is not None)
-            and self._eligible(plan, forward_batch, forward_batch.input_ids.shape[0])
+            and _moe_reduces_over_tp_group()
+            and self._eligible(plan, forward_batch, m)
         )
 
     def finalize(
@@ -140,6 +177,7 @@ class CustomAllReduceFusion:
         if (
             gamma is None
             or residual is None
+            or not _moe_reduces_over_tp_group()
             or any(
                 tensor is not None and tensor.dtype != torch.bfloat16
                 for tensor in (

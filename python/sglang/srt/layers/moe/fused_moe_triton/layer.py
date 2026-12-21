@@ -57,6 +57,8 @@ from sglang.srt.layers.moe.utils import (
     has_per_rank_fused_shared_slots,
     is_draft_moe_model,
     is_w4a4_mxfp4_megamoe_enabled,
+    post_experts_output_is_complete,
+    post_experts_reduction_group,
     uses_per_rank_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import (
@@ -722,9 +724,19 @@ class FusedMoE(torch.nn.Module):
         )
         # Triton BF16 / FP8 W8A8 can return routing-weighted [M, K, H] partials
         # (defer_sum=True) for push-plane TopKSum + AR + residual + RMSNorm fusion.
+        # Only safe when the owed post-experts reduction is a single all-reduce
+        # over the full TP group (i.e. moe_dp_size == 1, dwdp_size == 1, and
+        # post_experts_reduction_group() matches tp_group).
+        _parallel = get_parallel()
         self.supports_topk_sum_deferred_finalize = (
             _is_cuda
             and envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
+            and _parallel.tp_size > 1
+            and _parallel.moe_dp_size == 1
+            and _parallel.dwdp_size == 1
+            and not post_experts_output_is_complete(is_tp_path=True)
+            and not post_experts_output_is_complete(is_tp_path=False)
+            and post_experts_reduction_group() is _parallel.tp_group
             and self.runner_backend is not None
             and self.runner_backend.is_triton()
             and get_moe_a2a_backend().is_none()

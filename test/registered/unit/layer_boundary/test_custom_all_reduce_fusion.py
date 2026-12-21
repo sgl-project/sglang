@@ -539,6 +539,58 @@ class TestCustomAllReduceFusionTopKSumAndRMSNorm(CustomTestCase):
             p.plan.norm = self._rms_norm(fp32_residual=True)
             self.assertFalse(p.fusion._eligible(p.plan, p.batch, 2))
 
+    def test_defer_finalize_guards_moe_dp_dwdp_and_none_input_ids(self):
+        """Non-TP MoE reduction groups (moe_dp_size>1 / dwdp_size>1) and input_ids=None must be declined safely."""
+        stack, p = self._make_provider_context()
+        with stack:
+            self.assertTrue(p.fusion.can_defer_finalize(p.plan, p.batch))
+
+            # Multimodal / embeddings batch with input_ids=None must not raise AttributeError.
+            p.batch.input_ids = None
+            p.batch.positions = torch.zeros(2, dtype=torch.long)
+            self.assertTrue(p.fusion.can_defer_finalize(p.plan, p.batch))
+
+            p.batch.positions = None
+            self.assertFalse(p.fusion.can_defer_finalize(p.plan, p.batch))
+            p.batch.input_ids = torch.zeros(2)
+
+            # moe_dp_size > 1 (e.g. TP8 / EP4 / MoE-DP2): push-plane TP all-reduce would
+            # double-count routed experts, so both can_defer_finalize and _finalize_add_norm
+            # must decline and let MoeDeferredFinalize.finish() run over moe_ep_group.
+            p.parallel.moe_dp_size = 2
+            self.assertFalse(p.fusion.can_defer_finalize(p.plan, p.batch))
+            handoff = MoeDeferredFinalize.from_topk_sum(
+                torch.randn(2, 4, 8, dtype=torch.bfloat16),
+                routed_scaling_factor=1.0,
+                shared_output=None,
+                reduce=lambda x: x,
+            )
+            self.assertIsNone(
+                p.fusion._finalize_add_norm(
+                    p.plan,
+                    handoff,
+                    torch.zeros(2, 8, dtype=torch.bfloat16),
+                    p.batch,
+                    None,
+                )
+            )
+            p.parallel.moe_dp_size = 1
+
+            # dwdp_size > 1: output is already complete locally, must decline.
+            p.parallel.dwdp_size = 4
+            self.assertFalse(p.fusion.can_defer_finalize(p.plan, p.batch))
+            self.assertIsNone(
+                p.fusion._finalize_add_norm(
+                    p.plan,
+                    handoff,
+                    torch.zeros(2, 8, dtype=torch.bfloat16),
+                    p.batch,
+                    None,
+                )
+            )
+            p.parallel.dwdp_size = 1
+            self.assertTrue(p.fusion.can_defer_finalize(p.plan, p.batch))
+
     def test_ar_fusion_sm90_two_shot_threshold_and_hidden_size(self):
         with patch(
             "sglang.srt.runtime_context.get_platform",
