@@ -2195,8 +2195,7 @@ def published_quantization() -> Optional[str]:
 
 
 def is_config_caller_supplied(field: str) -> bool:
-    """Whether ``field`` was supplied by the caller (CLI / ``ServerArgs`` /
-    permanent or scoped override), as opposed to a model default or fallback."""
+    """Return True if ``field`` came from CLI, ServerArgs, or an explicit override."""
     from sglang.srt.arg_groups.arg_utils import namespace_of
     from sglang.srt.arg_groups.overrides import caller_supplied
 

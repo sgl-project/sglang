@@ -1281,9 +1281,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             )
 
     def _should_apply_swa_concurrency_floor(self) -> bool:
-        # Skip when --context-length is explicit so full-KV scheduling headroom
-        # stays untouched and swa_tokens remains a pure function of full_tokens
-        # across PP stages and post-capture resizing.
+        # Skip explicit --context-length so full-KV headroom stays untouched.
         return (
             self._full_layers_num > 0
             and not self._enable_unified_memory
@@ -1294,13 +1292,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         )
 
     def _swa_concurrency_floor_tokens(self, full_tokens: int, page_size: int) -> int:
-        """Minimum SWA tokens for the concurrency ``full_tokens`` sustains.
-
-        Under static split pools, ``SWAPrefillBudget`` does not reserve future
-        decode window growth; with radix enabled each active request holds both
-        its private decode window and a locked prompt-tail checkpoint leaf, plus
-        transient pages for an in-flight prefill chunk.
-        """
+        """Minimum SWA tokens for concurrent windows, radix tails, and prefill."""
         if full_tokens <= 0:
             return 0
         window = int(self._sliding_window_size)
@@ -1337,12 +1329,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             math.ceil(active_reqs * per_req_swa) + inflight_extra, page_size
         )
         if radix_enabled and get_disagg().disaggregation_mode != "decode" and chunk > 0:
-            # Matching a cached prefix locks up to `2 * kept - page_size` SWA
-            # tokens across split nodes (SWAComponent.acquire_component_lock)
-            # before non-ring admission checks `needed < remaining_window_tokens`.
-            # Keep the floor above that lock plus one full prefill chunk so an
-            # idle prefix-hit request cannot stall between `fits` and
-            # `swa_never_fits`.
+            # Leave room for a locked split-node prefix match plus one prefill chunk.
             prefix_lock_bound = max(kept, 2 * kept - page_size)
             floor_swa = max(
                 floor_swa,
@@ -1434,7 +1421,6 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             )
 
         # Hybrid: full_tokens = max_total_num_tokens, swa_tokens = full_tokens * ratio
-        # (raised to the concurrency floor when ratio was not caller-supplied).
         full_tokens = align_page_size(max_total_num_tokens)
         swa_tokens = self._swa_tokens_for_full(full_tokens, page_size)
 
@@ -1516,8 +1502,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             st = self._swa_tokens_for_full(ft, page_size)
             return ft * full_row_bytes + st * swa_row_bytes
 
-        # Cap at base_full so both full_tokens and swa_tokens stay monotonically
-        # non-decreasing in available_bytes across the fast-path crossover.
+        # Cap at base_full so both pools stay monotone in available_bytes.
         max_pages = base_full // page_size
         full_pages = (
             bisect_right(range(max_pages + 1), available_bytes, key=allocation_bytes)

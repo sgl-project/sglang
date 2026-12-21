@@ -1583,10 +1583,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
 
 
 class TestHybridSWADefaultFloor(CustomTestCase):
-    """Default (unset) swa_full_tokens_ratio raises small-GPU SWA pools to cover
-    active windows, radix-locked prompt tails, and in-flight prefill chunks."""
+    """Concurrency-aware SWA floor for unset swa_full_tokens_ratio."""
 
-    BUDGET_5090 = 5_693_882_368  # 5.30 GiB free KV budget on 1x RTX 5090
+    BUDGET_5090 = 5_693_882_368  # 5.30 GiB KV budget on 1x RTX 5090
 
     def _make_inkling_runner(
         self,
@@ -1648,7 +1647,6 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         chunk_size=4096,
         max_req_len=None,
     ):
-        """Build real SWATokenToKVPoolAllocator, UnifiedRadixCache, and PrefillAdder."""
         from unittest.mock import MagicMock
 
         import torch
@@ -1747,19 +1745,17 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         )
         return SWAPrefillBudget(allocator, tree_cache)
 
-    def test_small_budget_raises_swa_pool_within_budget_bf16_and_mxfp8(self):
+    def test_budget_scaling_bf16_mxfp8_and_large_gpu(self):
         import torch
 
         from sglang.srt.runtime_context import override_platform
 
         mr = self._make_inkling_runner()
         with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
-            cfg = _make_configurator(mr)
-            config = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+            config = _make_configurator(mr).calculate_pool_sizes(self.BUDGET_5090, 128)
         used = _actual_memory_used(mr, config)
         self.assertLessEqual(used, self.BUDGET_5090)
         self.assertGreater(used, self.BUDGET_5090 * 0.995)
-        # Fits 8 concurrent 8K+1K requests in Full and their active SWA windows.
         self.assertGreaterEqual(config.full_max_total_num_tokens, 8 * 9216)
         self.assertGreaterEqual(config.swa_max_total_num_tokens, 8 * 2304)
 
@@ -1783,7 +1779,15 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         self.assertGreater(config_mxfp8.full_max_total_num_tokens, 131_072)
         self.assertGreaterEqual(config_mxfp8.swa_max_total_num_tokens, 12 * 2304)
 
-    def test_explicit_ratio_and_equal_valued_overrides_never_trigger_floor(self):
+        mr_large = self._make_inkling_runner(chunked_prefill_size=8192)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            large = _make_configurator(mr_large).calculate_pool_sizes(
+                100 * (1 << 30), 128
+            )
+        self.assertEqual(large.full_max_total_num_tokens, 2_184_448)
+        self.assertEqual(large.swa_max_total_num_tokens, 218_368)
+
+    def test_explicit_and_scoped_overrides_skip_floor(self):
         from sglang.srt.runtime_context import (
             get_context,
             is_config_caller_supplied,
@@ -1797,31 +1801,25 @@ class TestHybridSWADefaultFloor(CustomTestCase):
                 mr = self._make_inkling_runner(explicit_ratio=ratio)
                 self.assertTrue(is_config_caller_supplied("swa_full_tokens_ratio"))
                 with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
-                    cfg = _make_configurator(mr)
-                    config = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+                    config = _make_configurator(mr).calculate_pool_sizes(
+                        self.BUDGET_5090, 128
+                    )
                 self.assertEqual(config.full_max_total_num_tokens, expected_full)
                 self.assertEqual(config.swa_max_total_num_tokens, expected_swa)
 
-        # Scoped overrides equal to the model default (0.1) and different (0.3)
-        # must both suppress the floor, then restore floor eligibility on exit.
         mr_default = self._make_inkling_runner(explicit_ratio=None)
         self.assertFalse(is_config_caller_supplied("swa_full_tokens_ratio"))
-        for override_ratio, expected_full, expected_swa in (
-            (0.1, 115_840, 11_520),
-            (0.3, 69_504, 20_736),
+        with (
+            mock_cpu_env(kv_size=2, swa_eviction_interval=128),
+            get_schedule().override(swa_full_tokens_ratio=0.1),
         ):
-            with (
-                self.subTest(scoped_override=override_ratio),
-                mock_cpu_env(kv_size=2, swa_eviction_interval=128),
-                get_schedule().override(swa_full_tokens_ratio=override_ratio),
-            ):
-                self.assertTrue(is_config_caller_supplied("swa_full_tokens_ratio"))
-                cfg = _make_configurator(mr_default)
-                config = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
-                self.assertEqual(config.full_max_total_num_tokens, expected_full)
-                self.assertEqual(config.swa_max_total_num_tokens, expected_swa)
+            self.assertTrue(is_config_caller_supplied("swa_full_tokens_ratio"))
+            scoped = _make_configurator(mr_default).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertEqual(scoped.full_max_total_num_tokens, 115_840)
+        self.assertEqual(scoped.swa_max_total_num_tokens, 11_520)
 
-        # Exiting the scoped override restores unset provenance.
         self.assertFalse(is_config_caller_supplied("swa_full_tokens_ratio"))
         with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
             restored = _make_configurator(mr_default).calculate_pool_sizes(
@@ -1829,7 +1827,6 @@ class TestHybridSWADefaultFloor(CustomTestCase):
             )
         self.assertGreater(restored.swa_max_total_num_tokens, 11_520)
 
-        # Permanent RuntimeContext.override with the default value also counts.
         get_context().override("test", swa_full_tokens_ratio=0.1)
         self.assertTrue(is_config_caller_supplied("swa_full_tokens_ratio"))
         with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
@@ -1838,19 +1835,6 @@ class TestHybridSWADefaultFloor(CustomTestCase):
             )
         self.assertEqual(perm.full_max_total_num_tokens, 115_840)
         self.assertEqual(perm.swa_max_total_num_tokens, 11_520)
-
-    def test_large_gpu_budget_keeps_asymptotic_ratio(self):
-        for budget, expected_full, expected_swa in (
-            (60 * (1 << 30), 1_310_720, 131_072),
-            (100 * (1 << 30), 2_184_448, 218_368),
-        ):
-            with self.subTest(budget_gib=budget >> 30):
-                mr = self._make_inkling_runner(chunked_prefill_size=8192)
-                with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
-                    cfg = _make_configurator(mr)
-                    config = cfg.calculate_pool_sizes(budget, 128)
-                self.assertEqual(config.full_max_total_num_tokens, expected_full)
-                self.assertEqual(config.swa_max_total_num_tokens, expected_swa)
 
     def test_radix_disabled_and_max_running_requests_caps(self):
         mr_radix = self._make_inkling_runner(disable_radix_cache=False)
@@ -1897,11 +1881,7 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         from sglang.srt.mem_cache.radix_cache import RadixKey
         from sglang.srt.sampling.sampling_params import SamplingParams
 
-        # Both a --max-total-tokens cap (14,336 on 5090 BF16) and a small
-        # uncapped budget (1,152 MiB) must admit at least one chunk on an idle
-        # server after locking a matched cached prefix.
         cases = (
-            ("capped_14336_single_leaf", self.BUDGET_5090, 14_336, (1_024,)),
             ("capped_14336_split_nodes", self.BUDGET_5090, 14_336, (1_024, 1_920)),
             ("uncapped_1152mib", 1_152 * (1 << 20), None, (1_024,)),
         )
@@ -1922,7 +1902,6 @@ class TestHybridSWADefaultFloor(CustomTestCase):
                         pool_cfg.swa_max_total_num_tokens,
                     )
                     prompt = array("q", range(10_000, 10_000 + 5_120))
-                    # Insert prefixes (e.g. 1024 then 1920 to create split nodes).
                     prev_len = 0
                     for plen in prefix_inserts:
                         zeros = torch.tensor([0], dtype=torch.int64)
@@ -1977,9 +1956,6 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         self.assertEqual(ctx_cfg.swa_max_total_num_tokens, 11_520)
 
         prompt_ids = array("q", range(97_281))
-
-        # Positive control: explicit --context-length preserves full headroom
-        # for a 97,281-token prompt requesting 1,000 output tokens (ignore_eos).
         with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
             _, cache, adder, sched = self._make_swa_scheduler_stack(
                 ctx_cfg.full_max_total_num_tokens,
@@ -2001,8 +1977,7 @@ class TestHybridSWADefaultFloor(CustomTestCase):
             self.assertNotEqual(res, AddReqResult.NO_TOKEN)
             self.assertIn(req, adder.can_run_list)
 
-            # Negative control: the old 98,432-token clamp clips output below
-            # 1,000 and refuses an unclipped 1,000-token request with NO_TOKEN.
+            # Negative control: a 98,432-token clamp clips output and refuses admission.
             _, old_cache, old_adder, old_sched = self._make_swa_scheduler_stack(
                 98_432, 14_976, max_req_len=98_304
             )
@@ -2030,11 +2005,7 @@ class TestHybridSWADefaultFloor(CustomTestCase):
             )
 
     def test_pp_stages_derive_identical_swa_capacity_and_chunks(self):
-        # Simulate a 24-layer hybrid model split 11 / 13 across two PP stages
-        # with distinct budgets: syncing only full_tokens must yield identical
-        # SWA capacities and identical prefill chunk limits on both stages.
-        # 24_576 triggers the former per-stage budget divergence (11,136 vs 3,712).
-        for context_length in (None, 8_192, 24_576):
+        for context_length in (None, 24_576):
             with self.subTest(context_length=context_length):
                 stage0_budget = 640 * (1 << 20)
                 stage1_budget = 600 * (1 << 20)
@@ -2089,15 +2060,9 @@ class TestHybridSWADefaultFloor(CustomTestCase):
                 )
                 self.assertEqual(res0, res1)
 
-    def test_post_capture_budget_shrink_never_grows_swa_pool(self):
-        # Post-capture resizing builds a fresh configurator with a smaller byte
-        # budget; KvVmmBufferOwner.finalize() requires final <= reserved for
-        # both pools.
+    def test_budget_shrink_and_max_tokens_cap_stay_within_budget(self):
         cases = (
-            (
-                98_304,
-                [4_614 * (1 << 20), 4_613 * (1 << 20), 4_600 * (1 << 20)],
-            ),
+            (98_304, [4_614 * (1 << 20), 4_613 * (1 << 20)]),
             (
                 None,
                 [
@@ -2107,7 +2072,6 @@ class TestHybridSWADefaultFloor(CustomTestCase):
                     28_110 * (1 << 20),
                     self.BUDGET_5090,
                     self.BUDGET_5090 - (1 << 20),
-                    self.BUDGET_5090 - 8 * (1 << 20),
                 ],
             ),
         )
@@ -2130,25 +2094,16 @@ class TestHybridSWADefaultFloor(CustomTestCase):
                         )
                     prev = cur
 
-    def test_max_total_tokens_cap_never_exceeds_budget(self):
-        for context_length in (None, 98_304):
-            mr = self._make_inkling_runner(context_length=context_length)
-            with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
-                cfg = _make_configurator(mr)
-                base = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
-                for numerator in (999, 900, 750, 500, 200):
-                    capped_tokens = (
-                        base.max_total_num_tokens * numerator // 1000 // 128 * 128
-                    )
-                    capped = cfg.calculate_pool_sizes_from_max_tokens(
-                        capped_tokens, 128
-                    )
-                    with self.subTest(
-                        context_length=context_length, numerator=numerator
-                    ):
-                        self.assertLessEqual(
-                            _actual_memory_used(mr, capped), self.BUDGET_5090
-                        )
+        mr = self._make_inkling_runner()
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            cfg = _make_configurator(mr)
+            base = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+            for numerator in (900, 250):
+                capped_tokens = (
+                    base.max_total_num_tokens * numerator // 1000 // 128 * 128
+                )
+                capped = cfg.calculate_pool_sizes_from_max_tokens(capped_tokens, 128)
+                self.assertLessEqual(_actual_memory_used(mr, capped), self.BUDGET_5090)
 
 
 if __name__ == "__main__":

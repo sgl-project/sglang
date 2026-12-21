@@ -126,9 +126,6 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     # cuda_graph_backend_prefill declared here lands too late (the breakable
     # default would already have been auto-disabled for this multimodal arch).
     # It is set inline before _handle_cuda_graph_config instead.
-    # Asymptotic ratio on large KV budgets; HybridSWAPoolConfigurator raises the
-    # SWA pool within the same budget when smaller GPUs need more concurrent
-    # sliding windows, radix-locked prompt tails, and in-flight prefill pages.
     if cfg.swa_full_tokens_ratio is None:
         overrides["swa_full_tokens_ratio"] = 0.1
     if cfg.mamba_full_memory_ratio is None:
