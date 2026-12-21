@@ -203,6 +203,31 @@ class TestDSparkNpuDispatch(CustomTestCase):
         )
         torch.testing.assert_close(actual.cpu(), expected, rtol=3e-5, atol=1e-7)
 
+    def test_npu_mxfp8_lm_head_quantizes_weight_once(self):
+        from sglang.srt.models import dspark
+
+        # Non-square head (vocab 4097 != hidden 2048): the case where the
+        # transposed [K, N] cache tensors never compare equal to weight.shape,
+        # so a layout-mismatched miss check would re-quantize every forward.
+        head = torch.nn.Linear(2048, 4097, bias=False).npu()
+        hidden = torch.randn(3, 2048, device="npu", dtype=torch.bfloat16)
+        with mock.patch.object(
+            torch.ops.npu,
+            "npu_dynamic_mx_quant",
+            wraps=torch.ops.npu.npu_dynamic_mx_quant,
+        ) as quant:
+            out1 = dspark._npu_mxfp8_lm_head_matmul(hidden, head)
+            out2 = dspark._npu_mxfp8_lm_head_matmul(hidden, head)
+        # One weight quantization across two forwards; activations re-quantize.
+        weight_calls = [
+            c for c in quant.call_args_list if c.args[0].shape == head.weight.shape
+        ]
+        self.assertEqual(len(weight_calls), 1)
+        self.assertEqual(quant.call_count, 3)
+        self.assertEqual(out1.shape, (3, 4097))
+        self.assertEqual(out1.dtype, hidden.dtype)
+        torch.testing.assert_close(out1.cpu(), out2.cpu())
+
     def test_cpu_reference_stays_available(self):
         logits = torch.randn(6, 257)
         temperatures = torch.tensor([0.7, 1.3])
