@@ -28,6 +28,8 @@ def reset_vocab_mask_kernel(
     vocab_mask_ptr,
     batch_idx: int,
     num_elements: int,
+    stride_0: int,
+    stride_1: int,
     reset_value: tl.constexpr,
 ):
     """Reset the vocab mask for a specific batch index to a given value.
@@ -43,6 +45,12 @@ def reset_vocab_mask_kernel(
     num_elements : int
         Number of int32 elements in the vocab mask for each batch.
 
+    stride_0 : int
+        Row stride of ``vocab_mask`` in elements.
+
+    stride_1 : int
+        Column stride of ``vocab_mask`` in elements.
+
     reset_value : int
         The value to reset the vocab mask to (typically -1 or 0).
     """
@@ -50,7 +58,7 @@ def reset_vocab_mask_kernel(
     num_threads = tl.num_programs(0)
 
     for i in tl.range(pid, num_elements, num_threads):
-        offset = batch_idx * num_elements + i
+        offset = batch_idx * stride_0 + i * stride_1
         tl.store(vocab_mask_ptr + offset, reset_value)
 
 
@@ -60,7 +68,8 @@ def set_token_filter_batch_kernel(
     token_ids_ptr,
     batch_idx: int,
     num_tokens: int,
-    num_elements: int,
+    stride_0: int,
+    stride_1: int,
     is_allowed: tl.constexpr,
 ):
     """Set or clear specific tokens in the vocab mask for a batch.
@@ -82,8 +91,11 @@ def set_token_filter_batch_kernel(
     num_tokens : int
         Number of tokens to process.
 
-    num_elements : int
-        Number of int32 elements in the vocab mask for each batch.
+    stride_0 : int
+        Row stride of ``vocab_mask`` in elements.
+
+    stride_1 : int
+        Column stride of ``vocab_mask`` in elements.
 
     is_allowed : bool
         If True, set the bit to 1 (allow token).
@@ -97,7 +109,7 @@ def set_token_filter_batch_kernel(
         element_idx = token_id // 32
         bit_idx = token_id % 32
 
-        offset = batch_idx * num_elements + element_idx
+        offset = batch_idx * stride_0 + element_idx * stride_1
 
         if is_allowed:
             tl.atomic_or(vocab_mask_ptr + offset, 1 << bit_idx)
@@ -148,6 +160,7 @@ def set_token_filter_triton(
     assert vocab_mask.device.type == "cuda"
 
     num_elements = vocab_mask.shape[1]
+    stride_0, stride_1 = vocab_mask.stride(0), vocab_mask.stride(1)
 
     if reset_vocab_mask:
         reset_value = 0 if is_allowed else -1
@@ -155,6 +168,8 @@ def set_token_filter_triton(
             vocab_mask,
             batch_idx,
             num_elements,
+            stride_0,
+            stride_1,
             reset_value,
             num_warps=4,
         )
@@ -169,7 +184,8 @@ def set_token_filter_triton(
         token_ids_tensor,
         batch_idx,
         num_tokens,
-        num_elements,
+        stride_0,
+        stride_1,
         is_allowed,
         num_warps=4,
     )

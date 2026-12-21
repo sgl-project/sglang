@@ -143,5 +143,19 @@ def test_non_cpu_filter_does_not_use_cpu_cache():
     assert mask.device.type == "meta"
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_triton_matches_torch_on_strided_vocab_mask():
+    from sglang.kernels.ops.grammar.token_filter_ops import set_token_filter_triton
+
+    base_tr = torch.full((3, 6), 123, dtype=torch.int32, device="cuda")
+    base_th = base_tr.clone()
+    mask_tr = base_tr[:, ::2]
+    mask_th = base_th[:, ::2]
+
+    set_token_filter_triton(mask_tr, [0, 31, 32, 63], batch_idx=1, is_allowed=True)
+    set_token_filter_torch(mask_th, [0, 31, 32, 63], batch_idx=1, is_allowed=True)
+    assert torch.equal(mask_tr, mask_th)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
