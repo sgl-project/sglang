@@ -233,7 +233,26 @@ def get_default_config(
 ) -> Dict[str, int]:
     if get_exec().deterministic.enable_deterministic_inference:
         return _deterministic_config(M, dtype, is_marlin, block_shape)
-    if dtype == "fp8_w8a8":
+    if dtype == "int8_w8a8" and block_shape is not None:
+        block_n, block_k = block_shape
+        config = {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": block_n,
+            "BLOCK_SIZE_K": block_k,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
+        if M > 4 * E:
+            config = {
+                "BLOCK_SIZE_M": 64,
+                "BLOCK_SIZE_N": block_n,
+                "BLOCK_SIZE_K": block_k,
+                "GROUP_SIZE_M": 32,
+                "num_warps": 4,
+                "num_stages": 4,
+            }
+    elif dtype == "fp8_w8a8":
         if block_shape is None:
             if _use_low_smem_fp8_default():
                 config = {

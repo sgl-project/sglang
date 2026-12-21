@@ -229,6 +229,49 @@ _DENSE_MXSCALE_LOGGED: set = set()
 DSV4_DEQUANT_FP4_TABLE = torch.tensor(E2M1_VALUES, dtype=torch.float32)
 
 
+def requant_block_fp8_to_int8(
+    weight: torch.Tensor,
+    scale_inv: torch.Tensor,
+    block_size: List[int],
+) -> torch.Tensor:
+    """Rewrite a block-wise FP8 expert weight as block-wise INT8, in place.
+
+    Both formats spend one byte per weight plus one fp32 scale per
+    ``block_size`` tile, so the tensors keep their shape and the storage is
+    reused: e4m3's per-element exponent is replaced by the block scale and the
+    freed bits go to the mantissa (3 -> 7 bits). Returns the new scales;
+    ``weight`` itself is rewritten through an int8 view of the same buffer.
+    """
+    block_n, block_k = block_size
+    num_experts, n, k = weight.shape
+    assert n % block_n == 0 and k % block_k == 0, (
+        f"block size {block_size} must divide the expert weight {(n, k)}"
+    )
+    n_blocks, k_blocks = n // block_n, k // block_k
+    assert tuple(scale_inv.shape) == (num_experts, n_blocks, k_blocks), (
+        f"scale shape {tuple(scale_inv.shape)} does not match "
+        f"{(num_experts, n_blocks, k_blocks)} for block size {block_size}"
+    )
+    assert scale_inv.dtype == torch.float32, (
+        f"block-wise int8 fallback needs fp32 scales, got {scale_inv.dtype}"
+    )
+
+    out = weight.view(torch.int8)
+    new_scale = torch.empty_like(scale_inv, dtype=torch.float32)
+    for e in range(num_experts):
+        # One expert at a time: the fp32 working copy costs 4 bytes/element.
+        dequant = weight[e].to(torch.float32) * scale_inv[e].repeat_interleave(
+            block_n, 0
+        ).repeat_interleave(block_k, 1)
+        blocks = dequant.view(n_blocks, block_n, k_blocks, block_k)
+        amax = blocks.abs().amax(dim=(1, 3))
+        scale = (amax / 127.0).clamp_min(torch.finfo(torch.float32).tiny)
+        q = torch.round(blocks / scale[:, None, :, None]).clamp_(-127, 127)
+        out[e] = q.reshape(n, k).to(torch.int8)
+        new_scale[e] = scale
+    return new_scale
+
+
 def cast_e2m1fn_to_e4m3fn(
     x: torch.Tensor, scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1884,6 +1927,25 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             and self.block_quant
             and not self.is_fp4_expert
         )
+        # Pre-SM89 CUDA: block-wise FP8 experts can be requantized in place to
+        # block-wise INT8 and run on the Triton INT8 W8A8 path (Ampere INT8
+        # tensor cores).
+        self.int8_block_fallback = False
+        if _is_cuda and not cutlass_fp8_supported():
+            major, minor = get_device_capability()
+            if (
+                self.block_quant
+                and not self.use_mxfp8
+                and not self.convert_mxfp8_to_block
+                and not self.is_fp4_expert
+                and list(self.weight_block_size or []) == [128, 128]
+            ):
+                self.int8_block_fallback = True
+                print_info_once(
+                    f"FP8 MoE has no tensor-core path on SM{major}{minor}; "
+                    "requantizing block-wise FP8 experts to block-wise INT8 "
+                    "(W8A8) at load."
+                )
         if self._configured_runner_backend.is_cutlass():
             assert cutlass_fp8_supported(), (
                 "cutlass_fp8 MoE requires CUDA 12.0+ with SM90 or CUDA 12.4+ with SM89"
@@ -2445,7 +2507,40 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         self.is_fp4_expert = False
         logger.warning_once("Dequantized FP4 MoE expert weights to FP8.")
 
+    def _requant_experts_fp8_to_int8(self, layer: Module) -> None:
+        """SM80-SM88 path: block-wise FP8 experts -> block-wise INT8, in place."""
+        block_size = self.weight_block_size
+        if self.w2_weight_block_size is not None and list(
+            self.w2_weight_block_size
+        ) != list(block_size):
+            raise ValueError(
+                "Block-wise INT8 fallback needs a single block size for w13 and "
+                f"w2, got {block_size} and {self.w2_weight_block_size}."
+            )
+        for weight_name, scale_name in (
+            ("w13_weight", "w13_weight_scale_inv"),
+            ("w2_weight", "w2_weight_scale_inv"),
+        ):
+            weight = getattr(layer, weight_name)
+            scale = getattr(layer, scale_name)
+            if weight.dtype != fp8_dtype:
+                raise ValueError(
+                    f"Block-wise INT8 fallback expects {fp8_dtype} experts on "
+                    f"{weight_name}, got {weight.dtype}."
+                )
+            new_scale = requant_block_fp8_to_int8(weight.data, scale.data, block_size)
+            weight.data = weight.data.view(torch.int8)
+            scale.data = new_scale
+            scale.format_ue8m0 = False
+        print_info_once(
+            f"Requantized block-wise FP8 MoE experts to block-wise INT8 "
+            f"({block_size[0]}x{block_size[1]} tiles) for this GPU."
+        )
+
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
+        if self.int8_block_fallback:
+            self._requant_experts_fp8_to_int8(layer)
+            return
         a2a_backend = get_moe_a2a_backend()
         if getattr(layer, "_has_host_backed_weights", False) and (
             a2a_backend.is_megamoe() or a2a_backend.is_flashinfer_megamoe()
@@ -3740,13 +3835,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
         use_rocm_mxfp8 = self.use_mxfp8 and _is_hip and _is_gfx95_supported
+        int8_fallback = self.int8_block_fallback
         return TritonMoeQuantInfo(
             w13_weight=layer.w13_weight,
             w2_weight=layer.w2_weight,
             b13=getattr(layer, "w13_weight_bias", None),
             b2=getattr(layer, "w2_weight_bias", None),
             use_mxfp8=use_rocm_mxfp8,
-            use_fp8_w8a8=not use_rocm_mxfp8,
+            use_fp8_w8a8=not use_rocm_mxfp8 and not int8_fallback,
+            use_int8_w8a8=int8_fallback,
             w13_scale=(
                 layer.w13_weight_scale_inv
                 if self.block_quant
