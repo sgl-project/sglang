@@ -553,6 +553,9 @@ class MegakernelBinding:
         # (pool, req_pool) and their tensor identities
         self._hybrid_sources: Optional[tuple] = None
         self._hybrid_identity: Optional[tuple] = None
+        # The pools as the megakernel last saw them: at preparation, then again
+        # once post-capture sizing has set their serving size.
+        self.prepared_view: Optional[PreparationView] = None
         # a sealed source assert_live does not re-read itself -> its re-read
         self._sources: dict[str, Callable[[], Any]] = {}
         self._dsa_backends: list[AttentionBackend] = []
@@ -780,7 +783,9 @@ class MegakernelBinding:
                         "megakernel captured auxiliary buffer differs from runner"
                     )
 
-    def pool_view(self, pool: Any, req_pool: Any) -> PreparationView:
+    def pool_view(
+        self, pool: Any, req_pool: Any, *, reserved_capacity: Optional[int] = None
+    ) -> PreparationView:
         from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 
         if not (isinstance(pool, HybridLinearKVPool) and pool.use_mla):
@@ -806,7 +811,9 @@ class MegakernelBinding:
             )
         hybrid = HybridPoolView(
             mla=MlaPoolView(
-                reserved_capacity=full.size,
+                reserved_capacity=(
+                    full.size if reserved_capacity is None else reserved_capacity
+                ),
                 serving_capacity=full.size,
                 post_capture_active=full.post_capture_active,
                 page_size=pool.page_size,
@@ -830,7 +837,28 @@ class MegakernelBinding:
         )
         self._hybrid_sources = pool, req_pool
         self._hybrid_identity = self._pool_identity(pool, req_pool)
-        return PreparationView(hybrid=hybrid)
+        self.prepared_view = PreparationView(hybrid=hybrid)
+        return self.prepared_view
+
+    def refresh_pool_view(self) -> Optional[PreparationView]:
+        """Re-read the prepared hybrid pools after post-capture sizing. Sizing
+        backs the pools in place and narrows the state tensors to the serving
+        slots, so the view takes the serving capacities and shapes; a buffer
+        that moved or changed its layout is still refused."""
+        if self._hybrid_sources is None:
+            return None
+        before = self._hybrid_identity
+        after = self._pool_identity(*self._hybrid_sources)
+        # (data_ptr, shape, dtype, stride): only the shape may change.
+        if len(before) != len(after) or any(
+            (old[0], old[2], old[3]) != (new[0], new[2], new[3])
+            for old, new in zip(before, after)
+        ):
+            raise RuntimeError("megakernel hybrid buffers moved during sizing")
+        return self.pool_view(
+            *self._hybrid_sources,
+            reserved_capacity=self.prepared_view.hybrid.mla.reserved_capacity,
+        )
 
     @staticmethod
     def _pool_identity(pool: Any, req_pool: Any) -> tuple:
@@ -1263,6 +1291,8 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     if cfg.enable_amd_monokernel:
         # both replace the model's forward, which would fail only after weights load
         reasons.append("--enable-amd-monokernel is also set; use one of the two")
+    if getattr(cfg, "enable_xpu_monokernel", False):
+        reasons.append("--enable-xpu-monokernel is also set; use one of the two")
     if reasons:
         # a refused setup leaves the environment as it was
         for name in env_set:
@@ -1545,6 +1575,17 @@ def prepare_megakernel(model_runner: ModelRunner) -> None:
     own_state = megakernel_state(model_runner.model)
     if own_state is not None:
         model_runner.token_to_kv_pool_allocator.state.own_state = own_state
+
+
+def refresh_megakernel_pool_view(
+    model: Optional[torch.nn.Module],
+) -> Optional[PreparationView]:
+    """After post-capture sizing: refresh the binding's view of the pools the
+    megakernel was prepared on (serving capacities, narrowed state tensors)."""
+    installed = _installed(model)
+    if installed is None or not isinstance(installed.binding, MegakernelBinding):
+        return None
+    return installed.binding.refresh_pool_view()
 
 
 def megakernel_state(model: torch.nn.Module) -> Optional[SupportsStateSlotReset]:

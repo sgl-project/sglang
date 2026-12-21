@@ -22,7 +22,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import time
-from array import array
 from functools import partial
 from http import HTTPStatus
 from types import MappingProxyType
@@ -111,7 +110,6 @@ from sglang.srt.mem_cache.common import (
     kv_to_page_indices,
     kv_to_page_num,
     release_kv_cache,
-    suffix_page_indices,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -344,12 +342,13 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         state_ids = scheduler.token_to_kv_pool_allocator.state_ids(
             scheduler.req_to_token_pool.state_sub_pool
         )
-        slot = state_ids.ids(
+        req_pool_idx = req.kv.req_pool_idx
+        mamba_ids = state_ids.ids(
             scheduler.req_to_token_pool.req_index_to_mamba_index_mapping[
-                req.kv.req_pool_idx
+                req_pool_idx : req_pool_idx + 1
             ]
         )
-        return [_DeviceRows(slot) if host_indices else slot.cpu().numpy()]
+        return _DeviceRows(mamba_ids) if host_indices else mamba_ids.cpu().numpy()
 
     def _swa_payload(sub_pool=None):
         storage = kv_storage_of(
@@ -398,12 +397,10 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         # (decode_prefix_len, page-aligned), and its rows for a prefix
         # still being restored point at no page yet: send only the
         # suffix, positionally matching decode's _dsa_pages_payload.
-        return suffix_page_indices(
-            scheduler.req_to_token_pool.req_to_token,
-            req.kv.req_pool_idx,
-            req.disagg_decode_prefix_len,
-            seq_len,
-            page_size,
+        return state_page_indices(
+            scheduler.req_to_token_pool.req_to_token[
+                req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
+            ]
         )
 
     def _dsa_tail_payload():
@@ -1162,6 +1159,7 @@ class SchedulerDisaggregationPrefillMixin:
     # the transfer queue; they share one timeout, so transfers that never drain
     # stall a pass once.
     disagg_prefill_release_waited: float = 0.0
+    disagg_metadata_buffers: Optional[MetadataBuffers] = None
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1492,6 +1490,10 @@ class SchedulerDisaggregationPrefillMixin:
         ev = self.model_worker.last_shared_read_runner.shared_read_done_event
         return ev is None or envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
 
+    def _should_retry_disagg_prefill_batch(self: Scheduler) -> bool:
+        """Return True to clear skip_batch_creation when a time-deferred batch becomes eligible."""
+        return False
+
     def _yield_gil_if_needed(self: Scheduler) -> None:
         if self.dp_tp_group.world_size == 1:
             # No collective parks this thread at shard size 1. A bounded sleep lets
@@ -1545,8 +1547,14 @@ class SchedulerDisaggregationPrefillMixin:
                 if should_ingest_requests
                 else []
             )
-            # Resume batch creation on completion, new/ready requests, or an idle step.
-            if not waiting_for_batch_result or received_inputs or bootstrapped_reqs:
+            # Resume batch creation on completion, new/ready requests, a
+            # deferred batch becoming eligible, or an idle step.
+            if (
+                not waiting_for_batch_result
+                or received_inputs
+                or bootstrapped_reqs
+                or self._should_retry_disagg_prefill_batch()
+            ):
                 skip_batch_creation = False
 
             # Keep at most two batches in flight. On shutdown, launch nothing new
@@ -1719,22 +1727,52 @@ class SchedulerDisaggregationPrefillMixin:
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
         assert batch.spec_info is result.next_draft_input
-        draft_input = result.next_draft_input
-        draft_host = result.prefill_draft_host
-        draft_hidden_states_cpu = None
-        draft_dsa_topk_indices_cpu = None
-        if self.spec_algorithm.is_eagle() and draft_input is not None:
+        draft_topk_p = None
+        draft_topk_index = None
+        draft_hidden_states = None
+        draft_dsa_topk_indices = None
+        if self.spec_algorithm.is_eagle() and result.next_draft_input is not None:
+            buffers = self.disagg_metadata_buffers
+            metadata_on_device = (
+                isinstance(buffers, MetadataBuffers) and buffers.on_device
+            )
+            draft_host = None if metadata_on_device else result.prefill_draft_host
             if draft_host is not None:
-                draft_hidden_states_cpu = draft_host.hidden_states
-                draft_dsa_topk_indices_cpu = draft_host.dsa_topk_indices
-            else:
-                draft_hidden_states_cpu = draft_input.hidden_states.to(
-                    "cpu", non_blocking=False
-                )
-                if batch.spec_info.dsa_topk_indices is not None:
-                    draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
+                draft_topk_p = draft_host.topk_p
+                draft_topk_index = draft_host.topk_index
+                draft_hidden_states = draft_host.hidden_states
+                draft_dsa_topk_indices = draft_host.dsa_topk_indices
+            elif any(req is not batch.chunked_req for req in batch.reqs):
+                draft_input = result.next_draft_input
+                if metadata_on_device:
+                    draft_topk_p = draft_input.topk_p
+                    draft_topk_index = draft_input.topk_index
+                    draft_hidden_states = draft_input.hidden_states
+                    draft_dsa_topk_indices = draft_input.dsa_topk_indices
+                    if draft_hidden_states.device.type not in ("cpu", "meta"):
+                        stream = torch.get_device_module(
+                            draft_hidden_states.device
+                        ).current_stream()
+                        for tensor in (
+                            draft_topk_p,
+                            draft_topk_index,
+                            draft_hidden_states,
+                            draft_dsa_topk_indices,
+                        ):
+                            if tensor is not None:
+                                tensor.record_stream(stream)
+                else:
+                    draft_topk_p = draft_input.topk_p.to("cpu", non_blocking=False)
+                    draft_topk_index = draft_input.topk_index.to(
                         "cpu", non_blocking=False
                     )
+                    draft_hidden_states = draft_input.hidden_states.to(
+                        "cpu", non_blocking=False
+                    )
+                    if draft_input.dsa_topk_indices is not None:
+                        draft_dsa_topk_indices = draft_input.dsa_topk_indices.to(
+                            "cpu", non_blocking=False
+                        )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
         next_token_ids = result.next_token_ids.tolist()
         self.batch_result_processor.move_logprobs_to_cpu(
@@ -1831,18 +1869,12 @@ class SchedulerDisaggregationPrefillMixin:
                     [req],
                     self.disagg_prefill_transfer_queue,
                 )
-                if self.spec_algorithm.is_eagle() and draft_input is not None:
-                    if draft_host is not None:
-                        req.output_topk_p = draft_host.topk_p[i].clone()
-                        req.output_topk_index = draft_host.topk_index[i].clone()
-                    else:
-                        req.output_topk_p = draft_input.topk_p[i]
-                        req.output_topk_index = draft_input.topk_index[i]
-                    req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
-                    if draft_dsa_topk_indices_cpu is not None:
-                        req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
-                            i
-                        ].clone()
+                if draft_hidden_states is not None:
+                    req.output_topk_p = draft_topk_p[i].clone()
+                    req.output_topk_index = draft_topk_index[i].clone()
+                    req.hidden_states_tensor = draft_hidden_states[i].clone()
+                    if draft_dsa_topk_indices is not None:
+                        req.output_dsa_topk_indices = draft_dsa_topk_indices[i].clone()
                     else:
                         req.output_dsa_topk_indices = None
                 else:
@@ -2714,6 +2746,17 @@ class SchedulerDisaggregationPrefillMixin:
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
+        if not req.try_restore_grammar():
+            reason = FINISH_ABORT(
+                "Cannot restore grammar for optimistic prefill retry.",
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            self.release_prefill_sender(req, abort_sender=True)
+            self.request_retirer.abort(
+                req, reason=reason, finished_reason=reason.to_json()
+            )
+            return
+
         max_attempts = get_disagg().optimistic_prefill_attempts
         # Publish the computed prefix before releasing it. A write-through cache
         # keeps optimistic KV request-owned only to keep the backup off the
@@ -2738,30 +2781,12 @@ class SchedulerDisaggregationPrefillMixin:
         # The checkpoint above already handed the prefill KV to the tree; the
         # request is not finished, so the release only frees the rest.
         release_kv_cache(req, self.tree_cache, checkpoint=False)
-        if req.output_ids:
-            # A parked request sampled its first token. The retry samples it
-            # again, so drop what the discarded token left on the request.
-            if req.grammar is not None:
-                req.grammar.rollback(len(req.output_ids))
-                req.grammar.finished = False
-            if req.return_logprob:
-                req.logprob.output_token_logprobs_val.clear()
-                req.logprob.output_token_logprobs_idx.clear()
-                req.logprob.output_top_logprobs_val.clear()
-                req.logprob.output_top_logprobs_idx.clear()
-                req.logprob.output_token_ids_logprobs_val.clear()
-                req.logprob.output_token_ids_logprobs_idx.clear()
-            if req.return_sampling_mask:
-                req.sampling_mask_rows.take()
+        req.discard_unsent_output()
         req.reset_for_retract()
-        req.output_ids = array("q")
-        req.customized_info = None
         req.start_send_idx = 0
         req.end_send_idx = -1
         req.disagg_decode_prefix_len = 0
         req.early_send_prefix_end = None
-        req.hidden_states_tensor = None
-        req.output_dsa_topk_indices = None
         req.pending_bootstrap = True
         req.time_stats.reset_prefill_retry_time()
         req.advance_cache_request_handle()
