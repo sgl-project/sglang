@@ -424,16 +424,9 @@ class EPLBManager:
         return p2l.contiguous()
 
     @staticmethod
-    def _active_ranks_for_algorithm(
-        algorithm, *, num_gpus: Optional[int] = None
+    def _read_active_ranks_from_state(
+        *, num_gpus: Optional[int] = None
     ) -> Optional[List[bool]]:
-        from sglang.srt.eplb import eplb_algorithms
-
-        if algorithm not in (
-            eplb_algorithms.EplbAlgorithm.elasticity_aware,
-            eplb_algorithms.EplbAlgorithm.elasticity_aware_hierarchical,
-        ):
-            return None
         state = ElasticEPStateManager.instance()
         ranks_tensor = None
         if state is not None:
@@ -443,6 +436,8 @@ class EPLBManager:
                 ranks_tensor = state.active_ranks
         if ranks_tensor is None:
             ranks_tensor = ElasticEPStateManager.healthy_rank_state()
+        if ranks_tensor is None:
+            return None
         if num_gpus is not None and len(ranks_tensor) >= num_gpus:
             ranks_tensor = ranks_tensor[:num_gpus]
         return [
@@ -453,6 +448,19 @@ class EPLBManager:
                 else ranks_tensor
             )
         ]
+
+    @staticmethod
+    def _active_ranks_for_algorithm(
+        algorithm, *, num_gpus: Optional[int] = None
+    ) -> Optional[List[bool]]:
+        from sglang.srt.eplb import eplb_algorithms
+
+        if algorithm not in (
+            eplb_algorithms.EplbAlgorithm.elasticity_aware,
+            eplb_algorithms.EplbAlgorithm.elasticity_aware_hierarchical,
+        ):
+            return None
+        return EPLBManager._read_active_ranks_from_state(num_gpus=num_gpus)
 
     def _compute_expert_location_metadata(
         self,
@@ -546,14 +554,19 @@ class EPLBManager:
         from sglang.srt.eplb import eplb_algorithms
 
         raw_algo = get_exec().moe.eplb_algorithm
-        active_ranks = (
-            self._active_ranks_for_algorithm(
+        if raw_algo in ("elasticity_aware", "elasticity_aware_hierarchical"):
+            active_ranks = self._active_ranks_for_algorithm(
                 eplb_algorithms.EplbAlgorithm[raw_algo],
                 num_gpus=new_metadata.ep_size,
             )
-            if raw_algo in ("elasticity_aware", "elasticity_aware_hierarchical")
-            else None
-        )
+        elif ElasticEPStateManager.instance() is not None:
+            # Even when eplb_algorithm == "auto", consult live Elastic EP health
+            # so fault-recovery layers are never skipped by balancedness hysteresis.
+            active_ranks = self._read_active_ranks_from_state(
+                num_gpus=new_metadata.ep_size
+            )
+        else:
+            active_ranks = None
         selection = select_layers_for_rebalance(
             old_metadata.physical_to_logical_map,
             new_metadata.physical_to_logical_map,
@@ -602,7 +615,13 @@ class EPLBManager:
         *,
         device: torch.device,
     ) -> List[int]:
-        """Broadcast rank 0's selected layer mask so all ranks update identical layers."""
+        """Synchronize the selected layer mask across live EP/TP peers.
+
+        Uses the Elastic EP TCPStore over ``live_cohort_ranks()`` when Elastic EP
+        is active (because WORLD still includes exited retirees after a shrink),
+        and otherwise broadcasts over ``get_parallel().tp_group`` so PP stages
+        with different local layer counts never collide on global WORLD.
+        """
         if (
             not candidate_layer_ids
             or not dist.is_available()
@@ -616,7 +635,82 @@ class EPLBManager:
             dtype=torch.int8,
             device=device,
         )
-        dist.broadcast(mask, src=0)
+
+        # Elastic EP path: WORLD still counts exited retirees after shrink, so
+        # coordinate exclusively across live_cohort_ranks() via TCPStore.
+        if ElasticEPStateManager.instance() is not None:
+            from sglang.srt.elastic_ep.elastic_ep import (
+                cohort_vote_via_store,
+                live_cohort_ranks,
+                share_expert_map_via_store,
+            )
+
+            cohort_ranks = list(live_cohort_ranks())
+            if len(cohort_ranks) <= 1:
+                return selected_layer_ids
+            group_rank = dist.get_rank()
+            src_rank = min(cohort_ranks)
+            mask_cpu = mask.cpu()
+            if share_expert_map_via_store(
+                mask_cpu,
+                is_src=(group_rank == src_rank),
+                cohort_ranks=cohort_ranks,
+                group_rank=group_rank,
+            ):
+                # Rendezvous so rank 0 cannot overwrite peer inboxes before they read.
+                try:
+                    cohort_vote_via_store(
+                        True, len(cohort_ranks), tag="eplb_layer_mask_sync"
+                    )
+                except RuntimeError as exc:
+                    logger.warning(
+                        "[EPLBManager] layer-mask sync rendezvous warning: %s", exc
+                    )
+                return [
+                    lid
+                    for lid, keep in zip(candidate_layer_ids, mask_cpu.tolist())
+                    if keep
+                ]
+
+        # Standard path: broadcast within this PP stage's TP/EP group so PP>1
+        # stages with different candidate_layer_ids lengths never mismatch.
+        tp_group = None
+        try:
+            tp_group = get_parallel().tp_group
+        except Exception:
+            tp_group = None
+
+        if tp_group is not None:
+            if getattr(tp_group, "world_size", 1) <= 1:
+                return selected_layer_ids
+            src_rank = tp_group.ranks[0] if getattr(tp_group, "ranks", None) else 0
+            cpu_group = getattr(tp_group, "cpu_group", None)
+            dev_group = getattr(tp_group, "device_group", None)
+            if mask.device.type == "cpu" and cpu_group is not None:
+                dist.broadcast(mask, src=src_rank, group=cpu_group)
+            elif dev_group is not None:
+                bcast_tensor = mask
+                if mask.device.type == "cpu" and torch.cuda.is_available():
+                    bcast_tensor = mask.to(device=torch.cuda.current_device())
+                dist.broadcast(bcast_tensor, src=src_rank, group=dev_group)
+                mask = bcast_tensor
+            else:
+                dist.broadcast(mask, src=src_rank)
+        else:
+            bcast_tensor = mask
+            try:
+                backend = dist.get_backend()
+            except Exception:
+                backend = None
+            if (
+                backend == "nccl"
+                and mask.device.type == "cpu"
+                and torch.cuda.is_available()
+            ):
+                bcast_tensor = mask.to(device=torch.cuda.current_device())
+            dist.broadcast(bcast_tensor, src=0)
+            mask = bcast_tensor
+
         return [
             lid for lid, keep in zip(candidate_layer_ids, mask.tolist()) if keep
         ]

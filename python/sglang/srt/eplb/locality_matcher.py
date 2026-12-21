@@ -602,6 +602,12 @@ def select_layers_for_rebalance(
         raise ValueError(
             f"target_balancedness must be in [0.0, 1.0], got {target_balancedness}"
         )
+    if num_gpus <= 0:
+        raise ValueError(f"num_gpus must be > 0, got {num_gpus}")
+    if active_ranks is not None and len(active_ranks) != num_gpus:
+        raise ValueError(
+            f"len(active_ranks) ({len(active_ranks)}) must equal num_gpus ({num_gpus})"
+        )
 
     old_bal = compute_layer_balancedness(
         old_physical_to_logical_map,
@@ -623,6 +629,10 @@ def select_layers_for_rebalance(
     old_rows = old_cpu.tolist()
     new_rows = new_cpu.tolist()
     num_physical = len(old_rows[0]) if old_rows else 0
+    if num_physical > 0 and num_physical % num_gpus != 0:
+        raise ValueError(
+            f"num_physical ({num_physical}) must be divisible by num_gpus ({num_gpus})"
+        )
     slots_per_gpu = num_physical // num_gpus if num_physical else 1
     num_logical_experts = int(logical_count.shape[-1])
     if active_ranks is not None:

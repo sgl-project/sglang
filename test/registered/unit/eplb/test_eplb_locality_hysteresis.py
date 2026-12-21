@@ -735,6 +735,208 @@ class TestEPLBLocalityMatcherAndHysteresis(CustomTestCase):
             )
         self.assertEqual(synced, [0, 2])
 
+    def test_sync_selected_layer_ids_uses_store_under_elastic_ep_and_tp_group_under_pp(
+        self,
+    ):
+        # 1. Elastic EP shrunk to 2 live ranks (WORLD still 4): MUST use TCPStore
+        # over live_cohort_ranks() and NEVER call dist.broadcast on WORLD.
+        fake_state = SimpleNamespace(
+            active_ranks_cpu=torch.tensor([1, 1, 0, 0], dtype=torch.int32)
+        )
+        store_calls = []
+        vote_calls = []
+
+        def _fake_share(tensor, *, is_src, cohort_ranks, group_rank):
+            store_calls.append((is_src, list(cohort_ranks), group_rank))
+            tensor.copy_(torch.tensor([1, 0, 1], dtype=torch.int8))
+            return True
+
+        with (
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
+                return_value=fake_state,
+            ),
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.live_cohort_ranks",
+                return_value=[0, 1],
+            ),
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.share_expert_map_via_store",
+                side_effect=_fake_share,
+            ),
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.cohort_vote_via_store",
+                side_effect=lambda ok, size, tag: vote_calls.append((ok, size, tag))
+                or True,
+            ),
+            mock.patch("torch.distributed.is_available", return_value=True),
+            mock.patch("torch.distributed.is_initialized", return_value=True),
+            mock.patch("torch.distributed.get_world_size", return_value=4),
+            mock.patch("torch.distributed.get_rank", return_value=1),
+            mock.patch(
+                "torch.distributed.broadcast",
+                side_effect=AssertionError("must not broadcast on WORLD after shrink"),
+            ),
+        ):
+            synced = EPLBManager._sync_selected_layer_ids(
+                [], [0, 1, 2], device=torch.device("cpu")
+            )
+        self.assertEqual(synced, [0, 2])
+        self.assertEqual(store_calls, [(False, [0, 1], 1)])
+        self.assertEqual(vote_calls, [(True, 2, "eplb_layer_mask_sync")])
+
+        # 2. Elastic EP shrunk to single survivor (WORLD still 4): short-circuits safely.
+        with (
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
+                return_value=fake_state,
+            ),
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.live_cohort_ranks",
+                return_value=[0],
+            ),
+            mock.patch("torch.distributed.is_available", return_value=True),
+            mock.patch("torch.distributed.is_initialized", return_value=True),
+            mock.patch("torch.distributed.get_world_size", return_value=4),
+            mock.patch(
+                "torch.distributed.broadcast",
+                side_effect=AssertionError("must not broadcast with 1 live rank"),
+            ),
+        ):
+            self.assertEqual(
+                EPLBManager._sync_selected_layer_ids(
+                    [2], [0, 1, 2], device=torch.device("cpu")
+                ),
+                [2],
+            )
+
+        # 3. Non-Elastic PP stage 1 (tp_group ranks=[4, 5, 6, 7]): broadcasts over
+        # tp_group.cpu_group with src=4 (never global src=0 on WORLD).
+        cpu_pg = object()
+        fake_parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(
+                world_size=4,
+                ranks=[4, 5, 6, 7],
+                cpu_group=cpu_pg,
+                device_group=object(),
+            )
+        )
+        bcast_calls = []
+
+        def _fake_pp_broadcast(tensor, src=0, group=None):
+            bcast_calls.append((src, group, tuple(tensor.shape)))
+            tensor.copy_(torch.tensor([0, 1], dtype=torch.int8))
+
+        with (
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
+                return_value=None,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.get_parallel",
+                return_value=fake_parallel,
+            ),
+            mock.patch("torch.distributed.is_available", return_value=True),
+            mock.patch("torch.distributed.is_initialized", return_value=True),
+            mock.patch("torch.distributed.get_world_size", return_value=8),
+            mock.patch("torch.distributed.broadcast", side_effect=_fake_pp_broadcast),
+        ):
+            synced_pp = EPLBManager._sync_selected_layer_ids(
+                [], [30, 31], device=torch.device("cpu")
+            )
+        self.assertEqual(synced_pp, [31])
+        self.assertEqual(bcast_calls, [(4, cpu_pg, (2,))])
+
+    def test_auto_algorithm_and_none_health_and_active_ranks_validation(self):
+        # 1. Under eplb_algorithm="auto" with an active ElasticEPStateManager,
+        # _select_rebalance_layer_ids still reads active_ranks and bypasses hysteresis
+        # for fault-recovery layers.
+        old_meta = SimpleNamespace(
+            ep_size=4,
+            physical_to_logical_map=torch.tensor(
+                [[0, 1, 1, 2, 2, 0, 3, 4]], dtype=torch.int64
+            ),
+        )
+        new_meta = SimpleNamespace(
+            ep_size=4,
+            physical_to_logical_map=torch.tensor(
+                [[0, 3, 1, 2, 2, 4, -1, -1]], dtype=torch.int64
+            ),
+        )
+        counts = torch.tensor([[5, 5, 5, 100, 100]], dtype=torch.int64)
+        fake_state = SimpleNamespace(
+            active_ranks_cpu=torch.tensor([1, 1, 1, 0], dtype=torch.int32)
+        )
+        mgr = EPLBManager.__new__(EPLBManager)
+        with (
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.get_exec",
+                return_value=SimpleNamespace(moe=SimpleNamespace(eplb_algorithm="auto")),
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.envs.SGLANG_EPLB_LAYER_MIN_GAIN.get",
+                return_value=0.25,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.envs.SGLANG_EPLB_LAYER_TARGET_BALANCEDNESS.get",
+                return_value=0.95,
+            ),
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
+                return_value=fake_state,
+            ),
+            mock.patch.object(
+                EPLBManager,
+                "_sync_selected_layer_ids",
+                side_effect=lambda selected, cands, device: selected,
+            ),
+        ):
+            selected = mgr._select_rebalance_layer_ids(
+                old_metadata=old_meta,
+                new_metadata=new_meta,
+                logical_count=counts,
+                candidate_layer_ids=[0],
+                enable_locality_matching=True,
+                is_post_scale_rebalance=False,
+            )
+        self.assertEqual(selected, [0])
+
+        # 2. healthy_rank_state() returning None must not raise TypeError.
+        with (
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
+                return_value=None,
+            ),
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.healthy_rank_state",
+                return_value=None,
+            ),
+        ):
+            self.assertIsNone(
+                EPLBManager._active_ranks_for_algorithm(
+                    EplbAlgorithm.elasticity_aware, num_gpus=4
+                )
+            )
+
+        # 3. Malformed active_ranks length or indivisible num_physical rejected.
+        with self.assertRaises(ValueError):
+            select_layers_for_rebalance(
+                old_meta.physical_to_logical_map,
+                new_meta.physical_to_logical_map,
+                counts,
+                candidate_layer_ids=[0],
+                num_gpus=4,
+                active_ranks=[True, True],
+            )
+        with self.assertRaises(ValueError):
+            select_layers_for_rebalance(
+                torch.tensor([[0, 1, 2]], dtype=torch.int64),
+                torch.tensor([[0, 1, 2]], dtype=torch.int64),
+                torch.tensor([[1, 1, 1]], dtype=torch.int64),
+                candidate_layer_ids=[0],
+                num_gpus=2,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
