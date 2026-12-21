@@ -90,13 +90,10 @@ class TestDMTPPrepareCUDA(CustomTestCase):
                 worker._selector_q_buf = torch.empty(rows, 8, k, device="cuda")
                 sampler = SimpleNamespace(
                     max_bs=8,
-                    sampling_enabled=True,
                     candidate_out=torch.full(
                         (8, 8, k), -1, device="cuda", dtype=torch.int64
                     ),
                     q_out=torch.full((8, 8, k), -1.0, device="cuda"),
-                    temperatures=torch.empty(8, device="cuda"),
-                    greedy_mask=torch.empty(8, device="cuda", dtype=torch.bool),
                 )
                 worker._draft_sampler = sampler if captured_sampler else None
                 state = worker._t1_state = SimpleNamespace(

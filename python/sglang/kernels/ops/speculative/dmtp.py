@@ -172,17 +172,11 @@ def _dmtp_prepare_embeds(
     Embeds,
     CandidatesOut,
     QOut,
-    Temperatures,
-    TopKs,
-    TemperaturesOut,
-    GreedyOut,
     H: tl.constexpr,
     K: tl.constexpr,
     DRAFT: tl.constexpr,
     CS: tl.constexpr,
     QS: tl.constexpr,
-    STAGE: tl.constexpr,
-    HAS_PARAMS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     batch = tl.program_id(0)
@@ -196,17 +190,6 @@ def _dmtp_prepare_embeds(
     q = tl.load(Q + row * K + lane, lane < K, 0)
     tl.store(CandidatesOut + batch * CS + lane, candidates, lane < K)
     tl.store(QOut + batch * QS + lane, q, lane < K)
-    if STAGE:
-        if HAS_PARAMS:
-            temperature = tl.maximum(
-                tl.load(Temperatures + batch).to(tl.float32), 1.0e-5
-            )
-            greedy = tl.load(TopKs + batch) <= 1
-        else:
-            temperature = 1.0
-            greedy = True
-        tl.store(TemperaturesOut + batch, temperature)
-        tl.store(GreedyOut + batch, greedy)
 
 
 def dmtp_prepare_embeds(
@@ -218,10 +201,6 @@ def dmtp_prepare_embeds(
     candidates_out,
     q_out,
     draft_width,
-    temperatures=None,
-    top_ks=None,
-    temperatures_out=None,
-    greedy_out=None,
 ):
     """Gather request rows directly into stable sampler buffers and add T1 residual.
 
@@ -238,17 +217,11 @@ def dmtp_prepare_embeds(
             input_embeds,
             candidates_out,
             q_out,
-            temperatures,
-            top_ks,
-            temperatures_out,
-            greedy_out,
             h,
             k,
             draft_width,
             candidates_out.stride(0),
             q_out.stride(0),
-            temperatures_out is not None,
-            temperatures is not None,
             triton.next_power_of_2(max(h, k)),
             num_warps=4,
             enable_fp_fusion=False,

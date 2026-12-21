@@ -469,15 +469,21 @@ def _handle_dflash(server_args: ServerArgs) -> None:
 
     if cfg.speculative_num_draft_tokens is None:
         from sglang.srt.speculative.dflash_utils import (
+            is_dmtp_draft_config,
             parse_dflash_draft_config,
         )
 
         inferred_block_size = None
         try:
             draft_hf_config = _load_draft_hf_config(cfg)
-            inferred_block_size = parse_dflash_draft_config(
-                draft_hf_config=draft_hf_config
-            ).resolve_block_size(default=None)
+            if is_dmtp_draft_config(draft_hf_config):
+                inferred_block_size = int(
+                    draft_hf_config.dflash_config["total_proposal_token_count"]
+                )
+            else:
+                inferred_block_size = parse_dflash_draft_config(
+                    draft_hf_config=draft_hf_config
+                ).resolve_block_size(default=None)
         except Exception as e:
             logger.warning(
                 "Failed to infer DFLASH block_size from draft model config; "

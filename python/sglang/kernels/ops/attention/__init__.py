@@ -184,7 +184,10 @@ del _mod, _fn
 
 
 register_op(
-    "attention.native_bf16_rope", KernelBackend.TRITON, spec.CUDA_ONLY, module="rotary_triton"
+    "attention.native_bf16_rope",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="rotary_triton",
 )
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
