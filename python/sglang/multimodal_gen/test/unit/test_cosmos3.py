@@ -3024,18 +3024,23 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
 
     def test_ragged_batched_cfg_matches_serial_and_reuses_cond_cache(self):
         """Ragged B=2 forward matches serial B=1 forwards and warms the 'cond' cache."""
-        model = self._tiny_transformer()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model = self._tiny_transformer().to(device)
         self.assertTrue(model.supports_ragged_cfg_batching)
 
         torch.manual_seed(11)
-        latents = torch.randn(1, 4, 1, 4, 4)
-        timestep = torch.tensor([500.0])
+        latents = torch.randn(1, 4, 1, 4, 4, device=device)
+        timestep = torch.tensor([500.0], device=device)
         # Deliberately include trailing padding past the real lengths to prove
         # ragged CFG trims each branch at its native length.
-        u_ids = torch.randint(1, 60, (1, 9))
-        u_mask = torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.long)
-        c_ids = torch.randint(1, 60, (1, 9))
-        c_mask = torch.tensor([[1, 1, 1, 1, 1, 1, 1, 0, 0]], dtype=torch.long)
+        u_ids = torch.randint(1, 60, (1, 9), device=device)
+        u_mask = torch.tensor(
+            [[1, 1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.long, device=device
+        )
+        c_ids = torch.randint(1, 60, (1, 9), device=device)
+        c_mask = torch.tensor(
+            [[1, 1, 1, 1, 1, 1, 1, 0, 0]], dtype=torch.long, device=device
+        )
 
         with (
             torch.no_grad(),
