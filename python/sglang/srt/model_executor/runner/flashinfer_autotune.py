@@ -58,6 +58,12 @@ FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS = frozenset()
 def get_flashinfer_autotune_skip_ops() -> set[str]:
     skip_ops = set(get_exec().kernel.flashinfer_autotune_skip_ops or ())
     skip_ops.update(FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS)
+    if get_exec().moe.moe_runner_backend == "flashinfer_prims_ts":
+        from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts_plans import (
+            prims_ts_autotune_skip_ops,
+        )
+
+        skip_ops.update(prims_ts_autotune_skip_ops())
     return skip_ops
 
 
@@ -139,6 +145,7 @@ def _kernels_take_flashinfer_tactics(
         "flashinfer_cutedsl",
         "flashinfer_cutlass",
         "flashinfer_megamoe",
+        "flashinfer_prims_ts",
     ]
 
     from sglang.srt.layers.quantization.fp4_utils import (
@@ -192,9 +199,21 @@ def flashinfer_tactics_cache_for_persistence(
     """Tactics Foundry SAVE reads: the managed store root or this rank's JSON file;
     None without persistence or tuned kernels."""
     mr = model_runner
-    if not get_foundry_adapter().enabled or not should_run_flashinfer_autotune(
+    foundry = get_foundry_adapter()
+    if not foundry.enabled or not should_run_flashinfer_autotune(
         mr, for_speculative_draft=mr.is_draft_worker
     ):
+        return None
+    if foundry.mode == "save" and not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+        # SAVE never tunes: it captures with tactics an earlier start stored, and
+        # with reuse off every start has a store of its own. LOAD restores graphs
+        # that already hold their kernels, so it stays as it is.
+        foundry.deactivate(
+            step="FlashInfer tactics",
+            reason="SAVE needs the FlashInfer tactics an earlier start stored, and "
+            "SGLANG_FLASHINFER_AUTOTUNE_CACHE=0 gives every start a fresh store; "
+            "set SGLANG_FLASHINFER_AUTOTUNE_CACHE=1",
+        )
         return None
     root = _process_managed_cache_root(mr)
     return str(flashinfer_autotune_cache_path(mr) if root is None else root)
@@ -262,8 +281,9 @@ def _rank_key() -> str:
 
 
 # FlashInfer's managed store is selected only where its lifecycle was validated
-# end to end: SM90 and SM100-family GPUs.
-_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10)
+# end to end: SM90, SM100-family, SM110 and SM120-family GPUs. Below SM90 nothing
+# autotunes. On SM110 / SM12x the multi-rank layouts are validated on SM9x / SM10x.
+_MANAGED_AUTOTUNE_CACHE_SM_MAJORS = (9, 10, 11, 12)
 
 
 def uses_flashinfer_managed_autotune_cache() -> bool:

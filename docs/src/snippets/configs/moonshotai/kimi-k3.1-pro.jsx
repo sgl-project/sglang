@@ -331,9 +331,9 @@ export const config = {
       transferBackends: [
         { id: "mooncake", label: "Mooncake" },
         {
-          id: "nixl", label: "NiXL",
+          id: "nixl", label: "NIXL",
           disable: [{ when: { hw: ["m890", "810e"] },
-            reason: "The PPU recipes use Mooncake; NiXL has not been validated." }, { when: { hw: ["b300", "gb300", "mi350x", "mi355x"] },
+            reason: "The PPU recipes use Mooncake; NIXL has not been validated." }, { when: { hw: ["b300", "gb300", "mi350x", "mi355x"] },
             reason: "Kimi K3.1 Pro with DCP rejects any PD transfer backend other than Mooncake on either role, and every Kimi K3.1 Pro decode recipe here runs DCP." }],
         },
       ],

@@ -10267,7 +10267,7 @@ fn caller_owned_overlap_drains_split_and_backup_before_duplicate_frees() {
     ));
     assert_eq!(walk.total_prefix_length, 0);
     assert!(walk.pending_actions.is_empty());
-    tc.insert_overlap_step_(&mut walk, InsertOverlapContext::default());
+    tc.insert_overlap_step_(&mut walk);
     assert!(!walk.has_barrier_actions_since(0));
     assert!(matches!(
         tc.advance_insert_walk_(&mut walk, true),
@@ -10335,7 +10335,7 @@ fn fixed_components_and_caller_owned_overlap_match_the_stock_insert() {
                 InsertWalkProgress::Overlap => {
                     visited += 1;
                     let start = walk.pending_actions.len();
-                    custom.insert_overlap_step_(&mut walk, InsertOverlapContext::default());
+                    custom.insert_overlap_step_(&mut walk);
                     if walk.has_barrier_actions_since(start) {
                         actions.append(&mut walk.pending_actions);
                     }
@@ -10368,14 +10368,13 @@ fn fixed_components_and_caller_owned_overlap_match_the_stock_insert() {
 }
 
 #[test]
-fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
-    let mut tc = UnifiedTreeCore::new(
-        CacheInitParams {
-            swa_sliding_window_size: Some(2),
-            ..Default::default()
-        },
-        vec![FULL, SWA],
-    );
+fn a_preserving_window_keeps_unlocked_full_ids_on_overlap() {
+    let params = CacheInitParams {
+        swa_sliding_window_size: Some(2),
+        ..Default::default()
+    };
+    let swa = Arc::new(SwaComponent::new(&params).preserving_full_ids());
+    let mut tc = UnifiedTreeCore::with_components(params, vec![Arc::new(FullComponent), swa]);
     let root = tc.arena.root();
     let node = add_leaf(&mut tc, root, vec![1, 2]);
     let node_id = tc.arena.node(node).id;
@@ -10390,12 +10389,7 @@ fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
         InsertWalkProgress::Overlap
     ));
     let start = walk.pending_actions.len();
-    tc.insert_overlap_step_(
-        &mut walk,
-        InsertOverlapContext {
-            preserve_full_ids: true,
-        },
-    );
+    tc.insert_overlap_step_(&mut walk);
     assert!(walk.has_barrier_actions_since(start));
     let actions = std::mem::take(&mut walk.pending_actions);
     assert_eq!(action_kinds(&actions), vec!["recover_swa_with_locked_full"]);
@@ -10417,4 +10411,26 @@ fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
     assert_eq!(step.result.unwrap().prefix_len, 2);
     assert!(step.actions.is_empty());
     tc.sanity_check(&[], &[]);
+}
+
+#[test]
+#[should_panic(expected = "queued for a write-back demote")]
+fn split_node_refuses_a_node_queued_for_write_back() {
+    let mut tc = UnifiedTreeCore::new(CacheInitParams::default(), vec![FULL]);
+    let root = tc.arena.root();
+    let leaf = add_leaf(&mut tc, root, vec![1, 2]);
+    tc.arena.node_mut(leaf).write_back_queued = true;
+    tc.split_node_(leaf, 1);
+}
+
+#[test]
+#[should_panic(expected = "with_components")]
+fn with_components_refuses_drivers_out_of_slot_order() {
+    let params = CacheInitParams {
+        swa_sliding_window_size: Some(2),
+        ..Default::default()
+    };
+    let swa = Arc::new(SwaComponent::new(&params));
+    let _ =
+        UnifiedTreeCore::<Vec<i64>>::with_components(params, vec![swa, Arc::new(FullComponent)]);
 }

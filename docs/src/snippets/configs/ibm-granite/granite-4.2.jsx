@@ -59,8 +59,8 @@ export const config = {
   },
 
   dockerImages: {
-    h200: "lmsysorg/sglang:dev",
-    b200: "lmsysorg/sglang:dev",
+    h200: "lmsysorg/sglang-nightly:dev",
+    b200: "lmsysorg/sglang-nightly:dev",
   },
 
   github: {
@@ -89,7 +89,7 @@ export const config = {
       ],
       transferBackends: [
         { id: "mooncake", label: "Mooncake" },
-        { id: "nixl", label: "NiXL" },
+        { id: "nixl", label: "NIXL" },
       ],
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
     },
@@ -100,7 +100,7 @@ export const config = {
         { id: "file", label: "File" },
         { id: "mooncake", label: "Mooncake" },
         { id: "hf3fs", label: "HF3FS" },
-        { id: "nixl", label: "NiXL" },
+        { id: "nixl", label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto", label: "Auto" },
