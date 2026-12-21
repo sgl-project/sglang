@@ -1941,5 +1941,16 @@ class TestNixlPrefillComplete(CustomTestCase):
         self.assertEqual(mgr.send_counts(2), (1, 0))
 
 
+class TestNixlCheckStatusContract(CustomTestCase):
+    def test_missing_room_polls_failed_like_common_kv_manager(self):
+        """A concluded/cleaned-up room absent from request_status must poll as
+        Failed (matching CommonKVManager.check_status), not WaitingForInput."""
+        mgr = object.__new__(NixlKVManager)
+        mgr.request_status = {42: KVPoll.Transferring}
+
+        self.assertEqual(mgr.check_status(42), KVPoll.Transferring)
+        self.assertEqual(mgr.check_status(99), KVPoll.Failed)
+
+
 if __name__ == "__main__":
     unittest.main()

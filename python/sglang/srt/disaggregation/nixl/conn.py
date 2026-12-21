@@ -985,9 +985,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if upto_tokens is None:
             self._staging_ctx.prefetched_rooms.add(room)
 
-    def check_status(self, bootstrap_room: int):
-        return self.request_status.get(bootstrap_room, KVPoll.WaitingForInput)
-
     def _transfer_copies(self, peer_name: str, copies: List[Copy]) -> List[Handle]:
         """Post `copies` to a decode peer through the transport; the caller settles
         the returned handles."""
