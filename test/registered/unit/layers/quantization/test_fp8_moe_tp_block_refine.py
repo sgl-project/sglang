@@ -51,11 +51,15 @@ def _quantize_blocks(w):
     return q.view(rows, cols), scale.float()
 
 
-def _random_checkpoint():
+def _random_checkpoint(intermediate_size=I):
     gen = torch.Generator(device=DEVICE).manual_seed(0)
     shards = {}
     for expert_id in range(E):
-        for shard_id, shape in (("w1", (I, H)), ("w3", (I, H)), ("w2", (H, I))):
+        for shard_id, shape in (
+            ("w1", (intermediate_size, H)),
+            ("w3", (intermediate_size, H)),
+            ("w2", (H, intermediate_size)),
+        ):
             w = torch.randn(*shape, device=DEVICE, generator=gen) / 16
             # Vary block magnitudes so a scale applied to the wrong block shows.
             blocks = torch.rand(
@@ -127,13 +131,13 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
             yield
 
     @staticmethod
-    def _build():
+    def _build(intermediate_size=I):
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
         return FusedMoE(
             num_experts=E,
             hidden_size=H,
-            intermediate_size=I,
+            intermediate_size=intermediate_size,
             layer_id=0,
             top_k=TOPK,
             params_dtype=torch.bfloat16,
@@ -143,10 +147,12 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
             prefix="model.layers.0.mlp.experts",
         )
 
-    def _forward(self, backend, shards, x, topk_output, *, tp_size, tp_rank):
+    def _forward(
+        self, backend, shards, x, topk_output, *, tp_size, tp_rank, intermediate_size=I
+    ):
         with self._runtime(backend, tp_size, tp_rank):
             model = torch.nn.Module()
-            model.experts = self._build().cuda()
+            model.experts = self._build(intermediate_size=intermediate_size).cuda()
             _load(model.experts, shards)
             DefaultModelLoader.postprocess_weights(model, DEVICE)
             # The layer may write its result into the input.
@@ -155,11 +161,13 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
                 out = out[0] if isinstance(out, tuple) else out.hidden_states
             return model.experts.quant_method, out.float()
 
-    def _assert_ranks_match_tp1(self, backend, *, blocks, num_tokens):
+    def _assert_ranks_match_tp1(
+        self, backend, *, blocks, num_tokens, intermediate_size=I, tp_size=TP
+    ):
         from sglang.srt.layers.moe.topk import TopKConfig, select_experts
 
         torch.manual_seed(0)
-        shards = _random_checkpoint()
+        shards = _random_checkpoint(intermediate_size=intermediate_size)
         x = torch.randn(num_tokens, H, dtype=torch.bfloat16) / 4
         with self._runtime(backend, tp_size=1, tp_rank=0):
             topk_output = select_experts(
@@ -169,11 +177,25 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
             )
         ref = _reference(shards, x, topk_output.topk_weights, topk_output.topk_ids)
 
-        _, tp1 = self._forward(backend, shards, x, topk_output, tp_size=1, tp_rank=0)
+        _, tp1 = self._forward(
+            backend,
+            shards,
+            x,
+            topk_output,
+            tp_size=1,
+            tp_rank=0,
+            intermediate_size=intermediate_size,
+        )
         summed = torch.zeros_like(tp1)
-        for rank in range(TP):
+        for rank in range(tp_size):
             method, out = self._forward(
-                backend, shards, x, topk_output, tp_size=TP, tp_rank=rank
+                backend,
+                shards,
+                x,
+                topk_output,
+                tp_size=tp_size,
+                tp_rank=rank,
+                intermediate_size=intermediate_size,
             )
             self.assertEqual(
                 (method.weight_block_size, method.w2_weight_block_size), blocks
@@ -181,8 +203,8 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
             summed += out
         # Rounding activations to FP8 dominates both errors (5-7%); misplaced
         # weights or scales would be off by about the size of the output.
-        tp1_err, tp2_err = _relative_error(tp1, ref), _relative_error(summed, ref)
-        self.assertLess(tp2_err, 1.02 * tp1_err)
+        tp1_err, tp_err = _relative_error(tp1, ref), _relative_error(summed, ref)
+        self.assertLess(tp_err, 1.02 * tp1_err)
         return method
 
     def test_triton(self):
@@ -196,6 +218,23 @@ class TestFp8MoETpBlockRefine(CustomTestCase):
         # must be refused, not dequantized with misplaced scales.
         with self.assertRaises(NotImplementedError):
             select_comparable_weight(method)
+
+    def test_triton_fused_fp8_tail_respects_w2_block_shape(self):
+        # Shards in (128, 256) with refined w2_block_shape[1] < 128 (e.g. 192
+        # for Qwen3-235B TP=8 / Qwen3-30B TP=4, or 160 for I=640 TP=4) must not
+        # enter the 128-wide two-group fused tail pre-quant path.
+        for intermediate_size, tp_size, refined in (
+            (384, 2, 64),  # shard=192 -> w2 block_k=64
+            (640, 4, 32),  # shard=160 -> w2 block_k=32
+        ):
+            with self.subTest(intermediate_size=intermediate_size, tp_size=tp_size):
+                self._assert_ranks_match_tp1(
+                    MoeRunnerBackend.TRITON,
+                    blocks=([refined, BLOCK], [BLOCK, refined]),
+                    num_tokens=33,
+                    intermediate_size=intermediate_size,
+                    tp_size=tp_size,
+                )
 
     def test_triton_down_tma(self):
         # A tuned down config with USE_TMA pre-quantizes the down activation;
