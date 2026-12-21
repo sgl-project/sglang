@@ -12,6 +12,7 @@ import torch
 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     _NPULinearMethodBase,
 )
+from sglang.srt.hardware_backend.npu.utils import is_ascend_950
 from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
 from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import (
@@ -252,7 +253,18 @@ class ModelSlimConfig(QuantizationConfig):
             packed_modules_mapping if packed_modules_mapping is not None else {}
         )
 
-        if any("norm.bias" in name for name in self.quant_description.keys()):
+        _fix_fake_add = is_ascend_950()
+        _NON_RMSNORM_BIAS_SUFFIXES = (
+            ".indexer.k_norm.bias",
+            ".visual.merger.post_projection_norm.bias",
+        )
+        has_rmsnorm_bias = any(
+            isinstance(name, str)
+            and "norm.bias" in name
+            and not (_fix_fake_add and name.endswith(_NON_RMSNORM_BIAS_SUFFIXES))
+            for name in self.quant_description.keys()
+        )
+        if has_rmsnorm_bias:
             _patch_rmsnorm_with_bias()
         # Share DSpark path remapping while retaining config-specific suffixes,
         # checkpoint keys, and the precedence of explicitly configured aliases.
