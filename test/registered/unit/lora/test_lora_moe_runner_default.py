@@ -274,6 +274,43 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
         ):
             self.assert_runner(None, quantization="fp8", lora_paths=["org/shared"])
 
+    def test_adapter_index_does_not_hide_routed_shard(self):
+        """Only the model index can exclude a separate routed shard at load time."""
+        import torch
+        from safetensors.torch import save_file
+
+        adapter = Path(self.moe_adapter)
+        shared = "mlp.shared_experts.gate_proj.lora_A.weight"
+        routed = "mlp.experts.down_proj.lora_A.weight"
+        save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
+        save_file({routed: torch.ones(8, 2, 4)}, adapter / "experts.safetensors")
+        index = adapter / "adapter_model.safetensors.index.json"
+        index.write_text(
+            json.dumps({"weight_map": {shared: "adapter_model.safetensors"}})
+        )
+        self.assert_runner(
+            "lora_marlin", quantization="fp8", lora_paths=[self.moe_adapter]
+        )
+        index.rename(adapter / "model.safetensors.index.json")
+        self.assert_runner(None, quantization="fp8", lora_paths=[self.moe_adapter])
+
+    def test_pt_preload_ignores_shared_safetensors(self):
+        """A shared safetensors file must not hide routed weights selected by --load-format pt."""
+        import torch
+        from safetensors.torch import save_file
+
+        adapter = Path(self.moe_adapter)
+        shared = "mlp.shared_experts.gate_proj.lora_A.weight"
+        routed = "mlp.experts.down_proj.lora_A.weight"
+        save_file({shared: torch.ones(2, 4)}, adapter / "adapter_model.safetensors")
+        torch.save({routed: torch.ones(8, 2, 4)}, adapter / "experts.pt")
+        self.assert_runner(
+            "lora_marlin",
+            quantization="fp8",
+            load_format="pt",
+            lora_paths=[self.moe_adapter],
+        )
+
     def test_hub_adapter_includes_separate_routed_weights(self):
         """Probing a single Hub file can leave the loader with a partial snapshot."""
         import torch
@@ -287,9 +324,12 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                 "sglang.srt.lora.lora_config.snapshot_download", return_value=adapter
             ),
             patch(
-                "sglang.srt.model_loader.weight_utils.download_weights_from_hf",
+                "sglang.srt.model_loader.loader.download_weights_from_hf",
                 return_value=str(adapter),
             ) as download,
+            patch(
+                "sglang.srt.model_loader.loader.download_safetensors_index_file_from_hf"
+            ),
         ):
             for ext, save in (("bin", torch.save), ("safetensors", save_file)):
                 with self.subTest(ext=ext):
@@ -301,9 +341,7 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                     self.assert_runner(
                         "lora_marlin", quantization="fp8", lora_paths=["org/split"]
                     )
-                    self.assertIn(
-                        f"*.{ext}", download.call_args.kwargs["allow_patterns"]
-                    )
+                    self.assertIn(f"*.{ext}", download.call_args.args[2])
 
     def test_modelscope_shared_adapter_skips_hub_weight_download(self):
         """A Hub weight timeout must not block a ModelScope adapter preload."""
@@ -321,12 +359,12 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                 return_value=str(adapter),
             ) as resolve,
             patch(
-                "sglang.srt.model_loader.weight_utils.download_weights_from_hf",
+                "sglang.srt.model_loader.loader.download_weights_from_hf",
                 side_effect=TimeoutError,
             ) as download,
         ):
             self.assert_runner(None, quantization="fp8", lora_paths=["org/shared"])
-        resolve.assert_called_once_with("org/shared", revision=None)
+        resolve.assert_called_once_with("org/shared", None)
         download.assert_not_called()
 
     def test_hub_adapter_download_failure_stops_runner_selection(self):
@@ -337,7 +375,7 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                 return_value=self.moe_adapter,
             ),
             patch(
-                "sglang.srt.model_loader.weight_utils.download_weights_from_hf",
+                "sglang.srt.model_loader.loader.download_weights_from_hf",
                 side_effect=TimeoutError("experts.bin"),
             ) as download,
             self.assertRaisesRegex(TimeoutError, "experts.bin"),
@@ -347,7 +385,7 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                 lora_paths=["org/split"],
                 download_dir=self.moe_adapter,
             )
-        self.assertEqual(download.call_args.kwargs["cache_dir"], self.moe_adapter)
+        self.assertEqual(download.call_args.args[1], self.moe_adapter)
 
     def test_minimax_m3_null_moe_layer_freq(self):
         config = PretrainedConfig(

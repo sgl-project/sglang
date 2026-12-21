@@ -555,7 +555,10 @@ class TestMistralLarge4LoRA(CustomTestCase):
     def _assert_routed_target(self, model_config, target, expected):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         cfg = SimpleNamespace(
-            lora_target_modules=None, lora_paths=[f"a={directory}"], download_dir=None
+            lora_target_modules=None,
+            lora_paths=[f"a={directory}"],
+            download_dir=None,
+            load_format="auto",
         )
         with patch(
             "sglang.srt.arg_groups.lora_hook.load_adapter_config",

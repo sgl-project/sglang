@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import glob
 import logging
 import os
 import re
@@ -256,41 +255,45 @@ def _mlp_projection_names(model_config: Any) -> Iterator[str]:
                 yield f"{base}.{expert}.{proj}"
 
 
-def _preload_tensor_names(folder: str) -> Collection[str]:
+def _preload_tensor_names(files: list[str], use_safetensors: bool) -> Collection[str]:
     import torch
+    from safetensors import safe_open
 
-    from sglang.srt.model_loader.weight_utils import (
-        filter_files_not_needed_for_inference,
-        inspect_safetensors_tensor_names,
-    )
-
-    keys = inspect_safetensors_tensor_names(folder, local_files_only=True)
-    if keys:
-        return keys
-
-    files = filter_files_not_needed_for_inference(
-        glob.glob(os.path.join(folder, "*.bin"))
-    )
     names = set()
     for file in files:
-        names.update(torch.load(file, map_location="meta", weights_only=True).keys())
+        if use_safetensors:
+            with safe_open(file, framework="pt", device="cpu") as shard:
+                names.update(shard.keys())
+        else:
+            names.update(
+                torch.load(file, map_location="meta", weights_only=True).keys()
+            )
     return names
 
 
-def _preload_may_have_routed_weights(path: str, download_dir: str | None) -> bool:
+def _preload_may_have_routed_weights(path: str, cfg: Any) -> bool:
     from sglang.srt.configs.load_config import LoadConfig
     from sglang.srt.model_loader.loader import DefaultModelLoader
-    from sglang.srt.model_loader.weight_utils import download_weights_from_hf
 
-    # A failed download can leave a partial snapshot that the loader would reuse.
-    loader = DefaultModelLoader(LoadConfig(download_dir=download_dir))
-    folder = loader._maybe_download_from_modelscope(path, revision=None)
-    if not os.path.isdir(folder):
-        folder = download_weights_from_hf(
-            folder, cache_dir=download_dir, allow_patterns=["*.safetensors", "*.bin"]
-        )
+    # Use the loader's shard selection. An adapter index can omit routed weights.
+    # LoRAAdapter.initialize_weights loads Mistral adapters in PEFT format.
+    load_format = "auto" if cfg.load_format == "mistral" else cfg.load_format
+    loader = DefaultModelLoader(
+        LoadConfig(load_format=load_format, download_dir=cfg.download_dir)
+    )
     try:
-        keys = _preload_tensor_names(folder)
+        _, files, use_safetensors = loader._prepare_weights(
+            path, revision=None, fall_back_to_pt=True, verify_checksum=False
+        )
+    except RuntimeError:
+        # Local config-only adapters rely on target modules. Propagate download
+        # failures so startup cannot reuse a partially downloaded snapshot.
+        if not os.path.isdir(path):
+            raise
+        return True
+
+    try:
+        keys = _preload_tensor_names(files, use_safetensors=use_safetensors)
         return not keys or any(re.search(r"(?:^|\.)experts\.", key) for key in keys)
     except Exception:
         logger.debug("Unable to inspect LoRA tensor names for %s", path, exc_info=True)
@@ -335,7 +338,7 @@ def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
                 if parts[-1] not in MOE_LORA_PROJECTIONS:
                     continue
                 if routed is None:
-                    routed = _preload_may_have_routed_weights(path, cfg.download_dir)
+                    routed = _preload_may_have_routed_weights(path, cfg)
                 if routed:
                     if is_regex and parent.isdigit():
                         return True
