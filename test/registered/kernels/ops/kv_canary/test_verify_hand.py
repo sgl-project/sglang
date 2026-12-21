@@ -80,16 +80,16 @@ def _stamp_head(
     slot_idx: int,
     token: int = 42,
     position: int = 0,
-    prev_hash: int | None = None,
+    prefix_hash: int | None = None,
     real_kv_hash: int = 0,
 ) -> None:
-    """``stamp_pair`` with ``prev_hash`` defaulting to ``chain_anchor_signed()`` (the chain-head value)."""
+    """``stamp_pair`` with ``prefix_hash`` defaulting to ``chain_anchor_signed()`` (the chain-head value)."""
     stamp_pair(
         buf_pair,
         slot_idx=slot_idx,
         token=token,
         position=position,
-        prev_hash=chain_anchor_signed() if prev_hash is None else prev_hash,
+        prefix_hash=chain_anchor_signed() if prefix_hash is None else prefix_hash,
         real_kv_hash=real_kv_hash,
     )
 
@@ -129,7 +129,7 @@ def _run_both_verify_no_rkv(
     cuda_log: FakeViolationLog,
     ref_log: FakeViolationLog,
     assert_equal: bool = True,
-    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_K_FULL,
+    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_FULL,
 ) -> None:
     """``_run_both_verify`` with empty real_kv sources / NONE mode — the most common in-place verify run."""
     _run_both_verify(
@@ -151,7 +151,7 @@ def _run_both_verify_no_rkv(
 class _VerifySingleSlotInput:
     token: int = 42
     position: int = 0
-    stored_prev_hash_signed: int
+    stored_prefix_hash_signed: int
     stored_real_kv_hash_signed: int = 0
     real_kv_sources: tuple[RealKvSource, ...] = ()
     real_kv_hash_mode: consts.RealKvHashMode = consts.RealKvHashMode.NONE
@@ -164,7 +164,7 @@ def _run_verify_single_slot_byte_equal(case: _VerifySingleSlotInput) -> None:
         slot_idx=1,
         token=case.token,
         position=case.position,
-        prev_hash=case.stored_prev_hash_signed,
+        prefix_hash=case.stored_prefix_hash_signed,
         real_kv_hash=case.stored_real_kv_hash_signed,
     )
     sources_cuda = case.real_kv_sources
@@ -205,7 +205,7 @@ def _stamp_clean_kv_chain(
     launch_canary_write_kernel_torch_reference(
         context=VerifyOrWriteContext(
             canary_buf=cuda_buf,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
             violation_ring=log.ring,
             violation_write_index=log.write_index,
             slot_run_counter=log.slot_run_counter,
@@ -232,8 +232,8 @@ def _stamp_clean_kv_chain(
 
 class TestChain:
     def test_chain_head_anchor(self) -> None:
-        """``prev_slot_idx == -1`` → kernel uses ``splitmix64(consts.CANARY_CHAIN_ANCHOR)`` as the expected prev_hash."""
-        # Step 1: stamp slot 5 such that stored.prev_hash already equals splitmix64(consts.CANARY_CHAIN_ANCHOR).
+        """``prev_slot_idx == -1`` → kernel uses ``splitmix64(consts.CANARY_CHAIN_ANCHOR)`` as the expected prefix_hash."""
+        # Step 1: stamp slot 5 such that stored.prefix_hash already equals splitmix64(consts.CANARY_CHAIN_ANCHOR).
         buf_pair = _buf_pair()
         _stamp_head(buf_pair, slot_idx=5)
 
@@ -271,28 +271,28 @@ class TestChain:
         slot_indices = [1, 2, 3, 4, 5]
         real_kv_hashes = [0, 0, 0, 0, 0]
 
-        # Step 1: compute the expected stored prev_hash sequence in pure Python via splitmix64.
-        expected_prev_hashes_u64: list[int] = []
+        # Step 1: compute the expected stored prefix_hash sequence in pure Python via splitmix64.
+        expected_prefix_hashes_u64: list[int] = []
         running = splitmix64(consts.CANARY_CHAIN_ANCHOR)
         for token, position, real_kv_hash in zip(tokens, positions, real_kv_hashes):
-            expected_prev_hashes_u64.append(running)
+            expected_prefix_hashes_u64.append(running)
             running = splitmix64_mix3(running, token, position)
-        expected_prev_hashes_signed = [
-            to_signed_int64(h) for h in expected_prev_hashes_u64
+        expected_prefix_hashes_signed = [
+            to_signed_int64(h) for h in expected_prefix_hashes_u64
         ]
 
-        # Step 2: stamp each slot manually with the hardcoded expected prev_hash.
+        # Step 2: stamp each slot manually with the hardcoded expected prefix_hash.
         buf_pair = _buf_pair()
         cuda_buf, _ = buf_pair
-        for slot_idx, token, position, prev_hash in zip(
-            slot_indices, tokens, positions, expected_prev_hashes_signed
+        for slot_idx, token, position, prefix_hash in zip(
+            slot_indices, tokens, positions, expected_prefix_hashes_signed
         ):
             stamp_pair(
                 buf_pair,
                 slot_idx=slot_idx,
                 token=token,
                 position=position,
-                prev_hash=prev_hash,
+                prefix_hash=prefix_hash,
             )
 
         # Step 3: verify the 5-step chain — no violation expected and the ref vs CUDA state byte-equal.
@@ -306,18 +306,20 @@ class TestChain:
 
         assert _n_violations(cuda_log) == 0
 
-        # Step 4: also independently confirm the *stored* prev_hash at each slot matches the hardcoded sequence.
-        for slot_idx, expected_signed in zip(slot_indices, expected_prev_hashes_signed):
-            _, _, stored_prev_hash, _ = read_slot_fields(
+        # Step 4: also independently confirm the *stored* prefix_hash at each slot matches the hardcoded sequence.
+        for slot_idx, expected_signed in zip(
+            slot_indices, expected_prefix_hashes_signed
+        ):
+            _, _, stored_prefix_hash, _ = read_slot_fields(
                 canary_buf=cuda_buf, slot_idx=slot_idx
             )
-            assert stored_prev_hash == expected_signed
+            assert stored_prefix_hash == expected_signed
 
     def test_chain_advance_formula_matches_spec(self) -> None:
         """Ref impl agrees with the chained splitmix64 chain-step formula.
 
         The chain step folds each of the 3 inputs into the accumulator sequentially via
-        ``acc = splitmix64(acc ^ next)``, starting from ``splitmix64(prev_hash)``. ``splitmix64_mix3``
+        ``acc = splitmix64(acc ^ next)``, starting from ``splitmix64(prefix_hash)``. ``splitmix64_mix3``
         must produce the same result as the explicit chain. ``real_kv_hash`` is intentionally NOT
         part of the chain hash — see ``compute_slot_hash`` for the radix-folding rationale.
         """
@@ -328,37 +330,39 @@ class TestChain:
             (0x123, 1, 1),
             (0xFFFFFFFFFFFFFFFF, 0xFFFF, 0xFFFF),
         ]
-        for prev_hash, token, position in cases:
+        for prefix_hash, token, position in cases:
             u64_mask = (1 << 64) - 1
-            h = splitmix64(prev_hash & u64_mask)
+            h = splitmix64(prefix_hash & u64_mask)
             h = splitmix64(h ^ (token & u64_mask))
             expected = splitmix64(h ^ (position & u64_mask))
 
             actual = (
                 splitmix64_mix3(
-                    prev_hash & u64_mask, token & u64_mask, position & u64_mask
+                    prefix_hash & u64_mask, token & u64_mask, position & u64_mask
                 )
                 & u64_mask
             )
             assert actual == expected, (
-                f"chain advance mismatch: prev={prev_hash:#x} token={token:#x} pos={position:#x} "
+                f"chain advance mismatch: prev={prefix_hash:#x} token={token:#x} pos={position:#x} "
                 f"expected={expected:#x} actual={actual:#x}"
             )
 
     def test_chain_head_anchored_on_constant(self) -> None:
-        """prev_slot==-1 + stored prev_hash != splitmix64(ANCHOR) → CHAIN_HASH bit set."""
+        """prev_slot==-1 + stored prefix_hash != splitmix64(ANCHOR) → CHAIN_HASH bit set."""
         buf_pair = _buf_pair()
         slot_idx = 5
-        _stamp_head(buf_pair, slot_idx=slot_idx, prev_hash=to_signed_int64(0xDEADBEEF))
+        _stamp_head(
+            buf_pair, slot_idx=slot_idx, prefix_hash=to_signed_int64(0xDEADBEEF)
+        )
 
         plan_pair = _plan_pair_single(slot_idx=slot_idx, position=0)
         cuda_log, _ = run_verify_diff(buf_pair=buf_pair, plan_pair=plan_pair)
         assert _n_violations(cuda_log) == 1
         assert _fail_bits(cuda_log) & consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH
 
-    def test_chain_head_prev_hash_equals_splitmix64_anchor_random_50(self) -> None:
+    def test_chain_head_prefix_hash_equals_splitmix64_anchor_random_50(self) -> None:
         random.seed(0)
-        expected_prev_hash_signed = to_signed_int64(
+        expected_prefix_hash_signed = to_signed_int64(
             splitmix64(consts.CANARY_CHAIN_ANCHOR)
         )
 
@@ -373,7 +377,7 @@ class TestChain:
                 slot_idx=slot_idx,
                 token=token,
                 position=position,
-                prev_hash=expected_prev_hash_signed,
+                prefix_hash=expected_prefix_hash_signed,
             )
 
             plan_pair = _plan_pair_single(slot_idx=slot_idx, position=position)
@@ -388,7 +392,7 @@ class TestChain:
     def test_prev_slot_padding_skips_chain_check_arbitrary_stored_hash(self) -> None:
         """prev_slot_idx == TOKEN_TO_KV_SLOT_PADDING → chain check is skipped, regardless of stored chain hash."""
         buf_pair = _buf_pair()
-        # Stamp slot 5 with an arbitrary (non-anchor, non-derivable) prev_hash. Without the skip,
+        # Stamp slot 5 with an arbitrary (non-anchor, non-derivable) prefix_hash. Without the skip,
         # the kernel would compute expected_chain_hash from slot 0's canary (all zeros = 0) and
         # flag VERIFY_CHAIN_HASH_MISMATCH on every such row.
         stamp_pair(
@@ -396,7 +400,7 @@ class TestChain:
             slot_idx=5,
             token=42,
             position=0,
-            prev_hash=to_signed_int64(0xDEADBEEFCAFEBABE),
+            prefix_hash=to_signed_int64(0xDEADBEEFCAFEBABE),
         )
 
         plan_pair = _plan_pair_single(
@@ -413,7 +417,7 @@ class TestChain:
             slot_idx=7,
             token=11,
             position=0,
-            prev_hash=to_signed_int64(0x12345678),
+            prefix_hash=to_signed_int64(0x12345678),
         )
 
         # Plan claims position 99 — chain check is skipped (prev=padding) but position must still fire.
@@ -451,7 +455,7 @@ class TestViolationField:
             slot_idx=2,
             token=999,
             position=1,
-            prev_hash=0,
+            prefix_hash=0,
         )
 
         plan_pair = make_verify_plan_pair(
@@ -491,8 +495,8 @@ class TestViolationField:
             _fail_bits(cuda_log), consts.FailReason.VERIFY_POSITION_MISMATCH
         )
 
-    def test_violation_prev_hash_mismatch(self) -> None:
-        """Stored prev_hash differs from predecessor-derived expectation → CHAIN_HASH bit."""
+    def test_violation_prefix_hash_mismatch(self) -> None:
+        """Stored prefix_hash differs from predecessor-derived expectation → CHAIN_HASH bit."""
         cuda_buf, ref_buf = _buf_pair()
         slot_indices = [1, 2]
         tokens = [10, 20]
@@ -505,13 +509,13 @@ class TestViolationField:
             slot_indices=slot_indices,
         )
 
-        # Step: corrupt slot 2's stored prev_hash with a bogus signed int64.
+        # Step: corrupt slot 2's stored prefix_hash with a bogus signed int64.
         stamp_pair(
             (cuda_buf, ref_buf),
             slot_idx=2,
             token=20,
             position=1,
-            prev_hash=0x1234567812345678,
+            prefix_hash=0x1234567812345678,
         )
 
         plan_pair = make_verify_plan_pair(
@@ -556,7 +560,7 @@ class TestViolationField:
             _fail_bits(cuda_log), consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH
         )
 
-    @pytest.mark.parametrize("bit_to_trigger", ["POSITION", "PREV_HASH", "REAL_KV"])
+    @pytest.mark.parametrize("bit_to_trigger", ["POSITION", "PREFIX_HASH", "REAL_KV"])
     @pytest.mark.parametrize("injection_position", ["head", "mid", "last"])
     @pytest.mark.parametrize("ring_state", ["open", "full"])
     def test_violation_bit_injection_position_ring_state_matrix(
@@ -576,7 +580,7 @@ class TestViolationField:
 
         expected_bit = {
             "POSITION": consts.FailReason.VERIFY_POSITION_MISMATCH,
-            "PREV_HASH": consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH,
+            "PREFIX_HASH": consts.FailReason.VERIFY_CHAIN_HASH_MISMATCH,
             "REAL_KV": consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH,
         }[bit_to_trigger]
 
@@ -622,7 +626,7 @@ class TestViolationField:
                     slot_idx=corrupt_slot,
                     token=stored_token,
                     position=stored_pos + 99,
-                    prev_hash=stored_prev,
+                    prefix_hash=stored_prev,
                     real_kv_hash=stored_rkv,
                 )
             else:
@@ -635,7 +639,7 @@ class TestViolationField:
                     slot_idx=corrupt_slot,
                     token=stored_token,
                     position=stored_pos,
-                    prev_hash=flipped_prev,
+                    prefix_hash=flipped_prev,
                     real_kv_hash=stored_rkv,
                 )
 
@@ -824,7 +828,7 @@ class TestRealKvHash:
         fold_fn: Callable[[bytes], int],
         expected_hash: int,
     ) -> None:
-        # Step 1: build one RealKvSource with read_bytes=16 and a fixed byte pattern at slot 1.
+        # Step 1: build one RealKvSource with read_bytes_per_segment=16 and a fixed byte pattern at slot 1.
         _PATTERN = bytes(
             [
                 0x01,
@@ -849,7 +853,7 @@ class TestRealKvHash:
         buf_pair = _buf_pair()
         source_cuda = make_real_kv_source(
             num_slots=16,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=1,
             read_bytes=16,
             device=_DEVICE,
@@ -858,8 +862,8 @@ class TestRealKvHash:
         source_ref = RealKvSource(
             tensor=source_cuda.tensor.clone(),
             page_size=source_cuda.page_size,
-            num_bytes_per_token=source_cuda.num_bytes_per_token,
-            read_bytes=source_cuda.read_bytes,
+            token_stride_bytes=source_cuda.token_stride_bytes,
+            read_bytes_per_segment=source_cuda.read_bytes_per_segment,
         )
 
         # Step 2: verify hand-computed fold matches the hex literal.
@@ -906,7 +910,7 @@ class TestRealKvHash:
         buf_pair = _buf_pair(num_slots=32)
         sources_cuda = make_real_kv_sources(
             count=2,
-            num_bytes_per_token=128,
+            token_stride_bytes=128,
             page_size=16,
             num_slots=32,
             device=_DEVICE,
@@ -942,7 +946,7 @@ class TestRealKvHash:
                 slot_idx=slot_idx,
                 token=token,
                 position=position,
-                prev_hash=signed_prev,
+                prefix_hash=signed_prev,
                 real_kv_hash=to_signed_int64(rkv),
             )
             running = splitmix64_mix3(running, token, position)
@@ -965,12 +969,12 @@ class TestRealKvHash:
         """PARTIAL mode + 1-bit flip in source tensor → REAL_KV_HASH bit set in violation row."""
         buf_pair = _buf_pair()
         sources_cuda = make_real_kv_sources(
-            count=1, num_bytes_per_token=16, device=_DEVICE
+            count=1, token_stride_bytes=16, device=_DEVICE
         )
         slot_idx = 3
         row_bytes = (
             sources_cuda[0]
-            .tensor[slot_idx, : sources_cuda[0].read_bytes]
+            .tensor[slot_idx, : sources_cuda[0].read_bytes_per_segment]
             .detach()
             .cpu()
             .tolist()
@@ -999,13 +1003,68 @@ class TestRealKvHash:
             f"expected REAL_KV_HASH bit, got {bits:#b}"
         )
 
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            pytest.param(consts.RealKvHashMode.PARTIAL, id="partial"),
+            pytest.param(consts.RealKvHashMode.ALL, id="all"),
+        ],
+    )
+    def test_a_flip_in_a_later_segment_changes_only_its_slot(
+        self, mode: consts.RealKvHashMode
+    ) -> None:
+        """Four slots per page, two 16-byte segments each (two heads): byte 80 of
+        page 1 is head 1 of slot 5. ALL mode reports slot 5 and no neighbour;
+        PARTIAL mode reads the first 16 bytes of the first segment only."""
+        buf_pair = _buf_pair()
+        (source,) = make_real_kv_sources(
+            count=1,
+            page_size=4,
+            num_slots=8,
+            num_segments=2,
+            device=_DEVICE,
+            fill_strategy="random_bytes",
+        )
+        page_slots = [4, 5, 6, 7]
+        _stamp_clean_kv_chain(
+            buf_pair=buf_pair,
+            sources_cuda=(source,),
+            input_ids=torch.tensor([11, 12, 13, 14], dtype=torch.int64, device=_DEVICE),
+            positions=torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=_DEVICE),
+            out_cache_loc=torch.tensor(page_slots, dtype=torch.int64, device=_DEVICE),
+            real_kv_hash_mode=mode,
+        )
+
+        source.tensor[1, 80] ^= 0xFF
+        plan_pair = make_verify_plan_pair(
+            slot_indices=page_slots,
+            positions=[0, 1, 2, 3],
+            prev_slot_indices=[-1, 4, 5, 6],
+            device=_DEVICE,
+        )
+        cuda_log, _ = run_verify_diff(
+            buf_pair=buf_pair,
+            plan_pair=plan_pair,
+            real_kv_sources_pair=((source,), clone_real_kv_sources((source,))),
+            real_kv_hash_mode=mode,
+        )
+
+        reported = cuda_log.ring[
+            : _n_violations(cuda_log), consts.VIOLATION_FIELD_SLOT_IDX
+        ].tolist()
+        assert reported == ([5] if mode is consts.RealKvHashMode.ALL else [])
+        if reported:
+            assert_only_bits_set(
+                _fail_bits(cuda_log), consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH
+            )
+
     def test_real_kv_off_does_not_deref_real_kv_sources(self) -> None:
         buf_pair = _buf_pair(num_slots=8)
         _stamp_head(buf_pair, slot_idx=1, token=1)
 
         garbage_source = make_real_kv_source(
             num_slots=8,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=1,
             read_bytes=16,
             device=_DEVICE,
@@ -1025,14 +1084,27 @@ class TestRealKvHash:
 
 
 class TestRealKvSource:
+    def test_rejects_misaligned_source_view(self) -> None:
+        """An aligned page stride cannot fix a one-byte shift of every vector load."""
+        pages = torch.zeros((2, 144), dtype=torch.uint8, device=_DEVICE)
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            RealKvSource(
+                tensor=pages[:, 1:129],
+                page_size=4,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
+                num_segments=2,
+                segment_stride_bytes=64,
+            )
+
     def test_real_kv_source_rejects_zero_read_bytes(self) -> None:
         """RealKvSource has no \"skip me\" sentinel — read_bytes=0 must raise rather than silently pass."""
         with pytest.raises(ValueError, match="read_bytes"):
             RealKvSource(
                 tensor=torch.zeros((1, 16), dtype=torch.uint8, device=_DEVICE),
                 page_size=1,
-                num_bytes_per_token=16,
-                read_bytes=0,
+                token_stride_bytes=16,
+                read_bytes_per_segment=0,
             )
 
     def test_real_kv_source_rejects_row_narrower_than_page(self) -> None:
@@ -1046,8 +1118,8 @@ class TestRealKvSource:
             RealKvSource(
                 tensor=torch.zeros((1, 16), dtype=torch.uint8, device=_DEVICE),
                 page_size=2,
-                num_bytes_per_token=16,
-                read_bytes=16,
+                token_stride_bytes=16,
+                read_bytes_per_segment=16,
             )
 
     def test_real_kv_source_padding_below_4(self) -> None:
@@ -1064,17 +1136,17 @@ class TestRealKvSource:
         )
 
     def test_real_kv_source_holey_dim1(self) -> None:
-        """``tensor.shape[1] > page_size * num_bytes_per_token`` → trailing bytes are skipped."""
+        """``tensor.shape[1] > page_size * token_stride_bytes`` → trailing bytes are skipped."""
         buf_pair = _buf_pair()
         holey_source = make_real_kv_source(
             num_slots=16,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=1,
             read_bytes=16,
             pad_dim1=16,  # 16 trailing pad bytes per row; must be skipped.
             device=_DEVICE,
         )
-        trailing_start = holey_source.page_size * holey_source.num_bytes_per_token
+        trailing_start = holey_source.page_size * holey_source.token_stride_bytes
         # Fill those skipped trailing bytes with garbage; CUDA must not read them.
         holey_source.tensor[:, trailing_start:].fill_(0xAA)
         sources = (holey_source,)
@@ -1152,7 +1224,7 @@ class TestLayoutAndScheduling:
         buf_pair = _buf_pair(num_slots=8)
         src = make_real_kv_source(
             num_slots=8,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=4,  # 2 rows × 4 slots/page × 16 bytes/slot.
             read_bytes=16,
             device=_DEVICE,
@@ -1161,9 +1233,9 @@ class TestLayoutAndScheduling:
         flat = src.tensor.view(-1)
         for slot_idx in range(8):
             row = slot_idx // src.page_size
-            col = (slot_idx % src.page_size) * src.num_bytes_per_token
-            for k in range(src.num_bytes_per_token):
-                flat_index = row * (src.page_size * src.num_bytes_per_token) + col + k
+            col = (slot_idx % src.page_size) * src.token_stride_bytes
+            for k in range(src.token_stride_bytes):
+                flat_index = row * (src.page_size * src.token_stride_bytes) + col + k
                 flat[flat_index] = (slot_idx * 13 + k) & 0xFF
         sources = (src,)
         sources_ref = clone_real_kv_sources(sources)
@@ -1220,45 +1292,16 @@ class TestLayoutAndScheduling:
         assert int(cuda_log.slot_run_counter[0].item()) == 0
         assert int(cuda_log.kernel_run_counter[0].item()) == 1
 
-    def test_slot_zero_plan_entry_is_skipped(self) -> None:
-        """slot 0 is reserved padding: verify skips loads/violations but still counts the submitted entry."""
-        canary_buf = make_canary_buf(num_slots=16, slot_stride_bytes=32, device=_DEVICE)
-        write_slot_fields(
-            canary_buf=canary_buf,
-            slot_idx=0,
-            token=999,
-            position=123,
-            prev_hash=to_signed_int64(0xDEADBEEF),
-            real_kv_hash=0,
-        )
-        plan = make_verify_plan(
-            slot_indices=[0],
-            positions=[0],
-            prev_slot_indices=[-1],
-            device=_DEVICE,
-        )
-        log = FakeViolationLog.allocate(capacity=8, device=_DEVICE)
+    def test_row_zero_is_checked_like_any_row(self) -> None:
+        """No plan resolves an id to the padding row 0, so a 0 in a plan is a
+        broken plan: its row is checked and reported, never skipped."""
+        buf_pair = _buf_pair()
+        _stamp_head(buf_pair, slot_idx=0, token=999, position=123)
+        plan_pair = _plan_pair_single(slot_idx=0, position=0)
+        cuda_log, _ = run_verify_diff(buf_pair=buf_pair, plan_pair=plan_pair)
 
-        launch_canary_verify_kernel(
-            context=VerifyOrWriteContext(
-                canary_buf=canary_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
-                violation_ring=log.ring,
-                violation_write_index=log.write_index,
-                slot_run_counter=log.slot_run_counter,
-                kernel_run_counter=log.kernel_run_counter,
-                enable_chain_position_assert=log.enable_chain_position_assert,
-                real_kv_sources=(),
-                real_kv_hash_mode=consts.RealKvHashMode.NONE,
-            ),
-            plan=plan,
-            check_verify_expected_token=True,
-        )
-        torch.cuda.synchronize()
-
-        assert _n_violations(log) == 0
-        assert int(log.slot_run_counter[0].item()) == 1
-        assert int(log.kernel_run_counter[0].item()) == 1
+        assert _n_violations(cuda_log) == 1
+        assert _fail_bits(cuda_log) == int(consts.FailReason.VERIFY_POSITION_MISMATCH)
 
     @pytest.mark.parametrize(
         "runner",
@@ -1275,7 +1318,7 @@ class TestLayoutAndScheduling:
             slot_idx=slot_idx,
             token=42,
             position=1,
-            prev_hash=to_signed_int64(0x1234),
+            prefix_hash=to_signed_int64(0x1234),
             real_kv_hash=0,
         )
         plan = make_verify_plan(
@@ -1299,7 +1342,7 @@ class TestLayoutAndScheduling:
         runner(
             context=VerifyOrWriteContext(
                 canary_buf=canary_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                kernel_kind=CanaryLaunchTag.HEAD_FULL,
                 violation_ring=log.ring,
                 violation_write_index=log.write_index,
                 slot_run_counter=log.slot_run_counter,
@@ -1327,7 +1370,7 @@ class TestLayoutAndScheduling:
         buf_pair = _buf_pair(num_slots=64)
         sources_cuda = make_real_kv_sources(
             count=1,
-            num_bytes_per_token=16,
+            token_stride_bytes=16,
             page_size=16,
             num_slots=64,
             device=_DEVICE,
@@ -1366,7 +1409,7 @@ class TestLayoutAndScheduling:
                 slot_idx=slot_idx,
                 token=token,
                 position=position,
-                prev_hash=signed_prev,
+                prefix_hash=signed_prev,
                 real_kv_hash=to_signed_int64(rkv),
             )
             running = splitmix64_mix3(running, token, position)
@@ -1649,7 +1692,7 @@ class TestViolationRing:
         buf_pair = _buf_pair()
         _stamp_head(buf_pair, slot_idx=1, token=1)
 
-        for tag in (CanaryLaunchTag.HEAD_K_FULL, CanaryLaunchTag.SWEEP_V_SWA):
+        for tag in (CanaryLaunchTag.HEAD_FULL, CanaryLaunchTag.SWEEP_SWA):
             plan_pair = _plan_pair_single(slot_idx=1, position=99)
             cuda_log, _ = run_verify_diff(
                 buf_pair=buf_pair, plan_pair=plan_pair, kernel_kind=tag
@@ -1680,7 +1723,7 @@ class TestViolationRing:
         # verify kernel skips the token check (no TOKEN_MISMATCH bit) but the row's
         # expected_token field reflects the gathered sentinel value.
         # expected_aux = expected_chain_hash = splitmix64(ANCHOR) signed (same value as stored_chain_hash).
-        kernel_kind_val = int(CanaryLaunchTag.HEAD_K_FULL)
+        kernel_kind_val = int(CanaryLaunchTag.HEAD_FULL)
         slot_idx_val = 5
         position_val = 0
         stored_token_val = 33
@@ -1767,7 +1810,7 @@ class TestViolationRing:
             prev_slot_indices=[-1] * 4,
             device=_DEVICE,
         )
-        launch_tag = CanaryLaunchTag.HEAD_V_SWA
+        launch_tag = CanaryLaunchTag.HEAD_SWA
         cuda_log, _ = run_verify_diff(
             buf_pair=buf_pair, plan_pair=plan_pair, kernel_kind=launch_tag
         )
@@ -1812,7 +1855,7 @@ class TestBoundarySweep:
         """Sweep token boundary values; assert CUDA vs ref state byte-equal."""
         _run_verify_single_slot_byte_equal(
             _VerifySingleSlotInput(
-                token=token_val, stored_prev_hash_signed=chain_anchor_signed()
+                token=token_val, stored_prefix_hash_signed=chain_anchor_signed()
             )
         )
 
@@ -1824,12 +1867,12 @@ class TestBoundarySweep:
         """Sweep position boundary values; assert CUDA vs ref state byte-equal."""
         _run_verify_single_slot_byte_equal(
             _VerifySingleSlotInput(
-                position=position_val, stored_prev_hash_signed=chain_anchor_signed()
+                position=position_val, stored_prefix_hash_signed=chain_anchor_signed()
             )
         )
 
     @pytest.mark.parametrize(
-        "prev_hash_val",
+        "prefix_hash_val",
         [
             pytest.param(0, id="zero"),
             pytest.param(None, id="splitmix64_of_zero"),
@@ -1837,15 +1880,15 @@ class TestBoundarySweep:
             pytest.param(0x8000000000000000, id="sign_bit"),
         ],
     )
-    def test_prev_hash_boundary_byte_equal_sweep(
-        self, prev_hash_val: int | None
+    def test_prefix_hash_boundary_byte_equal_sweep(
+        self, prefix_hash_val: int | None
     ) -> None:
-        """Sweep prev_hash boundary values; assert CUDA vs ref state byte-equal."""
-        if prev_hash_val is None:
-            prev_hash_val = splitmix64(0)
+        """Sweep prefix_hash boundary values; assert CUDA vs ref state byte-equal."""
+        if prefix_hash_val is None:
+            prefix_hash_val = splitmix64(0)
         _run_verify_single_slot_byte_equal(
             _VerifySingleSlotInput(
-                stored_prev_hash_signed=to_signed_int64(prev_hash_val)
+                stored_prefix_hash_signed=to_signed_int64(prefix_hash_val)
             )
         )
 
@@ -1858,7 +1901,7 @@ class TestBoundarySweep:
         sources_cuda = make_real_kv_sources(count=1, device=_DEVICE)
         _run_verify_single_slot_byte_equal(
             _VerifySingleSlotInput(
-                stored_prev_hash_signed=chain_anchor_signed(),
+                stored_prefix_hash_signed=chain_anchor_signed(),
                 stored_real_kv_hash_signed=to_signed_int64(stored_rkv_val),
                 real_kv_sources=sources_cuda,
                 real_kv_hash_mode=consts.RealKvHashMode.PARTIAL,
@@ -1875,6 +1918,7 @@ class TestVerifyExpectedInputIds:
         stored_token: int,
         expected_input_id: int,
         check_verify_expected_token: bool = True,
+        skip_unknown_stored_token: bool = False,
     ) -> FakeViolationLog:
         buf_pair = _buf_pair()
         _stamp_head(buf_pair, slot_idx=1, token=stored_token)
@@ -1885,8 +1929,32 @@ class TestVerifyExpectedInputIds:
             buf_pair=buf_pair,
             plan_pair=plan_pair,
             check_verify_expected_token=check_verify_expected_token,
+            skip_unknown_stored_token=skip_unknown_stored_token,
         )
         return cuda_log
+
+    def test_an_unknown_stored_token_is_a_mismatch(self) -> None:
+        """A label recording its token as unknown, against a known expected token,
+        is reported unless the launch's rows can hold guesses."""
+        log = self._run(stored_token=consts.UNKNOWN_TOKEN, expected_input_id=17)
+        assert _n_violations(log) == 1
+        assert_only_bits_set(
+            _fail_bits(log), int(consts.FailReason.VERIFY_TOKEN_MISMATCH)
+        )
+
+    def test_a_launch_that_labels_guesses_skips_only_an_unknown_stored_token(
+        self,
+    ) -> None:
+        skipped = self._run(
+            stored_token=consts.UNKNOWN_TOKEN,
+            expected_input_id=17,
+            skip_unknown_stored_token=True,
+        )
+        assert _n_violations(skipped) == 0
+        wrong = self._run(
+            stored_token=16, expected_input_id=17, skip_unknown_stored_token=True
+        )
+        assert _n_violations(wrong) == 1
 
     def test_sentinel_skips_token_check(self) -> None:
         """``expected_input_id == -1`` must not fire even if stored token differs."""

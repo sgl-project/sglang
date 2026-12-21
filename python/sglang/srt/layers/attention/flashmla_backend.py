@@ -15,6 +15,7 @@ from sglang.kernels.ops.attention.kv_indices import (
     create_flashmla_kv_indices_triton,
     get_num_kv_index_blocks_flashmla,
 )
+from sglang.kernels.ops.kvcache.physical_ids import ReadBinding
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.layers.attention.flashinfer_mla_backend import FlashInferMLAAttnBackend
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
@@ -51,6 +52,14 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
     # D2H is needed. Prefill (EXTEND) goes through the FlashInferMLA parent,
     # whose batches always carry the CPU mirror from the scheduler.
     needs_cpu_seq_lens: bool = False
+
+    def read_binding(self, batch, *, window=False):
+        meta = self.forward_metadata
+        if not isinstance(meta, FlashMLADecodeMetadata):
+            return super().read_binding(batch, window=window)
+        return (
+            None if window else ReadBinding.table(meta.block_kv_indices, self.page_size)
+        )
 
     def __init__(
         self,

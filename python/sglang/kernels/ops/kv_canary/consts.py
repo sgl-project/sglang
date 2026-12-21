@@ -11,14 +11,22 @@ CANARY_CHAIN_ANCHOR: Final[int] = 0xC0FFEE1234567890
 REQ_POOL_IDX_PADDING: Final[int] = 0
 
 # Mirrors SGLang's TokenToKVPoolAllocator contract: token-to-KV slot 0 is reserved for padded-token dummy
-# writes. Since req_to_token stores token-to-KV slot ids and is zero-initialized, canary slot 0 is skipped
-# instead of treating unfilled entries as real KV slots.
+# writes. No id resolves to it; as a predecessor row it marks a chain link left unchecked.
 TOKEN_TO_KV_SLOT_PADDING: Final[int] = 0
+
+# An ID with no valid label row in this band. Never use it as a tensor index.
+UNBOUND_ROW: Final[int] = -2
+
+# A token that is not known: a plan's expected token past the request's known
+# tokens, or a label's for a row a draft wrote from its own guess. The token
+# check skips a row whose expected token is unknown, and one whose stored token
+# is only in a launch whose rows can hold guesses.
+UNKNOWN_TOKEN: Final[int] = -1
 
 CANARY_FIELDS_PER_SLOT: Final[int] = 4
 CANARY_FIELD_TOKEN: Final[int] = 0
 CANARY_FIELD_POSITION: Final[int] = 1
-CANARY_FIELD_PREV_HASH: Final[int] = 2
+CANARY_FIELD_PREFIX_HASH: Final[int] = 2
 CANARY_FIELD_REAL_KV_HASH: Final[int] = 3
 
 CANARY_INFO_SAMPLING_DIGEST_SALT: Final[int] = 1
@@ -41,14 +49,18 @@ class FailReason(IntFlag):
     WRITE_TOKEN_MISMATCH = 1 << 3
     WRITE_POSITION_MISMATCH = 1 << 4
     VERIFY_TOKEN_MISMATCH = 1 << 5
+    VERIFY_ROW_UNBOUND = 1 << 6
+    WRITE_ROW_UNBOUND = 1 << 7
 
 
 MAX_REAL_KV_SOURCES: Final[int] = 4
 
-REAL_KV_SOURCE_FIELDS_PER_ENTRY: Final[int] = 3
+REAL_KV_SOURCE_FIELDS_PER_ENTRY: Final[int] = 5
 REAL_KV_SOURCE_FIELD_PAGE_SIZE: Final[int] = 0
-REAL_KV_SOURCE_FIELD_NUM_BYTES_PER_TOKEN: Final[int] = 1
-REAL_KV_SOURCE_FIELD_READ_BYTES: Final[int] = 2
+REAL_KV_SOURCE_FIELD_TOKEN_STRIDE_BYTES: Final[int] = 1
+REAL_KV_SOURCE_FIELD_READ_BYTES_PER_SEGMENT: Final[int] = 2
+REAL_KV_SOURCE_FIELD_NUM_SEGMENTS: Final[int] = 3
+REAL_KV_SOURCE_FIELD_SEGMENT_STRIDE_BYTES: Final[int] = 4
 
 
 class RealKvHashMode(IntEnum):

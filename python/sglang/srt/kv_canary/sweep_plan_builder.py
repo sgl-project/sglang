@@ -1,74 +1,82 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
-
+import msgspec
 import torch
 
+from sglang.kernels.ops.kv_canary.consts import UNBOUND_ROW
 from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.srt.kv_canary.radix_cache_walker import walk_radix_cache_for_canary
-
-if TYPE_CHECKING:
-    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.kv_canary.storage.api import CanaryBand
 
 
-def build_verify_plan_radix_sweep(
+class SweepWorkspace(msgspec.Struct, frozen=True, kw_only=True):
+    """One chunk of a sweep: the tree's ids, positions and predecessor ids in
+    walk order, and each band's verify plan of them."""
+
+    ids: torch.Tensor
+    positions: torch.Tensor
+    prev_ids: torch.Tensor
+    plans: tuple[VerifyPlan, ...]
+
+    @classmethod
+    def allocate(
+        cls, *, num_bands: int, chunk_rows: int, device: torch.device
+    ) -> SweepWorkspace:
+        return cls(
+            ids=torch.empty(chunk_rows, dtype=torch.int64, device=device),
+            positions=torch.empty(chunk_rows, dtype=torch.int64, device=device),
+            prev_ids=torch.empty(chunk_rows, dtype=torch.int64, device=device),
+            plans=tuple(
+                VerifyPlan.allocate(verify_capacity=chunk_rows, device=device)
+                for _ in range(num_bands)
+            ),
+        )
+
+    @staticmethod
+    def allocation_bytes(*, num_bands: int, chunk_rows: int) -> int:
+        """What ``allocate`` takes with these arguments."""
+        return 3 * chunk_rows * torch.int64.itemsize + num_bands * (
+            VerifyPlan.allocation_bytes(chunk_rows)
+        )
+
+
+def resolve_sweep_chunk(
     *,
-    radix_cache: BasePrefixCache,
-    swa_window_size: int,
-    full_to_swa_index_mapping: Optional[torch.Tensor],
-    unlocked_only: bool = False,
-) -> VerifyPlan:
-    """Build a sweep VerifyPlan directly from the radix-cache walker.
+    plan: VerifyPlan,
+    ids: torch.Tensor,
+    positions: torch.Tensor,
+    prev_ids: torch.Tensor,
+    band: CanaryBand,
+    drop_unbound: bool,
+) -> None:
+    """Resolves one chunk of cached rows into ``plan`` as a forward's plan
+    resolves its prefix: a row to its band's label row, or ``UNBOUND_ROW``,
+    which the verify kernel reports; a predecessor to its row, 0 (its chain link
+    unchecked) when it has none, or -1 at position 0.
 
-    The walker covers every slot held by the radix tree. There is no exclusion for slots also owned
-    by running requests because the overlap with per-forward HEAD/TAIL coverage is harmless
-    redundancy. The helper applies the SWA LUT before writing the plan.
-    """
-    device = radix_cache.req_to_token_pool.req_to_token.device
-
-    walk_result = walk_radix_cache_for_canary(
-        radix_cache=radix_cache,
-        unlocked_only=unlocked_only,
+    ``drop_unbound``: the tree still lists a window band's evicted rows; leave
+    the rows without a label row out of the plan instead."""
+    # Only a zero map entry for an allocated full slot means eviction.
+    # Keep malformed IDs, reserved pages and the sentinel as violations.
+    rows = band.addresses.resolve(ids, evicted=0 if drop_unbound else None)
+    prev_rows = band.addresses.resolve(prev_ids)
+    prev_rows = torch.where(
+        prev_ids < 0, prev_ids, torch.where(prev_rows == UNBOUND_ROW, 0, prev_rows)
     )
-    slot_indices = walk_result.slot_indices.to(device)
-    positions = walk_result.positions.to(device)
-    prev_slot_indices = walk_result.prev_slot_indices.to(device)
-
-    if swa_window_size > 0:
-        assert full_to_swa_index_mapping is not None, (
-            "full_to_swa_index_mapping is required when SWA is enabled"
-        )
-        slot_indices = _swa_translate(
-            indices=slot_indices, lut=full_to_swa_index_mapping
-        )
-        prev_slot_indices = _swa_translate(
-            indices=prev_slot_indices, lut=full_to_swa_index_mapping
-        )
-
-    num_valid = int(slot_indices.shape[0])
-    verify_plan = VerifyPlan.allocate(verify_capacity=max(1, num_valid), device=device)
-
-    verify_plan.verify_slot_indices[:num_valid].copy_(slot_indices)
-    verify_plan.verify_expected_positions[:num_valid].copy_(positions)
-    verify_plan.verify_prev_slot_indices[:num_valid].copy_(prev_slot_indices)
-    verify_plan.verify_num_valid.fill_(num_valid)
-    verify_plan.enable.fill_(1)
-
-    return verify_plan
-
-
-def _swa_translate(
-    *,
-    indices: torch.Tensor,
-    lut: torch.Tensor,
-) -> torch.Tensor:
-    # 0 is both SWAKVPool's evicted-sentinel and the kernel's kTokenToKvSlotPadding,
-    # so evicted indices propagate as the canonical "no real slot" value and the
-    # verify kernel handles them.
-    if indices.numel() == 0:
-        return indices
-    lut_dev = lut.to(indices.device).to(torch.int64)
-    anchor_mask = indices < 0
-    safe = torch.where(anchor_mask, torch.zeros_like(indices), indices).to(torch.int64)
-    looked_up = lut_dev[safe]
-    return torch.where(anchor_mask, indices.to(torch.int64), looked_up)
+    num_rows = int(ids.shape[0])
+    if drop_unbound:
+        # A stable partition, the kept rows first, without a device sync.
+        keep = (rows != 0).to(torch.int64)
+        kept_before = torch.cumsum(keep, dim=0) - keep
+        num_kept = keep.sum()
+        order = torch.arange(num_rows, dtype=torch.int64, device=ids.device)
+        dest = torch.where(keep.bool(), kept_before, num_kept + order - kept_before)
+        plan.verify_slot_indices[:num_rows].index_copy_(0, dest, rows)
+        plan.verify_expected_positions[:num_rows].index_copy_(0, dest, positions)
+        plan.verify_prev_slot_indices[:num_rows].index_copy_(0, dest, prev_rows)
+        plan.verify_num_valid.copy_(num_kept)
+    else:
+        plan.verify_slot_indices[:num_rows].copy_(rows)
+        plan.verify_expected_positions[:num_rows].copy_(positions)
+        plan.verify_prev_slot_indices[:num_rows].copy_(prev_rows)
+        plan.verify_num_valid.fill_(num_rows)
+    plan.enable.fill_(1)

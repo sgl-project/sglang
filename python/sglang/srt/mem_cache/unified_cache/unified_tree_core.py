@@ -479,6 +479,13 @@ class _InsertWalkState(msgspec.Struct):
     backup_chain_tail: Optional[NodeId] = None
 
 
+def _path_slot(slot) -> int:
+    """A canary walk's path slot: an int, or the last element of a node value."""
+    if isinstance(slot, torch.Tensor):
+        return int(slot[-1].item())
+    return slot
+
+
 class UnifiedTreeCore(UnifiedTreeCoreInterface):
     """The radix tree mechanism: owns the tree structure, per-node values, the
     per-component LRUs, the size/leaf bookkeeping, and the component drivers,
@@ -3824,18 +3831,43 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         return total_size, total_aux_size
 
     def walk_for_kv_canary(
-        self, unlocked_only: bool, swa_resident_only: bool
+        self,
+        unlocked_only: bool,
+        swa_resident_only: bool,
+        start_row: int = 0,
+        max_rows: Optional[int] = None,
     ) -> RadixCacheWalkResult:
-        """Flatten every FULL device slot into (slot, position, prev-slot) rows for the KV-canary sweep."""
+        """The FULL device slots as (slot, position, prev-slot) rows for the
+        KV-canary sweep, in walk order: the rows from ``start_row``, at most
+        ``max_rows`` of them. A node wholly before ``start_row`` is skipped by
+        its length; only emitted slots, and the first one's predecessor, are
+        read off the device. The walk starts at the root on every call and
+        visits each node up to the chunk's end: rows and device reads are
+        bounded, host traversal is not."""
+        end_row = None if max_rows is None else start_row + max_rows
         slots: list[int] = []
         positions: list[int] = []
         prev_slots: list[int] = []
         window_slot = self.slot_id(TREE_WINDOW)
         swa_filter = swa_resident_only and window_slot is not None
 
-        def _dfs(node: UnifiedTreeNode, depth: int, parent_last_slot: int) -> None:
+        def rows(reached_end: bool) -> RadixCacheWalkResult:
+            return RadixCacheWalkResult(
+                slot_indices=torch.tensor(slots, dtype=torch.int64),
+                positions=torch.tensor(positions, dtype=torch.int64),
+                prev_slot_indices=torch.tensor(prev_slots, dtype=torch.int64),
+                reached_end=reached_end,
+            )
+
+        # Walk-order index of the next emitted row.
+        row = 0
+        # Pre-order, children in insertion order. A path's last slot is an int,
+        # or a node value whose last element is read only when a row needs it.
+        stack = [(self.root_node, 0, -1)]
+        while stack:
+            node, depth, parent_last_slot = stack.pop()
             value = node.component_data[BASE_COMPONENT_TYPE].value
-            node_slots = value.tolist() if isinstance(value, torch.Tensor) else []
+            num_slots = len(value) if isinstance(value, torch.Tensor) else 0
 
             emit = node is not self.root_node
             if unlocked_only:
@@ -3847,28 +3879,40 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 emit = emit and node.component_data[window_slot].value is not None
 
             # Skipped nodes still advance the chain/depth so descendants stay consistent.
-            chain_last_slot = parent_last_slot
-            for j, slot in enumerate(node_slots):
-                if emit:
-                    slots.append(slot)
-                    positions.append(depth + j)
-                    prev_slots.append(parent_last_slot if j == 0 else node_slots[j - 1])
-                chain_last_slot = slot
+            chain_last_slot = value if num_slots else parent_last_slot
+            if emit and num_slots:
+                if end_row is not None and row >= end_row:
+                    return rows(reached_end=False)
+                lo = max(start_row - row, 0)
+                hi = num_slots if end_row is None else min(num_slots, end_row - row)
+                if lo < hi:
+                    if lo > 0:
+                        read = value[lo - 1 : hi].tolist()
+                        prev_slot, emitted = read[0], read[1:]
+                    else:
+                        emitted = value[:hi].tolist()
+                        prev_slot = _path_slot(parent_last_slot)
+                    for j, slot in enumerate(emitted):
+                        slots.append(slot)
+                        positions.append(depth + lo + j)
+                        prev_slots.append(prev_slot)
+                        prev_slot = slot
+                    if hi == num_slots:
+                        chain_last_slot = prev_slot
+                if hi < num_slots:
+                    return rows(reached_end=False)
+                row += num_slots
 
             # Device-evicted nodes hold no slots but still span their key length.
             if node is self.root_node or node.key is None:
-                child_depth = depth + len(node_slots)
+                child_depth = depth + num_slots
             else:
                 child_depth = depth + len(node.key)
-            for child in node.children.values():
-                _dfs(child, child_depth, chain_last_slot)
-
-        _dfs(self.root_node, 0, -1)
-        return RadixCacheWalkResult(
-            slot_indices=torch.tensor(slots, dtype=torch.int64),
-            positions=torch.tensor(positions, dtype=torch.int64),
-            prev_slot_indices=torch.tensor(prev_slots, dtype=torch.int64),
-        )
+            stack.extend(
+                (child, child_depth, chain_last_slot)
+                for child in reversed(list(node.children.values()))
+            )
+        return rows(reached_end=True)
 
     def all_values_flatten(self) -> torch.Tensor:
         values = []

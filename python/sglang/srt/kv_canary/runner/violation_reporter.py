@@ -4,6 +4,7 @@ import logging
 
 from sglang.kernels.ops.kv_canary.consts import FailReason
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
+from sglang.kernels.ops.kvcache.physical_ids import AddressError
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.endpoint import is_sweep_tag
 from sglang.srt.kv_canary.state import CanaryDeviceState
@@ -12,6 +13,13 @@ logger = logging.getLogger(__name__)
 
 _WRITE_BITS = FailReason.WRITE_TOKEN_MISMATCH | FailReason.WRITE_POSITION_MISMATCH
 _TOKEN_BITS = FailReason.WRITE_TOKEN_MISMATCH | FailReason.VERIFY_TOKEN_MISMATCH
+
+
+def address_error_detail(code: int) -> str:
+    try:
+        return f" address_error={AddressError(code).name}"
+    except ValueError:
+        return ""
 
 
 def _reason_label(bit: FailReason) -> str:
@@ -103,6 +111,14 @@ def _format_violation(
     is_write = bool(bits_int & int(_WRITE_BITS))
     u64_mask = (1 << 64) - 1
 
+    # Only unbound reads use the empty hash word for an address reason.
+    # Preserve the original structured line, including the zero hash.
+    detail = ""
+    is_unbound_read = bool(bits_int & FailReason.VERIFY_ROW_UNBOUND)
+    if is_unbound_read:
+        detail = address_error_detail(stored_chain_hash)
+        stored_chain_hash = 0
+
     # Stable single-line key=value summary, parsed by the regex in
     # python/sglang/test/kv_canary/violation_log_utils.py and asserted by
     # assert_violation_logged_any in python/sglang/test/kv_canary/violation_assert_mixin.py.
@@ -131,28 +147,36 @@ def _format_violation(
     )
 
     has_token_check = bool(bits_int & int(_TOKEN_BITS))
-    if is_write:
-        running_prev_hash = int(stored_chain_hash) & u64_mask
+    # An unbound row has no stored label. The auxiliary word can hold a
+    # predecessor or a lane index and must never be printed as a prefix hash.
+    if is_unbound_read:
+        body = [f"  address: cached row unavailable{detail}"]
+        if position < 0:
+            body.append("  position unavailable (address sample limit exceeded)")
+    elif bits_int & FailReason.WRITE_ROW_UNBOUND:
+        body = ["  address: write destination or predecessor unavailable"]
+    elif is_write:
+        running_prefix_hash = int(stored_chain_hash) & u64_mask
         body = [
             (
                 f"  actual:   token_id={int(stored_token)}   position={int(position)} "
-                f"prev_hash={running_prev_hash:#018x}"
+                f"prefix_hash={running_prefix_hash:#018x}"
             ),
             (
                 f"  expected: token_id={int(expected_token)}   position={int(expected_aux)}"
             ),
         ]
     else:
-        stored_prev_hash = int(stored_chain_hash) & u64_mask
-        expected_prev_hash = int(expected_aux) & u64_mask
+        stored_prefix_hash = int(stored_chain_hash) & u64_mask
+        expected_prefix_hash = int(expected_aux) & u64_mask
         stored_body = (
             f"  stored:   token_id={int(stored_token)}   position={int(position)} "
-            f"prev_hash={stored_prev_hash:#018x}"
+            f"prefix_hash={stored_prefix_hash:#018x}"
         )
         expected_body = (
-            f"  expected: token_id={int(expected_token)} prev_hash={expected_prev_hash:#018x}"
+            f"  expected: token_id={int(expected_token)} prefix_hash={expected_prefix_hash:#018x}"
             if has_token_check
-            else f"  expected: prev_hash={expected_prev_hash:#018x}"
+            else f"  expected: prefix_hash={expected_prefix_hash:#018x}"
         )
         body = [stored_body, expected_body]
 

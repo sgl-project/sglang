@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from sglang.kernels.ops.kvcache.physical_ids import ReadBinding
 from sglang.srt.runtime_context import (
     get_buffer,
     get_disagg,
@@ -236,6 +237,17 @@ class FlashInferMLAAttnBackend(AttentionBackend):
     # Set by the trtllm/flashmla/cutedsl multi-step drafts; this class's own one
     # leaves it None, since it passes each step lengths that hold its drafts.
     speculative_step_id: Optional[int] = None
+
+    def read_binding(self, batch, *, window=False):
+        if window:
+            return None
+        meta = self.forward_metadata
+        wrapper = (
+            meta.decode_wrapper
+            if isinstance(meta, DecodeMetadata)
+            else meta.prefill_wrapper
+        )
+        return ReadBinding.packed(wrapper._kv_indices_buf, wrapper._kv_indptr_buf)
 
     def __init__(
         self,

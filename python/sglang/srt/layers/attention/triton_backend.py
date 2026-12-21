@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.metadata_hip import (
 from sglang.kernels.ops.attention.mla_kv_pack_quantize_fp8 import (
     mla_kv_pack_quantize_fp8,
 )
+from sglang.kernels.ops.kvcache.physical_ids import DraftProjection, ReadBinding
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.hybrid_arch import mambaish_config
@@ -213,6 +214,26 @@ class TritonAttnBackend(AttentionBackend):
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
+
+    draft_projection: DraftProjection | None = None
+
+    def read_binding(self, batch, *, window=False):
+        meta = self.forward_metadata
+        if window:
+            rail = meta.windows.get(self.runner_ids.window_storage)
+            if rail is None:
+                return None
+            return ReadBinding.packed(
+                rail.kv_indices,
+                rail.kv_indptr,
+                origin=rail.kv_offsets,
+                stores=rail.out_cache_loc,
+            )
+        return ReadBinding.packed(
+            meta.kv_indices,
+            meta.kv_indptr,
+            draft=self.draft_projection,
+        )
 
     def __init__(
         self,
@@ -3037,6 +3058,17 @@ class TritonMultiStepDraftBackend:
         self.draft_window_size, self.draft_sink_size = resolve_draft_decode_window(
             model_runner
         )
+        self.checked_draft = getattr(model_runner, "canary_manager", None) is not None
+        self.checked_draft_limit = (
+            model_runner.max_total_num_tokens + self.page_size
+            if self.draft_window_size and self.topk == 1 and self.checked_draft
+            else 0
+        )
+        self.draft_read_status = (
+            torch.empty((max_bs, 8), dtype=torch.int64, device=model_runner.device)
+            if self.checked_draft_limit
+            else None
+        )
         self.runner_ids = model_runner.runner_ids
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         # Each draft step's window layers read a window-clipped rail of their
@@ -3063,7 +3095,8 @@ class TritonMultiStepDraftBackend:
         call_fn: int,
         window_kv_indices_buffer: Optional[torch.Tensor] = None,
     ):
-        if kv_indices_buffer is None:
+        graph = kv_indices_buffer is None
+        if graph:
             kv_indices_buffer = self.cuda_graph_kv_indices
         if window_kv_indices_buffer is None:
             window_kv_indices_buffer = self.cuda_graph_window_kv_indices
@@ -3081,16 +3114,37 @@ class TritonMultiStepDraftBackend:
             req_pool_indices=forward_batch.req_pool_indices,
             bs=num_seqs,
         )
+        physical = None
+        if self.checked_draft_limit:
+            from sglang.srt.mem_cache.kv.alloc.prepared_read import (
+                bind_draft_projections,
+                prepare_draft_table,
+            )
+
+            physical = prepare_draft_table(
+                src,
+                kv_indices_buffer,
+                forward_batch.seq_lens[:num_seqs],
+                self.checked_draft_limit,
+                page_size=self.page_size,
+                status=self.draft_read_status,
+            )
+            bind_draft_projections(
+                self.attn_backends,
+                physical,
+                sink=self.draft_sink_size,
+                recent=self.draft_window_size,
+            )
         generate_draft_decode_kv_indices[
             (self.speculative_num_steps, num_seqs, self.topk)
         ](
             src.row_ids,
-            src.ids,
+            physical.rows.ids if physical is not None else src.ids,
             forward_batch.seq_lens,
             kv_indices_buffer,
             self.kv_indptr,
             forward_batch.positions,
-            src.row_stride,
+            physical.rows.ids.stride(0) if physical is not None else src.row_stride,
             kv_indices_buffer.shape[1],
             self.kv_indptr.shape[1],
             next_power_of_2(num_seqs),
@@ -3100,6 +3154,8 @@ class TritonMultiStepDraftBackend:
             self.draft_window_size,
             self.draft_sink_size,
             ENTRY_PAGE_SIZE=src.entry_page_size,
+            PROJECT=physical is not None,
+            producer_lanes=physical.lanes if physical is not None else None,
             v2p=src.v2p,
             TRANSLATE=src.v2p is not None,
         )
@@ -3120,9 +3176,15 @@ class TritonMultiStepDraftBackend:
 
         for i in range(self.speculative_num_steps - 1):
             forward_batch.spec_info.kv_indptr = self.kv_indptr[i, : bs + 1]
-            forward_batch.spec_info.kv_indices = kv_indices_buffer[i][
-                : draft_kv_indices_used_len(seq_lens_sum, self.topk, bs, i + 1)
-            ]
+            # During capture seq_lens_sum only describes the warmup rows.
+            # Replay can fill the entire backing slice at the same address.
+            # The live length always comes from this step's indptr.
+            step_ids = kv_indices_buffer[i]
+            if not (graph and self.checked_draft):
+                step_ids = step_ids[
+                    : draft_kv_indices_used_len(seq_lens_sum, self.topk, bs, i + 1)
+                ]
+            forward_batch.spec_info.kv_indices = step_ids
             if self.window_rail:
                 forward_batch.spec_info.window_kv_indptr = self.window_kv_indptr[
                     i, : bs + 1
@@ -3163,12 +3225,13 @@ class TritonMultiStepDraftBackend:
             )
 
         def call_fn(i, forward_batch):
-            forward_batch.spec_info.kv_indptr = (
-                forward_batch.spec_info.kv_indptr.clone()
-            )
-            forward_batch.spec_info.kv_indices = (
-                forward_batch.spec_info.kv_indices.clone()
-            )
+            if not self.checked_draft_limit:
+                forward_batch.spec_info.kv_indptr = (
+                    forward_batch.spec_info.kv_indptr.clone()
+                )
+                forward_batch.spec_info.kv_indices = (
+                    forward_batch.spec_info.kv_indices.clone()
+                )
             if self.window_rail:
                 forward_batch.spec_info.window_kv_indptr = (
                     forward_batch.spec_info.window_kv_indptr.clone()

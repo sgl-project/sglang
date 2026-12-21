@@ -364,6 +364,16 @@ pub struct KvCanaryWalkResult {
     pub positions: Vec<i64>,
     /// The preceding device slot on the path (-1 at a chain start).
     pub prev_slot_indices: Vec<i64>,
+    /// Whether no row follows the last one emitted.
+    pub reached_end: bool,
+}
+
+/// The last device slot on a canary walk's path: known, or the last of a node's
+/// device value, which the walk reads only when a row needs it.
+#[derive(Clone, Copy)]
+enum PathSlot {
+    Known(i64),
+    LastOf(NodeIdx_),
 }
 
 /// A HiCache pool transfer descriptor.
@@ -6709,28 +6719,36 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         components::all_values_flatten(self, FULL)
     }
 
-    /// Flatten every FULL device slot into (slot, position, prev-slot) rows for the KV-canary sweep.
+    /// The FULL device slots as (slot, position, prev-slot) rows for the KV-canary sweep,
+    /// in walk order: the rows from `start_row`, at most `max_rows` of them (all without a
+    /// limit). A node wholly before `start_row` is skipped by its length; only the slots
+    /// emitted, and the first one's predecessor, are copied off the device. The walk starts
+    /// at the root on every call and visits each node up to the chunk's end: rows and device
+    /// copies are bounded, host traversal is not.
     pub fn walk_for_kv_canary(
         &self,
         unlocked_only: bool,
         swa_resident_only: bool,
+        start_row: usize,
+        max_rows: Option<usize>,
     ) -> KvCanaryWalkResult {
         let window_slot = self.slot_of_family(Family::Window);
         let swa_filter = swa_resident_only && window_slot.is_some();
-        let mut slot_indices: Vec<i64> = Vec::new();
-        let mut positions: Vec<i64> = Vec::new();
-        let mut prev_slot_indices: Vec<i64> = Vec::new();
+        let end_row = max_rows.map(|rows| start_row + rows);
+        let mut result = KvCanaryWalkResult {
+            slot_indices: Vec::new(),
+            positions: Vec::new(),
+            prev_slot_indices: Vec::new(),
+            reached_end: true,
+        };
+        // Walk-order index of the next emitted row.
+        let mut row = 0usize;
         // (node, is_root, atom depth from root, last device slot on the path above)
-        let mut stack: Vec<(NodeIdx_, bool, i64, i64)> = vec![(self.arena.root(), true, 0, -1)];
+        let mut stack: Vec<(NodeIdx_, bool, i64, PathSlot)> =
+            vec![(self.arena.root(), true, 0, PathSlot::Known(-1))];
         while let Some((node_id, is_root, depth, parent_last_slot)) = stack.pop() {
             let node = self.arena.node(node_id);
-            let node_slots: Vec<i64> = node
-                .try_device_value(FULL)
-                .map(|value| {
-                    Vec::<i64>::try_from(&value.to(tch::Device::Cpu))
-                        .expect("device values are 1-D int64 tensors")
-                })
-                .unwrap_or_default();
+            let num_slots = node.device_value_len(FULL);
 
             let mut emit = !is_root;
             if unlocked_only {
@@ -6748,18 +6766,50 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             }
 
             // Skipped nodes still advance the chain/depth so descendants stay consistent.
-            let mut chain_last_slot = parent_last_slot;
-            for (j, &slot) in node_slots.iter().enumerate() {
-                if emit {
-                    slot_indices.push(slot);
-                    positions.push(depth + j as i64);
-                    prev_slot_indices.push(if j == 0 {
-                        parent_last_slot
-                    } else {
-                        node_slots[j - 1]
-                    });
+            let mut chain_last_slot = if num_slots > 0 {
+                PathSlot::LastOf(node_id)
+            } else {
+                parent_last_slot
+            };
+            if emit && num_slots > 0 {
+                if end_row.is_some_and(|end| row >= end) {
+                    result.reached_end = false;
+                    return result;
                 }
-                chain_last_slot = slot;
+                let lo = start_row.saturating_sub(row);
+                let hi = end_row.map_or(num_slots, |end| num_slots.min(end - row));
+                if lo < hi {
+                    // From the slot before the first emitted one, when this node holds it.
+                    let first = lo.saturating_sub(1);
+                    let value = node
+                        .try_device_value(FULL)
+                        .expect("a node with device slots holds its device value");
+                    let read = Vec::<i64>::try_from(
+                        &value
+                            .narrow(0, first as i64, (hi - first) as i64)
+                            .to(tch::Device::Cpu),
+                    )
+                    .expect("device values are 1-D int64 tensors");
+                    let (mut prev_slot, emitted) = if lo > 0 {
+                        (read[0], &read[1..])
+                    } else {
+                        (self.path_slot(parent_last_slot), &read[..])
+                    };
+                    for (j, &slot) in emitted.iter().enumerate() {
+                        result.slot_indices.push(slot);
+                        result.positions.push(depth + (lo + j) as i64);
+                        result.prev_slot_indices.push(prev_slot);
+                        prev_slot = slot;
+                    }
+                    if hi == num_slots {
+                        chain_last_slot = PathSlot::Known(prev_slot);
+                    }
+                }
+                if hi < num_slots {
+                    result.reached_end = false;
+                    return result;
+                }
+                row += num_slots;
             }
 
             // Device-evicted nodes hold no slots but still span their key length.
@@ -6768,10 +6818,23 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 stack.push((child_id, false, child_depth, chain_last_slot));
             }
         }
-        KvCanaryWalkResult {
-            slot_indices,
-            positions,
-            prev_slot_indices,
+        result
+    }
+
+    /// A path slot, read off the device only when a row needs it.
+    fn path_slot(&self, slot: PathSlot) -> i64 {
+        match slot {
+            PathSlot::Known(slot) => slot,
+            PathSlot::LastOf(node_id) => {
+                let value = self
+                    .arena
+                    .node(node_id)
+                    .try_device_value(FULL)
+                    .expect("a node with device slots holds its device value");
+                let last = value.size()[0] - 1;
+                Vec::<i64>::try_from(&value.narrow(0, last, 1).to(tch::Device::Cpu))
+                    .expect("device values are 1-D int64 tensors")[0]
+            }
         }
     }
 

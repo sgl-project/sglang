@@ -30,6 +30,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
     build_trtllm_mha_page_table,
 )
 from sglang.kernels.ops.attention.utils import canonicalize_stride
+from sglang.kernels.ops.kvcache.physical_ids import ReadBinding
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     SharedReadEnds,
@@ -254,6 +255,14 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     _ring_page_cols: Optional[torch.Tensor] = None
     _encoder_only_reads_swa: bool = False
     _prims_ts: Optional[PrimsTSVerifyAttention] = None
+
+    def read_binding(self, batch, *, window=False):
+        meta = self.forward_metadata
+        if window:
+            return ReadBinding.table(
+                meta.swa_page_table, self.page_size, meta.swa_out_cache_loc
+            )
+        return ReadBinding.table(meta.page_table, self.page_size)
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Prefill metadata init snapshots all scheduler-shared inputs pre-replay.

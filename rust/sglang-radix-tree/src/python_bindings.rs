@@ -1063,12 +1063,13 @@ impl From<BufferBackupState> for BufferBackupStateBinding {
 }
 
 /// Python-visible KV-canary walk rows: parallel int64 tensors of slots,
-/// positions, and preceding slots.
+/// positions, and preceding slots, and whether no row follows them.
 #[pyclass(get_all)]
 pub struct KvCanaryWalkResultBinding {
     pub slot_indices: Py<PyAny>,
     pub positions: Py<PyAny>,
     pub prev_slot_indices: Py<PyAny>,
+    pub reached_end: bool,
 }
 
 /// Host-eviction drive result: this step's per-component evicted counts
@@ -1724,21 +1725,29 @@ macro_rules! __tree_core_methods {
                 tensor_to_py(py, value)
             }
 
-            /// Flatten every FULL device slot into (slot, position, prev-slot) rows for the KV-canary sweep.
+            /// The FULL device slots as (slot, position, prev-slot) rows for the KV-canary
+            /// sweep: the rows from start_row in walk order, at most max_rows of them.
             fn walk_for_kv_canary(
                 &self,
                 py: Python<'_>,
                 unlocked_only: bool,
                 swa_resident_only: bool,
+                start_row: usize,
+                max_rows: Option<usize>,
             ) -> PyResult<KvCanaryWalkResultBinding> {
                 let result = py.detach(|| {
-                    self.core()
-                        .walk_for_kv_canary(unlocked_only, swa_resident_only)
+                    self.core().walk_for_kv_canary(
+                        unlocked_only,
+                        swa_resident_only,
+                        start_row,
+                        max_rows,
+                    )
                 });
                 Ok(KvCanaryWalkResultBinding {
                     slot_indices: tensor_to_py(py, Tensor::from_slice(&result.slot_indices))?,
                     positions: tensor_to_py(py, Tensor::from_slice(&result.positions))?,
                     prev_slot_indices: tensor_to_py(py, Tensor::from_slice(&result.prev_slot_indices))?,
+                    reached_end: result.reached_end,
                 })
             }
 
@@ -3225,16 +3234,25 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| self.inner.all_mamba_values_flatten(py))
             }
 
-            /// Flatten every FULL device slot into (slot, position, prev-slot) rows for the KV-canary sweep.
+            /// The FULL device slots as (slot, position, prev-slot) rows for the KV-canary
+            /// sweep: the rows from start_row in walk order, at most max_rows of them.
+            #[pyo3(signature = (unlocked_only, swa_resident_only, start_row = 0, max_rows = None))]
             fn walk_for_kv_canary(
                 &self,
                 py: Python<'_>,
                 unlocked_only: bool,
                 swa_resident_only: bool,
+                start_row: usize,
+                max_rows: Option<usize>,
             ) -> PyResult<KvCanaryWalkResultBinding> {
                 catch_native_panic(|| {
-                    self.inner
-                        .walk_for_kv_canary(py, unlocked_only, swa_resident_only)
+                    self.inner.walk_for_kv_canary(
+                        py,
+                        unlocked_only,
+                        swa_resident_only,
+                        start_row,
+                        max_rows,
+                    )
                 })
             }
 

@@ -941,13 +941,20 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         return self._binding.all_values_flatten()
 
     def walk_for_kv_canary(
-        self, unlocked_only: bool, swa_resident_only: bool
+        self,
+        unlocked_only: bool,
+        swa_resident_only: bool,
+        start_row: int = 0,
+        max_rows: Optional[int] = None,
     ) -> RadixCacheWalkResult:
-        result = self._binding.walk_for_kv_canary(unlocked_only, swa_resident_only)
+        result = self._binding.walk_for_kv_canary(
+            unlocked_only, swa_resident_only, start_row, max_rows
+        )
         return RadixCacheWalkResult(
             slot_indices=result.slot_indices,
             positions=result.positions,
             prev_slot_indices=result.prev_slot_indices,
+            reached_end=result.reached_end,
         )
 
     def _record_all_cleared_event(self) -> None:
