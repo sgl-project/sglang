@@ -584,37 +584,41 @@ def _chunk_state_varlen_kernel(
     if (start_idx < pid_c * chunk_size) or (HAS_INITSTATES):  # first chunk
         dA_cs_boundary = 0.0  # default
 
-        if not HAS_INITSTATES:
-            past_states_ptrs = chunk_states_ptr + (
-                offs_m[:, None] * stride_chunk_states_hdim
-                + offs_n[None, :] * stride_chunk_states_dstate
+        # Selecting the base pointer inside a dynamic branch creates a pointer
+        # phi node that triton-ascend cannot lower. Use a scalar flag and merge
+        # the two loads with complementary masks instead.
+        use_init_states = 0
+        if HAS_INITSTATES and (start_idx >= pid_c * chunk_size):
+            use_init_states = 1
+            if start_idx > pid_c * chunk_size:
+                dA_cs_boundary = tl.load(
+                    dA_cumsum_ptr
+                    + (start_idx - pid_c * chunk_size - 1) * stride_dA_cs_csize
+                ).to(tl.float32)
+
+        past_states_ptrs = chunk_states_ptr + (
+            offs_m[:, None] * stride_chunk_states_hdim
+            + offs_n[None, :] * stride_chunk_states_dstate
+        )
+        ps_mask = (offs_m[:, None] < hdim) & (offs_n[None, :] < dstate)
+        if HAS_INITSTATES:
+            init_states_ptrs = initstates_ptr + (
+                pid_b * stride_init_states_batch
+                + offs_m[:, None] * stride_init_states_hdim
+                + offs_n[None, :] * stride_init_states_dstate
             )
-        else:
-            # - this seems repetitive, buts its to help the compiler
-            if start_idx < pid_c * chunk_size:
-                past_states_ptrs = chunk_states_ptr + (
-                    offs_m[:, None] * stride_chunk_states_hdim
-                    + offs_n[None, :] * stride_chunk_states_dstate
+            if use_init_states:
+                past_states = tl.load(init_states_ptrs, mask=ps_mask, other=0.0).to(
+                    tl.float32
                 )
             else:
-                past_states_ptrs = initstates_ptr + (
-                    pid_b * stride_init_states_batch
-                    + offs_m[:, None] * stride_init_states_hdim
-                    + offs_n[None, :] * stride_init_states_dstate
+                past_states = tl.load(past_states_ptrs, mask=ps_mask, other=0.0).to(
+                    tl.float32
                 )
-
-                # need to adjust the boundary
-                if start_idx > pid_c * chunk_size:
-                    dA_cs_boundary = tl.load(
-                        dA_cumsum_ptr
-                        + (start_idx - pid_c * chunk_size - 1) * stride_dA_cs_csize
-                    ).to(tl.float32)
-
-        past_states = tl.load(
-            past_states_ptrs,
-            mask=(offs_m[:, None] < hdim) & (offs_n[None, :] < dstate),
-            other=0.0,
-        ).to(tl.float32)
+        else:
+            past_states = tl.load(past_states_ptrs, mask=ps_mask, other=0.0).to(
+                tl.float32
+            )
 
         scale = tl.exp(dA_cs_last - dA_cs_boundary)
         acc += past_states * scale
@@ -763,6 +767,14 @@ def chunk_state_varlen(
     _, ngroups, dstate = B.shape
     batch = cu_seqlens.shape[0] - 1
     cu_seqlens = cu_seqlens.contiguous()
+    # Ascend MTE faults on unaligned row strides (e.g. transposed conv1d output).
+    if x.device.type == "npu":
+        if not x.is_contiguous():
+            x = x.contiguous()
+        if not B.is_contiguous():
+            B = B.contiguous()
+        if initial_states is not None and not initial_states.is_contiguous():
+            initial_states = initial_states.contiguous()
     assert nheads % ngroups == 0
     assert B.shape == (total_seqlen, ngroups, dstate)
     assert dt.shape == (nheads, nchunks, chunk_size)

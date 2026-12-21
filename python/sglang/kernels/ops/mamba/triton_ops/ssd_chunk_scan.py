@@ -287,6 +287,14 @@ def _chunk_scan_fwd_kernel(
     )
     prev_states_hdim = stride_states_hdim
     prev_states_dstate = stride_states_dstate
+    # With HAS_INITSTATES the previous state is read either from states_ptr
+    # (chunk-start states) or from initstates_ptr (per-sequence initial
+    # states). triton-ascend cannot lower a pointer phi between two different
+    # tensors ("Currently ptr type from different source not supported"), so
+    # instead of rebinding prev_states_ptr inside a dynamic branch we keep a
+    # scalar flag and merge two complementary masked loads below.
+    use_init_states = 0
+    seq_idx_m = 0
 
     chunk_size_limit = min(chunk_size, seqlen - c_idx * chunk_size)
     if HAS_SEQ_IDX:
@@ -304,30 +312,21 @@ def _chunk_scan_fwd_kernel(
             # what is the current seq_idx
 
             # get current seq idx
-            if (pid_m * BLOCK_SIZE_M + c_off) < chunk_size_limit:
-                seq_idx_m = tl.load(
-                    seq_idx_ptr
-                    + (pid_m * BLOCK_SIZE_M + c_off) * stride_seq_idx_seqlen,
-                )
-
-                # - recall that in ssd_state_passing, for the case c_off == 0
-                # i.e., the very first sequence, we made states_ptr hold its initial state
-                # so this edge case is taken care of
-                if (
-                    (c_off == 0)
-                    and (
-                        seq_idx_prev != seq_idx_m
-                    )  # if a seq is changed exactly on boundary
-                    or (c_off > 0)  # implies a new example (pseudo chunk)
-                ):
-                    # - replace prev_states_ptr with init_states
-                    prev_states_ptr = (
-                        initstates_ptr
-                        + seq_idx_m * stride_init_states_batch
-                        + pid_h * stride_init_states_head
-                    )
-                    prev_states_hdim = stride_init_states_hdim  # override strides
-                    prev_states_dstate = stride_init_states_dstate
+            # - masked load keeps the upstream semantics of
+            #   `if (pid_m * BLOCK_SIZE_M + c_off) < chunk_size_limit:` without
+            #   a dynamic branch
+            in_limit = (pid_m * BLOCK_SIZE_M + c_off) < chunk_size_limit
+            seq_idx_m = tl.load(
+                seq_idx_ptr + (pid_m * BLOCK_SIZE_M + c_off) * stride_seq_idx_seqlen,
+                mask=in_limit,
+                other=seq_idx_prev,
+            )
+            # - recall that in ssd_state_passing, for the case c_off == 0
+            # i.e., the very first sequence, we made states_ptr hold its initial state
+            # so this edge case is taken care of
+            # - c_off > 0 implies a new example (pseudo chunk); a seq change
+            #   exactly on a boundary is detected via seq_idx_prev
+            use_init_states = ((c_off == 0) & (seq_idx_prev != seq_idx_m)) | (c_off > 0)
 
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     dA_cs_m = tl.load(
@@ -336,10 +335,7 @@ def _chunk_scan_fwd_kernel(
 
     # - handle chunk state limit
     if HAS_INITSTATES:
-        # have to split this if otherwise compilation will have problems
-        dA_cs_m_boundary = 0.0
-
-        # get the c_idx for the next (logica) chunk
+        # get the c_idx for the next (logical) chunk
         c_idx_n = tl.load(
             chunk_indices_ptr + (pid_c + 1),
             mask=pid_c > -1 and (pid_c + 1) < chunk_meta_num,
@@ -355,28 +351,35 @@ def _chunk_scan_fwd_kernel(
         # An equivalent check for B is c_idx == c_idx_n, where there is repetition in
         # (logical) chunk indices.
 
-        if (c_idx == c_idx_n) or c_off > 0:
-            # get the next offset
-            c_off_n = tl.load(
-                chunk_offsets_ptr + (pid_c + 1),
-                mask=pid_c > -1 and (pid_c + 1) < chunk_meta_num,
-                other=chunk_size,
-            )
+        # get the next offset
+        c_off_n = tl.load(
+            chunk_offsets_ptr + (pid_c + 1),
+            mask=pid_c > -1 and (pid_c + 1) < chunk_meta_num,
+            other=chunk_size,
+        )
 
-            # in this case, adjust down the chunk_size_limit
-            if c_idx == c_idx_n:
-                chunk_size_limit = min(c_off_n, chunk_size_limit)
+        # in this case, adjust down the chunk_size_limit. c_off_n is only
+        # consulted when c_idx == c_idx_n, where tl.where is equivalent to the
+        # upstream `if c_idx == c_idx_n: chunk_size_limit = min(...)` branch.
+        chunk_size_limit = tl.where(
+            c_idx == c_idx_n,
+            tl.minimum(c_off_n, chunk_size_limit),
+            chunk_size_limit,
+        )
 
-            # get the cs at the offset boundary
-            # - c_off == 0 is a passthrough
-            # - We need dA_cs at the boundary, defined by c_off - no need
-            #   to increase pointer by pid_m (it is a constant offset,
-            #   i.e. the same for all blocks)
-            dA_cs_m_boundary = tl.load(
-                dA_cumsum_ptr + (c_off - 1) * stride_dA_cs_csize,
-                mask=(((c_off - 1) > -1) and ((c_off) < chunk_size)),
-                other=0.0,
-            ).to(tl.float32)
+        # get the cs at the offset boundary
+        # - c_off == 0 is a passthrough (the mask is false, so 0.0 is used)
+        # - We need dA_cs at the boundary, defined by c_off - no need
+        #   to increase pointer by pid_m (it is a constant offset,
+        #   i.e. the same for all blocks)
+        # - The load is always issued with a mask; upstream wraps it in
+        #   `if (c_idx == c_idx_n) or c_off > 0:` and otherwise uses 0.0,
+        #   which is what the mask/other give here.
+        dA_cs_m_boundary = tl.load(
+            dA_cumsum_ptr + (c_off - 1) * stride_dA_cs_csize,
+            mask=((c_off - 1) > -1) and (c_off < chunk_size),
+            other=0.0,
+        ).to(tl.float32)
 
     if HAS_SEQ_IDX:
         # - handle seq idx when HAS_INITSTATES==False
@@ -405,6 +408,19 @@ def _chunk_scan_fwd_kernel(
             offs_n[None, :] * prev_states_hdim
             + offs_k_dstate[:, None] * prev_states_dstate
         )
+        if HAS_INITSTATES:
+            # Second source for the previous state. Instead of selecting the
+            # base pointer (unsupported pointer phi on NPU), load from both
+            # candidates with complementary masks and add the results.
+            init_states_ptrs = (
+                initstates_ptr
+                + seq_idx_m * stride_init_states_batch
+                + pid_h * stride_init_states_head
+                + (
+                    offs_n[None, :] * stride_init_states_hdim
+                    + offs_k_dstate[:, None] * stride_init_states_dstate
+                )
+            )
         if HAS_SEQ_IDX:
             if not HAS_INITSTATES:
                 # - this is for continuous batching where there is no init states
@@ -423,11 +439,20 @@ def _chunk_scan_fwd_kernel(
                 other=0.0,
             )
 
-            prev_states = tl.load(
-                prev_states_ptrs,
-                mask=(offs_k_dstate[:, None] < dstate) & (offs_n[None, :] < hdim),
-                other=0.0,
-            )
+            ps_mask = (offs_k_dstate[:, None] < dstate) & (offs_n[None, :] < hdim)
+            if HAS_INITSTATES:
+                # Complementary masked loads instead of a dynamic if/else that
+                # yields a value loaded from one of two different tensors: the
+                # pointer phi that this needs is unsupported by triton-ascend.
+                prev_states = tl.load(
+                    init_states_ptrs, mask=ps_mask & use_init_states, other=0.0
+                ) + tl.load(
+                    prev_states_ptrs,
+                    mask=ps_mask & (use_init_states == 0),
+                    other=0.0,
+                )
+            else:
+                prev_states = tl.load(prev_states_ptrs, mask=ps_mask, other=0.0)
             prev_states = prev_states.to(C_ptr.dtype.element_ty)
             acc = tl.dot(C, prev_states) * scale_m[:, None]
         else:
@@ -439,12 +464,20 @@ def _chunk_scan_fwd_kernel(
                     other=0.0,
                 )
                 # C = (C * scale_m[:, None]).to(C_ptr.dtype.element_ty)
-                prev_states = tl.load(
-                    prev_states_ptrs,
-                    mask=(offs_k_dstate[:, None] < dstate - k)
-                    & (offs_n[None, :] < hdim),
-                    other=0.0,
+                ps_mask = (offs_k_dstate[:, None] < dstate - k) & (
+                    offs_n[None, :] < hdim
                 )
+                if HAS_INITSTATES:
+                    prev_states = tl.load(
+                        init_states_ptrs, mask=ps_mask & use_init_states, other=0.0
+                    ) + tl.load(
+                        prev_states_ptrs,
+                        mask=ps_mask & (use_init_states == 0),
+                        other=0.0,
+                    )
+                    init_states_ptrs += BLOCK_SIZE_K
+                else:
+                    prev_states = tl.load(prev_states_ptrs, mask=ps_mask, other=0.0)
                 prev_states = prev_states.to(C_ptr.dtype.element_ty)
                 acc += tl.dot(C, prev_states)
                 C_ptrs += BLOCK_SIZE_K
