@@ -24,7 +24,13 @@ class ScheduleVerifyLensTopk:
     def execute(cls, *args, **kwargs) -> torch.Tensor:
         # Accelerator inputs take triton(), which sends NPU to its sgl_kernel_npu
         # kernel; CPU inputs take the bit-exact torch reference.
-        if inputs_on_cuda(*args, **kwargs):
+        if inputs_on_cuda(*args, **kwargs) or (
+            _is_npu
+            and any(
+                isinstance(v, torch.Tensor) and v.device.type == "npu"
+                for v in (*args, *kwargs.values())
+            )
+        ):
             return cls.triton(*args, **kwargs)
         return cls.torch(*args, **kwargs)
 

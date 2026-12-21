@@ -86,7 +86,8 @@ def _make_decode_runner(raw_bs=2, bs=2):
         ),
     )
     runner.capture_forward_mode = SimpleNamespace(
-        is_target_verify=mock.Mock(return_value=False)
+        is_target_verify=mock.Mock(return_value=False),
+        is_draft_extend_v2=mock.Mock(return_value=False),
     )
     return runner
 

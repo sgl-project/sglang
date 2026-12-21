@@ -1469,6 +1469,11 @@ class Envs:
     # Fuse grouped Kimi-K3 SiTU with valid-row MXFP8 quantization before GMM2.
     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
     SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
+    # Adaptive per-batch-size DFlash-2 draft width on Ascend NPU compact verify.
+    SGLANG_NPU_DFLASH_ADAPTIVE_DRAFT_WIDTH = EnvBool(True)
+    # Opt-in max batch size using full-block static verify graphs under NPU DFlash
+    # compact mode (0 = disabled by default so SPS cost tables are never bypassed).
+    SGLANG_NPU_DFLASH_STATIC_VERIFY_MAX_BS = EnvInt(0)
     SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
     # Resident KV tokens per request (0 defaults to max query width * model TopK).

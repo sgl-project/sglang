@@ -292,6 +292,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     # The target-verify logits formats, (None,) unless the target shards its verify
     logits_graph_variants: tuple = (None,)
     _verify_logits_processor: Optional[LogitsProcessor] = None
+    # Class defaults for subclasses that inherit _capture_one_stream without calling __init__.
+    _static_verify_bs: tuple[int, ...] = ()
+    _adaptive_draft_width: bool = False
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
     _metadata_glue: Optional[MetadataGlueGraph] = None
     _draft_metadata_glue = False
@@ -462,6 +465,38 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             ragged_verify_compact_graphs_enabled(self.model_runner.spec_algorithm)
             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
             and not self.model_runner.is_draft_worker
+        )
+        from sglang.srt.speculative.ragged_verify import (
+            npu_adaptive_draft_block_size,
+            npu_adaptive_draft_width_enabled,
+            npu_static_verify_max_bs,
+        )
+
+        self._npu_adaptive_draft_block_size_fn = npu_adaptive_draft_block_size
+        draft_model = self.model_runner.model
+        self._adaptive_draft_width = (
+            self.model_runner.is_draft_worker
+            and self.model_runner.spec_algorithm.is_dflash()
+            and npu_adaptive_draft_width_enabled(self.captured_req_width)
+            and not envs.SGLANG_DFLASH_EAGER_DRAFT_SAMPLER.get()
+            and getattr(draft_model, "candidate_selector", None) is not None
+            and getattr(draft_model, "corrector", None) is None
+            and getattr(draft_model, "lilicorr", None) is None
+        )
+        _static_max = npu_static_verify_max_bs()
+        self._static_verify_bs: tuple[int, ...] = (
+            tuple(sorted(b for b in self.capture_bs if b <= _static_max))
+            if (
+                self.ragged_verify_mode
+                and self.model_runner.spec_algorithm.is_dflash()
+                and getattr(
+                    self.attn_backend, "dflash_compact_ragged_verify", False
+                )
+                and _static_max > 0
+                and not self.disable_padding
+                and not self.require_mlp_sync
+            )
+            else ()
         )
         self.capture_num_tokens: Optional[list[int]] = (
             self._build_ragged_verify_token_buckets()
@@ -809,6 +844,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # so padding differs per rank and only the sampling decides there.
         return not is_ragged and not self.require_mlp_tp_gather and bs != raw_bs
 
+    def _req_width_for_bs(self, bs: int) -> int:
+        if getattr(self, "_adaptive_draft_width", False):
+            return self._npu_adaptive_draft_block_size_fn(bs, self.captured_req_width)
+        return self.captured_req_width
+
     def _capture_graph_size(self, *, bs: int, num_tokens: int) -> int:
         return num_tokens if self.ragged_verify_mode else bs
 
@@ -907,6 +947,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         return layout
 
     def _stage_ragged_verify_layout(self, ragged_layout, graph_size_key: int) -> None:
+        # Ascend compact ragged verify feeds actual_seq_qlen / actual_seq_kvlen
+        # via NPUGraph.update and never reads capture-time layout tensors.
+        if getattr(self.attn_backend, "dflash_compact_ragged_verify", False):
+            return
         # Without this refresh every replay reuses the capture-time synthetic
         # verify_lens / qo_indptr and mis-slices the packed q rows.
         cap_layout = self._captured_ragged_layouts.get(graph_size_key)
@@ -973,17 +1017,35 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         if ragged_layout is not None:
             return self._can_run_ragged_verify_graph(forward_batch, ragged_layout)
-        if self.ragged_verify_mode and forward_batch.forward_mode.is_target_verify():
-            return False
+        static_in_ragged = (
+            self.ragged_verify_mode
+            and forward_batch.forward_mode.is_target_verify()
+        )
+        if static_in_ragged:
+            if (
+                not self._static_verify_bs
+                or forward_batch.batch_size > self._static_verify_bs[-1]
+            ):
+                return False
 
         # Uniform-width replay invariant: the batch's actual per-request width
         # must match this runner's capture width; anything else falls back to
         # eager. (Unset widths pass: not every path fills the field yet.)
         spec_info = forward_batch.spec_info
+        expected_req_width = (
+            self._req_width_for_bs(
+                self._pad_to_bucket(forward_batch.batch_size, self.capture_bs)
+            )
+            if (
+                getattr(self, "_adaptive_draft_width", False)
+                and forward_batch.batch_size <= self.max_bs
+            )
+            else self.captured_req_width
+        )
         if (
             spec_info is not None
             and spec_info.num_tokens_per_req > 0
-            and spec_info.num_tokens_per_req != self.captured_req_width
+            and spec_info.num_tokens_per_req != expected_req_width
         ):
             return False
 
@@ -1465,7 +1527,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 self.backend.prepare_capture_forward(
                                     self.model_runner.model,
                                     enable_compile=bs in self.compile_bs,
-                                    num_tokens=bs * self.captured_req_width,
+                                    num_tokens=bs * self._req_width_for_bs(bs),
                                     tp_group=get_parallel().tp_group,
                                 ) as forward,
                             ):
@@ -1475,6 +1537,32 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                     variant_label,
                                     attention_variant,
                                 )
+        if self._static_verify_bs:
+            saved_ragged = self.ragged_verify_mode
+            self.ragged_verify_mode = False
+            try:
+                for bs in reversed(self._static_verify_bs):
+                    for variant_label in lora_variants:
+                        with capture_lora_variant(variant_label):
+                            _set_capture_attention_variant("static_verify")
+                            for logits_variant in self.logits_graph_variants:
+                                with (
+                                    capture_logits_variant(logits_variant),
+                                    self.backend.prepare_capture_forward(
+                                        self.model_runner.model,
+                                        enable_compile=bs in self.compile_bs,
+                                        num_tokens=bs * self.captured_req_width,
+                                        tp_group=get_parallel().tp_group,
+                                    ) as forward,
+                                ):
+                                    self.capture_one_shape(
+                                        bs,
+                                        forward,
+                                        variant_label,
+                                        "static_verify",
+                                    )
+            finally:
+                self.ragged_verify_mode = saved_ragged
         _set_capture_attention_variant(None)
 
     def capture_one_shape(
@@ -1484,8 +1572,49 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         variant_label: Optional[str] = None,
         attention_variant: Optional[str] = None,
     ):
-        num_tokens = size * self.captured_req_width
+        req_width = self._req_width_for_bs(size)
+        num_tokens = size * req_width
         bs = self._ragged_capture_slots(num_tokens) if self.ragged_verify_mode else size
+
+        saved_req_width = self.captured_req_width
+        saved_attn_draft = getattr(self.attn_backend, "speculative_num_draft_tokens", None)
+        adaptive_override = (
+            getattr(self, "_adaptive_draft_width", False)
+            and req_width != saved_req_width
+        )
+        if adaptive_override:
+            self.captured_req_width = req_width
+            if hasattr(self.model_runner.model, "set_block_size"):
+                self.model_runner.model.set_block_size(req_width)
+            if saved_attn_draft is not None:
+                self.attn_backend.speculative_num_draft_tokens = req_width
+        try:
+            self._capture_one_shape_impl(
+                size=size,
+                bs=bs,
+                num_tokens=num_tokens,
+                forward=forward,
+                variant_label=variant_label,
+                attention_variant=attention_variant,
+            )
+        finally:
+            if adaptive_override:
+                self.captured_req_width = saved_req_width
+                if hasattr(self.model_runner.model, "set_block_size"):
+                    self.model_runner.model.set_block_size(saved_req_width)
+                if saved_attn_draft is not None:
+                    self.attn_backend.speculative_num_draft_tokens = saved_attn_draft
+
+    def _capture_one_shape_impl(
+        self,
+        *,
+        size: int,
+        bs: int,
+        num_tokens: int,
+        forward: Callable,
+        variant_label: Optional[str] = None,
+        attention_variant: Optional[str] = None,
+    ):
 
         # Sanity-check: --debug-cuda-graph requires breakable backend.
         if get_exec().graph.debug_cuda_graph:
@@ -1740,11 +1869,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.buffers.input_ids[self.raw_num_token : padded_tokens].zero_()
             # Pre-planned (plan-stream load_batch already ran).
             # In speculative decoding, these two fields are still needed.
+            static_in_ragged = (
+                not is_ragged
+                and self.ragged_verify_mode
+                and bool(self._static_verify_bs)
+            )
+            req_width = self._req_width_for_bs(self.bs)
             graph_size_key = (
                 self._ragged_graph_size
                 if is_ragged
-                else self._capture_graph_size(
-                    bs=self.bs, num_tokens=self.bs * self.captured_req_width
+                else (
+                    self.bs
+                    if static_in_ragged
+                    else self._capture_graph_size(
+                        bs=self.bs, num_tokens=self.bs * req_width
+                    )
                 )
             )
             if is_ragged:
@@ -1784,7 +1923,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     forward_batch.input_embeds
                 )
             variant_label = self._resolve_lora_variant(forward_batch)
-            attention_variant = self._resolve_attention_variant(forward_batch, self.bs)
+            attention_variant = (
+                "static_verify"
+                if static_in_ragged
+                else self._resolve_attention_variant(forward_batch, self.bs)
+            )
             self._replay_graph_key = self._with_logits_variant(
                 self._make_graph_key(graph_size_key, variant_label, attention_variant),
                 self._resolve_logits_variant(
@@ -1801,6 +1944,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         raw_bs = forward_batch.batch_size
 
+        static_in_ragged = False
         if is_ragged:
             # The layout tier is always on this runner's capture grid, so no
             # re-round or assert here: the planner rounds on
@@ -1816,19 +1960,30 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
             padded_num_tokens = graph_size_key
             self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
-        else:
+        elif self.ragged_verify_mode and self._static_verify_bs:
+            static_in_ragged = True
+            bs = self._pad_to_bucket(raw_bs, self._static_verify_bs)
             raw_num_token = raw_bs * self.captured_req_width
+            padded_num_tokens = bs * self.captured_req_width
+            graph_size_key = bs
+        else:
             if self.require_mlp_tp_gather:
                 max_batch_size = self._max_dp_batch_size(forward_batch)
                 bs = self._pad_to_bucket(max_batch_size, self.capture_bs)
             else:
                 bs = self._pad_to_bucket(raw_bs, self.capture_bs)
-            padded_num_tokens = bs * self.captured_req_width
+            req_width = self._req_width_for_bs(bs)
+            raw_num_token = raw_bs * req_width
+            padded_num_tokens = bs * req_width
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens
             )
 
-        attention_variant = self._resolve_attention_variant(forward_batch, bs)
+        attention_variant = (
+            "static_verify"
+            if static_in_ragged
+            else self._resolve_attention_variant(forward_batch, bs)
+        )
         glue_key = self._glue_key(
             bs, str(forward_batch.forward_mode), attention_variant
         )

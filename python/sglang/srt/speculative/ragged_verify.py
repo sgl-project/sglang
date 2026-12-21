@@ -31,6 +31,38 @@ def ragged_verify_compact_enabled() -> bool:
     return read_ragged_verify_mode() == RaggedVerifyMode.COMPACT
 
 
+def npu_adaptive_draft_block_size(bs: int, max_block_size: int) -> int:
+    """Adaptive per-batch-size DFlash-2 draft width on Ascend NPU compact verify."""
+    max_b = int(max_block_size)
+    if max_b < 16:
+        return max_b
+    if bs <= 16:
+        return max_b
+    if bs <= 32:
+        return 10
+    return 6
+
+
+def npu_adaptive_draft_width_enabled(max_block_size: int) -> bool:
+    from sglang.srt.utils import is_npu
+
+    return (
+        is_npu()
+        and ragged_verify_compact_enabled()
+        and int(max_block_size) >= 16
+        and envs.SGLANG_NPU_DFLASH_ADAPTIVE_DRAFT_WIDTH.get()
+        and float(envs.SGLANG_SIMULATE_ACC_LEN.get() or 0) <= 0
+    )
+
+
+def npu_static_verify_max_bs() -> int:
+    from sglang.srt.utils import is_npu
+
+    if not (is_npu() and ragged_verify_compact_enabled()):
+        return 0
+    return max(0, int(envs.SGLANG_NPU_DFLASH_STATIC_VERIFY_MAX_BS.get()))
+
+
 def round_up_grid(total: int, grid: Sequence[int]) -> int:
     if not grid:
         raise ValueError("round_up_grid requires a non-empty grid")

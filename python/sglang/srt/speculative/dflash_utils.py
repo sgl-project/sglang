@@ -1459,8 +1459,10 @@ def block_accept_tokens(candidates, num_correct_drafts, bonus_tokens):
     return accept_tokens, num_correct_drafts.to(torch.int32) + 1
 
 
-def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
-    """bound_runtime is the same on every rank, so every rank rejects alike."""
+def validate_dflash_request(
+    req: Req, bound_runtime: bool, greedy_only: bool = False
+) -> Optional[str]:
+    """bound_runtime and greedy_only are the same on every rank, so every rank rejects alike."""
     if get_schedule().launches_before_result and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."
 
@@ -1469,6 +1471,14 @@ def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
             "DFLASH speculative decoding with the megakernel decode runtime does "
             "not support sampling penalties (frequency_penalty, presence_penalty, "
             "repetition_penalty, min_new_tokens)."
+        )
+
+    if greedy_only and int(getattr(req.sampling_params, "top_k", 1)) > 1:
+        return (
+            "NPU DFLASH ragged verification (compact / cap-accept) only "
+            "supports greedy decoding (temperature=0 or top_k=1) while "
+            "selector sampling is unavailable on NPU. Use greedy sampling "
+            "or SGLANG_RAGGED_VERIFY_MODE=static."
         )
 
     return None

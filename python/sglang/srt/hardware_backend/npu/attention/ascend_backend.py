@@ -163,6 +163,7 @@ class ForwardMetadata:
     # FIA Host KV lengths: global for ordinary MLA, rank-local for MLA DCP.
     # DCP refreshes this list with the live local Host bounds for replay.
     seq_lens_cpu_list: Optional[List[int]] = None
+    actual_seq_qlen_cpu_list: Optional[List[int]] = None
     seq_lens_list_cumsum: Optional[List[int]] = None
     seq_lens: Optional[torch.Tensor] = None
     cu_seqlens_q: Optional[torch.Tensor] = None  # Query offsets, including leading 0.
@@ -388,6 +389,10 @@ def _cp_allgather_and_save_kv_npu(
 
 
 class AscendAttnBackend(AttentionBackend):
+    dspark_dsa_ragged_verify: bool = False
+    dflash_compact_ragged_verify: bool = False
+    is_hybrid_swa: bool = False
+
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
         self.forward_metadata = None
@@ -594,14 +599,20 @@ class AscendAttnBackend(AttentionBackend):
 
         if not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
             # FIA host IntArrays consume the CPU mirror; keep it on instead of
-            # crashing later. Hybrid SWA is allowed through for dsv4 experiments.
+            # crashing later. NGRAM and ordinary DFlash verification invoke
+            # host-bound FIA independently of ASCEND_USE_FIA (for both MHA and
+            # ordinary MLA) unless replaced by a device-side length kernel.
+            is_dflash_algo = bool(
+                hasattr(model_runner.spec_algorithm, "is_dflash")
+                and model_runner.spec_algorithm.is_dflash()
+            )
+            has_device_length_kernel = (
+                self.use_quant_flash_attn
+                or self.use_flash_mla
+                or self.use_paged_mtp
+            )
             if model_runner.spec_algorithm.is_ngram() or (
-                self.use_fia
-                and not (
-                    self.use_quant_flash_attn
-                    or self.use_flash_mla
-                    or self.use_paged_mtp
-                )
+                (self.use_fia or is_dflash_algo) and not has_device_length_kernel
             ):
                 logger.warning(
                     "SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0 is ignored: "
@@ -639,21 +650,43 @@ class AscendAttnBackend(AttentionBackend):
             and model_runner.spec_algorithm.is_dspark()
             and not model_runner.is_draft_worker
         )
-        if not self.dspark_dsa_ragged_verify:
+        kv_cfg = getattr(model_runner, "kv_cache_configurator", None)
+        modelslim_cache_layout = getattr(kv_cfg, "modelslim_cache_layout", None)
+        use_quant_flash_attn = (
+            modelslim_cache_layout is not None
+            and getattr(modelslim_cache_layout, "layout", None) == "gqa_mxfp8"
+        )
+        attn_arch = getattr(model_runner.model_config, "attention_arch", None)
+        is_mla_arch = getattr(attn_arch, "name", None) == "MLA"
+        is_dflash_algo = bool(
+            hasattr(model_runner.spec_algorithm, "is_dflash")
+            and model_runner.spec_algorithm.is_dflash()
+        )
+        self.dflash_compact_ragged_verify = (
+            not is_mla_arch
+            and not use_quant_flash_attn
+            and is_dflash_algo
+            and not model_runner.is_draft_worker
+            and ragged_verify_compact_enabled()
+        )
+        if not (self.dspark_dsa_ragged_verify or self.dflash_compact_ragged_verify):
             return
         if ragged_verify_compact_enabled():
-            index_kpool = get_dsa_index_kpool(hf_config)
-            if index_kpool > 1:
-                raise ValueError(
-                    f"NPU GLM DSpark compact does not support index_kpool={index_kpool}. "
-                    "Use SGLANG_RAGGED_VERIFY_MODE=static."
-                )
+            if self.dspark_dsa_ragged_verify:
+                index_kpool = get_dsa_index_kpool(hf_config)
+                if index_kpool > 1:
+                    raise ValueError(
+                        f"NPU GLM DSpark compact does not support index_kpool={index_kpool}. "
+                        "Use SGLANG_RAGGED_VERIFY_MODE=static."
+                    )
 
             unsupported = []
             decode_backend = get_exec().graph.cuda_graph_config.decode.backend
             if decode_backend not in (Backend.DISABLED, Backend.FULL):
                 unsupported.append("decode graph backend full or disabled")
             parallel = get_parallel()
+            if self.dflash_compact_ragged_verify and parallel.attn_dp_size > 1:
+                unsupported.append("attention DP disabled")
             if (
                 parallel.attn_dp_size > 1
                 and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
@@ -665,7 +698,9 @@ class AscendAttnBackend(AttentionBackend):
                 unsupported.append("decode context parallel size 1")
             if unsupported:
                 raise ValueError(
-                    "NPU DSpark compact requires " + ", ".join(unsupported) + "."
+                    "NPU compact ragged verify requires "
+                    + ", ".join(unsupported)
+                    + "."
                 )
         self.supports_ragged_verify_graph = True
 
@@ -751,7 +786,13 @@ class AscendAttnBackend(AttentionBackend):
                 )
             metadata = self.graph_metadata[key]
             self._update_ragged_verify_metadata(
-                metadata, layout, forward_batch.seq_lens, forward_batch.req_pool_indices
+                metadata,
+                layout,
+                forward_batch.seq_lens,
+                forward_batch.req_pool_indices,
+                out_cache_loc=getattr(forward_batch, "out_cache_loc", None),
+                seq_lens_cpu=getattr(forward_batch, "seq_lens_cpu", None),
+                in_capture=in_capture,
             )
             self.forward_metadata = metadata
             self.graph_mode = True
@@ -786,9 +827,9 @@ class AscendAttnBackend(AttentionBackend):
     def _get_ragged_verify_layout(
         self, forward_batch: ForwardBatch
     ) -> Optional[RaggedVerifyLayout]:
-        if (
-            forward_batch.forward_mode.is_target_verify()
-            and self.dspark_dsa_ragged_verify
+        if forward_batch.forward_mode.is_target_verify() and (
+            getattr(self, "dspark_dsa_ragged_verify", False)
+            or getattr(self, "dflash_compact_ragged_verify", False)
         ):
             return forward_batch.ragged_verify_layout
         return None
@@ -804,12 +845,34 @@ class AscendAttnBackend(AttentionBackend):
         ) // self.page_size
         q_ends = torch.empty(rows, dtype=torch.int32, device=self.device)
         kv_lens = torch.empty_like(q_ends)
+        is_hybrid_swa = getattr(self, "is_hybrid_swa", False)
+        is_dflash_compact = getattr(self, "dflash_compact_ragged_verify", False)
+        swa_bt = (
+            torch.zeros((rows, table_width), dtype=torch.int32, device=self.device)
+            if is_hybrid_swa
+            else None
+        )
+        swa_out = None
+        if is_hybrid_swa:
+            buf = getattr(self, "cuda_graph_swa_out_cache_loc", None)
+            if buf is not None and buf.shape[0] >= num_tokens:
+                swa_out = buf[:num_tokens]
+            else:
+                swa_out = torch.zeros(
+                    (num_tokens,), dtype=torch.int32, device=self.device
+                )
         return ForwardMetadata(
             seq_lens=kv_lens,
             actual_seq_lengths_kv=kv_lens,
             actual_seq_lengths_q=q_ends,
-            block_tables=torch.empty(
+            block_tables=torch.zeros(
                 (rows, table_width), dtype=torch.int32, device=self.device
+            ),
+            block_tables_swa=swa_bt,
+            swa_out_cache_loc=swa_out,
+            seq_lens_cpu_list=[1] * rows if is_dflash_compact else None,
+            actual_seq_qlen_cpu_list=(
+                list(range(1, rows + 1)) if is_dflash_compact else None
             ),
         )
 
@@ -819,10 +882,80 @@ class AscendAttnBackend(AttentionBackend):
         layout: RaggedVerifyLayout,
         seq_lens: torch.Tensor,
         req_pool_indices: torch.Tensor,
+        out_cache_loc: Optional[torch.Tensor] = None,
+        seq_lens_cpu: Optional[torch.Tensor] = None,
+        in_capture: bool = False,
     ) -> None:
         bs = layout.bs
         if not 0 < bs <= min(seq_lens.numel(), req_pool_indices.numel()):
             raise ValueError("NPU ragged verify requires metadata for every request")
+        is_hybrid_swa = getattr(self, "is_hybrid_swa", False)
+        is_dflash_compact = getattr(self, "dflash_compact_ragged_verify", False)
+        if (
+            is_dflash_compact
+            and not in_capture
+            and seq_lens_cpu is not None
+            and layout.verify_lens_cpu is not None
+        ):
+            # Fast CPU-driven metadata update for Ascend compact FIA verify:
+            # FIA reads actual_seq_qlen / actual_seq_kvlen via NPUGraph.update,
+            # so only active block-table pages and SWA write locs need updates.
+            cap_rows = int(metadata.seq_lens.shape[0])
+            q_ends_cpu: List[int] = []
+            acc = 0
+            for v in layout.verify_lens_cpu:
+                acc += int(v)
+                q_ends_cpu.append(acc)
+            q_last = q_ends_cpu[-1] if q_ends_cpu else 0
+            q_ends_cpu.extend([q_last] * (cap_rows - 1 - bs))
+            q_ends_cpu.append(int(layout.graph_num_tokens))
+            seq_cpu_list = seq_lens_cpu[:bs].tolist()
+            kv_list = [
+                int(s) if v > 0 else 0
+                for s, v in zip(seq_cpu_list, layout.verify_lens_cpu)
+            ]
+            max_kv_len = max(kv_list, default=0)
+            kv_list.extend([0] * (cap_rows - 1 - bs))
+            kv_list.append(max(1, int(layout.graph_num_tokens) - q_last))
+            max_seq_pages = (max_kv_len + self.page_size - 1) // self.page_size
+            if max_seq_pages > 0:
+                full_page_locs = self.req_to_token[
+                    req_pool_indices[:bs], 0 : max_kv_len : self.page_size
+                ]
+                metadata.block_tables[:bs, :max_seq_pages].copy_(
+                    full_page_locs // self.page_size
+                )
+                metadata.block_tables[:bs, max_seq_pages:].fill_(0)
+                metadata.block_tables[bs:, :].fill_(0)
+                if is_hybrid_swa and metadata.block_tables_swa is not None:
+                    metadata.block_tables_swa[:bs, :max_seq_pages].copy_(
+                        self.full_to_swa_index_mapping[full_page_locs] // self.page_size
+                    )
+                    metadata.block_tables_swa[:bs, max_seq_pages:].fill_(0)
+                    metadata.block_tables_swa[bs:, :].fill_(0)
+            else:
+                metadata.block_tables.zero_()
+                if is_hybrid_swa and metadata.block_tables_swa is not None:
+                    metadata.block_tables_swa.zero_()
+            if (
+                is_hybrid_swa
+                and metadata.swa_out_cache_loc is not None
+                and out_cache_loc is not None
+            ):
+                n = min(
+                    int(out_cache_loc.shape[0]),
+                    int(metadata.swa_out_cache_loc.shape[0]),
+                )
+                if n < metadata.swa_out_cache_loc.shape[0]:
+                    metadata.swa_out_cache_loc[n:].zero_()
+                metadata.swa_out_cache_loc[:n].copy_(
+                    self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                        out_cache_loc[:n]
+                    )
+                )
+            metadata.actual_seq_qlen_cpu_list = q_ends_cpu
+            metadata.seq_lens_cpu_list = kv_list
+            return
         verify_lens = layout.verify_lens
         q_ends = layout.qo_indptr_device[1:]
         # Device lengths hold the committed prefix even when the CPU mirror
@@ -836,15 +969,42 @@ class AscendAttnBackend(AttentionBackend):
         metadata.seq_lens.zero_()
         metadata.seq_lens[:bs].copy_(torch.where(verify_lens > 0, kv_lens, 0))
         metadata.seq_lens[-1].copy_((layout.graph_num_tokens - q_ends[-1]).clamp(min=1))
-        pages = (
-            self.req_to_token[req_pool_indices[:bs], :: self.page_size]
-            // self.page_size
-        )
+        full_page_locs = self.req_to_token[req_pool_indices[:bs], :: self.page_size]
+        pages = full_page_locs // self.page_size
         page_starts = torch.arange(pages.shape[1], device=pages.device) * self.page_size
         metadata.block_tables.zero_()
         metadata.block_tables[:bs, : pages.shape[1]].copy_(
             torch.where(page_starts < metadata.seq_lens[:bs, None], pages, 0)
         )
+        if is_hybrid_swa and metadata.block_tables_swa is not None:
+            swa_pages = (
+                self.full_to_swa_index_mapping[full_page_locs] // self.page_size
+            )
+            metadata.block_tables_swa.zero_()
+            metadata.block_tables_swa[:bs, : swa_pages.shape[1]].copy_(
+                torch.where(page_starts < metadata.seq_lens[:bs, None], swa_pages, 0)
+            )
+        if (
+            is_hybrid_swa
+            and metadata.swa_out_cache_loc is not None
+            and out_cache_loc is not None
+        ):
+            n = min(
+                int(out_cache_loc.shape[0]), int(metadata.swa_out_cache_loc.shape[0])
+            )
+            if n < metadata.swa_out_cache_loc.shape[0]:
+                metadata.swa_out_cache_loc[n:].zero_()
+            metadata.swa_out_cache_loc[:n].copy_(
+                self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc[:n])
+            )
+        if is_dflash_compact:
+            stacked = (
+                torch.stack([metadata.actual_seq_lengths_q, metadata.seq_lens], dim=0)
+                .cpu()
+                .tolist()
+            )
+            metadata.actual_seq_qlen_cpu_list = [int(x) for x in stacked[0]]
+            metadata.seq_lens_cpu_list = [int(x) for x in stacked[1]]
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
@@ -860,6 +1020,9 @@ class AscendAttnBackend(AttentionBackend):
                 layout,
                 forward_batch.seq_lens,
                 forward_batch.req_pool_indices,
+                out_cache_loc=getattr(forward_batch, "out_cache_loc", None),
+                seq_lens_cpu=getattr(forward_batch, "seq_lens_cpu", None),
+                in_capture=False,
             )
             self.graph_mode = False
             return
@@ -1280,7 +1443,7 @@ class AscendAttnBackend(AttentionBackend):
             dcp_cycle_size = self.page_size * self.dcp_size
             graph_num_pages = (max_kv_len + dcp_cycle_size - 1) // dcp_cycle_size
         self.graph_metadata = {
-            "block_tables": torch.empty(
+            "block_tables": torch.zeros(
                 (max_bs, graph_num_pages),
                 dtype=torch.int32,
                 device=self.device,
@@ -1331,7 +1494,7 @@ class AscendAttnBackend(AttentionBackend):
                     max_bs, dtype=torch.int32, device=self.device
                 )
         if self.is_hybrid_swa:
-            self.graph_metadata["block_tables_swa"] = torch.empty(
+            self.graph_metadata["block_tables_swa"] = torch.zeros(
                 (max_bs, total_context_len // self.page_size),
                 dtype=torch.int32,
                 device=self.device,
@@ -1521,6 +1684,7 @@ class AscendAttnBackend(AttentionBackend):
             max_len = attention_kv_lens_cpu.max().item()
             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
 
+            full_page_locs = None
             if self.is_hybrid_swa:
                 full_page_locs = self.req_to_token[
                     req_pool_indices[:bs],
@@ -1535,33 +1699,28 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.block_tables_swa[bs:, :].fill_(0)
 
                 # Update SWA mask: True = masked out (don't attend), False = attend.
-                # DFlash verify seq_lens is prefix-only, so use seq_lens_cpu
-                # (= prefix + block_size) to keep draft KV inside the mask window.
-                if (
-                    forward_mode.is_target_verify()
-                    and _is_dflash_verify(spec_info)
-                    and seq_lens_cpu is not None
-                ):
-                    # seq_lens_cpu may be a CPU tensor; swa_indices is on-device.
-                    seq_lens_int = seq_lens_cpu[:bs].int().to(self.device)
-                else:
+                # TARGET_VERIFY uses FIA sparse_mode=4 (sliding window via pre_tokens)
+                # and never reads metadata.swa_mask, so skip building it to avoid a
+                # blocking H2D copy and 6 redundant mask kernels per verify step.
+                if not forward_mode.is_target_verify():
                     seq_lens_int = seq_lens[:bs].int()
-                starts = torch.clamp(seq_lens_int - self.sliding_window_size, min=0)
-                indices = self.graph_metadata["swa_indices"]
-                start_exp = starts.unsqueeze(1)
-                seq_exp = seq_lens_int.unsqueeze(1)
-                mask = (indices.unsqueeze(0) < start_exp) | (
-                    indices.unsqueeze(0) >= seq_exp
-                )
-                metadata.swa_mask[:bs, 0, :].copy_(mask)
-                metadata.swa_mask[bs:, :, :].fill_(True)
+                    starts = torch.clamp(seq_lens_int - self.sliding_window_size, min=0)
+                    indices = self.graph_metadata["swa_indices"]
+                    start_exp = starts.unsqueeze(1)
+                    seq_exp = seq_lens_int.unsqueeze(1)
+                    mask = (indices.unsqueeze(0) < start_exp) | (
+                        indices.unsqueeze(0) >= seq_exp
+                    )
+                    metadata.swa_mask[:bs, 0, :].copy_(mask)
+                    metadata.swa_mask[bs:, :, :].fill_(True)
 
             if not self.dense_mla_dcp_target:
-                metadata.block_tables[:bs, :max_seq_pages].copy_(
-                    self.req_to_token[
+                if full_page_locs is None:
+                    full_page_locs = self.req_to_token[
                         req_pool_indices[:bs], 0 : max_len : self.page_size
                     ]
-                    // self.page_size
+                metadata.block_tables[:bs, :max_seq_pages].copy_(
+                    full_page_locs // self.page_size
                 )
                 metadata.block_tables[:bs, max_seq_pages:].fill_(0)
         elif max_seq_len_host is not None and not self.dense_mla_dcp_target:
@@ -3807,64 +3966,76 @@ class AscendAttnBackend(AttentionBackend):
             )
             query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim).contiguous()
 
-            if not self.graph_mode:
-                num_token_padding = query.shape[0]
-                query = query[: forward_batch.global_num_token_non_padded_cpu]
-                # Trim DP padding rows so actualSeqLengthsKv matches the
-                # operator's batchSize (TND layout); only target_verify has a
-                # uniform per-request width.
-                if forward_batch.forward_mode.is_target_verify():
-                    real_bs = query.shape[0] // self.speculative_num_draft_tokens
+            is_ragged_compact = (
+                self.dflash_compact_ragged_verify
+                and self._get_ragged_verify_layout(forward_batch) is not None
+                and self.forward_metadata.actual_seq_qlen_cpu_list is not None
+            )
 
-            if self.forward_metadata.seq_lens_cpu_int is None:
-                # Graph mode: bind the Python list, which graph.update can
-                # rebind (a captured CPU tensor would be baked as constant).
+            if is_ragged_compact:
+                actual_seq_lengths = self.forward_metadata.actual_seq_qlen_cpu_list
                 actual_seq_lengths_kv = self.forward_metadata.seq_lens_cpu_list
             else:
-                actual_seq_lengths_kv = (
-                    self.forward_metadata.seq_lens_cpu_int.cpu().int().tolist()
-                )
-            if (
-                not self.graph_mode
-                and forward_batch.forward_mode.is_target_verify()
-                and len(actual_seq_lengths_kv) > real_bs
-            ):
-                actual_seq_lengths_kv = actual_seq_lengths_kv[:real_bs]
-
-            if is_ngram:
-                actual_seq_lengths = [self.speculative_num_draft_tokens] * (
-                    query.shape[0] // self.speculative_num_draft_tokens
-                )
-            elif forward_batch.forward_mode.is_draft_extend_v2():
-                extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
                 if not self.graph_mode:
-                    extend_seq_lens_cpu = extend_seq_lens_cpu[
-                        : forward_batch._original_batch_size
-                    ]
-                actual_seq_lengths = np.array(extend_seq_lens_cpu).cumsum().tolist()
-            else:
-                # Static across replays ([spec_draft, 2*spec_draft, ...]).
-                actual_seq_lengths = np.arange(
-                    self.speculative_num_draft_tokens,
-                    self.speculative_num_draft_tokens + query.shape[0],
-                    self.speculative_num_draft_tokens,
-                )
+                    num_token_padding = query.shape[0]
+                    query = query[: forward_batch.global_num_token_non_padded_cpu]
+                    # Trim DP padding rows so actualSeqLengthsKv matches the
+                    # operator's batchSize (TND layout); only target_verify has a
+                    # uniform per-request width.
+                    if forward_batch.forward_mode.is_target_verify():
+                        real_bs = query.shape[0] // self.speculative_num_draft_tokens
 
-            if not self.graph_mode:
-                actual_bs = len(actual_seq_lengths)
-                actual_seq_lengths_kv = actual_seq_lengths_kv[:actual_bs]
+                if self.forward_metadata.seq_lens_cpu_int is None:
+                    # Graph mode: bind the Python list, which graph.update can
+                    # rebind (a captured CPU tensor would be baked as constant).
+                    actual_seq_lengths_kv = self.forward_metadata.seq_lens_cpu_list
+                else:
+                    actual_seq_lengths_kv = (
+                        self.forward_metadata.seq_lens_cpu_int.cpu().int().tolist()
+                    )
+                if (
+                    not self.graph_mode
+                    and forward_batch.forward_mode.is_target_verify()
+                    and len(actual_seq_lengths_kv) > real_bs
+                ):
+                    actual_seq_lengths_kv = actual_seq_lengths_kv[:real_bs]
+
+                if is_ngram:
+                    actual_seq_lengths = [self.speculative_num_draft_tokens] * (
+                        query.shape[0] // self.speculative_num_draft_tokens
+                    )
+                elif forward_batch.forward_mode.is_draft_extend_v2():
+                    extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
+                    if not self.graph_mode:
+                        extend_seq_lens_cpu = extend_seq_lens_cpu[
+                            : forward_batch._original_batch_size
+                        ]
+                    actual_seq_lengths = np.array(extend_seq_lens_cpu).cumsum().tolist()
+                else:
+                    # Static across replays ([spec_draft, 2*spec_draft, ...]).
+                    actual_seq_lengths = np.arange(
+                        self.speculative_num_draft_tokens,
+                        self.speculative_num_draft_tokens + query.shape[0],
+                        self.speculative_num_draft_tokens,
+                    )
+
+                if not self.graph_mode:
+                    actual_bs = len(actual_seq_lengths)
+                    actual_seq_lengths_kv = actual_seq_lengths_kv[:actual_bs]
 
             is_swa_layer = layer.sliding_window_size != -1
             if (
                 is_swa_layer
                 and self.is_hybrid_swa
                 and hasattr(self.forward_metadata, "block_tables_swa")
+                and self.forward_metadata.block_tables_swa is not None
             ):
                 block_table = self.forward_metadata.block_tables_swa
             else:
                 block_table = self.forward_metadata.block_tables
             if (
-                not self.graph_mode
+                not is_ragged_compact
+                and not self.graph_mode
                 and forward_batch.forward_mode.is_target_verify()
                 and block_table.shape[0] > real_bs
             ):
@@ -3882,14 +4053,38 @@ class AscendAttnBackend(AttentionBackend):
                 )
                 mask = self.forward_metadata.ngram_attn_mask
                 sparse_mode = 0
+                pre_tokens = FULL_ATTENTION_WINDOW
+                next_tokens = 0
             elif layer.attn_type == AttentionType.ENCODER_ONLY:
-                mask = None
-                sparse_mode = 0
+                # DFLASH draft blocks are ENCODER_ONLY: mutually visible
+                # (non-causal) with a per-layer look-back window. sparse_mode=4
+                # bands off the tril diagonal in atten_mask and widens by
+                # pre/next tokens, so the tril mtp_mask with pre=window /
+                # next=FULL yields keys [p - window, end] per row.
+                mask = self.mtp_mask if is_swa_layer else None
+                sparse_mode = 4 if is_swa_layer else 0
+                pre_tokens = (
+                    layer.sliding_window_size
+                    if is_swa_layer
+                    else FULL_ATTENTION_WINDOW
+                )
+                next_tokens = FULL_ATTENTION_WINDOW
             else:
                 mask = self.mtp_mask
                 sparse_mode = 4 if is_swa_layer else 3
+                pre_tokens = (
+                    layer.sliding_window_size
+                    if is_swa_layer
+                    else FULL_ATTENTION_WINDOW
+                )
+                next_tokens = 0 if is_swa_layer else FULL_ATTENTION_WINDOW
 
-            if self.is_hybrid_swa or self.use_fias_v2_bsnd:
+            if (
+                self.is_hybrid_swa
+                or self.use_fias_v2_bsnd
+                or is_swa_layer
+                or is_ragged_compact
+            ):
                 attn_output, _ = fused_infer_attention_score_v2(
                     query,
                     k_cache,
@@ -3904,12 +4099,8 @@ class AscendAttnBackend(AttentionBackend):
                     actual_seq_qlen=actual_seq_lengths,
                     actual_seq_kvlen=actual_seq_lengths_kv,
                     sparse_mode=sparse_mode,
-                    pre_tokens=(
-                        layer.sliding_window_size
-                        if is_swa_layer
-                        else FULL_ATTENTION_WINDOW
-                    ),
-                    next_tokens=0 if is_swa_layer else FULL_ATTENTION_WINDOW,
+                    pre_tokens=pre_tokens,
+                    next_tokens=next_tokens,
                     learnable_sink=sinks,
                 )
             else:
@@ -3930,7 +4121,8 @@ class AscendAttnBackend(AttentionBackend):
                 )
             attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             if (
-                not self.graph_mode
+                not is_ragged_compact
+                and not self.graph_mode
                 and forward_batch.global_num_token_non_padded_cpu is not None
                 and forward_batch.global_num_token_non_padded_cpu != num_token_padding
             ):
@@ -4410,9 +4602,9 @@ class AscendAttnBackend(AttentionBackend):
                         else FULL_ATTENTION_WINDOW
                     ),
                     next_tokens=(
-                        0 if layer.sliding_window_size == -1 else FULL_ATTENTION_WINDOW
+                        0 if layer.sliding_window_size != -1 else FULL_ATTENTION_WINDOW
                     ),
-                    atten_mask=self.fia_mask.to(torch.int8),
+                    atten_mask=self.fia_mask,
                     sparse_mode=sparse_mode,
                     softmax_scale=layer.scaling,
                     block_table=block_tables,
@@ -4793,15 +4985,10 @@ class AscendAttnBackend(AttentionBackend):
                         )
                     block_size = self.page_size
 
-                    if sinks is not None:
-                        mask = self.fia_mask
-                    else:
-                        max_model_len = block_tables.shape[-1] * block_size
-                        mask = self.ascend_attn_mask_builder.get_swa_mask(
-                            self.forward_metadata.seq_lens,
-                            max_model_len,
-                            layer.sliding_window_size,
-                        )
+                    # FIA sparse_mode=4 requires the compressed [2048, 2048]
+                    # upper-triangular mask paired with pre_tokens/next_tokens;
+                    # passing a [B, 1, S] mask fails tiling with EZ0009.
+                    mask = self.fia_mask
 
                     attn_out, _ = fused_infer_attention_score_v2(
                         q.view(

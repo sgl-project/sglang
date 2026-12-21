@@ -573,19 +573,6 @@ class TargetVerifyExecutor:
         ragged_window: RaggedVerifyWindow,
         iteration_ids,
     ) -> TargetVerifyResult:
-        verify_input = DFlashVerifyInput(
-            draft_token=ragged_window.verify_ids,
-            positions=ragged_window.positions,
-            draft_token_num=self.verify_num_draft_tokens,
-            custom_mask=None,
-            capture_hidden_mode=CaptureHiddenMode.FULL,
-            ragged_verify_layout=layout,
-            live_seq_lens_cpu=batch.seq_lens_cpu,
-            # The packed rows are a selection of the planned verify window.
-            iteration_ids=iteration_ids,
-            iteration_cols=ragged_window.window_index,
-        )
-        batch.out_cache_loc = ragged_window.verify_cache_loc
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
         if seq_lens_cpu_backup is not None:
@@ -594,10 +581,43 @@ class TargetVerifyExecutor:
                 if layout.verify_lens_cpu is not None
                 else layout.verify_lens.cpu().tolist()
             )
+            if layout.verify_lens_cpu is None and getattr(
+                getattr(getattr(self, "model_runner", None), "attn_backend", None),
+                "dflash_compact_ragged_verify",
+                False,
+            ):
+                layout = msgspec.structs.replace(
+                    layout,
+                    verify_lens_cpu=verify_lens_cpu,
+                    total_verify_tokens=sum(verify_lens_cpu),
+                )
             batch.seq_lens_cpu = seq_lens_cpu_backup + torch.tensor(
                 verify_lens_cpu, dtype=seq_lens_cpu_backup.dtype
             )
             batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+
+        # When target runner IDs are untranslated (plain physical IDs, e.g. Ascend NPU),
+        # `ragged_window.verify_cache_loc` is already the exact packed `out_cache_loc`,
+        # so skip passing `iteration_cols` to avoid recomputing it via 5 eager kernels.
+        _skip_cols_rebind = (
+            iteration_ids is not None
+            and not iteration_ids.is_translated_for(
+                self.target_worker.model_runner.runner_ids
+            )
+        )
+        verify_input = DFlashVerifyInput(
+            draft_token=ragged_window.verify_ids,
+            positions=ragged_window.positions,
+            draft_token_num=self.verify_num_draft_tokens,
+            custom_mask=None,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            ragged_verify_layout=layout,
+            live_seq_lens_cpu=seq_lens_cpu_backup,
+            # The packed rows are a selection of the planned verify window.
+            iteration_ids=None if _skip_cols_rebind else iteration_ids,
+            iteration_cols=None if _skip_cols_rebind else ragged_window.window_index,
+        )
+        batch.out_cache_loc = ragged_window.verify_cache_loc
 
         return self._forward_prepared_verify(
             batch=batch,
@@ -617,6 +637,8 @@ class TargetVerifyExecutor:
         device: str,
         verify_window: VerifyWindow,
         inject_gate: bool = False,
+        skip_logits_scatter: bool = False,
+        skip_hidden_scatter: bool = False,
     ) -> tuple[TargetVerifyResult, torch.Tensor]:
         stride = self.verify_num_draft_tokens
         full_block = layout.is_full_block(stride)
@@ -640,6 +662,7 @@ class TargetVerifyExecutor:
                 verify_num_draft_tokens=stride,
                 model_runner=self.model_runner,
             )
+        self.last_ragged_window = ragged_window
         if self.verify_epilogue is not None:
             self.verify_epilogue.begin_step(layout.verify_lens, armed=inject_gate)
         target_verify = self._run_ragged(
@@ -669,19 +692,25 @@ class TargetVerifyExecutor:
             if full_block:
                 strided_logits, hidden_strided = compact_logits, compact_hidden
             else:
-                strided_logits = ScatterCompactToStrided.execute(
-                    compact=compact_logits,
-                    layout=layout,
-                    fill_value=_PADDING_LOGIT,
-                    point_mass_fill=True,
-                    verify_num_draft_tokens=stride,
-                )
-                hidden_strided = ScatterCompactToStrided.execute(
-                    compact=compact_hidden,
-                    layout=layout,
-                    fill_value=0.0,
-                    verify_num_draft_tokens=stride,
-                )
+                if skip_logits_scatter:
+                    strided_logits = compact_logits
+                else:
+                    strided_logits = ScatterCompactToStrided.execute(
+                        compact=compact_logits,
+                        layout=layout,
+                        fill_value=_PADDING_LOGIT,
+                        point_mass_fill=True,
+                        verify_num_draft_tokens=stride,
+                    )
+                if skip_hidden_scatter:
+                    hidden_strided = compact_hidden
+                else:
+                    hidden_strided = ScatterCompactToStrided.execute(
+                        compact=compact_hidden,
+                        layout=layout,
+                        fill_value=0.0,
+                        verify_num_draft_tokens=stride,
+                    )
         logits_output.next_token_logits = strided_logits
         logits_output.hidden_states = hidden_strided
         return target_verify, hidden_strided

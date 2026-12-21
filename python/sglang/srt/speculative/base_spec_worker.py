@@ -516,6 +516,11 @@ class BaseSpecWorker(ABC):
         this worker's own round."""
         return False
 
+    @property
+    def requires_greedy_sampling(self) -> bool:
+        """Whether unsupported non-greedy requests must be rejected at admission."""
+        return False
+
     def note_request_finished(self, *, rid: str, natural_stop: bool) -> None:
         """Hook called by the batch-result processor when a request finishes.
 
