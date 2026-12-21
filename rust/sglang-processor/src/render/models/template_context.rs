@@ -7,9 +7,8 @@ use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter};
 use serde_json::Value;
 
 use super::pydantic_dump::normalize_tools;
-use crate::chat_protocol::pydantic_bool;
+use crate::reasoning::{normalized_request_effort, requested_thinking};
 use crate::render::RenderError;
-use crate::render::reasoning::{requested_effort, requested_thinking};
 
 /// `apply_chat_template` arguments SGLang passes itself.
 pub(super) const RESERVED_KWARGS: &[&str] = &[
@@ -44,6 +43,21 @@ pub(super) fn decline_reserved_kwargs(
     Ok(())
 }
 
+/// `serving_base.py::request_chat_template_error`: reject request-supplied
+/// `chat_template` unless it equals `defaults["chat_template"]`.
+pub(in crate::render) fn request_chat_template_error(
+    request: &Value,
+    defaults: Option<&HashMap<String, Value>>,
+) -> Option<&'static str> {
+    let value = request["chat_template_kwargs"]
+        .as_object()?
+        .get("chat_template")?;
+    if defaults.and_then(|d| d.get("chat_template")) == Some(value) {
+        return None;
+    }
+    Some("Request-supplied chat_template is not allowed.")
+}
+
 /// The kwargs SGLang's Jinja models render with: the request's, over its
 /// effort, filled in by the server's defaults.
 pub(super) fn prepare_model_jinja_args(
@@ -74,11 +88,12 @@ pub(super) fn prepare_model_jinja_args_with_normalizer(
             .entry("enable_thinking".into())
             .or_insert(thinking.into());
     }
+    let request_effort = normalized_request_effort(request)?;
     // `_convert_to_internal_request`: the kwargs effort replaces the request's.
     let mut effort = kwargs
         .remove("reasoning_effort")
         .filter(|effort| !effort.is_null())
-        .or_else(|| requested_effort(request).cloned());
+        .or(request_effort);
     normalize_kwargs(&mut kwargs, &mut effort);
     if !defaults.is_empty() {
         // `_process_messages`: the defaults fill in the kwargs, and a default effort
@@ -110,10 +125,7 @@ pub(super) fn prepare_model_jinja_args_with_normalizer(
 
 /// `_process_messages`: the request tools as `Tool.model_dump()` gives them; only
 /// the named tool for a named `tool_choice`, and none for `"none"`.
-pub(super) fn template_tools(
-    request: &Value,
-    include_tool_fields: bool,
-) -> Result<Option<Vec<Value>>, String> {
+pub(super) fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
     let choice = &request["tool_choice"];
     let Some(raw_tools) = request["tools"]
         .as_array()
@@ -125,18 +137,6 @@ pub(super) fn template_tools(
         return Ok(None);
     }
     let mut tools = normalize_tools(raw_tools)?;
-    if include_tool_fields {
-        for (dump, tool) in tools.iter_mut().zip(raw_tools) {
-            // `Tool._serialize` drops an unset `defer_loading`, null included.
-            if let Some(defer) = tool.get("defer_loading").filter(|v| !v.is_null()) {
-                dump["defer_loading"] = pydantic_bool(defer)?.into();
-            }
-            // `Tool.type` is any string, dumped as sent.
-            if let Some(kind) = tool.get("type").filter(|kind| kind.is_string()) {
-                dump["type"] = kind.clone();
-            }
-        }
-    }
     if choice.is_object() {
         tools.retain(|tool| tool["function"]["name"] == choice["function"]["name"]);
     }
