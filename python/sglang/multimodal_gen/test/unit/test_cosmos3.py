@@ -2927,5 +2927,361 @@ class TestCosmos3VideoPreprocess(CustomTestCase):
             self.assertEqual(stage.vae.calls, 3)
 
 
+class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
+    """Ragged-prefix B=2 CFG batches unequal prompt lengths without padding."""
+
+    @staticmethod
+    def _tiny_transformer():
+        from sglang.multimodal_gen.configs.models.dits.cosmos3video import (
+            Cosmos3VideoConfig,
+        )
+        from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
+            Cosmos3OmniTransformer,
+        )
+        from sglang.multimodal_gen.runtime.server_args import (
+            ServerArgs,
+            set_global_server_args,
+        )
+
+        class _LocalSDPAImpl:
+            supports_asymmetric_varlen = False
+
+            def forward(self, q, k, v, attn_metadata=None):
+                del attn_metadata
+                return torch.nn.functional.scaled_dot_product_attention(
+                    q.transpose(1, 2),
+                    k.transpose(1, 2),
+                    v.transpose(1, 2),
+                    enable_gqa=True,
+                ).transpose(1, 2)
+
+        class _LocalUSPAttention(torch.nn.Module):
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+                self.attn_impl = _LocalSDPAImpl()
+
+            def forward(self, q, k, v, attn_metadata=None):
+                return self.attn_impl.forward(q, k, v, attn_metadata)
+
+            def forward_with_replicated_kv_prefix(
+                self, q, k_prefix, v_prefix, k_suffix, v_suffix
+            ):
+                return self.attn_impl.forward(
+                    q,
+                    torch.cat((k_prefix, k_suffix), dim=1),
+                    torch.cat((v_prefix, v_suffix), dim=1),
+                )
+
+        set_global_server_args(ServerArgs(model_path="nvidia/Cosmos3-Nano"))
+        cfg = Cosmos3VideoConfig()
+        arch = cfg.arch_config
+        arch.hidden_size = 64
+        arch.num_attention_heads = 4
+        arch.num_key_value_heads = 2
+        arch.head_dim = 16
+        arch.intermediate_size = 128
+        arch.num_hidden_layers = 2
+        arch.vocab_size = 64
+        arch.latent_channel = 4
+        arch.latent_patch_size = 2
+        arch.mrope_section = (2, 3, 3)
+
+        torch.manual_seed(7)
+        with (
+            mock.patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video.get_tp_world_size",
+                return_value=1,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video.get_sp_world_size",
+                return_value=1,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video.USPAttention",
+                _LocalUSPAttention,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.layers.linear.get_tp_world_size",
+                return_value=1,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.layers.linear.get_tp_rank",
+                return_value=0,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding.get_tp_world_size",
+                return_value=1,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding.get_tp_rank",
+                return_value=0,
+            ),
+        ):
+            model = Cosmos3OmniTransformer(cfg, hf_config={}).eval()
+        return model
+
+    def test_ragged_batched_cfg_matches_serial_and_reuses_cond_cache(self):
+        """Ragged B=2 forward matches serial B=1 forwards and warms the 'cond' cache."""
+        model = self._tiny_transformer()
+        self.assertTrue(model.supports_ragged_cfg_batching)
+
+        torch.manual_seed(11)
+        latents = torch.randn(1, 4, 1, 4, 4)
+        timestep = torch.tensor([500.0])
+        # Deliberately include trailing padding past the real lengths to prove
+        # ragged CFG trims each branch at its native length.
+        u_ids = torch.randint(1, 60, (1, 9))
+        u_mask = torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.long)
+        c_ids = torch.randint(1, 60, (1, 9))
+        c_mask = torch.tensor([[1, 1, 1, 1, 1, 1, 1, 0, 0]], dtype=torch.long)
+
+        with (
+            torch.no_grad(),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video.get_sp_world_size",
+                return_value=1,
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.models.dits.cosmos3video.get_tp_world_size",
+                return_value=1,
+            ),
+        ):
+            model.reset_cache()
+            ref_u = model(
+                latents,
+                None,
+                timestep,
+                text_ids=u_ids,
+                text_mask=u_mask,
+                fps=24.0,
+                cache_key="uncond",
+                max_text_seq_len=4,
+            )
+            ref_c = model(
+                latents,
+                None,
+                timestep,
+                text_ids=c_ids,
+                text_mask=c_mask,
+                fps=24.0,
+                cache_key="cond",
+                max_text_seq_len=7,
+            )
+
+            model.reset_cache()
+            lm_calls = 0
+            orig_lm = model.language_model.forward
+
+            def counting_lm(*args, **kwargs):
+                nonlocal lm_calls
+                lm_calls += 1
+                return orig_lm(*args, **kwargs)
+
+            with mock.patch.object(
+                model.language_model, "forward", side_effect=counting_lm
+            ):
+                batched = model(
+                    torch.cat([latents, latents], dim=0),
+                    None,
+                    torch.cat([timestep, timestep], dim=0),
+                    text_ids=None,
+                    text_mask=None,
+                    fps=24.0,
+                    cache_key="cfg_batched_ragged",
+                    cfg_text_branches=(
+                        ("uncond", u_ids, u_mask, 4),
+                        ("cond", c_ids, c_mask, 7),
+                    ),
+                )
+                self.assertEqual(lm_calls, 2)
+                # Subsequent non-CFG step with cache_key="cond" reuses the warm cache.
+                tail_c = model(
+                    latents,
+                    None,
+                    timestep,
+                    text_ids=c_ids,
+                    text_mask=c_mask,
+                    fps=24.0,
+                    cache_key="cond",
+                    max_text_seq_len=7,
+                )
+                self.assertEqual(lm_calls, 2)
+
+            torch.testing.assert_close(batched[0:1], ref_u, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(batched[1:2], ref_c, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(tail_c, ref_c, rtol=1e-5, atol=1e-5)
+
+            # Resetting a single branch also clears derived combined ragged RoPE.
+            self.assertIn("__ragged__:uncond:cond", model.cached_gen_rope_inputs)
+            model.reset_cache("cond")
+            self.assertNotIn("cond", model.cached_kv)
+            self.assertNotIn("__ragged__:uncond:cond", model.cached_gen_rope_inputs)
+            self.assertIn("uncond", model.cached_kv)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_ragged_varlen_dispatch_passes_asymmetric_bounds(self):
+        """Asymmetric varlen backends pack [u_prefix, u_gen, c_prefix, c_gen] with exact bounds."""
+        model = self._tiny_transformer().to("cuda")
+        seen_calls = []
+
+        class _FakeVarlenImpl:
+            supports_asymmetric_varlen = True
+
+            def forward_varlen(
+                self,
+                q,
+                k,
+                v,
+                *,
+                cu_seqlens,
+                max_seqlen,
+                cu_seqlens_host=None,
+                cu_seqlens_k=None,
+                max_seqlen_k=None,
+                cu_seqlens_k_host=None,
+            ):
+                seen_calls.append(
+                    (
+                        tuple(q.shape),
+                        tuple(k.shape),
+                        tuple(cu_seqlens.tolist()),
+                        tuple(cu_seqlens_k.tolist()),
+                        max_seqlen,
+                        max_seqlen_k,
+                        cu_seqlens_host,
+                        cu_seqlens_k_host,
+                    )
+                )
+                outs = []
+                for b in range(len(cu_seqlens_host) - 1):
+                    qs, qe = cu_seqlens_host[b], cu_seqlens_host[b + 1]
+                    ks, ke = cu_seqlens_k_host[b], cu_seqlens_k_host[b + 1]
+                    out_b = torch.nn.functional.scaled_dot_product_attention(
+                        q[qs:qe].unsqueeze(0).transpose(1, 2),
+                        k[ks:ke].unsqueeze(0).transpose(1, 2),
+                        v[ks:ke].unsqueeze(0).transpose(1, 2),
+                        enable_gqa=True,
+                    ).transpose(1, 2)[0]
+                    outs.append(out_b)
+                return torch.cat(outs, dim=0)
+
+        cross_attn = model.gen_layers[0].cross_attention
+        q = torch.randn(2, 4, 4, 16, device="cuda")
+        k = torch.randn(2, 4, 2, 16, device="cuda")
+        v = torch.randn(2, 4, 2, 16, device="cuda")
+        k_u = torch.randn(1, 3, 2, 16, device="cuda")
+        v_u = torch.randn(1, 3, 2, 16, device="cuda")
+        k_c = torch.randn(1, 6, 2, 16, device="cuda")
+        v_c = torch.randn(1, 6, 2, 16, device="cuda")
+
+        ref = cross_attn._forward_ragged_prefix_attention(
+            q, k, v, (k_u, k_c), (v_u, v_c)
+        )
+        cross_attn.attn.attn_impl = _FakeVarlenImpl()
+        got = cross_attn._forward_ragged_prefix_attention(
+            q, k, v, (k_u, k_c), (v_u, v_c)
+        )
+
+        self.assertEqual(len(seen_calls), 1)
+        (
+            q_shape,
+            k_shape,
+            cu_q,
+            cu_k,
+            max_q,
+            max_k,
+            cu_q_host,
+            cu_k_host,
+        ) = seen_calls[0]
+        self.assertEqual(q_shape, (8, 4, 16))
+        self.assertEqual(k_shape, (17, 2, 16))
+        self.assertEqual(cu_q, (0, 4, 8))
+        self.assertEqual(cu_k, (0, 7, 17))
+        self.assertEqual(max_q, 4)
+        self.assertEqual(max_k, 10)
+        self.assertEqual(cu_q_host, (0, 4, 8))
+        self.assertEqual(cu_k_host, (0, 7, 17))
+        torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+
+    def test_flash_attn_forward_varlen_passes_asymmetric_kv_bounds(self):
+        """FlashAttentionImpl.forward_varlen forwards distinct cu_seqlens_k and skips single-seq shortcut."""
+        from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
+
+        impl = flash_attn.FlashAttentionImpl(
+            num_heads=4, head_size=16, causal=False, softmax_scale=0.25, num_kv_heads=2
+        )
+        captured = {}
+
+        def fake_fa(*args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return args[0]
+
+        q = torch.randn(8, 4, 16)
+        k = torch.randn(17, 2, 16)
+        v = torch.randn(17, 2, 16)
+        cu_q = torch.tensor([0, 4, 8], dtype=torch.int32)
+        cu_k = torch.tensor([0, 7, 17], dtype=torch.int32)
+        with (
+            mock.patch.object(
+                flash_attn, "flash_attn_varlen_func", side_effect=fake_fa
+            ),
+            mock.patch.object(flash_attn, "fa_ver", 3),
+            mock.patch.object(
+                impl, "_request_skip_softmax_threshold", return_value=(False, None)
+            ),
+        ):
+            out = impl.forward_varlen(
+                q,
+                k,
+                v,
+                cu_seqlens=cu_q,
+                max_seqlen=4,
+                cu_seqlens_host=(0, 8),
+                cu_seqlens_k=cu_k,
+                max_seqlen_k=10,
+                cu_seqlens_k_host=(0, 7, 17),
+            )
+        self.assertIs(out, q)
+        self.assertIs(captured["kwargs"]["cu_seqlens_q"], cu_q)
+        self.assertIs(captured["kwargs"]["cu_seqlens_k"], cu_k)
+        self.assertEqual(captured["kwargs"]["max_seqlen_q"], 4)
+        self.assertEqual(captured["kwargs"]["max_seqlen_k"], 10)
+
+    def test_denoising_stage_batches_ragged_cfg_branches(self):
+        """_predict_noise_cfg_batched passes cfg_text_branches when branch lengths differ."""
+        stage = Cosmos3DenoisingStage(
+            transformer=types.SimpleNamespace(supports_ragged_cfg_batching=True),
+            scheduler=types.SimpleNamespace(),
+        )
+        captured = {}
+
+        def fake_run(**kw):
+            captured.update(kw)
+            return torch.tensor([2.0, 20.0])
+
+        stage._run_transformer = fake_run
+        out = stage._predict_noise_cfg_batched(
+            latents=torch.zeros(1),
+            timestep=torch.zeros(1),
+            cond_text_ids=torch.ones(1, 10, dtype=torch.long),
+            cond_text_mask=torch.ones(1, 10, dtype=torch.long),
+            uncond_text_ids=torch.zeros(1, 6, dtype=torch.long),
+            uncond_text_mask=torch.ones(1, 6, dtype=torch.long),
+            video_shape=(1, 1, 1),
+            fps=24.0,
+            guidance_scale=3.0,
+            cond_text_seq_len=10,
+            uncond_text_seq_len=6,
+        )
+        self.assertTrue(torch.allclose(out, torch.full((1,), 56.0)))
+        self.assertIsNone(captured["text_ids"])
+        self.assertIsNone(captured["text_mask"])
+        self.assertEqual(captured["cache_key"], "cfg_batched_ragged")
+        branches = captured["cfg_text_branches"]
+        self.assertEqual([b[0] for b in branches], ["uncond", "cond"])
+        self.assertEqual([b[3] for b in branches], [6, 10])
+
+
 if __name__ == "__main__":
     unittest.main()
