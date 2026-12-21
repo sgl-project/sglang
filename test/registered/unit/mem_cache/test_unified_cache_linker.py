@@ -673,7 +673,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         cache, backend, req, allocator = self._fixture()
         renewed = []
         backend.refresh_device_hits = True
-        backend.refresh_leases = renewed.extend
+        backend.refresh_leases = renewed.append
         self._enqueue(cache, req)
         backend.prefetch_futures[-1].set_result(True)
         cache.linker.check_prefetch_events()
@@ -681,9 +681,33 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         hit = self._request("hit")
         self._enqueue(cache, hit)
         self.assertEqual(hit.prefix_len, 6)
-        self.assertEqual(len(renewed), 3)
-        self.assertEqual(renewed[-1], cache.get_last_hash_value(hit.last_node))
+        self.assertEqual(len(renewed), 1)
+        self.assertEqual([t.name for t in renewed[0]], [PoolName.KV])
+        self.assertEqual(len(renewed[0][0].keys), 3)
+        self.assertEqual(
+            renewed[0][0].keys[-1], cache.get_last_hash_value(hit.last_node)
+        )
         self.assertEqual(len(backend.lookup_futures), 1)
+        self._assert_balanced(cache, allocator)
+
+    def test_resident_prefix_renews_hybrid_trailing_transfers(self):
+        cache, backend, req, allocator = self._fixture(swa=True, mamba=True)
+        renewed = []
+        backend.refresh_device_hits = True
+        backend.refresh_leases = renewed.append
+        self._enqueue(cache, req)
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+        hit = self._request("hit")
+        self._enqueue(cache, hit)
+        self.assertEqual(hit.prefix_len, 6)
+        self.assertEqual(len(renewed), 1)
+        by_pool = {t.name: t for t in renewed[0]}
+        self.assertEqual(set(by_pool), {PoolName.KV, PoolName.SWA, PoolName.MAMBA})
+        kv_keys = by_pool[PoolName.KV].keys
+        self.assertEqual(len(kv_keys), 6)
+        self.assertEqual(by_pool[PoolName.SWA].keys, kv_keys[-2:])
+        self.assertEqual(by_pool[PoolName.MAMBA].keys, kv_keys[-1:])
         self._assert_balanced(cache, allocator)
 
     def test_layer_wise_hit_needs_this_rank_to_hold_the_agreed_prefix(self):

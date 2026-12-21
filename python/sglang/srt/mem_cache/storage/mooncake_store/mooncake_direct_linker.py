@@ -347,28 +347,47 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.offload_thread.start()
 
-        self.refresh_device_hits = bool(refresh_s and self.offload_owner)
+        self.refresh_device_hits = bool(refresh_s and self.offload_pools)
         self._leases = (
             LeaseRefresher(refresh_s, self._renew_pages)
             if self.refresh_device_hits
             else None
         )
 
-    def refresh_leases(self, hashes: list[str]) -> None:
+    def refresh_leases(self, transfers: list[PoolTransfer]) -> None:
         if self._leases is not None:
-            self._leases.submit(hashes)
+            self._leases.submit(
+                [
+                    (transfer.name, key)
+                    for transfer in transfers
+                    for key in transfer.keys
+                ]
+            )
 
-    def _renew_pages(self, hashes: list[str]) -> None:
-        # Use the same key expansion and namespace as lookup. Tail-only
-        # components need their own window and cannot be renewed as full KV.
+    def _renew_pages(self, items: list[tuple[PoolName, str]]) -> None:
+        by_pool: dict[PoolName, list[str]] = {}
+        for pool_name, key in items:
+            by_pool.setdefault(pool_name, []).append(key)
+        transfers = [
+            PoolTransfer(name=pool_name, keys=keys)
+            for pool_name, keys in by_pool.items()
+        ]
         children = self.pool_group.resolve_transfers(
-            [PoolTransfer(name=PoolName.KV, keys=hashes)], allow_partial=True
+            transfers, allow_partial=True, allow_missing_kv=True
         )
+        offload_pools = getattr(self, "offload_pools", None)
+        keys: list[str] = []
         for child in children:
-            if child.hit_policy == PoolHitPolicy.ALL_PAGES:
-                keys, _ = self.storage._get_hybrid_page_component_keys(hashes, child)
-                if keys:
-                    self.storage._batch_exist(self.storage._tag_keys(keys))
+            if not child.keys or (
+                offload_pools is not None and child.name not in offload_pools
+            ):
+                continue
+            component_keys, _ = self.storage._get_hybrid_page_component_keys(
+                child.keys, child
+            )
+            keys.extend(self.storage._tag_keys(component_keys))
+        if keys:
+            self.storage._batch_exist(keys)
 
     def register_buffers(self) -> None:
         seen = set()
