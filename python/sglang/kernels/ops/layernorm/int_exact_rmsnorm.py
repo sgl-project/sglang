@@ -14,7 +14,13 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.numerics import int8_codes, int8_row_scale, rsqrt_portable, tree_sum
+from sglang.kernels.numerics import (
+    div_rn,
+    int8_codes,
+    int8_row_scale,
+    rsqrt_portable,
+    tree_sum,
+)
 
 
 @triton.jit
@@ -44,7 +50,8 @@ def _int_exact_rmsnorm_kernel(
         x = x.to(RO.dtype.element_ty)
         tl.store(RO + row * K + c, x, mask=m)
         x = x.to(tl.float32)
-    r = rsqrt_portable(tree_sum(x * x, P, LOG2) / K + eps)
+    ss = tree_sum(x * x, P, LOG2)
+    r = rsqrt_portable(div_rn(ss, tl.zeros_like(ss) + K) + eps)
     w = tl.load(W + c, mask=m, other=0.0).to(tl.float32)
     y = ((x * r) * w).to(Y.dtype.element_ty)
     tl.store(Y + row * K + c, y, mask=m)

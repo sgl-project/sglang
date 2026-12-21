@@ -21,7 +21,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.numerics import exp_portable
+from sglang.kernels.numerics import div_rn, exp_portable
 from sglang.kernels.ops.gemm.int_exact_gemm import _after
 
 # Measured on MI350X: prefill is fastest with 128-row tiles (128 / G tokens x G heads),
@@ -47,9 +47,12 @@ def _q8(x):
     """Per-row int8 quantization of an [R, D] fp32 tile: (int8 codes, fp32 scales)."""
     x = tl.where(tl.abs(x) < 1.1754943508222875e-38, 0.0, x)
     amax = tl.max(tl.abs(x), 1)
-    s = tl.maximum(tl.where(amax > 0, amax / 127.0, 1.0), 1.1754943508222875e-38)
+    s = tl.maximum(
+        tl.where(amax > 0, div_rn(amax, 127.0 + tl.zeros_like(amax)), 1.0),
+        1.1754943508222875e-38,
+    )
     q = tl.minimum(
-        tl.maximum((x / s[:, None] + 12582912.0) - 12582912.0, -127.0), 127.0
+        tl.maximum((div_rn(x, s[:, None]) + 12582912.0) - 12582912.0, -127.0), 127.0
     )
     return q.to(tl.int8), s
 
@@ -195,7 +198,7 @@ def _int_exact_attn_kernel(
                 p = tl.where(vis, exp_portable(tl.maximum(l - m[:, None], -30.0)), 0.0)
                 P = ((p * 127.0 + 12582912.0) - 12582912.0).to(tl.int32)
                 den += tl.sum(P, 1)
-                ratio = sv[None, :] / tl.where(valid, smax, 1.0)[:, None]
+                ratio = div_rn(sv[None, :], tl.where(valid, smax, 1.0)[:, None])
                 w = (((p * ratio) * 127.0 + 12582912.0) - 12582912.0).to(tl.int8)
                 v8 = tl.load(
                     VB + slot[:, None] * stride_vb + kvh * D + rd[None, :],
@@ -245,7 +248,9 @@ def _int_exact_attn_kernel(
                     mask=cnt == NSC - 1,
                     sem="relaxed",
                 )
-            o = (num.to(tl.float32) * smax_o[:, None]) / den.to(tl.float32)[:, None]
+            o = div_rn(
+                num.to(tl.float32) * smax_o[:, None], den.to(tl.float32)[:, None]
+            )
             tl.store(
                 O + srow[:, None] * D + rd[None, :],
                 o.to(O.dtype.element_ty),
@@ -275,7 +280,7 @@ def _int_exact_attn_out(
     else:
         for j in range(1, NS):
             smax = tl.maximum(smax, tl.load(SM_ + j * TH + row))
-    o = (num.to(tl.float32) * smax) / tl.load(DEN + row).to(tl.float32)
+    o = div_rn(num.to(tl.float32) * smax, tl.load(DEN + row).to(tl.float32))
     tl.store(O + row * D + rd, o.to(O.dtype.element_ty))
     if CLEAR:  # a persistent workspace: left zero for the next call
         tl.store(NUM + row * D + rd, tl.zeros([D], tl.int32))

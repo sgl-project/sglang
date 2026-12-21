@@ -16,7 +16,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.numerics import rsqrt_portable, tree_sum
+from sglang.kernels.numerics import div_rn, rsqrt_portable, tree_sum
 
 
 @triton.jit
@@ -194,7 +194,8 @@ def _int_exact_qk_norm_rope_kernel(
     base = X + tok * stride_x + hd * D
     x1 = tl.load(base + c).to(tl.float32)
     x2 = tl.load(base + HALF + c).to(tl.float32)
-    r = rsqrt_portable(tree_sum(x1 * x1 + x2 * x2, HALF, LOG2H) / D + eps)
+    ss = tree_sum(x1 * x1 + x2 * x2, HALF, LOG2H)
+    r = rsqrt_portable(div_rn(ss, tl.zeros_like(ss) + D) + eps)
     y1 = (
         ((x1 * r) * tl.load(W + c).to(tl.float32)).to(Y.dtype.element_ty).to(tl.float32)
     )

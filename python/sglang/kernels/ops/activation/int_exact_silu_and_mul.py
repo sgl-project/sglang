@@ -15,7 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.numerics import exp_portable, int8_codes, int8_row_scale
+from sglang.kernels.numerics import div_rn, exp_portable, int8_codes, int8_row_scale
 
 FUSED_CODES_MAX_WIDTH = 4096
 
@@ -30,7 +30,7 @@ def _int_exact_silu_and_mul_kernel(GU, A, I, n, BLOCK: tl.constexpr):
     g = tl.load(GU + row * 2 * I + col, mask=m, other=0.0).to(tl.float32)
     u = tl.load(GU + row * 2 * I + I + col, mask=m, other=0.0).to(tl.float32)
     e = exp_portable(tl.minimum(tl.maximum(-g, -80.0), 80.0))
-    tl.store(A + i, ((g / (1.0 + e)) * u).to(A.dtype.element_ty), mask=m)
+    tl.store(A + i, (div_rn(g, 1.0 + e) * u).to(A.dtype.element_ty), mask=m)
 
 
 @triton.jit
@@ -42,7 +42,7 @@ def _int_exact_silu_and_mul_codes_kernel(GU, A, Q, S, I, P: tl.constexpr):
     g = tl.load(GU + row * 2 * I + c, mask=m, other=0.0).to(tl.float32)
     u = tl.load(GU + row * 2 * I + I + c, mask=m, other=0.0).to(tl.float32)
     e = exp_portable(tl.minimum(tl.maximum(-g, -80.0), 80.0))
-    a = ((g / (1.0 + e)) * u).to(A.dtype.element_ty)
+    a = (div_rn(g, 1.0 + e) * u).to(A.dtype.element_ty)
     tl.store(A + row * I + c, a, mask=m)
     x = tl.where(m, a.to(tl.float32), 0.0)
     sc = int8_row_scale(x)

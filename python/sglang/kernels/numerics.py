@@ -169,23 +169,35 @@ def exp_portable(v):
 
 
 @triton.jit
+def div_rn(a, b):
+    """Correctly rounded fp32 a / b on any backend, broadcast. Triton's '/' may lower to a reciprocal multiply, which
+    is not correctly rounded (e.g. amax / 127 on 16k-wide rows on gfx950)."""
+    a, b = tl.broadcast(a.to(tl.float32), b.to(tl.float32))
+    return tl.math.div_rn(a, b)
+
+
+@triton.jit
 def int8_row_scale(x):
     """The int8 scale of a row [P] (fp32): amax / 127 by true division; subnormals count as zero
     (some devices flush them) and an all-zero row gets scale 1."""
     x = tl.where(tl.abs(x) < 1.1754943508222875e-38, 0.0, x)
     amax = tl.max(tl.abs(x), 0)
-    return tl.maximum(tl.where(amax > 0, amax / 127.0, 1.0), 1.1754943508222875e-38)
+    return tl.maximum(
+        tl.where(amax > 0, div_rn(amax, 127.0 + tl.zeros_like(amax)), 1.0),
+        1.1754943508222875e-38,
+    )
 
 
 @triton.jit
 def int8_codes(x, s):
     """round(x / s) half to even, clamped to [-127, 127], as int8 (x fp32, s broadcastable)."""
     x = tl.where(tl.abs(x) < 1.1754943508222875e-38, 0.0, x)
-    q = tl.minimum(tl.maximum((x / s + 12582912.0) - 12582912.0, -127.0), 127.0)
+    q = tl.minimum(tl.maximum((div_rn(x, s) + 12582912.0) - 12582912.0, -127.0), 127.0)
     return q.to(tl.int8)
 
 
 __all__ = [
+    "div_rn",
     "cuda_expf",
     "cuda_rsqrtf",
     "div_rn_f32",
