@@ -5,9 +5,10 @@ position is computed in prefill or decode; accuracy stays that of the bf16 model
 import unittest
 
 from sglang.srt.environ import envs
+from sglang.test import test_deterministic as deterministic_bench
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
-from sglang.test.test_deterministic import BenchArgs, test_deterministic
+from sglang.test.test_deterministic import BenchArgs
 from sglang.test.test_deterministic_utils import TestDeterministicBase
 
 register_amd_ci(est_time=600, stage="extra-a", runner_config="1-gpu-small-amd")
@@ -45,7 +46,8 @@ class TestIntExactInference(TestDeterministicBase, GSM8KMixin):
         args.test_mode = mode
         for name, value in overrides.items():
             setattr(args, name, value)
-        for result in test_deterministic(args):
+        # Called through its module: pytest would collect the imported test_deterministic.
+        for result in deterministic_bench.test_deterministic(args):
             self.assertEqual(result, 1)
 
     def test_radix_cache(self):

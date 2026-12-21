@@ -19,11 +19,17 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-s
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
+def _div(a, c):
+    # torch divides by a Python scalar as a multiply by its reciprocal (not correctly
+    # rounded); the kernels divide correctly rounded, so the reference divides by a tensor.
+    return torch.div(a, torch.full_like(a, float(c)))
+
+
 def _quant8_reference(x):
     x = x.float()
     x = torch.where(x.abs() < torch.finfo(torch.float32).tiny, torch.zeros_like(x), x)
     amax = x.abs().amax(-1)
-    s = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax))
+    s = torch.where(amax > 0, _div(amax, 127.0), torch.ones_like(amax))
     s = s.clamp(min=torch.finfo(torch.float32).tiny)
     q = torch.clamp(torch.round(x / s.unsqueeze(-1)), -127, 127).to(torch.int8)
     return q, s

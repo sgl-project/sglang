@@ -27,11 +27,17 @@ TINY = torch.finfo(torch.float32).tiny
 C = 12582912.0
 
 
+def _div(a, c):
+    # torch divides by a Python scalar as a multiply by its reciprocal (not correctly
+    # rounded); the kernels divide correctly rounded, so the reference divides by a tensor.
+    return torch.div(a, torch.full_like(a, float(c)))
+
+
 def _q8(x):
     """Per-row int8 codes (as float) and scales of x [..., D], the kernels' rounding."""
     x = torch.where(x.abs() < TINY, torch.zeros_like(x), x)
     amax = x.abs().amax(-1)
-    s = torch.where(amax > 0, amax / 127.0, torch.ones_like(amax)).clamp(min=TINY)
+    s = torch.where(amax > 0, _div(amax, 127.0), torch.ones_like(amax)).clamp(min=TINY)
     q = torch.clamp((x / s.unsqueeze(-1) + C) - C, -127.0, 127.0)
     return q, s
 

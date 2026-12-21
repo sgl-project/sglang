@@ -14,6 +14,12 @@ register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-s
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
+def _div(a, c):
+    # torch divides by a Python scalar as a multiply by its reciprocal (not correctly
+    # rounded); the kernels divide correctly rounded, so the reference divides by a tensor.
+    return torch.div(a, torch.full_like(a, float(c)))
+
+
 def _tree_sum(x):
     """Pairwise tree over the last dim, zero-padded to a power of two (element i with
     i + P / 2 first), one torch op per level so each add is rounded on its own."""
@@ -37,7 +43,7 @@ def _reference(x, w, eps, residual):
     if residual is not None:
         x = (x.float() + residual.float()).to(x.dtype)
     xf = x.float()
-    r = _rsqrt(_tree_sum(xf * xf) / x.shape[-1] + eps)
+    r = _rsqrt(_div(_tree_sum(xf * xf), x.shape[-1]) + eps)
     y = ((xf * r[:, None]) * w.float()[None, :]).to(x.dtype)
     return y, x
 
