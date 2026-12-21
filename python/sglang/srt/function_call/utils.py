@@ -141,19 +141,26 @@ def without_schema_identifiers(schema: Any) -> Any:
     return schema
 
 
-def resolve_local_ref(
-    ref: str, root_schema: Dict[str, Any]
-) -> Optional[Union[bool, Dict[str, Any]]]:
-    """Resolve a local JSON Pointer ``#/...`` against ``root_schema``."""
-    if not ref.startswith("#/"):
+def _local_ref_parts(ref: Any) -> Optional[List[str]]:
+    """Decode the URI fragment before interpreting JSON Pointer escapes."""
+    if not isinstance(ref, str) or not ref.startswith("#/"):
         return None
     try:
         pointer = unquote(ref[2:], errors="strict")
     except UnicodeDecodeError:
         return None
+    return [part.replace("~1", "/").replace("~0", "~") for part in pointer.split("/")]
+
+
+def resolve_local_ref(
+    ref: str, root_schema: Dict[str, Any]
+) -> Optional[Union[bool, Dict[str, Any]]]:
+    """Resolve a local JSON Pointer ``#/...`` against ``root_schema``."""
+    parts = _local_ref_parts(ref)
+    if parts is None:
+        return None
     value: Any = root_schema
-    for part in pointer.split("/"):
-        key = part.replace("~1", "/").replace("~0", "~")
+    for key in parts:
         if not isinstance(value, dict) or key not in value:
             return None
         value = value[key]
@@ -369,13 +376,9 @@ def _reachable_definitions(
             continue
         visited.add(id(node))
         pending.extend(_iter_subschemas(node, with_definitions=False))
-        ref = node.get("$ref")
-        if not (isinstance(ref, str) and ref.startswith("#/")):
+        parts = _local_ref_parts(node.get("$ref"))
+        if parts is None:
             continue
-        parts = [
-            part.replace("~1", "/").replace("~0", "~")
-            for part in unquote(ref[2:]).split("/")
-        ]
         definitions = collected.get(parts[0], {})
         if len(parts) > 1 and parts[1] in definitions:
             reached[parts[0]].add(parts[1])

@@ -47,6 +47,20 @@ class TestLocalizeRootRefs(CustomTestCase):
         argument = {"$ref": "#/properties/%FF"}
         self.assertEqual(localize_root_refs(argument, root), argument)
 
+    def test_definition_hoisting_distinguishes_invalid_utf8_from_replacement(self):
+        definitions = {"\ufffd": {"type": "integer"}, "ok": {"type": "string"}}
+        for token in ("%FF", "%EF%BF%BD"):
+            with self.subTest(token=token):
+                schema = {
+                    "properties": {
+                        "a": {"$ref": f"#/$defs/{token}", "$defs": definitions},
+                        "b": {"$ref": "#/$defs/ok"},
+                    }
+                }
+                hoist_json_schema_defs(schema)
+                expected = {"ok": definitions["ok"]} if token == "%FF" else definitions
+                self.assertEqual(schema["$defs"], expected)
+
 
 class TestJsonSchemaConstraint(unittest.TestCase):
     """Test JSON schema constraint generation for tool choices"""
