@@ -698,5 +698,144 @@ class TestDraftKVRingReads(CustomTestCase):
                     b.set_draft_kv_ring(ring)
 
 
+class TestPreStridedPageTableGather(CustomTestCase):
+    """Page-strided gather must be bit-identical to full gather + slice."""
+
+    def _make_backend(self, req, page_size, *, mapping=None):
+        runner = _DraftWidthModelRunner(
+            algorithm=SpeculativeAlgorithm.NONE,
+            is_draft_worker=False,
+            sample_from_anchor=False,
+        )
+        runner.page_size = page_size
+        runner.req_to_token_pool = SimpleNamespace(
+            row_width=req.shape[1], req_to_token=req
+        )
+        if mapping is not None:
+            runner.sliding_window_size = 64
+            runner.token_to_kv_pool = SimpleNamespace(
+                layer_router=SimpleNamespace(
+                    routes_to=lambda kind: kind == IdSpaceKind.SLIDING_WINDOW
+                )
+            )
+            runner.runner_ids = SimpleNamespace(
+                is_translating=False, ids_in=lambda _kind, ids: mapping[ids]
+            )
+        spec = SimpleNamespace(
+            speculative_algorithm=SpeculativeAlgorithm.NONE.name,
+            speculative_eagle_topk=None,
+            speculative_num_draft_tokens=None,
+        )
+        parallel = SimpleNamespace(
+            attn_cp_size=1,
+            attn_tp_size=1,
+            enable_prefill_cp=False,
+            attn_dp_enabled=False,
+            dcp_enabled=False,
+        )
+        execution = SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=False)
+        )
+        model = SimpleNamespace(is_embedding=False)
+        schedule = SimpleNamespace(
+            chunked_prefill_size=-1, prefill_only_disable_kv_cache=False
+        )
+        memory = SimpleNamespace(disable_radix_cache=False)
+        modules = {
+            "sgl_fa3": _fake_attention_module("sgl_fa3", with_scheduler_metadata=True),
+            "sglang.kernels.ops.attention.flash_attention_v4": _fake_attention_module(
+                "sglang.kernels.ops.attention.flash_attention_v4"
+            ),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(flashattention_module, "get_spec", return_value=spec),
+            patch.object(model_runner_module, "get_spec", return_value=spec),
+            patch.object(spec_utils, "get_spec", return_value=spec),
+            patch.object(flashattention_module, "get_parallel", return_value=parallel),
+            patch.object(flashattention_module, "get_exec", return_value=execution),
+            patch.object(flashattention_module, "get_model", return_value=model),
+            patch.object(flashattention_module, "get_schedule", return_value=schedule),
+            patch.object(flashattention_module, "get_memory", return_value=memory),
+            patch.object(flashattention_module, "get_kv_shard_pool", return_value=None),
+            patch.object(
+                flashattention_module, "get_device_capability", return_value=(8, 0)
+            ),
+        ):
+            return FlashAttentionBackend(runner, fa_impl_ver=3)
+
+    def test_plain_and_swa_tables_match(self):
+        ps_options = (1, 16, 64)
+        max_lens = (1, 15, 16, 17, 64, 1000)
+        bucket = 1024
+        req = torch.randint(0, 1_000_000, (6, bucket), dtype=torch.int32)
+        rows = torch.tensor([5, 0, 3, 1])
+        mapping = torch.randint(0, 1_000_000, (1_000_000,), dtype=torch.int32)
+        fb = SimpleNamespace(req_pool_indices=rows)
+
+        for ps in ps_options:
+            backend = self._make_backend(req, page_size=ps)
+            for max_len in max_lens:
+                with self.subTest(page_size=ps, max_len=max_len):
+                    expected = req[rows, :max_len][:, ::ps] // ps
+                    got = backend._gather_page_table(fb, max_len, True)
+                    self.assertEqual(got.shape, expected.shape)
+                    self.assertTrue(got.is_contiguous())
+                    self.assertTrue(torch.equal(got // ps, expected))
+                    # SWA mapping is element-wise; pre-striding is equivalent.
+                    self.assertTrue(
+                        torch.equal(
+                            mapping[got] // ps,
+                            mapping[req[rows, :max_len]][:, ::ps] // ps,
+                        )
+                    )
+
+    def test_eager_extend_and_swa_metadata(self):
+        ps, max_len, bs = 16, 80, 3
+        req = torch.randint(0, 1_000_000, (8, max_len + 7), dtype=torch.int32)
+        mapping = torch.randint(0, 1_000_000, (1_000_000,), dtype=torch.int32)
+        backend = self._make_backend(req, page_size=ps, mapping=mapping)
+        backend._get_swa_write_locations = lambda _fb: None
+        backend._maybe_init_local_attn_metadata = lambda *_a: None
+        backend._compute_scheduler_metadata = lambda *_a: None
+
+        rows = torch.tensor([7, 2, 5])
+        seq_lens = torch.tensor([max_len, 33, 19], dtype=torch.int64)
+        extend_prefix_lens_cpu = [64, 17, 0]
+        extend_seq_lens_cpu = [16, 16, 19]
+        expand = torch.tensor(extend_seq_lens_cpu, dtype=torch.int64)
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens,
+            batch_size=bs,
+            req_pool_indices=rows,
+            extend_seq_lens=expand,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+            encoder_lens=None,
+            spec_info=None,
+            ragged_verify_layout=None,
+        )
+        with patch.object(flashattention_module, "is_cp_sharded_padded", lambda: False):
+            backend.init_forward_metadata(fb)
+        full = req[rows, :max_len]
+        self.assertEqual(backend.forward_metadata.max_seq_len_q, 19)
+        self.assertEqual(
+            backend.forward_metadata.cu_seqlens_q.tolist(), [0, 16, 32, 51]
+        )
+        self.assertTrue(backend.forward_metadata.page_table.is_contiguous())
+        self.assertTrue(backend.forward_metadata.swa_page_table.is_contiguous())
+        self.assertTrue(
+            torch.equal(backend.forward_metadata.page_table, full[:, ::ps] // ps)
+        )
+        self.assertTrue(
+            torch.equal(
+                backend.forward_metadata.swa_page_table,
+                mapping[full][:, ::ps] // ps,
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

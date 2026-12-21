@@ -228,6 +228,7 @@ class FlashAttentionBackend(AttentionBackend):
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
     _draft_kv_ring: Optional[DFlashDraftKVRing] = None
     _ring_page_cols: Optional[torch.Tensor] = None
+    local_attn_builder = None
 
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
     # KV-index buffers directly, so it needs no backend-private replay state.
@@ -1370,6 +1371,26 @@ class FlashAttentionBackend(AttentionBackend):
                 )
         return metadata.page_table
 
+    def _gather_page_table(
+        self,
+        forward_batch: ForwardBatch,
+        max_seq_len_k: int,
+        pre_strided: bool,
+    ) -> torch.Tensor:
+        """Gather the page table, optionally pre-strided to page starts.
+
+        With ``pre_strided`` this returns ``req_to_token[rows, :max:page_size]``
+        directly instead of materializing the full token table and slicing it
+        afterwards, which is identical but avoids the transient [bs, max_k]
+        int32 allocation (and its bandwidth cost) on mixed prefill+decode.
+        """
+        req_pool_indices = forward_batch.req_pool_indices
+        if not pre_strided:
+            return self.req_to_token_pool.req_to_token[req_pool_indices, :max_seq_len_k]
+        return self.req_to_token_pool.req_to_token[
+            req_pool_indices, : max_seq_len_k : self.page_size
+        ]
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
         if self._use_mla_dcp():
@@ -1379,6 +1400,15 @@ class FlashAttentionBackend(AttentionBackend):
         seqlens_in_batch = forward_batch.seq_lens
         batch_size = forward_batch.batch_size
         device = seqlens_in_batch.device
+        pre_strided = (
+            self.page_size > 1
+            and self._draft_kv_ring is None
+            and not self.runner_ids.is_translating
+            and getattr(self, "local_attn_builder", None) is None
+            and self._kv_shard_pool is None
+            and forward_batch.encoder_lens is None
+            and not is_cp_sharded_padded()
+        )
         # Eager (non-cuda-graph) path: max_seq_len_k only feeds Python-side
         # page-table slicing and the scheduler_metadata heuristic -- never the
         # kernel. Use the CPU mirror when published; otherwise the static
@@ -1410,9 +1440,9 @@ class FlashAttentionBackend(AttentionBackend):
                         ),
                         (1, 0),
                     )
-                    metadata.page_table = self.req_to_token_pool.req_to_token[
-                        forward_batch.req_pool_indices, : metadata.max_seq_len_k
-                    ]
+                    metadata.page_table = self._gather_page_table(
+                        forward_batch, metadata.max_seq_len_k, pre_strided
+                    )
                 elif self.speculative_num_steps == 0:
                     # Draft-extend's idle batch (padded for DP MLP-sync) has no
                     # tree; build plain metadata (padded output is discarded).
@@ -1424,9 +1454,9 @@ class FlashAttentionBackend(AttentionBackend):
                     metadata.cu_seqlens_k = torch.nn.functional.pad(
                         torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
                     )
-                    metadata.page_table = self.req_to_token_pool.req_to_token[
-                        forward_batch.req_pool_indices, : metadata.max_seq_len_k
-                    ]
+                    metadata.page_table = self._gather_page_table(
+                        forward_batch, metadata.max_seq_len_k, pre_strided
+                    )
                 else:
                     metadata.cache_seqlens_int32 = (seqlens_in_batch).to(torch.int32)
                     metadata.max_seq_len_q = self.topk
@@ -1444,9 +1474,9 @@ class FlashAttentionBackend(AttentionBackend):
                         ),
                         (1, 0),
                     )
-                    metadata.page_table = self.req_to_token_pool.req_to_token[
-                        forward_batch.req_pool_indices, : metadata.max_seq_len_k
-                    ]
+                    metadata.page_table = self._gather_page_table(
+                        forward_batch, metadata.max_seq_len_k, pre_strided
+                    )
                     metadata_expand = FlashAttentionMetadata()
                     decode_length = self.speculative_step_id + 1
                     metadata_expand.cache_seqlens_int32 = torch.full(
@@ -1487,9 +1517,9 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.cu_seqlens_k = torch.nn.functional.pad(
                     torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
                 )
-                metadata.page_table = self.req_to_token_pool.req_to_token[
-                    forward_batch.req_pool_indices, : metadata.max_seq_len_k
-                ]
+                metadata.page_table = self._gather_page_table(
+                    forward_batch, metadata.max_seq_len_k, pre_strided
+                )
 
                 if self.is_prefill_aware_swa and self.has_swa:
                     pa_max_len = min(
@@ -1565,9 +1595,9 @@ class FlashAttentionBackend(AttentionBackend):
                         ),
                         (1, 0),
                     )
-                metadata.page_table = self.req_to_token_pool.req_to_token[
-                    forward_batch.req_pool_indices, : metadata.max_seq_len_k
-                ]
+                metadata.page_table = self._gather_page_table(
+                    forward_batch, metadata.max_seq_len_k, pre_strided
+                )
 
                 self._maybe_init_local_attn_metadata(metadata, device)
             else:
@@ -1587,9 +1617,9 @@ class FlashAttentionBackend(AttentionBackend):
                     ),
                     (1, 0),
                 )
-                metadata.page_table = self.req_to_token_pool.req_to_token[
-                    forward_batch.req_pool_indices, : metadata.max_seq_len_k
-                ]
+                metadata.page_table = self._gather_page_table(
+                    forward_batch, metadata.max_seq_len_k, pre_strided
+                )
 
                 metadata_expand = FlashAttentionMetadata()
 
@@ -1643,9 +1673,9 @@ class FlashAttentionBackend(AttentionBackend):
                 torch.cumsum(seqlens_in_batch, dim=0, dtype=torch.int32), (1, 0)
             )
 
-            metadata.page_table = self.req_to_token_pool.req_to_token[
-                forward_batch.req_pool_indices, : metadata.max_seq_len_k
-            ]
+            metadata.page_table = self._gather_page_table(
+                forward_batch, metadata.max_seq_len_k, pre_strided
+            )
             if is_cp_sharded_padded():
                 # Project cache rows to this rank's local rows; null rows stay.
                 metadata.page_table = get_cp_sharded_padded_cache_transfer_indices(
@@ -1776,18 +1806,27 @@ class FlashAttentionBackend(AttentionBackend):
 
         # Convert the page table to a strided format which is needed by FA3 API
         if self.page_size > 1 and not _unified_read:
-            self.strided_indices = torch.arange(
-                0, metadata.page_table.shape[1], self.page_size, device=self.device
-            )
+            if pre_strided:
+                # The gather above already selected page-aligned token slots;
+                # only the page-index reduction is left.
+                metadata.page_table = metadata.page_table // self.page_size
 
-            if self.use_sliding_window_kv_pool:
-                metadata.swa_page_table = (
-                    metadata.swa_page_table[:, self.strided_indices] // self.page_size
+                if self.use_sliding_window_kv_pool:
+                    metadata.swa_page_table = metadata.swa_page_table // self.page_size
+            else:
+                self.strided_indices = torch.arange(
+                    0, metadata.page_table.shape[1], self.page_size, device=self.device
                 )
 
-            metadata.page_table = (
-                metadata.page_table[:, self.strided_indices] // self.page_size
-            )
+                if self.use_sliding_window_kv_pool:
+                    metadata.swa_page_table = (
+                        metadata.swa_page_table[:, self.strided_indices]
+                        // self.page_size
+                    )
+
+                metadata.page_table = (
+                    metadata.page_table[:, self.strided_indices] // self.page_size
+                )
 
             if (
                 self.topk > 1
