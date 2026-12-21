@@ -243,6 +243,8 @@ class TestGlm4vDecodeImageSizes(CustomTestCase):
             video_start_token_id=52,
             video_end_token_id=53,
             vision_config=NS(spatial_merge_size=2),
+            rope_parameters={"mrope_section": [8, 12, 12]},
+            to_dict=lambda: {"model_type": "glm4v", "architectures": ["Glm4vForConditionalGeneration"]},
         )
         fake_proc = NS(
             tokenizer=_GlmFakeTokenizer(),
@@ -297,6 +299,16 @@ class TestGlm4vDecodeImageSizes(CustomTestCase):
         # 2. Override max_image_tokens=64 -> 560x280 shrinks to 50 tokens
         proc_small = self._make_processor({"max_image_tokens": 64})
         self.assertTrue(proc_small.supports_image_size_only_decode)
+        # Even with identical hf_config and mm_process_config, differing effective
+        # image_processor parameters must produce distinct processor fingerprints.
+        from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
+
+        proc_alt = self._make_processor()
+        proc_alt._processor.image_processor.max_image_tokens = 64
+        self.assertNotEqual(
+            build_processor_fingerprint(proc_default, proc_default.hf_config),
+            build_processor_fingerprint(proc_alt, proc_alt.hf_config),
+        )
         out_small = asyncio.run(
             proc_small.process_mm_data_from_image_sizes_async(
                 image_sizes=[ImageSizeSpec(560, 280, _SHA)],
@@ -333,6 +345,30 @@ class TestGlm4vDecodeImageSizes(CustomTestCase):
                 {"custom_unknown_option": 1}
             ).supports_image_size_only_decode
         )
+
+    def test_glm4v_non_mrope_model_returns_none_positions_and_fingerprint_differs(self):
+        from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
+
+        proc_no_mrope = self._make_processor({})
+        proc_no_mrope.hf_config.rope_scaling = None
+        proc_no_mrope.hf_config.rope_parameters = None
+        out = asyncio.run(
+            proc_no_mrope.process_mm_data_from_image_sizes_async(
+                image_sizes=[ImageSizeSpec(560, 280, _SHA)],
+                input_text=[1, 48, 50, 49, 2],
+                request_obj=NS(),
+            )
+        )
+        self.assertIsNone(out.mrope_positions)
+        self.assertIsNone(out.mrope_position_delta)
+
+        # Heterogeneous max_image_tokens must produce distinct fingerprints so
+        # sgl-router can reject mismatched P/D pairs.
+        proc_default = self._make_processor({})
+        fp_default = build_processor_fingerprint(proc_default, proc_default.hf_config)
+        proc_small = self._make_processor({"max_image_tokens": 64})
+        fp_small = build_processor_fingerprint(proc_small, proc_small.hf_config)
+        self.assertNotEqual(fp_default, fp_small)
 
 
 if __name__ == "__main__":

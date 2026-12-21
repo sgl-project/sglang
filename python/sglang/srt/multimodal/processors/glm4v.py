@@ -994,16 +994,23 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             else:
                 expanded_ids.append(tid)
 
-        input_ids_tensor = torch.tensor(expanded_ids, dtype=torch.long)
-        image_grid_thw = torch.tensor(grids, dtype=torch.long)
-        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
-            input_ids=input_ids_tensor.unsqueeze(0),
-            hf_config=self.hf_config,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=None,
-            attention_mask=torch.ones((1, len(expanded_ids)), dtype=torch.long),
-        )
-        mrope_positions = mrope_positions.squeeze(1)
+        if _glm4v_uses_mrope(self.hf_config):
+            input_ids_tensor = torch.tensor(expanded_ids, dtype=torch.long)
+            image_grid_thw = torch.tensor(grids, dtype=torch.long)
+            mrope_positions, mrope_position_delta = (
+                MRotaryEmbedding.get_rope_index_glm4v(
+                    input_ids=input_ids_tensor.unsqueeze(0),
+                    hf_config=self.hf_config,
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=None,
+                    attention_mask=torch.ones(
+                        (1, len(expanded_ids)), dtype=torch.long
+                    ),
+                )
+            )
+            mrope_positions = mrope_positions.squeeze(1)
+        else:
+            mrope_positions, mrope_position_delta = None, None
 
         cfg_key = ",".join(
             f"{k}={v!r}" for k, v in sorted((self.image_config or {}).items())
