@@ -36,8 +36,13 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
+from sglang.srt.speculative.dflash_draft_ring import (
+    DFlashDraftKVRing,
+    build_draft_kv_ring,
+)
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+from sglang.srt.speculative.dflash_utils import dspark_split_accept_group
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
     DPSpecPrefillCoordinationPlan,
 )
@@ -55,10 +60,6 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     DSV4_DRAFT_ATTENTION_BACKEND,
     draft_uses_compressed_kv_attention,
     resolve_runtime_config,
-)
-from sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv import (
-    DeferredDraftKVStore,
-    maybe_build_deferred_draft_kv,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
@@ -79,9 +80,6 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
     alloc_verify_window,
     dp_global_verify_tier_num_tokens,
     idle_ragged_layout,
-)
-from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph import (
-    DsparkSamplingAcceptGraph,
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
@@ -180,33 +178,32 @@ def _validate_dp_deepep_draft(draft_spec: DraftParallelSpec) -> None:
         )
 
 
-def sim_draw_ahead_enabled(
-    simulated_num_correct_drafts: Optional[torch.Tensor],
-) -> bool:
-    """SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD, only under simulated acceptance: with
-    real acceptance there is no draw, so the step order stays as it was."""
-    return (
-        envs.SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD.get()
-        and simulated_num_correct_drafts is not None
-    )
-
-
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
-    _sampling_accept_graph = None
     _rejection_noise = None
-    _sim_draw_ahead = False
-    num_sim_draws_ahead = 0
+    _sim_step_raw = None
+    _sim_seed_buf = None
     _prepare_inputs_once = False
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
-    _verify_inputs_ready = None
     _draft_weight_update_error = None
     _runtime = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
+
+    def refresh_weight_copies(self) -> None:
+        if not self._hosts_draft:
+            return
+
+        from sglang.srt.models.dspark import _refresh_mxfp8_weight_cache
+        from sglang.srt.models.dspark_mla import MLADSparkModel
+
+        if isinstance(self.draft_model, MLADSparkModel):
+            head = self.draft_model.lm_head
+            if head is not None:
+                _refresh_mxfp8_weight_cache(weight=head.weight, owner=head)
 
     def __init__(
         self,
@@ -225,6 +222,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.page_size = get_schedule().page_size
         self.device = target_worker.device
         self._draft_worker = None
+        self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
@@ -330,6 +328,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self.draft_model = bundle.draft_model
         self._draft_sampler = None
+        self._draft_sampler_buffers = None
 
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dspark_quarot import (
@@ -369,6 +368,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         parallel = get_parallel()
         self._tp_sync = SpecTpSync(get_dp_tp_group())
+        self._split_accept_group = dspark_split_accept_group()
         self._draft_graph_group = (
             self.draft_parallel_layout.tp_group or parallel.tp_group
         )
@@ -433,8 +433,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
             online_confidence=self._acceptance_estimator is not None,
         )
+        self._compact_attention_dp = False
+        # NPU validates once the target backend can declare its capability.
         if (
-            get_parallel().attn_dp_enabled
+            not _is_npu
+            and get_parallel().attn_dp_enabled
             and not self._draft_is_moe
             and self._verify_planner.is_compact_mode
             and self._decode_graph_allowed
@@ -455,18 +458,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_pos_offsets=self._block_pos_offsets,
         )
         self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
-        # The step's simulated correct-draft count, read by the eager and graph accepts.
-        self._simulated_num_correct_drafts = (
-            torch.zeros((1,), dtype=torch.int64, device=self.device)
-            if self._simulate_acc_len > 0
-            else None
-        )
-        # The simulated acceptance draw (and sim bonus seed) before the draft launch,
-        # where the host waits on the previous verify anyway; off with real acceptance.
-        self._sim_draw_ahead = sim_draw_ahead_enabled(
-            self._simulated_num_correct_drafts
-        )
-        self.num_sim_draws_ahead = 0
+        # The step's simulated correct-draft count and bonus seed packed contiguously
+        # so a single async H2D copy updates both.
+        if self._simulate_acc_len > 0:
+            self._sim_step_raw: Optional[torch.Tensor] = torch.zeros(
+                (4,), dtype=torch.int32, device=self.device
+            )
+            self._simulated_num_correct_drafts: Optional[torch.Tensor] = (
+                self._sim_step_raw[:2].view(torch.int64)
+            )
+            self._sim_seed_buf: Optional[torch.Tensor] = self._sim_step_raw[2:3]
+        else:
+            self._sim_step_raw = None
+            self._simulated_num_correct_drafts = None
+            self._sim_seed_buf = None
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
         self._sharded_accept = (
@@ -498,8 +503,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             acceptance_estimator=self._acceptance_estimator,
         )
         self._verify_epilogue = None
-        self._deferred_draft_kv: Optional[DeferredDraftKVStore] = None
-        self._sampling_accept_graph: Optional[DsparkSamplingAcceptGraph] = None
         # Counter-based draws from the server seed: every TP rank draws the same coins,
         # so no accept broadcast is needed.
         self._rejection_noise = (
@@ -508,31 +511,41 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
-        # SGLANG_OPT_DSV41_TARGET_METADATA_EARLY: the static verify's inputs are final
-        # after the head; the target runner stages their metadata beside the draft.
-        self._verify_inputs_ready: Optional[torch.cuda.Event] = (
-            torch.cuda.Event()
-            if envs.SGLANG_OPT_DSV41_TARGET_METADATA_EARLY.get()
-            and self._verify_planner.mode_value == "static"
-            and not get_parallel().attn_dp_enabled
-            and torch.device(self.device).type == "cuda"
-            else None
-        )
+        self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
         static_mode = (
             self._verify_planner.mode_value == "static"
             and not get_parallel().attn_dp_enabled
             and get_parallel().pp_size == 1
         )
         dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
+        from sglang.srt.models.dspark_mla import MLADSparkModel
+
+        self._enable_ring_static_epilogue = (
+            static_mode
+            and not dsv41_static
+            and is_cuda()
+            and get_spec().speculative_dflash_draft_kv_ring
+            and isinstance(self.draft_model, MLADSparkModel)
+            and envs.SGLANG_ML4_DSPARK_STATIC_RUNTIME.get()
+        )
+        if self._enable_ring_static_epilogue:
+            self._prepare_inputs_once = True
+            if self._rejection_noise is None:
+                self._rejection_noise = make_rejection_noise(
+                    self.target_worker.random_seed, self.device
+                )
         # The KV pools do not exist yet; alloc_memory_pool checks that the draft
         # really folds once they do.
         self._static_epilogue_needs_draft_fold = (
             static_mode
             and not dsv41_static
+            and not self._enable_ring_static_epilogue
             and getattr(self.draft_model, "folds_static_verify_commit", False)
         )
         static_epilogue_supported = (
-            dsv41_static or self._static_epilogue_needs_draft_fold
+            dsv41_static
+            or self._static_epilogue_needs_draft_fold
+            or self._enable_ring_static_epilogue
         )
         # ROCm (V4.1 target only): inside a HIP graph the accept-site TP broadcasts
         # need the group's pynccl communicator
@@ -542,29 +555,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             and (is_cuda() or _is_npu or (is_cuda_alike() and target_is_dsv41))
         ):
             max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
-            self._deferred_draft_kv = maybe_build_deferred_draft_kv(
-                static_verify=static_epilogue_supported,
-                draft_is_moe=self._draft_is_moe,
-                max_bs=max_bs,
-                stride=self.verify_num_draft_tokens,
-                device=self.device,
-                kv_injector=self._kv_injector,
-                target_model=self.model_runner.model,
-            )
             self._verify_epilogue = DsparkVerifyEpilogue(
                 max_bs=max_bs,
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
                 device=self.device,
                 tp_sync=self._tp_sync,
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+                sim_seed_buf=self._sim_seed_buf,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
-                fused_accept_tail=envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get(),
-                accept_tail_min_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS.get(),
-                accept_tail_max_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS.get(),
-                deferred_draft_kv=self._deferred_draft_kv,
                 post_fold=(
                     static_epilogue_supported
-                    and envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
+                    and (
+                        envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
+                        or self._enable_ring_static_epilogue
+                    )
                 ),
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
@@ -585,19 +589,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                     ),
                 ),
             )
-            if (
-                envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
-                and static_epilogue_supported
-                and is_cuda()
-            ):
-                self._sampling_accept_graph = DsparkSamplingAcceptGraph(
-                    epilogue=self._verify_epilogue,
-                    resolve_draft_sampler=lambda: self._draft_sampler,
-                    tp_sync=self._tp_sync,
-                    block_verification=get_spec().speculative_use_block_verification,
-                    device=self.device,
-                    rejection_noise=self._rejection_noise,
-                )
 
         self._simulate_acc_greedy = (
             self._simulate_acc_len > 0 and envs.SGLANG_SIMULATE_ACC_GREEDY.get()
@@ -630,8 +621,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             verify_epilogue=self._verify_epilogue,
             simulate_acc_len=self._simulate_acc_len,
             simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            sim_step_raw=self._sim_step_raw,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
+            split_accept_group=self._split_accept_group,
         )
 
         self._need_mamba_verify_commit = False
@@ -776,6 +769,17 @@ class DSparkWorkerV2(BaseSpecWorker):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
         )
+        if get_spec().speculative_dflash_draft_kv_ring:
+            self.draft_kv_ring = build_draft_kv_ring(
+                pool=self.draft_model_runner.token_to_kv_pool,
+                draft_hf_config=self.draft_model_runner.model_config.hf_config,
+                req_to_token_rows=(
+                    self.model_runner.req_to_token_pool.req_to_token.shape[0]
+                ),
+                block_size=self.verify_num_draft_tokens,
+                device=self.device,
+            )
+            self._kv_injector.draft_kv_ring = self.draft_kv_ring
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
         ):
@@ -784,11 +788,33 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "but its FULL KV slots are not the target's unremapped slots"
             )
 
+    def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
+        # A ring holds no prefix: a cached prefix brings no draft KV back.
+        if self.draft_kv_ring is not None:
+            return HiCacheDraftPlan()
+        return super()._build_hicache_draft_plan()
+
     def init_attention_backends(self):
         if not self._hosts_draft:
             return
+        if self._verify_planner.is_compact_mode and get_parallel().attn_dp_enabled:
+            self._compact_attention_dp = getattr(
+                self.model_runner.attn_backend, "dspark_dsa_ragged_verify", False
+            )
+            if (
+                not self._compact_attention_dp
+                and not self._draft_is_moe
+                and self._decode_graph_allowed
+            ):
+                raise ValueError(
+                    "DSpark dense-draft compact verify under attention DP requires "
+                    "a target attention backend with compact DP graph support. "
+                    "Use SGLANG_RAGGED_VERIFY_MODE=static or disable decode graphs."
+                )
         with draft_pp_context(), self._draft_context():
             self._draft_worker.init_attention_backends()
+        if self.draft_kv_ring is not None:
+            self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
             target_model=self.target_worker.model_runner.model,
             draft_model=self.draft_model,
@@ -839,14 +865,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
-            deferred_draft_kv = self._deferred_draft_kv
-            if deferred_draft_kv is not None:
-                deferred_draft_kv.attach_draft(self.draft_model_runner, self._proposer)
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
-            if deferred_draft_kv is not None:
-                deferred_draft_kv.disarm()
+
+    def set_draft_sampler_buffers(self, buffers) -> None:
+        self._draft_sampler_buffers = buffers
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(
@@ -865,18 +889,51 @@ class DSparkWorkerV2(BaseSpecWorker):
                 if self._verify_epilogue is not None
                 else None
             ),
+            buffers=self._draft_sampler_buffers,
             acceptance_estimator=self._acceptance_estimator,
             base_logits_layout=self._proposer.base_logits_layout,
+            fold_verify_ids=self._enable_ring_static_epilogue,
+            verify_ids_out=self._target_verify_input_ids(),
         )
+
+    def _target_verify_input_ids(self) -> Optional[torch.Tensor]:
+        """The target verify graphs' input_ids slot as the mid fold's
+        [max_bs, gamma + 1] verify ids, so the verify replay copies none; or None."""
+        if not envs.SGLANG_OPT_DSV41_DSPARK_MID_FOLD.get():
+            return None
+        runner = self.target_worker.model_runner.decode_cuda_graph_runner
+        max_bs = max(get_exec().graph.cuda_graph_config.decode.bs)
+        width = self.gamma + 1
+        input_ids = None if runner is None else runner.buffers.input_ids
+        eligible = (
+            input_ids is not None
+            and runner.private_input_ids
+            and runner.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not runner.ragged_verify_mode
+            and runner.captured_req_width == width
+            and self.verify_num_draft_tokens == width
+            and input_ids.dtype == torch.int64
+            and input_ids.is_contiguous()
+            and input_ids.numel() >= max_bs * width
+        )
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DSpark verify ids written in place into the verify graph inputs: %s.",
+                (
+                    "on"
+                    if eligible
+                    else "off (no private input_ids slot of the verify layout)"
+                ),
+            )
+        if not eligible:
+            return None
+        return input_ids[: max_bs * width].view(max_bs, width)
 
     def clear_cache_pool(self):
         if not self._hosts_draft:
             return
         if self._runtime is not None:
             self._runtime.reset_cache()
-        # The staged rows' slots were just freed.
-        if self._deferred_draft_kv is not None:
-            self._deferred_draft_kv.disarm()
 
     def set_dspark_forced_budget_frac(self, frac: Optional[float]) -> None:
         if not self._hosts_draft:
@@ -1067,11 +1124,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
     def _dp_verify_tier_num_tokens(self, batch: ScheduleBatch) -> Optional[int]:
-        if not (
-            self._draft_is_moe
-            and get_parallel().attn_dp_enabled
-            and batch.global_num_tokens is not None
-            and self._verify_planner.is_compact_mode
+        if batch.global_num_tokens is None or not (
+            self._compact_attention_dp
+            or (
+                self._draft_is_moe
+                and get_parallel().attn_dp_enabled
+                and self._verify_planner.is_compact_mode
+            )
         ):
             return None
         return dp_global_verify_tier_num_tokens(
@@ -1100,27 +1159,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             new_seq_lens=next_draft_input.new_seq_lens,
         )
 
-    def _stage_target_verify_metadata(
-        self, *, batch: ScheduleBatch, verify_window, seq_lens_cpu
-    ) -> None:
-        """Right after the draft graph's launch; the sources are the tensors the verify
-        batch uses, and the side stream waits only for the head (_verify_inputs_ready)."""
-        target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
-        if target_runner is None:
-            return
-        target_runner.stage_verify_metadata_early(
-            seq_lens=batch.seq_lens,
-            req_pool_indices=batch.req_pool_indices,
-            out_cache_loc=verify_window.verify_cache_loc,
-            positions=verify_window.positions_2d.reshape(-1),
-            max_seq_len=(
-                int(seq_lens_cpu.max())
-                if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0
-                else None
-            ),
-            after=self._verify_inputs_ready,
-        )
-
     def _forward_decode(
         self,
         batch: ScheduleBatch,
@@ -1137,7 +1175,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         global_num_reqs = (
             max(batch.global_num_tokens)
-            if self._draft_is_moe
+            if (self._draft_is_moe or self._compact_attention_dp)
             and get_parallel().attn_dp_enabled
             and batch.global_num_tokens is not None
             else None
@@ -1196,10 +1234,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             seq_lens_cpu=window_seq_lens_cpu,
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
+            draft_kv_ring=self.draft_kv_ring,
         )
-        if self._verify_inputs_ready is not None:
-            # The verify's inputs are final here; the early metadata waits for this.
-            self._verify_inputs_ready.record()
 
         sampling_info = batch.sampling_info
         facts = batch.sampling_info.facts
@@ -1220,10 +1256,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info = SamplingBatchInfo.greedy(
                     bs, vocab_size=sampling_info.vocab_size, device=device
                 )
-        if self._sim_draw_ahead:
-            self._begin_simulated_step_ahead(
-                bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
-            )
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
                 batch=batch,
@@ -1234,12 +1266,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                 target_model=target_model,
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
-            )
-        if self._verify_inputs_ready is not None:
-            self._stage_target_verify_metadata(
-                batch=batch,
-                verify_window=verify_window,
-                seq_lens_cpu=window_seq_lens_cpu,
             )
         draft_block_ids = proposal.draft_block_ids
         draft_block = proposal.draft_block
@@ -1302,17 +1328,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                 or self._verify_executor.verify_epilogue.simulate_fold
             )
         )
-        if not self._sim_draw_ahead:
-            self._verify_executor.begin_simulated_step()
-            if fold_eligible and self._verify_executor.verify_epilogue.simulate_fold:
-                self._verify_executor.verify_epilogue.begin_sim_bonus(
-                    bs,
-                    (
-                        None
-                        if simulate_bonus_sampling_info is None
-                        else simulate_bonus_sampling_info.temperatures[:bs]
-                    ),
-                )
+        self._verify_executor.begin_simulated_step()
+        if fold_eligible and self._verify_executor.verify_epilogue.simulate_fold:
+            self._verify_executor.verify_epilogue.begin_sim_bonus(
+                bs,
+                (
+                    None
+                    if simulate_bonus_sampling_info is None
+                    else simulate_bonus_sampling_info.temperatures[:bs]
+                ),
+            )
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1340,6 +1365,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
+        if not run_compact and self._target_is_ergo:
+            with self._draft_context():
+                self._verify_executor.begin_commit_projection(
+                    logits_output=logits_output,
+                    verify_window=verify_window,
+                    bs=bs,
+                    run_compact=run_compact,
+                )
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
             fold_eligible
@@ -1357,44 +1390,22 @@ class DSparkWorkerV2(BaseSpecWorker):
         # a simulated greedy accept's stand-in.
         if facts.edits_logits:
             sampling_info = info
-        region_accept = None
-        if (
-            not folded_accept
-            and can_run_cuda_graph
-            and not run_compact
-            and self._sampling_graph_eligible(
-                proposal_folded=proposal.folded,
-                sampling_info=sampling_info,
-                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
-            )
-        ):
-            if simulate_bonus_sampling_info is not None:
-                epilogue.begin_sim_bonus(
-                    bs, simulate_bonus_sampling_info.temperatures[:bs]
-                )
-            region_accept = self._sampling_accept_graph.run(
-                bs=bs, target_logits=target_logits
-            )
-        graph_accept = folded_accept or region_accept is not None
-        if graph_accept:
+        if folded_accept:
             # Graph accepts need no logits-editing stage, so commit never cuts them.
             assert not facts.edits_logits
-        if region_accept is not None:
-            accept = region_accept
-        else:
-            accept = self._verify_executor.accept_and_finalize(
-                folded_accept=folded_accept,
-                bs=bs,
-                verify_ids_2d=verify_ids_2d,
-                target_logits=target_logits,
-                draft_block=draft_block,
-                sampling_info=sampling_info,
-                draft_input=draft_input,
-                layout=layout,
-                prefix_lens=prefix_lens,
-                draft_tokens=draft_tokens,
-                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
-            )
+        accept = self._verify_executor.accept_and_finalize(
+            folded_accept=folded_accept,
+            bs=bs,
+            verify_ids_2d=verify_ids_2d,
+            target_logits=target_logits,
+            draft_block=draft_block,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            layout=layout,
+            prefix_lens=prefix_lens,
+            draft_tokens=draft_tokens,
+            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+        )
         accept = verify.commit(accept, logits_output=logits_output)
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(
@@ -1406,12 +1417,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 accept=accept,
                 layout=layout if run_compact else None,
             )
-        if graph_accept and self._deferred_draft_kv is not None:
-            self._deferred_draft_kv.note_staged(batch.reqs)
         engram_in_graph = (
             folded_accept and not run_compact and epilogue.folds_engram_commit
-        ) or (
-            region_accept is not None and self._sampling_accept_graph.committed_engram
         )
         # The static verify graph committed the engram history when it folded the accept.
         if not engram_in_graph:
@@ -1422,7 +1429,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
-            next_token_logits=logits_output.next_token_logits,
+            next_token_logits=target_logits,
             draft_input=draft_input,
             draft_token_num=self.verify_num_draft_tokens,
             bs=bs,
@@ -1434,7 +1441,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 accept_lens=accept.accept_lens,
             )
         relay = self._future_relay_in_graph(
-            run_compact=run_compact, folded_accept=graph_accept
+            run_compact=run_compact, folded_accept=folded_accept
         )
         if relay is not None:
             relay.published_seq_lens = accept.new_seq_lens
@@ -1451,7 +1458,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             accept_lens=accept.accept_lens,
         )
 
-        folded_commit = graph_accept and (
+        folded_commit = folded_accept and (
             epilogue.folds_commit if run_compact else epilogue.folds_static_commit
         )
         # Consume in this step: every decode graph size shares one aux output,
@@ -1506,7 +1513,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             next_token_ids=accept.tokens.reshape(-1),
             accept_lens=accept.accept_lens,
             block_accept_lens=self._block_accept_lens(
-                accept=accept, folded_accept=graph_accept, bs=bs
+                accept=accept, folded_accept=folded_accept, bs=bs
             ),
             cap_lens=(
                 layout.verify_lens.to(torch.int32) if layout is not None else None
@@ -1515,28 +1522,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             next_draft_input=next_draft_input,
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
-        )
-
-    def _sampling_graph_eligible(
-        self,
-        *,
-        proposal_folded: bool,
-        sampling_info,
-        simulate_bonus_sampling_info,
-    ) -> bool:
-        """An all-sampled static step the sampling-accept region reproduces exactly."""
-        return (
-            self._sampling_accept_graph is not None
-            and proposal_folded
-            and self._verify_planner.mode_value == "static"
-            and not sampling_info.facts.any_greedy
-            and not sampling_info.facts.truncates
-            and not sampling_info.facts.edits_logits
-            # A simulated bonus is drawn in the region from this batch's temperatures.
-            and (
-                simulate_bonus_sampling_info is None
-                or simulate_bonus_sampling_info is sampling_info
-            )
         )
 
     def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
@@ -1552,27 +1537,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         if self.num_relayed_in_graph_steps == 1:
             logger.info("Seq lens and bonus relayed by the verify graph (first step).")
         return relay
-
-    def _begin_simulated_step_ahead(self, *, bs: int, simulate_bonus_sampling_info):
-        """Issued before the draft launch (neither write depends on it); a step that
-        turns out not fold-eligible ignores the sim bonus buffers."""
-        executor = self._verify_executor
-        executor.begin_simulated_step()
-        epilogue = executor.verify_epilogue
-        if epilogue is not None and epilogue.simulate_fold:
-            epilogue.begin_sim_bonus(
-                bs,
-                (
-                    None
-                    if simulate_bonus_sampling_info is None
-                    else simulate_bonus_sampling_info.temperatures[:bs]
-                ),
-            )
-        self.num_sim_draws_ahead += 1
-        if self.num_sim_draws_ahead == 1:
-            logger.info(
-                "Simulated acceptance drawn ahead of the draft launch (first step)."
-            )
 
     def _block_accept_lens(self, *, accept, folded_accept: bool, bs: int):
         in_graph = (

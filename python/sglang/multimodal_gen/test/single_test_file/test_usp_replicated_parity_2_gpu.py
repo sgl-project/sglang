@@ -111,6 +111,22 @@ def _worker() -> int:
     if dp.max().item() > 1e-2:
         failures.append(f"prefix drift: mae={dp.mean():.3e} max={dp.max():.3e}")
 
+    # Only K/V have a replicated prefix. Revisit the same length with
+    # different content and compare with unsharded attention.
+    for prefix in (slice(S, S + 3), slice(S, None), slice(S + 3, None)):
+        kp, vp = kf[:, prefix], vf[:, prefix]
+        expected = F.scaled_dot_product_attention(
+            qf[:, :S].transpose(1, 2),
+            torch.cat([kp, -kf[:, :S]], dim=1).transpose(1, 2),
+            torch.cat([vp, -vf[:, :S]], dim=1).transpose(1, 2),
+            scale=scale,
+        ).transpose(1, 2)
+        actual = attn.forward_ulysses_kv_prefix(
+            qf[:, sl], kp, vp, lambda: -kf[:, sl], lambda: -vf[:, sl], None
+        )
+        if not torch.equal(actual, expected[:, sl]):
+            failures.append(f"deferred KV differs for prefix {prefix}")
+
     for f in failures:
         print(f"FAILURE rank{rank}: {f}", flush=True)
     return 1 if failures else 0
