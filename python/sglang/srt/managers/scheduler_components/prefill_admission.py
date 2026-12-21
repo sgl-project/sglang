@@ -723,7 +723,7 @@ class PrefillAdder:
         # A retained incomplete block runs on the rows it holds (the extend
         # allocation reuses them), so it is priced and charged no new rows.
         reuses_kv = bool(req.dllm_incomplete_ids) and req.kv.holds_kv
-        self.memory_budget.prepare_block(req)
+        self.memory_budget.prepare_dllm_block_for_pricing(req)
         _rem_tokens = self._get_dllm_remain_tokens(req, reuses_kv=reuses_kv)
 
         if _rem_tokens <= 0:

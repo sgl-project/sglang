@@ -316,7 +316,7 @@ class PrefillBudget:
         """None credits the whole prefix in every window."""
         return None
 
-    def prepare_block(self, req) -> None:
+    def prepare_dllm_block_for_pricing(self, req) -> None:
         """Apply any pre-allocation retirement before pricing a staged block."""
 
     def can_fit_block(self, need: int) -> bool:
@@ -935,7 +935,7 @@ class ChainPrefillBudget(PrefillBudget):
             for name, _ in self.windows
         }
 
-    def prepare_block(self, req) -> None:
+    def prepare_dllm_block_for_pricing(self, req) -> None:
         if (
             self.tree_cache.supports_swa()
             and not self.tree_cache.supports_prefix_sharing()
