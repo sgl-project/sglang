@@ -203,11 +203,16 @@ def _base_persistent_configs() -> dict:
     return configs
 
 
-# Pipeline depth that fits in shared memory, per (device index, dtype).
-_resolved_num_stages: Dict[Tuple[int, torch.dtype], int] = {}
+# Pipeline depth that fits in shared memory, per (device, dtype).
+_resolved_num_stages: Dict[Tuple[torch.device, torch.dtype], int] = {}
 
 
-def _launch_fitting_shared_memory(launch: Callable[[dict], Any], config: dict, dtype):
+def _launch_fitting_shared_memory(
+    launch: Callable[[dict], Any],
+    config: dict,
+    device: torch.device,
+    dtype: torch.dtype,
+):
     """Run ``launch(config)``, lowering num_stages until the kernel compiles.
 
     The 3-stage defaults do not fit the 64 KB of shared memory on RDNA or gfx928,
@@ -218,7 +223,7 @@ def _launch_fitting_shared_memory(launch: Callable[[dict], Any], config: dict, d
     on the device and the dtype, never on the shape, so every call on a device
     uses one config and the op stays batch-invariant.
     """
-    key = (torch.cuda.current_device(), dtype)
+    key = (device, dtype)
     num_stages = _resolved_num_stages.get(key, config["num_stages"])
     while True:
         try:
@@ -307,6 +312,7 @@ def _matmul_persistent_triton(
             **config,
         ),
         configs[a.dtype],
+        a.device,
         a.dtype,
     )
     return c
@@ -1147,6 +1153,7 @@ def bmm_batch_invariant(a, b, *, out=None):
                 **launch_config,
             ),
             config,
+            a.device,
             dtype,
         )
 
