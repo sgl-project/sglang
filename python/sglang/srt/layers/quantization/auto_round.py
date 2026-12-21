@@ -41,6 +41,203 @@ _GPTQ_DEFAULTS = {
 }
 
 _REGEX_SPECIAL_CHARS = set(r"*+?^$()[]{}|\\")
+_EXPERT_TAIL_RE = re.compile(r"^(.*?)(?:\.(?:experts|shared_experts?(?:\.|$)))")
+_SHARED_EXPERT_NAMES = ("shared_experts", "shared_expert")
+_SHARED_EXPERT_PROJS = ("gate_up_proj", "gate_proj", "up_proj", "down_proj")
+_FUSION_TARGET_TAILS = (
+    ".experts",
+    *(
+        f".{shared_name}.{proj}"
+        for shared_name in _SHARED_EXPERT_NAMES
+        for proj in _SHARED_EXPERT_PROJS
+    ),
+)
+_MLP_SPLIT_TOKEN = r"\.mlp\."
+_LITERAL_INT_RE = re.compile(r"\d+")
+_REGEX_LAYER_PROBE_LIMIT = 64
+_SAFE_LITERAL_ESCAPES = frozenset("._-")
+_SAFE_SHORTHAND_ESCAPES = frozenset("dDsSwW")
+_SAFE_BOUNDARY_ESCAPES = frozenset("bBAZ")
+
+
+class _LinearProbe:
+    pass
+
+
+class _FusedMoEProbe:
+    pass
+
+
+def _required_literal_suffix(pattern: str) -> Optional[str]:
+    """Return a guaranteed trailing literal suffix for ``re.fullmatch(pattern, s)``.
+
+    Returns ``None`` when the pattern contains inline flags/extensions (``(?``),
+    top-level alternation (``|``), or ends with a non-literal/quantified token.
+    """
+    if "(?" in pattern:
+        return None
+    n = len(pattern)
+    depth_paren = 0
+    in_class = False
+    class_start = -1
+    suffix_chars: list[str] = []
+    i = 0
+    while i < n:
+        ch = pattern[i]
+        if in_class:
+            if ch == "\\" and i + 1 < n:
+                nxt = pattern[i + 1]
+                if nxt not in _SAFE_LITERAL_ESCAPES | _SAFE_SHORTHAND_ESCAPES:
+                    return None
+                i += 2
+                continue
+            if ch == "]" and not (
+                i == class_start + 1
+                or (i == class_start + 2 and pattern[class_start + 1] == "^")
+            ):
+                in_class = False
+            suffix_chars.clear()
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            nxt = pattern[i + 1]
+            quantified = i + 2 < n and pattern[i + 2] in "*?+{"
+            if nxt in _SAFE_LITERAL_ESCAPES:
+                if depth_paren == 0 and not quantified:
+                    suffix_chars.append(nxt)
+                else:
+                    suffix_chars.clear()
+            elif nxt in _SAFE_SHORTHAND_ESCAPES | _SAFE_BOUNDARY_ESCAPES:
+                suffix_chars.clear()
+            else:
+                # Hex, unicode, octal, named, or other non-trivial escapes
+                # (e.g. \x6a, \u006a, \N{...}, \0-\7) cannot be safely proven
+                # inert by literal-suffix scanning.
+                return None
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+            class_start = i
+            suffix_chars.clear()
+            i += 1
+            continue
+        if ch == "(":
+            depth_paren += 1
+            suffix_chars.clear()
+            i += 1
+            continue
+        if ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+            suffix_chars.clear()
+            i += 1
+            continue
+        if ch == "|" and depth_paren == 0:
+            return None
+        if ch == "$" and depth_paren == 0 and i == n - 1:
+            i += 1
+            continue
+        if ch in "^$.+*?{}":
+            suffix_chars.clear()
+            i += 1
+            continue
+        quantified = i + 1 < n and pattern[i + 1] in "*?+{"
+        if depth_paren == 0 and not quantified:
+            suffix_chars.append(ch)
+        else:
+            suffix_chars.clear()
+        i += 1
+    return "".join(suffix_chars) if suffix_chars else None
+
+
+def _mlp_tail_subpattern(pattern: str) -> Optional[str]:
+    """Extract the tail regex after a top-level ``\\.mlp\\.`` separator, if safe."""
+    if "(?" in pattern:
+        return None
+    n = len(pattern)
+    depth_paren = 0
+    in_class = False
+    class_start = -1
+    split_end: Optional[int] = None
+    i = 0
+    while i < n:
+        ch = pattern[i]
+        if in_class:
+            if ch == "\\" and i + 1 < n:
+                nxt = pattern[i + 1]
+                if nxt not in _SAFE_LITERAL_ESCAPES | _SAFE_SHORTHAND_ESCAPES:
+                    return None
+                i += 2
+                continue
+            if ch == "]" and not (
+                i == class_start + 1
+                or (i == class_start + 2 and pattern[class_start + 1] == "^")
+            ):
+                in_class = False
+            i += 1
+            continue
+        if (
+            depth_paren == 0
+            and pattern.startswith(_MLP_SPLIT_TOKEN, i)
+            and not (
+                i + len(_MLP_SPLIT_TOKEN) < n
+                and pattern[i + len(_MLP_SPLIT_TOKEN)] in "*?+{"
+            )
+        ):
+            split_end = i + len(_MLP_SPLIT_TOKEN)
+            i = split_end
+            continue
+        if ch == "\\" and i + 1 < n:
+            nxt = pattern[i + 1]
+            if nxt not in _SAFE_LITERAL_ESCAPES | _SAFE_SHORTHAND_ESCAPES:
+                return None
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+            class_start = i
+        elif ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren -= 1
+            if depth_paren < 0:
+                return None
+        elif ch == "|" and depth_paren == 0:
+            return None
+        i += 1
+    if depth_paren != 0 or in_class or split_end is None:
+        return None
+    tail_pat = pattern[split_end:]
+    try:
+        re.compile(tail_pat)
+    except re.error:
+        return None
+    return tail_pat
+
+
+def _is_single_regex_inert(pattern: str) -> bool:
+    """Return True if ``pattern`` provably cannot fullmatch any fusion target."""
+    try:
+        re.compile(pattern)
+    except re.error:
+        return True
+    suffix = _required_literal_suffix(pattern)
+    if suffix and not any(
+        tail.endswith(suffix) or suffix.endswith(tail) for tail in _FUSION_TARGET_TAILS
+    ):
+        return True
+    tail_pat = _mlp_tail_subpattern(pattern)
+    if tail_pat is not None and not any(
+        re.fullmatch(tail_pat, tail[1:]) for tail in _FUSION_TARGET_TAILS
+    ):
+        return True
+    return False
+
+
+def _is_regex_entry_inert(pattern: str, normalized_pattern: str) -> bool:
+    return _is_single_regex_inert(pattern) and _is_single_regex_inert(
+        normalized_pattern
+    )
 
 
 def _canonicalize_auto_round_layer_name(name: str) -> str:
@@ -282,8 +479,155 @@ class AutoRoundConfig(QuantizationConfig):
         if self.mx_delegate is not None:
             self.mx_delegate.update_packed_modules_mapping(mapping)
 
+    def _find_extra_config(self, name: str) -> Optional[dict[str, Any]]:
+        if not self.extra_config:
+            return None
+        canonical_name = _canonicalize_auto_round_layer_name(name)
+
+        # Exact match first
+        cfg = self._exact_extra_config.get(canonical_name)
+        if cfg is not None:
+            return cfg
+
+        # Both the raw runtime name and the checkpoint-style name can be
+        # meaningful for user-supplied regexes (some are anchored with
+        # ``model.`` while SGLang module prefixes vary by architecture).
+        name_candidates = (
+            name,
+            canonical_name,
+            f"model.{canonical_name}",
+        )
+        for pattern, normalized_pattern, cfg in self._regex_extra_config:
+            try:
+                if any(
+                    re.fullmatch(pattern, candidate)
+                    or re.fullmatch(normalized_pattern, candidate)
+                    for candidate in name_candidates
+                ):
+                    return cfg
+            except re.error:
+                # Invalid regex, ignore.
+                continue
+        return None
+
     def can_fuse_shared_expert(self) -> bool:
-        return self.mx_delegate is None or self.mx_delegate.can_fuse_shared_expert()
+        if self.mx_delegate is not None:
+            return self.mx_delegate.can_fuse_shared_expert()
+        if not (self.extra_config or self.block_name_to_quantize):
+            return True
+
+        lin = _LinearProbe()
+        moe = _FusedMoEProbe()
+        default_spec = (self.weight_bits, self.group_size, self.sym)
+
+        def _runtime_spec(layer, name: str):
+            bits, gs, sym = self.get_layer_config(layer, name)
+            return (bits, gs, sym) if self.check_quantized(bits) else None
+
+        def _shared_info(prefix: str, shared_name: str):
+            root = f"{prefix}.{shared_name}"
+            canon_root = _canonicalize_auto_round_layer_name(root)
+            gate_up_name = f"{root}.gate_up_proj"
+            gate_name = f"{root}.gate_proj"
+            up_name = f"{root}.up_proj"
+            down_name = f"{root}.down_proj"
+
+            if self._find_extra_config(gate_up_name) is not None:
+                gate_up_specs = (_runtime_spec(lin, gate_up_name),)
+            else:
+                # Always resolve runtime ``gate_up_proj`` alongside split
+                # ``gate_proj``/``up_proj`` so split-only rules without a
+                # ``gate_up_proj`` packed mapping cannot mask a default-bit
+                # fused ``gate_up_proj`` layer.
+                gate_up_specs = (
+                    _runtime_spec(lin, gate_up_name),
+                    _runtime_spec(lin, gate_name),
+                    _runtime_spec(lin, up_name),
+                )
+
+            down = _runtime_spec(lin, down_name)
+            targeted = any(
+                self._find_extra_config(n) is not None
+                for n in (gate_up_name, gate_name, up_name, down_name)
+            ) or any(
+                b == canon_root or b.startswith(f"{canon_root}.")
+                for b in (self.block_name_to_quantize or ())
+            )
+            return (*gate_up_specs, down), targeted
+
+        prefixes: set[str] = set()
+        for key in self._exact_extra_config:
+            if (m := _EXPERT_TAIL_RE.match(key)) and m.group(1):
+                prefixes.add(f"model.{m.group(1)}")
+        for block in self.block_name_to_quantize or ():
+            if (m := _EXPERT_TAIL_RE.match(block)) and m.group(1):
+                prefixes.add(f"model.{m.group(1)}")
+            elif ".mlp." in block:
+                prefixes.add(f"model.{block.split('.mlp.', 1)[0]}.mlp")
+
+        active_regexes = [
+            (pattern, normalized_pattern, cfg)
+            for pattern, normalized_pattern, cfg in self._regex_extra_config
+            if not _is_regex_entry_inert(pattern, normalized_pattern)
+        ]
+        if active_regexes:
+            joined = "\n".join(p for p, _, _ in active_regexes)
+            wrappers = ["model"]
+            if "language_model" in joined:
+                wrappers.extend(("model.language_model", "language_model.model"))
+            idxs = set(range(_REGEX_LAYER_PROBE_LIMIT)) | {
+                int(m.group(0))
+                for p, _, _ in active_regexes
+                for m in _LITERAL_INT_RE.finditer(p)
+            }
+            for wrapper in wrappers:
+                for idx in idxs:
+                    prefixes.add(f"{wrapper}.layers.{idx}.mlp")
+            if "mtp" in joined:
+                for idx in (0, 1):
+                    prefixes.add(f"model.mtp.layers.{idx}.mlp")
+
+        try:
+            for prefix in prefixes:
+                # Resolve FusedMoE via the exact runtime ``...experts`` root prefix.
+                routed = _runtime_spec(moe, f"{prefix}.experts")
+                # Check plural ``shared_experts`` independently so singular
+                # ``shared_expert`` rules never mask a plural mismatch.
+                plural_specs, _ = _shared_info(prefix, "shared_experts")
+                if any(proj_spec != routed for proj_spec in plural_specs):
+                    return False
+                singular_specs, singular_targeted = _shared_info(
+                    prefix, "shared_expert"
+                )
+                if singular_targeted and any(
+                    proj_spec != routed for proj_spec in singular_specs
+                ):
+                    return False
+        except ValueError:
+            return False
+
+        if active_regexes:
+            # Concrete probing passed, but an active regex may still match an
+            # unprobed layer index or model prefix differently for routed vs
+            # shared experts. Allow fusion only when compatibility is provable
+            # across all layers (all active rules are no-ops or the first rule
+            # uniformly matches every module).
+            all_noop = (not self.block_name_to_quantize) and all(
+                (
+                    cfg.get("bits", self.weight_bits),
+                    cfg.get("group_size", self.group_size),
+                    cfg.get("sym", self.sym),
+                )
+                == default_spec
+                for _, _, cfg in active_regexes
+            )
+            first_is_wildcard = active_regexes[0][0] in (".*", "^.*$") or (
+                active_regexes[0][1] in (".*", "^.*$")
+            )
+            if not (all_noop or first_is_wildcard):
+                return False
+
+        return True
 
     def get_scaled_act_names(self) -> list[str]:
         """Returns the activation function names that should be post-scaled.
@@ -298,37 +642,8 @@ class AutoRoundConfig(QuantizationConfig):
 
         canonical_layer_name = _canonicalize_auto_round_layer_name(layer_name)
 
-        def find_extra_config(name: str):
-            canonical_name = _canonicalize_auto_round_layer_name(name)
-
-            # Exact match first
-            cfg = self._exact_extra_config.get(canonical_name)
-            if cfg is not None:
-                return cfg
-
-            # Both the raw runtime name and the checkpoint-style name can be
-            # meaningful for user-supplied regexes (some are anchored with
-            # ``model.`` while SGLang module prefixes vary by architecture).
-            name_candidates = (
-                name,
-                canonical_name,
-                f"model.{canonical_name}",
-            )
-            for pattern, normalized_pattern, cfg in self._regex_extra_config:
-                try:
-                    if any(
-                        re.fullmatch(pattern, candidate)
-                        or re.fullmatch(normalized_pattern, candidate)
-                        for candidate in name_candidates
-                    ):
-                        return cfg
-                except re.error:
-                    # Invalid regex, ignore.
-                    continue
-            return None
-
         def get_config(name: str, quantized: bool = True):
-            cfg = find_extra_config(name) if self.extra_config else None
+            cfg = self._find_extra_config(name)
             if cfg is not None:
                 return (
                     cfg.get("bits", self.weight_bits if quantized else 16),
@@ -374,7 +689,7 @@ class AutoRoundConfig(QuantizationConfig):
         # 4. Handle fused QKV or other patterns. A rule that matches the fused
         # module itself takes precedence over expanding it into checkpoint
         # shards, which may not carry the same rule.
-        if self.extra_config and find_extra_config(layer_name) is None:
+        if self.extra_config and self._find_extra_config(layer_name) is None:
             for fusion_key, sub_keys in self.packed_modules_mapping.items():
                 if (
                     fusion_key in canonical_layer_name
