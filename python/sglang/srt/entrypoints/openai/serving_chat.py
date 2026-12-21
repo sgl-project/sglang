@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import time
@@ -4238,6 +4239,15 @@ class OpenAIServingChat(OpenAIServingBase):
         return Modality.IMAGE in self._input_ids_modalities(
             self.tokenizer_manager.model_config.is_multimodal
         )
+
+    @property
+    def image_input_ids_template_fingerprint(self) -> Optional[str]:
+        if not self.supports_image_input_ids:
+            return None
+        template = self._default_chat_template()
+        if not isinstance(template, str) or not template:
+            return None
+        return hashlib.sha256(template.encode("utf-8")).hexdigest()
 
     def _input_ids_media(
         self, request: ChatCompletionRequest, is_multimodal: bool

@@ -58,6 +58,9 @@ pub struct ChatFormatter {
     /// [`Self::with_router_tokenizer`].
     router_encodes_segments: bool,
     image_token: Option<u32>,
+    /// Lowercase hex SHA-256 of the effective Jinja chat template string, used
+    /// to verify router/engine template parity before forwarding image `input_ids`.
+    template_fingerprint: Option<String>,
 }
 
 /// Ids of the image placeholders `tokenizer` declares (see [`super::MEDIA_TOKENS`]).
@@ -210,6 +213,18 @@ impl ChatFormatter {
             });
         let minimax_m31 = matches!(processor, Some(ProcessorFormatter::MiniMaxM3 { .. }))
             && !cfg["chat_template"].to_string().contains("thinking_mode");
+        let template_fingerprint =
+            cfg["chat_template"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    use sha2::{Digest, Sha256};
+                    let digest = Sha256::digest(s.as_bytes());
+                    digest
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                });
         let template: ChatTemplate =
             serde_json::from_value(cfg).context("parse tokenizer_config.json")?;
         if template.chat_template.is_none() {
@@ -229,6 +244,7 @@ impl ChatFormatter {
             prompt_affixes: None,
             router_encodes_segments: false,
             image_token: None,
+            template_fingerprint,
         }))
     }
 
@@ -248,6 +264,7 @@ impl ChatFormatter {
             prompt_affixes: None,
             router_encodes_segments: false,
             image_token: None,
+            template_fingerprint: None,
         })
     }
 
@@ -297,7 +314,13 @@ impl ChatFormatter {
             prompt_affixes: None,
             router_encodes_segments: false,
             image_token: None,
+            template_fingerprint: None,
         })
+    }
+
+    /// Lowercase hex SHA-256 of the effective Jinja chat template string.
+    pub fn template_fingerprint(&self) -> Option<&str> {
+        self.template_fingerprint.as_deref()
     }
 
     /// Whether the template always reasons, which SGLang's OpenAI layer reads.

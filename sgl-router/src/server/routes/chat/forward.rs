@@ -295,9 +295,20 @@ async fn dispatch_once<T: Transport>(
     };
     let decode_worker = pd.as_ref().map(|(decode, _)| decode.as_ref());
     request.keep_prefetch_for(std::iter::once(prefill.as_ref()).chain(decode_worker));
-    let allow_image_input_ids = std::iter::once(prefill.as_ref())
-        .chain(decode_worker)
-        .all(|worker| worker.supports_image_input_ids());
+    let router_template_fp = ctx
+        .preprocessor
+        .tokenizers()
+        .chat_template_fingerprint(&request.model.0);
+    let allow_image_input_ids =
+        std::iter::once(prefill.as_ref())
+            .chain(decode_worker)
+            .all(|worker| {
+                worker.supports_image_input_ids()
+                    && match worker.image_input_ids_template_fingerprint() {
+                        Some(worker_fp) => router_template_fp.as_deref() == Some(worker_fp),
+                        None => true,
+                    }
+            });
     let body = request.outgoing_body(
         &ctx.metrics,
         pd.as_ref().map(|(_, bootstrap)| bootstrap),

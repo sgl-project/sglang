@@ -653,11 +653,18 @@ fn image_chat() -> Value {
 #[tokio::test]
 async fn image_chat_forwards_input_ids_unless_switched_off() {
     let chat = image_chat();
-    for (disable_ids, disable_image_ids, worker_supports, outcome) in [
-        (false, false, true, "forwarded"),
-        (false, false, false, "ineligible_multimodal"),
-        (false, true, true, "ineligible_multimodal"),
-        (true, false, true, "disabled"),
+    for (disable_ids, disable_image_ids, worker_supports, template_fp, outcome) in [
+        (false, false, true, None, "forwarded"),
+        (
+            false,
+            false,
+            true,
+            Some("mismatched-template-fingerprint"),
+            "ineligible_multimodal",
+        ),
+        (false, false, false, None, "ineligible_multimodal"),
+        (false, true, true, None, "ineligible_multimodal"),
+        (true, false, true, None, "disabled"),
     ] {
         let (_dir, mut cfg) = minimax_image_config();
         cfg.model.disable_input_ids_forwarding = disable_ids;
@@ -665,6 +672,7 @@ async fn image_chat_forwards_input_ids_unless_switched_off() {
         let mock = MockWorker::start(vec![]).await;
         let profile = EngineProfile {
             supports_image_input_ids: worker_supports,
+            image_input_ids_template_fingerprint: template_fp.map(str::to_string),
             ..WireProtocol::default().into()
         };
         let ctx = build_ctx_with_profile(mock.url.clone(), cfg, profile);
@@ -720,7 +728,13 @@ async fn pd_prefill_and_decode_get_the_same_image_chat_body() {
         let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
         let registry = Arc::new(WorkerRegistry::default());
         for (id, url, mode, bootstrap_port, supports_image_input_ids) in [
-            ("p1", &prefill.url, WorkerMode::Prefill, Some(8997), prefill_supports),
+            (
+                "p1",
+                &prefill.url,
+                WorkerMode::Prefill,
+                Some(8997),
+                prefill_supports,
+            ),
             ("d1", &decode.url, WorkerMode::Decode, None, decode_supports),
         ] {
             let spec = WorkerSpec {

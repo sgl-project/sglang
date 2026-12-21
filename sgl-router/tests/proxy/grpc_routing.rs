@@ -263,6 +263,7 @@ fn router_ctx_with(
             grpc_port,
             supports_inline_system: false,
             supports_image_input_ids: false,
+            image_input_ids_template_fingerprint: None,
             prefill_answers_alone: false,
             media_url_policy: None,
             server_info_missing: false,

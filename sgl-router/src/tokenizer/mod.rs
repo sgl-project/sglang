@@ -371,6 +371,13 @@ impl TokenizerRegistry {
         self.formatters.contains_key(model_id)
     }
 
+    /// Lowercase hex SHA-256 of the effective Jinja chat template for `model_id`.
+    pub fn chat_template_fingerprint(&self, model_id: &str) -> Option<String> {
+        self.formatters
+            .get(model_id)
+            .and_then(|e| e.formatter.template_fingerprint().map(str::to_owned))
+    }
+
     /// Whether `model_id` is MiniMax-M3.1 (see [`ChatFormatter::is_minimax_m31`]).
     pub fn is_minimax_m31(&self, model_id: &str) -> bool {
         self.formatters

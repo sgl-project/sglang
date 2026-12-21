@@ -88,6 +88,9 @@ pub struct ServerInfo {
     /// chat messages; `false` when `/server_info` predates the field or did not
     /// answer.
     pub supports_image_input_ids: bool,
+    /// Lowercase hex SHA-256 of the engine's effective Jinja chat template,
+    /// used to verify router/engine template parity before injecting image `input_ids`.
+    pub image_input_ids_template_fingerprint: Option<String>,
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
@@ -227,6 +230,7 @@ impl WorkerIntrospector {
             }),
             supports_inline_system: parsed.supports_inline_system,
             supports_image_input_ids: parsed.supports_image_input_ids,
+            image_input_ids_template_fingerprint: parsed.image_input_ids_template_fingerprint,
             prefill_answers_alone: parsed.prefill_answers_alone,
             media_url_policy: parsed.allow_private_media_hosts.map(|allow_private| {
                 crate::workers::worker::MediaUrlPolicy {
@@ -471,6 +475,8 @@ struct ServerInfoBody {
     /// accepts pre-tokenized `input_ids` alongside image chat messages.
     #[serde(default)]
     supports_image_input_ids: bool,
+    #[serde(default)]
+    image_input_ids_template_fingerprint: Option<String>,
     /// Set by engines that answer a hostless one-token PD prefill request.
     #[serde(default)]
     prefill_answers_alone: bool,

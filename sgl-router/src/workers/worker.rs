@@ -55,6 +55,7 @@ pub struct EngineProfile {
     pub supports_inline_system: bool,
     /// The engine accepts router-forwarded `input_ids` alongside image chat messages.
     pub supports_image_input_ids: bool,
+    pub image_input_ids_template_fingerprint: Option<String>,
     /// A prefill engine answers a request for at most one token with no decode.
     pub prefill_answers_alone: bool,
     pub media_url_policy: Option<MediaUrlPolicy>,
@@ -77,6 +78,7 @@ impl From<WireProtocol> for EngineProfile {
             grpc_port: None,
             supports_inline_system: false,
             supports_image_input_ids: false,
+            image_input_ids_template_fingerprint: None,
             prefill_answers_alone: false,
             media_url_policy: None,
             server_info_missing: false,
@@ -282,6 +284,7 @@ pub struct Worker {
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
     supports_image_input_ids: bool,
+    image_input_ids_template_fingerprint: Option<String>,
     prefill_answers_alone: bool,
     media_url_policy: Option<MediaUrlPolicy>,
     server_info_missing: bool,
@@ -307,6 +310,7 @@ impl Worker {
             grpc_port,
             supports_inline_system,
             supports_image_input_ids,
+            image_input_ids_template_fingerprint,
             prefill_answers_alone,
             media_url_policy,
             server_info_missing,
@@ -342,6 +346,7 @@ impl Worker {
             openai,
             supports_inline_system,
             supports_image_input_ids,
+            image_input_ids_template_fingerprint,
             prefill_answers_alone,
             media_url_policy,
             server_info_missing,
@@ -366,6 +371,10 @@ impl Worker {
 
     pub fn supports_image_input_ids(&self) -> bool {
         self.supports_image_input_ids
+    }
+
+    pub fn image_input_ids_template_fingerprint(&self) -> Option<&str> {
+        self.image_input_ids_template_fingerprint.as_deref()
     }
 
     pub fn media_url_policy(&self) -> Option<&MediaUrlPolicy> {

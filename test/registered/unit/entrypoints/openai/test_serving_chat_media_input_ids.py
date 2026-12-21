@@ -231,9 +231,15 @@ class TestJinjaInputIdsImages(CustomTestCase):
 
         capable = _serving(self, mm_processor=_expands(Modality.IMAGE))
         self.assertTrue(capable.supports_image_input_ids)
+        fp1 = capable.image_input_ids_template_fingerprint
+        self.assertIsInstance(fp1, str)
+        self.assertEqual(len(fp1), 64)
+        capable.default_chat_template_kwargs = {"chat_template": "{{ messages }}"}
+        self.assertNotEqual(capable.image_input_ids_template_fingerprint, fp1)
 
         no_mm = _serving(self, mm_processor=None)
         self.assertFalse(no_mm.supports_image_input_ids)
+        self.assertIsNone(no_mm.image_input_ids_template_fingerprint)
 
         no_image = _serving(self, mm_processor=_expands(Modality.VIDEO))
         self.assertFalse(no_image.supports_image_input_ids)

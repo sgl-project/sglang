@@ -93,6 +93,7 @@ fn context(
             grpc_port: None,
             supports_inline_system: false,
             supports_image_input_ids: false,
+            image_input_ids_template_fingerprint: None,
             prefill_answers_alone: false,
             media_url_policy: None,
             server_info_missing: false,
