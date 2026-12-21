@@ -44,6 +44,19 @@ def forward_dcp_sparse_attention(
     assert block_tables is not None, (
         "NPU DSA+DCP sparse attention requires rank-local paged-KV metadata"
     )
+    kwargs = dict(
+        sparse_indices=topk_indices,
+        scale_value=scaling,
+        actual_seq_lengths_kv=local_lens,
+        block_table=block_tables,
+    )
+    if k_nope.dtype == torch.int8:
+        return _forward_dcp_int8_sparse_attention(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            packed_kv=k_nope,
+            **kwargs,
+        )
     if is_target_verify:
         # DCP verify presents every speculative query as an independent
         # single-query sequence. Its KV frontier and page-table row therefore
@@ -67,20 +80,7 @@ def forward_dcp_sparse_attention(
         actual_seq_lengths_query = actual_seq_lengths_query.to(
             device=q_nope.device, dtype=torch.int32
         )
-    kwargs = dict(
-        sparse_indices=topk_indices,
-        scale_value=scaling,
-        actual_seq_lengths_query=actual_seq_lengths_query,
-        actual_seq_lengths_kv=local_lens,
-        block_table=block_tables,
-    )
-    if k_nope.dtype == torch.int8:
-        return _forward_dcp_int8_sparse_attention(
-            q_nope=q_nope,
-            q_rope=q_rope,
-            packed_kv=k_nope,
-            **kwargs,
-        )
+    kwargs["actual_seq_lengths_query"] = actual_seq_lengths_query
     num_heads = q_nope.shape[1]
     if fp8_attention is None:
         # The BF16 kernel accepts 1–64 or 128 MLA query heads. Kimi K3.1
@@ -126,7 +126,6 @@ def _forward_dcp_int8_sparse_attention(
     q_rope,
     packed_kv,
     sparse_indices,
-    actual_seq_lengths_query,
     actual_seq_lengths_kv,
     block_table,
     scale_value,
@@ -137,16 +136,15 @@ def _forward_dcp_int8_sparse_attention(
         return torch.zeros_like(q_nope), torch.full(
             q_nope.shape[:2], -float("inf"), device=q_nope.device, dtype=torch.float32
         )
-    request_ids = torch.searchsorted(
-        actual_seq_lengths_query,
-        torch.arange(count, device=q_nope.device, dtype=torch.int32),
-        right=True,
+    # Decode and target verify have one rank-local metadata row per query.
+    assert block_table.shape[0] == actual_seq_lengths_kv.shape[0] == count, (
+        "INT8 DSA+DCP requires one KV metadata row per query"
     )
     indices = sparse_indices.reshape(count, -1).long()
-    valid = (indices >= 0) & (indices < actual_seq_lengths_kv[request_ids, None])
+    valid = (indices >= 0) & (indices < actual_seq_lengths_kv[:, None])
     safe_indices = torch.where(valid, indices, 0)
     page_size = packed_kv.shape[1]
-    pages = block_table[request_ids].long().gather(1, safe_indices // page_size)
+    pages = block_table.long().gather(1, safe_indices // page_size)
     rows = torch.where(valid, pages * page_size + safe_indices % page_size, 0)
     selected = packed_kv.view(-1, packed_kv.shape[-1]).index_select(0, rows.flatten())
     key, rope = dequantize_dsa_int8_kv(
