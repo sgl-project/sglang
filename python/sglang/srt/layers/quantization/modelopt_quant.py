@@ -3563,14 +3563,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                     "--moe-runner-backend flashinfer_batch_invariant cannot serve "
                     f"this NVFP4 MoE layer: {reason}"
                 )
-            logger.warning_once(
-                "FlashInfer batch-invariant MoE does not support this NVFP4 layer "
-                f"({reason}); falling back to the flashinfer_trtllm MoE runner."
+            raise ValueError(
+                "Deterministic inference selected flashinfer_batch_invariant, "
+                f"which cannot serve this NVFP4 MoE layer ({reason}); no other "
+                "batch-invariant NVFP4 MoE runner is available on CUDA. Set "
+                "SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0 or choose "
+                "a non-deterministic --moe-runner-backend."
             )
-            moe_runner_backend = MoeRunnerBackend.FLASHINFER_TRTLLM
-            self._moe_runner_backend = moe_runner_backend
-            self.enable_flashinfer_trtllm_moe = True
-            self.use_flashinfer_trtllm_weight_layout = True
 
         if moe_runner_backend.is_flashinfer_cutedsl():
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl  # noqa: F401 – triggers @register_fused_func

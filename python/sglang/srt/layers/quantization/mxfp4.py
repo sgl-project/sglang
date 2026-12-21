@@ -433,6 +433,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     use_deepgemm_mxfp4_w4a16_mma = False
     use_prims_ts: bool = False
     use_flashinfer_batch_invariant: bool = False
+    _bi_mode: Optional[str] = None
 
     def __init__(
         self,
@@ -468,6 +469,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             get_moe_runner_backend().is_flashinfer_batch_invariant()
         )
         self._bi_state = None
+        self._bi_mode = None
         # MegaMoE calls DeepGEMM directly instead of going through the selected
         # MoE runner, so it needs the same unpadded checkpoint layout and
         # DeepGEMM scale preparation even when the runner is flashinfer_mxfp4.
@@ -543,6 +545,30 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         loader instead."""
         return self.use_deep_gemm and not _is_sail
 
+    def _resolve_flashinfer_bi_mode_and_reason(
+        self,
+        moe_runner_config: MoeRunnerConfig,
+        *,
+        with_bias: bool,
+        device: Optional[torch.device],
+    ) -> Tuple[str, Optional[str]]:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+            flashinfer_bi_layer_unsupported_reason,
+        )
+
+        if self.flashinfer_mxfp4_moe_precision == "bf16":
+            return "mxfp4_mxfp8", "MXFP4 x BF16 (W4A16) requires FlashInfer >= 0.7.9"
+        bi_mode = (
+            "mxfp4" if self.flashinfer_mxfp4_moe_precision == "fp4" else "mxfp4_mxfp8"
+        )
+        reason = flashinfer_bi_layer_unsupported_reason(
+            moe_runner_config=moe_runner_config,
+            mode=bi_mode,
+            with_bias=with_bias,
+            device=device,
+        )
+        return bi_mode, reason
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -559,6 +585,29 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.with_bias = with_bias
         if self.use_deepgemm_mxfp4_w4a16_mma and with_bias:
             raise ValueError("SAIL MXFP4 W4A16 MMA does not support expert bias.")
+        if self.use_flashinfer_batch_invariant:
+            from sglang.srt.layers.moe.utils import is_moe_runner_backend_explicit
+
+            self._bi_mode, bi_reason = self._resolve_flashinfer_bi_mode_and_reason(
+                layer.moe_runner_config,
+                with_bias=with_bias,
+                device=torch.device(torch.get_default_device()),
+            )
+            if bi_reason is not None:
+                if is_moe_runner_backend_explicit(
+                    MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+                ):
+                    raise ValueError(
+                        "--moe-runner-backend flashinfer_batch_invariant cannot serve "
+                        f"this MXFP4 MoE layer: {bi_reason}"
+                    )
+                from sglang.srt.utils.log_utils import print_warning_once
+
+                print_warning_once(
+                    "FlashInfer batch-invariant MoE does not support this MXFP4 "
+                    f"layer ({bi_reason}); falling back to the triton MoE runner."
+                )
+                self.use_flashinfer_batch_invariant = False
         mxfp4_block = 32
         # The bf16-dequant fallback (Triton runner) pads the intermediate to 64,
         # which also covers gpt_oss.py's whole-block intermediate sharding.
@@ -818,6 +867,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
         if not self._stages_deepgemm_scales():
             return
+        from sglang.srt.layers.quantization.fp8_utils import stage_deepgemm_ue8m0_scale
+
+        for p in ("w13", "w2"):
+            w = getattr(layer, f"{p}_weight")
+            sh = (*w.shape[:2], w.shape[2] // 16)
+            stage_deepgemm_ue8m0_scale(layer, f"{p}_weight_scale", sh)
+            if w.data.dtype == torch.int8:
+                w.data = w.data.view(torch.uint8)
 
     def maybe_restore_flashinfer_bi_w13_for_load(
         self,
@@ -831,14 +888,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 self.moe_runner_config,
                 gate_up_interleaved=self.moe_runner_config.gate_up_interleaved,
             )
-        from sglang.srt.layers.quantization.fp8_utils import stage_deepgemm_ue8m0_scale
-
-        for p in ("w13", "w2"):
-            w = getattr(layer, f"{p}_weight")
-            sh = (*w.shape[:2], w.shape[2] // 16)
-            stage_deepgemm_ue8m0_scale(layer, f"{p}_weight_scale", sh)
-            if w.data.dtype == torch.int8:
-                w.data = w.data.view(torch.uint8)
 
     def process_weights_after_loading(self, layer):
         if get_moe_a2a_backend().is_mori() and hasattr(layer, "dispatcher"):
@@ -1873,28 +1922,19 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
                 DIRECT_WEIGHT_UPDATE_ERROR,
                 FlashInferBiLayerState,
-                flashinfer_bi_layer_unsupported_reason,
             )
             from sglang.srt.layers.moe.utils import is_moe_runner_backend_explicit
 
-            if self.flashinfer_mxfp4_moe_precision == "bf16":
-                reason: Optional[str] = (
-                    "MXFP4 x BF16 (W4A16) requires FlashInfer >= 0.7.9"
-                )
-                bi_mode = "mxfp4_mxfp8"
-            else:
-                bi_mode = (
-                    "mxfp4"
-                    if self.flashinfer_mxfp4_moe_precision == "fp4"
-                    else "mxfp4_mxfp8"
-                )
-                reason = flashinfer_bi_layer_unsupported_reason(
-                    moe_runner_config=moe_runner_config,
-                    mode=bi_mode,
-                    with_bias=self.with_bias,
-                    device=layer.w13_weight.device,
-                )
+            if not self.use_flashinfer_batch_invariant:
+                self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
+                return
+            bi_mode, reason = self._resolve_flashinfer_bi_mode_and_reason(
+                moe_runner_config,
+                with_bias=self.with_bias,
+                device=layer.w13_weight.device,
+            )
             if reason is None:
+                self._bi_mode = bi_mode
                 self._bi_state = FlashInferBiLayerState(bi_mode)
                 if moe_runner_config.is_gated:
                     layer._direct_weight_update_error = DIRECT_WEIGHT_UPDATE_ERROR

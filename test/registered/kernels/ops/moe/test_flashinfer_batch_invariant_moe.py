@@ -898,6 +898,151 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
             self.assertEqual(
                 mxfp4_layer.runner_backend, MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
             )
+            # Online dynamic FP8 (is_checkpoint_fp8_serialized=False) has no static
+            # input scales and must be rejected explicitly rather than crashing later.
+            with self.assertRaisesRegex(ValueError, "serialized FP8 checkpoint"):
+                FusedMoE(
+                    num_experts=e,
+                    top_k=topk,
+                    hidden_size=hidden,
+                    intermediate_size=inter,
+                    layer_id=0,
+                    params_dtype=torch.bfloat16,
+                    quant_config=Fp8Config(
+                        is_checkpoint_fp8_serialized=False,
+                        activation_scheme="dynamic",
+                    ),
+                ).cuda()
+
+        # 3. Auto-selected fallbacks:
+        #    - online dynamic FP8 falls back to Triton cleanly;
+        #    - biased MXFP4 with intermediate_size % 64 != 0 resolves fallback in
+        #      create_weights so Triton's 64-element intermediate padding is applied;
+        #    - unsupported MXFP8 under auto deterministic raises ValueError rather than
+        #      falling back to non-deterministic flashinfer_trtllm.
+        with get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT,
+            runner_backend_explicit=False,
+        ):
+            online_fp8 = FusedMoE(
+                num_experts=e,
+                top_k=topk,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=Fp8Config(
+                    is_checkpoint_fp8_serialized=False,
+                    activation_scheme="dynamic",
+                ),
+            ).cuda()
+            self.assertEqual(online_fp8.runner_backend, MoeRunnerBackend.TRITON)
+            online_fp8.quant_method.process_weights_after_loading(online_fp8)
+
+            biased_mxfp4 = FusedMoE(
+                num_experts=e,
+                top_k=topk,
+                hidden_size=hidden,
+                intermediate_size=96,
+                layer_id=0,
+                params_dtype=torch.bfloat16,
+                quant_config=Mxfp4Config(),
+                with_bias=True,
+            ).cuda()
+            self.assertEqual(biased_mxfp4.runner_backend, MoeRunnerBackend.TRITON)
+            # 96 rounded up to Triton's 64-alignment -> 128, so 2 * 128 = 256 rows.
+            self.assertEqual(biased_mxfp4.w13_weight.shape[1], 256)
+
+            with self.assertRaisesRegex(ValueError, "no other batch-invariant MXFP8"):
+                FusedMoE(
+                    num_experts=e,
+                    top_k=topk,
+                    hidden_size=hidden,
+                    intermediate_size=96,
+                    layer_id=0,
+                    params_dtype=torch.bfloat16,
+                    quant_config=Fp8Config(
+                        is_checkpoint_fp8_serialized=True,
+                        activation_scheme="dynamic",
+                        use_mxfp8=True,
+                    ),
+                ).cuda()
+
+        # 4. NVFP4 with untied [gate, up] global scales (g1_gate != g1_up) must not
+        #    mutate w13_weight_scale in-place across partial w13_weight-only reloads.
+        cfg_nv = MoeRunnerConfig(
+            num_experts=e,
+            num_local_experts=e,
+            hidden_size=hidden,
+            intermediate_size_per_partition=inter,
+            top_k=topk,
+            params_dtype=torch.bfloat16,
+            activation="silu",
+            is_gated=True,
+        )
+        rv_nv = BatchInvariantFp4Config.prepare_weights(
+            w13_up_gate,
+            w2_bf16,
+            quant=QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4),
+            activation=flashinfer_bi_activation(cfg_nv),
+        )
+        s1_nv = deinterleave(
+            unswiz(rv_nv["gemm1_weights_scale"], 2 * inter, hidden, 16)
+        ).view(torch.float8_e4m3fn)
+        s2_nv = unswiz(rv_nv["gemm2_weights_scale"], hidden, inter, 16).view(
+            torch.float8_e4m3fn
+        )
+        untied_s2 = torch.stack(
+            [rv_nv["gemm1_alpha"] * 0.5, rv_nv["gemm1_alpha"]], dim=1
+        ).contiguous()
+        nv_holder = torch.nn.Module()
+        nv_holder.moe_ep_rank = 0
+        w13_canon = deinterleave(rv_nv["gemm1_weights"])
+        nv_holder.register_parameter(
+            "w13_weight", torch.nn.Parameter(w13_canon.clone(), False)
+        )
+        nv_holder.register_parameter(
+            "w2_weight", torch.nn.Parameter(rv_nv["gemm2_weights"].clone(), False)
+        )
+        nv_holder.register_parameter(
+            "w13_weight_scale", torch.nn.Parameter(s1_nv.clone(), False)
+        )
+        nv_holder.register_parameter(
+            "w2_weight_scale", torch.nn.Parameter(s2_nv.clone(), False)
+        )
+        nv_holder.register_parameter(
+            "w13_weight_scale_2", torch.nn.Parameter(untied_s2, False)
+        )
+        nv_holder.register_parameter(
+            "w2_weight_scale_2", torch.nn.Parameter(rv_nv["gemm2_alpha"].clone(), False)
+        )
+        nv_state = FlashInferBiLayerState("nvfp4_per_token")
+        nv_state.prepare_after_loading(nv_holder, cfg_nv)
+        self.assertTrue(
+            torch.equal(
+                nv_holder.w13_weight_scale.view(torch.uint8), s1_nv.view(torch.uint8)
+            )
+        )
+        nv_core = FlashInferBatchInvariantRunnerCore(cfg_nv)
+        out_first = nv_core.run_from_dispatch(
+            StandardDispatchOutput(
+                x, None, StandardTopKOutput(topk_weights, topk_ids, None)
+            ),
+            nv_state.build_quant_info(nv_holder),
+            cfg_nv,
+        ).hidden_states
+        # Partial reload updating only w13_weight (leaving w13_weight_scale untouched):
+        nv_state.maybe_restore_for_param_load(nv_holder, nv_holder.w13_weight, cfg_nv)
+        nv_holder.w13_weight.data.copy_(w13_canon)
+        nv_state.prepare_after_loading(nv_holder, cfg_nv)
+        out_second = nv_core.run_from_dispatch(
+            StandardDispatchOutput(
+                x, None, StandardTopKOutput(topk_weights, topk_ids, None)
+            ),
+            nv_state.build_quant_info(nv_holder),
+            cfg_nv,
+        ).hidden_states
+        self.assertTrue(torch.equal(out_first, out_second))
 
 
 if __name__ == "__main__":

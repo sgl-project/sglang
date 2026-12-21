@@ -2291,6 +2291,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         with_bias: bool = False,
         **extra_weight_attrs,
     ):
+        self.with_bias = with_bias
         if self.use_marlin:
             check_lora_marlin_fp8_moe_layer(params_dtype, with_bias=with_bias)
         a2a_backend = get_moe_a2a_backend()
@@ -3707,14 +3708,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             if self.is_fp4_expert:
                 reason = "FP4-packed experts inside Fp8MoEMethod are not supported"
-            elif (
-                bi_mode == "fp8_per_tensor"
-                and self.quant_config.is_checkpoint_fp8_serialized
-                and self.quant_config.activation_scheme != "static"
+            elif bi_mode == "fp8_per_tensor" and (
+                not self.quant_config.is_checkpoint_fp8_serialized
+                or self.quant_config.activation_scheme != "static"
             ):
                 reason = (
-                    "FP8 per-tensor batch-invariant MoE requires static activation "
-                    "scales (activation_scheme='static')"
+                    "FP8 per-tensor batch-invariant MoE requires a serialized FP8 "
+                    "checkpoint with static activation scales "
+                    "(activation_scheme='static')"
                 )
             else:
                 reason = flashinfer_bi_layer_unsupported_reason(
@@ -3739,16 +3740,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     "--moe-runner-backend flashinfer_batch_invariant cannot serve "
                     f"this FP8 MoE layer: {reason}"
                 )
-            fallback = (
-                MoeRunnerBackend.FLASHINFER_TRTLLM
-                if (self.use_mxfp8 and not _is_hip)
-                else MoeRunnerBackend.TRITON
-            )
+            if self.use_mxfp8 and not _is_hip:
+                raise ValueError(
+                    "Deterministic inference selected flashinfer_batch_invariant, "
+                    f"which cannot serve this MXFP8 MoE layer ({reason}); no other "
+                    "batch-invariant MXFP8 MoE runner is available on CUDA. Set "
+                    "SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0 or choose "
+                    "a non-deterministic --moe-runner-backend."
+                )
             logger.warning_once(
                 "FlashInfer batch-invariant MoE does not support this FP8 layer "
-                f"({reason}); falling back to the {fallback.value} MoE runner."
+                f"({reason}); falling back to the triton MoE runner."
             )
-            moe_runner_backend = fallback
+            moe_runner_backend = MoeRunnerBackend.TRITON
 
         if (
             moe_runner_backend.is_deep_gemm()
