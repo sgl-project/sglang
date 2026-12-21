@@ -4103,6 +4103,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # sgl-kernel-xpu path
             from sgl_kernel import fused_experts
 
+            if x.shape[0] == 0:
+                return StandardCombineInput(hidden_states=torch.empty_like(x))
+
             topk_weights, topk_ids, _ = dispatch_output.topk_output
             topk_weights, topk_ids = route_dropped_experts_to_local(
                 topk_weights=topk_weights,
