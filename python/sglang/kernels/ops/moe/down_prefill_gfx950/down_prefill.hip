@@ -1,8 +1,8 @@
-// down_prefill.hip -- gfx950 FP8 block-scale MoE down GEMM for prefill batches (hidden 4096, per-rank intermediate 512).
+// down_prefill.hip -- gfx950 FP8 block-scale MoE down GEMM for prefill batches (hidden 4096, per-rank intermediate 512 or 256).
 // Built by sglang/kernels/ops/moe/down_prefill_gfx950/__init__.py with hipcc at first use. See that file for the contract.
 //   down_gemm: every wave works alone on one block of 64 sorted rows of one expert and a quarter of the output columns.
 //     The 64 activation rows (4 row groups x 4 K-blocks) and their scales stay in registers. Per 64 output columns the
-//     weights are loaded as 4 permuted 16x512 tiles (aiter's shuffled layout) so that a lane ends up with 16 consecutive
+//     weights are loaded as 4 permuted 16xINTER tiles (aiter's shuffled layout) so that a lane ends up with 16 consecutive
 //     columns of one token; FP8 MFMA 16x16x128 per 128-K block, scaled by (w2 tile scale * activation group scale *
 //     routed weight); 32 contiguous bytes per lane go to scratch C[sorted position][n]. Every element is written once:
 //     no atomics, no LDS, no barriers. The wave also records pos[token*topk + slot] = sorted position; the caller
@@ -22,14 +22,16 @@ struct __attribute__((packed)) Args {
     int32_t M, topk, nblk, pad;
 };
 static_assert(sizeof(Args) == 104, "kernarg ABI drift: keep in sync with Args in __init__.py");
-static constexpr int DIM = 4096, INTER = 512, BM = 64, KB = INTER / 128, NG = BM / 16;
+static constexpr int DIM = 4096, BM = 64, NG = BM / 16;
 static constexpr int NS = 4, NT4 = DIM / 64 / NS;
 
 __device__ __forceinline__ uint16_t f2bf(float f) {
     uint32_t u = __float_as_uint(f); u += 0x7fffu + ((u >> 16) & 1u); return (uint16_t)(u >> 16);
 }
 
-extern "C" __global__ void __launch_bounds__(256) down_gemm(Args a) {
+template <int INTER>
+__device__ __forceinline__ void down_gemm_body(const Args& a) {
+    constexpr int KB = INTER / 128;
     const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6, q = lane >> 4, r = lane & 15;
     const int bi = (blockIdx.x / NS) * 4 + wave, s = blockIdx.x % NS;
     if (bi >= a.nblk || bi * BM >= a.nvalid[0]) return;
@@ -93,6 +95,8 @@ extern "C" __global__ void __launch_bounds__(256) down_gemm(Args a) {
         }
     }
 }
+extern "C" __global__ void __launch_bounds__(256) down_gemm_i512(Args a) { down_gemm_body<512>(a); }
+extern "C" __global__ void __launch_bounds__(256) down_gemm_i256(Args a) { down_gemm_body<256>(a); }
 
 template <int SLOTS>
 __device__ __forceinline__ void down_reduce_body(const Args& a) {

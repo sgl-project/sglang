@@ -1,4 +1,4 @@
-"""gfx950 FP8 block-scale MoE down GEMM for prefill batches (GLM-5.3-Flash FP8 at TP4: hidden 4096, per-rank intermediate 512, top-8 plus the fused shared expert).
+"""gfx950 FP8 block-scale MoE down GEMM for prefill batches (GLM-5.3-Flash FP8: hidden 4096, per-rank intermediate 512 at TP4 or 256 at TP8, top-8 plus the fused shared expert).
 
 aiter's CK down kernel adds every (row, expert) result into the output with atomics. Here aiter still sorts the routes,
 runs gate/up and quantizes the intermediate (`fused_moe_prepare_stage2`), and two HIP kernels (source `down_prefill.hip`
@@ -36,9 +36,11 @@ from sglang.srt.environ import envs
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 _SRC = os.path.join(_DIR, "down_prefill.hip")
-DIM, INTER, SLOTS, BLOCK_M = 4096, 512, 9, 64
-# Below this aiter's CK down kernel is as fast or faster (crossover between 2,048 and 4,096 tokens).
-MIN_TOK = 4096
+DIM, SLOTS, BLOCK_M = 4096, 9, 64
+# Per-rank intermediate size -> smallest dispatched batch. Below it aiter's CK down kernel is as fast or faster
+# (at 512 the crossover is between 2,048 and 4,096 tokens).
+MIN_TOK_BY_INTER = {512: 4096, 256: 4096}
+MIN_TOK = MIN_TOK_BY_INTER[512]
 # Largest measured batch; it also bounds the scratch buffer (see the module docstring).
 MAX_TOK = 16384
 # fused_moe keyword arguments that fused_moe_prepare_stage2 also takes; `output` becomes the down stage's destination
@@ -132,7 +134,8 @@ def _get_kernels():
         except RuntimeError as e:
             _disable(str(e))
         try:
-            _kernels["gemm"] = HipKernel(mod, "down_gemm")
+            for inter in MIN_TOK_BY_INTER:
+                _kernels[inter] = HipKernel(mod, f"down_gemm_i{inter}")
             _kernels["reduce"] = HipKernel(mod, f"down_reduce_s{SLOTS}")
         except RuntimeError as e:
             _kernels.clear()
@@ -171,9 +174,12 @@ def down_prefill_supported(
     aiter's shuffled block-scale FP8 layout takes the kernel, every other one keeps aiter's fused_moe."""
     if not down_prefill_enabled():
         return False
+    inter = w2.shape[-1] if w2.dim() == 3 else 0
+    if inter not in MIN_TOK_BY_INTER:
+        return False
     if (
         hidden_states.dim() != 2
-        or not MIN_TOK <= hidden_states.shape[0] <= MAX_TOK
+        or not MIN_TOK_BY_INTER[inter] <= hidden_states.shape[0] <= MAX_TOK
         or hidden_states.shape[1] != DIM
         or hidden_states.dtype != torch.bfloat16
         or topk_ids.dim() != 2
@@ -184,10 +190,10 @@ def down_prefill_supported(
         w2.dtype != torch.float8_e4m3fn
         or w13.dtype != torch.float8_e4m3fn
         or w2.dim() != 3
-        or tuple(w2.shape[1:]) != (DIM, INTER)
+        or w2.shape[1] != DIM
         or not getattr(w2, "is_shuffled", False)
         or not w2.is_contiguous()
-        or getattr(w2_scale, "shape", None) != (w2.shape[0], DIM // 128, INTER // 128)
+        or getattr(w2_scale, "shape", None) != (w2.shape[0], DIM // 128, inter // 128)
         or w2_scale.dtype != torch.float32
         or not w2_scale.is_contiguous()
     ):
@@ -199,7 +205,7 @@ def down_prefill_supported(
     return not torch.cuda.is_current_stream_capturing()
 
 
-def _down_operands(inputs, tok: int):
+def _down_operands(inputs, tok: int, inter: int):
     """aiter's stage-2 operands when they have the layout the kernel reads, else None."""
     try:
         _w1, _w2, sid, seid, nvalid, moe_out, topk = inputs._args
@@ -214,9 +220,9 @@ def _down_operands(inputs, tok: int):
         or a2s is None
         or swt is None
         or a2.dtype != torch.float8_e4m3fn
-        or a2.numel() != tok * SLOTS * INTER
+        or a2.numel() != tok * SLOTS * inter
         or a2s.dtype != torch.float32
-        or a2s.numel() != tok * SLOTS * (INTER // 128)
+        or a2s.numel() != tok * SLOTS * (inter // 128)
         or sid.dtype != torch.int32
         or seid.dtype != torch.int32
         or nvalid.dtype != torch.int32
@@ -266,7 +272,8 @@ def fused_moe_down_prefill(
         **kwargs,
     )
     tok = hidden_states.shape[0]
-    ops = _down_operands(inputs, tok)
+    inter = w2.shape[-1]
+    ops = _down_operands(inputs, tok, inter)
     if ops is None:
         return fused_moe_run_stage2(inputs, out=out)
     a2, a2s, sid, swt, seid, nvalid, moe_out = ops
@@ -303,7 +310,7 @@ def fused_moe_down_prefill(
     stream = torch.cuda.current_stream().cuda_stream
     try:
         # (4 blocks of 64 sorted rows, quarter of the columns) per workgroup, then one workgroup per token
-        kk["gemm"].launch(((nblk + 3) // 4) * 4, args, stream)
+        kk[inter].launch(((nblk + 3) // 4) * 4, args, stream)
         kk["reduce"].launch(tok, args, stream)
     except RuntimeError as e:
         _disable(f"kernel launch failed: {e}")
