@@ -4,7 +4,7 @@ import json
 import logging
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import msgspec
 import torch
@@ -16,6 +16,10 @@ from sglang.srt.configs.shared_experts import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
+)
+from sglang.srt.model_executor.forward_context import (
+    get_forward_context,
+    has_forward_context,
 )
 from sglang.srt.runtime_context import (
     get_context,
@@ -30,6 +34,9 @@ from sglang.srt.runtime_context import (
     model_execution_configs_installed,
 )
 from sglang.srt.utils import is_cuda, is_npu
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
 _is_npu = is_npu()
 
@@ -258,6 +265,9 @@ class _MoeRunnerBackendPredicates:
     def is_flashinfer_megamoe(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MEGAMOE.value
 
+    def is_flashinfer_prims_ts(self):
+        return self.value == MoeRunnerBackend.FLASHINFER_PRIMS_TS.value
+
     def is_flashinfer_mxfp4(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MXFP4.value
 
@@ -311,6 +321,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     FLASHINFER_MXFP4 = "flashinfer_mxfp4"
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
+    FLASHINFER_PRIMS_TS = "flashinfer_prims_ts"
     CUTLASS = "cutlass"
     MARLIN = "marlin"
     HUMMING = "humming"
@@ -945,6 +956,18 @@ def filter_moe_weight_param_global_expert(name, x, num_local_experts):
     )
 
 
+def get_local_expert_weights(block) -> list[torch.Tensor]:
+    """Expert-parallel weights in parameter order, excluding routing bias and global scales."""
+    return [
+        x.data
+        for name, x in block.experts.named_parameters()
+        if name != "correction_bias"
+        and filter_moe_weight_param_global_expert(
+            name, x, block.experts.num_local_experts
+        )
+    ]
+
+
 def _fp4_allgather_disabled() -> bool:
     bound = bound_moe_backends()
     if bound is not None:
@@ -1291,9 +1314,30 @@ def get_moe_weight_sizes(inter_dim, is_concat, is_packed, is_aiter_moe):
     return (w13_up_dim, w2_down_dim, False if not is_aiter_moe else is_padded)
 
 
+def _needs_dropped_expert_remap(
+    moe_runner_config: Optional[MoeRunnerConfig],
+) -> bool:
+    if (
+        moe_runner_config is None
+        or moe_runner_config.layer is None
+        or moe_runner_config.moe_ep_size > 1
+    ):
+        return True
+    if has_forward_context():
+        get_bound = get_forward_context().moe_num_token_non_padded
+        if get_bound is not None and get_bound() is not None:
+            return True
+    return False
+
+
 def route_dropped_experts_to_local(
-    topk_weights: torch.Tensor, topk_ids: torch.Tensor
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    moe_runner_config: Optional[MoeRunnerConfig] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map -1 ids (EP-dropped, padded) to expert 0 at weight 0 for sgl-kernel-xpu."""
+    if not _needs_dropped_expert_remap(moe_runner_config):
+        return topk_weights, topk_ids
     dropped = topk_ids < 0
     return topk_weights.masked_fill(dropped, 0), topk_ids.masked_fill(dropped, 0)
