@@ -196,6 +196,9 @@ class TestPrimsTsDcpLseBase(CustomTestCase):
 
 # CPU torch: no stream is capturing.
 @mock.patch.object(torch.cuda, "is_current_stream_capturing", new=lambda: False)
+@mock.patch.object(
+    torch.cuda, "current_stream", new=lambda _: SimpleNamespace(cuda_stream=1)
+)
 class TestPrimsTsPrepare(CustomTestCase):
     """prepare() plans every plan key a launch of up to max_rows rows can use, so
     serving plans nothing prepare() did not. A stand-in FlashInfer records plans."""
@@ -204,8 +207,12 @@ class TestPrimsTsPrepare(CustomTestCase):
         planned = []
 
         class Wrapper:
+            def __init__(self, workspace=None):
+                self.workspace = workspace
+
             def plan(self, *args, **kwargs):
                 planned.append((args, tuple(sorted(kwargs.items()))))
+                self.workspace_size_bytes = 1024 if args[1] == 5 else 128
 
             def run(self, *args, **kwargs):
                 pass
@@ -230,6 +237,22 @@ class TestPrimsTsPrepare(CustomTestCase):
                     kv_scale=1.0,
                 )
         self.assertEqual(set(planned), prepared)
+        exact = [w.workspace for key, w in runner._plans.items() if not key[3]]
+        self.assertEqual(exact[0].numel(), 1024)
+        self.assertTrue(all(buf is exact[0] for buf in exact))
+        self.assertTrue(
+            all(w.workspace is None for key, w in runner._plans.items() if key[3])
+        )
+        with (
+            mock.patch.dict(sys.modules, modules),
+            mock.patch.object(
+                torch.cuda,
+                "current_stream",
+                return_value=SimpleNamespace(cuda_stream=2),
+            ),
+        ):
+            other, _ = runner._wrapper(rows=1, heads=heads, width=TOPK)
+            self.assertIsNot(other.workspace, exact[0])
 
 
 if __name__ == "__main__":
