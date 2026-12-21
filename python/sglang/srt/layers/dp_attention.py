@@ -1596,6 +1596,14 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
         ):
             return True
 
+        # With interleaved CP, sharded Engram on Ascend gathers hash IDs
+        # across DP replicas. Keep every replica's row count so their slots
+        # are disjoint and all ranks replay the same graph bucket.
+        if get_parallel().attn_cp_size > 1 and get_device().device == "npu":
+            engram = get_exec().offload.engram_config
+            if engram is not None and engram.placement == "gpu":
+                return True
+
         # These paths use DP token counts for a uniform decode graph bucket,
         # even when expert inputs stay local (#30242, #30432). FlashInfer and
         # MORI EPv2 require fixed buffer geometry, MegaMoE shares capacity
