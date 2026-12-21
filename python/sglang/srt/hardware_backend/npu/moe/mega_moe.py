@@ -88,7 +88,9 @@ def destroy_mega_moe_buffers() -> None:
             del buffers[key]
 
 
-def configure_arch35_prefill_capacity(model, *, eager_prefill: bool) -> None:
+def configure_arch35_prefill_capacity(
+    model, *, model_type: str, eager_prefill: bool
+) -> None:
     """Use the MoE input bound only if every fused FFN in the EP group proves it."""
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
     from sglang.srt.layers.moe.utils import (
@@ -98,7 +100,8 @@ def configure_arch35_prefill_capacity(model, *, eager_prefill: bool) -> None:
     from sglang.srt.runtime_context import get_schedule
 
     if not (
-        eager_prefill
+        model_type == "glm_moe_dsa"
+        and eager_prefill
         and get_moe_a2a_backend().is_ascend_ops()
         and get_moe_ascend_ops_config().prefill == "fused_op"
         and is_npu_arch35()

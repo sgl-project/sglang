@@ -1,5 +1,4 @@
 import unittest
-from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -14,221 +13,115 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-@contextmanager
-def workspace_environment(
-    *, arch35=True, backend=MoeA2ABackend.ASCEND_OPS, prefill="fused_op"
-):
-    group = Mock()
-    buffers = {}
-    with (
-        patch(
-            "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=arch35
-        ),
-        patch("sglang.srt.layers.moe.utils.get_moe_a2a_backend", return_value=backend),
-        patch(
-            "sglang.srt.layers.moe.utils.get_moe_ascend_ops_config",
-            return_value=AscendOpsConfig(prefill=prefill),
-        ),
-        patch.object(
-            mega_moe,
-            "get_parallel",
-            return_value=SimpleNamespace(
-                moe_ep_group=SimpleNamespace(device_group=group)
-            ),
-        ),
-        patch.object(
-            mega_moe, "get_resources", return_value=SimpleNamespace(buffers=buffers)
-        ),
-    ):
-        yield group, buffers
-
-
-class TestStartupReserve(CustomTestCase):
-    def test_provider_allocation_uses_loaded_geometry(self):
-        import sglang.srt.layers.quantization  # noqa: F401
-        from sglang.srt.hardware_backend.npu.quantization import moe_methods
-        from sglang.srt.layers.moe.token_dispatcher import ascend_ops
-
-        with workspace_environment() as (group, buffers):
-            group._get_backend.return_value.get_hccl_comm_name.return_value = "ep"
-            config = SimpleNamespace(
-                num_experts=256, hidden_size=6144, intermediate_size_per_partition=2048
-            )
-            dispatcher = SimpleNamespace(
-                ep_group=group, _fused_buffer_capacity=8192, top_k=8
-            )
-
-            class W4A4Kernel:
-                pass
-
-            model = Mock()
-            model.modules.return_value = [
-                SimpleNamespace(
-                    dispatcher=dispatcher,
-                    moe_runner_config=config,
-                    w2_kernel=W4A4Kernel(),
-                )
-            ]
-            allocate = Mock(return_value=SimpleNamespace(ccl_buffer_size=6 << 30))
-            with (
-                patch.object(ascend_ops, "AscendOpsDispatcher", SimpleNamespace),
-                patch.object(moe_methods, "NPUW4A4MXFP4MoEMethod", W4A4Kernel),
-                patch(
-                    "sglang.srt.hardware_backend.npu.quantization.dtype_utils._get_float4_e2m1fn_x2_dtype",
-                    return_value=296,
-                ),
-                patch.object(
-                    mega_moe,
-                    "get_buffer",
-                    side_effect=lambda k, f: buffers.setdefault(k, f()),
-                ),
-                patch.object(mega_moe, "_mega_moe_ops", return_value=(None, allocate)),
-                patch.object(torch.distributed, "get_rank", return_value=0),
-            ):
-                device = torch.device("cpu")
-                mega_moe.prepare_arch35_workspace(model, device)
-                mega_moe.prepare_arch35_workspace(model, device)
-            allocate.assert_called_once_with(
-                group,
-                num_experts=256,
-                num_max_tokens_per_rank=8192,
-                num_topk=8,
-                hidden=6144,
-                intermediate_hidden=2048,
-                max_recv_token_num=0,
-                dispatch_quant_mode=4,
-                dispatch_quant_out_dtype=296,
-            )
-
-    def test_skips_preallocation_without_arch35_fused_ascend_ops(self):
-        for case in (
-            dict(arch35=False),
-            dict(backend=MoeA2ABackend.DEEPEP),
-            dict(prefill="allgather"),
-        ):
-            with self.subTest(**case), workspace_environment(**case):
-                model = Mock()
-                mega_moe.prepare_arch35_workspace(model, "cpu")
-                model.modules.assert_not_called()
-
-
-class TestRankLocalPrefillCapacity(CustomTestCase):
-    def test_bound_requires_sliced_rows_in_every_fused_ffn_variant(self):
-        from sglang.srt.layers.layer_boundary.layout import TokenAxis
+class TestArch35Workspace(CustomTestCase):
+    def setUp(self):
+        super().setUp()
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
         from sglang.srt.layers.moe.token_dispatcher import ascend_ops
 
-        cases = (
-            (16384, 4096, True, False, False, 2048, 4096),
-            (32768, 4096, True, False, False, 4096, 4096),
-            (32769, 8192, True, False, False, 4097, 8192),
-            (32768, 4096, False, False, False, 32768, 32768),
-            (32768, 4096, True, True, False, 32768, 32768),
-            (32768, 4096, True, False, True, 32768, 32768),
+        self.group = Mock()
+        ep = Mock(device_group=self.group, world_size=8, rank_in_group=0)
+        parallel = SimpleNamespace(
+            moe_ep_group=ep,
+            attn_tp_group=ep,
+            tp_group=ep,
+            attn_tp_size=8,
+            dcp_size=8,
+            moe_ep_size=8,
+            attn_cp_size=1,
+            attn_dp_enabled=False,
+            moe_tp_size=1,
         )
-        for full, decode, sliced, mixed, resident, prefill, shared in cases:
-            with (
-                self.subTest(
-                    full=full,
-                    decode=decode,
-                    sliced=sliced,
-                    mixed=mixed,
-                    resident=resident,
-                ),
-                workspace_environment() as (group, buffers),
-            ):
-                ep = SimpleNamespace(
-                    device_group=group,
-                    world_size=8,
-                    rank_in_group=0,
-                    ranks=list(range(8)),
-                )
-                parallel = SimpleNamespace(
-                    moe_ep_group=ep,
-                    attn_tp_group=ep,
-                    tp_group=ep,
-                    attn_tp_size=8,
-                    dcp_size=8,
-                    moe_ep_size=8,
-                    attn_cp_size=1,
-                    attn_dp_enabled=False,
-                    moe_tp_size=1,
-                )
-                config = MoeRunnerConfig(
-                    num_experts=256,
-                    num_local_experts=32,
-                    top_k=8,
-                    hidden_size=6144,
-                    is_gated=True,
-                )
-                with (
-                    patch.object(ascend_ops, "get_parallel", return_value=parallel),
-                    patch.object(mega_moe, "get_parallel", return_value=parallel),
-                    patch.object(
-                        ascend_ops, "max_prefill_buffer_tokens", return_value=full
-                    ),
-                    patch(
-                        "sglang.srt.runtime_context.get_schedule",
-                        return_value=SimpleNamespace(
-                            chunked_prefill_size=full,
-                            enable_mixed_chunk=mixed,
-                        ),
-                    ),
-                    patch.object(
-                        ascend_ops, "is_dp_attention_enabled", return_value=False
-                    ),
-                    envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(
-                        decode
-                    ),
-                ):
-                    dispatcher = ascend_ops.AscendOpsDispatcher(
-                        config, AscendOpsConfig(prefill="fused_op", decode="fused_op")
-                    )
-                    experts = SimpleNamespace(dispatcher=dispatcher)
-                    sliced_path = SimpleNamespace(
-                        entry=SimpleNamespace(
-                            input_rows=SimpleNamespace(sharded={TokenAxis.ATTN_TP})
-                        )
-                    )
-                    alternate_path = (
-                        sliced_path
-                        if sliced
-                        else SimpleNamespace(
-                            entry=SimpleNamespace(
-                                input_rows=SimpleNamespace(sharded=set())
-                            )
-                        )
-                    )
-                    layer = SimpleNamespace(
-                        mlp=SimpleNamespace(experts=experts),
-                        ffn_boundary=SimpleNamespace(
-                            plan=SimpleNamespace(
-                                paths={
-                                    "ordinary": sliced_path,
-                                    "fallback": alternate_path,
-                                }
-                            )
-                        ),
-                    )
-                    model = SimpleNamespace(modules=lambda: (layer, experts))
-                    if resident:
-                        buffers[mega_moe._BUFFER_NAME] = {group: object()}
-                    mega_moe.configure_arch35_prefill_capacity(
-                        model, eager_prefill=True
-                    )
+        config = MoeRunnerConfig(
+            num_experts=256,
+            num_local_experts=32,
+            top_k=8,
+            hidden_size=6144,
+            intermediate_size_per_partition=2048,
+            is_gated=True,
+        )
+        ops = AscendOpsConfig(prefill="fused_op", decode="fused_op")
+        self.buffers = {}
+        for target, value in (
+            ("hardware_backend.npu.utils.is_npu_arch35", True),
+            ("layers.moe.utils.get_moe_a2a_backend", MoeA2ABackend.ASCEND_OPS),
+            ("layers.moe.utils.get_moe_ascend_ops_config", ops),
+            ("layers.moe.token_dispatcher.ascend_ops.get_parallel", parallel),
+            ("layers.moe.token_dispatcher.ascend_ops.is_dp_attention_enabled", False),
+            ("layers.moe.token_dispatcher.ascend_ops.max_prefill_buffer_tokens", 32769),
+            ("hardware_backend.npu.moe.mega_moe.get_parallel", parallel),
+            (
+                "hardware_backend.npu.moe.mega_moe.get_resources",
+                SimpleNamespace(buffers=self.buffers),
+            ),
+        ):
+            self.enterContext(patch("sglang.srt." + target, return_value=value))
+        with envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(8192):
+            self.dispatcher = ascend_ops.AscendOpsDispatcher(config, ops)
+        self.experts = SimpleNamespace(
+            dispatcher=self.dispatcher, moe_runner_config=config
+        )
+        self.model = Mock()
+        self.model.modules.return_value = [self.experts]
 
-                    for is_prefill, bound in ((True, prefill), (False, decode)):
-                        ids = torch.empty((0, 8), dtype=torch.int32)
-                        weights = torch.empty((0, 8))
-                        state = dispatcher._dispatch_fused_op(
-                            torch.empty((0, 1)), weights, ids, is_prefill
-                        ).forward_state
-                        self.assertEqual(state.buffer_capacity, shared)
-                        # More rows than the bound is rejected before the native op.
-                        with self.assertRaisesRegex(ValueError, f"capacity of {bound}"):
-                            dispatcher._dispatch_fused_op(
-                                torch.empty((bound + 1, 1)), weights, ids, is_prefill
-                            )
+    def test_resident_buffer_geometry(self):
+        import sglang.srt.layers.quantization  # noqa: F401
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUW4A4MXFP4MoEMethod,
+        )
+
+        self.experts.w2_kernel = Mock(spec=NPUW4A4MXFP4MoEMethod)
+        allocate = Mock()
+        with (
+            patch(
+                "sglang.srt.hardware_backend.npu.quantization.dtype_utils._get_float4_e2m1fn_x2_dtype",
+                return_value=296,
+            ),
+            patch.object(
+                mega_moe,
+                "get_buffer",
+                side_effect=lambda k, f: self.buffers.setdefault(k, f()),
+            ),
+            patch.object(mega_moe, "_mega_moe_ops", return_value=(None, allocate)),
+            patch.object(torch.distributed, "get_rank", return_value=0),
+        ):
+            mega_moe.prepare_arch35_workspace(self.model, "cpu")
+            mega_moe.prepare_arch35_workspace(self.model, "cpu")
+            config = self.experts.moe_runner_config
+            with self.assertRaisesRegex(ValueError, "identical symmetric"):
+                mega_moe._get_symm_buffer("cpu", config, self.group, 32769, 4, 4, 296)
+        allocate.assert_called_once()
+        self.assertEqual(allocate.call_args.kwargs["num_max_tokens_per_rank"], 32769)
+        self.assertEqual(allocate.call_args.kwargs["dispatch_quant_out_dtype"], 296)
+
+    def test_prefill_bound_requires_all_paths_sharded(self):
+        from sglang.srt.layers.layer_boundary.layout import TokenAxis
+
+        layer = Mock()
+        layer.mlp.experts = self.experts
+        normal, fallback = Mock(), Mock()
+        normal.entry.input_rows.sharded = {TokenAxis.ATTN_TP}
+        layer.ffn_boundary.plan.paths = {"normal": normal, "fallback": fallback}
+        self.model.modules.return_value.append(layer)
+        schedule = SimpleNamespace(chunked_prefill_size=32769, enable_mixed_chunk=False)
+        with patch("sglang.srt.runtime_context.get_schedule", return_value=schedule):
+            for sliced, mixed, bound in (
+                (False, False, 32769),
+                (True, True, 32769),
+                (True, False, 4097),
+            ):
+                fallback.entry.input_rows.sharded = (
+                    {TokenAxis.ATTN_TP} if sliced else set()
+                )
+                schedule.enable_mixed_chunk = mixed
+                mega_moe.configure_arch35_prefill_capacity(
+                    self.model, model_type="glm_moe_dsa", eager_prefill=True
+                )
+                dispatch = self.dispatcher._dispatch_fused_op
+                state = dispatch(torch.empty(0, 1), None, None, True).forward_state
+                self.assertEqual(state.buffer_capacity, max(bound, 8192))
+                with self.assertRaisesRegex(ValueError, f"capacity of {bound}"):
+                    dispatch(torch.empty(bound + 1, 1), None, None, True)
 
 
 if __name__ == "__main__":

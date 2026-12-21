@@ -250,6 +250,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.runner import (
+    BaseRunner,
     DecodeCudaGraphRunner,
     EagerRunner,
     PrefillCudaGraphRunner,
@@ -343,6 +344,38 @@ def _prefill_cuda_graph_allows_context_parallel(
     )
 
 
+def _prefill_cuda_graph_allows_pooled_positions(
+    prefill_runner, forward_batch: ForwardBatch
+) -> bool:
+    """Replay a read at token_indices_to_pool only where the LM head runs on the
+    live batch with every token's hidden state."""
+    if forward_batch.token_indices_to_pool is None:
+        return True
+    parallel = get_parallel()
+    return (
+        # A packed decision read plans its attention per batch, outside the graph.
+        forward_batch.decision_layouts is None
+        and isinstance(prefill_runner, PrefillCudaGraphRunner)
+        and prefill_runner.model_runner.is_generation
+        # The breakable graph runs the head on its static batch, without the positions.
+        and prefill_runner._is_full_backend
+        # A sequence-sharded body returns one rank's share of the hidden states;
+        # tp_size, not the attention TP size, which is 1 under attention DP and CP.
+        and parallel.tp_size == 1
+        # Not validated under pipeline parallelism.
+        and parallel.pp_size == 1
+    )
+
+
+def _all_ranks(values: list[int], *, op: dist.ReduceOp) -> list[int]:
+    """``values`` reduced with ``op`` over every launch rank (identity alone)."""
+    if get_parallel().launch_world_size == 1 or get_exec().moe.is_ep_offset_joiner:
+        return list(values)
+    reduced = torch.tensor([int(v) for v in values], dtype=torch.int64)
+    dist.all_reduce(reduced, op=op, group=get_parallel().world_group.cpu_group)
+    return reduced.tolist()
+
+
 @dataclass
 class ModelRunnerOutput:
     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
@@ -390,6 +423,9 @@ class ModelRunner:
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
+    # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
+    prefill_cuda_graph_runner: Optional[BaseRunner] = None
+    decode_cuda_graph_runner: Optional[BaseRunner] = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:
@@ -514,6 +550,8 @@ class ModelRunner:
         self.sampling_prewarm_result = SamplingPrewarmResult()
         self.post_capture_transient_bytes = 0
         self.post_capture_unreplayable_shapes: list[tuple[str, int]] = []
+        # Largest captured decode batch size, recorded with the transient.
+        self.post_capture_decode_max_bs: Optional[int] = None
 
         self.init_startup_observability()
 
@@ -806,20 +844,14 @@ class ModelRunner:
     def init_kv_cache_configurator(
         self, draft_parallel_layout: DraftParallelLayout | None = None
     ):
-        # The replica count that shares this KV budget is the deployment's, not
-        # the one a draft scope reports; the pool is allocated outside any scope,
-        # so the PP width comes from the runner's own group.
-        if (
-            self.device == "npu"
-            and not self.is_draft_worker
-            and self.model_config.hf_text_config.model_type == "glm_moe_dsa"
-        ):
+        if _is_npu and not self.is_draft_worker:
             from sglang.srt.hardware_backend.npu.moe.mega_moe import (
                 configure_arch35_prefill_capacity,
             )
 
             configure_arch35_prefill_capacity(
                 self.model,
+                model_type=self.model_config.hf_text_config.model_type,
                 eager_prefill=(
                     self.server_args.disable_prefill_cuda_graph
                     and self.spec_algorithm.is_none()
@@ -827,6 +859,10 @@ class ModelRunner:
                     and not get_exec().moe.is_ep_offset_joiner
                 ),
             )
+
+        # The replica count that shares this KV budget is the deployment's, not
+        # the one a draft scope reports; the pool is allocated outside any scope,
+        # so the PP width comes from the runner's own group.
         own_state = megakernel_state(self.model)
         self.kv_cache_configurator = KVCacheConfigurator(
             device=self.device,
@@ -1303,28 +1339,40 @@ class ModelRunner:
             ),
         )
 
-    def replay_post_capture_shape(self, phase: str) -> None:
+    def replay_post_capture_shape(
+        self, phase: str, *, replay_graph: bool = True
+    ) -> None:
         """Replay the largest captured ``"decode"`` batch or ``"prefill"`` bucket once
-        as a served batch."""
+        as a served batch.
+
+        ``replay_graph=False`` replays the prefill chunk eagerly (under DP
+        attention, one rank that cannot replay the prefill graph makes every
+        rank run that step eagerly). Every rank replays a graph probe only when
+        every rank can (MIN over launch ranks), so no rank waits in a
+        collective another skipped."""
         pp_proxy_tensors = None
         if phase == "decode":
             runner = self.decode_cuda_graph_runner
             if not isinstance(runner, DecodeCudaGraphRunner):
                 return
             size = runner.max_bs
-            forward_batch, _, pp_proxy_tensors = runner.capture_prepare(size)
+            self.post_capture_decode_max_bs = size
+            forward_batch, pp_proxy_tensors = runner.served_replay_batch(size)
         else:
             runner = self.prefill_cuda_graph_runner
             if not isinstance(runner, PrefillCudaGraphRunner):
                 return
             size = max(runner.capture_num_tokens)
-            forward_batch, _ = runner.capture_prepare(size)
-            # A served text batch carries token ids only. The capture batch points
-            # input_embeds at the runner's static slot (multimodal-classified
-            # models), which the replay fills itself and which marks the batch
-            # as not replayable.
-            forward_batch.input_embeds = None
-        if not runner.can_run_graph(forward_batch):
+            forward_batch = runner.served_replay_batch(size, replay_graph=replay_graph)
+            if not replay_graph:
+                self.forward(forward_batch)
+                return
+        # A rank that skips a probe the others replay would leave them waiting
+        # in its collectives; replay a shape only where every rank can.
+        (can_run,) = _all_ranks(
+            [runner.can_run_graph(forward_batch)], op=dist.ReduceOp.MIN
+        )
+        if not can_run:
             # Post-capture sizing assumes every shape replays a graph; this one
             # does not, so the resize keeps the eager activation reserve.
             self.post_capture_unreplayable_shapes.append((phase, size))
@@ -2497,7 +2545,9 @@ class ModelRunner:
                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
                 and self.prefill_cuda_graph_runner is not None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
-                and forward_batch.token_indices_to_pool is None
+                and _prefill_cuda_graph_allows_pooled_positions(
+                    self.prefill_cuda_graph_runner, forward_batch
+                )
                 and _prefill_cuda_graph_allows_context_parallel(
                     self.prefill_cuda_graph_runner, forward_batch
                 )

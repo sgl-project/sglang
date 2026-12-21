@@ -164,6 +164,7 @@ def update_dp_attention_post_scale(new_dp_size: int, new_dp_rank: int):
 
 
 _is_hip = is_hip()
+_is_npu = is_npu()
 _USE_ROCM700A_WA = _is_hip and get_bool_env_var("SGLANG_USE_ROCM700A")
 _is_cpu = is_cpu()
 
@@ -1532,7 +1533,12 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
     parallel = get_parallel()
     group = parallel.attn_tp_group
 
-    if not is_npu():
+    if not _is_npu or parallel.moe_ep_size <= 1:
+        return group.all_gather_into_tensor(output, input)
+
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    if not is_npu_arch35():
         return group.all_gather_into_tensor(output, input)
 
     original = output
@@ -1557,9 +1563,7 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
         output = output.view(row_shape)
 
     if (
-        output.ndim != input.ndim
-        or tuple(output.shape[1:]) != tuple(input.shape[1:])
-        or output.shape[0] < expected_rows
+        output.shape != row_shape
         or output.dtype != input.dtype
         or output.device != input.device
     ):
@@ -1573,9 +1577,8 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
     aggregate_row_bytes = tp_size * math.prod(input.shape[1:]) * input.element_size()
     chunk_rows = max(1, _NPU_ATTN_TP_ALLGATHER_MAX_BYTES // aggregate_row_bytes)
 
-    target = output.narrow(0, 0, expected_rows)
     if chunk_rows >= local_rows:
-        group.all_gather_into_tensor(target, input)
+        group.all_gather_into_tensor(output, input)
         return original
 
     # One reusable scratch allocation for all chunks of this call.
@@ -1585,7 +1588,7 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
         device=input.device,
     )
 
-    target = target.unflatten(0, (tp_size, local_rows))
+    target = output.unflatten(0, (tp_size, local_rows))
     for start in range(0, local_rows, chunk_rows):
         n_rows = min(chunk_rows, local_rows - start)
         local_chunk = input.narrow(0, start, n_rows).contiguous()

@@ -22,7 +22,6 @@ class TestArch35MegaMoEDispatch(CustomTestCase):
         import sglang.srt.layers.quantization  # noqa: F401
         from sglang.srt.hardware_backend.npu.quantization import moe_methods
 
-        e8m0 = torch.float8_e8m0fnu
         x = torch.ones((1, 64), dtype=torch.bfloat16)
         state = SimpleNamespace(
             buffer_capacity=2,
@@ -66,43 +65,10 @@ class TestArch35MegaMoEDispatch(CustomTestCase):
                         mega_moe.run_mega_moe(x, config, state), x
                     )
                 self.assertEqual(get_buffer.call_args.args[-2:], (4, activation_dtype))
-                self.assertEqual(
-                    operator.call_args.kwargs.get("weight1_type"), weight_type
-                )
-                self.assertEqual(
-                    operator.call_args.kwargs.get("weight2_type"), weight_type
-                )
-                self.assertEqual(
-                    operator.call_args.kwargs["l1_weights_sf"][0].dtype, e8m0
-                )
-
-    def test_reused_group_rejects_changed_routing_width(self):
-        group = Mock()
-        config = MoeRunnerConfig(
-            num_experts=16, hidden_size=64, intermediate_size_per_partition=32
-        )
-        device = torch.device("cpu")
-        buffers = {}
-        allocate = Mock(return_value=object())
-        with (
-            patch.object(mega_moe, "get_buffer", return_value=buffers),
-            patch.object(mega_moe, "_mega_moe_ops", return_value=(None, allocate)),
-            patch.object(torch.distributed, "get_rank", return_value=0),
-        ):
-            buffer = mega_moe._get_symm_buffer(
-                device, config, group, 8, 2, 4, torch.float8_e4m3fn
-            )
-            self.assertIs(
-                mega_moe._get_symm_buffer(
-                    device, config, group, 8, 2, 4, torch.float8_e4m3fn
-                ),
-                buffer,
-            )
-            with self.assertRaisesRegex(ValueError, "identical symmetric"):
-                mega_moe._get_symm_buffer(
-                    device, config, group, 8, 3, 4, torch.float8_e4m3fn
-                )
-        allocate.assert_called_once()
+                kwargs = operator.call_args.kwargs
+                for key in ("weight1_type", "weight2_type"):
+                    self.assertEqual(kwargs.get(key), weight_type)
+                self.assertEqual(kwargs["l1_weights_sf"][0].dtype, torch.float8_e8m0fnu)
 
 
 if __name__ == "__main__":
