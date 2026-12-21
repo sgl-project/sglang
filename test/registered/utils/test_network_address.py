@@ -1,9 +1,15 @@
+import os
 import socket
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from sglang.srt.server_args import PortArgs, ServerArgs
-from sglang.srt.utils.network import NetworkAddress, is_zmq_endpoint_ipv6
+from sglang.srt.utils import network
+from sglang.srt.utils.network import (
+    NetworkAddress,
+    get_local_ip_auto,
+    is_zmq_endpoint_ipv6,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -216,6 +222,126 @@ class TestNetworkAddressBracketStripping(unittest.TestCase):
     def test_hostname_passthrough(self):
         na = NetworkAddress("myhost", 30000)
         self.assertEqual(na.host, "myhost")
+
+
+class TestLocalIpSelection(unittest.TestCase):
+    def test_route_probe_uses_the_requested_family_and_returns_source_ip(self):
+        sock = MagicMock()
+        sock.getsockname.return_value = ("192.0.2.20", 12345)
+        socket_cm = MagicMock()
+        socket_cm.__enter__.return_value = sock
+        with (
+            patch.object(
+                network.socket,
+                "getaddrinfo",
+                return_value=[
+                    (
+                        socket.AF_INET,
+                        socket.SOCK_DGRAM,
+                        0,
+                        "",
+                        ("203.0.113.5", 0),
+                    )
+                ],
+            ) as getaddrinfo,
+            patch.object(network.socket, "socket", return_value=socket_cm),
+        ):
+            ip = network.get_local_ip_towards("203.0.113.5", family=socket.AF_INET)
+
+        self.assertEqual(ip, "192.0.2.20")
+        getaddrinfo.assert_called_once_with(
+            "203.0.113.5",
+            0,
+            socket.AF_INET,
+            socket.SOCK_DGRAM,
+            0,
+            socket.AI_ADDRCONFIG,
+        )
+        sock.connect.assert_called_once_with(("203.0.113.5", 0))
+
+    def test_route_probe_rejects_loopback_source(self):
+        sock = MagicMock()
+        sock.getsockname.return_value = ("127.0.0.1", 12345)
+        socket_cm = MagicMock()
+        socket_cm.__enter__.return_value = sock
+        with (
+            patch.object(
+                network.socket,
+                "getaddrinfo",
+                return_value=[
+                    (
+                        socket.AF_INET,
+                        socket.SOCK_DGRAM,
+                        0,
+                        "",
+                        ("127.0.0.1", 0),
+                    )
+                ],
+            ),
+            patch.object(network.socket, "socket", return_value=socket_cm),
+        ):
+            self.assertIsNone(
+                network.get_local_ip_towards("127.0.0.1", family=socket.AF_INET)
+            )
+
+    def test_explicit_settings_precede_the_route_probe(self):
+        with (
+            patch.dict(os.environ, {"SGLANG_HOST_IP": "198.51.100.7"}, clear=True),
+            patch.object(network, "get_local_ip_by_nic") as by_nic,
+            patch.object(network, "get_local_ip_towards") as towards,
+            patch.object(network, "get_local_ip_by_remote") as by_remote,
+        ):
+            self.assertEqual(
+                get_local_ip_auto(towards="203.0.113.5", towards_family=socket.AF_INET),
+                "198.51.100.7",
+            )
+        by_nic.assert_not_called()
+        towards.assert_not_called()
+        by_remote.assert_not_called()
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(network, "get_local_ip_by_nic", return_value="192.0.2.10"),
+            patch.object(network, "get_local_ip_towards") as towards,
+            patch.object(network, "get_local_ip_by_remote") as by_remote,
+        ):
+            self.assertEqual(
+                get_local_ip_auto(towards="203.0.113.5", towards_family=socket.AF_INET),
+                "192.0.2.10",
+            )
+        towards.assert_not_called()
+        by_remote.assert_not_called()
+
+    def test_route_probe_precedes_default_remote_detection(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(network, "get_local_ip_by_nic", return_value=None),
+            patch.object(
+                network, "get_local_ip_towards", return_value="192.0.2.20"
+            ) as towards,
+            patch.object(network, "get_local_ip_by_remote") as by_remote,
+        ):
+            self.assertEqual(
+                get_local_ip_auto(towards="203.0.113.5", towards_family=socket.AF_INET),
+                "192.0.2.20",
+            )
+        towards.assert_called_once_with("203.0.113.5", family=socket.AF_INET)
+        by_remote.assert_not_called()
+
+    def test_route_probe_miss_falls_back_to_default_remote_detection(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(network, "get_local_ip_by_nic", return_value=None),
+            patch.object(network, "get_local_ip_towards", return_value=None),
+            patch.object(
+                network, "get_local_ip_by_remote", return_value="192.0.2.30"
+            ) as by_remote,
+        ):
+            self.assertEqual(
+                get_local_ip_auto(towards="203.0.113.5", towards_family=socket.AF_INET),
+                "192.0.2.30",
+            )
+        by_remote.assert_called_once_with()
 
 
 class TestPortArgsIPv6(unittest.TestCase):

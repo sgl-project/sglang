@@ -3,6 +3,7 @@
 import json
 import os
 import pickle
+import socket
 import unittest
 from array import array
 from contextlib import contextmanager
@@ -1073,22 +1074,27 @@ class TestRustServerExtension(CustomTestCase):
         self.assertEqual(joiner_share, (0, 1))
         self.assertEqual(len(gathered), 2, "a joiner entered the gather")
 
-    def test_gather_server_endpoints_warns_on_an_unreachable_loopback_host(self):
-        """A multi-node launch whose listener is loopback warns, naming the
-        host and rendezvous address, unless the nodes rendezvous on loopback
-        too (several nodes emulated on one machine), and still gathers."""
-        all_gather_object = Mock(return_value=[None, None])
-        for dist_init_addr, warns in (
-            ("10.0.0.1:5000", True),
-            ("127.0.0.1:5000", False),
-            ("[::1]:5000", False),
-            (None, True),
+    def test_gather_server_endpoints_rejects_cross_node_loopback_listener(self):
+        """All ranks reject a cross-node listener advertised at loopback, while
+        nodes emulated on one machine may rendezvous over loopback."""
+        for dist_init_addr, allowed in (
+            ("10.0.0.1:5000", False),
+            ("tcp://10.0.0.1:5000", False),
+            ("127.0.0.1:5000", True),
+            ("tcp://127.0.0.1:5000", True),
+            ("[::1]:5000", True),
+            ("tcp://[::1]:5000", True),
+            (None, False),
         ):
             parallel = SimpleNamespace(
                 nnodes=2,
                 attn_dp_size=1,
+                attn_dp_rank=0,
+                dp_rank=0,
                 dist_init_addr=dist_init_addr,
-                world_group=SimpleNamespace(all_gather_object=all_gather_object),
+                world_group=SimpleNamespace(
+                    all_gather_object=Mock(side_effect=lambda obj: [obj])
+                ),
             )
             with (
                 patch.object(
@@ -1104,14 +1110,100 @@ class TestRustServerExtension(CustomTestCase):
                     "get_serving",
                     return_value=SimpleNamespace(host="127.0.0.1", port=30000),
                 ),
-                patch.object(server_module.logger, "warning") as warning,
+                patch.object(RustServer, "_port_offset", return_value=0),
+                patch.object(
+                    server_module.secrets, "token_urlsafe", return_value="token"
+                ),
             ):
-                RustServer.gather_server_endpoints(hosts_listener=False)
-            self.assertEqual(warning.called, warns, dist_init_addr)
-            if warns:
-                self.assertIn("127.0.0.1", warning.call_args.args[1])
-                self.assertEqual(warning.call_args.args[3], dist_init_addr)
-        self.assertEqual(all_gather_object.call_count, 4)
+                if allowed:
+                    self.assertEqual(
+                        RustServer.gather_server_endpoints(hosts_listener=True),
+                        [
+                            {
+                                "dp_rank": 0,
+                                "endpoint": "http://127.0.0.1:30000",
+                                "peer_token": "token",
+                            }
+                        ],
+                    )
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "advertises loopback endpoint.*rendezvous at"
+                    ):
+                        RustServer.gather_server_endpoints(hosts_listener=True)
+
+    def test_gather_server_endpoints_fails_non_listener_on_peer_error(self):
+        error = "DP rank 0 advertises loopback endpoint"
+        parallel = SimpleNamespace(
+            nnodes=2,
+            attn_dp_size=1,
+            dist_init_addr="10.0.0.1:5000",
+            world_group=SimpleNamespace(
+                all_gather_object=Mock(
+                    return_value=[
+                        {
+                            "dp_rank": 0,
+                            "endpoint": "http://127.0.0.1:30000",
+                            "peer_token": "token",
+                            "address_error": error,
+                        }
+                    ]
+                )
+            ),
+        )
+        with (
+            patch.object(
+                server_module,
+                "get_exec",
+                return_value=SimpleNamespace(moe=SimpleNamespace(is_ep_joiner=False)),
+            ),
+            patch.object(server_module, "get_parallel", return_value=parallel),
+            patch.object(
+                server_module,
+                "get_serving",
+                return_value=SimpleNamespace(host="127.0.0.1", port=30000),
+            ),
+            self.assertRaisesRegex(ValueError, error),
+        ):
+            RustServer.gather_server_endpoints(hosts_listener=False)
+
+    def test_wildcard_bind_advertises_the_interface_towards_rendezvous(self):
+        parallel = SimpleNamespace(
+            nnodes=2,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            dp_rank=0,
+            dist_init_addr="tcp://10.20.0.1:5000",
+            world_group=SimpleNamespace(
+                all_gather_object=Mock(side_effect=lambda obj: [obj])
+            ),
+        )
+        with (
+            patch.object(
+                server_module,
+                "get_exec",
+                return_value=SimpleNamespace(moe=SimpleNamespace(is_ep_joiner=False)),
+            ),
+            patch.object(server_module, "get_parallel", return_value=parallel),
+            patch.object(
+                server_module,
+                "get_serving",
+                return_value=SimpleNamespace(host="0.0.0.0", port=30000),
+            ),
+            patch.object(
+                server_module, "get_local_ip_auto", return_value="10.20.0.7"
+            ) as detect,
+            patch.object(RustServer, "_port_offset", return_value=0),
+            patch.object(server_module.secrets, "token_urlsafe", return_value="token"),
+        ):
+            table = RustServer.gather_server_endpoints(hosts_listener=True)
+
+        detect.assert_called_once_with(
+            fallback="127.0.0.1",
+            towards="10.20.0.1",
+            towards_family=socket.AF_INET,
+        )
+        self.assertEqual(table[0]["endpoint"], "http://10.20.0.7:30000")
 
     def test_scheduler_aborts_reach_the_rust_egress(self):
         """An abort the scheduler sends outside the output stream becomes a

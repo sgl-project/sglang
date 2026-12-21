@@ -18,6 +18,7 @@ import operator
 import os
 import secrets
 import signal
+import socket
 import threading
 import time
 from array import array
@@ -143,14 +144,22 @@ def _is_loopback(host: str) -> bool:
         return False  # a hostname; assume it resolves beyond this machine
 
 
+def _rendezvous_address(dist_init_addr: Optional[str]) -> Optional[NetworkAddress]:
+    if not dist_init_addr:
+        return None
+    address = dist_init_addr
+    if "://" in address:
+        address = address.split("://", 1)[1]
+    try:
+        return NetworkAddress.parse(address)
+    except ValueError:
+        return None
+
+
 def _rendezvous_is_loopback(dist_init_addr: Optional[str]) -> bool:
     """Whether every node rendezvoused on this machine (nodes emulated locally)."""
-    if not dist_init_addr:
-        return False
-    try:
-        return _is_loopback(NetworkAddress.parse(dist_init_addr).host)
-    except ValueError:
-        return False
+    address = _rendezvous_address(dist_init_addr)
+    return address is not None and _is_loopback(address.host)
 
 
 def drain_notify_name(instance_id: str) -> str:
@@ -435,7 +444,16 @@ class RustServer:
         host = get_serving().host
         if host in ("", "0.0.0.0", "::"):
             # An unspecified bind address is not reachable from another node.
-            detected = get_local_ip_auto(fallback="127.0.0.1")
+            rendezvous = _rendezvous_address(
+                getattr(get_parallel(), "dist_init_addr", None)
+            )
+            detected = get_local_ip_auto(
+                fallback="127.0.0.1",
+                towards=rendezvous.host if rendezvous is not None else None,
+                towards_family=(
+                    socket.AF_INET if host == "0.0.0.0" else socket.AF_UNSPEC
+                ),
+            )
             if (
                 host == "0.0.0.0"
                 and NetworkAddress(detected, 0).is_ipv6
@@ -465,19 +483,7 @@ class RustServer:
             return []
         bind_host = get_serving().host
         host = cls._advertised_host()
-        # Nodes that rendezvous on loopback share this machine, so a loopback
-        # listener reaches them; otherwise it is a likely misconfiguration.
-        if get_parallel().nnodes > 1 and _is_loopback(host):
-            dist_init_addr = get_parallel().dist_init_addr
-            if not _rendezvous_is_loopback(dist_init_addr):
-                logger.warning(
-                    "SGLANG_RUST_SERVER: this rank listens on loopback %r but the "
-                    "%d nodes rendezvous at %r; a node on another machine cannot "
-                    "reach this rank's control endpoint",
-                    host,
-                    get_parallel().nnodes,
-                    dist_init_addr,
-                )
+        dist_init_addr = getattr(get_parallel(), "dist_init_addr", None)
         config = None
         if hosts_listener:
             port = get_serving().port + cls._port_offset()
@@ -496,6 +502,17 @@ class RustServer:
                     f"DP rank {config['dp_rank']} listens on IPv4 at {bind_host} "
                     f"but advertises {address.to_url()}; set --host to :: or "
                     "SGLANG_HOST_IP to an IPv4 address"
+                )
+            elif (
+                get_parallel().nnodes > 1
+                and _is_loopback(address.host)
+                and not _rendezvous_is_loopback(dist_init_addr)
+            ):
+                config["address_error"] = (
+                    f"DP rank {config['dp_rank']} advertises loopback endpoint "
+                    f"{address.to_url()} while {get_parallel().nnodes} nodes "
+                    f"rendezvous at {dist_init_addr}; use a non-loopback --host "
+                    "or set SGLANG_HOST_IP to the interface on the rendezvous network"
                 )
         gathered = get_parallel().world_group.all_gather_object(config)
         table = sorted(

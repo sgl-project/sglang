@@ -444,7 +444,43 @@ def get_local_ip_by_remote() -> Optional[str]:
     return None
 
 
-def get_local_ip_auto(fallback: str = None) -> str:
+def get_local_ip_towards(
+    host: str, *, family: socket.AddressFamily = socket.AF_UNSPEC
+) -> Optional[str]:
+    """Return the local source address that routes toward ``host``.
+
+    UDP connect only selects a route and does not send packets. Loopback and
+    unspecified answers are rejected because they are not reachable from peers.
+    """
+    try:
+        infos = socket.getaddrinfo(
+            host,
+            0,
+            family,
+            socket.SOCK_DGRAM,
+            0,
+            socket.AI_ADDRCONFIG,
+        )
+    except socket.gaierror:
+        return None
+    for resolved_family, socktype, proto, _, sockaddr in infos:
+        try:
+            with socket.socket(resolved_family, socktype, proto) as sock:
+                sock.connect(sockaddr)
+                ip = sock.getsockname()[0]
+        except OSError:
+            continue
+        if ip and not is_unreachable_host(ip):
+            return ip
+    return None
+
+
+def get_local_ip_auto(
+    fallback: str = None,
+    *,
+    towards: Optional[str] = None,
+    towards_family: socket.AddressFamily = socket.AF_UNSPEC,
+) -> str:
     """
     Automatically detect the local IP address using multiple fallback strategies.
 
@@ -456,6 +492,11 @@ def get_local_ip_auto(fallback: str = None) -> str:
             methods fail. For server applications, explicitly set this to
             "0.0.0.0" (IPv4) or "::" (IPv6) to bind to all available interfaces.
             Defaults to None.
+        towards (str, optional): Peer or rendezvous host to route toward when
+            selecting a local interface. Explicit environment settings still
+            take precedence.
+        towards_family (socket.AddressFamily): Address family to probe when
+            ``towards`` is set. Use AF_INET for an IPv4-only listener.
 
     Returns:
         str: The detected local IP address, or the fallback value if detection fails.
@@ -467,7 +508,8 @@ def get_local_ip_auto(fallback: str = None) -> str:
         The function tries detection methods in the following order:
         1. Direct IP detection via get_ip()
         2. Network interface enumeration via get_local_ip_by_nic()
-        3. Remote connection method via get_local_ip_by_remote()
+        3. Route probe toward ``towards`` when provided
+        4. Remote connection method via get_local_ip_by_remote()
     """
     # Try environment variable
     host_ip = os.getenv("SGLANG_HOST_IP", "") or os.getenv("HOST_IP", "")
@@ -478,6 +520,11 @@ def get_local_ip_auto(fallback: str = None) -> str:
     if ip := get_local_ip_by_nic():
         return ip
     logger.debug("get_local_ip_by_nic failed")
+    # Fallback
+    if towards:
+        if ip := get_local_ip_towards(towards, family=towards_family):
+            return ip
+        logger.debug("get_local_ip_towards failed")
     # Fallback
     if ip := get_local_ip_by_remote():
         return ip
