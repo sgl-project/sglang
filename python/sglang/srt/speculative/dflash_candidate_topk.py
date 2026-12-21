@@ -11,18 +11,30 @@ from torch import nn
 
 from sglang.kernels.ops.communication import sp_collective
 from sglang.kernels.ops.sampling.topk import radix_topk
+from sglang.kernels.ops.speculative.dflash_candidates import (
+    MAX_PACKED_ID,
+    merge_candidates,
+    merge_stacked_candidates,
+    pack_candidates,
+    topk_packed,
+)
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
+from sglang.srt.distributed.device_communicators.vocab_gather import NVLinkVocabGather
 from sglang.srt.environ import envs
 from sglang.srt.layers.communication import k3_ar_fusion
-from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+from sglang.srt.layers.logits_processor import (
+    row_gather,
+    should_apply_lm_head_quant_method,
+)
 from sglang.srt.layers.quantization.unquant import (
     bf16_gemm_dispatch,
     get_bf16_gemm_backend,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dflash_utils import is_dense_head_weight
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
 
+_is_cuda = is_cuda()
 _is_gfx95 = is_hip() and is_gfx95_supported()
 
 
@@ -40,11 +52,6 @@ def _gfx1250_try_gfx95():
 
 
 muse_gfx95_like = _is_gfx95 or (is_hip() and _gfx1250_try_gfx95())
-if muse_gfx95_like:
-    from sglang.kernels.ops.speculative.dflash_candidates import (
-        merge_candidates,
-        topk_packed,
-    )
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +156,33 @@ def _fused_candidate_all_gather(
     return gathered_vals, gathered_ids
 
 
+def _nvlink_candidate_topk(
+    group,
+    vals: torch.Tensor,
+    ids: torch.Tensor,
+    *,
+    start: int,
+    num_org: int,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Pack, NVLink push all-gather, and merge top-k candidates in 3 tiny kernels."""
+    tp = group.world_size
+    k = vals.shape[1]
+    if (
+        not _is_cuda
+        or tp <= 1
+        or (tp & (tp - 1)) != 0
+        or k % 2 != 0
+        or start + num_org >= MAX_PACKED_ID
+    ):
+        return None
+    gatherer = row_gather(group)
+    if not isinstance(gatherer, NVLinkVocabGather):
+        return None
+    packed = pack_candidates(vals, ids, start)
+    gathered = gatherer.gather_stacked(packed)
+    return merge_stacked_candidates(gathered, k, tp=tp)
+
+
 def unsharded_head_vocab_size(lm_head: nn.Module) -> Optional[int]:
     """Vocabulary rows of a head every rank holds whole, else None (vocab-sharded)."""
     # A head tied to a plain nn.Embedding (Gemma-4) holds the whole vocabulary on
@@ -170,11 +204,7 @@ def candidate_topk(
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Global top-k candidates from the target head: hidden [N, H] -> ids, vals [N, K],
     plus the full-vocabulary lse [N] fp32 under with_partition.
-
-    merged_unary_transform ``(multiplier, softcap)`` applies only under TP > 1 without the
-    partition (power-of-two TP, gfx950 kernels): vals become
-    ``tanh(v * multiplier / softcap) * softcap``.
-    """
+    ``merged_unary_transform`` is used by the gfx950 fused path only."""
     # The worker screens the head before capture, but the eager fallbacks attach
     # whatever the target has.
     weight = getattr(lm_head, "weight", None)
@@ -216,16 +246,24 @@ def candidate_topk(
         vals, ids = radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
-    gathered = _fused_candidate_all_gather(lm_head.tp_group, vals, global_ids)
-    if gathered is not None:
-        gathered_vals, gathered_ids = gathered
+    start = int(lm_head.shard_indices.org_vocab_start_index)
+    nvlink_merged = _nvlink_candidate_topk(
+        lm_head.tp_group, vals, ids, start=start, num_org=num_org
+    )
+    if nvlink_merged is not None:
+        top_ids, top_vals = nvlink_merged
     else:
-        gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
-        gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
-    top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+        global_ids = ids.long() + start
+        gathered = _fused_candidate_all_gather(lm_head.tp_group, vals, global_ids)
+        if gathered is not None:
+            gathered_vals, gathered_ids = gathered
+        else:
+            gathered_vals = lm_head.tp_group.all_gather(vals.float(), dim=-1)
+            gathered_ids = lm_head.tp_group.all_gather(global_ids, dim=-1)
+        top_vals, sel = torch.topk(gathered_vals, k, dim=-1)
+        top_ids = torch.gather(gathered_ids, -1, sel).long()
     if lse is not None:
         lse = torch.logsumexp(
             lm_head.tp_group.all_gather(lse.unsqueeze(-1), dim=-1), dim=-1
         )
-    return torch.gather(gathered_ids, -1, sel).long(), top_vals, lse
+    return top_ids, top_vals, lse

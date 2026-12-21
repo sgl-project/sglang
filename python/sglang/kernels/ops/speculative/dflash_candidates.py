@@ -11,6 +11,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
+
 MAX_PACKED_ID = 1 << 24
 
 
@@ -19,20 +21,27 @@ def _merge_kernel(
     G,
     IDS,
     VALS,
+    row_stride,
+    rank_stride,
     multiplier,
     softcap,
     K: tl.constexpr,
     TP: tl.constexpr,
     KP: tl.constexpr,
     SOFTCAP: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     c = tl.arange(0, TP * KP)
     j = c % KP
     valid = j < K
-    src = G + row * (TP * 2 * K) + (c // KP) * (2 * K) + j
+    src = G + row * row_stride + (c // KP).to(tl.int64) * rank_stride + j
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     v = tl.load(src, mask=valid, other=float("-inf"))
     ids = tl.load(src + K, mask=valid, other=0.0)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
     v = tl.where(valid, v, float("-inf"))
     for t in tl.static_range(K):
         m = tl.max(v, axis=0)
@@ -45,7 +54,36 @@ def _merge_kernel(
             x = libdevice.tanh(x / softcap) * softcap
         tl.store(IDS + row * K + t, cid.to(tl.int64))
         tl.store(VALS + row * K + t, x)
+        valid = valid & ~sel
         v = tl.where(sel, float("-inf"), v)
+
+
+@triton.jit
+def _pack_candidates_kernel(
+    VALS,
+    IDS,
+    OUT,
+    start,
+    val_row_stride,
+    id_row_stride,
+    K: tl.constexpr,
+    KP: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+):
+    row = tl.program_id(0).to(tl.int64)
+    j = tl.arange(0, KP)
+    valid = j < K
+    val_ptr = VALS + row * val_row_stride + j
+    id_ptr = IDS + row * id_row_stride + j
+    out_base = OUT + row * (2 * K) + j
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    v = tl.load(val_ptr, mask=valid, other=0.0).to(tl.float32)
+    i = tl.load(id_ptr, mask=valid, other=0).to(tl.int64)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+    tl.store(out_base, v, mask=valid)
+    tl.store(out_base + K, (i + start).to(tl.float32), mask=valid)
 
 
 @triton.jit
@@ -117,6 +155,40 @@ def topk_packed(logits: torch.Tensor, k: int, start: int) -> torch.Tensor:
     return packed
 
 
+def _launch_merge_candidates(
+    gathered: torch.Tensor,
+    n: int,
+    k: int,
+    *,
+    tp: int,
+    row_stride: int,
+    rank_stride: int,
+    multiplier: float,
+    softcap,
+):
+    ids = torch.empty((n, k), device=gathered.device, dtype=torch.int64)
+    vals = torch.empty((n, k), device=gathered.device, dtype=torch.float32)
+    if n == 0:
+        return ids, vals
+    pdl_kwargs = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+    _merge_kernel[(n,)](
+        gathered,
+        ids,
+        vals,
+        row_stride,
+        rank_stride,
+        float(multiplier),
+        1.0 if softcap is None else float(softcap),
+        K=k,
+        TP=tp,
+        KP=triton.next_power_of_2(k),
+        SOFTCAP=softcap is not None,
+        num_warps=1,
+        **pdl_kwargs,
+    )
+    return ids, vals
+
+
 def merge_candidates(
     gathered: torch.Tensor,
     k: int,
@@ -128,18 +200,69 @@ def merge_candidates(
     ``[N, k]`` in descending value order."""
     n = gathered.shape[0]
     tp = gathered.shape[1] // (2 * k)
-    ids = torch.empty((n, k), device=gathered.device, dtype=torch.int64)
-    vals = torch.empty((n, k), device=gathered.device, dtype=torch.float32)
-    _merge_kernel[(n,)](
+    return _launch_merge_candidates(
         gathered,
-        ids,
-        vals,
-        float(multiplier),
-        1.0 if softcap is None else float(softcap),
+        n,
         k,
-        tp,
-        triton.next_power_of_2(k),
-        softcap is not None,
-        num_warps=1,
+        tp=tp,
+        row_stride=gathered.stride(0),
+        rank_stride=2 * k,
+        multiplier=multiplier,
+        softcap=softcap,
     )
-    return ids, vals
+
+
+def pack_candidates(
+    vals: torch.Tensor,
+    ids: torch.Tensor,
+    start: int,
+) -> torch.Tensor:
+    """Pack local top-k ``vals [N, K]`` and ``ids [N, K]`` into contiguous FP32 ``[N, 2K]``
+    holding ``[vals_f32 | float32(ids + start)]`` for a single 16B-aligned all-gather."""
+    n, k = vals.shape
+    packed = torch.empty((n, 2 * k), device=vals.device, dtype=torch.float32)
+    if n == 0:
+        return packed
+    if vals.stride(1) != 1:
+        vals = vals.contiguous()
+    if ids.stride(1) != 1:
+        ids = ids.contiguous()
+    pdl_kwargs = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+    _pack_candidates_kernel[(n,)](
+        vals,
+        ids,
+        packed,
+        int(start),
+        vals.stride(0),
+        ids.stride(0),
+        K=k,
+        KP=triton.next_power_of_2(k),
+        num_warps=1,
+        **pdl_kwargs,
+    )
+    return packed
+
+
+def merge_stacked_candidates(
+    gathered: torch.Tensor,
+    k: int,
+    *,
+    tp: int,
+):
+    """Global top-k from rank-major ``gathered [tp * N, 2K]`` FP32 without transposing.
+
+    Returns ``(ids [N, K] int64, vals [N, K] fp32)`` in descending value order, with ties
+    resolved to the lowest rank then earliest slot.
+    """
+    n = gathered.shape[0] // tp
+    row_stride = gathered.stride(0)
+    return _launch_merge_candidates(
+        gathered,
+        n,
+        k,
+        tp=tp,
+        row_stride=row_stride,
+        rank_stride=n * row_stride,
+        multiplier=1.0,
+        softcap=None,
+    )
