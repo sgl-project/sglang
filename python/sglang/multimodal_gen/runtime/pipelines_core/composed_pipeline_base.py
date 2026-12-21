@@ -255,12 +255,21 @@ class ComposedPipelineBase(ABC):
     def add_module(self, module_name: str, module: Any):
         self.modules[module_name] = module
 
-    def _load_config(self) -> dict[str, Any]:
-        model_subfolder = self.server_args.model_subfolder
-        if model_subfolder is None and not os.path.isfile(
-            os.path.join(self.model_path, "model_index.json")
+    @classmethod
+    def resolve_model_subfolder(
+        cls, server_args: ServerArgs, model_path: str
+    ) -> str | None:
+        """The repository subfolder whose model_index.json this pipeline loads."""
+        if server_args.model_subfolder is None and not os.path.isfile(
+            os.path.join(model_path, "model_index.json")
         ):
-            model_subfolder = self.default_model_subfolder
+            return cls.default_model_subfolder
+        return server_args.model_subfolder
+
+    def _load_config(self) -> dict[str, Any]:
+        model_subfolder = self.resolve_model_subfolder(
+            self.server_args, self.model_path
+        )
 
         if model_subfolder is None:
             model_path = maybe_download_model(

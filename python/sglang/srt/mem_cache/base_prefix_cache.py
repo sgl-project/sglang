@@ -490,6 +490,9 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     """Cache can be indexed by either rid or key."""
 
     supports_media_prefix = False
+    # Whether every write into a newly allocated KV slot is ordered behind the
+    # forward stream; release then frees a slot the in-flight forward still writes.
+    fences_loads_behind_forward = True
 
     metrics_collector: Optional[RadixCacheMetricsCollector] = (
         None  # metrics collector for the cache
@@ -997,3 +1000,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             available_size = from_cp_sharded(available_size)
         evictable_size = self.evictable_size()
         return f"Available tokens: {available_size + evictable_size} ({available_size=} + {evictable_size=})\n"
+
+    def gpu_cache_eviction_age_s(self) -> Optional[float]:
+        """Seconds since the most recently evicted GPU KV page was last accessed."""
+        return None

@@ -47,15 +47,15 @@ from torch.distributed import Backend, ProcessGroup
 
 from sglang.srt import platforms
 from sglang.srt.compilation.compilation_config import register_split_op
+from sglang.srt.distributed.device_communicators.xpu_communicator import (
+    xpu_all_reduce_in_place,
+)
 from sglang.srt.distributed.utils import (
     all_gather_single,
     reduce_scatter_single,
     set_global_tcp_store,
 )
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
-    record_arc_allreduce,
-)
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -107,6 +107,11 @@ _MODEL_PARALLEL_GROUP_TIMEOUT: Optional[timedelta] = None
 # (128 KiB of payload at world_size 8).
 _FUSED_AR_RMS_1STAGE_MAX_TOKENS = 80
 _FUSED_AR_RMS_1STAGE_MAX_READ_BYTES = 8 * 128 * 1024
+# Set by initialize_model_parallel: under DCP the per-layer context-gather
+# prefetch runs beside the critical-path collectives, which then need the
+# HIGH-priority HCCL stream to stay ahead of it. Group options consult this
+# flag at creation.
+_DCP_PG_PRIORITY = False
 
 
 # WORLD active_ranks handle (WORLD PG has no GroupCoordinator wrapper).
@@ -126,17 +131,48 @@ def get_torch_distributed_pg_options(group_name=None):
     if not _is_npu:
         return None
 
-    # Only create HCCL options for default group or MoE-related groups
-    if group_name is not None and "moe" not in group_name:
+    # Give attention-TP and MoE priority when the DCP gather runs concurrently.
+    # The DCP group keeps its default stream priority and buffer size.
+    # Full-width attention TP reuses the main TP process group.
+    is_attn_tp = group_name in ("tp", "attention_tp")
+    if (
+        group_name is not None
+        and "moe" not in group_name
+        and not (is_attn_tp and _DCP_PG_PRIORITY)
+    ):
         return None
 
     import torch_npu
 
     options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
-    hccl_buffer_size = int(
-        os.environ.get("DEEPEP_HCCL_BUFFSIZE") or os.environ.get("HCCL_BUFFSIZE") or 200
-    )
-    options.hccl_config = {"hccl_buffer_size": hccl_buffer_size}
+    # The attention-TP group gets priority only: its pre-DCP traffic ran on the
+    # HCCL default buffer, and a buffer change there is unmeasured for every
+    # non-DCP attention-TP user.
+    if not is_attn_tp:
+        hccl_buffer_size = int(
+            os.environ.get("DEEPEP_HCCL_BUFFSIZE")
+            or os.environ.get("HCCL_BUFFSIZE")
+            or 200
+        )
+        options.hccl_config = {"hccl_buffer_size": hccl_buffer_size}
+    # Under DCP the critical-path collectives -- the attention-TP chunk
+    # exchange that feeds every layer's indexer, and MoE dispatch/combine --
+    # get their HCCL communication on a HIGH-priority stream, so the AIV
+    # scheduler serves them ahead of the DCP context-gather prefetch. Fail-
+    # soft: a torch_npu build whose Options lack the field logs once and runs
+    # unboosted.
+    is_moe = group_name is not None and "moe" in group_name
+    if _DCP_PG_PRIORITY and (is_attn_tp or is_moe):
+        try:
+            options.is_high_priority_stream = True
+        except (AttributeError, TypeError) as err:
+            logger.warning(
+                "DCP pg priority: this torch_npu build's "
+                "ProcessGroupHCCL.Options has no is_high_priority_stream "
+                "(%s); group %r runs at default priority",
+                err,
+                group_name,
+            )
     return options
 
 
@@ -155,6 +191,19 @@ class P2PWork:
     def wait(self) -> None:
         if self.work is not None:
             self.work.wait()
+
+
+def isend_outside_profiler(*args, **kwargs) -> torch.distributed.Work:
+    """``torch.distributed.isend`` with this thread's RecordFunctions off. A gloo send's
+    RecordFunction ends in ``wait()``; PP loops wait some sends rounds later, and after
+    the torch profiler stops, that write lands in freed host memory."""
+    torch.autograd._enable_record_function(False)
+    try:
+        return torch.distributed.isend(*args, **kwargs)
+    finally:
+        # Torch has no getter for this flag and SGLang turns it off nowhere else,
+        # so turning it back on restores the default.
+        torch.autograd._enable_record_function(True)
 
 
 def _split_tensor_dict(
@@ -934,15 +983,11 @@ class GroupCoordinator:
         if ca_comm is None or getattr(ca_comm, "disabled", True):
             return None
 
-        # Prefer communicator-native fused API when provided.
+        # Prefer communicator-native fused API when provided. Errors propagate:
+        # a rank falling back alone would run another collective than its peers
+        # on the same buffers.
         if hasattr(ca_comm, "fused_allreduce_rmsnorm"):
-            try:
-                return ca_comm.fused_allreduce_rmsnorm(
-                    input_, residual_inp_, weight_, eps
-                )
-            except Exception:
-                # Fall back to custom_fused_ar_rms path below.
-                pass
+            return ca_comm.fused_allreduce_rmsnorm(input_, residual_inp_, weight_, eps)
 
         if not hasattr(ca_comm, "custom_fused_ar_rms"):
             return None
@@ -1190,9 +1235,10 @@ class GroupCoordinator:
         ):
             torch_symm_mem_comm.all_reduce(input_, out=input_)
         else:
-            torch.distributed.all_reduce(input_, group=self.device_group)
             if input_.is_xpu:
-                record_arc_allreduce(self.device_group, input_)
+                xpu_all_reduce_in_place(input_, self.device_group)
+            else:
+                torch.distributed.all_reduce(input_, group=self.device_group)
 
     def reduce_scatter_along_dim(
         self, input_: torch.Tensor, dim: int = -1
@@ -1820,7 +1866,7 @@ class GroupCoordinator:
             "Invalid destination rank. Destination rank is the same "
             "as the current rank."
         )
-        send_func = torch.distributed.isend if async_send else torch.distributed.send
+        send_func = isend_outside_profiler if async_send else torch.distributed.send
 
         # Serialize object to tensor and get the size as well
         object_tensor = torch.frombuffer(pickle.dumps(obj), dtype=torch.uint8)
@@ -2007,6 +2053,9 @@ class GroupCoordinator:
         # Thus the net performance gain justifies this approach.
 
         send_func = torch.distributed.isend if async_send else torch.distributed.send
+        host_send_func = (
+            isend_outside_profiler if async_send else torch.distributed.send
+        )
         p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
 
         for tensor in tensor_list:
@@ -2018,8 +2067,10 @@ class GroupCoordinator:
             if all_gather_group is not None and tensor.numel() % all_gather_size == 0:
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
-            comm_group = metadata_group if tensor.is_cpu else group
-            work = send_func(tensor, self.ranks[dst], group=comm_group)
+            if tensor.is_cpu:
+                work = host_send_func(tensor, self.ranks[dst], group=metadata_group)
+            else:
+                work = send_func(tensor, self.ranks[dst], group=group)
             if async_send:
                 p2p_works.append(P2PWork(work, tensor))
         return p2p_works
@@ -2863,6 +2914,8 @@ def initialize_model_parallel(
     backend = backend or torch.distributed.get_backend(get_world_group().device_group)
 
     parallel = get_parallel()
+    global _DCP_PG_PRIORITY
+    _DCP_PG_PRIORITY = parallel.attn_dcp_size > 1
     tensor_model_parallel_size = parallel.tp_size
     expert_model_parallel_size = parallel.moe_ep_size
     pipeline_model_parallel_size = parallel.pp_size
