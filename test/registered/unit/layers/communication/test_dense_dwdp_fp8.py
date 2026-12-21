@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import types
 import unittest
@@ -1113,6 +1114,214 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
         self.assertTrue(w_save.is_bound)
         max_slot = max(lay.slot_numel for lay in w_save._store.layouts)
         self.assertEqual(w_save._store.slots.shape[1], max_slot)
+
+    def test_deepseek_decoder_layer_skips_mla_on_idle_rank_with_deferred_global_partial(
+        self,
+    ):
+        from sglang.srt.layers.layer_boundary.output import UnreducedOutput
+        from sglang.srt.layers.layer_boundary.residual.stream import (
+            Contribution,
+            OwedOutput,
+        )
+        from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer
+
+        fake_tp = types.SimpleNamespace(
+            ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4
+        )
+        fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
+
+        class _RecordingPrefetch:
+            def __init__(self):
+                self.waits = []
+                self.issues = []
+                self.releases = []
+                self.wait_issued_calls = 0
+                self.drop_issued_calls = 0
+
+            def wait(self, unit: int) -> None:
+                self.waits.append(unit)
+
+            def issue(self, unit: int) -> None:
+                self.issues.append(unit)
+
+            def release(self, unit: int) -> None:
+                self.releases.append(unit)
+
+            def wait_issued(self) -> None:
+                self.wait_issued_calls += 1
+
+            def drop_issued(self) -> None:
+                self.drop_issued_calls += 1
+
+        class _StubAttn(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.seen_rows = []
+
+            @contextlib.contextmanager
+            def maybe_use_decode_attn_tp(self, forward_batch):
+                yield
+
+            def forward(self, positions, hidden_states, **kwargs):
+                self.seen_rows.append(hidden_states.shape[0])
+                return hidden_states
+
+        class _StubAttnBoundary:
+            input_on_attn_tp_slices = False
+
+            def prepare(self, hidden_states, forward_batch, **kwargs):
+                # Simulates attn_boundary.prepare() completing a deferred DP
+                # reduce_to_dp_local / scatter back to this rank's local rows.
+                if isinstance(hidden_states, OwedOutput):
+                    hidden_states = hidden_states.contribution.complete()
+                elif isinstance(hidden_states, UnreducedOutput):
+                    hidden_states = hidden_states.complete()
+                return hidden_states
+
+            def finish(self, hidden_states, forward_batch):
+                return hidden_states
+
+        class _StubFfnExit:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return False
+
+            def finish(self, hidden_states):
+                return hidden_states
+
+        class _StubFfnBoundary:
+            def prepare(self, hidden_states, forward_batch):
+                return hidden_states
+
+            def exit(self, forward_batch):
+                return _StubFfnExit()
+
+        class _StubDeepseekLayer(DeepseekV2DecoderLayer):
+            def __init__(self, dwdp: DenseDwdp, layer_id: int = 1):
+                nn.Module.__init__(self)
+                self.layer_id = layer_id
+                self._dense_dwdp = dwdp
+                self.attn_boundary = _StubAttnBoundary()
+                self.ffn_boundary = _StubFfnBoundary()
+                self.self_attn = _StubAttn()
+                self.mlp = lambda h, fb, alloc: h
+                self.prefetch_kv_after_mlp = False
+
+            def _resolve_gfx95_quant_format(self) -> str:
+                return ""
+
+        with (
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
+                return_value=fake_par,
+            ),
+            patch("torch.distributed.new_group", return_value="fake_group"),
+            patch("torch.cuda.current_device", return_value=0),
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
+                return_value=torch.device("cpu"),
+            ),
+        ):
+            dwdp = DenseDwdp(
+                group_size=4,
+                mla_layers=[0, 1],
+                shared_expert_layers=[0, 1],
+                dummy_load=True,
+            )
+
+        mla_pf = _RecordingPrefetch()
+        shared_pf = _RecordingPrefetch()
+        dwdp.mla._prefetch = mla_pf
+        dwdp.shared._prefetch = shared_pf
+        layer = _StubDeepseekLayer(dwdp, layer_id=1)
+
+        # Eager SUM_LEN prefill on an idle DP rank: FfnExit.finish() from layer 0
+        # leaves a nonempty global partial [8, 16] inside OwedOutput/UnreducedOutput,
+        # which attn_boundary.prepare() scatters back to 0 local rows.
+        global_partial = torch.ones((8, 16), dtype=torch.bfloat16)
+        owed_global = OwedOutput(
+            Contribution(
+                value=global_partial,
+                update=None,
+                owed=UnreducedOutput(
+                    partial=global_partial,
+                    reduce_to_dp_local=lambda _t: torch.empty(
+                        (0, 16), dtype=torch.bfloat16
+                    ),
+                ),
+            )
+        )
+        fake_ctx = types.SimpleNamespace(
+            input_scattered=False,
+            clear_attn_inputs=lambda: None,
+        )
+        with (
+            patch(
+                "sglang.srt.models.deepseek_v2.get_attn_tp_context",
+                return_value=fake_ctx,
+            ),
+            patch(
+                "sglang.srt.models.deepseek_v2.maybe_prefetch_next_full_attention_kv"
+            ),
+        ):
+            layer.forward(
+                positions=torch.empty((0,), dtype=torch.int64),
+                hidden_states=owed_global,
+                forward_batch=types.SimpleNamespace(),
+                zero_allocator=None,
+            )
+
+        # MLA must be skipped on the idle rank while shared_experts keeps FFN sync.
+        self.assertEqual(layer.self_attn.seen_rows, [0])
+        self.assertEqual(mla_pf.waits, [])
+        self.assertEqual(mla_pf.issues, [])
+        self.assertEqual(mla_pf.wait_issued_calls, 0)
+        self.assertEqual(shared_pf.waits, [1])
+        self.assertEqual(shared_pf.issues, [0])
+        self.assertEqual(shared_pf.wait_issued_calls, 1)
+
+        # When input_scattered=True (or local tokens > 0), MLA must NOT be skipped.
+        fake_ctx.input_scattered = True
+        with (
+            patch(
+                "sglang.srt.models.deepseek_v2.get_attn_tp_context",
+                return_value=fake_ctx,
+            ),
+            patch(
+                "sglang.srt.models.deepseek_v2.maybe_prefetch_next_full_attention_kv"
+            ),
+        ):
+            layer.forward(
+                positions=torch.empty((0,), dtype=torch.int64),
+                hidden_states=torch.empty((0, 16), dtype=torch.bfloat16),
+                forward_batch=types.SimpleNamespace(),
+                zero_allocator=None,
+            )
+        self.assertEqual(mla_pf.waits, [1])
+        self.assertEqual(mla_pf.issues, [0])
+        self.assertEqual(mla_pf.wait_issued_calls, 1)
+
+        # Active / MAX_LEN-padded rank (positions.shape[0] > 0) also gathers MLA.
+        fake_ctx.input_scattered = False
+        with (
+            patch(
+                "sglang.srt.models.deepseek_v2.get_attn_tp_context",
+                return_value=fake_ctx,
+            ),
+            patch(
+                "sglang.srt.models.deepseek_v2.maybe_prefetch_next_full_attention_kv"
+            ),
+        ):
+            layer.forward(
+                positions=torch.arange(4, dtype=torch.int64),
+                hidden_states=torch.ones((4, 16), dtype=torch.bfloat16),
+                forward_batch=types.SimpleNamespace(),
+                zero_allocator=None,
+            )
+        self.assertEqual(mla_pf.waits, [1, 1])
+        self.assertEqual(mla_pf.wait_issued_calls, 2)
 
 
 if __name__ == "__main__":
