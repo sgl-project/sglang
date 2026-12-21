@@ -42,15 +42,12 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     """Inkling architecture defaults: SWA / mamba KV-pool ratios tuned for the
     hybrid-SWA layout, the extra-buffer mamba strategy, and the unified radix
     tree (which Inkling requires — models/inkling.py asserts it). The full-graph
-    prefill default is set separately (inline, before cuda-graph resolution) —
-    see ServerArgs.__post_init__ / _apply_inkling_prefill_cuda_graph_default. The
-    server-arg defaults each yield to an explicit user value (the ratios read
-    `None`, the mamba strategy its "auto" token); the prefill declaration is
-    materialized
-    before _parse_cuda_graph_config folds cuda_graph_backend_prefill into
-    prefill.backend, and an explicit --cuda-graph-backend-prefill /
-    --disable-prefill-cuda-graph still wins. The unified-radix env write follows
-    the MiniMax-M3 handler precedent (env is not a resolvable server-arg)."""
+    prefill default is recorded separately before handle_cuda_graph_config via
+    apply_inkling_prefill_cuda_graph_default (_cuda_graph_model_defaults), so
+    explicit flags, disable switches, Foundry pins, and disaggregation roles
+    still override it. The server-arg defaults here likewise yield to an
+    explicit user value (the ratios read `None`, the mamba strategy its "auto"
+    token)."""
     cfg = resolving_view(server_args)
 
     overrides: Dict[str, Any] = {}
@@ -121,11 +118,10 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
                     "every request's whole draft block; use "
                     "SGLANG_RAGGED_VERIFY_MODE=static or cap-accept."
                 )
-    # NOTE: the full-graph prefill default is NOT set here. cuda-graph config is
-    # resolved in __post_init__ before declarations are materialized, so a
-    # cuda_graph_backend_prefill declared here lands too late (the breakable
-    # default would already have been auto-disabled for this multimodal arch).
-    # It is set inline before _handle_cuda_graph_config instead.
+    # NOTE: the full-graph prefill default is NOT set here. handle_cuda_graph_config
+    # runs before handle_model_specific_adjustments in the resolution pipeline, so
+    # apply_inkling_prefill_cuda_graph_default records an unlocked model default in
+    # _cuda_graph_model_defaults before handle_cuda_graph_config runs.
     if cfg.swa_full_tokens_ratio is None:
         overrides["swa_full_tokens_ratio"] = 0.1
     if cfg.mamba_full_memory_ratio is None:

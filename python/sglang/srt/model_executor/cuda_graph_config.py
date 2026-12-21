@@ -86,6 +86,9 @@ ALLOWED_KEYS_PER_PHASE = {
 }
 
 
+_TRACKED_EXPLICIT_FIELDS = frozenset().union(*ALLOWED_KEYS_PER_PHASE.values())
+
+
 @dataclass
 class PhaseConfig:
     """Per-phase CUDA graph settings."""
@@ -115,12 +118,44 @@ class PhaseConfig:
     # backends that capture context-wide work size it. None defers to token buckets.
     max_seq_len: Optional[int] = None
 
+    def __new__(cls, *args: Any, **kwargs: Any) -> "PhaseConfig":
+        instance = super().__new__(cls)
+        positional = _PHASE_CONFIG_INIT_FIELDS[: len(args)]
+        instance._explicit_fields = (
+            frozenset((*positional, *kwargs.keys())) & _TRACKED_EXPLICIT_FIELDS
+        )
+        return instance
+
+    def _set_field(self, key: str, value: Any, *, explicit: bool) -> None:
+        setattr(self, key, value)
+        if explicit and key in _TRACKED_EXPLICIT_FIELDS:
+            self._explicit_fields = getattr(self, "_explicit_fields", frozenset()) | {
+                key
+            }
+
+
+_PHASE_CONFIG_INIT_FIELDS = tuple(f.name for f in dataclasses.fields(PhaseConfig))
+
 
 def default_prefill_backend() -> str:
     """Enable BCG by default on CUDA; other platforms remain opt-in."""
     from sglang.srt.utils import is_cuda
 
     return Backend.BREAKABLE if is_cuda() else Backend.DISABLED
+
+
+def _default_decode_phase() -> PhaseConfig:
+    cfg = PhaseConfig(backend=Backend.FULL)
+    cfg._default_backend = cfg.backend
+    cfg._explicit_fields = frozenset()
+    return cfg
+
+
+def _default_prefill_phase() -> PhaseConfig:
+    cfg = PhaseConfig(backend=default_prefill_backend())
+    cfg._default_backend = cfg.backend
+    cfg._explicit_fields = frozenset()
+    return cfg
 
 
 def with_phase(config: "CudaGraphConfig", phase: str, **changes) -> "CudaGraphConfig":
@@ -134,24 +169,26 @@ def with_phase(config: "CudaGraphConfig", phase: str, **changes) -> "CudaGraphCo
         raise KeyError(phase)
     # Not a deep copy: `dataclasses.replace` copies field references, so a
     # list-valued `bs` is shared. Rebind `bs`, never mutate it in place.
-    return CudaGraphConfig(
-        **{
-            name: replace(getattr(config, name), **(changes if name == phase else {}))
-            for name in Phase.ALL
-        }
-    )
+    phases = {}
+    for name in Phase.ALL:
+        src = getattr(config, name)
+        phase_changes = changes if name == phase else {}
+        updated = replace(src, **phase_changes)
+        if "backend" not in phase_changes and hasattr(src, "_default_backend"):
+            updated._default_backend = src._default_backend
+        updated._explicit_fields = getattr(src, "_explicit_fields", frozenset()) | (
+            frozenset(phase_changes) & _TRACKED_EXPLICIT_FIELDS
+        )
+        phases[name] = updated
+    return CudaGraphConfig(**phases)
 
 
 @dataclass
 class CudaGraphConfig:
     """Top-level CUDA graph config: one PhaseConfig per phase."""
 
-    decode: PhaseConfig = field(
-        default_factory=lambda: PhaseConfig(backend=Backend.FULL)
-    )
-    prefill: PhaseConfig = field(
-        default_factory=lambda: PhaseConfig(backend=default_prefill_backend())
-    )
+    decode: PhaseConfig = field(default_factory=_default_decode_phase)
+    prefill: PhaseConfig = field(default_factory=_default_prefill_phase)
 
     def __getitem__(self, phase: str) -> PhaseConfig:
         """Phase-string lookup; kept for migration ergonomics."""
@@ -160,8 +197,9 @@ class CudaGraphConfig:
         return getattr(self, phase)
 
     def to_dict(self) -> Dict[str, Dict[str, Any]]:
-        # Diff-only, not asdict: the parser locks every (phase, key) it sees,
-        # so emitting defaults would lock fields the caller never set.
+        # Diff-only plus caller-supplied PhaseConfig fields, not asdict: the
+        # parser locks every (phase, key) it sees, so emitting untouched
+        # defaults would lock fields the caller never set.
         baseline = default_cuda_graph_config()
         return {
             Phase.DECODE: _diff_phase(self.decode, baseline.decode),
@@ -189,7 +227,7 @@ class CudaGraphConfig:
             allowed = ALLOWED_KEYS_PER_PHASE[phase]
             for key, value in phase_settings.items():
                 if key in allowed:
-                    setattr(phase_cfg, key, value)
+                    phase_cfg._set_field(key, value, explicit=True)
         return cfg
 
 
@@ -199,11 +237,16 @@ def default_cuda_graph_config() -> CudaGraphConfig:
 
 
 def _diff_phase(actual: PhaseConfig, baseline: PhaseConfig) -> Dict[str, Any]:
-    """Return only fields whose value differs from the per-phase default."""
+    """Return fields whose value differs from the per-phase default or was
+    explicitly supplied on ``actual``."""
+    explicit = getattr(actual, "_explicit_fields", frozenset())
+    default_backend = getattr(actual, "_default_backend", baseline.backend)
     return {
         f.name: getattr(actual, f.name)
         for f in dataclasses.fields(actual)
-        if getattr(actual, f.name) != getattr(baseline, f.name)
+        if getattr(actual, f.name)
+        != (default_backend if f.name == "backend" else getattr(baseline, f.name))
+        or (f.name in explicit and getattr(actual, f.name) is not None)
     }
 
 

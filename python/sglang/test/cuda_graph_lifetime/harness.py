@@ -30,6 +30,7 @@ lifetime check.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -698,6 +699,7 @@ _RESOLVED_KEYS = (
     "attention_backend",
     "prefill_attention_backend",
     "decode_attention_backend",
+    "cuda_graph_config",
     "cuda_graph_backend_prefill",
     "cuda_graph_backend_decode",
     "disable_cuda_graph",
@@ -717,6 +719,73 @@ _RESOLVED_KEYS = (
 )
 
 
+def _extract_balanced(text: str, open_ch: str, close_ch: str) -> Optional[str]:
+    if not text or text[0] != open_ch:
+        return None
+    depth = 0
+    quote: Optional[str] = None
+    escaped = False
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return text[: idx + 1]
+    return None
+
+
+def _parse_logged_cuda_graph_config(line: str) -> Optional[Dict[str, Dict[str, str]]]:
+    m = re.search(r"(?:['\"]cuda_graph_config['\"]:\s*|\bcuda_graph_config=)", line)
+    if not m:
+        return None
+    rest = line[m.end() :].lstrip()
+    phases: Dict[str, Dict[str, str]] = {}
+    if rest.startswith("{"):
+        segment = _extract_balanced(rest, "{", "}")
+        if segment is None:
+            return None
+        try:
+            parsed = ast.literal_eval(segment)
+        except (ValueError, SyntaxError):
+            try:
+                parsed = json.loads(segment)
+            except ValueError:
+                return None
+        if not isinstance(parsed, dict):
+            return None
+        for phase in ("decode", "prefill"):
+            phase_cfg = parsed.get(phase)
+            if isinstance(phase_cfg, dict) and phase_cfg.get("backend") is not None:
+                phases[phase] = {"backend": str(phase_cfg["backend"])}
+        return phases or None
+    if rest.startswith("CudaGraphConfig("):
+        segment = _extract_balanced(rest[len("CudaGraphConfig") :], "(", ")")
+        if segment is None:
+            return None
+        for phase in ("decode", "prefill"):
+            pm = re.search(rf"\b{phase}=PhaseConfig(?=\()", segment)
+            if pm:
+                phase_body = _extract_balanced(segment[pm.end() :], "(", ")")
+                if phase_body:
+                    bm = re.search(r"\bbackend=['\"]([^'\"]+)['\"]", phase_body)
+                    if bm:
+                        phases[phase] = {"backend": bm.group(1)}
+        return phases or None
+    return None
+
+
 def server_log_evidence(log_path: str) -> dict:
     """Counts of prefill / decode batches that replayed a graph (the scheduler's
     own log lines) and the resolved server arguments the verdicts depend on."""
@@ -726,7 +795,7 @@ def server_log_evidence(log_path: str) -> dict:
         "decode_graph": 0,
         "decode_eager": 0,
     }
-    resolved: Dict[str, str] = {}
+    resolved: Dict[str, Any] = {}
     try:
         with open(log_path, errors="replace") as f:
             for line in f:
@@ -737,6 +806,11 @@ def server_log_evidence(log_path: str) -> dict:
                     continue
                 if not resolved and "server_args=" in line:
                     for key in _RESOLVED_KEYS:
+                        if key == "cuda_graph_config":
+                            cg = _parse_logged_cuda_graph_config(line)
+                            if cg is not None:
+                                resolved[key] = cg
+                            continue
                         km = re.search(
                             rf"(?:'{key}': |\b{key}=)('([^']*)'|[^,)}}\s]+)", line
                         )
@@ -1112,7 +1186,7 @@ def normalize_label(label: str) -> str:
 
 
 def required_coverage(
-    resolved_args: Dict[str, str], launch_env: Dict[str, str], expect_labels: List[str]
+    resolved_args: Dict[str, Any], launch_env: Dict[str, str], expect_labels: List[str]
 ) -> Tuple[List[str], List[str]]:
     """Derive required replay-label substrings and note unresolved configuration.
 
@@ -1127,17 +1201,39 @@ def required_coverage(
             "--expect-labels only"
         )
         return required, notes
-    disabled_all = str(resolved_args.get("disable_cuda_graph")).lower() in _TRUE
-    disabled_decode = (
-        str(resolved_args.get("disable_decode_cuda_graph")).lower() in _TRUE
+    cg_cfg = resolved_args.get("cuda_graph_config")
+    cg_decode = cg_cfg.get("decode") if isinstance(cg_cfg, dict) else None
+    cg_prefill = cg_cfg.get("prefill") if isinstance(cg_cfg, dict) else None
+    decode_backend = cg_decode.get("backend") if isinstance(cg_decode, dict) else None
+    prefill_backend = (
+        cg_prefill.get("backend") if isinstance(cg_prefill, dict) else None
     )
-    decode_on = (
-        not (disabled_all or disabled_decode)
-        and resolved_args.get("cuda_graph_backend_decode") != "disabled"
+
+    if decode_backend is not None:
+        decode_on = decode_backend in ("full", "breakable")
+        if decode_on:
+            required.append("DecodeCudaGraphRunner")
+        elif decode_backend not in ("None", "disabled"):
+            notes.append(
+                f"decode graph backend {decode_backend!r}: no requirement derived"
+            )
+    else:
+        disabled_all = str(resolved_args.get("disable_cuda_graph")).lower() in _TRUE
+        disabled_decode = (
+            str(resolved_args.get("disable_decode_cuda_graph")).lower() in _TRUE
+        )
+        decode_on = (
+            not (disabled_all or disabled_decode)
+            and resolved_args.get("cuda_graph_backend_decode") != "disabled"
+        )
+        if decode_on:
+            required.append("DecodeCudaGraphRunner")
+
+    prefill = (
+        prefill_backend
+        if prefill_backend is not None
+        else resolved_args.get("cuda_graph_backend_prefill")
     )
-    if decode_on:
-        required.append("DecodeCudaGraphRunner")
-    prefill = resolved_args.get("cuda_graph_backend_prefill")
     if prefill in ("full", "breakable"):
         required.append("PrefillCudaGraphRunner")
     elif prefill not in (None, "None", "disabled"):

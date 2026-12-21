@@ -48,6 +48,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
     server_args._resolved_overrides = list(
         getattr(server_args, "_resolved_overrides", ())
     )
+    server_args._cuda_graph_model_defaults = dict(
+        getattr(server_args, "_cuda_graph_model_defaults", None) or {}
+    )
 
     cfg = resolving_view(server_args)
     if cfg.max_prefill_tokens is None:

@@ -440,11 +440,19 @@ def fetch_server_context(
             "--speculative-algorithm DSPARK or DFLASH and "
             "SGLANG_RAGGED_VERIFY_MODE=static."
         )
-    if (
-        info.get("disable_cuda_graph")
-        or info.get("disable_decode_cuda_graph")
-        or info.get("cuda_graph_backend_decode") == "disabled"
-    ):
+    cg_cfg = info.get("cuda_graph_config")
+    cg_decode = cg_cfg.get("decode") if isinstance(cg_cfg, dict) else None
+    decode_backend = cg_decode.get("backend") if isinstance(cg_decode, dict) else None
+    decode_disabled = (
+        decode_backend == "disabled"
+        if decode_backend is not None
+        else (
+            bool(info.get("disable_cuda_graph"))
+            or bool(info.get("disable_decode_cuda_graph"))
+            or info.get("cuda_graph_backend_decode") == "disabled"
+        )
+    )
+    if decode_disabled:
         raise ValueError(
             "The server runs with decode cuda graphs disabled; an SPS table measured "
             "without cuda graphs is uselessly slow. Relaunch with cuda graphs "

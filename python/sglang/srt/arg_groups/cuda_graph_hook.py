@@ -17,12 +17,14 @@ from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     ALLOWED_BACKENDS_PER_PHASE,
+    ALLOWED_KEYS_PER_PHASE,
     Backend,
     CudaGraphConfig,
     Phase,
     default_cuda_graph_config,
     with_phase,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.srt.utils.common import (
     parse_connector_type,
 )
@@ -30,14 +32,70 @@ from sglang.srt.utils.common import (
 logger = logging.getLogger(__name__)
 
 
+def _has_explicit_phase_key(raw_config: Any, phase: str, key: str) -> bool:
+    if isinstance(raw_config, CudaGraphConfig):
+        return key in raw_config.to_dict().get(phase, {})
+    if isinstance(raw_config, dict):
+        phase_cfg = raw_config.get(phase)
+        return isinstance(phase_cfg, dict) and key in phase_cfg
+    return False
+
+
+def _set_cuda_graph_model_default(server_args: Any, phase: str, **changes: Any) -> None:
+    if phase not in ALLOWED_KEYS_PER_PHASE:
+        raise KeyError(phase)
+    unknown = sorted(set(changes) - set(ALLOWED_KEYS_PER_PHASE[phase]))
+    if unknown:
+        raise ValueError(
+            f"_set_cuda_graph_model_default: unknown {phase} key(s) {unknown}; "
+            f"allowed: {ALLOWED_KEYS_PER_PHASE[phase]}"
+        )
+    try:
+        published = get_context().server_args
+    except ValueError:
+        published = None
+    if published is server_args:
+        raise ValueError(
+            "_set_cuda_graph_model_default: called on the published ServerArgs; "
+            "post-publish changes must use get_context().override(...)"
+        )
+    if "_cuda_graph_config_locked" in vars(server_args) or getattr(
+        server_args, "_resolution_finished", False
+    ):
+        raise ValueError(
+            "_set_cuda_graph_model_default: cuda_graph_config was already parsed; "
+            "pre-parse model defaults are only consumed by parse_cuda_graph_config"
+        )
+    defaults = getattr(server_args, "_cuda_graph_model_defaults", None)
+    if defaults is None:
+        defaults = {}
+        server_args._cuda_graph_model_defaults = defaults
+    for key, value in changes.items():
+        defaults[(phase, key)] = value
+
+
+_CONVENIENCE_FIELDS = (
+    (Phase.DECODE, "backend", "cuda_graph_backend_decode"),
+    (Phase.PREFILL, "backend", "cuda_graph_backend_prefill"),
+    (Phase.DECODE, "max_bs", "cuda_graph_max_bs_decode"),
+    (Phase.PREFILL, "max_bs", "cuda_graph_max_bs_prefill"),
+    (Phase.PREFILL, "max_seq_len", "cuda_graph_max_seq_len_prefill"),
+    (Phase.DECODE, "bs", "cuda_graph_bs_decode"),
+    (Phase.PREFILL, "bs", "cuda_graph_bs_prefill"),
+    (Phase.PREFILL, "max_context_size", "cuda_graph_prefill_max_context"),
+)
+
+
 def parse_cuda_graph_config(server_args: Any):
     """Resolve cuda_graph_config from explicit JSON, per-phase
-    convenience flags, legacy global flags, and defaults.
-    Precedence (highest first): explicit JSON > convenience > legacy > defaults.
+    convenience flags, boolean off-switches, legacy global flags, hook-recorded
+    model defaults, and generic defaults.
+    Precedence (highest first): explicit JSON > convenience >
+    boolean off-switches > legacy global > model defaults > defaults.
     Also populates server_args._cuda_graph_config_locked — the set of
     (phase, key) tuples that came from non-default sources; the
-    auto-disable cascade respects this lock (an explicitly supplied prefill
-    backend skips the cascade, whichever value it is).
+    auto-disable cascade and disaggregation-role hooks respect this lock
+    (an explicitly supplied or pinned backend skips them, whichever value it is).
     """
     cfg = resolving_view(server_args)
     raw_input = cfg.cuda_graph_config
@@ -48,9 +106,15 @@ def parse_cuda_graph_config(server_args: Any):
     config = default_cuda_graph_config()
     locked: set = set()
 
-    def _set(phase: str, key: str, value: Any) -> None:
-        setattr(getattr(config, phase), key, value)
-        locked.add((phase, key))
+    def _set(phase: str, key: str, value: Any, *, lock: bool = True) -> None:
+        getattr(config, phase)._set_field(key, value, explicit=lock)
+        if lock:
+            locked.add((phase, key))
+
+    # ---- Pre-parse model defaults (unlocked, below all explicit/pinned flags) ----
+    model_defaults = getattr(server_args, "_cuda_graph_model_defaults", None) or {}
+    for (phase, key), value in model_defaults.items():
+        _set(phase, key, value, lock=False)
 
     # ---- Legacy global flags (lowest precedence above defaults) ----
     if cfg.disable_cuda_graph:
@@ -65,27 +129,11 @@ def parse_cuda_graph_config(server_args: Any):
     if cfg.disable_decode_cuda_graph:
         _set(Phase.DECODE, "backend", Backend.DISABLED)
 
-    # ---- Per-phase convenience flags ----
-    if cfg.cuda_graph_backend_decode is not None:
-        _set(Phase.DECODE, "backend", cfg.cuda_graph_backend_decode)
-    if cfg.cuda_graph_backend_prefill is not None:
-        _set(Phase.PREFILL, "backend", cfg.cuda_graph_backend_prefill)
-    if cfg.cuda_graph_max_bs_decode is not None:
-        _set(Phase.DECODE, "max_bs", cfg.cuda_graph_max_bs_decode)
-    if cfg.cuda_graph_max_bs_prefill is not None:
-        _set(Phase.PREFILL, "max_bs", cfg.cuda_graph_max_bs_prefill)
-    if cfg.cuda_graph_max_seq_len_prefill is not None:
-        _set(Phase.PREFILL, "max_seq_len", cfg.cuda_graph_max_seq_len_prefill)
-    if cfg.cuda_graph_bs_decode is not None:
-        _set(Phase.DECODE, "bs", cfg.cuda_graph_bs_decode)
-    if cfg.cuda_graph_bs_prefill is not None:
-        _set(Phase.PREFILL, "bs", cfg.cuda_graph_bs_prefill)
-    if cfg.cuda_graph_prefill_max_context is not None:
-        _set(
-            Phase.PREFILL,
-            "max_context_size",
-            cfg.cuda_graph_prefill_max_context,
-        )
+    # ---- Per-phase convenience flags (including Foundry/plugin declarations) ----
+    for phase, key, attr in _CONVENIENCE_FIELDS:
+        val = getattr(cfg, attr)
+        if val is not None:
+            _set(phase, key, val, lock=True)
 
     # ---- Explicit JSON config (highest precedence) ----
     for phase, phase_config in explicit_input.items():
@@ -443,18 +491,16 @@ def _unpersisted_resolved_feature(cfg: Any) -> Optional[str]:
 
 
 def apply_inkling_prefill_cuda_graph_default(server_args: Any):
-    """Inkling opts into full-graph prefill CUDA-graph capture. Must run
-    before _handle_cuda_graph_config: the generic breakable default is
-    auto-disabled for this multimodal arch, and declarative model overrides
-    materialize too late to steer cuda-graph resolution. Honors an explicit
-    --cuda-graph-backend-prefill / --disable-prefill-cuda-graph."""
+    """Inkling opts into full-graph prefill CUDA-graph capture as an unlocked
+    model default. Must run before handle_cuda_graph_config: the generic
+    breakable default is auto-disabled for this multimodal arch, and
+    declarative model overrides materialize too late to steer cuda-graph
+    resolution. Explicit flags, disable switches, Foundry pins, and
+    disaggregation roles still win in parse_cuda_graph_config /
+    apply_cuda_graph_disaggregation_roles."""
 
     cfg = resolving_view(server_args)
-    if (
-        cfg.cuda_graph_backend_prefill is not None
-        or cfg.disable_prefill_cuda_graph
-        or parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
-    ):
+    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
         return
     from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 
@@ -464,28 +510,16 @@ def apply_inkling_prefill_cuda_graph_default(server_args: Any):
         "InklingForConditionalGenerationMTP",
         *INKLING2_ARCHS,
     ):
-        declare_resolution(
-            server_args,
-            "_apply_inkling_prefill_cuda_graph_default",
-            cuda_graph_backend_prefill=Backend.FULL,
-        )
+        _set_cuda_graph_model_default(server_args, Phase.PREFILL, backend=Backend.FULL)
 
 
 def apply_muse_glimmer_prefill_cuda_graph_max_bs_default(server_args: Any):
-
     cfg = resolving_view(server_args)
-    if (
-        cfg.cuda_graph_max_bs_prefill is not None
-        or parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
-    ):
+    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
         return
     arch = model_config_of(server_args).hf_config.architectures[0]
     if arch in ("MuseGlimmerForCausalLM", "MuseGlimmerForConditionalGeneration"):
-        declare_resolution(
-            server_args,
-            "_apply_muse_glimmer_prefill_cuda_graph_max_bs_default",
-            cuda_graph_max_bs_prefill=512,
-        )
+        _set_cuda_graph_model_default(server_args, Phase.PREFILL, max_bs=512)
 
 
 def apply_unlimited_ocr_v2_cuda_graph_default(server_args: Any):
@@ -502,24 +536,19 @@ def apply_unlimited_ocr_v2_cuda_graph_default(server_args: Any):
 
     if model_config_of(server_args).hf_config.architectures[0] != UNLIMITED_OCR_V2_ARCH:
         return
-    if cfg.cuda_graph_backend_decode is None and not cfg.disable_decode_cuda_graph:
+    if (
+        cfg.cuda_graph_backend_decode is None
+        and not cfg.disable_decode_cuda_graph
+        and not _has_explicit_phase_key(cfg.cuda_graph_config, Phase.DECODE, "backend")
+    ):
         logger.warning(
             "Unlimited-OCR v2: decode CUDA graphs are opt-in. Pass "
             "--cuda-graph-backend-decode full to enable them, and validate with "
             "a run whose decode batch SHRINKS mid-flight (a fixed batch hides "
             "cross-graph buffer reuse)."
         )
-        declare_resolution(
-            server_args,
-            "_apply_unlimited_ocr_v2_cuda_graph_default",
-            cuda_graph_backend_decode=Backend.DISABLED,
-        )
-    if cfg.cuda_graph_backend_prefill is None:
-        declare_resolution(
-            server_args,
-            "_apply_unlimited_ocr_v2_cuda_graph_default",
-            cuda_graph_backend_prefill=Backend.DISABLED,
-        )
+    _set_cuda_graph_model_default(server_args, Phase.DECODE, backend=Backend.DISABLED)
+    _set_cuda_graph_model_default(server_args, Phase.PREFILL, backend=Backend.DISABLED)
 
 
 def handle_cuda_graph_config(server_args: Any):
