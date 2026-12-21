@@ -123,6 +123,7 @@ def fast_sample(
     sampling_seeds: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
+    support_token_ids: Optional[torch.Tensor] = None,
 ):
     """Draw from ``probs`` with the exponential-race form of Gumbel-max.
 
@@ -131,6 +132,9 @@ def fast_sample(
     This makes draft proposals reproducible under batch reordering and CUDA
     graph replay. The midpoint uint32 mapping stays strictly inside ``(0, 1)``,
     avoiding infinite exponential/Gumbel values at either hash endpoint.
+
+    Compact GPU supports can provide their vocabulary IDs for the zero-offset
+    draft step, sharing the same random draws as dense probability rows.
 
     The unseeded path keeps using PyTorch's fast RNG-backed implementation.
     Set ``SGLANG_OPT_USE_GUMBEL_SAMPLE=0`` to make that path fall back to
@@ -150,7 +154,10 @@ def fast_sample(
                 f"{sampling_seeds.numel()} seeds for {probs.shape[0]} rows"
             )
 
-        from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
+        from sglang.kernels.ops.sampling.murmur_hash import (
+            murmur_hash32,
+            murmur_hash32_rowwise,
+        )
 
         if draft_step < 0:
             raise ValueError(f"draft_step must be non-negative, got {draft_step}")
@@ -165,15 +172,27 @@ def fast_sample(
         # Encode (draft_step, token_id) in the uint32 column block instead of
         # altering the request seed; step zero retains its established stream.
         salted_seed = sampling_seeds + _DRAFT_GUMBEL_SEED_SALT
-        col_indices = torch.arange(
-            col_offset,
-            col_offset + vocab_size,
-            dtype=torch.int64,
-            device=probs.device,
-        )
-        hashed = murmur_hash32(
-            salted_seed.to(torch.uint64), positions.to(torch.uint64), col_indices
-        )
+        if support_token_ids is None:
+            col_indices = torch.arange(
+                col_offset,
+                col_offset + vocab_size,
+                dtype=torch.int64,
+                device=probs.device,
+            )
+            hashed = murmur_hash32(
+                salted_seed.to(torch.uint64), positions.to(torch.uint64), col_indices
+            )
+        else:
+            if support_token_ids.shape != probs.shape or draft_step != 0:
+                raise ValueError(
+                    "Compact seeded sampling requires matching probability and "
+                    "token ID shapes and draft_step=0."
+                )
+            hashed = murmur_hash32_rowwise(
+                salted_seed.to(torch.uint64),
+                positions.to(torch.uint64),
+                support_token_ids,
+            )
 
         # If U ~ Uniform(0, 1), then -log(U) ~ Exp(1), and
         # argmax_i probs[i] / Exp_i samples from the categorical distribution.

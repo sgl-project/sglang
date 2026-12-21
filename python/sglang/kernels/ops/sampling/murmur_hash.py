@@ -56,6 +56,7 @@ def murmur_hash32_kernel(
     num_rows,
     num_cols,
     BLOCK_SIZE: tl.constexpr,
+    ROWWISE_COLS: tl.constexpr = False,
 ):
     """
     MurmurHash 32-bit implementation for Triton.
@@ -75,7 +76,10 @@ def murmur_hash32_kernel(
     # Load inputs
     seed = tl.load(seed_ptr + row_idx).to(tl.uint64)
     pos = tl.load(positions_ptr + row_idx).to(tl.uint32)
-    col = tl.load(col_indices_ptr + col_offsets, mask=mask, other=0).to(tl.uint32)
+    col_row_offset = row_idx * num_cols if ROWWISE_COLS else 0
+    col = tl.load(
+        col_indices_ptr + col_row_offset + col_offsets, mask=mask, other=0
+    ).to(tl.uint32)
 
     h: tl.uint32 = 0  # hash accumulator
 
@@ -116,13 +120,32 @@ def murmur_hash32(seed, positions, col_indices):
             seed, positions, col_indices
         )
 
+    return _murmur_hash32_gpu(seed, positions, col_indices, rowwise=False)
+
+
+def murmur_hash32_rowwise(seed, positions, col_indices):
+    """Hash compact GPU supports using each row's actual vocabulary IDs."""
+    assert seed.ndim == positions.ndim == 1 and seed.shape == positions.shape
+    assert col_indices.ndim == 2 and col_indices.shape[0] == seed.shape[0]
+    assert seed.device.type != "cpu", "Row-wise hashing requires a GPU"
+    return _murmur_hash32_gpu(seed, positions, col_indices.contiguous(), rowwise=True)
+
+
+def _murmur_hash32_gpu(seed, positions, col_indices, *, rowwise):
     n = seed.shape[0]
-    m = col_indices.shape[0]
-    hashed = torch.empty((n, m), dtype=torch.uint32, device=device)
+    m = col_indices.shape[-1]
+    hashed = torch.empty((n, m), dtype=torch.uint32, device=seed.device)
 
     BLOCK_SIZE = 1024
     grid = (n, triton.cdiv(m, BLOCK_SIZE))
     murmur_hash32_kernel[grid](
-        seed, positions, col_indices, hashed, n, m, BLOCK_SIZE=BLOCK_SIZE
+        seed,
+        positions,
+        col_indices,
+        hashed,
+        n,
+        m,
+        BLOCK_SIZE=BLOCK_SIZE,
+        ROWWISE_COLS=rowwise,
     )
     return hashed

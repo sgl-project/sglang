@@ -20,6 +20,7 @@ from sglang.srt.speculative.spec_utils import fast_sample
 
 _SPARSE_TOP_K_LIMIT = 128
 _FUSED_TOP_P_MASS = envs.SGLANG_OPT_SPEC_FUSED_TOP_P_MASS.get()
+_UNO_NOISE_SEED_SALT = 0x554E4F5F4E4F4953
 
 
 def _normalize_sparse_topk_probs(
@@ -247,12 +248,22 @@ def _build_sparse_target_support(
 def _sample_from_support(
     support_ids: torch.Tensor,
     support_probs: torch.Tensor,
+    sampling_seeds: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample one token from every compact support row."""
-    flat_ids = support_ids.flatten(0, 1)
-    flat_probs = support_probs.flatten(0, 1)
-    _, offsets = fast_sample(flat_probs)
-    return flat_ids.gather(1, offsets).view(support_ids.shape[:2])
+    if sampling_seeds is not None:
+        # Match dense argmax's lowest-token-ID tie break even when a support
+        # builder returns the same tokens ordered by logit rank.
+        support_ids, order = support_ids.sort(dim=-1)
+        support_probs = support_probs.gather(-1, order)
+    offsets = _sample_from_probs(
+        support_probs,
+        sampling_seeds,
+        positions,
+        support_token_ids=support_ids if sampling_seeds is not None else None,
+    )
+    return support_ids.gather(-1, offsets.unsqueeze(-1)).squeeze(-1)
 
 
 @dataclass(frozen=True)
@@ -270,6 +281,7 @@ def _run_sparse_rejection(
     sampling_info: Any,
     max_top_k: int,
     draft_distribution: UnoDraftDistribution,
+    committed_frontiers: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if draft_distribution.token_ids is None:
         raise RuntimeError("Sparse UNO verification requires sparse draft q.")
@@ -282,19 +294,16 @@ def _run_sparse_rejection(
         forward_width=forward_width,
         max_top_k=max_top_k,
     )
+    if sampling_info.sampling_seeds is not None:
+        # The final inverse CDF visits token IDs in dense vocabulary order.
+        support_ids, order = support_ids.sort(dim=-1)
+        support_probs = support_probs.gather(-1, order)
 
     # Preserve the legacy path's two RNG draws and tensor shapes. The final
     # uniforms select the correction/bonus; the first F - 1 acceptance coins
     # are consumed by a linear chain.
-    accept_uniforms = torch.rand(
-        (batch_size, forward_width),
-        dtype=torch.float32,
-        device=next_token_logits.device,
-    )
-    final_uniforms = torch.rand(
-        (batch_size,),
-        dtype=torch.float32,
-        device=next_token_logits.device,
+    accept_uniforms, final_uniforms = _uno_verify_coins(
+        candidates, sampling_info, committed_frontiers
     )
     return _sparse_rejection_from_support(
         candidates,
@@ -328,10 +337,51 @@ def _build_dense_probs(
     )
 
 
-def _sample_from_dense_probs(probs: torch.Tensor) -> torch.Tensor:
-    """Sample one token from every dense distribution row."""
-    _, token_ids = fast_sample(probs.flatten(0, 1))
+def _sample_from_probs(
+    probs: torch.Tensor,
+    sampling_seeds: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    *,
+    support_token_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Sample one column from every distribution row."""
+    if sampling_seeds is not None:
+        if positions is None or positions.shape != probs.shape[:2]:
+            raise ValueError("UNO seeded sampling requires one position per row.")
+        sampling_seeds = sampling_seeds[:, None].expand_as(positions).reshape(-1)
+        positions = positions.reshape(-1)
+    flat_ids = None if support_token_ids is None else support_token_ids.flatten(0, 1)
+    _, token_ids = fast_sample(
+        probs.flatten(0, 1),
+        sampling_seeds=sampling_seeds,
+        positions=positions,
+        support_token_ids=flat_ids,
+    )
     return token_ids.view(probs.shape[:2])
+
+
+def _uno_verify_coins(
+    candidates: torch.Tensor,
+    sampling_info: Any,
+    committed_frontiers: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # UNO verifies from the clean root, one position beyond the carried seed.
+    if sampling_info.sampling_seeds is not None:
+        from sglang.srt.speculative.eagle_utils import _seeded_verify_coins
+
+        return _seeded_verify_coins(
+            sampling_seeds=sampling_info.sampling_seeds,
+            seq_lens=committed_frontiers + 1,
+            draft_token_num=candidates.shape[1],
+            device=candidates.device,
+        )
+    batch_size, forward_width = candidates.shape
+    return (
+        torch.rand(
+            (batch_size, forward_width), dtype=torch.float32, device=candidates.device
+        ),
+        torch.rand((batch_size,), dtype=torch.float32, device=candidates.device),
+    )
 
 
 def _run_dense_rejection(
@@ -342,6 +392,7 @@ def _run_dense_rejection(
     max_top_k: int,
     uniform_top_k_value: int | None,
     draft_distribution: UnoDraftDistribution,
+    committed_frontiers: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run SGLang's fused linear-chain p/q rejection kernel."""
     if draft_distribution.token_ids is not None:
@@ -356,15 +407,8 @@ def _run_dense_rejection(
         max_top_k=max_top_k,
         uniform_top_k_value=uniform_top_k_value,
     )
-    accept_uniforms = torch.rand(
-        (batch_size, forward_width),
-        dtype=torch.float32,
-        device=next_token_logits.device,
-    )
-    final_uniforms = torch.rand(
-        (batch_size,),
-        dtype=torch.float32,
-        device=next_token_logits.device,
+    accept_uniforms, final_uniforms = _uno_verify_coins(
+        candidates, sampling_info, committed_frontiers
     )
     (
         retrieve_index,
@@ -424,10 +468,14 @@ def build_uno_draft_input(
     forward_width: int,
     vocab_size: int,
     noise_tokens: torch.Tensor | None = None,  # for testing
+    sampling_seeds: torch.Tensor | None = None,
+    committed_frontiers: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Build one ``[seed, uniform noise...]`` row per request.
 
     Random noise is sampled independently from ``[0, vocab_size)``.
+    With per-request seeds, derive it from the committed frontier in a
+    separate stream from proposal and verification sampling.
 
     Supplying ``noise_tokens`` bypasses random generation. This is used
     by deterministic tests and must have shape
@@ -442,7 +490,24 @@ def build_uno_draft_input(
     if forward_width == 1:
         return seed_tokens[:, None]
 
-    if noise_tokens is None:
+    if noise_tokens is None and sampling_seeds is not None:
+        from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
+
+        if (
+            committed_frontiers is None
+            or committed_frontiers.shape != sampling_seeds.shape
+            or sampling_seeds.shape != seed_tokens.shape
+        ):
+            raise ValueError("UNO seeded noise requires one frontier per seed.")
+        columns = torch.arange(1, forward_width, device=seed_tokens.device)
+        hashed = murmur_hash32(
+            (sampling_seeds + _UNO_NOISE_SEED_SALT).to(torch.uint64),
+            committed_frontiers.to(torch.uint64),
+            columns,
+        )
+        # Map the uint32 hash to the vocabulary without rounding up to vocab_size.
+        noise_tokens = (hashed.to(torch.int64) * vocab_size) >> 32
+    elif noise_tokens is None:
         noise_tokens = torch.randint(
             low=0,
             high=vocab_size,
@@ -469,6 +534,7 @@ def sample_uno_candidates(
     sampling_info: Any,
     max_top_k: int,
     uniform_top_k_value: int | None = None,
+    positions: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, UnoDraftDistribution]:
     """Sample 1 clean token from seed and F-1 draft tokens.
     Depending on max_top_k value, may use sparse representations for efficiency.
@@ -485,7 +551,9 @@ def sample_uno_candidates(
             forward_width=forward_width,
             max_top_k=max_top_k,
         )
-        candidates = _sample_from_support(support_ids, support_probs)
+        candidates = _sample_from_support(
+            support_ids, support_probs, sampling_info.sampling_seeds, positions
+        )
         draft_distribution = UnoDraftDistribution(
             token_ids=support_ids[:, 1:],
             probs=support_probs[:, 1:],
@@ -499,7 +567,9 @@ def sample_uno_candidates(
             max_top_k=max_top_k,
             uniform_top_k_value=uniform_top_k_value,
         )
-        candidates = _sample_from_dense_probs(probs)
+        candidates = _sample_from_probs(
+            probs, sampling_seeds=sampling_info.sampling_seeds, positions=positions
+        )
         draft_distribution = UnoDraftDistribution(probs=probs[:, 1:])
     return candidates, draft_distribution
 
@@ -511,6 +581,7 @@ def sample_uno_clean_root(
     sampling_info: Any,
     max_top_k: int,
     uniform_top_k_value: int | None = None,
+    positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample the clean root using the current UNO sampling path."""
     del seed_tokens
@@ -519,6 +590,7 @@ def sample_uno_clean_root(
         sampling_info=sampling_info,
         max_top_k=max_top_k,
         uniform_top_k_value=uniform_top_k_value,
+        positions=positions,
     )
     return candidates[:, 0]
 
@@ -609,6 +681,7 @@ def run_uno_sampling(
             sampling_info=sampling_info,
             max_top_k=max_top_k,
             draft_distribution=draft_distribution,
+            committed_frontiers=committed_frontiers,
         )
     else:
         accepted, bonus = _run_dense_rejection(
@@ -616,6 +689,7 @@ def run_uno_sampling(
             next_token_logits=next_token_logits,
             sampling_info=sampling_info,
             draft_distribution=draft_distribution,
+            committed_frontiers=committed_frontiers,
             max_top_k=max_top_k,
             uniform_top_k_value=uniform_top_k_value,
         )

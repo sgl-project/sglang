@@ -608,8 +608,8 @@ def _handle_uno(server_args: ServerArgs) -> None:
         raise ValueError("UNO requires --uno-lora-path.")
     if cfg.enable_deterministic_inference:
         raise ValueError(
-            "UNO does not support --enable-deterministic-inference because its "
-            "sampling path does not use per-request seeds."
+            "UNO does not support --enable-deterministic-inference because "
+            "batch-invariant forward execution has not been validated."
         )
     if cfg.enable_strict_thinking:
         raise ValueError(

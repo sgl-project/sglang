@@ -288,12 +288,13 @@ def _any_row_with_seed(has_seed: np.ndarray, top_ks: np.ndarray) -> bool:
     """Whether some row samples with its request's own seed, when deterministic
     mode is off (it seeds every row).
 
-    False under speculative decoding, whose draft graphs have seed buffers only in
-    deterministic mode. A greedy row never draws, so its seed does not count.
+    UNO samples outside the captured model forward and supports request seeds.
+    Other speculative draft graphs have seed buffers only in deterministic mode.
+    A greedy row never draws from its token distribution, so its seed does not count.
     """
     if not (has_seed & (top_ks > 1)).any():
         return False
-    if get_spec().speculative_algorithm is not None:
+    if get_spec().speculative_algorithm not in (None, "UNO"):
         print_warning_once(
             "sampling_seed is ignored with speculative decoding unless "
             "--enable-deterministic-inference is set."
