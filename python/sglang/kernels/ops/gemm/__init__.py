@@ -601,7 +601,7 @@ register_op(
 register_op(
     "gemm.muse_spark_router_gemv",
     KernelBackend.CUTE_DSL,
-    spec.CUDA_SM10X,
+    spec.CUDA_SM90_ONLY | spec.CUDA_SM10X,
     target="sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl:router_gemv_cute",
 )
 register_op("gemm.router_gemv", KernelBackend.TRITON, spec.CUDA_OR_HIP)
