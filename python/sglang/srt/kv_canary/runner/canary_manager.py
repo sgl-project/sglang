@@ -81,6 +81,7 @@ class CanaryManager:
         self._swa_allocator: Optional[SWATokenToKVPoolAllocator] = swa_allocator
         self._outer_step_counter: int = 0
         self._candidate_width = 0
+        self._failed: bool = False
         self._active_single_forward_manager_index: Optional[int] = None
         self._model_forward_bracket_depth: int = 0
 
@@ -230,7 +231,11 @@ class CanaryManager:
         return self._outer_step_counter
 
     def prefix_result(self, before: int, lanes: int) -> torch.Tensor | None:
-        if self._workspace.observations is None or self.prefix_generation != before + 1:
+        if (
+            getattr(self, "_failed", False)
+            or self._workspace.observations is None
+            or self.prefix_generation != before + 1
+        ):
             return None
         observed = self._workspace.observations[:, :lanes]
         width = self._candidate_width
@@ -301,15 +306,51 @@ class CanaryManager:
         finally:
             self._model_forward_bracket_depth -= 1
 
+    def resolve(self, forward_batch: ForwardBatch, backend=None) -> None:
+        """Borrow final attention rows and save the current write destinations.
+
+        The runner can publish read_done once all shared inputs are consumed.
+        Both canary passes retain the same rows through the end of the forward.
+        """
+        self._active_single_forward_manager().resolve(forward_batch, backend)
+
+    def capture_head_hook(self, graph_runner, forward_batch: ForwardBatch) -> None:
+        # The graph's first nodes, ahead of the in-graph read-done marker.
+        self._active_single_forward_manager().snapshot(forward_batch)
+
+    @property
+    def reads_shared_tables_after_forward(self) -> bool:
+        """A post-forward diagnostic can still read the shared window table."""
+        return (
+            self._perturb_manager.reads_window_table_after_forward
+            or self._sweep_orchestrator.due
+        )
+
+    @property
+    def shared_reads_done(self) -> bool:
+        """Whether the active forward has done every canary read of a
+        scheduler-shared table, so its runner may publish its read-done event."""
+        index = self._active_single_forward_manager_index
+        return (
+            not self._failed
+            and index is not None
+            and self._single_forward_managers[index].resolved
+            and not self.reads_shared_tables_after_forward
+        )
+
     def pre_ops_maybe_inside_graph(
         self, forward_batch: ForwardBatch
     ) -> PreparedForward:
+        return self._active_single_forward_manager().pre_ops_maybe_inside_graph(
+            forward_batch
+        )
+
+    def _active_single_forward_manager(self) -> SingleForwardManager:
         assert self._active_single_forward_manager_index is not None, (
-            "kv-canary: pre_ops_maybe_inside_graph called without active SingleForwardManager; "
+            "kv-canary: forward ops called without active SingleForwardManager; "
             "caller must wrap in CanaryManager.with_active_single_forward_manager(i)"
         )
-        sfm = self._single_forward_managers[self._active_single_forward_manager_index]
-        return sfm.pre_ops_maybe_inside_graph(forward_batch)
+        return self._single_forward_managers[self._active_single_forward_manager_index]
 
     def post_ops_maybe_inside_graph(
         self,
@@ -330,17 +371,27 @@ class CanaryManager:
         single_forward_indices: Sequence[int],
         maybe_inaccurate_forward_batch: ForwardBatch,
     ) -> Iterator[None]:
-        self._pre_ops_outside_graph(
-            single_forward_indices=single_forward_indices,
-            maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
-        )
+        if self._failed:
+            raise RuntimeError(
+                "kv-canary: manager failed closed after an aborted forward step"
+            )
+        step_before = self._outer_step_counter
         try:
+            self._pre_ops_outside_graph(
+                single_forward_indices=single_forward_indices,
+                maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
+            )
             yield
-        finally:
             self._post_ops_outside_graph(
                 single_forward_indices=single_forward_indices,
                 maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
             )
+        except BaseException:
+            self._failed = True
+            self._outer_step_counter = step_before
+            for idx in single_forward_indices:
+                self._single_forward_managers[idx].abort_forward()
+            raise
 
     def _pre_ops_outside_graph(
         self,
@@ -363,6 +414,12 @@ class CanaryManager:
         self._perturb_manager.perturb(
             maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch
         )
+        # Sample the shared window table before the forward can release it.
+        if self._swa_divergence_report is not None:
+            self._swa_divergence_report.step(
+                outer_step_counter=self._outer_step_counter,
+                maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
+            )
 
     def _post_ops_outside_graph(
         self,
@@ -385,11 +442,6 @@ class CanaryManager:
         self._violation_manager.step()
         self._health_checker.step()
         self._stats_logger.step()
-        if self._swa_divergence_report is not None:
-            self._swa_divergence_report.step(
-                outer_step_counter=self._outer_step_counter,
-                maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch,
-            )
 
     @property
     def _canary_info_enabled(self) -> bool:

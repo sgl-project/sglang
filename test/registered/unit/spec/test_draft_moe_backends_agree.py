@@ -8,6 +8,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
@@ -261,6 +263,94 @@ class TestRunnerSelectsItsModelsMoeChoices(CustomTestCase):
             with draft.model_context():
                 raise RuntimeError("draft forward failed")
         self.assertEqual(current_moe_backends(), ambient)
+
+
+class TestDraftExtendStaging(CustomTestCase):
+    def test_staged_drafts_wait_for_the_last_canary_read(self):
+        """A staged draft keeps its metadata and advances the target event."""
+        staged = []
+        worker = SimpleNamespace()
+        worker.cuda_graph_runner_for_draft_extend = SimpleNamespace(
+            require_mlp_tp_gather=False,
+            max_bs=8,
+            disable_padding=False,
+            capture_bs=[1, 2],
+            stage_shared_reads=lambda **kwargs: staged.append(kwargs),
+        )
+        worker.draft_extend_attn_backend_list = [
+            SimpleNamespace(
+                supports_draft_extend_metadata_staging=True,
+                draft_extend_metadata_captured_in_graph=lambda: False,
+            )
+        ]
+        worker.topk = 1
+        worker.speculative_num_draft_tokens = 4
+        worker._compute_boundary_kv_locs_positions = lambda batch: (
+            torch.zeros(8, dtype=torch.int64),
+            None,
+        )
+        target = SimpleNamespace(
+            decode_cuda_graph_runner=SimpleNamespace(
+                in_graph_metadata_prep_done=object()
+            ),
+            canary_manager=None,
+        )
+        worker.target_worker = SimpleNamespace(model_runner=target)
+        worker.draft_runner_list = [
+            SimpleNamespace(
+                canary_manager=None,
+                runner_ids=SimpleNamespace(
+                    is_translating=False, plan=lambda **kwargs: None
+                ),
+            )
+            for _ in range(3)
+        ]
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+            seq_lens=torch.tensor([3, 4]),
+            req_pool_indices=torch.tensor([1, 2]),
+        )
+        self.assertTrue(
+            multi_layer.MultiLayerEagleDraftWorker._draft_extend_plan_for_decode(
+                worker, batch
+            )
+        )
+        self.assertEqual(len(staged), 1)
+        marker = object()
+        worker.cuda_graph_runner_for_draft_extend.runners = [
+            SimpleNamespace(canary_read_done=marker)
+        ]
+        for runner in (target, *worker.draft_runner_list):
+            with self.subTest(runner=runner):
+                staged.clear()
+                target_event = object()
+                target.shared_read_done_event = target_event
+                runner.canary_manager = SimpleNamespace(
+                    reads_shared_tables_after_forward=False
+                )
+                self.assertTrue(
+                    multi_layer.MultiLayerEagleDraftWorker._draft_extend_plan_for_decode(
+                        worker, batch
+                    )
+                )
+                self.assertEqual(len(staged), 1)
+                multi_layer.MultiLayerEagleDraftWorker._finish_staged_reads(worker)
+                self.assertIs(
+                    target.shared_read_done_event,
+                    target_event if runner is target else marker,
+                )
+                runner.canary_manager = None
+
+        first = worker.draft_runner_list[0]
+        first.canary_manager = SimpleNamespace(reads_shared_tables_after_forward=True)
+        target.shared_read_done_event = object()
+        multi_layer.MultiLayerEagleDraftWorker._finish_staged_reads(worker)
+        self.assertIsNone(target.shared_read_done_event)
+        first.canary_manager.reads_shared_tables_after_forward = False
+        worker.cuda_graph_runner_for_draft_extend.runners[-1].canary_read_done = None
+        target.shared_read_done_event = object()
+        multi_layer.MultiLayerEagleDraftWorker._finish_staged_reads(worker)
+        self.assertIsNone(target.shared_read_done_event)
 
 
 def _choices_of(backends):

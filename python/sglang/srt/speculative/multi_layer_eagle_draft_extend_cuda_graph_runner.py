@@ -61,6 +61,7 @@ from sglang.srt.model_executor.runner_backend.utils import resolve_decode_backen
 from sglang.srt.model_executor.runner_backend_utils import (
     CUDA_GRAPH_CAPTURE_FAILED_MSG,
 )
+from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
@@ -163,6 +164,12 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.require_mlp_sync = require_mlp_sync()
         self.require_attn_tp_gather = require_attn_tp_gather()
         self.speculative_num_steps = get_spec().speculative_num_steps
+        self.canary_read_done = (
+            make_external_event(self.device_module)
+            if step == self.speculative_num_steps - 1
+            and model_runner.canary_manager is not None
+            else None
+        )
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
         self.topk = get_spec().speculative_eagle_topk
         self.enable_profile_cuda_graph = get_exec().graph.enable_profile_cuda_graph
@@ -429,6 +436,12 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         output_cache_loc_backup = forward_batch.out_cache_loc
         hidden_states_backup = forward_batch.spec_info.hidden_states
 
+        # The per-step and single-graph captures both run this body. By the
+        # last step, earlier drafts have finished reading the shared tables.
+        if self.canary_read_done is not None:
+            self.model_runner.canary_manager.resolve(forward_batch)
+            if self.device_module.is_current_stream_capturing():
+                self.canary_read_done.record()
         with self.model_context():
             ret = self.model_runner.model.forward(
                 forward_batch.input_ids,

@@ -129,7 +129,10 @@ from sglang.srt.model_executor.runner_utils.deepep_adapter import (
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
-from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
+from sglang.srt.model_executor.runner_utils.shared_read_event import (
+    kv_canary_reads_shared_tables_later,
+    make_external_event,
+)
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
 from sglang.srt.utils import empty_context, get_available_gpu_memory
@@ -298,6 +301,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _padded_glue = False
     # Set in __init__: a speculative verify's checkpoint ids for its replay prep.
     _verify_checkpoint_ids: Optional[torch.Tensor] = None
+    # Set at capture when a graph records its marker before the KV canary resolves.
+    _canary_reads_after_marker = False
     _skips_prefilled_inputs = False
     _prefilled_inputs: Optional[tuple] = None
     num_prefilled_input_skips = 0
@@ -715,6 +720,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     def _run_in_graph_metadata_prep(self, attn_backend, forward_batch) -> None:
         attn_backend.init_forward_metadata_in_graph(forward_batch)
+        if (canary := self.model_runner.canary_manager) is not None:
+            canary.resolve(forward_batch, attn_backend)
         self._record_in_graph_metadata_prep_done()
 
     def _record_in_graph_metadata_prep_done(self):
@@ -728,6 +735,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             # Routed through device_module so XPU (torch.xpu) is picked up
             # instead of hitting torch.cuda dummy stubs on non-CUDA builds.
             return
+        if kv_canary_reads_shared_tables_later(self.model_runner):
+            # This graph runs a canary read after the marker: no graph of this
+            # runner may hand the marker out.
+            self._canary_reads_after_marker = True
         if self.in_graph_metadata_prep_done is None:
             self.in_graph_metadata_prep_done = make_external_event(self.device_module)
         event = self.in_graph_metadata_prep_done
@@ -737,12 +748,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             event.record()
 
     def _resolve_shared_read_ends(self, attn_backend, forward_mode) -> SharedReadEnds:
+        canary = self.model_runner.canary_manager
+        if canary is not None and canary.reads_shared_tables_after_forward:
+            # A canary read follows the replay outside the graph: publish no
+            # event, so the scheduler waits for the whole forward.
+            return SharedReadEnds.UNKNOWN
         declared = attn_backend.shared_read_ends(forward_mode)
         if (
-            declared is SharedReadEnds.IN_REPLAY
-            and self.in_graph_metadata_prep_done is None
+            declared is SharedReadEnds.PRE_REPLAY
+            and self.model_runner.canary_manager is not None
         ):
-            # no in-graph marker (e.g. HIP): only a post-replay event covers its reads
+            # The KV canary resolves inside the graph, ahead of its marker.
+            declared = SharedReadEnds.IN_REPLAY
+        if declared is SharedReadEnds.IN_REPLAY and (
+            self.in_graph_metadata_prep_done is None or self._canary_reads_after_marker
+        ):
+            # no in-graph marker (e.g. HIP), or the canary still reads after it:
+            # only a post-replay event covers its reads
             return SharedReadEnds.POST_REPLAY
         return declared
 

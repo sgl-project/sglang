@@ -129,6 +129,7 @@ class SingleForwardManager:
 
         self._workspace = workspace
         self._backend_provider = backend_provider
+        self._snapshot: PlanInput | None = None
         self._write_req_capacity = int(workspace.req_pool_indices.shape[0])
         self._write_entry_capacity = int(workspace.saved_inputs.shape[1])
 
@@ -140,6 +141,8 @@ class SingleForwardManager:
         self._phase_checker = SimplePhaseChecker(
             initial_phase=_SingleForwardPhase.IDLE, device=device
         )
+        # Set by resolve, taken by the forward's head.
+        self._resolved: Optional[PreparedForward] = None
 
         self._output_buffer = PostOpsInsideGraphOutputBuffer.allocate(
             num_kernel_tags=int(device_state.kernel_run_counters.shape[0]),
@@ -155,6 +158,16 @@ class SingleForwardManager:
     @property
     def phase_checker(self) -> SimplePhaseChecker:
         return self._phase_checker
+
+    @property
+    def resolved(self) -> bool:
+        """Whether this forward has resolved and its head has yet to run."""
+        return self._resolved is not None
+
+    def abort_forward(self) -> None:
+        """Discard any in-flight per-forward state when a forward raises."""
+        self._snapshot = None
+        self._resolved = None
 
     def pre_ops_outside_graph(
         self, *, maybe_inaccurate_forward_batch: ForwardBatch
@@ -181,19 +194,16 @@ class SingleForwardManager:
                 f"CanaryLaunchCapacities.from_args"
             )
 
-    def pre_ops_maybe_inside_graph(
-        self, forward_batch: ForwardBatch
-    ) -> PreparedForward:
+    def snapshot(self, forward_batch: ForwardBatch) -> None:
+        """Save inputs before an in-graph builder or model can modify them."""
+        if self._resolved is not None or self._snapshot is not None:
+            raise RuntimeError("kv-canary: duplicate forward snapshot")
         self._phase_checker.update(
             expect_phase=_SingleForwardPhase.AFTER_PRE_OUT,
             next_phase=_SingleForwardPhase.AFTER_PRE_MAYBE_IN,
-            caller_name="SingleForwardManager.pre_ops_maybe_inside_graph",
+            caller_name="SingleForwardManager.resolve",
         )
 
-        verify_plans = []
-        write_plans = self._workspace.write_plans
-
-        oracle = None
         if self._should_enable_write_input_assert_for_launch(forward_batch):
             expected_inputs = self._workspace.expected_inputs
             assert expected_inputs is not None
@@ -208,7 +218,6 @@ class SingleForwardManager:
                 forward_batch=forward_batch,
                 expected_inputs_out=expected_inputs,
             )
-            oracle = expected_inputs.slice(forward_batch.positions.numel())
 
         inputs = PlanInput.snapshot(forward_batch, self._workspace)
         if self._guess_token_offset is not None:
@@ -222,24 +231,34 @@ class SingleForwardManager:
                     num_draft_tokens=self._num_draft_tokens,
                 ),
             )
-        backend = (
-            get_attn_backend()
-            if has_forward_context()
-            else (
-                self._backend_provider() if self._backend_provider is not None else None
+        self._snapshot = inputs
+
+    def resolve(self, forward_batch: ForwardBatch, backend=None) -> None:
+        """Finalize the actual attention addresses before the last-reader marker."""
+        if self._snapshot is None:
+            self.snapshot(forward_batch)
+        inputs, self._snapshot = self._snapshot, None
+        write_plans = self._workspace.write_plans
+        verify_plans = []
+        if backend is None:
+            backend = (
+                get_attn_backend()
+                if has_forward_context()
+                else (
+                    self._backend_provider()
+                    if self._backend_provider is not None
+                    else None
+                )
             )
-        )
         if backend is None:
             raise ValueError("kv-canary: missing active attention backend")
         write_rows = tuple(
             rows[: inputs.out_cache_loc.shape[0]] for rows in self._workspace.write_rows
         )
 
-        violation_log = self._device_state.violation_log
         unpadded_idle = (
             forward_batch.forward_mode.is_idle() and int(forward_batch.batch_size) == 0
         )
-
         for group_idx, group in enumerate(self._bands):
             window = group.kind is PoolKind.SWA
             if unpadded_idle:
@@ -256,12 +275,11 @@ class SingleForwardManager:
                     sub_pool=group.sub_pool
                     or (IdSpaceKind.SLIDING_WINDOW if window else IdSpaceKind.FULL),
                 )
-            write_plan = write_plans[group_idx]
             verify_plan = self._workspace.checks(group_idx, rows, group.first_slot)
             invoke_plan(
                 plan_input=inputs,
                 verify_plan=verify_plan,
-                write_plan=write_plan,
+                write_plan=write_plans[group_idx],
                 write_rows=write_rows[group_idx],
                 num_label_rows=self._num_label_rows[group_idx],
                 table_shape=self._table_shape,
@@ -273,31 +291,48 @@ class SingleForwardManager:
                     group=group,
                     verify_plan=verify_plan,
                 )
-            launch_endpoints_per_forward(
-                endpoints=self._endpoints,
-                group=group,
-                tag_filter=_is_head_tag,
-                verify_plan=verify_plan,
-                write_plan=write_plan,
-                write_rows=write_rows[group_idx],
-                inputs=inputs,
-                expected_inputs=oracle,
-                violation_log=violation_log,
-                real_kv_hash_mode=self._config.real_kv_hash_mode,
-                enable_verify_token_assert=self._config.enable_verify_token_assert,
-                skip_unknown_stored_token=self._labels_guesses,
-            )
         self._snapshot_last_written_rows(
             write_plans=write_plans,
             write_rows=write_rows,
             batch_size=int(forward_batch.batch_size),
         )
-
-        return PreparedForward(
+        self._resolved = PreparedForward(
             verify_plans=tuple(verify_plans),
             write_rows=write_rows,
             inputs=inputs,
         )
+
+    def pre_ops_maybe_inside_graph(
+        self, forward_batch: ForwardBatch
+    ) -> PreparedForward:
+        """The head: resolves the forward unless its runner already did, then
+        verifies its prefix rows and stamps its new rows."""
+        if self._resolved is None:
+            self.resolve(forward_batch)
+        resolved, self._resolved = self._resolved, None
+
+        oracle = None
+        if self._should_enable_write_input_assert_for_launch(forward_batch):
+            assert self._workspace.expected_inputs is not None
+            oracle = self._workspace.expected_inputs.slice(
+                resolved.inputs.positions.numel()
+            )
+        for group_idx, group in enumerate(self._bands):
+            launch_endpoints_per_forward(
+                endpoints=self._endpoints,
+                group=group,
+                tag_filter=_is_head_tag,
+                verify_plan=resolved.verify_plans[group_idx],
+                write_plan=self._workspace.write_plans[group_idx],
+                write_rows=resolved.write_rows[group_idx],
+                inputs=resolved.inputs,
+                expected_inputs=oracle,
+                violation_log=self._device_state.violation_log,
+                real_kv_hash_mode=self._config.real_kv_hash_mode,
+                enable_verify_token_assert=self._config.enable_verify_token_assert,
+                skip_unknown_stored_token=self._labels_guesses,
+            )
+        return resolved
 
     def _snapshot_last_written_rows(
         self,
