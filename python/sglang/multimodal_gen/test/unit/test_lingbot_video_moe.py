@@ -1225,6 +1225,8 @@ def test_image_conditioning_stage_declares_lazy_vae_use():
 
 
 def test_joint_freqs_cis_cache_reuses_and_invalidates():
+    from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import SpShard
+
     calls = 0
 
     class _FakeRotary:
@@ -1234,50 +1236,63 @@ def test_joint_freqs_cis_cache_reuses_and_invalidates():
             base = positions[:, :1].float().expand(-1, 4)
             return base, base + 1.0
 
-    # Build a lightweight instance via the bound method to avoid constructor bypasses.
-    holder = SimpleNamespace(rotary_emb=_FakeRotary(), _cached_freqs_entry=None)
-    get_freqs = LingBotVideoTransformer3DModel._get_joint_freqs_cis.__get__(
-        holder, SimpleNamespace
-    )
-    mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.long)
+    class _FakeHolder:
+        _compute_joint_freqs_cis = (
+            LingBotVideoTransformer3DModel._compute_joint_freqs_cis
+        )
+        _get_joint_freqs_cis = LingBotVideoTransformer3DModel._get_joint_freqs_cis
 
-    first = get_freqs(
-        B=2,
-        gt=1,
-        gh=2,
-        gw=2,
-        L=4,
-        joint_seq_len=8,
-        device=torch.device("cpu"),
-        encoder_attention_mask=mask,
-        shard=None,
-    )
-    second = get_freqs(
-        B=2,
-        gt=1,
-        gh=2,
-        gw=2,
-        L=4,
-        joint_seq_len=8,
-        device=torch.device("cpu"),
-        encoder_attention_mask=mask,
-        shard=None,
-    )
-    assert calls == 1
-    assert second is first
+        def __init__(self):
+            self.rotary_emb = _FakeRotary()
+            self._cached_freqs_entries = []
 
-    # Different mask tensor invalidates the cache.
-    mask2 = torch.tensor([[1, 1, 0, 0], [1, 0, 0, 0]], dtype=torch.long)
-    third = get_freqs(
-        B=2,
-        gt=1,
-        gh=2,
-        gw=2,
-        L=4,
-        joint_seq_len=8,
-        device=torch.device("cpu"),
-        encoder_attention_mask=mask2,
-        shard=None,
-    )
+    holder = _FakeHolder()
+    pos_mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.long)
+    neg_mask = torch.tensor([[1, 1, 0, 0], [1, 0, 0, 0]], dtype=torch.long)
+
+    def _call(mask, *, L=4, joint_seq_len=8, shard=None):
+        return holder._get_joint_freqs_cis(
+            B=2,
+            gt=1,
+            gh=2,
+            gw=2,
+            L=L,
+            joint_seq_len=joint_seq_len,
+            device=torch.device("cpu"),
+            encoder_attention_mask=mask,
+            shard=shard,
+        )
+
+    # Alternating pos/neg branches under serial CFG stay resident in the 2-entry cache.
+    pos_first = _call(pos_mask)
+    neg_first = _call(neg_mask)
     assert calls == 2
-    assert third is not first
+    assert _call(pos_mask) is pos_first
+    assert _call(neg_mask) is neg_first
+    assert calls == 2
+
+    # In-place mask mutation invalidates via _version.
+    pos_mask[0, 3] = 1
+    assert _call(pos_mask) is not pos_first
+    assert calls == 3
+
+    # Padded SpShard plans hash directly in the key and distinguish ranks.
+    shard_last = SpShard(orig_len=9, local_len=3, num_pad=3, sp_size=4, sp_rank=3)
+    shard_first = SpShard(orig_len=9, local_len=3, num_pad=3, sp_size=4, sp_rank=0)
+    mask_9 = torch.tensor([[1, 1, 1, 1, 0], [1, 1, 0, 0, 0]], dtype=torch.long)
+    sharded = _call(mask_9, L=5, joint_seq_len=9, shard=shard_last)
+    assert sharded[0].shape[0] == 2 * shard_last.local_len
+    assert _call(mask_9, L=5, joint_seq_len=9, shard=shard_last) is sharded
+    assert calls == 4
+    assert _call(mask_9, L=5, joint_seq_len=9, shard=shard_first) is not sharded
+    assert calls == 5
+
+    # Masks created inside torch.inference_mode() have no _version counter and
+    # bypass caching cleanly on both lookup and insertion.
+    with torch.inference_mode():
+        inf_mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.long)
+        inf_first = _call(inf_mask)
+        inf_mask[0, 3] = 1
+        inf_second = _call(inf_mask)
+    assert calls == 7
+    assert inf_second is not inf_first

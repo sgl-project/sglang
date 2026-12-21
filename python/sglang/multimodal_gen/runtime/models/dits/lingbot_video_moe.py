@@ -445,7 +445,7 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         # _parse_to is private but the only exact parser for .to() overloads.
         device, dtype, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
         if device is not None:
-            self._cached_freqs_entry = None
+            self._cached_freqs_entries.clear()
         if dtype is None or not is_compute_dtype(dtype):
             return super().to(*args, **kwargs)
 
@@ -581,15 +581,42 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         self.__post_init__()
         self.layer_names = ["blocks"]
         self.sp_size = get_sp_world_size()
-        self._cached_freqs_entry: (
+        # 2-entry cache keeps both branches warm under alternating serial CFG.
+        self._cached_freqs_entries: list[
             tuple[
                 tuple,
                 weakref.ReferenceType[torch.Tensor] | None,
                 int | None,
                 tuple[torch.Tensor, torch.Tensor],
             ]
-            | None
-        ) = None
+        ] = []
+
+    def _compute_joint_freqs_cis(
+        self,
+        *,
+        B: int,
+        gt: int,
+        gh: int,
+        gw: int,
+        L: int,
+        joint_seq_len: int,
+        device: torch.device,
+        encoder_attention_mask: Optional[torch.Tensor],
+        shard,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if encoder_attention_mask is not None:
+            text_lens = encoder_attention_mask.sum(dim=-1).long()
+        else:
+            text_lens = torch.full((B,), L, dtype=torch.long, device=device)
+
+        positions = _joint_position_ids(text_lens, gt, gh, gw, L, device)
+        if shard is not None:
+            positions = shard_like(
+                positions.reshape(B, joint_seq_len, 3), shard, pad_mode="repeat_last"
+            ).reshape(-1, 3)
+
+        cos, sin = self.rotary_emb.forward_uncached(positions)
+        return (cos.float(), sin.float())
 
     def _get_joint_freqs_cis(
         self,
@@ -604,53 +631,73 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         encoder_attention_mask: Optional[torch.Tensor],
         shard,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        shard_key = (
-            None
-            if shard is None
-            else (shard.orig_len, shard.padded_len, shard.world_size, shard.rank)
-        )
-        cache_key = (B, gt, gh, gw, L, joint_seq_len, shard_key, str(device))
-        cached = self._cached_freqs_entry
-        if cached is not None and cached[0] == cache_key:
-            cached_mask_ref, cached_mask_version, cached_freqs = (
-                cached[1],
-                cached[2],
-                cached[3],
+        # Inference tensors do not track _version, so bypass caching to avoid
+        # RuntimeError and stale hits if mutated inside torch.inference_mode().
+        if encoder_attention_mask is not None and encoder_attention_mask.is_inference():
+            return self._compute_joint_freqs_cis(
+                B=B,
+                gt=gt,
+                gh=gh,
+                gw=gw,
+                L=L,
+                joint_seq_len=joint_seq_len,
+                device=device,
+                encoder_attention_mask=encoder_attention_mask,
+                shard=shard,
             )
-            if encoder_attention_mask is None and cached_mask_ref is None:
-                return cached_freqs
-            if (
-                encoder_attention_mask is not None
-                and cached_mask_ref is not None
-                and cached_mask_ref() is encoder_attention_mask
-                and encoder_attention_mask._version == cached_mask_version
-            ):
-                return cached_freqs
 
-        if encoder_attention_mask is not None:
-            text_lens = encoder_attention_mask.sum(dim=-1).long()
-        else:
-            text_lens = torch.full((B,), L, dtype=torch.long, device=device)
-
-        positions = _joint_position_ids(text_lens, gt, gh, gw, L, device)
-        if shard is not None:
-            positions = shard_like(
-                positions.reshape(B, joint_seq_len, 3), shard, pad_mode="repeat_last"
-            ).reshape(-1, 3)
-
-        cos, sin = self.rotary_emb.forward_uncached(positions)
-        freqs_cis = (cos.float(), sin.float())
-        mask_ref = (
-            weakref.ref(encoder_attention_mask)
-            if encoder_attention_mask is not None
-            else None
-        )
+        cache_key = (B, gt, gh, gw, L, joint_seq_len, shard, str(device))
         mask_ver = (
             encoder_attention_mask._version
             if encoder_attention_mask is not None
             else None
         )
-        self._cached_freqs_entry = (cache_key, mask_ref, mask_ver, freqs_cis)
+        for idx, (
+            cached_key,
+            cached_mask_ref,
+            cached_mask_ver,
+            cached_freqs,
+        ) in enumerate(self._cached_freqs_entries):
+            if cached_key != cache_key:
+                continue
+            if encoder_attention_mask is None:
+                if cached_mask_ref is None:
+                    self._cached_freqs_entries.append(
+                        self._cached_freqs_entries.pop(idx)
+                    )
+                    return cached_freqs
+            elif (
+                cached_mask_ref is not None
+                and cached_mask_ref() is encoder_attention_mask
+                and cached_mask_ver == mask_ver
+            ):
+                self._cached_freqs_entries.append(self._cached_freqs_entries.pop(idx))
+                return cached_freqs
+
+        freqs_cis = self._compute_joint_freqs_cis(
+            B=B,
+            gt=gt,
+            gh=gh,
+            gw=gw,
+            L=L,
+            joint_seq_len=joint_seq_len,
+            device=device,
+            encoder_attention_mask=encoder_attention_mask,
+            shard=shard,
+        )
+        mask_ref = (
+            weakref.ref(encoder_attention_mask)
+            if encoder_attention_mask is not None
+            else None
+        )
+        # Drop dead weakrefs before inserting and cap at 2 entries (pos/neg CFG).
+        live_entries = [
+            entry
+            for entry in self._cached_freqs_entries
+            if entry[1] is None or entry[1]() is not None
+        ]
+        live_entries.append((cache_key, mask_ref, mask_ver, freqs_cis))
+        self._cached_freqs_entries = live_entries[-2:]
         return freqs_cis
 
     def _shard_sequence(self) -> bool:
