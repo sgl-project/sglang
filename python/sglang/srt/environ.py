@@ -675,6 +675,12 @@ class Envs:
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
+    # Run the Mistral Large 4 DSpark draft's BF16 projections as block-FP8 copies
+    # built at load (SM100 DeepGEMM UE8M0).
+    SGLANG_DSPARK_DRAFT_FP8 = EnvBool(True)
+    # Mistral Large 4 DSpark with the draft KV ring: static verify epilogue, fused
+    # accept tail and sampling accept graph.
+    SGLANG_ML4_DSPARK_STATIC_RUNTIME = EnvBool(True)
     # Walk a vanilla rank-256 markov head with the fused int8 kernel in the folded
     # draft graph (sm_90, graph buckets bs <= 64); near-tie draft tokens can differ
     # from the bf16 walk.
@@ -1179,6 +1185,10 @@ class Envs:
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
+    # Kimi K3.1 full-expert (TP=1/EP=1 or DWDP) MXFP4 MoE on SM100 / SM103:
+    # self-contained CUDA JIT path with no FlashInfer dependency (<= 256 tokens ->
+    # mxfp4_decode_moe, 257..65536 tokens -> mxfp4_prefill_moe).
+    SGLANG_USE_CUDA_MXFP4_PREFILL_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
 
@@ -1843,6 +1853,11 @@ class Envs:
     # all-vm, ppu_10, ppu_15, vm_10, vm_15. "native" builds for the local
     # device only, matching how the nvcc path pins -gencode to this GPU.
     SGLANG_SAIL_GPU_ARCH = EnvStr("native")
+    # Shared SAIL PLA switch for GDN/KDA prefill and existing decode/MTP
+    # paths. handle_sail_backends enables it when PLA imports; an explicit 0
+    # keeps the community kernels. State/Graph compatibility guards and
+    # explicitly selected non-Triton GDN prefill backends still apply.
+    SGLANG_SAIL_PLA = EnvBool(False)
 
     # Per-file overrides for packaged MoE LoRA plans, tiles, and base GEMM configs.
     SGLANG_LORA_MOE_CONFIG_DIR = EnvStr(None)
@@ -2089,7 +2104,8 @@ class Envs:
     # on by default wherever it is supported.
     SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
-    # startup to off where it does not fit, unless set explicitly.
+    # startup to off where it does not fit, unless set explicitly (also on for
+    # Mistral Large 4 DSpark on SM100 trtllm_mha outside PD).
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)
     # DFLASH sampled verify on each row's top-k support, all-gathered from the
     # target's vocab shards instead of the full logits; batches the support
