@@ -37,19 +37,18 @@ class TestSelfUnitManagerSweep(CanaryManagerTestCase):
         manager = make_manager(device=self.device, config=config)
         forward_batch = make_forward_batch(self.device)
 
-        sweep_calls: list[int] = []
-        real_maybe = manager._sweep_orchestrator.maybe_run_sweep
-
-        def _spy() -> None:
-            before = manager._sweep_orchestrator._last_sweep_step
-            real_maybe()
-            if manager._sweep_orchestrator._last_sweep_step != before:
-                sweep_calls.append(manager._outer_step_counter)
-
-        with patch.object(manager._sweep_orchestrator, "maybe_run_sweep", _spy):
-            for _ in range(12):
-                _run_one_cycle(manager, forward_batch)
-        self.assertEqual(sweep_calls, [0, 4, 8])
+        cache = make_unified_radix_chain([[1, 2]], device=self.device)
+        cache.req_to_token_pool = make_req_to_token_pool(self.device)
+        self.assertFalse(manager.reads_shared_tables_after_forward)
+        manager.attach_radix_cache(cache)
+        # The barrier must cover the post-forward read only on scheduled steps.
+        for step in range(12):
+            before = manager._sweep_orchestrator.sweep_passes
+            self.assertEqual(manager.reads_shared_tables_after_forward, step % 4 == 0)
+            _run_one_cycle(manager, forward_batch)
+            self.assertEqual(
+                manager._sweep_orchestrator.sweep_passes - before, int(step % 4 == 0)
+            )
 
     def test_sweep_path_launches_sweep_kernels(self) -> None:
         """Verify sweep paths launch sweep verify kernels."""
@@ -79,7 +78,7 @@ class TestSelfUnitManagerSweep(CanaryManagerTestCase):
 
     def test_sweep_allocates_verify_plan_from_walker_output(self) -> None:
         """Verify sweep planning sizes the verify plan from walker output."""
-        manager = make_manager(device=self.device)
+        manager = make_manager(device=self.device, config=make_config(sweep_interval=1))
         cache = make_unified_radix_chain([[10, 11], [12, 13, 14]], device=self.device)
         cache.req_to_token_pool = make_req_to_token_pool(self.device)
         manager.attach_radix_cache(cache)
@@ -93,7 +92,7 @@ class TestSelfUnitManagerSweep(CanaryManagerTestCase):
             ),
         ):
             manager._sweep_orchestrator.maybe_run_sweep()
-        self.assertTrue(all(count == 5 for count in valid_counts))
+        self.assertEqual(valid_counts, [5])
 
 
 if __name__ == "__main__":

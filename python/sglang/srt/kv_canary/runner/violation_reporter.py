@@ -34,12 +34,13 @@ class ViolationReporter:
     def is_raised(self) -> bool:
         return self._raised
 
-    def log_or_raise_violation(self, *, outer_step_counter: int) -> None:
+    def log_or_raise_violation(
+        self, *, write_index: int, outer_step_counter: int
+    ) -> None:
         violation_log = self._device_state.violation_log
-        write_index = int(violation_log.violation_write_index.cpu().item())
         if write_index == 0:
             return
-        ring = violation_log.violation_ring.cpu()
+        ring = violation_log.violation_ring
         ring_capacity = int(ring.shape[0])
         valid_count = min(write_index, ring_capacity)
         ring_overflow = write_index > ring_capacity
@@ -50,12 +51,12 @@ class ViolationReporter:
 
         messages: list[str] = [
             _format_violation(
-                row=ring[i].tolist(),
+                row=row.tolist(),
                 total=write_index,
                 ring_overflow=ring_overflow,
                 step_when_pumped=outer_step_counter,
             )
-            for i in range(start, valid_count)
+            for row in ring[start:valid_count].cpu()
         ]
         self._last_logged_write_index = valid_count
 
@@ -131,28 +132,34 @@ def _format_violation(
     )
 
     has_token_check = bool(bits_int & int(_TOKEN_BITS))
-    if is_write:
-        running_prev_hash = int(stored_chain_hash) & u64_mask
+    # An unbound row has no stored label. The auxiliary word can hold a
+    # predecessor and must never be printed as a prefix hash.
+    if bits_int & FailReason.VERIFY_ROW_UNBOUND:
+        body = ["  address: cached row unavailable"]
+    elif bits_int & FailReason.WRITE_ROW_UNBOUND:
+        body = ["  address: write destination or predecessor unavailable"]
+    elif is_write:
+        running_prefix_hash = int(stored_chain_hash) & u64_mask
         body = [
             (
                 f"  actual:   token_id={int(stored_token)}   position={int(position)} "
-                f"prev_hash={running_prev_hash:#018x}"
+                f"prefix_hash={running_prefix_hash:#018x}"
             ),
             (
                 f"  expected: token_id={int(expected_token)}   position={int(expected_aux)}"
             ),
         ]
     else:
-        stored_prev_hash = int(stored_chain_hash) & u64_mask
-        expected_prev_hash = int(expected_aux) & u64_mask
+        stored_prefix_hash = int(stored_chain_hash) & u64_mask
+        expected_prefix_hash = int(expected_aux) & u64_mask
         stored_body = (
             f"  stored:   token_id={int(stored_token)}   position={int(position)} "
-            f"prev_hash={stored_prev_hash:#018x}"
+            f"prefix_hash={stored_prefix_hash:#018x}"
         )
         expected_body = (
-            f"  expected: token_id={int(expected_token)} prev_hash={expected_prev_hash:#018x}"
+            f"  expected: token_id={int(expected_token)} prefix_hash={expected_prefix_hash:#018x}"
             if has_token_check
-            else f"  expected: prev_hash={expected_prev_hash:#018x}"
+            else f"  expected: prefix_hash={expected_prefix_hash:#018x}"
         )
         body = [stored_body, expected_body]
 

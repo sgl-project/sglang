@@ -71,21 +71,31 @@ def _draw_random_write_inputs(rng: random.Random) -> WriteFuzzInputs:
     src_count = rng.choice([1, 2, 4])
     page_size = rng.choice([1, 16])
     bytes_per = rng.choice([16, 64, 128])
+    # Some sources keep a slot's bytes in segments, as an HND page keeps one per head.
+    num_segments = rng.choice([1, 1, 2, 3])
+    segment_gap = rng.choice([0, 16])
     kernel_kind = rng.choice(list(CanaryLaunchTag))
     ring_capacity = rng.choice([16, 64, 256])
 
     n_reqs = rng.randint(1, 4)
-    per_req_tokens: list[int] = [rng.randint(1, 5) for _ in range(n_reqs)]
+    # Some requests span several of the kernel's 128-row tiles.
+    per_req_tokens: list[int] = [
+        rng.randint(1, 5) if rng.random() < 0.75 else rng.randint(127, 300)
+        for _ in range(n_reqs)
+    ]
     total_tokens = sum(per_req_tokens)
     num_slots = max(total_tokens + 8, 16)
 
     sources_cuda = make_real_kv_sources(
         count=src_count,
-        num_bytes_per_token=bytes_per,
+        token_stride_bytes=bytes_per,
         page_size=page_size,
         num_slots=num_slots,
         device=_DEVICE,
         rng=rng,
+        fill_strategy="random_bytes",
+        num_segments=num_segments,
+        segment_gap=segment_gap,
     )
     sources_ref = clone_real_kv_sources(sources_cuda)
 
@@ -142,7 +152,7 @@ def _draw_random_write_inputs(rng: random.Random) -> WriteFuzzInputs:
                 slot_idx=seed_slot,
                 token=0,
                 position=start - 1,
-                prev_hash=0,
+                prefix_hash=0,
             )
     positions = torch.tensor(positions_list, dtype=torch.int64, device=_DEVICE)
     out_cache_loc = torch.tensor(out_cache_loc_list, dtype=torch.int64, device=_DEVICE)
@@ -239,6 +249,61 @@ def _summarize(inputs: WriteFuzzInputs) -> str:
     )
 
 
+def _violation_rows(log: FakeViolationLog) -> list[tuple[int, ...]]:
+    count = min(int(log.write_index[0].item()), log.ring.shape[0])
+    return sorted(tuple(row) for row in log.ring[:count].tolist())
+
+
+def _run_one_seal(inputs: WriteFuzzInputs) -> None:
+    """The head stamps the new rows, every fifth stamped row is overwritten, and
+    the tail seals them all: CUDA and the reference agree on every byte, counter
+    and violation row (requests run in parallel, so rows compare unordered)."""
+    stamp_logs = make_log_pair(capacity=inputs.ring_capacity, device=_DEVICE)
+    common = dict(
+        cuda_canary_buf=inputs.cuda_canary_buf,
+        ref_canary_buf=inputs.ref_canary_buf,
+        plan_cuda=inputs.plan_cuda,
+        plan_ref=inputs.plan_ref,
+        input_ids=inputs.input_ids,
+        positions=inputs.positions,
+        out_cache_loc=inputs.out_cache_loc,
+        expected_input_tokens=inputs.expected_input_tokens,
+        expected_input_positions=inputs.expected_input_positions,
+        real_kv_hash_mode=inputs.real_kv_hash_mode,
+        assert_equal=False,
+    )
+    _run_both_write(
+        **common,
+        enable_write_verify_inputs=False,
+        cuda_log=stamp_logs[0],
+        ref_log=stamp_logs[1],
+        real_kv_sources_cuda=(),
+        real_kv_sources_ref=(),
+        kernel_kind=CanaryLaunchTag.HEAD_FULL,
+    )
+    written = inputs.out_cache_loc[inputs.out_cache_loc >= 0]
+    for buf in (inputs.cuda_canary_buf, inputs.ref_canary_buf):
+        buf[written[::5], :8] ^= 0x5A
+
+    cuda_log, ref_log = make_log_pair(capacity=inputs.ring_capacity, device=_DEVICE)
+    _run_both_write(
+        **common,
+        enable_write_verify_inputs=False,
+        cuda_log=cuda_log,
+        ref_log=ref_log,
+        real_kv_sources_cuda=inputs.real_kv_sources_cuda,
+        real_kv_sources_ref=inputs.real_kv_sources_ref,
+        kernel_kind=CanaryLaunchTag.TAIL_FULL,
+        seal=True,
+    )
+    assert torch.equal(inputs.cuda_canary_buf, inputs.ref_canary_buf)
+    for name in ("write_index", "slot_run_counter", "kernel_run_counter"):
+        assert torch.equal(getattr(cuda_log, name), getattr(ref_log, name)), name
+    assert int(cuda_log.write_index[0].item()) > 0, "no overwritten row was reported"
+    if int(cuda_log.write_index[0].item()) <= inputs.ring_capacity:
+        assert _violation_rows(cuda_log) == _violation_rows(ref_log)
+
+
 @pytest.mark.parametrize("seed", FUZZ_SEEDS_PR)
 def test_write_fuzz_full_combo(seed: int) -> None:
     """Multi-dim write fuzzer: random pseudo/hash/kernel/page/source × N iters, byte-equal."""
@@ -246,6 +311,17 @@ def test_write_fuzz_full_combo(seed: int) -> None:
         seed,
         draw_fn=_draw_random_write_inputs,
         run_one_fn=_run_one,
+        summarize_fn=_summarize,
+        n_iter=_FUZZ_ITER_PER_SEED,
+    )
+
+
+@pytest.mark.parametrize("seed", FUZZ_SEEDS_PR)
+def test_seal_fuzz_full_combo(seed: int) -> None:
+    run_fuzz_combo(
+        seed,
+        draw_fn=_draw_random_write_inputs,
+        run_one_fn=_run_one_seal,
         summarize_fn=_summarize,
         n_iter=_FUZZ_ITER_PER_SEED,
     )

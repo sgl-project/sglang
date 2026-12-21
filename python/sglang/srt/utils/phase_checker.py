@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from enum import IntEnum
+from functools import partial
 
 import torch
 import triton
@@ -50,6 +52,11 @@ def _phase_check_kernel(
 class SimplePhaseChecker:
     """GPU-side state machine for any int-keyed phase sequence."""
 
+    @staticmethod
+    def allocation_bytes() -> int:
+        """The device bytes a checker holds: its phase and its assert flag."""
+        return 2 * torch.int32.itemsize
+
     def __init__(self, *, initial_phase: int | IntEnum, device: torch.device) -> None:
         self._initial_phase = int(initial_phase)
         self._device = device
@@ -58,6 +65,7 @@ class SimplePhaseChecker:
         )
         self._enable_assert_device = torch.zeros(1, dtype=torch.int32, device=device)
         self._caller_tag_registry: dict[str, int] = {}
+        self._launches: dict[tuple[int, int, int], Callable[[], None]] = {}
         _host_debug(
             f"[SimplePhaseChecker.__init__] device={device} "
             f"initial_phase={_phase_repr(initial_phase)} "
@@ -78,20 +86,27 @@ class SimplePhaseChecker:
         caller_name: str = "",
     ) -> None:
         caller_tag = self._resolve_caller_tag(caller_name)
-        _host_debug(
-            f"[SimplePhaseChecker.update] caller={caller_name!r} "
-            f"caller_tag={caller_tag} "
-            f"expect={_phase_repr(expect_phase)} "
-            f"next={_phase_repr(next_phase)} "
-            f"capturing={is_device_stream_capturing(self._device)}"
-        )
-        _phase_check_kernel[(1,)](
-            self._phase,
-            self._enable_assert_device,
-            EXPECT_PHASE=int(expect_phase),
-            NEXT_PHASE=int(next_phase),
-            CALLER_TAG=caller_tag,
-        )
+        if envs.SGLANG_PHASE_CHECKER_DEBUG.get():
+            print(
+                f"[SimplePhaseChecker.update] caller={caller_name!r} "
+                f"caller_tag={caller_tag} "
+                f"expect={_phase_repr(expect_phase)} "
+                f"next={_phase_repr(next_phase)} "
+                f"capturing={is_device_stream_capturing(self._device)}",
+                flush=True,
+            )
+        transition = (int(expect_phase), int(next_phase), caller_tag)
+        if (launch := self._launches.get(transition)) is not None:
+            launch()
+            return
+
+        # This checker keeps both device tensors for its entire lifetime. A
+        # transition's constexprs and pointer alignment therefore stay fixed,
+        # while the compiled launch still uses the current stream on each call.
+        args = (self._phase, self._enable_assert_device, *transition)
+        compiled = _phase_check_kernel[(1,)](*args)
+        if compiled is not None and len(compiled.src.signature) == len(args):
+            self._launches[transition] = partial(compiled[(1, 1, 1)], *args)
 
     def _reset_to_idle(self) -> None:
         self._phase.fill_(self._initial_phase)

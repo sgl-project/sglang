@@ -2,15 +2,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
-from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
+from sglang.kernels.ops.kv_canary.verify import ForwardChecks
 from sglang.srt.kv_canary.runner.future_tensor import DelayedDeviceHostHandler
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -23,6 +24,8 @@ _SWA_DIVERGENCE_LOG_PREFIX: str = "kv_canary_swa_divergence="
 _SWA_DIVERGENCE_LINE_RE = re.compile(re.escape(_SWA_DIVERGENCE_LOG_PREFIX) + r"(\S+)")
 _FULL_IDX = 0
 _SWA_IDX = 1
+# One running total of verify entries per band kind.
+VERIFY_TOTAL_COUNT_SHAPE = (2,)
 
 
 class SwaDivergenceReporter:
@@ -41,12 +44,17 @@ class SwaDivergenceReporter:
         self._forward_ct: int = 0
         # Per-group running total of verify entries (shape ``[2]``, int32).
         self.verify_total_count_device: torch.Tensor = torch.zeros(
-            2, dtype=torch.int32, device=device
+            VERIFY_TOTAL_COUNT_SHAPE, dtype=torch.int32, device=device
         )
         self._handler = DelayedDeviceHostHandler(d2h_stream=d2h_stream)
 
+    @staticmethod
+    def allocation_bytes() -> int:
+        """The device bytes a reporter holds: its running totals."""
+        return math.prod(VERIFY_TOTAL_COUNT_SHAPE) * torch.int32.itemsize
+
     def observe_after_invoke_plan(
-        self, *, group: CanaryBufferGroup, verify_plan: VerifyPlan
+        self, *, group: CanaryBand, verify_plan: ForwardChecks
     ) -> None:
         idx = _FULL_IDX if group.kind is PoolKind.FULL else _SWA_IDX
         # verify_num_valid is shape [1]; slice to a length-1 view so the in-place add

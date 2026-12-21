@@ -74,6 +74,7 @@ logger = logging.getLogger(__name__)
 _VERDICT_TAG = 1
 
 if TYPE_CHECKING:
+    from sglang.srt.kv_canary.prefix import PrefixObservation
     from sglang.srt.managers.io_struct import (
         ReleaseMemoryOccupationReqInput,
         ReleaseMemoryOccupationReqOutput,
@@ -188,6 +189,7 @@ class PPBatchMetadata:
     routed_experts_slots: Optional[torch.Tensor] = None
     # The step's launch record, which its processed result carries.
     forward_launch: Optional[ForwardLaunch] = None
+    prefix_observation: PrefixObservation | None = None
     # Rank-local: the unified pool's record of this forward, retired when its
     # result is processed.
     unified_forward_done: Optional[torch.cuda.Event] = None
@@ -1604,6 +1606,7 @@ class SchedulerPPMixin:
             skipped_output_comm=True,
             fpm_timing=mb_metadata.fpm_timing if mb_metadata else None,
             forward_launch=mb_metadata.forward_launch if mb_metadata else None,
+            prefix_observation=mb_metadata.prefix_observation if mb_metadata else None,
             unified_forward_done=(
                 mb_metadata.unified_forward_done if mb_metadata else None
             ),
@@ -1752,6 +1755,7 @@ class SchedulerPPMixin:
                 can_run_cuda_graph=mb_metadata.can_run_cuda_graph,
                 fpm_timing=mb_metadata.fpm_timing,
                 forward_launch=mb_metadata.forward_launch,
+                prefix_observation=mb_metadata.prefix_observation,
                 unified_forward_done=mb_metadata.unified_forward_done,
             )
             return output_result
@@ -1855,6 +1859,7 @@ class SchedulerPPMixin:
                 rows=routed_experts_rows, slots=mb_metadata.routed_experts_slots
             ),
             forward_launch=mb_metadata.forward_launch,
+            prefix_observation=mb_metadata.prefix_observation,
             unified_forward_done=mb_metadata.unified_forward_done,
         )
         output_result.copy_auxiliary_output_to_cpu()
@@ -2446,6 +2451,7 @@ class SchedulerPPMixin:
                     fpm_timing=result.fpm_timing,
                     routed_experts_slots=_pp_routed_experts_slots(result),
                     forward_launch=result.forward_launch,
+                    prefix_observation=result.prefix_observation,
                     unified_forward_done=result.unified_forward_done,
                     forward_done=event,
                     pd_local_result=pd_local_result,
