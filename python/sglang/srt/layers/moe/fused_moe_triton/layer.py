@@ -2083,8 +2083,10 @@ class FusedMoE(torch.nn.Module):
             return dispatch_output._replace(hidden_states_scale=pre_quant_input.scale)
         if (
             pre_quant_input is not None
+            and isinstance(self.dispatcher, StandardDispatcher)
             and dispatch_output.format.is_standard()
             and dispatch_output.hidden_states_scale is None
+            and dispatch_output.hidden_states_pre_quant is None
         ):
             # Dropping an Mxfp8RoutedInputPreQuant here would leave its side
             # stream unjoined under CUDA-graph capture.

@@ -1311,11 +1311,72 @@ class TestSymmEPConfig(CustomTestCase):
             ("laguna.py", "post_experts_output_is_complete"),
             ("hunyuan_v3.py", "post_experts_output_is_complete"),
             ("kimi_linear.py", "post_experts_output_is_complete"),
+            ("llama4.py", "post_experts_output_is_complete"),
+            ("bailing_moe_linear.py", "post_experts_output_is_complete"),
             ("exaone_moe.py", "is_symm_ep()"),
             ("llada2.py", "is_symm_ep()"),
         ]:
             src = (models_root / model_file).read_text()
             self.assertIn(marker, src, f"{model_file} missing {marker}")
+
+    def test_dispatch_with_pre_quant_does_not_overwrite_symm_ep_pre_quant(self):
+        """Non-StandardDispatcher outputs (SymmEP [EP*M, H]) must never have
+        hidden_states_pre_quant overwritten by a local [M, H] pre_quant_input."""
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatcher,
+            StandardDispatchOutput,
+        )
+
+        topk_out = StandardTopKOutput(
+            topk_weights=torch.ones((2, 2), dtype=torch.float32),
+            topk_ids=torch.zeros((2, 2), dtype=torch.int32),
+            router_logits=None,
+        )
+        local_hidden = torch.randn((2, 128), dtype=torch.bfloat16)
+        local_pre_quant = (
+            torch.zeros((2, 128), dtype=torch.float8_e4m3fn),
+            torch.ones((2, 1), dtype=torch.float32),
+        )
+        dispatched_pre_quant = (
+            torch.zeros((8, 128), dtype=torch.float8_e4m3fn),
+            torch.ones((8, 1), dtype=torch.float32),
+        )
+
+        class _FakeSymmEPDispatcher:
+            def dispatch(self, hidden_states, topk_output):
+                return StandardDispatchOutput(
+                    hidden_states=torch.empty((8, 128), dtype=torch.bfloat16),
+                    hidden_states_scale=None,
+                    topk_output=topk_output,
+                    hidden_states_pre_quant=dispatched_pre_quant,
+                )
+
+        # SymmEP dispatcher: preserve [EP*M, H] hidden_states_pre_quant.
+        fake_symm_moe = SimpleNamespace(dispatcher=_FakeSymmEPDispatcher())
+        out_symm = FusedMoE._dispatch_with_pre_quant(
+            fake_symm_moe, local_hidden, topk_out, local_pre_quant
+        )
+        self.assertIs(out_symm.hidden_states_pre_quant, dispatched_pre_quant)
+        self.assertEqual(out_symm.hidden_states_pre_quant[0].shape, (8, 128))
+
+        # StandardDispatcher: still attaches local pre_quant_input as expected.
+        class _FakeStdDispatcher(StandardDispatcher):
+            def __init__(self):
+                pass
+
+            def dispatch(self, hidden_states, topk_output):
+                return StandardDispatchOutput(
+                    hidden_states=hidden_states,
+                    hidden_states_scale=None,
+                    topk_output=topk_output,
+                )
+
+        fake_std_moe = SimpleNamespace(dispatcher=_FakeStdDispatcher())
+        out_std = FusedMoE._dispatch_with_pre_quant(
+            fake_std_moe, local_hidden, topk_out, local_pre_quant
+        )
+        self.assertIs(out_std.hidden_states_pre_quant, local_pre_quant)
 
 
 if __name__ == "__main__":

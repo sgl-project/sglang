@@ -173,6 +173,7 @@ def can_fuse_shared_expert(
         or get_moe_a2a_backend().is_deepep()
         or get_moe_a2a_backend().is_deepep_v2()
         or get_moe_a2a_backend().is_mori()
+        or get_moe_a2a_backend().is_symm_ep()
     ):
         return False
 
