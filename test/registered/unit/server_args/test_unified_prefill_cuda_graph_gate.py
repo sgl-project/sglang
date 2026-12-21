@@ -152,6 +152,27 @@ class TestUnifiedPrefillCudaGraphGate(unittest.TestCase):
                     self.assertEqual(cg.prefill.backend, expected)
                     self.assertEqual(cg.decode.backend, Backend.FULL)
 
+    def test_inkling_keeps_full_on_fa3_fa4(self):
+        """BUG REGRESSION. Inkling's short convs use the Mamba pool, but every
+        layer runs full attention, so fa3/fa4 keep FULL. The check must not
+        build its cache params, which read the unpublished `exec` namespace and
+        crashed a fresh launch here."""
+        from types import SimpleNamespace
+
+        from sglang.srt.configs.inkling import InklingModelConfig
+
+        model_config = SimpleNamespace(
+            hf_config=InklingModelConfig(), is_draft_model=False
+        )
+        with patch(
+            "sglang.srt.arg_groups.kv_cache_hook.model_config_of",
+            return_value=model_config,
+        ):
+            cg = _run_handler(
+                prefill_backend=Backend.FULL, attention_backends=("fa4", "fa4")
+            )
+        self.assertEqual(cg.prefill.backend, Backend.FULL)
+
     def test_registered_full_prefill_backend_keeps_full(self):
         """A prefill backend registered with ``full_prefill_cuda_graph=True`` (one
         defined outside SGLang) keeps FULL, whatever the decode backend; without

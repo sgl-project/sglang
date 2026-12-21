@@ -15,7 +15,7 @@ from sglang.srt.arg_groups.model_override_base import (
     use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
-from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.hybrid_arch import mambaish_config, tracks_exact_state_depth
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv_cache_dtype import (
@@ -1017,10 +1017,16 @@ def handle_unified_memory_pool(server_args: Any) -> None:
 
         # Only EXTEND is captured, which HybridAttnBackend routes to prefill.
         prefill_attention_backend, _ = attention_backends_of(resolved_view(server_args))
-        keeps_full = prefill_attention_backend in FULL_PREFILL_CUDA_GRAPH_BACKENDS or (
-            prefill_attention_backend in ("fa3", "fa4")
-            and mambaish_config(model_config_of(server_args)) is None
-        )
+        keeps_full = prefill_attention_backend in FULL_PREFILL_CUDA_GRAPH_BACKENDS
+        if not keeps_full and prefill_attention_backend in ("fa3", "fa4"):
+            model_config = model_config_of(server_args)
+            # Inkling keeps only short convs in the Mamba pool and runs full
+            # attention in every layer. Checking it first also skips its cache
+            # params, which need the `exec` namespace not yet published here.
+            keeps_full = (
+                tracks_exact_state_depth(model_config)
+                or mambaish_config(model_config) is None
+            )
         if not keeps_full:
             declare_resolution(
                 server_args,
