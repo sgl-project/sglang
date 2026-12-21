@@ -774,7 +774,7 @@ class TestFusedExperts:
             w1_s = w1_s.reshape(E, 2 * N, K // 32)
             w1_ref = MXFP4QuantizeUtil.dequantize(w1_q, dtype, w1_s)
             w2_q, w2_s = MXFP4QuantizeUtil.quantize(
-                torch.randn((E, K, N), dtype=dtype) * 0.05
+                torch.randn((E, K, N), dtype=dtype) * 0.005
             )
             w2_s = w2_s.reshape(E, K, N // 32)
             w2_ref = MXFP4QuantizeUtil.dequantize(w2_q, dtype, w2_s)
