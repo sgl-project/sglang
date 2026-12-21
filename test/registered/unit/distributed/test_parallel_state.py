@@ -697,33 +697,34 @@ def test_group_desc_propagated_via_real_new_group(group_name):
     )
 
 
-def test_aiter_reduce_scatter_uses_its_own_limit(monkeypatch):
-    """The all-reduce cutoff can admit an oversized RS or reject a valid one."""
-    monkeypatch.setattr(parallel_state, "is_hip", lambda: True)
-    monkeypatch.setenv("SGLANG_DP_USE_REDUCE_SCATTER", "1")
-    monkeypatch.setenv("SGLANG_USE_1STAGE_ALLREDUCE", "0")
-    group = parallel_state.GroupCoordinator.__new__(parallel_state.GroupCoordinator)
-    group.world_size = 2
-    source = torch.arange(32, dtype=torch.float32).view(4, 8)
+def _check_aiter_reduce_scatter_limit(comm, rank):
+    """An all-reduce cutoff can reject a valid scatter or admit an oversized one."""
+    source = torch.arange(32, dtype=torch.float32).view(4, 8) + rank
     out = torch.empty(2, 8)
-    group.ca_comm = SimpleNamespace(
+    ca = SimpleNamespace(
         disabled=False,
         should_custom_rs=lambda x, dim: dim == 0 and x.numel() <= 32,
-        should_custom_ar=lambda x: x.numel() > 32,
-        reduce_scatter=lambda x, y, registered: y.copy_(x[:2] + x[2:]),
+        should_custom_ar=lambda x: False,
+        reduce_scatter=lambda x, y, registered: comm._reduce_scatter_tensor(y, x),
     )
-    assert group._maybe_aiter_reduce_scatter(out, source)
-    torch.testing.assert_close(out, source[:2] + source[2:])
-    assert not group._maybe_aiter_reduce_scatter(out[:, :4].contiguous(), source)
-    assert not group._maybe_aiter_reduce_scatter(source, source.repeat(2, 1))
-    with parallel_state.envs.SGLANG_USE_1STAGE_ALLREDUCE.override(True):
-        assert not group._maybe_aiter_reduce_scatter(out, source)
-
-    # An older communicator has only the all-reduce predicate.
-    del group.ca_comm.should_custom_rs
-    assert not group._maybe_aiter_reduce_scatter(out, source)
-    group.ca_comm.should_custom_ar = lambda x: True
-    assert group._maybe_aiter_reduce_scatter(out, source)
+    with (
+        patch.object(parallel_state, "is_hip", return_value=True),
+        patch.object(comm, "ca_comm", ca),
+        parallel_state.envs.SGLANG_DP_USE_REDUCE_SCATTER.override(True),
+        parallel_state.envs.SGLANG_USE_1STAGE_ALLREDUCE.override(False),
+    ):
+        assert comm._maybe_aiter_reduce_scatter(out, source)
+        expected = torch.arange(32, dtype=torch.float32).view(4, 8) * 2 + 1
+        torch.testing.assert_close(out, expected.chunk(2)[rank])
+        assert not comm._maybe_aiter_reduce_scatter(out[:, :4].contiguous(), source)
+        ca.should_custom_ar = lambda x: True
+        assert not comm._maybe_aiter_reduce_scatter(source, source.repeat(2, 1))
+        with parallel_state.envs.SGLANG_USE_1STAGE_ALLREDUCE.override(True):
+            assert not comm._maybe_aiter_reduce_scatter(out, source)
+        del ca.should_custom_rs
+        assert comm._maybe_aiter_reduce_scatter(out, source)
+        ca.should_custom_ar = lambda x: False
+        assert not comm._maybe_aiter_reduce_scatter(out, source)
 
 
 def _run_variable_collectives_gloo(rank, init_method):
@@ -750,6 +751,7 @@ def _run_variable_collectives_gloo(rank, init_method):
             patch.object(parallel_state, "_is_cpu", True),
             parallel_state.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False),
         ):
+            _check_aiter_reduce_scatter_limit(comm, rank)
             for sizes in (None, [2, 2], [1, 3], [0, 2], [2, 0], [0, 0]):
                 counts = sizes if sizes is not None else [2, 2]
                 base = torch.arange(sum(counts) * 3, dtype=torch.float32).reshape(-1, 3)
