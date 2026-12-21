@@ -1746,6 +1746,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         the step every rank runs eagerly when one rank cannot replay."""
         forward_batch, _ = self.capture_prepare(num_tokens)
         forward_batch.input_embeds = None
+        # A served extend batch carries each request's final-chunk flag; the
+        # capture batch has none. Every request ends its prefill here, the
+        # largest served form of the shape.
+        forward_batch.extend_is_final_cpu = [True] * forward_batch.batch_size
         if forward_batch.global_num_tokens_cpu is not None:
             num_ranks = len(forward_batch.global_num_tokens_cpu)
             forward_batch.original_global_num_tokens_cpu = list(
