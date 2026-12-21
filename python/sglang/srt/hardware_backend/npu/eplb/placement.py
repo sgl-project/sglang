@@ -625,12 +625,18 @@ def _balance_recorded_steps(
     return _reindex_placement(physical, logical, order)
 
 
-def _paired_swaps(source, slots, observed):
-    """Try disjoint swaps with at most two incoming experts per rank."""
+def _paired_swaps(source, slots, observed, *, loads=None, movable=None):
+    """Try up to two disjoint swaps per rank.
+
+    Static placements supply projected loads including replicas and restrict
+    swaps to singletons. Each movable slot has its exact per-step counts.
+    """
     ranks, local = source.shape
     profiles = slots.T.reshape(ranks, local, -1)
-    loads = profiles.sum(axis=1, dtype=np.float64)
-    movable = np.ones_like(source, dtype=bool)
+    if loads is None:
+        loads = profiles.sum(axis=1, dtype=np.float64)
+    if movable is None:
+        movable = np.ones_like(source, dtype=bool)
     candidate = source.copy()
     best, best_gain, best_rate = None, 0, 0
 
@@ -662,7 +668,7 @@ def _paired_swaps(source, slots, observed):
         loads[heavy[keep]] -= delta[keep]
         loads[light[keep]] += delta[keep]
         gain = peak_gain(observed.peak, loads.max(axis=0), observed.total, ranks)
-        rows = (~movable).sum(axis=1).max()
+        rows = (candidate != source).sum(axis=1).max()
         rate = gain / (_LAYER_INSTALL_OVERHEAD_ROWS + rows)
         if rate > best_rate:
             best, best_gain, best_rate = candidate.copy(), gain, rate
@@ -944,6 +950,36 @@ def _resident_singleton_matches(current, inverse, counts, local):
         yield experts, slots[chosen]
 
 
+def _repair_static_match(
+    live, primary, target, picks, slots, sources, observed, local, minimum
+):
+    """Recover the solver's savings after keeping more experts on their ranks."""
+    ranks = len(live) // local
+    # The bound accounts for replica traffic. Only singletons in both layouts
+    # have an exact step profile that can be subtracted from it and moved.
+    loads = static_rank_load_bound(
+        slots, picks[live].T // local, sources, ranks, per_rank=True
+    )
+    movable = (np.bincount(live)[target] == 1) & (np.bincount(target)[target] == 1)
+    owner = np.empty(len(live), dtype=np.intp)
+    owner[live] = np.arange(len(live))
+    current = live.reshape(ranks, local)
+    candidate, gain, _ = _paired_swaps(
+        target.reshape(ranks, local),
+        slots[:, owner[target]],
+        observed,
+        loads=loads.T.astype(np.float64),
+        movable=movable.reshape(ranks, local),
+    )
+    if candidate is None or gain < minimum:
+        return None
+    before = _receive_rows(current, primary.reshape(ranks, local))
+    after = _receive_rows(current, candidate)
+    if after.sum() >= before.sum() or after.max() > before.max():
+        return None
+    return candidate.ravel(), gain
+
+
 def _admit_dispatch_layers(
     candidate_rows,
     current,
@@ -1059,6 +1095,7 @@ def _admit_dispatch_layers(
                 logical_counts[:, row],
                 spec.local_experts,
             )
+            broad_match = None
             for experts, slots in matches:
                 target = planned[row].copy()
                 inverse = replicas[row].copy()
@@ -1068,11 +1105,37 @@ def _admit_dispatch_layers(
                 picks[experts] = slots[:, None]
                 gain = score(row, target, inverse, picks)
                 if gain >= previous_gain:
-                    planned[row] = target
-                    replicas[row] = inverse
-                    routes[row] = picks
-                    gains[row] = gain
                     break
+                # The broad match retains the most residents. Two swap rounds
+                # could move two rows per rank, so skip smaller transfers.
+                if broad_match is None and len(experts) > 2 * spec.source_groups:
+                    broad_match = target, inverse, picks
+            else:
+                if broad_match is None:
+                    continue
+                target, inverse, picks = broad_match
+                repaired = _repair_static_match(
+                    current_layout[row],
+                    planned[row],
+                    target,
+                    picks,
+                    physical_counts[:, row],
+                    sources[:, row],
+                    observed.select(row),
+                    spec.local_experts,
+                    previous_gain,
+                )
+                if repaired is None:
+                    continue
+                new_target, gain = repaired
+                changed = np.flatnonzero(new_target != target)
+                target = new_target
+                inverse[target[changed], 0] = changed
+                picks[target[changed]] = changed[:, None]
+            planned[row] = target
+            replicas[row] = inverse
+            routes[row] = picks
+            gains[row] = gain
 
         retries, extra, dense = _try_static_swaps(
             [i for i in candidate_rows if i not in gains],

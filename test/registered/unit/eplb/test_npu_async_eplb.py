@@ -512,6 +512,41 @@ class TestAsyncEplbPlanning(unittest.TestCase):
             plan(102).physical_to_logical.tolist(), [[0, 4, 5, 3, 1, 2, 6, 0]]
         )
 
+    def test_static_match_recovers_balance_with_one_pair(self):
+        from sglang.srt.eplb import expert_location as el
+
+        # Live rank loads are 35 and 54. The solver moves six rows to
+        # reach 50 and 39. Swapping only experts 1 and 7 gives 42 and 47.
+        current = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 0]])
+        target = torch.tensor([[0, 5, 6, 7, 4, 1, 2, 3, 8, 0]])
+        inverse = torch.full((1, 9, 2), -1)
+        inverse[0, target[0, :9], 0] = torch.arange(9)
+        inverse[0, 0, 1] = 9
+        slots = torch.tensor([[[0, 3, 14, 3, 15, 7, 18, 10, 19, 0]]])
+        sources = torch.zeros(2, 1, 10, dtype=torch.long)
+        sources[0, :, :5] = slots[0, :, :5]
+        sources[1, :, 5:] = slots[0, :, 5:]
+        spec = PlanningSpec(10, 5, None, 1, EplbAlgorithm.deepseek, "static")
+        with (
+            patch.object(el, "_prefer_same_node_experts", return_value=False),
+            patch.object(PlanningSpec, "compute", return_value=(target, inverse)),
+        ):
+            plan = plan_migration(
+                RecordedWindow(slots, sources),
+                current,
+                spec,
+                2,
+                (0,),
+                num_logical_experts=9,
+            )
+        self.assertEqual(
+            plan.physical_to_logical.tolist(), [[0, 7, 2, 3, 4, 5, 6, 1, 8, 0]]
+        )
+        self.assertEqual(plan.logical_to_physical[0, 0].tolist(), [0, 9])
+        self.assertEqual(plan.logical_to_physical[0, 1].tolist(), [7, -1])
+        self.assertEqual(plan.static_dispatch[0, 0].tolist(), [0, 9])
+        self.assertEqual(plan.static_dispatch[0, 7].tolist(), [1, 1])
+
     def test_static_swap_rechecks_peak_share_before_install(self):
         from sglang.srt.eplb import expert_location as el
 
