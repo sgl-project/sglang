@@ -66,6 +66,10 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.utils import is_device_stream_capturing
 
 LINGBOT_VIDEO_FP32_MODULES = (
     "time_embedder",
@@ -441,11 +445,14 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
     reverse_param_names_mapping = LingBotVideoMoEConfig().reverse_param_names_mapping
     lora_param_names_mapping = LingBotVideoMoEConfig().lora_param_names_mapping
 
+    def release_workspaces(self) -> None:
+        self._cached_freqs_entries.clear()
+
     def to(self, *args, **kwargs):
         # _parse_to is private but the only exact parser for .to() overloads.
         device, dtype, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
         if device is not None:
-            self._cached_freqs_entries.clear()
+            self.release_workspaces()
         if dtype is None or not is_compute_dtype(dtype):
             return super().to(*args, **kwargs)
 
@@ -631,48 +638,46 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         encoder_attention_mask: Optional[torch.Tensor],
         shard,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Inference tensors do not track _version, so bypass caching to avoid
-        # RuntimeError and stale hits if mutated inside torch.inference_mode().
-        if encoder_attention_mask is not None and encoder_attention_mask.is_inference():
-            return self._compute_joint_freqs_cis(
-                B=B,
-                gt=gt,
-                gh=gh,
-                gw=gw,
-                L=L,
-                joint_seq_len=joint_seq_len,
-                device=device,
-                encoder_attention_mask=encoder_attention_mask,
-                shard=shard,
+        # Bypass caching during breakable CUDA graph warmup/capture (so capture
+        # records mask-dependent position math rather than freezing warmup RoPE)
+        # and for inference tensors (which do not track _version).
+        can_cache = not (
+            is_in_breakable_cuda_graph()
+            or is_device_stream_capturing(device)
+            or (
+                encoder_attention_mask is not None
+                and encoder_attention_mask.is_inference()
             )
-
-        cache_key = (B, gt, gh, gw, L, joint_seq_len, shard, str(device))
-        mask_ver = (
-            encoder_attention_mask._version
-            if encoder_attention_mask is not None
-            else None
         )
-        for idx, (
-            cached_key,
-            cached_mask_ref,
-            cached_mask_ver,
-            cached_freqs,
-        ) in enumerate(self._cached_freqs_entries):
-            if cached_key != cache_key:
-                continue
-            if encoder_attention_mask is None:
-                if cached_mask_ref is None:
+        if can_cache:
+            cache_key = (B, gt, gh, gw, L, joint_seq_len, shard, str(device))
+            mask_ver = (
+                encoder_attention_mask._version
+                if encoder_attention_mask is not None
+                else None
+            )
+            for idx, (
+                cached_key,
+                cached_mask_ref,
+                cached_mask_ver,
+                cached_freqs,
+            ) in enumerate(self._cached_freqs_entries):
+                if cached_key != cache_key:
+                    continue
+                same_mask = (
+                    cached_mask_ref is None
+                    if encoder_attention_mask is None
+                    else (
+                        cached_mask_ref is not None
+                        and cached_mask_ref() is encoder_attention_mask
+                        and cached_mask_ver == mask_ver
+                    )
+                )
+                if same_mask:
                     self._cached_freqs_entries.append(
                         self._cached_freqs_entries.pop(idx)
                     )
                     return cached_freqs
-            elif (
-                cached_mask_ref is not None
-                and cached_mask_ref() is encoder_attention_mask
-                and cached_mask_ver == mask_ver
-            ):
-                self._cached_freqs_entries.append(self._cached_freqs_entries.pop(idx))
-                return cached_freqs
 
         freqs_cis = self._compute_joint_freqs_cis(
             B=B,
@@ -685,19 +690,20 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
             encoder_attention_mask=encoder_attention_mask,
             shard=shard,
         )
-        mask_ref = (
-            weakref.ref(encoder_attention_mask)
-            if encoder_attention_mask is not None
-            else None
-        )
-        # Drop dead weakrefs before inserting and cap at 2 entries (pos/neg CFG).
-        live_entries = [
-            entry
-            for entry in self._cached_freqs_entries
-            if entry[1] is None or entry[1]() is not None
-        ]
-        live_entries.append((cache_key, mask_ref, mask_ver, freqs_cis))
-        self._cached_freqs_entries = live_entries[-2:]
+        if can_cache:
+            mask_ref = (
+                weakref.ref(encoder_attention_mask)
+                if encoder_attention_mask is not None
+                else None
+            )
+            # Drop dead weakrefs before inserting and cap at 2 entries (pos/neg CFG).
+            live_entries = [
+                entry
+                for entry in self._cached_freqs_entries
+                if entry[1] is None or entry[1]() is not None
+            ]
+            live_entries.append((cache_key, mask_ref, mask_ver, freqs_cis))
+            self._cached_freqs_entries = live_entries[-2:]
         return freqs_cis
 
     def _shard_sequence(self) -> bool:

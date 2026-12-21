@@ -341,27 +341,61 @@ class _LinearAttn(torch.nn.Linear):
         return super().forward(x)
 
 
-def test_block_per_sample_modulation_matches_per_token():
+def _reference_per_token_block(block, x, temb6):
+    """Independent per-token reference with explicitly expanded (B, S, 6D) modulation."""
+    mod = (temb6 + block.scale_shift_table).unsqueeze(1).expand(-1, x.shape[1], -1)
+    shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(
+        6, dim=-1
+    )
+    gate_msa, gate_mlp = gate_msa.tanh(), gate_mlp.tanh()
+    attn_in = (block.norm1(x) * (1.0 + scale_msa) + shift_msa).to(x.dtype)
+    attn_out = block.attn(attn_in, None)
+    x = x + (gate_msa * block.norm_post_attn(attn_out)).to(x.dtype)
+    ffn_in = (block.norm2(x) * (1.0 + scale_mlp) + shift_mlp).to(x.dtype)
+    ffn_out = block.ffn(ffn_in)
+    return x + (gate_mlp * block.norm_post_ffn(ffn_out)).to(x.dtype)
+
+
+@pytest.mark.parametrize(
+    "device,dtype,atol,rtol",
+    [
+        ("cpu", torch.float32, 1e-5, 1e-5),
+        pytest.param(
+            "cuda",
+            torch.bfloat16,
+            3e-2,
+            2e-2,
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_block_per_sample_modulation_matches_per_token(device, dtype, atol, rtol):
     batch, seq_len, hidden = 2, 5, 16
     torch.manual_seed(0)
     block = object.__new__(LingBotVideoBlock)
     torch.nn.Module.__init__(block)
-    block.scale_shift_table = torch.nn.Parameter(torch.randn(1, 6 * hidden))
+    block.scale_shift_table = torch.nn.Parameter(
+        torch.randn(1, 6 * hidden, device=device, dtype=torch.float32)
+    )
     for name in ("norm1", "norm_post_attn", "norm2", "norm_post_ffn"):
-        setattr(block, name, LingBotVideoRMSNorm(hidden))
-    block.attn = _LinearAttn(hidden, hidden)
-    block.ffn = torch.nn.Linear(hidden, hidden)
-    x = torch.randn(batch, seq_len, hidden)
-    temb6 = torch.randn(batch, 6 * hidden)
+        setattr(block, name, LingBotVideoRMSNorm(hidden).to(device=device))
+    block.attn = _LinearAttn(hidden, hidden).to(device=device, dtype=dtype)
+    block.ffn = torch.nn.Linear(hidden, hidden).to(device=device, dtype=dtype)
+    x = torch.randn(batch, seq_len, hidden, device=device, dtype=dtype)
+    temb6 = torch.randn(batch, 6 * hidden, device=device, dtype=torch.float32)
 
-    out = block(x, temb6, None)
-    # The enabled gated site expands modulation to per-token (B, S, 6D) views;
-    # on CPU the fused kernels decline, so this is the per-token reference.
+    expected = _reference_per_token_block(block, x, temb6)
+
+    out_ref_path = block(x, temb6, None)
+    assert out_ref_path.shape == x.shape
+    torch.testing.assert_close(out_ref_path, expected, atol=atol, rtol=rtol)
+
     setattr(block, LINGBOT_VIDEO_GATED_RESIDUAL.enabled_attr, True)
-    expected = block(x, temb6, None)
-
-    assert out.shape == x.shape
-    torch.testing.assert_close(out, expected)
+    out_fused_path = block(x, temb6, None)
+    assert out_fused_path.shape == x.shape
+    torch.testing.assert_close(out_fused_path, expected, atol=atol, rtol=rtol)
 
 
 def test_failed_norm_modulate_kernel_is_reported_and_not_retried(monkeypatch, caplog):
@@ -1224,7 +1258,7 @@ def test_image_conditioning_stage_declares_lazy_vae_use():
     assert uses[0].start_at_stage_entry is False
 
 
-def test_joint_freqs_cis_cache_reuses_and_invalidates():
+def test_joint_freqs_cis_cache_reuses_and_invalidates(monkeypatch):
     from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import SpShard
 
     calls = 0
@@ -1241,6 +1275,7 @@ def test_joint_freqs_cis_cache_reuses_and_invalidates():
             LingBotVideoTransformer3DModel._compute_joint_freqs_cis
         )
         _get_joint_freqs_cis = LingBotVideoTransformer3DModel._get_joint_freqs_cis
+        release_workspaces = LingBotVideoTransformer3DModel.release_workspaces
 
         def __init__(self):
             self.rotary_emb = _FakeRotary()
@@ -1296,3 +1331,39 @@ def test_joint_freqs_cis_cache_reuses_and_invalidates():
         inf_second = _call(inf_mask)
     assert calls == 7
     assert inf_second is not inf_first
+
+    # Breakable CUDA graph warmup/capture and active stream capture must bypass
+    # both lookup and insertion so captured graphs never freeze warmup RoPE.
+    holder.release_workspaces()
+    assert holder._cached_freqs_entries == []
+    cached_pos = _call(pos_mask)
+    assert calls == 8
+    assert len(holder._cached_freqs_entries) == 1
+
+    bcg_mask = torch.tensor([[1, 0, 0, 0], [1, 1, 1, 0]], dtype=torch.long)
+    monkeypatch.setattr(
+        dits_lingbot_video_moe, "is_in_breakable_cuda_graph", lambda: True
+    )
+    assert _call(pos_mask) is not cached_pos
+    _call(bcg_mask)
+    assert calls == 10
+    assert len(holder._cached_freqs_entries) == 1
+    monkeypatch.setattr(
+        dits_lingbot_video_moe, "is_in_breakable_cuda_graph", lambda: False
+    )
+
+    monkeypatch.setattr(
+        dits_lingbot_video_moe, "is_device_stream_capturing", lambda _device: True
+    )
+    assert _call(pos_mask) is not cached_pos
+    assert calls == 11
+    assert len(holder._cached_freqs_entries) == 1
+    monkeypatch.setattr(
+        dits_lingbot_video_moe, "is_device_stream_capturing", lambda _device: False
+    )
+
+    # Sleep (/release_memory_occupation) calls release_workspaces() directly.
+    holder.release_workspaces()
+    assert holder._cached_freqs_entries == []
+    assert _call(pos_mask) is not cached_pos
+    assert calls == 12
