@@ -70,6 +70,7 @@ pub fn dynamo_tool_parser_name(parser: &str) -> &str {
         "llama3" => "llama3_json",
         "qwen" => "qwen25",
         "glm" => "glm47",
+        "minimax-m2" => "minimax_m2",
         other => other,
     }
 }
@@ -556,6 +557,38 @@ mod tests {
         assert_eq!(dynamo_tool_parser_name("qwen"), "qwen25");
         assert_eq!(dynamo_tool_parser_name("glm"), "glm47");
         assert_eq!(dynamo_tool_parser_name("deepseekv4"), "deepseekv4");
+    }
+
+    #[test]
+    fn minimax_m2_cli_name_streams_split_tool_calls() {
+        use crate::parser::{annotated_choices, chat_delta};
+
+        let parser = "minimax-m2";
+        let tools = vec![tool("get_weather", false)];
+        tool_constraint(Some(parser), &ToolChoice::Auto, &tools, None).unwrap();
+        assert_eq!(v2_family(parser), Some("minimax_m2"));
+
+        let input = futures::stream::iter([
+            r#"<minimax:tool_call><invoke name="get_weather"><parameter name="city">Pa"#,
+            "ris</parameter></invoke></minimax:tool_call>",
+        ])
+        .map(|text| {
+            annotated_choices(vec![ChatChoiceStream {
+                index: 0,
+                delta: chat_delta(Some(text.into()), None, None),
+                finish_reason: None,
+                logprobs: None,
+                token_ids: None,
+            }])
+        });
+        let mut output = tool_call_stream(parser, None, Some(tools), false, input);
+        let frame = futures::executor::block_on(output.next()).unwrap();
+        let choice = &frame.data.unwrap().choices[0];
+        let calls = choice.delta.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        let function = calls[0].function.as_ref().unwrap();
+        assert_eq!(function.name.as_deref(), Some("get_weather"));
+        assert_eq!(function.arguments.as_deref(), Some(r#"{"city":"Paris"}"#));
     }
 
     #[test]
