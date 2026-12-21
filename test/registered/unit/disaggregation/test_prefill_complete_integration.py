@@ -24,6 +24,7 @@ from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.fake.conn import FakeKVSender
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVManager,
     MooncakeKVReceiver,
     MooncakeKVSender,
 )
@@ -33,9 +34,7 @@ from sglang.srt.disaggregation.prefill import (
     SchedulerDisaggregationPrefillMixin,
 )
 from sglang.srt.disaggregation.utils import (
-    KVClassType,
     TransferBackend,
-    get_kv_class,
     poll_and_all_reduce_prefill_pp_sections,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
@@ -117,9 +116,8 @@ class TestAllocationIntegration(CustomTestCase):
         self.decode = self.manager("decode", 2)
         self.endpoints = {("prefill", 1): self.prefill, ("decode", 2): self.decode}
 
-    def manager(self, ip, port, backend=TransferBackend.MOONCAKE):
-        cls = get_kv_class(backend, KVClassType.MANAGER)
-        mgr = cls.__new__(cls)
+    def manager(self, ip, port):
+        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         mgr.local_ip, mgr.rank_port = ip, port
@@ -683,7 +681,7 @@ class TestAllocationIntegration(CustomTestCase):
         ]
         return puts
 
-    def scheduler_with_parked_req(self, sender, tokens=2, rows=None, event=None):
+    def scheduler_with_parked_req(self, sender, page_size=1):
         """A parked request and the scheduler that builds its last send."""
         req = FakeReq(
             rid="parked",
@@ -694,13 +692,11 @@ class TestAllocationIntegration(CustomTestCase):
             bootstrap_host=FAKE_BOOTSTRAP_HOST,
             finish_outside_step=Mock(),
             return_logprob=False,
-            origin_input_ids=list(range(tokens)),
-            start_send_idx=0,
+            origin_input_ids=[1, 2],
             metadata_buffer_index=0,
             time_stats=Mock(),
         )
         scheduler = self.inflight_scheduler([req])
-        page_size = getattr(sender.kv_mgr.kv_args, "page_size", 1)
         bootstrap_queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
         bootstrap_queue.scheduler = SimpleNamespace(
             token_to_kv_pool_allocator=SimpleNamespace(page_size=page_size)
@@ -708,10 +704,7 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.disagg_prefill_bootstrap_queue = bootstrap_queue
         scheduler.send_kv = Mock(
             side_effect=lambda r: r.disagg_kv_sender.send(
-                np.arange((tokens + page_size - 1) // page_size, dtype=np.int32),
-                rows,
-                num_kv_tokens=tokens,
-                indices_event=event,
+                np.arange(len(r.origin_input_ids), dtype=np.int32)
             )
         )
         return scheduler, req
@@ -742,132 +735,126 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
-    def early_parked(
-        self, tokens=9, states=(), event=None, backend=TransferBackend.MOONCAKE
-    ):
-        enter_scope(
-            self,
-            get_context().override_server_args(
-                disaggregation_decode_allocation_policy="early"
-            ),
+    def early_parked(self):
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early",
+            optimistic_prefill_attempts=1,
         )
-        mgr = self.prefill = self.early_prefill_manager(backend=backend)
+        enter_scope(self, override)
+        mgr = self.prefill = self.early_prefill_manager()
         mgr.kv_args.page_size = 4
-        mgr.kv_args.state_types = [kind for kind, _ in states]
-        mgr.kv_args.state_sub_pools = [None] * len(states)
+        mgr.kv_args.state_types = [
+            StateType.DSA,
+            StateType.BLOCK_SCALE,
+            StateType.MINIMAX_INDEX_K,
+            StateType.SWA,
+            StateType.BLOCK_SCALE_SWA,
+            StateType.MINIMAX_DENSE_KV,
+            StateType.REQUEST_ROW,
+        ]
+        mgr.kv_args.state_item_lens = [[1]] * len(mgr.kv_args.state_types)
         puts = self.transfer_queue_puts(mgr)
-        sender = get_kv_class(backend, KVClassType.SENDER)(mgr, "prefill:8998", 1)
-        scheduler, req = self.scheduler_with_parked_req(
-            sender, tokens, [indices for _, indices in states], event
+        mgr.enable_all_cp_ranks_for_transfer = True
+        mgr.attn_cp_size, mgr.attn_cp_rank = 4, 1
+        sender = self.sender()
+        scheduler, req = self.scheduler_with_parked_req(sender, page_size=4)
+        scheduler.req_to_token_pool = SimpleNamespace(available_size=lambda: 1)
+        scheduler.prefill_admission_no_token = False
+        req.origin_input_ids = list(range(25))
+        scheduler.send_kv.side_effect = lambda r: r.disagg_kv_sender.send(
+            np.arange(7),
+            [np.arange(7) for _ in range(3)]
+            + [np.arange(1, 7), np.arange(1, 7), np.arange(7), np.array([9])],
+            num_kv_tokens=25,
         )
-        scheduler.transfer_backend = backend
-        scheduler.enable_staging = False
-        scheduler.kv_checksum_computer = None
-        self.assertTrue(scheduler._can_send_kv_on_transfer_info(req))
+        scheduler.send_kv_on_transfer_info(req)
+        self.assertFalse(puts)
         return scheduler, req, puts
 
-    def receive_suffix(self, prefix):
-        # The bootstrap thread only needs the prefix and a non-dummy aux row.
+    def receive_suffix(self, prefix=8, room=1):
         msg = TRANSFER_INFO + [str(prefix).encode()]
+        msg[0] = str(room).encode()
         msg[5] = b"9"
         self.receive_on_bootstrap_thread(self.prefill, msg)
 
-    def test_early_suffix_before_cp_split_and_no_scheduler_resend(self):
-        states = [
-            (StateType.DSA, np.arange(7)),
-            (StateType.MAMBA, [[42]]),
-        ]
-        scheduler, req, puts = self.early_parked(25, states)
-        self.prefill.enable_all_cp_ranks_for_transfer = True
-        self.prefill.attn_cp_size, self.prefill.attn_cp_rank = 4, 1
-        scheduler.send_kv_on_transfer_info(req)
-        self.assertFalse(puts)
-        self.assertEqual(self.prefill.send_counts(1), (1, 0))
-        self.receive_suffix(8)
+    def test_early_suffix_before_cp_split(self):
+        scheduler, req, puts = self.early_parked()
+        self.receive_suffix()
         [(chunk, thread)] = puts
         self.assertIsNot(thread, threading.current_thread())
-        # Five suffix pages split 2/1/1/1. Rank 1 owns suffix page 2.
         np.testing.assert_array_equal(chunk.prefill_kv_indices, [4])
+        for indices in chunk.state_indices[:5]:
+            np.testing.assert_array_equal(indices, np.arange(2, 7))
+        np.testing.assert_array_equal(chunk.state_indices[5], np.arange(7))
+        np.testing.assert_array_equal(chunk.state_indices[6], [9])
         self.assertEqual(chunk.index_slice, slice(2, 3))
         self.assertEqual(chunk.num_kv_tokens, 17)
-        np.testing.assert_array_equal(chunk.state_indices[0], np.arange(2, 7))
-        self.assertEqual(chunk.state_indices[1], [[42]])
         self.prefill._on_transfer_info_ready(1)
-        self.prefill.req_to_decode_prefix_len.pop(1)  # Worker finished before poll.
         scheduler.process_disagg_prefill_transfer_queue()
-        self.assertEqual(req.disagg_decode_prefix_len, 8)
-        self.assertEqual(self.prefill.send_counts(1), (1, 0))
         scheduler.send_kv.assert_called_once_with(req)
+        sender = req.disagg_kv_sender
+        self.prefill.update_status(1, KVPoll.Success)
+        self.assertEqual(sender.poll(), KVPoll.Success)
+        self.assertEqual(sender._transfer_num_kv_indices, 1)
         self.assertEqual(len(puts), 1)
 
-    def test_static_window_waits_for_prefix(self):
-        scheduler, req, _ = self.early_parked(states=[(StateType.SWA_RING, [1])])
-        args = self.prefill.kv_args
-        args.state_types = [StateType.SWA]
-        self.assertFalse(scheduler._can_send_kv_on_transfer_info(req))
-        args.state_sub_pools = ["window"]
-        self.assertTrue(scheduler._can_send_kv_on_transfer_info(req))
-
-    def test_early_info_before_snapshot_still_sends_empty_last(self):
-        event = object()
-        scheduler, req, puts = self.early_parked(8, event=event)
-        self.receive_suffix(8)
-        scheduler.send_kv_on_transfer_info(req)
-        [(chunk, _)] = puts
-        self.assertIs(chunk.indices_event, event)
-        self.assertTrue(chunk.is_last_chunk)
-        self.assertEqual(chunk.prefill_aux_index, req.metadata_buffer_index)
-        self.assertEqual(chunk.num_kv_tokens, 0)
-        self.assertEqual(len(chunk.prefill_kv_indices), 0)
-
-    def test_nixl_deferred_prefix(self):
-        scheduler, req, puts = self.early_parked(7, backend=TransferBackend.NIXL)
-        scheduler.send_kv_on_transfer_info(req)
-        self.assertFalse(puts)
-        self.prefill.is_mla_backend = False
-        self.prefill._on_transfer(
-            SimpleNamespace(
-                room=1,
-                agent_name="agent",
-                dst_port=7,
-                required_dst_info_num=1,
-                decode_prefix_len=4,
-            )
+    def test_early_requeue_skips_busy_sender(self):
+        scheduler, req, puts = self.early_parked()
+        other = Req("other", "", req.origin_input_ids, SamplingParams())
+        other.disagg_kv_sender = self.sender(room=2)
+        other.pending_bootstrap = True
+        other.metadata_buffer_index = 1
+        other.prefill_attempt_count = 1
+        other.skip_radix_cache_insert = True
+        move([other], scheduler.disagg_prefill_transfer_queue)
+        scheduler.send_kv_on_transfer_info(other)
+        scheduler.disagg_prefill_bootstrap_queue.queue = IndexedReqList(
+            ListKind.PD_BOOTSTRAP
         )
-        [(chunk, _)] = puts
-        np.testing.assert_array_equal(chunk.prefill_kv_indices, [1])
-        self.assertEqual(chunk.num_kv_tokens, 3)
-        self.assertEqual(self.prefill.send_counts(1), (1, 0))
+        scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+        scheduler.has_bootstrapped_waiting_req = Mock(return_value=True)
 
-    def test_transfer_info_during_withdrawal(self):
-        def vote(flags, cp, tp):
+        def reduce(flags, cp_group, tp_group):
             self.assertEqual(flags, [1])
-            self.receive_suffix(4)
-            self.assertFalse(puts)
-            return [agreed]
+            if not puts:
+                self.receive_suffix()
+                self.assertFalse(puts)
+                return [0]
+            return [1]
 
-        reduce = "sglang.srt.disaggregation.common.conn.all_reduce_attn_tp_cp"
-        for agreed in (0, 1):
-            with self.subTest(agreed=agreed), patch(reduce, vote):
-                scheduler, req, puts = self.early_parked()
-                scheduler.send_kv_on_transfer_info(req)
-                self.assertEqual(self.prefill.withdraw_held_send(1, None, None), agreed)
-                self.assertEqual(len(puts), 1 - agreed)
-                if not agreed:
-                    np.testing.assert_array_equal(puts[0][0].prefill_kv_indices, [1, 2])
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.conn.all_reduce_attn_tp_cp",
+                side_effect=reduce,
+            ) as reductions,
+            patch("sglang.srt.disaggregation.prefill.release_kv_cache") as release,
+        ):
+            scheduler.process_disagg_prefill_transfer_queue()
+            reductions.assert_not_called()
+            scheduler.prefill_admission_no_token = True
+            scheduler.process_disagg_prefill_transfer_queue()
+            self.assertEqual(reductions.call_count, 2)
+            release.assert_called_once_with(
+                other, scheduler.tree_cache, checkpoint=False
+            )
+        self.assertFalse(scheduler.prefill_admission_no_token)
+        self.assertEqual([chunk.room for chunk, _ in puts], [1])
+        self.assertEqual(list(scheduler.disagg_prefill_bootstrap_queue.queue), [other])
+        self.assertFalse(other.kv_sent_on_transfer_info)
+        self.receive_suffix(room=2)
+        self.assertEqual(len(puts), 1)
 
     def test_failed_parked_suffix_never_queues(self):
         for failure in ("abort", "timeout", "unaligned"):
             with self.subTest(failure=failure):
-                scheduler, req, puts = self.early_parked()
-                scheduler.send_kv_on_transfer_info(req)
+                _, req, puts = self.early_parked()
                 sender = req.disagg_kv_sender
                 if failure == "abort":
                     sender.abort()
                 elif failure == "timeout":
                     sender.init_time = time.time() - 10
                     self.assertEqual(sender.poll(), KVPoll.Failed)
-                self.receive_suffix(3 if failure == "unaligned" else 4)
+                self.receive_suffix(3 if failure == "unaligned" else 8)
                 self.assertFalse(puts)
                 self.assertEqual(sender.poll(), KVPoll.Failed)
                 with self.assertRaises(KVTransferError):
@@ -1723,8 +1710,8 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertFalse(entry.waiting_for_input)
         self.assertEqual(req.disagg_prefill_dp_rank, 0)
 
-    def early_prefill_manager(self, port=1, backend=TransferBackend.MOONCAKE):
-        mgr = self.manager("prefill", port, backend)
+    def early_prefill_manager(self, port=1):
+        mgr = self.manager("prefill", port)
         mgr.defer_decode_allocation = False
         mgr.deferred_bootstrap = None
         mgr._staging_outstanding = defaultdict(int)

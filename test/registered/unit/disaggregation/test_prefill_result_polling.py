@@ -1588,6 +1588,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             pp_poll_send_window=None,
             admit_room_waiters=lambda: None,
             move_bootstrapped=lambda dst, polls=None: [],
+            can_send_kv_on_transfer_info=False,
             finalize_bootstrap=self.finalize_bootstrap,
             kv_manager=self.kv_manager,
         )

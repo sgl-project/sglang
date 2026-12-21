@@ -95,7 +95,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.request_retirer = release_only_retirer(self.tree_cache)
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         self.send_kv = Mock()
-        self.disagg_prefill_bootstrap_queue = SimpleNamespace(init_sender=Mock())
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            init_sender=Mock(), can_send_kv_on_transfer_info=True
+        )
         self.output_streamer = Mock()
         self.metrics_reporter = SimpleNamespace(report_prefill_stats=Mock())
         self.maybe_send_health_check_signal = Mock()

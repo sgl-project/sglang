@@ -9,7 +9,6 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
-    Callable,
     Dict,
     List,
     Literal,
@@ -247,6 +246,35 @@ class DeferredAbortAckState(msgspec.Struct):
     prefill_ranks: Set[int]
 
 
+_KV_SUFFIX_PAGE_STATES = {
+    StateType.DSA,
+    StateType.BLOCK_SCALE,
+    StateType.MINIMAX_INDEX_K,
+    StateType.SWA,
+    StateType.BLOCK_SCALE_SWA,
+}
+
+
+def _filter_send_indices(
+    mgr: CommonKVManager, pages, positions: slice, *, total_pages: Optional[int] = None
+):
+    if mgr.kv_shard_size > 1:
+        return filter_kv_indices_for_shard_rank(
+            kv_indices=pages,
+            index_slice=positions,
+            shard_rank=mgr.kv_shard_rank,
+            shard_size=mgr.kv_shard_size,
+        )
+    if (
+        mgr.enable_all_cp_ranks_for_transfer
+        and not get_parallel().enable_dsa_cache_layer_split
+    ):
+        return filter_kv_indices_for_cp_rank(
+            mgr, pages, positions, total_pages=total_pages
+        )
+    return pages, positions
+
+
 class SendRecord:
     """A room's sends queued for the transfer worker and finished by it, so a
     page move can tell when the engine is done with one send's rows; and the
@@ -257,8 +285,7 @@ class SendRecord:
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
-        # A prepared chunk list, or one send waiting for its decode prefix.
-        self.held: Optional[Union[list, Callable[[int], None]]] = None
+        self.held: Optional[list] = None
 
 
 class CommonKVManager(BaseKVManager):
@@ -774,11 +801,6 @@ class CommonKVManager(BaseKVManager):
         room = kv_chunk.room
         record = (self._send_records or {}).get(room)
         holding = record is not None and record.held is not None
-        if holding and callable(record.held):
-            # Resuming a counted send under _status_lock. Do not hold it again.
-            kv_chunk.send_record = record
-            self._queue_transfer_chunk(kv_chunk)
-            return True
         if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
             return False
         with self._status_lock:
@@ -793,21 +815,6 @@ class CommonKVManager(BaseKVManager):
         self._queue_held_sends(room)
         return True
 
-    def withdraw_held_send(self, room: int, cp_group, tp_group) -> bool:
-        """Block local enqueue during the vote. A peer may already be sending."""
-        with self._status_lock:
-            record = self.send_record(room)
-            held, record.held = record.held, None
-        can_yield = bool(held) or self.is_dummy_cp_rank
-        [agreed] = all_reduce_attn_tp_cp([int(can_yield)], cp_group, tp_group)
-        if agreed:
-            self._forget_sends(room)
-        elif held:
-            with self._status_lock:
-                record.held = held
-            self._queue_held_sends(room)
-        return bool(agreed)
-
     def _queue_held_sends(self, room: int) -> None:
         """Queue the room's held sends once it leaves Bootstrapping; a failed or
         cleared room drops them."""
@@ -818,24 +825,40 @@ class CommonKVManager(BaseKVManager):
             status = self.request_status.get(room, KVPoll.Failed)
             if status == KVPoll.Bootstrapping:
                 return
+            held, record.held = record.held, None
             # A dummy rank concludes without transfer info.
             if status == KVPoll.Failed or room not in self.transfer_infos:
-                record.held = None
                 return
-            if not callable(record.held):
-                held, record.held = record.held, None
+            if self.defer_decode_allocation or self._prepare_suffix(
+                held[0], self.req_to_decode_prefix_len[room]
+            ):
                 for kv_chunk in held:
                     self._queue_transfer_chunk(kv_chunk)
                 return
-            try:
-                record.held(self.req_to_decode_prefix_len[room])
-                return
-            except Exception as exc:
-                reason = f"Failed to queue parked KV: {exc}"
-            finally:
-                record.held = None
-        # Failure notification takes the status lock and may contact peers.
-        self.conclude_failure(bootstrap_room=room, failure_reason=reason)
+        self.conclude_failure(
+            bootstrap_room=room, failure_reason="Invalid decode prefix"
+        )
+
+    def _prepare_suffix(self, chunk: TransferKVChunk, prefix: int) -> bool:
+        args = self.kv_args
+        if not 0 <= prefix <= chunk.num_kv_tokens or prefix % args.page_size:
+            return False
+        peers = self.transfer_infos[chunk.room].values()
+        if any(p.decode_prefix_len not in (None, prefix) for p in peers):
+            return False
+        skip = prefix // args.page_size
+        pages = chunk.prefill_kv_indices[skip:]
+        if skip and chunk.state_indices:
+            for i, kind in enumerate(args.state_types):
+                if kind in _KV_SUFFIX_PAGE_STATES:
+                    indices = chunk.state_indices[i]
+                    start = max(0, len(indices) - len(pages))
+                    chunk.state_indices[i] = indices[start:]
+        chunk.prefill_kv_indices, chunk.index_slice = _filter_send_indices(
+            self, pages, slice(0, len(pages))
+        )
+        chunk.num_kv_tokens -= prefix
+        return True
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
         # A room already concluded and cleaned up (or shared by a racing n>1
@@ -2823,8 +2846,7 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
-    defer_prefix = False
-    sent_prefix_len = 0
+    held_sends: Optional[List[TransferKVChunk]] = None
 
     def __init__(
         self,
@@ -2995,35 +3017,23 @@ class CommonKVSender(BaseKVSender):
             If should_skip is True, the caller should return immediately.
         """
         index_slice = slice(self.curr_idx, self.curr_idx + len(kv_indices))
-        self.curr_idx += len(kv_indices)
-        is_last_chunk = self.curr_idx == self.num_kv_indices
+        is_last_chunk = index_slice.stop == self.num_kv_indices
+        if self.held_sends is not None:
+            assert self.curr_idx == 0 and is_last_chunk
+        else:
+            self.curr_idx = index_slice.stop
+            kv_indices, index_slice = _filter_send_indices(
+                self.kv_mgr, kv_indices, index_slice, total_pages=self.num_kv_indices
+            )
 
         if self.kv_mgr.kv_shard_size > 1:
-            kv_indices, index_slice = filter_kv_indices_for_shard_rank(
-                kv_indices=kv_indices,
-                index_slice=index_slice,
-                shard_rank=self.kv_mgr.kv_shard_rank,
-                shard_size=self.kv_mgr.kv_shard_size,
-            )
             # Like the scheduler, skip a chunk that is not the last and has nothing to send.
             if len(kv_indices) == 0 and not is_last_chunk:
                 return kv_indices, index_slice, is_last_chunk, True
-        elif (
-            self.kv_mgr.enable_all_cp_ranks_for_transfer
-            and not get_parallel().enable_dsa_cache_layer_split
-        ):
-            kv_indices, index_slice = filter_kv_indices_for_cp_rank(
-                self.kv_mgr,
-                kv_indices,
-                index_slice,
-                total_pages=self.num_kv_indices,
-            )
         elif self.kv_mgr.is_dummy_cp_rank:
-            if not is_last_chunk:
-                return kv_indices, index_slice, is_last_chunk, True
-            else:
+            if is_last_chunk and self.held_sends is None:
                 self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Success)
-                return kv_indices, index_slice, is_last_chunk, True
+            return kv_indices, index_slice, is_last_chunk, True
 
         return kv_indices, index_slice, is_last_chunk, False
 
@@ -3036,42 +3046,6 @@ class CommonKVSender(BaseKVSender):
         send_aux: bool = True,
     ):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
-            return
-
-        if self.defer_prefix:
-            self.defer_prefix = False
-            mgr, room = self.kv_mgr, self.bootstrap_room
-            if mgr.is_dummy_cp_rank:
-                return
-
-            def send_suffix(prefix: int) -> None:
-                args = mgr.kv_args
-                if not 0 <= prefix <= num_kv_tokens or prefix % args.page_size:
-                    raise ValueError(f"Invalid decode prefix length {prefix}")
-                peers = mgr.transfer_infos[room].values()
-                if any(p.decode_prefix_len not in (None, prefix) for p in peers):
-                    raise ValueError("Decode ranks disagree on the cached prefix")
-                # Slice logical pages before the usual CP/shard split.
-                skip = prefix // args.page_size
-                pages = kv_indices[skip:]
-                for i, kind in enumerate(args.state_types):
-                    if kind in (StateType.DSA, StateType.BLOCK_SCALE):
-                        state_indices[i] = state_indices[i][skip:]
-                self.sent_prefix_len = prefix
-                self.init(len(pages), self.aux_index)
-                self.send(
-                    pages,
-                    state_indices,
-                    num_kv_tokens - prefix,
-                    indices_event,
-                    send_aux,
-                )
-
-            with mgr._status_lock:
-                record = mgr.send_record(room)
-                record.held = send_suffix
-                record.queued += 1
-            mgr._queue_held_sends(room)
             return
 
         kv_indices, index_slice, is_last_chunk, should_skip = (
@@ -3106,7 +3080,8 @@ class CommonKVSender(BaseKVSender):
             indices_event=indices_event,
             trace_ctx=self.trace_ctx.copy_for_thread(),
         )
-        self._record_transfer_indices(kv_indices, state_indices)
+        if self.held_sends is None:
+            self._record_transfer_indices(kv_indices, state_indices)
 
     def poll(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status)
@@ -3150,6 +3125,11 @@ class CommonKVSender(BaseKVSender):
                 status = timeout_status
         if status in (KVPoll.Success, KVPoll.Failed):
             self.conclude_state = status
+            if status == KVPoll.Success and self.held_sends:
+                [chunk] = self.held_sends
+                self._record_transfer_indices(
+                    chunk.prefill_kv_indices, chunk.state_indices
+                )
             if (
                 status == KVPoll.Success
                 and self.kv_mgr.reports_transfer_latency
@@ -3256,9 +3236,33 @@ class CommonKVSender(BaseKVSender):
             is_from_another_rank=failure_reason is None,
         )
 
+    def try_withdraw(self, cp_group, tp_group) -> bool:
+        mgr = self.kv_mgr
+        room = self.bootstrap_room
+        held = None
+        with mgr._status_lock:
+            if mgr.check_status(room) == KVPoll.Bootstrapping:
+                record = mgr.send_record(room)
+                held = record.held
+                record.held = None
+
+        can_withdraw = mgr.is_dummy_cp_rank or bool(held)
+        [agreed] = all_reduce_attn_tp_cp([int(can_withdraw)], cp_group, tp_group)
+        if agreed:
+            self._retire_sends()
+            return True
+
+        if held:
+            with mgr._status_lock:
+                record.held = held
+            mgr._queue_held_sends(room)
+        return False
+
     def _retire_sends(self) -> None:
         """Drop the room's send record once it concluded or failed; a later
         worker report finds no record and is dropped."""
+        self.held_sends = None
+        self._transfer_start_time = None
         self.kv_mgr._forget_sends(self.bootstrap_room)
 
     def failed_by_requested_abort(self) -> bool:
