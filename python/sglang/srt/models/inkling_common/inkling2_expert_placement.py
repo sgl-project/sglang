@@ -32,6 +32,7 @@ import logging
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -67,8 +68,39 @@ def _load_placement(
         raise ValueError(
             f"Expert placement needs {num_experts} experts divisible by EP size {ep_size}"
         )
-    with open(path, "rb") as f:
-        content = f.read()
+    # A rank that cannot read or parse the file still joins the digest check below (digest -1,
+    # never a real one), so every rank raises instead of the others hanging in the collective.
+    error = None
+    digest = -1
+    placement: dict[int, torch.Tensor] = {}
+    try:
+        with open(path, "rb") as f:
+            content = f.read()
+        placement = _parse_placement(path, content, num_experts)
+        digest = int.from_bytes(hashlib.sha256(content).digest()[:8], "big") >> 1
+    except Exception as exc:
+        error = exc
+    # Every rank reads the file itself; two nodes holding different contents at one path would
+    # route tokens to slots that hold other experts, with no error, so the ranks must agree.
+    agreed = _ranks_agree(digest, _ep_cpu_group())
+    if error is not None:
+        raise error
+    if not agreed:
+        raise RuntimeError(
+            f"Inkling2 expert placement {path}: ranks read different contents "
+            "(or a rank failed to read it); every rank must see the same file"
+        )
+    logger.info(
+        f"Inkling2 expert placement: {len(placement)} layers "
+        f"({min(placement, default=None)}..{max(placement, default=None)}) from {path}, "
+        f"sha256 {digest:016x} (first 63 bits)"
+    )
+    return placement
+
+
+def _parse_placement(
+    path: str, content: bytes, num_experts: int
+) -> dict[int, torch.Tensor]:
     raw = json.loads(content)
     slots = raw.get("slots")
     if not isinstance(slots, dict):
@@ -81,13 +113,25 @@ def _load_placement(
                 f"{path}: layer {key} is not a permutation of {num_experts} experts"
             )
         placement[int(key)] = torch.tensor(order, dtype=torch.long)
-    # Every rank reads the file itself; matching hashes across ranks' logs confirm one placement.
-    logger.info(
-        f"Inkling2 expert placement: {len(placement)} layers "
-        f"({min(placement, default=None)}..{max(placement, default=None)}) from {path}, "
-        f"sha256 {hashlib.sha256(content).hexdigest()[:16]}"
-    )
     return placement
+
+
+def _ep_cpu_group():
+    """The expert-parallel group's CPU process group, or None without distributed init."""
+    if not torch.distributed.is_initialized():
+        return None
+    group = get_parallel().moe_ep_group
+    return group.cpu_group if group.world_size > 1 else None
+
+
+def _ranks_agree(digest: int, group) -> bool:
+    """Whether every rank of the group holds this rank's placement digest."""
+    if group is None:
+        return True
+    # MAX over (d, -d) yields the largest and the smallest digest; both equal this rank's only if all agree.
+    check = torch.tensor([digest, -digest], dtype=torch.int64)
+    torch.distributed.all_reduce(check, op=torch.distributed.ReduceOp.MAX, group=group)
+    return int(check[0]) == digest and -int(check[1]) == digest
 
 
 def balance_slots(counts: list[int], ep_size: int) -> list[int]:
