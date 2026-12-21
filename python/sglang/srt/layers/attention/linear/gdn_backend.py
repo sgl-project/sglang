@@ -307,7 +307,11 @@ elif is_xpu():
     causal_conv1d_update = causal_conv1d_update_xpu_dispatch
 
 
-def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
+def _validate_gdn_linear_attn_backends(
+    backends: LinearAttnBackends,
+    *,
+    ssm_state_dtype: Optional[torch.dtype] = None,
+) -> None:
     if (
         get_exec().deterministic.enable_deterministic_inference
         and backends.prefill.is_flashinfer()
@@ -325,6 +329,23 @@ def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
             "FlyDSL GDN prefill is not supported with "
             "--enable-deterministic-inference. Use "
             "--linear-attn-prefill-backend triton."
+        )
+    # CuTe DSL GDN prefill emits per-chunk entering states `h` in activation
+    # dtype (bf16), so caching `h` into a float32 Mamba pool drops the low
+    # mantissa bits kept by uninterrupted recurrence and breaks prefix-hit
+    # determinism under --enable-deterministic-inference
+    if (
+        get_exec().deterministic.enable_deterministic_inference
+        and backends.prefill.is_cutedsl()
+        and get_exec().mamba.enable_mamba_extra_buffer
+        and ssm_state_dtype == torch.float32
+    ):
+        raise ValueError(
+            "CuTe DSL GDN prefill with --enable-deterministic-inference and "
+            "Mamba radix-cache tracking does not support float32 SSM state "
+            "because CuTe DSL emits bf16 chunk-boundary states. Use "
+            "--linear-attn-prefill-backend triton, --mamba-ssm-dtype bfloat16, "
+            "--mamba-radix-cache-strategy no_buffer, or --disable-radix-cache."
         )
 
 
@@ -734,9 +755,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
     def __init__(self, model_runner: ModelRunner):
         backends = bound_linear_attn_backends()
-        _validate_gdn_linear_attn_backends(backends)
         _validate_gdn_target_verify_layout(model_runner)
         super().__init__(model_runner)
+        _validate_gdn_linear_attn_backends(
+            backends, ssm_state_dtype=self.state_pool.mamba_cache.temporal.dtype
+        )
         self.enable_mis = get_exec().features.enable_mis
         self.mis_metadata: Optional[GDNMISMetadata] = None
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
@@ -1367,7 +1390,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
             )
-            self._track_mamba_state_decode(
+            self.track_mamba_state_decode(
                 forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
             )
             return (core_attn_out, z) if return_z else core_attn_out
@@ -1396,7 +1419,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=query_start_loc,
         )
 
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
 
@@ -1543,6 +1566,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
             track_state=h_track,
+            needs_track_state=meta.track and h_track is None,
             track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
         )
         if h_track is not None:
