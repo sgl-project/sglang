@@ -202,7 +202,7 @@ def _is_muse_spark_target() -> bool:
         config = process_model_config()
     except Exception:
         return False
-    architectures = getattr(getattr(config, "hf_config", None), "architectures", None)
+    architectures = config.hf_config.architectures
     return bool(
         architectures and layernorm_sp.is_muse_spark_architecture(architectures[0])
     )
@@ -1444,9 +1444,13 @@ class DFlashDraftModel(nn.Module):
         self._fc_replicated_for_sp = bool(
             not self.quantizable
             and self.fc_tp_columns is not None
+            and self.num_context_features * self.target_hidden_size != hidden_size
             and layernorm_sp.layernorm_sp_enabled()
             and _is_muse_spark_target()
         )
+        # Set by the DFlash worker once the target projects its sequence-parallel
+        # captures before gather (project_context_shard / project_target_hidden_local).
+        self.context_projected_by_target = False
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
@@ -1586,6 +1590,13 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
+        if (
+            self.context_projected_by_target
+            and target_hidden.ndim == 2
+            and target_hidden.shape[-1] == self.fc.out_features
+        ):
+            # Already projected by the target before SP gather.
+            return self.hidden_norm(target_hidden)
         expected = self.target_hidden_width
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
@@ -1621,9 +1632,19 @@ class DFlashDraftModel(nn.Module):
         """Whether each TP rank holds full unquantized fc weights for SP row-local projection."""
         return not self.token_shards_context_fc and self._fc_replicated_for_sp
 
-    def project_target_hidden_local(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        """Project a sequence-sharded target-hidden slice [M/TP, K*H] -> [M/TP, H] without collectives."""
-        return self.hidden_norm(self.fc(target_hidden))
+    def project_target_hidden_local(
+        self, target_hidden: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """``fc`` over one rank's SP token rows [M/TP, K*H] -> [M/TP, H], or None to decline."""
+        weight = self.fc.weight
+        if not (
+            self._fc_replicated_for_sp
+            and target_hidden.ndim == 2
+            and target_hidden.dtype == weight.dtype
+            and target_hidden.shape[1] == weight.shape[1]
+        ):
+            return None
+        return F.linear(target_hidden, weight)
 
     def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:
         hidden_size = int(self.config.hidden_size)
@@ -2299,9 +2320,6 @@ class DFlash2DraftModel(DFlashDraftModel):
             and self.fc_tp_columns is None
             and self.fc.in_features != self.fc.out_features
         )
-        # Set by the DFlash worker once the target projects its sequence-parallel captures with
-        # project_context_shard.
-        self.context_projected_by_target = False
 
     def project_context_shard(self, shard: torch.Tensor) -> Optional[torch.Tensor]:
         """``fc`` over one rank's sequence-parallel token rows of the target's packed captures, or None when this
@@ -2315,16 +2333,6 @@ class DFlash2DraftModel(DFlashDraftModel):
         ):
             return None
         return F.linear(shard, weight)
-
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        if (
-            self.context_projected_by_target
-            and target_hidden.dim() == 2
-            and target_hidden.shape[-1] == self.fc.out_features
-        ):
-            # Already projected by the target (project_context_shard).
-            return self.hidden_norm(target_hidden)
-        return super().project_target_hidden(target_hidden)
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()

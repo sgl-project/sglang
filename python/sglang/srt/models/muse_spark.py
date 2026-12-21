@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
-from typing import Iterable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -1811,12 +1811,16 @@ class MuseSparkTextForCausalLM(nn.Module):
             config, logit_scale=config.output_multiplier
         )
         self.capture_aux_hidden_states = False
-        self._dflash_aux_projector = None
+        self._dflash_context_projector: Optional[
+            Callable[[torch.Tensor], Optional[torch.Tensor]]
+        ] = None
         bind_hopper_post_load_hook(self)
 
-    def set_dflash_aux_projector(self, projector) -> None:
-        """Bind a row-local DFLASH target-hidden projector to run before SP gather."""
-        self._dflash_aux_projector = projector
+    def set_dflash_context_projector(
+        self, projector: Callable[[torch.Tensor], Optional[torch.Tensor]]
+    ) -> None:
+        """Bind a row-local DFLASH context projector to run before SP gather."""
+        self._dflash_context_projector = projector
 
     def forward(
         self,
@@ -1845,8 +1849,10 @@ class MuseSparkTextForCausalLM(nn.Module):
             # When the draft holds replicated fc weights, project [M/TP, K*H] ->
             # [M/TP, H] row-locally before sp_exit_gather.
             aux_hidden_states = pack_aux_hidden_states(aux_hidden_states)
-            if self._dflash_aux_projector is not None:
-                aux_hidden_states = self._dflash_aux_projector(aux_hidden_states)
+            if self._dflash_context_projector is not None:
+                projected = self._dflash_context_projector(aux_hidden_states)
+                if projected is not None:
+                    aux_hidden_states = projected
             aux_hidden_states = layernorm_sp.sp_exit_gather(
                 aux_hidden_states, num_tokens=num_tokens
             )

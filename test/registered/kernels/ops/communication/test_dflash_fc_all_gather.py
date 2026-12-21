@@ -1,4 +1,4 @@
-"""DFlash TP-split fc gather: the multicast all-gather against NCCL and the fallback.
+"""DFlash TP-split fc gather: the multicast all-gather against NCCL and the tp_group.all_gather fallback.
 
 Usage::
 
@@ -78,18 +78,20 @@ def _lease() -> Optional[WorkspaceLease]:
 
 def _draft(comm: Optional[WorkspaceLease]) -> SimpleNamespace:
     """The fields ``DFlashDraftModel._gather_fc_columns`` reads."""
-    rank, width = dist.get_rank(), HIDDEN // dist.get_world_size()
     return SimpleNamespace(
         _fc_ag_comm=comm,
         config=SimpleNamespace(hidden_size=HIDDEN),
-        fc_tp_columns=(rank * width, (rank + 1) * width),
     )
+
+
+def _all_gather(t: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    parts = [torch.empty_like(t) for _ in range(dist.get_world_size())]
+    dist.all_gather(parts, t, group=_nccl_group())
+    return torch.cat(parts, dim=dim)
 
 
 def _gather(comm: Optional[WorkspaceLease], local: torch.Tensor) -> torch.Tensor:
-    tp_group = SimpleNamespace(
-        all_reduce=lambda t: (dist.all_reduce(t, group=_nccl_group()), t)[1]
-    )
+    tp_group = SimpleNamespace(all_gather=_all_gather)
     with patch.object(
         dflash, "get_parallel", return_value=SimpleNamespace(tp_group=tp_group)
     ):
@@ -103,9 +105,7 @@ def _local(num_tokens: int, seed: int) -> torch.Tensor:
 
 
 def _nccl_ref(local: torch.Tensor) -> torch.Tensor:
-    parts = [torch.empty_like(local) for _ in range(dist.get_world_size())]
-    dist.all_gather(parts, local, group=_nccl_group())
-    return torch.cat(parts, dim=1)
+    return _all_gather(local, dim=1)
 
 
 def _require_lease() -> WorkspaceLease:
