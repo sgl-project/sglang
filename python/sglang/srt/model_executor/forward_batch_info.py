@@ -1719,9 +1719,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             model_runner.device,
             verify_lens=None if ragged_layout is None else ragged_layout.verify_lens,
         )
-        if self.forward_mode.is_target_verify() and any(
-            req.eviction_request is not None for req in batch.reqs
-        ):
+        fm = getattr(self, "forward_mode", None)
+        reqs = getattr(batch, "reqs", ()) if fm and fm.is_target_verify() else ()
+        if any(getattr(req, "eviction_request", None) is not None for req in reqs):
             flat_positions = seq_positions.reshape(-1)
             if ragged_layout is not None and ragged_layout.verify_lens is not None:
                 row_lens = [int(v) for v in ragged_layout.verify_lens.tolist()]

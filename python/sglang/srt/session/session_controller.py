@@ -315,9 +315,10 @@ class Session:
                     abort = True
                     abort_message = str(exc)
         elif (
-            session_params.evict_attention_to is not None
-            or session_params.evict_attention_keep_first_token_ids is not None
-            or session_params.mrope_positions is not None
+            getattr(session_params, "evict_attention_to", None) is not None
+            or getattr(session_params, "evict_attention_keep_first_token_ids", None)
+            is not None
+            or getattr(session_params, "mrope_positions", None) is not None
         ):
             abort = True
             abort_message = (
@@ -686,7 +687,7 @@ class SessionController:
 
     def open(self, recv_req: OpenSessionReqInput) -> OpenSessionReqOutput:
         session_id = recv_req.session_id
-        if recv_req.attention_eviction:
+        if getattr(recv_req, "attention_eviction", False):
             from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
             from sglang.srt.runtime_context import get_disagg, get_schedule, get_spec
 
@@ -724,7 +725,7 @@ class SessionController:
                 streaming=bool(recv_req.streaming),
                 timeout=recv_req.timeout,
                 share_history_supported=self.share_history_supported,
-                attention_eviction=recv_req.attention_eviction,
+                attention_eviction=bool(getattr(recv_req, "attention_eviction", False)),
             )
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"

@@ -1468,7 +1468,7 @@ class Req(ReqDllmMixin):
         ):
             return self._cached_stop_token_ids
         stop_token_ids = set(self.sampling_params.stop_token_ids or ())
-        if not self.sampling_params.stop_token_ids_only:
+        if not getattr(self.sampling_params, "stop_token_ids_only", False):
             stop_token_ids.update(self.eos_token_ids or ())
             if self.tokenizer is not None:
                 if self.tokenizer.eos_token_id is not None:

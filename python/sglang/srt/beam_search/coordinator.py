@@ -334,7 +334,7 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if user_params.ignore_eos:
             return []
         stop_ids = set(user_params.stop_token_ids or ())
-        if not user_params.stop_token_ids_only:
+        if not getattr(user_params, "stop_token_ids_only", False):
             stop_ids |= set(req.eos_token_ids or ())
             tokenizer = req.tokenizer
             if tokenizer is not None:

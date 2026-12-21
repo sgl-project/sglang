@@ -948,7 +948,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
             track_rows=track_rows,
-            retained_recurrent_state=forward_batch.retained_recurrent_state,
+            retained_recurrent_state=getattr(
+                forward_batch, "retained_recurrent_state", None
+            ),
         )
         if track_rows is None and forward_batch.mamba_track_indices is not None:
             meta.track_dst[: forward_batch.batch_size].copy_(
@@ -1423,10 +1425,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             else causal_conv1d_fn
         )
         has_initial_state = forward_batch.extend_prefix_lens > 0
-        if forward_batch.retained_recurrent_state is not None:
-            has_initial_state = (
-                has_initial_state | forward_batch.retained_recurrent_state
-            )
+        retained = getattr(forward_batch, "retained_recurrent_state", None)
+        if retained is not None:
+            has_initial_state = has_initial_state | retained
         return conv_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,

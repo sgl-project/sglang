@@ -618,7 +618,7 @@ def _tree_parents(next_child: torch.Tensor, next_sibling: torch.Tensor) -> torch
 
 def _stop_token_ids(req, vocab_size: int) -> List[int]:
     stop_ids = set(req.sampling_params.stop_token_ids or ())
-    if not req.sampling_params.stop_token_ids_only:
+    if not getattr(req.sampling_params, "stop_token_ids_only", False):
         stop_ids.update(req.eos_token_ids or ())
         if req.tokenizer is not None:
             if req.tokenizer.eos_token_id is not None:

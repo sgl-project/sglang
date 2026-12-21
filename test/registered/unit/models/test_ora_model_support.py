@@ -321,29 +321,24 @@ def test_dflash2_load_weights_ora_nvfp4_and_mask_embedding():
         patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
     ):
         model = DFlash2DraftModel(draft_cfg, quant_config=None)
-        assert model.mask_embedding is not None and tuple(
-            model.mask_embedding.shape
-        ) == (32,)
+        me = model.mask_embedding
+        assert me is not None and tuple(me.shape) == (32,)
         with pytest.raises(ValueError, match="mask_embedding"):
             model.load_weights([])
-        fc_d = torch.randn(32, 64, dtype=torch.float32)
-        fc_s = fc_d.abs().amax(dim=1).clamp_min(1e-6) / 448.0
-        fc_fp8 = (fc_d / fc_s[:, None]).to(torch.float8_e4m3fn)
-        mask_vec = torch.arange(32, dtype=torch.bfloat16)
-        model.load_weights(
-            [
-                ("mask_embedding", mask_vec),
-                ("fc.weight", fc_fp8),
-                ("fc.row_scale", fc_s),
-                *_nv("layers.0.mlp.gate_up_proj", 128, 32),
-                *_nv("layers.0.mlp.down_proj", 32, 64),
-            ]
-        )
-    assert torch.equal(model.mask_embedding, mask_vec)
-    ref_fc = (fc_fp8.float() * fc_s[:, None].float()).to(torch.bfloat16).float()
+        fd = torch.randn(32, 64, dtype=torch.float32)
+        fs = fd.abs().amax(dim=1).clamp_min(1e-6) / 448.0
+        fp8 = (fd / fs[:, None]).to(torch.float8_e4m3fn)
+        mv = torch.arange(32, dtype=torch.bfloat16)
+        ws = [("mask_embedding", mv), ("fc.weight", fp8), ("fc.row_scale", fs)]
+        ws += _nv("layers.0.mlp.gate_up_proj", 128, 32)
+        ws += _nv("layers.0.mlp.down_proj", 32, 64)
+        model.load_weights(ws)
+    assert torch.equal(model.mask_embedding, mv)
+    ref_fc = (fp8.float() * fs[:, None].float()).to(torch.bfloat16).float()
     assert torch.allclose(model.fc.weight.float(), ref_fc)
-    assert isinstance(model.layers[0].mlp.gate_up_proj, rfp8.PrepackedNvFp4Linear)
-    assert isinstance(model.layers[0].mlp.down_proj, rfp8.PrepackedNvFp4Linear)
+    mlp = model.layers[0].mlp
+    assert isinstance(mlp.gate_up_proj, rfp8.PrepackedNvFp4Linear)
+    assert isinstance(mlp.down_proj, rfp8.PrepackedNvFp4Linear)
 
 
 def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):

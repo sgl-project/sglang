@@ -2053,7 +2053,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         slot; overwrite it with the learned vector. VocabParallelEmbedding-aware:
         each rank only updates the row if the token falls within its shard.
         """
-        if self.draft_model.mask_embedding is not None:
+        if getattr(self.draft_model, "mask_embedding", None) is not None:
             # draft owns a standalone mask vector; leave the target token table untouched
             return
         from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -3913,7 +3913,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
         self._fill_draft_block(batch, block_ids)
 
-        draft_mask_embedding = self.draft_model.mask_embedding
+        draft_mask_embedding = getattr(self.draft_model, "mask_embedding", None)
         if draft_mask_embedding is not None:
             anchor_ids = block_ids[:, :1]
             if self._full_embed_gpu is not None:

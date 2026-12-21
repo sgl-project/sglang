@@ -1658,7 +1658,7 @@ class Scheduler(
             or tracks_exact_state_depth(self.model_config),
             attention_eviction_supported=(
                 self.model_config.model_is_mrope
-                and attn_backend.supports_retained_recurrent_state
+                and getattr(attn_backend, "supports_retained_recurrent_state", False)
             ),
         )
         self.forward_sleep_time = None
