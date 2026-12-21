@@ -598,9 +598,7 @@ class TestNgramCorpusIncremental(CustomTestCase):
                 np.testing.assert_array_equal(
                     ids.reshape(2, 4), [[5, 6, 7, 8], [5, 6, 7, 8]]
                 )
-                np.testing.assert_array_equal(
-                    masks.reshape(2, 4, 4), [mask_4, mask_4]
-                )
+                np.testing.assert_array_equal(masks.reshape(2, 4, 4), [mask_4, mask_4])
 
             with self.subTest(case="dropped-then-rechecked-miss", mode=mode):
                 corpus = _make_corpus(
@@ -675,9 +673,7 @@ class TestNgramCorpusIncremental(CustomTestCase):
                 np.testing.assert_array_equal(
                     ids.reshape(2, 4), [[50, 70, 80, 90], [50, 70, 80, 90]]
                 )
-                np.testing.assert_array_equal(
-                    masks.reshape(2, 4, 4), [mask_4, mask_4]
-                )
+                np.testing.assert_array_equal(masks.reshape(2, 4, 4), [mask_4, mask_4])
 
     def test_leaf_anchor_becomes_expandable(self):
         corpus = _make_corpus("BFS", max_trie_depth=4, draft_token_num=4)
