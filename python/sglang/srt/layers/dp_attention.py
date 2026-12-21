@@ -753,12 +753,12 @@ def _cp_shard_rows(
     return dp_start + sum(cp_shard_counts[:cp_rank]), cp_shard_counts[cp_rank]
 
 
-def try_dp_decode_push(
+def _dp_decode_push_comm(
     batch: ForwardBatch,
     tokens: torch.Tensor,
-    residual: Optional[torch.Tensor] = None,
-) -> Optional[torch.Tensor]:
-    """Dispatch local attention partials or combine global expert partials.
+    dispatch: bool,
+) -> Optional[CustomAllReduceV2]:
+    """The one-shot limit applies to a single (dst, src) mailbox.
 
     All ranks must agree on the operation and the fixed pair-to-slot mapping.
     Never branch on live request counts, data values or pointer alignment.
@@ -781,12 +781,27 @@ def try_dp_decode_push(
         or dp.buffer_dtype != torch.bfloat16
         or dp.buffer_hidden_size != 7168
         or tokens.dtype != dp.buffer_dtype
-        or tokens.shape != (rows if residual is not None else 4 * rows, 7168)
+        or tokens.shape != (rows if dispatch else 4 * rows, 7168)
         or not tokens.is_contiguous()
         or not isinstance(ca, CustomAllReduceV2)
         or ca.rank != parallel.tp_rank
-        or not ca.uses_one_shot_push(4 * rows * 7168 * 2)
+        # Each peer receives one DP slot, not the full four-slot tensor.
+        or not ca.uses_one_shot_push(rows * dp.buffer_hidden_size * tokens.element_size())
     ):
+        return None
+    from sglang.srt.utils import is_gfx1250_supported
+
+    return ca if is_gfx1250_supported() else None
+
+
+def try_dp_decode_push(
+    batch: ForwardBatch,
+    tokens: torch.Tensor,
+    residual: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Dispatch attention partials or combine global expert partials."""
+    ca = _dp_decode_push_comm(batch, tokens, dispatch=residual is not None)
+    if ca is None:
         return None
     if residual is not None and (
         residual.shape != tokens.shape
@@ -794,13 +809,62 @@ def try_dp_decode_push(
         or not residual.is_contiguous()
     ):
         return None
-
     from sglang.kernels.ops.communication.all_reduce import dp_decode_push
-    from sglang.srt.utils import is_gfx1250_supported
 
-    if not is_gfx1250_supported():
-        return None
     return dp_decode_push(ca.obj, tokens, residual)
+
+
+def try_dp_decode_push_norm(
+    batch: ForwardBatch,
+    tokens: torch.Tensor,
+    residual: torch.Tensor,
+    norm: torch.nn.Module,
+    *,
+    dispatch: bool,
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Fuse only an ordinary BF16 RMSNorm. Declining leaves the original
+    reduction, redistribution and read intact."""
+    if getattr(batch, "dp_decode_slot_start", None) is None:
+        return None
+    mode = "dispatch" if dispatch else "combine"
+    if envs.SGLANG_DP_DECODE_CARV2_NORM.get() not in (mode, "both"):
+        return None
+    ca = _dp_decode_push_comm(batch, tokens, dispatch)
+    if ca is None or ca._rmsnorm_partials is None:
+        return None
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.layernorm import RMSNorm
+
+    if (
+        type(norm) is not RMSNorm
+        or norm._forward_method != norm.forward_aiter
+        or is_batch_invariant_mode_enabled()
+        or not norm.has_weight
+        or norm.variance_size_override is not None
+        or norm.cast_x_before_out_mul
+        or norm.fp32_residual
+        or norm.override_orig_dtype is not None
+        or norm._quant_linear is not None
+        or getattr(norm, "x_pad_to_multiple", 0)
+        or norm.weight.shape != (7168,)
+        or norm.weight.dtype != tokens.dtype
+        or not norm.weight.is_contiguous()
+        or residual.shape != (batch.batch_size, 7168)
+        or residual.dtype != tokens.dtype
+        or not residual.is_contiguous()
+    ):
+        return None
+    from sglang.kernels.ops.communication.all_reduce import dp_decode_push_norm
+
+    return dp_decode_push_norm(
+        ca.obj,
+        tokens,
+        residual,
+        norm.weight,
+        norm.variance_epsilon,
+        ca._rmsnorm_partials,
+        dispatch=dispatch,
+    )
 
 
 def _dp_gather_via_all_reduce(

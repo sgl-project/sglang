@@ -346,6 +346,9 @@ class ExitPolicy:
                 # this rank's tokens.
                 wrap = partial(
                     UnreducedOutput,
+                    # Identify an all-reduce then scatter to the fused reader.
+                    # A true reduce-scatter below carries no such group.
+                    group=group,
                     reduce_to_dp_local=partial(
                         all_reduce_to_dp_local, group, forward_batch
                     ),

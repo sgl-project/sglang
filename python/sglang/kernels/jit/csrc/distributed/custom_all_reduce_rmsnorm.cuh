@@ -200,6 +200,34 @@ SGL_DEVICE void st_relaxed_agent(uint64_t* ptr, uint64_t val) {
 #endif
 }
 
+// Both dense and DP-slot pushes use the same rank-local scratch and the same
+// push epoch. One warp publishes one segment; the tag changes on every push.
+SGL_DEVICE float push_rms_scale(
+    uint64_t* partials,
+    uint64_t tag,
+    uint32_t item,
+    uint32_t row,
+    uint32_t num_segs,
+    float sum_sq,
+    float inv_hidden,
+    float eps) {
+  using namespace device;
+  const auto lane = threadIdx.x % kWarpThreads;
+  sum_sq = warp::reduce_sum(sum_sq);
+  if (lane == 0) st_relaxed_agent(partials + item, tag | __float_as_uint(sum_sq));
+  const auto row_partials = partials + row * num_segs;
+  float part = 0.0f;
+  for (auto s = lane; s < num_segs; s += kWarpThreads) {
+    uint64_t word;
+    do {
+      word = ld_relaxed_agent(row_partials + s);
+    } while ((word & ~uint64_t{0xffffffffu}) != tag);
+    part += __uint_as_float(static_cast<uint32_t>(word));
+  }
+  const auto total = warp::reduce_sum(part);
+  return rsqrt_rn(static_cast<double>(total) * inv_hidden + eps);
+}
+
 /// Every rank pushes its whole input to every peer and reduces every row
 /// itself: one cross-rank hop instead of 2shot's two, for decode sizes. A slot
 /// (dst, src) holds src's whole input; the local partial comes straight from
@@ -320,20 +348,8 @@ all_reduce_rmsnorm_1shot_push_kernel(const __grid_constant__ AllReduceRMSNormPar
       }
       res_out.store(params.residual_out, vid);
     }
-    sum_sq = warp::reduce_sum(sum_sq);
-    if (lane == 0) st_relaxed_agent(params.partials + item, tag | __float_as_uint(sum_sq));
-    const auto row_partials = params.partials + row * num_segs;
-    float part = 0.0f;
-    for (auto s = lane; s < num_segs; s += kWarpThreads) {
-      uint64_t word;
-      do {
-        word = ld_relaxed_agent(row_partials + s);
-      } while ((word & ~uint64_t{0xffffffffu}) != tag);
-      part += __uint_as_float(static_cast<uint32_t>(word));
-    }
-    const auto total = warp::reduce_sum(part);
+    const auto scale = push_rms_scale(params.partials, tag, item, row, num_segs, sum_sq, params.inv_hidden, params.eps);
     if (valid) {
-      const auto scale = rsqrt_rn(static_cast<double>(total) * params.inv_hidden + params.eps);
       vec_t y;
 #pragma unroll
       for (uint32_t j = 0; j < kVecSize; ++j) {

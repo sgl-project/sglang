@@ -34,6 +34,7 @@ from sglang.srt.layers.dp_attention import (
     get_moe_cp_size,
     is_allocation_symmetric,
     try_dp_decode_push,
+    try_dp_decode_push_norm,
 )
 from sglang.srt.layers.layer_boundary.adapters.attention import (
     AttentionInputs,
@@ -58,7 +59,11 @@ from sglang.srt.layers.layer_boundary.residual import (
     ResidualUpdate,
     bind_read,
 )
-from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT, PLAIN_ADD
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    NORM_QUANT_READOUT,
+    NORM_READOUT,
+    PLAIN_ADD,
+)
 from sglang.srt.layers.layer_boundary.residual.stream import DeclaredSum
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel
@@ -248,6 +253,12 @@ def _dp_gather_sum_read(
     _no_quantized_read(quant_format, "_dp_gather_sum_read")
     # A residual sliced over attention TP takes the ordinary path below.
     if not (gathers_residual or places_cp_shards) and read is NORM_READOUT:
+        if update is PLAIN_ADD:
+            fused = try_dp_decode_push_norm(
+                forward_batch, hidden_states, residual, norm, dispatch=True
+            )
+            if fused is not None:
+                return fused
         reduced = try_dp_decode_push(forward_batch, hidden_states, residual)
         if reduced is not None:
             # The push returns a new dense pre-norm tensor. Its owning pair
@@ -387,6 +398,27 @@ def _run_entry(
                 f"{type(owed).__name__}"
             )
         if isinstance(owed, UnreducedOutput) and owed.reduce_to_dp_local is not None:
+            if (
+                getattr(forward_batch, "dp_decode_slot_start", None) is not None
+                and owed.group is not None
+                and owed.group is get_parallel().tp_group
+                and update is PLAIN_ADD
+                and is_plain_add
+                and not written
+                and read is NORM_QUANT_READOUT
+                and not call.get("quant_format")
+                and call.get("post_residual_addition") is None
+                and isinstance(step, partial)
+                and step.func is _update_read
+                and step.keywords.get("pre_move") is None
+                and not step.keywords.get("read_gathers")
+                and not step.keywords.get("read_gather_indices")
+            ):
+                fused = try_dp_decode_push_norm(
+                    forward_batch, owed.partial, residual, norm, dispatch=False
+                )
+                if fused is not None:
+                    return fused
             hidden_states = complete_owed(owed)
         else:
             read_candidates = tuple(

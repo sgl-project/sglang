@@ -277,7 +277,10 @@ def get_dp_decode_push_module() -> Module:
         "dp_decode_push",
         *args,
         cuda_files=["distributed/dp_decode_push.cuh"],
-        cuda_wrappers=[("dp_decode_push", f"DpDecodePush<{args}>::run")],
+        cuda_wrappers=[
+            ("dp_decode_push", f"DpDecodePush<{args}>::run"),
+            ("dp_decode_push_norm", f"DpDecodePush<{args}>::launch<true>"),
+        ],
     )
 
 
@@ -293,6 +296,29 @@ def dp_decode_push(
         comm, x, residual if dispatch else x, out, dispatch
     )
     return out
+
+
+def dp_decode_push_norm(
+    comm: Communicator,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    partials: torch.Tensor,
+    *,
+    dispatch: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return the normalized consumer rows and the local pre-norm residual.
+
+    ``partials`` is the communicator's tagged one-shot RMSNorm scratch.
+    """
+    rows = x.shape[0] * 4 if dispatch else x.shape[0] // 4
+    out = x.new_empty(rows, x.shape[1])
+    local = torch.empty_like(residual)
+    get_dp_decode_push_module().dp_decode_push_norm(
+        comm, x, residual, out, dispatch, weight, local, partials, eps
+    )
+    return out, local
 
 
 @cache_once

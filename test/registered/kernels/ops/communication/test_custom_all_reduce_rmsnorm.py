@@ -25,6 +25,7 @@ from sglang.kernels.ops.communication.all_reduce import (
     custom_all_reduce,
     custom_all_reduce_rmsnorm,
     dp_decode_push,
+    dp_decode_push_norm,
 )
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
@@ -169,25 +170,41 @@ def test_dp_decode_push(rows: int):
     coord, comm = _init()
     if coord.world_size != 8:
         pytest.skip("DP4 x attention TP2 requires TP8")
-    x, residual, _ = _inputs(rows, rows)
+    x, residual, gamma = _inputs(rows, rows)
     y, _, _ = _inputs(4 * rows, rows + 1)
-    if not comm.uses_one_shot_push(y.nbytes):
-        pytest.skip("dense collective is not on the one-shot path")
+    if not comm.uses_one_shot_push(x.nbytes):
+        pytest.skip("DP slot is not on the one-shot path")
     slot = slice(coord.rank // 2 * rows, (coord.rank // 2 + 1) * rows)
 
     def run():
         # Odd number of push kernels exercises both epochs under replay.
         return (
             dp_decode_push(comm.obj, x, residual),
-            custom_all_reduce(comm.obj, y, ONE_SHOT),
+            comm.custom_all_reduce(y),
             dp_decode_push(comm.obj, y),
+            dp_decode_push_norm(
+                comm.obj, x, residual, gamma, EPS, comm._rmsnorm_partials, dispatch=True
+            ),
+            dp_decode_push_norm(
+                comm.obj, y, residual, gamma, EPS, comm._rmsnorm_partials, dispatch=False
+            ),
         )
 
-    def check(dispatch, dense, combine):
+    def check(dispatch, dense, combine, fused_dispatch, fused_combine):
         packed = torch.zeros_like(y)
         packed[slot] = x if coord.rank % 2 else x + residual
-        assert torch.equal(dispatch, custom_all_reduce(comm.obj, packed, ONE_SHOT))
+        assert torch.equal(dispatch, comm.custom_all_reduce(packed))
         assert torch.equal(combine, dense[slot])
+        for (out, local), ref, expected in (
+            (fused_dispatch, dispatch.float(), dispatch[slot]),
+            (fused_combine, combine.float() + residual.float(), combine + residual),
+        ):
+            assert torch.equal(local, expected)
+            normalized = ref * torch.rsqrt(ref.square().mean(-1, keepdim=True) + EPS)
+            torch.testing.assert_close(
+                out.float(), normalized * gamma.float(), rtol=5e-3, atol=1e-6
+            )
+        assert all(torch.equal(v, fused_dispatch[0]) for v in _gather(fused_dispatch[0]))
 
     check(*run())
     graph = torch.cuda.CUDAGraph()
