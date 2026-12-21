@@ -14,13 +14,13 @@ from unittest.mock import patch
 
 import pytest
 import torch
-
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.kernels.paged_gqa_reference import paged_gqa_fp32
+from sglang.test.test_utils import published_topology
 
 register_amd_ci(est_time=150, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -32,13 +32,85 @@ def hip_device(monkeypatch):
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
 
 
+def paged_gqa_fp32(
+    *,
+    q,
+    k,
+    v,
+    lengths,
+    prefix_lengths,
+    block_table,
+    num_query_heads,
+    k_scale,
+    v_scale,
+    scaling,
+    softcap,
+    window_size,
+):
+    result, offset = [], 0
+    num_kv_heads, head_dim = k.shape[-2:]
+    for request, q_len in enumerate(lengths):
+        kv_len = prefix_lengths[request] + q_len
+        pages = block_table[request].long()
+        keys = k[pages].float().reshape(-1, num_kv_heads, head_dim)[:kv_len] * k_scale
+        values = v[pages].float().reshape(-1, num_kv_heads, head_dim)[:kv_len] * v_scale
+        keys = keys.repeat_interleave(num_query_heads // num_kv_heads, dim=1)
+        values = values.repeat_interleave(num_query_heads // num_kv_heads, dim=1)
+        queries = (
+            q[offset : offset + q_len].float().reshape(q_len, num_query_heads, head_dim)
+        )
+        scores = torch.einsum("qhd,khd->hqk", queries, keys) * scaling
+        if softcap:
+            scores = softcap * torch.tanh(scores / softcap)
+        q_positions = kv_len - q_len + torch.arange(q_len, device=q.device)
+        k_positions = torch.arange(kv_len, device=q.device)
+        allowed = k_positions[None, :] <= q_positions[:, None]
+        if window_size > 0:
+            allowed &= k_positions[None, :] >= q_positions[:, None] - window_size + 1
+        scores.masked_fill_(~allowed[None, :, :], float("-inf"))
+        result.append(torch.einsum("hqk,khd->qhd", scores.softmax(-1), values))
+        offset += q_len
+    return torch.cat(result).reshape_as(q)
+
+
 def _case(
     monkeypatch, enabled, window, lengths, d=64, cap=0.0, mode=ForwardMode.EXTEND
 ):
     torch.manual_seed(sum(lengths) + d)
     device, hq, hk, page = "cuda", 32, 4, 64
     total = sum(lengths)
-    backend = object.__new__(AiterAttnBackend)
+    pool = SimpleNamespace(
+        get_v_head_dim=lambda: d,
+        requires_physical_write_loc=False,
+        layer_router=SimpleNamespace(sub_pool=lambda _: None),
+    )
+    runner = SimpleNamespace(
+        device=device,
+        is_draft_worker=False,
+        runner_ids=None,
+        kv_cache_dtype=fp8_dtype,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            is_multimodal=False,
+            num_attention_heads=hq,
+            head_dim=d,
+            get_num_kv_heads=lambda _: hk,
+            attention_arch=AttentionArch.MHA,
+            hf_config=SimpleNamespace(model_type="gpt_oss"),
+        ),
+        req_to_token_pool=SimpleNamespace(
+            size=2,
+            row_width=4096,
+            req_to_token=torch.zeros(2, 4096, dtype=torch.int32, device=device),
+        ),
+        token_to_kv_pool=pool,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: pool),
+    )
+    with (
+        published_topology(page_size=64),
+        envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(True),
+    ):
+        backend = AiterAttnBackend(runner, skip_prefill=True)
     backend.use_mla = False
     backend.kv_cache_is_vectorized_5d = False
     backend.use_triton_unified_attention = True

@@ -5,19 +5,51 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-import torch
-
 import sglang.srt.layers.attention.aiter_backend as aiter_backend
+import torch
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 @pytest.fixture
 def case(monkeypatch):
-    backend = object.__new__(aiter_backend.AiterAttnBackend)
+    pool = SimpleNamespace(
+        get_v_head_dim=lambda: 64,
+        requires_physical_write_loc=False,
+        layer_router=SimpleNamespace(sub_pool=lambda _: None),
+    )
+    runner = SimpleNamespace(
+        device="cpu",
+        is_draft_worker=False,
+        runner_ids=None,
+        kv_cache_dtype=aiter_backend.fp8_dtype,
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            is_multimodal=False,
+            num_attention_heads=4,
+            head_dim=64,
+            get_num_kv_heads=lambda _: 2,
+            attention_arch=AttentionArch.MHA,
+            hf_config=SimpleNamespace(model_type="gpt_oss"),
+        ),
+        req_to_token_pool=SimpleNamespace(
+            size=2,
+            row_width=4096,
+            req_to_token=torch.zeros(2, 4096, dtype=torch.int32, device="cpu"),
+        ),
+        token_to_kv_pool=pool,
+        token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: pool),
+    )
+    with (
+        published_topology(page_size=64),
+        envs.SGLANG_USE_AITER_UNIFIED_ATTN.override(True),
+    ):
+        backend = aiter_backend.AiterAttnBackend(runner, skip_prefill=True)
     backend.use_mla = False
     backend.kv_cache_is_vectorized_5d = False
     backend.use_triton_unified_attention = True

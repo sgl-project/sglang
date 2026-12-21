@@ -1476,6 +1476,7 @@ class AiterAttnBackend(AttentionBackend):
         self._fp8_prefill_q_enabled = (
             requested
             and not is_draft_worker
+            # Muse generic fallbacks must retain their existing dynamic Q policy.
             and model_type not in ("muse_spark", "muse_spark_text")
             and not self.use_mla
             and not self.kv_cache_is_vectorized_5d
