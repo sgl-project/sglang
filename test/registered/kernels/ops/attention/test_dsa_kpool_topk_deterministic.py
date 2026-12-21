@@ -31,6 +31,24 @@ def _topk(deterministic, scores, lengths, **kwargs):
         )
 
 
+class TestKpoolGroupSelection(CustomTestCase):
+    def test_signed_zero_tie_across_sort_widths(self):
+        # The last two valid groups tie for the final slot. Padding alone
+        # switches from stable sort to packed integer keys.
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        lengths = torch.tensor([129], dtype=torch.int32, device=device)
+        expected = torch.arange(128, device=device, dtype=torch.int32)[None, :]
+        for width in (4096, 4097):
+            with self.subTest(width=width):
+                scores = torch.ones(1, width, device=device, dtype=torch.float32)
+                scores[0, 127] = -0.0
+                scores[0, 128] = 0.0
+                selected = kpool_fp8_index._deterministic_group_topk(
+                    scores, lengths, 128, row_starts=None
+                )
+                torch.testing.assert_close(selected, expected)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "Test requires a GPU")
 class TestKpoolTopkDeterministic(CustomTestCase):
     def test_same_tokens_as_the_fused_path(self):

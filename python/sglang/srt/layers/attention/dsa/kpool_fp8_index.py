@@ -916,7 +916,9 @@ def _tie_free_topk(x: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]
     # Order-preserving int32 view of the fp32 scores, with the column in the low
     # 32 bits: every key is distinct.
     bits = x.contiguous().view(torch.int32)
-    key = torch.where(bits >= 0, bits, bits ^ 0x7FFFFFFF).to(torch.int64)
+    # Negate the magnitude bits for negative scores. Both signed zeros then
+    # share a key until the column breaks the tie, as in the stable sort.
+    key = torch.where(bits >= 0, bits, -(bits & 0x7FFFFFFF)).to(torch.int64)
     cols = torch.arange(x.shape[-1], device=x.device, dtype=torch.int64)
     key = (key << 32) | (0xFFFFFFFF - cols)
     top = torch.topk(key, k, dim=-1).indices
