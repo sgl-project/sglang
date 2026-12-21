@@ -3656,9 +3656,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 "Remote instance NCCL weight loading does not support pipeline "
                 f"parallelism ({pp_size=}) on {tp_rank=}."
             )
-        dp_size = (
-            max(parallel.dp_size, parallel.attn_dp_size) if parallel is not None else 1
-        )
+        dp_size = parallel.num_dp_ranks if parallel is not None else 1
         if dp_size > 1:
             raise RuntimeError(
                 "Remote instance NCCL weight loading does not support data "

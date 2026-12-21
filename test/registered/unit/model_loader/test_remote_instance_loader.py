@@ -323,6 +323,11 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
         publish(
             ServerArgs(model_path="dummy", disaggregation_mode="decode"), role="test"
         )
+        with (
+            get_parallel().override(dp_size=1, attn_dp_size=1, num_dp_ranks=2),
+            self.assertRaisesRegex(RuntimeError, "dp_size=2"),
+        ):
+            self._run_precheck(skip_vlm, _weights_checker_payload((skip_d,)))
         self.assertIn(
             "build_group",
             self._run_precheck(skip_vlm, _weights_checker_payload((skip_d,))),
