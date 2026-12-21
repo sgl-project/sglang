@@ -990,6 +990,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
+        # On small grids the table build and H2D copy can cost more than the empty CTAs.
+        self.forward_metadata.conv_block_table = self._build_prefill_conv_block_table(
+            forward_batch, min_grid_blocks=8192
+        )
         if (
             self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -1386,7 +1390,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # Graph inputs carry no host token count: run on every row and mask
             # the rows after query_start_loc[-1] at the end.
             logical_num_tokens = physical_num_tokens
+            block_table = _compiled_conv_block_table(
+                query_start_loc, physical_num_tokens
+            )
         else:
+            block_table = self.forward_metadata.conv_block_table
             logical_num_tokens = self.forward_metadata.logical_num_tokens
             if logical_num_tokens is None:
                 logical_num_tokens = int(query_start_loc[-1])
@@ -1405,7 +1413,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             mixed_qkv,
             conv_states,
             cache_indices,
-            _compiled_conv_block_table(query_start_loc, physical_num_tokens),
+            block_table,
         )
 
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d

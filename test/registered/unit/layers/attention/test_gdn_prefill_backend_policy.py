@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch, sentinel
 
 import torch
 
+from sglang.srt.layers.attention import hybrid_linear_attn_backend as hybrid
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
@@ -100,20 +101,20 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         backend.device = "cpu"
         backend.mis_metadata = None
         # Nine blocks for the long request, one for each short one.
-        long_len = 8 * gdn_backend.CAUSAL_CONV1D_FWD_BLOCK_M + 1
+        long_len = 8 * hybrid.CAUSAL_CONV1D_FWD_BLOCK_M + 1
         seq_lens = [long_len, 1, 0, 1, 1, 1, 1, 1]
         backend.forward_metadata = ForwardMetadata(
             query_start_loc=torch.tensor([0] + seq_lens).cumsum(0),
             mamba_cache_indices=torch.arange(8),
         )
         batch = SimpleNamespace(
-            forward_mode=ForwardMode.MIXED,
+            logical_forward_mode=ForwardMode.MIXED,
             tbo_parent_token_range=None,
             extend_seq_lens_cpu=seq_lens,
         )
         with (
-            patch.object(gdn_backend, "is_cuda", return_value=True),
-            patch.object(gdn_backend, "is_pin_memory_available", return_value=False),
+            patch.object(hybrid, "is_cuda", return_value=True),
+            patch.object(hybrid, "is_pin_memory_available", return_value=False),
         ):
             backend._init_prefill_conv_block_table(batch)
         torch.testing.assert_close(
@@ -124,6 +125,30 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             ),
         )
 
+    def test_prefill_conv_table_skips_dp_padded_decode(self):
+        # DP padding labels decode rows as extend, but they run forward_decode.
+        backend = object.__new__(GDNAttnBackend)
+        backend.device = "cpu"
+        backend.mis_metadata = None
+        seq_lens = [8 * hybrid.CAUSAL_CONV1D_FWD_BLOCK_M + 1] + [1] * 7
+        backend.forward_metadata = ForwardMetadata(
+            query_start_loc=torch.tensor([0] + seq_lens).cumsum(0),
+            mamba_cache_indices=torch.arange(8),
+            conv_block_table=sentinel.previous_batch,
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            logical_forward_mode=ForwardMode.DECODE,
+            tbo_parent_token_range=None,
+            extend_seq_lens_cpu=seq_lens,
+        )
+        with (
+            patch.object(hybrid, "is_cuda", return_value=True),
+            patch.object(hybrid, "is_pin_memory_available", return_value=False),
+        ):
+            backend._init_prefill_conv_block_table(batch)
+        self.assertIsNone(backend.forward_metadata.conv_block_table)
+
     def test_prefill_conv_table_falls_back_and_clears_previous_batch(self):
         cases = (
             ("uniform", {"extend_seq_lens_cpu": [7, 8]}, {}),
@@ -131,8 +156,8 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             ("no_cpu_lengths", {"extend_seq_lens_cpu": None}, {}),
             ("different_batch", {"extend_seq_lens_cpu": [17, 1, 1]}, {}),
             ("tbo", {"tbo_parent_token_range": (0, 18)}, {}),
-            ("decode", {"forward_mode": ForwardMode.DECODE}, {}),
-            ("verify", {"forward_mode": ForwardMode.TARGET_VERIFY}, {}),
+            ("decode", {"logical_forward_mode": ForwardMode.DECODE}, {}),
+            ("verify", {"logical_forward_mode": ForwardMode.TARGET_VERIFY}, {}),
             ("multi_item_scoring", {}, {"mis_metadata": sentinel.metadata}),
             ("non_cuda", {}, {"cuda": False}),
         )
@@ -147,13 +172,13 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                     conv_block_table=sentinel.previous_batch,
                 )
                 fields = dict(
-                    forward_mode=ForwardMode.EXTEND,
+                    logical_forward_mode=ForwardMode.EXTEND,
                     tbo_parent_token_range=None,
                     extend_seq_lens_cpu=[17, 1],
                 )
                 fields.update(batch_fields)
                 with patch.object(
-                    gdn_backend, "is_cuda", return_value=options.get("cuda", True)
+                    hybrid, "is_cuda", return_value=options.get("cuda", True)
                 ):
                     backend._init_prefill_conv_block_table(SimpleNamespace(**fields))
                 self.assertIsNone(backend.forward_metadata.conv_block_table)

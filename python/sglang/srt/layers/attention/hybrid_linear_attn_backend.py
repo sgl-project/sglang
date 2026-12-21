@@ -7,7 +7,10 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.mamba.causal_conv1d_triton import PAD_SLOT_ID
+from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+    CAUSAL_CONV1D_FWD_BLOCK_M,
+    PAD_SLOT_ID,
+)
 from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
     fused_replay_state_indices,
 )
@@ -61,7 +64,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import is_hip, is_pin_memory_available
+from sglang.srt.utils import is_cuda, is_hip, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
@@ -636,6 +639,46 @@ class MambaAttnBackendBase(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         self.forward_metadata = self._forward_metadata(forward_batch)
+
+    def _build_prefill_conv_block_table(
+        self, forward_batch: ForwardBatch, *, min_grid_blocks: int = 0
+    ) -> Optional[torch.Tensor]:
+        # DP padding can label decode rows as extend; they still run forward_decode.
+        if (
+            not is_cuda()
+            or forward_batch.logical_forward_mode
+            not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or forward_batch.tbo_parent_token_range is not None
+        ):
+            return None
+        seq_lens = forward_batch.extend_seq_lens_cpu
+        if (
+            seq_lens is None
+            or len(seq_lens) <= 4
+            or len(seq_lens) != self.forward_metadata.query_start_loc.numel() - 1
+        ):
+            return None
+
+        block_m = CAUSAL_CONV1D_FWD_BLOCK_M
+        grid_blocks = len(seq_lens) * ((max(seq_lens) + block_m - 1) // block_m)
+        if grid_blocks < min_grid_blocks:
+            return None
+
+        # Only pay for a host table and H2D copy when over 75% of the grid
+        # would be empty. This requires at least five sequences.
+        block_counts = [(length + block_m - 1) // block_m for length in seq_lens]
+        if grid_blocks <= 4 * sum(block_counts):
+            return None
+
+        # Build once per forward for all layers.
+        pairs = [
+            (seq, block)
+            for seq, count in enumerate(block_counts)
+            for block in range(count)
+        ]
+        return torch.tensor(
+            pairs, dtype=torch.int32, device="cpu", pin_memory=is_pin_memory_available()
+        ).to(self.device, non_blocking=True)
 
     def update_verify_buffers_to_fill_after_draft(
         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
