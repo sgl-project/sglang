@@ -1,22 +1,33 @@
+import asyncio
+import threading
+from concurrent.futures import Future
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
-from pydantic import ValidationError
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import Glm4vImageProcessor as HfGlm4vImageProcessor
+from transformers import Glm4vProcessor, Glm4vVideoProcessor, PreTrainedTokenizerFast
 
-from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentVideoURL
-from sglang.srt.managers.schedule_batch import Modality
+from sglang.srt.multimodal.media_budget import MediaThreadPool
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import glm4v as glm4v_module
 from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.processors.glm4v import (
     Glm4vImageProcessor,
+    _glm4v_uses_mrope,
     _merge_glm_video_configs,
     glm_decode_frames_at,
     glm_processor_video_config,
     glm_sample_and_decode_sync,
 )
+from sglang.srt.multimodal.transport.feature_transport import (
+    MultimodalFeatureTransport,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 def _processor():
@@ -94,17 +105,182 @@ def test_glm4v_keeps_interleaved_media_offsets_in_their_modalities():
     ]
 
 
-def test_glm4v_uses_default_offsets_when_token_ids_are_distinct():
-    processor = _processor()
-    mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=100)
-    input_ids = torch.tensor([99, 99, 1, 100, 100])
+def _tiny_glm4v_hf_processor():
+    words = ["[UNK]", "[PAD]", "describe", "the", "screen", "then", "click"]
+    backend = Tokenizer(
+        models.WordLevel({word: i for i, word in enumerate(words)}, unk_token="[UNK]")
+    )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", pad_token="[PAD]"
+    )
+    tokenizer.add_special_tokens(
+        {
+            "additional_special_tokens": [
+                "<|image|>",
+                "<|video|>",
+                "<|begin_of_image|>",
+                "<|end_of_image|>",
+                "<|begin_of_video|>",
+                "<|end_of_video|>",
+            ]
+        }
+    )
+    return Glm4vProcessor(
+        image_processor=HfGlm4vImageProcessor(),
+        tokenizer=tokenizer,
+        video_processor=Glm4vVideoProcessor(),
+    )
 
-    assert processor.get_mm_item_offsets(input_ids, mm_tokens, Modality.IMAGE) == [
-        (0, 1)
+
+def _image_prompt_processor(hf_processor):
+    processor = _processor()
+    processor._image_prompt_tokenizer = hf_processor.tokenizer
+    processor._tokenizer_auto_adds_specials = False
+    processor._pixel_values_dtype = None
+    processor._feature_transport = MultimodalFeatureTransport(
+        "cpu", base_gpu_id=0, skip_mm_pool=True
+    )
+    processor.FEATURE_NAMES = ["pixel_values"]
+    processor.mm_tokens = MultimodalSpecialTokens(
+        image_token="<|image|>",
+        image_token_id=hf_processor.tokenizer.convert_tokens_to_ids("<|image|>"),
+    )
+    return processor
+
+
+def _done(value):
+    future = Future()
+    future.set_result(value)
+    return future
+
+
+_IMAGE = "<|begin_of_image|><|image|><|end_of_image|>"
+
+
+@pytest.mark.parametrize(
+    "encoded_prompt",
+    [
+        f"describe {_IMAGE} the screen then {_IMAGE} click",
+        # One placeholder for two images: the HF processor is called instead.
+        f"describe {_IMAGE} the screen",
+    ],
+)
+def test_glm4v_image_prompt_tokenized_apart_matches_the_hf_processor(encoded_prompt):
+    """Tokenizing the prompt apart and repeating each image token gives the ids of
+    one HF processor call: the image token is a special token, so the text around
+    it tokenizes the same either way."""
+    hf_processor = _tiny_glm4v_hf_processor()
+    processor = _image_prompt_processor(hf_processor)
+    prompt = f"describe {_IMAGE} the screen then {_IMAGE} click"
+    generator = torch.Generator().manual_seed(0)
+    images = [
+        torch.randint(0, 256, (3, 56, 84), dtype=torch.uint8, generator=generator),
+        torch.randint(0, 256, (3, 112, 56), dtype=torch.uint8, generator=generator),
     ]
-    assert processor.get_mm_item_offsets(input_ids, mm_tokens, Modality.VIDEO) == [
-        (3, 4)
-    ]
+    expected = hf_processor(
+        text=[prompt], images=images, padding=True, return_tensors="pt"
+    )
+
+    actual = processor._call_processor(
+        hf_processor,
+        prompt,
+        None,
+        {
+            "images": images,
+            "prompt_ids_future": _done(processor._encode_image_prompt(encoded_prompt)),
+        },
+    )
+
+    assert torch.equal(actual["input_ids"], expected["input_ids"])
+    assert torch.equal(actual["image_grid_thw"], expected["image_grid_thw"])
+    assert torch.equal(actual["pixel_values"], expected["pixel_values"])
+
+
+class _CombineReached(Exception):
+    pass
+
+
+def _image_request_processor(*, encode, load_mm_data, prompt_ids_futures):
+    async def combine(base_output, mm_tokens, **kwargs):
+        prompt_ids_futures.append(kwargs.get("prompt_ids_future"))
+        raise _CombineReached
+
+    processor = _processor()
+    processor._processor = None
+    processor.video_config = {}
+    processor.mm_tokens = MultimodalSpecialTokens(image_token="<|image|>")
+    processor.io_executor = MediaThreadPool(max_workers=1)
+    processor._encode_image_prompt = encode
+    processor.load_mm_data = load_mm_data
+    processor.process_and_combine_mm_data_async = combine
+    return processor
+
+
+def _process_image_request(processor):
+    return processor.process_mm_data_async(
+        image_data=["image"],
+        input_text=f"describe {_IMAGE}",
+        request_obj=SimpleNamespace(video_data=None),
+    )
+
+
+def test_glm4v_image_prompt_is_tokenized_while_the_images_load():
+    """A multi-turn prompt takes tens of milliseconds to tokenize; tokenized after
+    the images are loaded, it adds that time to every image request."""
+    encoded_during_image_work = []
+    prompt_ids_futures = []
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        encode_started = asyncio.Event()
+        image_work_running = threading.Event()
+
+        def encode(text):
+            loop.call_soon_threadsafe(encode_started.set)
+            encoded_during_image_work.append(image_work_running.wait(timeout=5))
+            return [7, 99, 8]
+
+        async def load_mm_data(**kwargs):
+            await asyncio.wait_for(encode_started.wait(), timeout=5)
+            image_work_running.set()
+            return SimpleNamespace(images=["image"], videos=None)
+
+        processor = _image_request_processor(
+            encode=encode,
+            load_mm_data=load_mm_data,
+            prompt_ids_futures=prompt_ids_futures,
+        )
+        try:
+            await _process_image_request(processor)
+        finally:
+            processor.io_executor.shutdown(wait=True)
+
+    with pytest.raises(_CombineReached):
+        asyncio.run(run())
+    assert [future.result() for future in prompt_ids_futures] == [[7, 99, 8]]
+    assert encoded_during_image_work == [True]
+
+
+def test_glm4v_queued_tokenization_is_dropped_when_image_loading_fails():
+    encoded = []
+    pool_released = threading.Event()
+
+    async def load_mm_data(**kwargs):
+        raise ValueError("bad image")
+
+    processor = _image_request_processor(
+        encode=encoded.append, load_mm_data=load_mm_data, prompt_ids_futures=[]
+    )
+    processor.io_executor.submit(pool_released.wait, 5)
+    try:
+        with pytest.raises(ValueError, match="bad image"):
+            asyncio.run(_process_image_request(processor))
+    finally:
+        pool_released.set()
+        processor.io_executor.shutdown(wait=True)
+
+    assert encoded == []
 
 
 class _Glm5NextLikeVideoProcessor:
@@ -180,18 +356,6 @@ def test_glm_video_merge_clamps_request_to_deployment_limit(
     assert _merge_one(defaults, request_config)[key] == expected
 
 
-def test_glm_video_merge_keeps_tighter_request():
-    defaults = _video_defaults(_Glm5NextLikeVideoProcessor())
-    request = {
-        "fps": 1,
-        "max_frames": 8,
-        "max_image_tokens": 1000,
-        "max_tokens_per_frame": 100,
-    }
-    merged = _merge_one(defaults, request)
-    assert {key: merged[key] for key in request} == request
-
-
 @pytest.mark.parametrize("server", [{}, {"fps": 3}])
 def test_glm4v_request_cannot_sample_more_frames_than_default(server):
     """A request max_frames switches to the fallback sampler; it must not exceed the HF default count."""
@@ -241,38 +405,124 @@ def test_glm_decode_drops_request_per_frame_cap_over_pixel_budget(monkeypatch):
     )
 
 
-def test_glm_decode_keeps_server_per_frame_mode(monkeypatch):
-    _patch_glm_resizers(monkeypatch)
-    defaults = _video_defaults(_Glm5NextLikeVideoProcessor(), max_tokens_per_frame=512)
-    config = _merge_one(defaults, {"max_tokens_per_frame": 100})
-    frames = glm_decode_frames_at(_FakeVideoReader(seconds=1), range(200), config)
-    assert frames == ("per_frame", 100)
-
-
 @pytest.mark.parametrize(
-    "request_config",
+    "hf_config, expected",
     [
-        {"fps": 0},
-        {"fps": "fast"},
-        {"fps": float("inf")},
-        {"fps": float("nan")},
-        {"max_frames": -1},
-        {"max_frames": float("inf")},
+        (SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]}), True),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]})
+            ),
+            True,
+        ),
+        (SimpleNamespace(rope_parameters={"mrope_section": [8, 12, 12]}), True),
+        (
+            SimpleNamespace(
+                rope_parameters={}, rope_scaling={"mrope_section": [8, 12, 12]}
+            ),
+            True,
+        ),
+        (SimpleNamespace(rope_parameters={"mrope_section": None}), True),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(rope_parameters={"mrope_section": None})
+            ),
+            True,
+        ),
+        (SimpleNamespace(rope_scaling=None, rope_parameters=None), False),
+        (SimpleNamespace(rope_scaling={"rope_type": "default"}), False),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(
+                    rope_parameters={"rope_theta": 10000},
+                    rope_scaling={"mrope_section": [8, 12, 12]},
+                )
+            ),
+            False,
+        ),
     ],
 )
-def test_glm_video_merge_rejects_invalid_knobs(request_config):
-    (key,) = request_config
-    with pytest.raises(ValueError, match=key):
-        _merge_glm_video_configs({}, [request_config])
+def test_glm4v_uses_mrope_detects_v4_and_v5_configs(hf_config, expected):
+    assert _glm4v_uses_mrope(hf_config) is expected
 
 
-@pytest.mark.parametrize(
-    "field, value",
-    [("fps", 0), ("fps", float("inf")), ("max_frames", 0), ("max_image_tokens", -1)],
-)
-def test_video_url_rejects_non_positive_knobs(field, value):
-    with pytest.raises(ValidationError):
-        ChatCompletionMessageContentVideoURL(url="video.mp4", **{field: value})
+class _AsyncGlm4vProcessorStub:
+    IMAGE_TOKEN = "<|image|>"
+    compute_mrope_positions = Glm4vImageProcessor.compute_mrope_positions
+    process_mm_data_async = Glm4vImageProcessor.process_mm_data_async
+
+    def __init__(self, hf_config):
+        self.hf_config = hf_config
+        self._processor = SimpleNamespace(video_processor=None)
+        self.video_config = {}
+        self.mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=99)
+
+    async def load_mm_data(self, **kwargs):
+        return SimpleNamespace(images=[], videos=[])
+
+    async def process_and_combine_mm_data_async(self, base_output, mm_tokens, **kwargs):
+        return [], torch.tensor([[1, 99, 2]], dtype=torch.long), SimpleNamespace()
+
+
+def _make_async_processor(hf_config):
+    return _AsyncGlm4vProcessorStub(hf_config)
+
+
+def test_glm4v_skips_mrope_computation_when_disabled(monkeypatch):
+    def _fail(*args, **kwargs):
+        raise AssertionError("get_rope_index_glm4v should not be called without mRoPE")
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding, "get_rope_index_glm4v", staticmethod(_fail)
+    )
+
+    processor = _make_async_processor(
+        SimpleNamespace(rope_scaling=None, rope_parameters=None)
+    )
+    assert processor.compute_mrope_positions([1, 99, 2], []) == (None, None)
+
+    out = asyncio.run(
+        processor.process_mm_data_async(
+            image_data=[],
+            input_text="hello <|image|>",
+            request_obj=SimpleNamespace(video_data=None),
+        )
+    )
+    assert out.input_ids == [1, 99, 2]
+    assert out.mrope_positions is None
+    assert out.mrope_position_delta is None
+
+
+def test_glm4v_computes_mrope_positions_when_enabled(monkeypatch):
+    calls = []
+
+    def _fake_rope_index(**kwargs):
+        calls.append(kwargs)
+        return torch.zeros((3, 1, 3), dtype=torch.long), torch.tensor([[0]])
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding,
+        "get_rope_index_glm4v",
+        staticmethod(_fake_rope_index),
+    )
+
+    processor = _make_async_processor(
+        SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]})
+    )
+    pos, delta = processor.compute_mrope_positions([1, 99, 2], [])
+    assert pos.shape == (3, 3)
+    assert delta.shape == (1, 1)
+
+    out = asyncio.run(
+        processor.process_mm_data_async(
+            image_data=[],
+            input_text="hello <|image|>",
+            request_obj=SimpleNamespace(video_data=None),
+        )
+    )
+    assert len(calls) == 2
+    assert out.mrope_positions.shape == (3, 3)
+    assert out.mrope_position_delta.shape == (1, 1)
 
 
 if __name__ == "__main__":

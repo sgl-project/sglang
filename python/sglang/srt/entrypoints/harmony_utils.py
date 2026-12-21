@@ -4,16 +4,12 @@
 # Slight differences in processing chat messages
 import datetime
 import logging
-from collections.abc import Iterable
 from typing import Optional, Union
 
-import orjson
+import meteorjson
 from openai.types.responses import (
     ResponseCodeInterpreterToolCall,
     ResponseOutputItem,
-)
-from openai.types.responses import ResponseOutputMessage as OpenAIResponseOutputMessage
-from openai.types.responses import (
     ResponseOutputText,
     ResponseReasoningItem,
 )
@@ -229,44 +225,13 @@ def parse_response_input(
             else response_msg.get("arguments") or "{}"
         )
         if isinstance(arguments, dict):
-            arguments = orjson.dumps(arguments).decode()
+            arguments = meteorjson.dumps(arguments).decode()
         msg = Message.from_role_and_content(Role.ASSISTANT, arguments)
         msg = msg.with_channel("commentary")
         msg = msg.with_recipient(f"functions.{response_msg['name']}")
         msg = msg.with_content_type("json")
     else:
         raise ValueError(f"Unknown input type: {response_msg['type']}")
-    return msg
-
-
-def parse_response_output(output: ResponseOutputItem) -> Message:
-    if isinstance(output, OpenAIResponseOutputMessage):
-        role = output.role
-        contents = [TextContent(text=c.text) for c in output.content]
-        msg = Message.from_role_and_contents(role, contents)
-        phase = getattr(output, "phase", None)
-        if phase is not None:
-            msg = msg.with_channel("final" if phase == "final_answer" else "commentary")
-        return msg
-    elif isinstance(output, ResponseFunctionToolCall):
-        msg = Message.from_role_and_content(Role.ASSISTANT, output.arguments)
-        msg = msg.with_channel("commentary")
-        msg = msg.with_recipient(output.name)
-        msg = msg.with_content_type("json")
-        return msg
-    else:
-        raise ValueError(f"Unknown output type: {type(output)}")
-
-
-def parse_chat_input(chat_msg) -> Message:
-    role = chat_msg.role
-    content = chat_msg.content
-    if isinstance(content, str):
-        contents = [TextContent(text=content)]
-    else:
-        # TODO: Support refusal.
-        contents = [TextContent(text=c.text) for c in content]
-    msg = Message.from_role_and_contents(role, contents)
     return msg
 
 
@@ -299,7 +264,7 @@ def parse_output_message(message: Message):
         if len(message.content) != 1:
             raise ValueError("Invalid number of contents in browser message")
         content = message.content[0]
-        browser_call = orjson.loads(content.text)
+        browser_call = meteorjson.loads(content.text)
         # TODO: translate to url properly!
         if recipient == "browser.search":
             action = ActionSearch(
@@ -470,10 +435,3 @@ def parse_remaining_state(parser: StreamableParser):
         )
         return [text_item]
     return []
-
-
-def parse_output_into_messages(token_ids: Iterable[int]):
-    parser = get_streamable_parser_for_assistant()
-    for token_id in token_ids:
-        parser.process(token_id)
-    return parser

@@ -6,23 +6,32 @@ over the text tokens once and caches its K/V; a Generation (GEN) pathway
 cross-attends from noisy visual tokens to that cache at every denoising step.
 """
 
+import itertools
 import math
 from collections.abc import Iterable, Iterator, Sequence
+from functools import cache, lru_cache
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.kernel_api_logging import wrap_method_with_debug_kernel_once
 from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.diffusion import (
     can_use_fused_inplace_qknorm_rope,
     fused_qknorm_rope_pack_kv,
 )
+from sglang.kernels.ops.gemm.sm120_bf16 import (
+    Sm120Bf16Linear,
+    linear_bf16_cublaslt,
+    linear_bf16_quack,
+)
 from sglang.multimodal_gen.configs.models.dits.cosmos3video import Cosmos3VideoConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_conditioning
 from sglang.multimodal_gen.runtime.distributed import (
+    get_local_torch_device,
     get_sp_group,
     get_sp_world_size,
     get_tp_world_size,
@@ -60,13 +69,20 @@ from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
-from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.srt.utils import add_prefix
+from sglang.srt.environ import envs
+from sglang.srt.layers.utils.common import add_prefix
 
 logger = init_logger(__name__)
 
@@ -79,6 +95,7 @@ def _can_enable_t1_fused_qk_norm_rope(
     *,
     is_blackwell: bool,
     is_hopper: bool,
+    is_sm121: bool,
     hidden_act: str,
     tp_size: int,
     sp_size: int,
@@ -89,11 +106,44 @@ def _can_enable_t1_fused_qk_norm_rope(
         return False
     if is_blackwell:
         return True
+    if is_sm121:
+        shape = (hidden_act, hidden_size)
+        return (
+            tp_size == 1 and sp_size == 1 and shape in (("relu2", 2048), ("silu", 4096))
+        )
     if not is_hopper or sp_size != 1:
         return False
     if tp_size == 1:
         return hidden_act != "relu2" or hidden_size == 2048
     return tp_size == 2 and hidden_act == "silu" and hidden_size == 5120
+
+
+def sequence_shard_padding(seq_len: int, world_size: int) -> int:
+    """Tokens appended so a sequence splits evenly over ``world_size`` ranks."""
+    if world_size <= 1:
+        return 0
+    return (-seq_len) % world_size
+
+
+def shard_sequence(
+    tensor: torch.Tensor, world_size: int, rank: int, *, dim: int, pad_last: bool
+) -> torch.Tensor:
+    """This rank's contiguous shard of ``tensor`` along ``dim``.
+
+    The sequence is first padded to a multiple of ``world_size`` by repeating the
+    last entry (``pad_last``, for positions) or with zeros (for tokens).
+    """
+    if world_size <= 1:
+        return tensor
+    pad = sequence_shard_padding(tensor.shape[dim], world_size)
+    if pad:
+        tail = tensor.narrow(dim, tensor.shape[dim] - 1, 1)
+        filler = tail.expand(*[pad if i == dim else -1 for i in range(tensor.ndim)])
+        if not pad_last:
+            filler = torch.zeros_like(filler)
+        tensor = torch.cat([tensor, filler], dim=dim)
+    local = tensor.shape[dim] // world_size
+    return tensor.narrow(dim, rank * local, local).contiguous()
 
 
 # -----------------------------------------------------------------------------
@@ -736,6 +786,13 @@ class Cosmos3CausalAttention(nn.Module):
 # -----------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=64)
+def _cu_seqlens_on_device(
+    bounds: tuple[int, ...], device: torch.device
+) -> torch.Tensor:
+    return torch.tensor(bounds, dtype=torch.int32, device=device)
+
+
 class Cosmos3CrossAttention(nn.Module):
     """Generation pathway: cross-attention where visual Q attends to all K/V."""
 
@@ -748,6 +805,7 @@ class Cosmos3CrossAttention(nn.Module):
         prefix: str = "",
         quant_config: QuantizationConfig | None = None,
         supported_attention_backends: set | None = None,
+        default_attention_backend: AttentionBackendEnum | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -775,10 +833,12 @@ class Cosmos3CrossAttention(nn.Module):
 
         self.attn = USPAttention(
             num_heads=self.local_num_attention_heads,
+            global_num_heads=num_attention_heads,
             head_size=head_dim,
             num_kv_heads=self.local_num_key_value_heads,
             causal=False,
             supported_attention_backends=supported_attention_backends,
+            default_attention_backend=default_attention_backend,
             prefix=add_prefix("attn", prefix),
             is_cross_attention=True,
         )
@@ -786,8 +846,8 @@ class Cosmos3CrossAttention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        k_und: torch.Tensor,
-        v_und: torch.Tensor,
+        k_und: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        v_und: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         cos_sin_cache: torch.Tensor,
         rope_cache_positions: torch.Tensor,
         use_fused_qk_norm_rope: bool,
@@ -798,12 +858,15 @@ class Cosmos3CrossAttention(nn.Module):
 
         Args:
             hidden_states: [B, S_gen_local, hidden_size] visual tokens (may be sharded)
-            k_und: [B, S_und, H_kv_local, D] UND keys (replicated over SP)
-            v_und: [B, S_und, H_kv_local, D] UND values (replicated over SP)
+            k_und: [B, S_und, H_kv_local, D] UND keys (replicated over SP), or a
+                ``(k_u, k_c)`` pair of per-branch ragged prefixes for single-SP
+                batched CFG
+            v_und: [B, S_und, H_kv_local, D] UND values, or matching ``(v_u, v_c)``
             cos_sin_cache: [B*S_gen_local, D] local rows of [cos, sin]
             rope_cache_positions: identity row positions into cos_sin_cache
         """
         batch_size, seq_len_gen = hidden_states.shape[:2]
+        is_ragged_und = isinstance(k_und, tuple)
 
         qkv, _ = self.to_qkv(hidden_states)
         qkv = qkv.view(
@@ -828,7 +891,8 @@ class Cosmos3CrossAttention(nn.Module):
         ]
 
         use_fused_kv_pack = (
-            use_fused_qk_norm_rope
+            not is_ragged_und
+            and use_fused_qk_norm_rope
             and multiview_layout is None
             and q.device.type == "cuda"
             and get_sp_world_size() == 1
@@ -881,6 +945,8 @@ class Cosmos3CrossAttention(nn.Module):
             # replaces the dense [UND | GEN] key layout; the subclass applies
             # the Ulysses collectives itself.
             out = self._forward_multiview(q, k, v, k_und, v_und, multiview_layout)
+        elif is_ragged_und:
+            out = self._forward_ragged_prefix_attention(q, k, v, k_und, v_und)
         elif not use_fused_kv_pack:
             # K/V = [UND prefix (replicated on SP ranks) | GEN suffix].
             # USPAttention applies the configured backend and SP collectives.
@@ -888,6 +954,96 @@ class Cosmos3CrossAttention(nn.Module):
         out = out.reshape(batch_size, seq_len_gen, -1)
         out, _ = self.to_out(out)
         return out
+
+    def _forward_ragged_prefix_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_und: tuple[torch.Tensor, torch.Tensor],
+        v_und: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """Attend batched CFG branches against unequal-length UND prefixes without padding."""
+        k_u, k_c = k_und
+        v_u, v_c = v_und
+        batch_size, seq_len_gen = q.shape[:2]
+        branch_batch = k_u.shape[0]
+        if k_c.shape[0] != branch_batch or 2 * branch_batch != batch_size:
+            raise ValueError(
+                "Ragged CFG prefixes must split the batch evenly, got "
+                f"batch_size={batch_size}, prefixes=({k_u.shape[0]}, {k_c.shape[0]})."
+            )
+        attn_impl = self.attn.attn_impl
+        if (
+            getattr(attn_impl, "supports_asymmetric_varlen", False)
+            and q.device.type == "cuda"
+            and not torch.compiler.is_compiling()
+            and q.dtype
+            == k.dtype
+            == v.dtype
+            == k_u.dtype
+            == k_c.dtype
+            == v_u.dtype
+            == v_c.dtype
+        ):
+            seq_u = k_u.shape[1]
+            seq_c = k_c.shape[1]
+            q_var = q.reshape(
+                batch_size * seq_len_gen, self.local_num_attention_heads, self.head_dim
+            )
+            if branch_batch == 1:
+                k_var = torch.cat((k_u[0], k[0], k_c[0], k[1]), dim=0)
+                v_var = torch.cat((v_u[0], v[0], v_c[0], v[1]), dim=0)
+                cu_q_bounds = (0, seq_len_gen, 2 * seq_len_gen)
+                cu_k_bounds = (
+                    0,
+                    seq_u + seq_len_gen,
+                    seq_u + seq_c + 2 * seq_len_gen,
+                )
+            else:
+                k_pieces: list[torch.Tensor] = []
+                v_pieces: list[torch.Tensor] = []
+                k_lens: list[int] = []
+                for b in range(branch_batch):
+                    k_pieces.extend((k_u[b], k[b]))
+                    v_pieces.extend((v_u[b], v[b]))
+                    k_lens.append(seq_u + seq_len_gen)
+                for b in range(branch_batch):
+                    k_pieces.extend((k_c[b], k[branch_batch + b]))
+                    v_pieces.extend((v_c[b], v[branch_batch + b]))
+                    k_lens.append(seq_c + seq_len_gen)
+                k_var = torch.cat(k_pieces, dim=0)
+                v_var = torch.cat(v_pieces, dim=0)
+                cu_q_bounds = tuple(i * seq_len_gen for i in range(batch_size + 1))
+                cu_k_bounds = tuple(itertools.accumulate(k_lens, initial=0))
+            cu_q = _cu_seqlens_on_device(cu_q_bounds, q.device)
+            cu_k = _cu_seqlens_on_device(cu_k_bounds, q.device)
+            out = attn_impl.forward_varlen(
+                q_var,
+                k_var,
+                v_var,
+                cu_seqlens=cu_q,
+                max_seqlen=seq_len_gen,
+                cu_seqlens_host=cu_q_bounds,
+                cu_seqlens_k=cu_k,
+                max_seqlen_k=max(seq_u, seq_c) + seq_len_gen,
+                cu_seqlens_k_host=cu_k_bounds,
+            )
+            return out.view(
+                batch_size, seq_len_gen, self.local_num_attention_heads, self.head_dim
+            )
+
+        out_u = self.attn.forward(
+            q[:branch_batch],
+            torch.cat((k_u, k[:branch_batch]), dim=1),
+            torch.cat((v_u, v[:branch_batch]), dim=1),
+        )
+        out_c = self.attn.forward(
+            q[branch_batch:],
+            torch.cat((k_c, k[branch_batch:]), dim=1),
+            torch.cat((v_c, v[branch_batch:]), dim=1),
+        )
+        return torch.cat((out_u, out_c), dim=0)
 
     def _forward_multiview(
         self,
@@ -984,6 +1140,51 @@ class Cosmos3UndDecoderLayer(nn.Module):
 # -----------------------------------------------------------------------------
 
 
+@cache
+def _sm120_gemm_device_supported(index: int) -> bool:
+    prop = torch.cuda.get_device_properties(index)
+    return (prop.major, prop.minor, prop.multi_processor_count) == (12, 0, 188)
+
+
+class _Sm120LinearMethod(UnquantizedLinearMethod):
+    # Coarse M sweeps on 188-SM RTX PRO 6000, cuBLAS 13.1.1.3. Intervals
+    # are inclusive; gaps keep native GEMM where gains are small or negative.
+    # N/K describe the model's projections, not the shared kernel's contract.
+    _backend_ranges = {
+        (24576, 4096): ((64, 2048, linear_bf16_quack),),
+        (4096, 12288): ((64, 512, linear_bf16_quack),),
+        (6144, 4096): (
+            (193, 384, linear_bf16_quack),
+            (385, 448, linear_bf16_cublaslt),
+            (449, 640, linear_bf16_quack),
+            (1024, 2048, linear_bf16_quack),
+        ),
+        (4096, 4096): ((128, 2048, linear_bf16_quack),),
+    }
+
+    def __init__(self):
+        self._gemm = Sm120Bf16Linear()
+
+    def apply(self, layer, x, bias=None):
+        if (
+            not torch.compiler.is_compiling()
+            and request_allows_lossless()
+            and x.device.type == "cuda"
+            and x.ndim >= 2
+            and x.shape[-1] > 0
+        ):
+            m = x.numel() // x.shape[-1]
+            for lower, upper, backend in self._backend_ranges.get(
+                tuple(layer.weight.shape), ()
+            ):
+                if lower <= m <= upper and _sm120_gemm_device_supported(x.device.index):
+                    out = self._gemm(x, layer.weight, bias, backend=backend)
+                    if out is not None:
+                        return out
+                    break
+        return super().apply(layer, x, bias)
+
+
 class Cosmos3GenDecoderLayer(nn.Module):
     """Generation pathway decoder layer: cross-attention + MLP."""
 
@@ -1024,11 +1225,25 @@ class Cosmos3GenDecoderLayer(nn.Module):
             quant_config=quant_config,
         )
 
+        if envs.SGLANG_OPT_COSMOS3_SM120_GEMM.get():
+            for projection in self.modules():
+                if (
+                    isinstance(projection, (ColumnParallelLinear, RowParallelLinear))
+                    and projection.tp_size == 1
+                    and type(projection.quant_method) is UnquantizedLinearMethod
+                ):
+                    projection.quant_method = _Sm120LinearMethod()
+                    wrap_method_with_debug_kernel_once(
+                        projection.quant_method,
+                        "apply",
+                        op_name="diffusion.quant_method._Sm120LinearMethod.apply",
+                    )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
-        k_und: torch.Tensor,
-        v_und: torch.Tensor,
+        k_und: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        v_und: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         cos_sin_cache: torch.Tensor,
         rope_cache_positions: torch.Tensor,
         use_fused_qk_norm_rope: bool,
@@ -1219,6 +1434,7 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         # Ulysses sequence parallelism. When CFG-parallel is also enabled
         # the SP group only spans ranks that share a CFG context (cond or
         # uncond), so ``sp_size`` here is the per-context shard count.
+        self.tp_size = get_tp_world_size()
         self.sp_size = get_sp_world_size()
         self.sp_group = get_sp_group() if self.sp_size > 1 else None
         self.sp_rank = self.sp_group.rank_in_group if self.sp_group else 0
@@ -1489,6 +1705,15 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         vis_pos_ids = torch.stack(vis_pos_list, dim=1).to(device)
         return text_pos_ids, vis_pos_ids
 
+    @property
+    def supports_ragged_cfg_batching(self) -> bool:
+        """Whether this transformer can batch CFG branches with unequal text lengths."""
+        return (
+            type(self) is Cosmos3OmniTransformer
+            and self.sp_size == 1
+            and self.tp_size == 1
+        )
+
     def reset_cache(self, cache_key: str | None = None):
         """Reset cached K/V from UND pathway.
 
@@ -1501,18 +1726,86 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             self.cached_kv = {}
             self.cached_gen_rope_inputs = {}
         else:
-            # Reset specific cache
+            # Reset specific cache and any derived combined ragged RoPE entries
             if cache_key in self.cached_kv:
                 del self.cached_kv[cache_key]
             if cache_key in self.cached_gen_rope_inputs:
                 del self.cached_gen_rope_inputs[cache_key]
+            for key in [
+                k for k in self.cached_gen_rope_inputs if k.startswith("__ragged__:")
+            ]:
+                del self.cached_gen_rope_inputs[key]
 
-    def _ensure_cache_dicts(self):
-        """Ensure cache dictionaries exist (for backwards compatibility)."""
-        if not isinstance(self.cached_kv, dict):
-            self.cached_kv = {}
-        if not isinstance(self.cached_gen_rope_inputs, dict):
-            self.cached_gen_rope_inputs = {}
+    def _ensure_und_kv_and_rope_cache(
+        self,
+        *,
+        cache_key: str,
+        text_ids: torch.Tensor,
+        text_mask: torch.Tensor,
+        max_text_seq_len: int | None,
+        T: int,
+        Hp: int,
+        Wp: int,
+        fps: float | None,
+        device: torch.device,
+        hidden_dtype: torch.dtype,
+        sound_frames: int,
+        action_frames: int,
+        action_fps: float | None,
+        action_start_frame_offset: int,
+        control_frame_counts: Sequence[int],
+        share_vision_temporal_positions: bool,
+        temporal_position_period: int | None,
+        sequence_shard_enabled: bool,
+        enable_t1_fused_qk_norm_rope: bool,
+    ) -> None:
+        if cache_key in self.cached_kv and cache_key in self.cached_gen_rope_inputs:
+            return
+        if max_text_seq_len is None:
+            max_text_seq_len = int(text_mask.sum(dim=1).max().item())
+        if max_text_seq_len < text_ids.shape[1]:
+            text_ids = text_ids[:, :max_text_seq_len]
+            text_mask = text_mask[:, :max_text_seq_len]
+        text_pos_ids, vis_pos_ids = self._compute_rope_position_ids(
+            text_mask,
+            T,
+            Hp,
+            Wp,
+            fps,
+            device,
+            sound_frames=sound_frames,
+            action_frames=action_frames,
+            action_fps=action_fps if action_fps is not None else fps,
+            action_start_frame_offset=action_start_frame_offset,
+            control_frames=control_frame_counts,
+            share_vision_temporal_positions=share_vision_temporal_positions,
+            temporal_position_period=temporal_position_period,
+        )
+        # UND K/V cache is kept FULL on all ranks (not sharded). Text
+        # sequence is short, so memory impact is minimal, and the GEN
+        # cross-attention needs the full K/V on every SP rank.
+        self.cached_kv[cache_key] = self.language_model(
+            text_ids, text_mask, text_pos_ids
+        )
+        if sequence_shard_enabled:
+            vis_pos_ids = shard_sequence(
+                vis_pos_ids, self.sp_size, self.sp_rank, dim=2, pad_last=True
+            )
+        cos_sin_gen, gen_rope_cache_positions = (
+            self.language_model.rotary_emb.build_rope_cache_inputs(
+                vis_pos_ids, cache_dtype=hidden_dtype
+            )
+        )
+        if enable_t1_fused_qk_norm_rope:
+            # build_rope_cache_inputs already rounds through cache_dtype
+            # before returning FP32 storage. Keep that rounded cache in the
+            # activation dtype so the exact fused QKNorm+RoPE kernel can
+            # consume it without repeating the cast in every GEN layer.
+            cos_sin_gen = cos_sin_gen.to(hidden_dtype)
+        self.cached_gen_rope_inputs[cache_key] = (
+            cos_sin_gen,
+            gen_rope_cache_positions,
+        )
 
     def forward(
         self,
@@ -1537,6 +1830,9 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         transfer_share_vision_temporal_positions: bool = True,
         temporal_position_period: int | None = None,
         multiview_layout: Any | None = None,
+        cfg_text_branches: (
+            Sequence[tuple[str, torch.Tensor, torch.Tensor, int | None]] | None
+        ) = None,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Forward pass for denoising.
@@ -1585,25 +1881,33 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             [B, C, T, H, W] velocity prediction, or a tuple
             (video_pred, ...) with extra tensors when action/sound are active.
         """
-        if text_ids is None or text_mask is None:
+        is_ragged_cfg = cfg_text_branches is not None
+        if not is_ragged_cfg and (text_ids is None or text_mask is None):
             raise ValueError("Cosmos3 requires text_ids and text_mask to be passed")
 
         batch_size, C, T, H, W = hidden_states.shape
         Hp, Wp, _, _ = self._pad_to_patch_size(H, W)
-        if max_text_seq_len is None:
-            max_text_seq_len = int(text_mask.sum(dim=1).max().item())
-        if max_text_seq_len < text_ids.shape[1]:
-            text_ids = text_ids[:, :max_text_seq_len]
-            text_mask = text_mask[:, :max_text_seq_len]
+        if is_ragged_cfg:
+            if len(cfg_text_branches) != 2:
+                raise ValueError(
+                    f"cfg_text_branches requires exactly 2 branches, got {len(cfg_text_branches)}."
+                )
+            if self.sp_size > 1 or multiview_layout is not None:
+                raise ValueError(
+                    "Ragged batched CFG requires single-SP dense cross-attention."
+                )
+            b0_bs = cfg_text_branches[0][1].shape[0]
+            b1_bs = cfg_text_branches[1][1].shape[0]
+            if b0_bs != b1_bs or b0_bs + b1_bs != batch_size:
+                raise ValueError(
+                    "cfg_text_branches batch sizes must split hidden_states evenly, "
+                    f"got {(b0_bs, b1_bs)} for batch_size={batch_size}."
+                )
 
         sound_frames = sound_latents.shape[-1] if sound_latents is not None else 0
 
         action_frames = 0
         if action_latents is not None:
-            if self.sp_size > 1:
-                raise NotImplementedError(
-                    "Cosmos3 action generation does not support sequence parallelism yet"
-                )
             action_frames = action_latents.shape[1]
             if action_domain_ids is None:
                 action_domain_ids = torch.zeros(
@@ -1678,32 +1982,18 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             # Video-only: shard the visual tokens, then add the timestep
             # embedding on the local shard.
             if sequence_shard_enabled:
-                if seq_len_orig % self.sp_size != 0:
-                    seq_shard_pad = self.sp_size - (seq_len_orig % self.sp_size)
-                    pad = torch.zeros(
-                        (batch_size, seq_shard_pad, hidden_gen.shape[2]),
-                        dtype=hidden_gen.dtype,
-                        device=hidden_gen.device,
-                    )
-                    hidden_gen = torch.cat([hidden_gen, pad], dim=1)
-                    if token_noisy_mask is not None:
-                        mask_pad = torch.zeros(
-                            (batch_size, seq_shard_pad, 1),
-                            dtype=token_noisy_mask.dtype,
-                            device=token_noisy_mask.device,
-                        )
-                        token_noisy_mask = torch.cat(
-                            [token_noisy_mask, mask_pad], dim=1
-                        )
-                local_seq_len = hidden_gen.shape[1] // self.sp_size
-                hidden_gen = hidden_gen.view(
-                    batch_size, self.sp_size, local_seq_len, hidden_gen.shape[2]
+                seq_shard_pad = sequence_shard_padding(seq_len_orig, self.sp_size)
+                hidden_gen = shard_sequence(
+                    hidden_gen, self.sp_size, self.sp_rank, dim=1, pad_last=False
                 )
-                hidden_gen = hidden_gen[:, self.sp_rank, :, :]
                 if token_noisy_mask is not None:
-                    token_noisy_mask = token_noisy_mask.view(
-                        batch_size, self.sp_size, local_seq_len, 1
-                    )[:, self.sp_rank, :, :]
+                    token_noisy_mask = shard_sequence(
+                        token_noisy_mask,
+                        self.sp_size,
+                        self.sp_rank,
+                        dim=1,
+                        pad_last=False,
+                    )
             if token_noisy_mask is not None:
                 hidden_gen = hidden_gen + time_embed.unsqueeze(1) * token_noisy_mask
             else:
@@ -1751,21 +2041,12 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
 
             seq_len_orig = hidden_gen.shape[1]
             if sequence_shard_enabled:
-                if seq_len_orig % self.sp_size != 0:
-                    seq_shard_pad = self.sp_size - (seq_len_orig % self.sp_size)
-                    pad = torch.zeros(
-                        (batch_size, seq_shard_pad, hidden_gen.shape[2]),
-                        dtype=hidden_gen.dtype,
-                        device=hidden_gen.device,
-                    )
-                    hidden_gen = torch.cat([hidden_gen, pad], dim=1)
-                local_seq_len = hidden_gen.shape[1] // self.sp_size
-                hidden_gen = hidden_gen.view(
-                    batch_size, self.sp_size, local_seq_len, hidden_gen.shape[2]
+                # The zero pad lands after the last modality (action or sound)
+                # and is dropped again after the post-loop all-gather.
+                seq_shard_pad = sequence_shard_padding(seq_len_orig, self.sp_size)
+                hidden_gen = shard_sequence(
+                    hidden_gen, self.sp_size, self.sp_rank, dim=1, pad_last=False
                 )
-                hidden_gen = hidden_gen[:, self.sp_rank, :, :]
-
-        self._ensure_cache_dicts()
 
         # The T=1 fused path is faster on Blackwell. It also benefits the
         # single-GPU Hopper Nano (SwiGLU) and Edge (2048-wide dense) workloads,
@@ -1774,6 +2055,10 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         enable_t1_fused_qk_norm_rope = T == 1 and _can_enable_t1_fused_qk_norm_rope(
             is_blackwell=current_platform.is_blackwell(),
             is_hopper=current_platform.is_hopper(),
+            is_sm121=(
+                current_platform.is_cuda()
+                and current_platform.get_device_capability() == (12, 1)
+            ),
             hidden_act=self.hidden_act,
             hidden_size=self.hidden_size,
             tp_size=get_tp_world_size(),
@@ -1781,64 +2066,71 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             is_compiled=self._gen_layers_torch_compiled,
         )
 
-        # Compute UND K/V cache for this cache_key if not already cached
-        # This allows reusing the cache across denoising steps for the same text
-        if (
-            cache_key not in self.cached_kv
-            or cache_key not in self.cached_gen_rope_inputs
-        ):
-            text_pos_ids, vis_pos_ids = self._compute_rope_position_ids(
-                text_mask,
-                T,
-                Hp,
-                Wp,
-                fps,
-                hidden_states.device,
-                sound_frames=sound_frames,
-                action_frames=action_frames,
-                action_fps=action_fps if action_fps is not None else fps,
-                action_start_frame_offset=action_start_frame_offset,
-                control_frames=control_frame_counts,
-                share_vision_temporal_positions=(
-                    transfer_share_vision_temporal_positions
-                ),
-                temporal_position_period=temporal_position_period,
-            )
-            # UND K/V cache is kept FULL on all ranks (not sharded). Text
-            # sequence is short, so memory impact is minimal, and the GEN
-            # cross-attention needs the full K/V on every SP rank.
-            self.cached_kv[cache_key] = self.language_model(
-                text_ids, text_mask, text_pos_ids
-            )
-            if sequence_shard_enabled:
-                if seq_shard_pad > 0:
-                    pad_pos = vis_pos_ids[:, :, -1:].expand(-1, -1, seq_shard_pad)
-                    vis_pos_ids = torch.cat([vis_pos_ids, pad_pos], dim=2)
-                vis_pos_ids = vis_pos_ids.view(
-                    3, batch_size, self.sp_size, local_seq_len
-                )[:, :, self.sp_rank, :]
-            cos_sin_gen, gen_rope_cache_positions = (
-                self.language_model.rotary_emb.build_rope_cache_inputs(
-                    vis_pos_ids, cache_dtype=hidden_gen.dtype
+        # Compute UND K/V cache if not already cached so denoising steps reuse it.
+        cache_common_kwargs = {
+            "T": T,
+            "Hp": Hp,
+            "Wp": Wp,
+            "fps": fps,
+            "device": hidden_states.device,
+            "hidden_dtype": hidden_gen.dtype,
+            "sound_frames": sound_frames,
+            "action_frames": action_frames,
+            "action_fps": action_fps,
+            "action_start_frame_offset": action_start_frame_offset,
+            "control_frame_counts": control_frame_counts,
+            "share_vision_temporal_positions": transfer_share_vision_temporal_positions,
+            "temporal_position_period": temporal_position_period,
+            "sequence_shard_enabled": sequence_shard_enabled,
+            "enable_t1_fused_qk_norm_rope": enable_t1_fused_qk_norm_rope,
+        }
+        if is_ragged_cfg:
+            branch_keys: list[str] = []
+            for b_key, b_ids, b_mask, b_len in cfg_text_branches:
+                self._ensure_und_kv_and_rope_cache(
+                    cache_key=b_key,
+                    text_ids=b_ids,
+                    text_mask=b_mask,
+                    max_text_seq_len=b_len,
+                    **cache_common_kwargs,
                 )
+                branch_keys.append(b_key)
+            b0_key, b1_key = branch_keys
+            combined_rope_key = f"__ragged__:{b0_key}:{b1_key}"
+            if combined_rope_key not in self.cached_gen_rope_inputs:
+                cos_sin_0, _ = self.cached_gen_rope_inputs[b0_key]
+                cos_sin_1, _ = self.cached_gen_rope_inputs[b1_key]
+                cos_sin_combined = torch.cat((cos_sin_0, cos_sin_1), dim=0)
+                pos_combined = torch.arange(
+                    cos_sin_combined.shape[0],
+                    device=cos_sin_combined.device,
+                    dtype=torch.int64,
+                )
+                self.cached_gen_rope_inputs[combined_rope_key] = (
+                    cos_sin_combined,
+                    pos_combined,
+                )
+            cos_sin_gen, gen_rope_cache_positions = self.cached_gen_rope_inputs[
+                combined_rope_key
+            ]
+            cached_kv_b0 = self.cached_kv[b0_key]
+            cached_kv_b1 = self.cached_kv[b1_key]
+        else:
+            self._ensure_und_kv_and_rope_cache(
+                cache_key=cache_key,
+                text_ids=text_ids,
+                text_mask=text_mask,
+                max_text_seq_len=max_text_seq_len,
+                **cache_common_kwargs,
             )
-            if enable_t1_fused_qk_norm_rope:
-                # build_rope_cache_inputs already rounds through cache_dtype
-                # before returning FP32 storage. Keep that rounded cache in the
-                # activation dtype so the exact fused QKNorm+RoPE kernel can
-                # consume it without repeating the cast in every GEN layer.
-                cos_sin_gen = cos_sin_gen.to(hidden_gen.dtype)
-            self.cached_gen_rope_inputs[cache_key] = (
-                cos_sin_gen,
-                gen_rope_cache_positions,
-            )
-
-        cos_sin_gen, gen_rope_cache_positions = self.cached_gen_rope_inputs[cache_key]
+            cos_sin_gen, gen_rope_cache_positions = self.cached_gen_rope_inputs[
+                cache_key
+            ]
+            cached_kv_for_key = self.cached_kv[cache_key]
 
         # Run GEN layers. `residual` is threaded so each layer's
         # input_layernorm and post_attention_layernorm can use the
         # fused add+rmsnorm path instead of separate add + norm kernels.
-        cached_kv_for_key = self.cached_kv[cache_key]
         residual: torch.Tensor | None = None
         round_norm_before_rope = enable_t1_fused_qk_norm_rope
         use_fused_qk_norm_rope = T > 1 or (
@@ -1852,11 +2144,17 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
                 hidden_gen.dtype,
                 cos_sin_gen.dtype,
                 round_norm_before_rope=True,
-                pack_kv=True,
+                pack_kv=not is_ragged_cfg,
             )
         )
         for i, layer in enumerate(self.gen_layers):
-            k_und, v_und = cached_kv_for_key[i]
+            if is_ragged_cfg:
+                k_u, v_u = cached_kv_b0[i]
+                k_c, v_c = cached_kv_b1[i]
+                k_und: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = (k_u, k_c)
+                v_und: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = (v_u, v_c)
+            else:
+                k_und, v_und = cached_kv_for_key[i]
             hidden_gen, residual = layer(
                 hidden_gen,
                 k_und,
@@ -2004,8 +2302,8 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             yield from _try_emit(linear_target)
 
     def post_load_weights(self, target_dtype: torch.dtype = torch.bfloat16) -> None:
-        """Cast non-quantized parameters to their preferred dtypes and rebuild
-        meta-device buffers.
+        """Cast non-quantized parameters to their preferred dtypes,
+        and rebuild the RoPE buffer.
 
         Time-embedder stays in float32 for numerical stability; embeddings and
         the VAE/LLM bridge linears go to ``target_dtype``. Quantized modules
@@ -2013,22 +2311,34 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         on them would cast their FP8 weights back to BF16/FP32 and break the
         quant kernels.
 
-        Also re-materializes the RoPE ``inv_freq`` buffer, which can land on
-        the meta device when the model is constructed under a meta context.
+        Also rebuilds the RoPE ``inv_freq`` buffer from powers computed on
+        ``get_local_torch_device()``, and places it on the DiT's device.
         """
         # Get the actual device from a loaded parameter
         device = next(self.parameters()).device
 
-        # Recompute RoPE inv_freq buffer on the correct device
-        # This is needed because model is created in meta device context
+        # Compute RoPE on the runtime device so offload preserves resident values
         rotary_emb = self.language_model.rotary_emb
-        if rotary_emb.inv_freq.is_meta:
-            dim = rotary_emb.head_dim
-            inv_freq = 1.0 / (
-                self.rope_theta
-                ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
+        dim = rotary_emb.head_dim
+        runtime_device = get_local_torch_device()
+        if current_platform.is_cuda() and dim & (dim - 1) == 0:
+            # CUDA logspace matches pow for power-of-two dims without its cold load.
+            # CPU and CUDA reciprocals round identically for these FP32 powers.
+            powers = torch.logspace(
+                start=0,
+                end=(dim - 2) / dim,
+                steps=dim // 2,
+                base=self.rope_theta,
+                dtype=torch.float32,
+                device=runtime_device,
             )
-            rotary_emb.register_buffer("inv_freq", inv_freq, persistent=False)
+            inv_freq = powers.to(device).reciprocal()
+        else:
+            exponents = torch.arange(
+                start=0, end=dim, step=2, dtype=torch.float32, device=runtime_device
+            )
+            inv_freq = (1.0 / (self.rope_theta ** (exponents / dim))).to(device)
+        rotary_emb.register_buffer("inv_freq", inv_freq, persistent=False)
 
         # Collect all quantized submodules so we can skip them during
         # dtype casts.  Calling .to(dtype) on a quantized layer would

@@ -1,5 +1,5 @@
 use super::*;
-use crate::cache_action::{CacheAction, MambaEvictExcessPathStates};
+use crate::cache_action::{CacheAction, DeviceFrees, MambaEvictExcessPathStates};
 use crate::components::{
     FULL, Family, FullComponent, MAMBA, MambaComponent, SWA, SwaComponent, native_family,
 };
@@ -62,7 +62,7 @@ impl TreeComponent<Vec<i64>> for DefaultComponentForTest {
         &self,
         tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
@@ -88,7 +88,7 @@ impl TreeComponent<Vec<i64>> for DefaultComponentForTest {
         &self,
         tree_core: &mut UnifiedTreeCore<Vec<i64>>,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -137,6 +137,8 @@ fn insert_overlap_default_consumes_nothing() {
             namespace: Default::default(),
             value: Tensor::from_slice(&[0i64, 1, 2]),
             mamba_value: None,
+            mamba_host_value: None,
+            allow_missing_mamba: false,
             prev_prefix_len: 0,
             swa_evicted_seqlen: 0,
             swa_branching_seqlen: None,
@@ -145,7 +147,6 @@ fn insert_overlap_default_consumes_nothing() {
             session_id: None,
             track_adopted_ranges: false,
         },
-        false,
         &mut InsertResult::default(),
         &mut Vec::new(),
     );
@@ -380,6 +381,12 @@ fn reused_drivers_count_the_configured_components_backing() {
         assert_eq!(counted.reclaimable_value_len(core.arena.node(root)), 0);
         assert_eq!(core.component_evictable_size(component_type), counted_len);
         core.try_sanity_check(&[], &[]).unwrap();
+        if component_type == FULL {
+            assert_eq!(
+                core.mark_write_back_queued(node_id, Vec::new()).unwrap(),
+                counted_len
+            );
+        }
 
         // These ordinary drivers must consult their configured wrapper's count.
         let receipt =

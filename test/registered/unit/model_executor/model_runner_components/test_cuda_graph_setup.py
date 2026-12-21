@@ -1,18 +1,25 @@
+import logging
 import sys
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
+from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.model_runner_components import cuda_graph_setup
 from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
-    _align_pipeline_layers,
-    capture_decode_graph,
     has_standard_gqa_for_all_local_layers,
     index_attention_layers_by_global_id,
+    release_graph_runners,
+)
+from sglang.srt.model_executor.runner import (
+    DecodeCudaGraphRunner,
+    EagerRunner,
+    PrefillCudaGraphRunner,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @pytest.mark.parametrize("width", [1, 6])
@@ -40,11 +47,11 @@ def test_cp_decode_dispatch_capture_buckets(
     model_overrides,
     expected,
 ):
+    from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
     from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
         get_batch_sizes_to_capture,
     )
     from sglang.srt.runtime_context import get_context
-    from sglang.srt.utils.common import get_cuda_graph_batch_size_alignment
 
     hf_config = SimpleNamespace(
         **{
@@ -100,12 +107,6 @@ def test_standard_gqa_gate_uses_pipeline_local_layer_range():
     )
 
 
-def test_standard_gqa_gate_is_unchanged_without_pipeline_parallelism():
-    assert has_standard_gqa_for_all_local_layers(
-        attention_layer_count=92, start_layer=0, end_layer=92
-    )
-
-
 def test_pipeline_attention_metadata_is_indexed_by_global_layer_id():
     layer23 = SimpleNamespace(layer_id=23)
     layer24 = SimpleNamespace(layer_id=24)
@@ -142,94 +143,71 @@ def test_reuse_tables_pass_through_but_distinct_duplicates_raise():
         )
 
 
-def test_draft_startup_preserves_runner_local_capture_sizes(monkeypatch, caplog):
-    """Startup must not reject local draft buckets using global TP alignment."""
-    from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
-        get_batch_sizes_to_capture,
+def test_shared_kv_layers_keep_distinct_graph_entries():
+    from sglang.srt.layers.radix_attention import RadixAttention
+
+    owner = RadixAttention(4, 16, 1.0, 2, layer_id=0)
+    shared = RadixAttention(4, 16, 1.0, 2, layer_id=0, graph_layer_id=1)
+    attention, companions = index_attention_layers_by_global_id(
+        [owner, shared], [None, None]
     )
-    from sglang.srt.runtime_context import get_context
-    from sglang.srt.utils import common
+    assert attention == [owner, shared]
+    assert companions == [None, None]
+    assert shared.layer_id == owner.layer_id == 0
 
-    capture_bs = [1, 2, 3, 4, 8]
-    # The capture decision reads the graph configuration and the MoE backends
-    # out of the bags.
-    override = get_context().override_server_args(
-        cuda_graph_config=SimpleNamespace(
-            decode=SimpleNamespace(backend="default", bs=capture_bs)
-        ),
-        enable_torch_compile=False,
-        enable_two_batch_overlap=False,
-    )
-    override.install()
+    duplicate = RadixAttention(4, 16, 1.0, 2, layer_id=0)
+    with pytest.raises(ValueError, match="duplicate attention layer_id: 0"):
+        index_attention_layers_by_global_id([owner, duplicate], [None, None])
 
-    class CustomGraphRunner:
-        def __init__(self, model_runner):
-            self.model_runner = model_runner
-            self.capture_bs, _ = get_batch_sizes_to_capture(
-                model_runner, 7, gathered_buffer_required=False
-            )
 
-    class TestModelRunner:
-        is_generation = True
-        device = "cuda"
-        gpu_id = 0
-        is_draft_worker = True
-        spec_algorithm = SimpleNamespace(is_speculative=lambda: True)
-        server_args = SimpleNamespace(model_impl="auto", dllm_algorithm=None)
-        req_to_token_pool = SimpleNamespace(size=32)
-
-        def decode_num_tokens_per_req(self):
-            return 7
-
-        def _decode_cuda_graph_runner_cls(self):
-            return CustomGraphRunner
-
-    model_runner = TestModelRunner()
-    monkeypatch.setattr(cuda_graph_setup, "check_cuda_graph_backend", lambda *_: False)
-    monkeypatch.setattr(cuda_graph_setup, "get_available_gpu_memory", lambda *_: 10.0)
-    monkeypatch.setattr(common, "require_gathered_buffer", lambda: True)
+def test_release_graph_runners_frees_only_graph_runners(monkeypatch, caplog):
+    """Eager and CPU runners have no graph backend, each runner is freed once,
+    and with nothing to free the device is left alone (shutdown calls this on
+    every platform). Anything that is not a runner is reported: its graphs,
+    if any, cannot be freed here."""
+    events = []
     monkeypatch.setattr(
-        common, "get_parallel", lambda: SimpleNamespace(attn_tp_size=16, attn_cp_size=1)
+        cuda_graph_setup,
+        "current_platform",
+        SimpleNamespace(synchronize=lambda: events.append("synchronize")),
     )
-    monkeypatch.setattr(
-        cuda_graph_setup.current_platform, "is_out_of_tree", lambda: False
-    )
 
-    try:
-        with caplog.at_level("INFO", logger=cuda_graph_setup.__name__):
-            capture = capture_decode_graph(model_runner=model_runner)
-
-        assert isinstance(capture.runner, CustomGraphRunner)
-        assert capture.runner.model_runner is model_runner
-        assert capture.runner.capture_bs == capture_bs
-        assert f"bs={capture_bs}" in caplog.text
-    finally:
-        override.restore()
-
-
-def test_align_pipeline_layers_uses_absolute_indices():
-    class PipelineStage:
-        start_layer = 3
-        end_layer = 5
-        layers = [object()] * 8
-
-    local_layers = ["layer-3", "layer-4"]
-    assert _align_pipeline_layers(local_layers, PipelineStage()) == [
-        None,
-        None,
-        None,
-        "layer-3",
-        "layer-4",
-        None,
-        None,
-        None,
-    ]
-    full_model = SimpleNamespace(layers=local_layers)
-    assert _align_pipeline_layers(local_layers, full_model) == local_layers
-    with pytest.raises(AssertionError, match="together"):
-        _align_pipeline_layers(
-            local_layers, SimpleNamespace(start_layer=0, layers=local_layers)
+    def graph_runner(runner_cls, name):
+        return MagicMock(
+            spec=runner_cls,
+            backend=SimpleNamespace(cleanup=lambda: events.append(f"cleanup {name}")),
         )
+
+    decode = graph_runner(DecodeCudaGraphRunner, "decode")
+    released = release_graph_runners(
+        runners=(
+            graph_runner(PrefillCudaGraphRunner, "prefill"),
+            None,
+            decode,
+            # A runner listed twice (an active adaptive state's) is freed once.
+            decode,
+        )
+    )
+    assert released == 2
+    assert events == [
+        "synchronize",
+        "cleanup prefill",
+        "cleanup decode",
+        "synchronize",
+    ]
+
+    events.clear()
+    with caplog.at_level(logging.WARNING, logger=cuda_graph_setup.logger.name):
+        released = release_graph_runners(
+            runners=(MagicMock(spec=EagerRunner), MagicMock(spec=CPUGraphRunner), None)
+        )
+        assert caplog.records == []
+        released += release_graph_runners(runners=(SimpleNamespace(runners=[]),))
+    assert released == 0
+    assert events == []
+    assert [r.getMessage() for r in caplog.records] == [
+        "Not releasing graphs held by SimpleNamespace: not a graph runner"
+    ]
 
 
 if __name__ == "__main__":

@@ -1,32 +1,35 @@
 """CPU contracts shared by the full and breakable prefill attention paths."""
 
 import sys
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 
+import sglang.srt.model_executor.runner_utils.prefill_graph as prefill_graph
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
-    breakable_cuda_graph as bcg,
+    use_breakable_capture_recorder,
 )
-from sglang.srt.model_executor.runner_utils import prefill_graph
 from sglang.srt.model_executor.runner_utils.forward_batch import (
-    get_forward_batch,
     set_forward_batch,
 )
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    PrefillAttentionBreaks,
+    PrefillAttentionState,
     get_prefill_raw_num_tokens,
     is_in_full_prefill_graph,
     prefill_graph_scope,
+    record_prefill_attention_breaks,
+    replay_prefill_attention_breaks,
+    restore_prefill_attention_state,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @contextmanager
@@ -145,167 +148,6 @@ def test_extra_kwargs_and_exception_restore():
     assert aux[0].shape == (4,)
 
 
-@pytest.mark.parametrize("tokens", [0, 2])
-@pytest.mark.parametrize("has_index_value", [False, True])
-def test_sparse_full_graph_two_outputs(tokens, has_index_value):
-    layer = RadixAttention(2, 3, 1.0, 2, 0)
-    batch = make_batch(tokens=tokens)
-    q = torch.zeros(4, 2, 3)
-    idx = torch.zeros(4, 1, 2)
-
-    def attention(q, k, v, layer, batch, save_kv_cache, **kwargs):
-        assert kwargs["idx_q"].shape == (tokens, 1, 2)
-        assert kwargs["idx_k"].shape == (tokens, 1, 2)
-        return (
-            torch.full((tokens, 1, 2), 5.0) if has_index_value else None,
-            torch.ones_like(q),
-        )
-
-    with attention_scope(
-        batch,
-        SimpleNamespace(forward=attention),
-        full_graph=True,
-        raw_num_tokens=tokens,
-    ):
-        index_output, output = layer(q, q, q, batch, idx_q=idx, idx_k=idx)
-    assert output.shape == (4, 6) and index_output.shape == (4, 2)
-    assert torch.all(output[:tokens] == 1)
-    assert torch.count_nonzero(output[tokens:]) == 0
-    if has_index_value:
-        assert torch.all(index_output[:tokens] == 5)
-    assert torch.count_nonzero(index_output[tokens:]) == 0
-
-
-@pytest.mark.parametrize("sparse", [False, True])
-def test_direct_backend_dispatch(sparse):
-    layer = RadixAttention(2, 3, 1.0, 2, 0)
-    batch = make_batch()
-    q = torch.zeros(4, 2, 3)
-    result = object()
-    backend = SimpleNamespace(forward=lambda *args, **kwargs: result)
-    with (
-        attention_scope(batch, backend),
-        patch(
-            "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
-            return_value=False,
-        ),
-    ):
-        kwargs = {"idx_q": q, "idx_k": q} if sparse else {}
-        assert layer(q, q, q, batch, **kwargs) is result
-
-
-@pytest.mark.parametrize("breakable", [False, True])
-@pytest.mark.parametrize("tokens", [0, 2])
-@pytest.mark.parametrize("zero_padded_tail", [False, True])
-def test_prefill_padding_policy_preserves_real_rows_and_idle_zeroing(
-    breakable, tokens, zero_padded_tail
-):
-    layer = RadixAttention(1, 2, 1.0, 1, 0)
-    batch = make_batch(tokens=tokens)
-    q = torch.zeros(4, 1, 2)
-    output = torch.full_like(q, float("nan"))
-    backend = SimpleNamespace(
-        forward=lambda query, *args, **kwargs: torch.ones_like(query)
-    )
-    with (
-        attention_scope(
-            batch,
-            backend,
-            full_graph=not breakable,
-            raw_num_tokens=tokens,
-            zero_padded_tail=zero_padded_tail,
-        ),
-        patch(
-            "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
-            return_value=breakable,
-        ),
-        patch(
-            "sglang.srt.layers.radix_attention.allocate_attention_outputs",
-            return_value=(output, None),
-        ),
-    ):
-        result = layer(q, q, q, batch)
-    assert result is output
-    assert torch.all(output[:tokens] == 1)
-    if zero_padded_tail or tokens == 0:
-        assert torch.count_nonzero(output[tokens:]) == 0
-    else:
-        assert torch.isnan(output[tokens:]).all()
-
-
-def test_output_dtype_follows_values():
-    layer = RadixAttention(2, 3, 1.0, 2, 0)
-    batch = make_batch()
-    q = torch.zeros(4, 2, 3, dtype=torch.float32)
-    v = q.to(torch.bfloat16)
-    backend = SimpleNamespace(
-        forward=lambda q, k, v, *args, **kwargs: torch.ones_like(v)
-    )
-    with attention_scope(batch, backend, full_graph=True, raw_num_tokens=2):
-        assert layer(q, q, v, batch).dtype == torch.bfloat16
-
-
-@pytest.mark.parametrize(
-    "return_lse,sparse", [(False, False), (True, False), (False, True)]
-)
-def test_attention_replay_uses_live_batch_and_static_output_buffers(return_lse, sparse):
-
-    layer = RadixAttention(2, 3, 1.0, 2, 0)
-    q = torch.zeros(4, 2, 3)
-    captured_batch = make_batch(return_lse=return_lse)
-    live_batch = make_batch(tokens=1, return_lse=return_lse)
-    seen = []
-
-    def attention(query, key, value, actual_layer, batch, save_kv_cache, **kwargs):
-        seen.append(batch)
-        out = torch.full_like(query, float(len(seen)))
-        lse = torch.full((query.shape[0], 2), float(len(seen)))
-        if sparse:
-            return torch.full_like(query, float(len(seen) + 2)), out
-        return (out, lse) if return_lse else out
-
-    graph = bcg.BreakableCUDAGraph()
-    capture = SimpleNamespace(
-        cuda_graph=graph,
-        _end_current_segment=lambda: None,
-        _begin_new_segment=lambda: None,
-    )
-    backend = SimpleNamespace(forward=attention)
-    with (
-        attention_scope(captured_batch, backend, raw_num_tokens=2),
-        patch(
-            "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
-            return_value=True,
-        ),
-    ):
-        token = bcg._current_capture_var.set(capture)
-        try:
-            kwargs = {"idx_q": q, "idx_k": q} if sparse else {}
-            result = layer(q, q, q, captured_batch, **kwargs)
-        finally:
-            bcg._current_capture_var.reset(token)
-    index_output = None
-    if sparse:
-        index_output, output = result
-        lse = None
-    else:
-        output, lse = result if return_lse else (result, None)
-    assert len(graph._break_fns) == 1
-    pointer = output.data_ptr()
-    index_pointer = index_output.data_ptr() if sparse else None
-    with attention_scope(live_batch, backend, raw_num_tokens=1):
-        graph._break_fns[0]()
-    assert seen == [live_batch]
-    assert output.data_ptr() == pointer
-    assert torch.all(output[:1] == 1) and torch.count_nonzero(output[1:]) == 0
-    if sparse:
-        assert index_output.data_ptr() == index_pointer
-        assert torch.all(index_output[:1] == 3)
-        assert torch.count_nonzero(index_output[1:]) == 0
-    if return_lse:
-        assert torch.all(lse[:1] == 1) and torch.count_nonzero(lse[1:]) == 0
-
-
 def test_prefill_graph_policy_restores_after_exception():
 
     with prefill_graph_scope(full_graph=True, raw_num_tokens=3):
@@ -320,56 +162,184 @@ def test_prefill_graph_policy_restores_after_exception():
     assert get_prefill_raw_num_tokens() is None
 
 
-@pytest.mark.parametrize("mode_name", ["DECODE", "TARGET_VERIFY", "DLLM_EXTEND"])
-@pytest.mark.parametrize("sparse", [False, True])
-def test_decode_bcg_without_prefill_scope_uses_backend(mode_name, sparse):
+MHA = PrefillAttentionState(
+    mha_one_shot=True, mha_return_lse=False, attn_attend_prefix_cache=False
+)
+PREFIX_PASS = PrefillAttentionState(
+    mha_one_shot=False, mha_return_lse=True, attn_attend_prefix_cache=True
+)
 
-    layer = RadixAttention(1, 2, 1.0, 1, 0)
-    batch = make_batch(tokens=4)
-    batch.forward_mode = ForwardMode[mode_name]
-    q = torch.zeros(4, 1, 2)
-    result = object()
-    backend = SimpleNamespace(forward=lambda *args, **kwargs: result)
+
+def make_state_batch():
+    """A batch in the default attention state, as load_batch builds each replay's."""
+    batch = make_batch()
+    batch.set_attn_attend_prefix_cache = lambda value: setattr(
+        batch, "attn_attend_prefix_cache", value
+    )
+    PrefillAttentionState().apply(batch)
+    return batch
+
+
+class _FakeCapture:
+    """Registers eager breaks the way a breakable graph capture does."""
+
+    def __init__(self):
+        self.breaks = []
+
+    def end_current_segment(self):
+        pass
+
+    def begin_next_segment(self):
+        pass
+
+    def register_eager_call(self, callback):
+        self.breaks.append(callback)
+
+    def retain_for_replay(self, value):
+        return value
+
+
+def state_recording_backend(seen):
+    def forward(q, k, v, layer, forward_batch, *args, **kwargs):
+        seen.append((layer, PrefillAttentionState.of(forward_batch)))
+        out = torch.zeros_like(q)
+        if forward_batch.mha_return_lse:
+            return out, torch.zeros(q.shape[0], q.shape[1])
+        return out
+
+    return SimpleNamespace(forward=forward)
+
+
+@contextmanager
+def breakable_capture_scope(batch, backend):
     with (
-        forward_context(ForwardContext(backend)),
+        attention_scope(batch, backend, raw_num_tokens=2),
         patch(
             "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
             return_value=True,
         ),
-        patch.object(layer, "_eager_attention") as eager,
     ):
-        with pytest.raises(RuntimeError, match="No forward batch"):
-            get_forward_batch()
-        kwargs = {"idx_q": q, "idx_k": q} if sparse else {}
-        assert layer(q, q, q, batch, **kwargs) is result
-        eager.assert_not_called()
+        yield
 
 
-@pytest.mark.parametrize("mode", [ForwardMode.DECODE, ForwardMode.TARGET_VERIFY])
-@pytest.mark.parametrize("forbid_context_read", [False, True])
-def test_compiled_forward_without_prefill_scope_does_not_read_context(
-    mode, forbid_context_read
-):
-    class Backend:
-        def forward(self, q, k, v, layer, batch, save_kv_cache, **kwargs):
-            return q + k + v
-
-    class UnreadableContext:
-        def get(self):
-            raise AssertionError("compiled dispatch must not read prefill ContextVar")
-
-    layer = RadixAttention(1, 2, 1.0, 1, 0)
-    batch = make_batch(tokens=4)
-    batch.forward_mode = mode
-    q = torch.ones(4, 1, 2)
+def test_breakable_replay_restores_each_captured_break_in_order():
+    """Capture records the state at each break it registers, per layer in order;
+    replay restores it at that break, so a layer that breaks twice in different
+    states replays both. An eager run outside the capture records nothing."""
+    first = RadixAttention(2, 3, 1.0, 2, 7)
+    second = RadixAttention(2, 3, 1.0, 2, 8)
+    q = torch.zeros(4, 2, 3)
+    capture = _FakeCapture()
+    batch = make_state_batch()
     with (
-        forward_context(ForwardContext(Backend())),
-        patch.object(prefill_graph, "_current", UnreadableContext())
-        if forbid_context_read
-        else nullcontext(),
+        breakable_capture_scope(batch, state_recording_backend([])),
+        record_prefill_attention_breaks() as breaks,
     ):
-        compiled = torch.compile(layer, backend="eager", fullgraph=True)
-        torch.testing.assert_close(compiled(q, q, q, batch), q * 3)
+        MHA.apply(batch)
+        first(q, q, q, batch, key_value_num_tokens=3)
+        with use_breakable_capture_recorder(capture):
+            for layer, state in (
+                (first, MHA),
+                (second, PrefillAttentionState()),
+                (first, PREFIX_PASS),
+            ):
+                state.apply(batch)
+                layer(q, q, q, batch, key_value_num_tokens=3)
+    assert breaks.states == {
+        first: [MHA, PREFIX_PASS],
+        second: [PrefillAttentionState()],
+    }
+    assert breaks.num_breaks == len(capture.breaks) == 3
+
+    seen = []
+    replay_batch = make_state_batch()
+    with (
+        attention_scope(replay_batch, state_recording_backend(seen), raw_num_tokens=2),
+        replay_prefill_attention_breaks(breaks, "graph 4"),
+    ):
+        for replay_break in capture.breaks:
+            replay_break()
+    assert seen == [
+        (first, MHA),
+        (second, PrefillAttentionState()),
+        (first, PREFIX_PASS),
+    ]
+
+
+def test_breakable_replay_runs_exactly_the_captured_breaks():
+    """A replay that runs more or fewer breaks of a layer than its capture
+    registered fails with what went wrong, and a complete one checks only a
+    count. An attention body that runs inside another break, for a layer that
+    registered none, reads the state the replay left; outside a replay nothing
+    is restored."""
+    layer = RadixAttention(2, 3, 1.0, 2, 7)
+    nested = RadixAttention(2, 3, 1.0, 2, 9)
+
+    class _NoWalk(dict):
+        def items(self):
+            raise AssertionError("a complete replay walked the layers")
+
+    # A replay that ran every break checks its count, not each layer.
+    batch = make_state_batch()
+    with replay_prefill_attention_breaks(
+        PrefillAttentionBreaks(states=_NoWalk({layer: [MHA, PREFIX_PASS]})), "graph 4"
+    ):
+        restore_prefill_attention_state(layer, batch)
+        restore_prefill_attention_state(layer, batch)
+    assert PrefillAttentionState.of(batch) == PREFIX_PASS
+
+    breaks = PrefillAttentionBreaks(states={layer: [MHA]})
+    batch = make_state_batch()
+    with pytest.raises(
+        RuntimeError,
+        match="graph 4 reached attention break 2 of RadixAttention 7, but its "
+        "capture registered 1",
+    ):
+        with replay_prefill_attention_breaks(breaks, "graph 4"):
+            restore_prefill_attention_state(layer, batch)
+            restore_prefill_attention_state(layer, batch)
+    with pytest.raises(
+        RuntimeError,
+        match=r"graph 4 did not run every attention break .*\(RadixAttention 7: "
+        r"0 of 1\)",
+    ):
+        with replay_prefill_attention_breaks(breaks, "graph 4"):
+            pass
+
+    seen = []
+    q = torch.zeros(4, 2, 3)
+    batch = make_state_batch()
+    with (
+        attention_scope(batch, state_recording_backend(seen), raw_num_tokens=2),
+        replay_prefill_attention_breaks(breaks, "graph 4"),
+    ):
+        restore_prefill_attention_state(layer, batch)
+        nested._eager_attention.run_eager(
+            q, q, q, torch.empty_like(q), key_value_num_tokens=3
+        )
+    assert seen == [(nested, MHA)]
+
+    batch = make_state_batch()
+    restore_prefill_attention_state(layer, batch)
+    assert PrefillAttentionState.of(batch) == PrefillAttentionState()
+
+
+def test_attention_break_captured_without_recording_warns_once():
+    """A breakable capture outside the prefill runner's recording leaves its
+    replay unable to restore state, which must not pass silently."""
+    prefill_graph._warn_unrecorded_attention_break.cache_clear()
+    layer = RadixAttention(2, 3, 1.0, 2, 7)
+    q = torch.zeros(4, 2, 3)
+    batch = make_state_batch()
+    with (
+        patch.object(prefill_graph, "logger") as logger,
+        breakable_capture_scope(batch, state_recording_backend([])),
+        use_breakable_capture_recorder(_FakeCapture()),
+    ):
+        layer(q, q, q, batch, key_value_num_tokens=3)
+        layer(q, q, q, batch, key_value_num_tokens=3)
+    logger.warning.assert_called_once()
+    assert "will not restore" in logger.warning.call_args.args[0]
 
 
 if __name__ == "__main__":

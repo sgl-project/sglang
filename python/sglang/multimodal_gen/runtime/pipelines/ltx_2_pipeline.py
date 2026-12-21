@@ -19,9 +19,11 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
     PipelineComponentLoader,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
-    ComponentResidencyStrategy,
     ComponentUse,
     ResidencyState,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+    ComponentResidencyStrategy,
 )
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
@@ -416,6 +418,18 @@ class _BaseLTX2Pipeline(LoRAPipeline):
         # model_index.json records absent optional components as [null, null].
         return bool(entry) and entry[0] is not None
 
+    def create_comfyui_stages(self, server_args: ServerArgs) -> None:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.comfyui_step import (
+            LTX2ComfyUIStepStage,
+        )
+
+        self.add_stage(
+            LTX2ComfyUIStepStage(
+                transformer=self.get_module("transformer"),
+                model_path=server_args.model_path,
+            )
+        )
+
     def initialize_pipeline(self, server_args: ServerArgs):
         orig = self.get_module("scheduler")
         scheduler_overrides: dict = {}
@@ -506,13 +520,14 @@ class LTX2TwoStageResidencyStrategy(ComponentResidencyStrategy):
         state: ResidencyState,
         *,
         preferred: bool,
-    ) -> None:
+    ) -> bool:
         if not preferred:
             self.finish_use(module, use, state)
-            return
+            return False
         phase = self._phase(use)
         if phase != self.manager._active_phase:
             self.enter_phase(phase)
+        return phase == self.manager._active_phase
 
     def enter_phase(self, phase: str) -> bool:
         return False
@@ -651,6 +666,8 @@ class LTX2TwoStageResidencyController:
 
 class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
     pipeline_name = "LTX2TwoStagePipeline"
+    # stage 2 mounts its own distilled LoRA
+    supports_request_lora = False
     STAGE_2_DISTILLED_SIGMA_VALUES = list(_SHARED_STAGE_2_DISTILLED_SIGMA_VALUES)
     STAGE_1_DISTILLED_LORA_STRENGTH = 0.0
     STAGE_2_DISTILLED_LORA_STRENGTH = 1.0
@@ -722,7 +739,7 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
         self._active_lora_signature = None
         self._use_premerged_stage2_transformer = False
         # set when original mode merges stage-1 distilled LoRA into the DiT base
-        # once at init (see _merge_stage1_distilled_into_base).
+        # once at init (see _maybe_merge_stage1_distilled_into_base).
         self._stage1_distilled_in_base = False
         self._stage1_distilled_base_strength: float | None = None
 

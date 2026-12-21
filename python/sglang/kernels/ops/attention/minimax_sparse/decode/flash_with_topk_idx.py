@@ -15,8 +15,10 @@ from ..common.utils import (
     _bitonic_merge,
     _sort_ids_ascending,
     check_sparse_kv_fp8,
+    grid_batch_size,
     robust_allocator,
     sparse_out_dtype,
+    topk_tie_by_id,
     unit_scale,
 )
 
@@ -43,7 +45,7 @@ _ON_HIP = torch.version.hip is not None
 def _decode_score_block_n(args):
     # gfx950 pick: 512 for tiny batches (few CTAs), else 128. A 512-token bf16
     # K tile needs 128 KB of LDS, more than gfx942's 64 KB, so other archs keep 128.
-    small_batch = args["batch_size"] <= 4 and is_gfx95_supported()
+    small_batch = grid_batch_size(args["batch_size"]) <= 4 and is_gfx95_supported()
     return max(512 if small_batch else 128, args["block_size"])
 
 
@@ -776,6 +778,7 @@ def _topk_index_partial_kernel(
     # META
     BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_T: tl.constexpr,
+    TIE_BY_ID: tl.constexpr = False,
 ):
     tl.static_assert(BLOCK_SIZE_K > topk)
     pid_b = tl.program_id(0)
@@ -820,11 +823,11 @@ def _topk_index_partial_kernel(
         n_dims: tl.constexpr = tl.standard._log2(BLOCK_SIZE_K)
         for j in tl.static_range(1, n_dims):
             topk_score, topk_idx = _bitonic_merge(
-                topk_score, topk_idx.to(tl.int32), j, 2, n_dims
+                topk_score, topk_idx.to(tl.int32), j, 2, n_dims, TIE_BY_ID
             )
         if i != 0:
             topk_score, topk_idx = _bitonic_merge(
-                topk_score, topk_idx.to(tl.int32), n_dims, False, n_dims
+                topk_score, topk_idx.to(tl.int32), n_dims, False, n_dims, TIE_BY_ID
             )
             topk_score_new = last_topk_score * left_half_mask + topk_score * (
                 1 - left_half_mask
@@ -833,11 +836,16 @@ def _topk_index_partial_kernel(
                 1 - left_half_mask
             )
             topk_score, topk_idx = _bitonic_merge(
-                topk_score_new, topk_idx_new.to(tl.int32), n_dims, True, n_dims
+                topk_score_new,
+                topk_idx_new.to(tl.int32),
+                n_dims,
+                True,
+                n_dims,
+                TIE_BY_ID,
             )
         else:
             topk_score, topk_idx = _bitonic_merge(
-                topk_score, topk_idx.to(tl.int32), n_dims, True, n_dims
+                topk_score, topk_idx.to(tl.int32), n_dims, True, n_dims, TIE_BY_ID
             )
 
     # Extract first BLOCK_SIZE_T entries (top-K of this chunk after descending sort).
@@ -905,6 +913,7 @@ def _topk_index_merge_kernel(
     NUM_TOPK_CHUNKS: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_T: tl.constexpr,
+    TIE_BY_ID: tl.constexpr = False,
 ):
     pid_b = tl.program_id(0)
     pid_h = tl.program_id(1)
@@ -942,8 +951,10 @@ def _topk_index_merge_kernel(
     # Full bitonic descending sort of BLOCK_SIZE_K items.
     n_dims: tl.constexpr = tl.standard._log2(BLOCK_SIZE_K)
     for j in tl.static_range(1, n_dims):
-        score, idx = _bitonic_merge(score, idx.to(tl.int32), j, 2, n_dims)
-    score, idx = _bitonic_merge(score, idx.to(tl.int32), n_dims, True, n_dims)
+        score, idx = _bitonic_merge(score, idx.to(tl.int32), j, 2, n_dims, TIE_BY_ID)
+    score, idx = _bitonic_merge(
+        score, idx.to(tl.int32), n_dims, True, n_dims, TIE_BY_ID
+    )
 
     # Extract first BLOCK_SIZE_T positions — these are the global top-K.
     extract_mask = tl.arange(0, BLOCK_SIZE_K // BLOCK_SIZE_T) == 0
@@ -970,6 +981,133 @@ def _topk_index_merge_kernel(
     )
 
 
+def decode_topk_uses_jit(num_score_blocks: int, topk: int) -> bool:
+    return (
+        envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.get()
+        and num_score_blocks <= _JIT_TOPK_MAX_NUM_BLOCKS
+        and topk <= 32
+    )
+
+
+def select_decode_topk(
+    *,
+    score: torch.Tensor,  # [num_q_heads, batch_size, max_seqblock]
+    seq_lens: torch.Tensor,
+    block_size: int,
+    topk: int,
+    use_jit_topk: bool,
+    out: Optional[torch.Tensor] = None,  # [num_q_heads, batch_size, topk] int32
+) -> torch.Tensor:
+    num_q_heads, batch_size, _ = score.shape
+    if out is None:
+        topk_idx = torch.empty(
+            (num_q_heads, batch_size, topk),
+            device=score.device,
+            dtype=torch.int32,
+        )
+    else:
+        assert out.shape == (num_q_heads, batch_size, topk)
+        assert out.dtype == torch.int32
+        topk_idx = out
+    if use_jit_topk:
+        # Single-stage JIT radix-select: one kernel, no intermediate buffers.
+        # Equivalent output to the 2-stage path (set of block ids, front-packed,
+        # -1 padded); ~2-16x faster for long context. See
+        # sglang/kernels/ops/attention/minimax_decode_topk.py.
+        if is_xpu():
+            from sgl_kernel import minimax_decode_topk
+        else:
+            from sglang.kernels.ops.attention.minimax_decode_topk import (
+                minimax_decode_topk,
+            )
+
+        minimax_decode_topk(score, seq_lens, block_size, topk, out=topk_idx)
+    else:
+        # 2-stage split-K Triton fallback.
+        # Choose NUM_TOPK_CHUNKS to add parallelism over the seqblock dim.
+        # Same constraints as flash_decode: must be deterministic from values
+        # constant within a cuda graph (BS, num_q_heads), pow2, capped so the
+        # merge kernel's BLOCK_SIZE_K = pow2(NUM_TOPK_CHUNKS * pow2(topk))
+        # stays reasonable. With topk=32 and cap 16, merge sorts 512 items.
+        TOPK_TARGET_GRID = 64
+        MAX_NUM_TOPK_CHUNKS = 16
+        topk_target = max(
+            1,
+            min(
+                MAX_NUM_TOPK_CHUNKS,
+                TOPK_TARGET_GRID // max(1, batch_size * num_q_heads),
+            ),
+        )
+        NUM_TOPK_CHUNKS = 1 << (topk_target.bit_length() - 1)
+        # The chunking depends on the batch (size and longest sequence), so in
+        # deterministic inference score ties are broken by block id.
+        tie_by_id = topk_tie_by_id()
+        BLOCK_SIZE_T = triton.next_power_of_2(topk)
+        max_seqblock = score.shape[2]
+        chunk_blocks = (max_seqblock + NUM_TOPK_CHUNKS - 1) // NUM_TOPK_CHUNKS
+        topk_score_partial = torch.empty(
+            NUM_TOPK_CHUNKS,
+            num_q_heads,
+            batch_size,
+            BLOCK_SIZE_T,
+            dtype=torch.float32,
+            device=score.device,
+        )
+        topk_idx_partial = torch.empty(
+            NUM_TOPK_CHUNKS,
+            num_q_heads,
+            batch_size,
+            BLOCK_SIZE_T,
+            dtype=torch.int32,
+            device=score.device,
+        )
+        grid = (batch_size, num_q_heads, NUM_TOPK_CHUNKS)
+        _topk_index_partial_kernel[grid](
+            score,
+            topk_score_partial,
+            topk_idx_partial,
+            seq_lens,
+            block_size,
+            topk,
+            chunk_blocks,
+            score.stride(0),
+            score.stride(1),
+            score.stride(2),
+            topk_score_partial.stride(0),
+            topk_score_partial.stride(1),
+            topk_score_partial.stride(2),
+            topk_score_partial.stride(3),
+            topk_idx_partial.stride(0),
+            topk_idx_partial.stride(1),
+            topk_idx_partial.stride(2),
+            topk_idx_partial.stride(3),
+            TIE_BY_ID=tie_by_id,
+        )
+        grid = (batch_size, num_q_heads)
+        _topk_index_merge_kernel[grid](
+            topk_score_partial,
+            topk_idx_partial,
+            topk_idx,
+            seq_lens,
+            block_size,
+            topk,
+            topk_score_partial.stride(0),
+            topk_score_partial.stride(1),
+            topk_score_partial.stride(2),
+            topk_score_partial.stride(3),
+            topk_idx_partial.stride(0),
+            topk_idx_partial.stride(1),
+            topk_idx_partial.stride(2),
+            topk_idx_partial.stride(3),
+            topk_idx.stride(0),
+            topk_idx.stride(1),
+            topk_idx.stride(2),
+            NUM_TOPK_CHUNKS=NUM_TOPK_CHUNKS,
+            TIE_BY_ID=tie_by_id,
+        )
+    return topk_idx
+
+
 @torch.no_grad()
 def flash_decode_with_topk_idx(
     q: torch.Tensor,  # [batch_size, num_heads, head_dim]
@@ -985,7 +1123,6 @@ def flash_decode_with_topk_idx(
     init_blocks: int,
     local_blocks: int,
     sm_scale: Optional[float] = None,
-    use_tma: bool = True,
     score_type: str = "max",
     disable_index_value: bool = False,
     use_dense_main_attn: bool = False,  # NOTE: need transform idx in this case
@@ -1034,7 +1171,10 @@ def flash_decode_with_topk_idx(
     MAX_NUM_KV_CHUNKS = 256
     target = max(
         1,
-        min(MAX_NUM_KV_CHUNKS, TARGET_GRID // max(1, batch_size * num_kv_heads)),
+        min(
+            MAX_NUM_KV_CHUNKS,
+            TARGET_GRID // max(1, grid_batch_size(batch_size) * num_kv_heads),
+        ),
     )
     NUM_KV_CHUNKS = 1 << (target.bit_length() - 1)
     score_kv_len = min(max_seqlen, max_kv_len)
@@ -1048,11 +1188,7 @@ def flash_decode_with_topk_idx(
         dtype=torch.float32,
         device=q.device,
     )
-    use_jit_topk = (
-        envs.SGLANG_OPT_USE_MINIMAX_DECODE_TOPK_RADIX.get()
-        and score.shape[2] <= _JIT_TOPK_MAX_NUM_BLOCKS
-        and topk <= 32
-    )
+    use_jit_topk = decode_topk_uses_jit(score.shape[2], topk)
     # If the live context has <= topk sparse blocks, the downstream dense
     # page-table/JIT top-k kernels select every block from seq_lens directly
     # without reading score. Keep this gate in sync with the consumers below:
@@ -1222,107 +1358,13 @@ def flash_decode_with_topk_idx(
     else:
         _skip_block_topk = False
 
-    # get topk index
     if not _skip_block_topk:
-        topk_idx = torch.empty(
-            (num_q_heads, batch_size, topk),
-            device=score.device,
-            dtype=torch.int32,
-        )
-
-    if _skip_block_topk:
-        pass
-    elif use_jit_topk:
-        # Single-stage JIT radix-select: one kernel, no intermediate buffers.
-        # Equivalent output to the 2-stage path (set of block ids, front-packed,
-        # -1 padded); ~2-16x faster for long context. See
-        # sglang/kernels/ops/attention/minimax_decode_topk.py.
-        if is_xpu():
-            from sgl_kernel import minimax_decode_topk
-        else:
-            from sglang.kernels.ops.attention.minimax_decode_topk import (
-                minimax_decode_topk,
-            )
-
-        minimax_decode_topk(score, seq_lens, block_size, topk, out=topk_idx)
-    else:
-        # 2-stage split-K Triton fallback.
-        # Choose NUM_TOPK_CHUNKS to add parallelism over the seqblock dim.
-        # Same constraints as flash_decode: must be deterministic from values
-        # constant within a cuda graph (BS, num_q_heads), pow2, capped so the
-        # merge kernel's BLOCK_SIZE_K = pow2(NUM_TOPK_CHUNKS * pow2(topk))
-        # stays reasonable. With topk=32 and cap 16, merge sorts 512 items.
-        TOPK_TARGET_GRID = 64
-        MAX_NUM_TOPK_CHUNKS = 16
-        topk_target = max(
-            1,
-            min(
-                MAX_NUM_TOPK_CHUNKS,
-                TOPK_TARGET_GRID // max(1, batch_size * num_q_heads),
-            ),
-        )
-        NUM_TOPK_CHUNKS = 1 << (topk_target.bit_length() - 1)
-        BLOCK_SIZE_T = triton.next_power_of_2(topk)
-        max_seqblock = score.shape[2]
-        chunk_blocks = (max_seqblock + NUM_TOPK_CHUNKS - 1) // NUM_TOPK_CHUNKS
-        topk_score_partial = torch.empty(
-            NUM_TOPK_CHUNKS,
-            num_q_heads,
-            batch_size,
-            BLOCK_SIZE_T,
-            dtype=torch.float32,
-            device=score.device,
-        )
-        topk_idx_partial = torch.empty(
-            NUM_TOPK_CHUNKS,
-            num_q_heads,
-            batch_size,
-            BLOCK_SIZE_T,
-            dtype=torch.int32,
-            device=score.device,
-        )
-        # stream 0 (default): topk partial → topk merge
-        grid = (batch_size, num_q_heads, NUM_TOPK_CHUNKS)
-        _topk_index_partial_kernel[grid](
-            score,
-            topk_score_partial,
-            topk_idx_partial,
-            seq_lens,
-            block_size,
-            topk,
-            chunk_blocks,
-            score.stride(0),
-            score.stride(1),
-            score.stride(2),
-            topk_score_partial.stride(0),
-            topk_score_partial.stride(1),
-            topk_score_partial.stride(2),
-            topk_score_partial.stride(3),
-            topk_idx_partial.stride(0),
-            topk_idx_partial.stride(1),
-            topk_idx_partial.stride(2),
-            topk_idx_partial.stride(3),
-        )
-        grid = (batch_size, num_q_heads)
-        _topk_index_merge_kernel[grid](
-            topk_score_partial,
-            topk_idx_partial,
-            topk_idx,
-            seq_lens,
-            block_size,
-            topk,
-            topk_score_partial.stride(0),
-            topk_score_partial.stride(1),
-            topk_score_partial.stride(2),
-            topk_score_partial.stride(3),
-            topk_idx_partial.stride(0),
-            topk_idx_partial.stride(1),
-            topk_idx_partial.stride(2),
-            topk_idx_partial.stride(3),
-            topk_idx.stride(0),
-            topk_idx.stride(1),
-            topk_idx.stride(2),
-            NUM_TOPK_CHUNKS=NUM_TOPK_CHUNKS,
+        topk_idx = select_decode_topk(
+            score=score,
+            seq_lens=seq_lens,
+            block_size=block_size,
+            topk=topk,
+            use_jit_topk=use_jit_topk,
         )
     if disable_index_value:
         return None, topk_idx, real_seq_lens

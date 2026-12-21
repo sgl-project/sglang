@@ -8,11 +8,11 @@ import torch.nn.functional as F
 
 from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
 from sglang.srt.runtime_context import get_context
-from sglang.srt.utils import is_hip
-from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=25, stage="stage-b", runner_config="1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=25, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
+register_cuda_ci(est_time=36, stage="base-b", runner_config="1-gpu-large")
 
 HIDDEN = 2048
 HEAD_DIM = 512
@@ -123,9 +123,11 @@ def _build(n: int, ratio: int, seed: int):
         k_norm=k_norm,
         rope_head_dim=ROPE_DIM,
         index_head_dim=INDEX_HEAD_DIM,
+        # ROCm never takes the tiny GEMM for wk (_tiny_gemm_max_m returns -1).
+        wk_small_max_m=-1,
     )
-    # The real method, bound to the stand-in: it reads only wk and
-    # index_head_dim, and it is what decides whether the in-tree GEMM serves wk.
+    # The real method, bound to the stand-in: it reads only wk, index_head_dim
+    # and wk_small_max_m, and it is what decides whether the in-tree GEMM serves wk.
     captured = {}
 
     def forward_wk(latent):
@@ -290,9 +292,9 @@ class TestFusedLowRatioCompress(CustomTestCase):
         override.install()
         cls.addClassCleanup(override.restore)
 
-    def _check_step(self, t, ratio: int):
+    def _check_step(self, t, ratio: int, **kwargs):
         DeepseekV4AttnBackend._low_ratio_compress_fused(
-            t.backend, t.layer, t.x, t.req, t.pos
+            t.backend, t.layer, t.x, t.req, t.pos, **kwargs
         )
         ref_kv, ref_index = _reference(t, ratio)
         torch.cuda.synchronize()
@@ -319,7 +321,26 @@ class TestFusedLowRatioCompress(CustomTestCase):
             with self.subTest(ratio=ratio):
                 self._check_step(_build(64, ratio, seed=164 + ratio), ratio)
 
-    @unittest.skipUnless(is_hip(), "HIP fused pair-state writer")
+    def test_declined_plugin_store_matches_the_unfused_chain(self):
+        class DecliningOps:
+            def __init__(self, result):
+                self.result = result
+
+            def project(self, layer, x):
+                return None
+
+            def fused_compress_and_index_k(self, **kwargs):
+                return self.result
+
+        for ratio in (1, 2):
+            for result in (False, None):
+                with self.subTest(ratio=ratio, result=result):
+                    self._check_step(
+                        _build(32, ratio, seed=132 + ratio),
+                        ratio,
+                        compressor_ops=DecliningOps(result),
+                    )
+
     def test_pair_state_survives_the_next_decode_step(self):
         t = _build(8, 2, seed=3000)
         t.req.copy_(t.req.roll(1))
@@ -343,35 +364,30 @@ class TestFusedLowRatioCompress(CustomTestCase):
         self._check_step(t, 2)
         self.assertTrue(torch.equal(state, expected_state))
 
-    @unittest.skipUnless(is_hip(), "HIP fused compressor regression")
     def test_padded_rows_publish_nothing(self):
-        """A padded graph suffix carries raw_out_loc == 0 and out_loc == 0, which
-        both kernels must read off the arrays (the caller passes no mask)."""
-        n, pad = 8, 3
+        n, pad = 5, 3
         for ratio in (1, 2):
-            with self.subTest(ratio=ratio):
+            with self.subTest(ratio=ratio, mode="decode"):
+                # The kernel sees the full bucket and must skip slot zero.
+                t = _build(n + pad, ratio, seed=200 + ratio)
+                core = t.backend.forward_metadata.core_metadata
+                core.raw_out_loc[n:] = 0
+                t.out_loc[n:] = 0
+                self._check_step(t, ratio)
+
+            with self.subTest(ratio=ratio, mode="prefill_break"):
+                # One live token per request. Only the graph metadata is padded.
                 t = _build(n, ratio, seed=200 + ratio)
                 core = t.backend.forward_metadata.core_metadata
-                core.raw_out_loc[-pad:] = 0
-                core.c1_out_loc[-pad:] = 0
-                core.c2_out_loc[-pad:] = 0
-                DeepseekV4AttnBackend._low_ratio_compress_fused(
-                    t.backend, t.layer, t.x, t.req, t.pos
+                core.raw_out_loc = F.pad(core.raw_out_loc, (0, pad))
+                core.c1_out_loc = core.c2_out_loc = F.pad(t.out_loc, (0, pad))
+                starts = t.req.int()
+                self._check_step(
+                    t, ratio, extend_offsets=(starts, torch.ones_like(starts))
                 )
-                torch.cuda.synchronize()
-                # slot 0 of page 0 is the reserved dummy a padded row lands on without the predicate
-                self.assertFalse(
-                    t.kv_cache.view(torch.uint8)[0, :576].any(),
-                    "a padded row wrote main-KV slot 0",
-                )
-                if t.index_k_split:
-                    payload, scale = t.index_cache
-                    self.assertFalse(payload[0, 0, :, 0, :].any())
-                    self.assertFalse(scale[0, 0, :, 0].any())
-                else:
-                    self.assertFalse(t.index_cache[0][0, : INDEX_HEAD_DIM // 2].any())
+                self.assertEqual(core.raw_out_loc.numel(), n + pad)
+                self.assertEqual(getattr(core, f"c{ratio}_out_loc").numel(), n + pad)
 
-    @unittest.skipUnless(is_hip(), "HIP fused compressor regression")
     def test_open_group_rows_publish_nothing(self):
         """A live ratio-2 token at an even position completes no group, so the metadata
         gives it c2_out_loc == -1; an index-K writer taking that -1 straight from

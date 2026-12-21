@@ -2,7 +2,11 @@
 title: DeepSeek-V3.2
 metatags:
     description: "Deploy DeepSeek-V3.2 with SGLang - featuring DeepSeek Sparse Attention for efficient long-context processing and deep reasoning capabilities."
+modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## 1. Model Introduction
 
@@ -53,9 +57,10 @@ This section provides a progressive guide from quick deployment to performance o
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model variant, deployment strategy, and thinking capabilities. SGLang supports serving DeepSeek V3.2 on NVIDIA H200, B200, and AMD MI300X/MI355X GPUs.
 
-import { DeepSeekV32Deployment } from "/src/snippets/autoregressive/deepseek-v32-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/deepseek-ai/deepseek-v32.jsx";
 
-<DeepSeekV32Deployment />
+<Deployment config={config} />
 
 <Warning>
   All recipes here run the DSA indexer top-k on the default `--dsa-topk-backend sgl-kernel`. Other top-k backend choices have not been fully validated on DeepSeek-V3.2.
@@ -418,9 +423,10 @@ python -m sglang.launch_server \
 **Router command:**
 
 ```bash Command
-python -m sglang_router.launch_router --pd-disaggregation \
-  --prefill $PREFILL_ADDR 8998 \
-  --decode $DECODE_ADDR \
+sgl-router \
+  --model-id deepseek-ai/DeepSeek-V3.2-Exp \
+  --no-tokenizer \
+  --worker-urls $PREFILL_ADDR $DECODE_ADDR \
   --host 127.0.0.1 \
   --port 30000
 ```
@@ -569,7 +575,7 @@ sglang serve \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \
@@ -641,7 +647,7 @@ sglang serve \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 30000 \
@@ -885,7 +891,7 @@ sglang "${sglang_args[@]}" 2>&1 | tee $LOG_DIR/$RANK.log
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host $MASTER_ADDR \
   --port 30000 \
@@ -944,7 +950,7 @@ Max ITL (ms):                            36.84
 We simply use the same deployment method and vary the throughput by maximizing concurrencies:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host $MASTER_ADDR \
   --port 30000 \

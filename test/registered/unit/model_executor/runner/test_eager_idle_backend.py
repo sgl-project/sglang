@@ -10,7 +10,6 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
     forward_context,
@@ -19,6 +18,7 @@ from sglang.srt.model_executor.forward_context import (
     has_forward_context,
     set_forward_context,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -32,6 +32,14 @@ class _Backend:
         self.forward_metadata = batch
 
 
+class _TestEagerRunner(EagerRunner):
+    """Run the inherited idle path with CPU-only collaborators."""
+
+    def __init__(self, model_runner, loaded_batch):
+        self.model_runner = model_runner
+        self.load_batch = Mock(side_effect=lambda batch, _: loaded_batch or batch)
+
+
 class TestEagerIdleBackend(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -39,10 +47,6 @@ class TestEagerIdleBackend(CustomTestCase):
         self.addCleanup(set_forward_context, previous)
 
     def _runner(self, default, *, loaded_batch=None):
-        runner = object.__new__(EagerRunner)
-        runner.model_context = nullcontext
-        runner.load_batch = Mock(side_effect=lambda batch, _: loaded_batch or batch)
-
         def forward(input_ids, positions, batch, **kwargs):
             backend = get_attn_backend() if has_forward_context() else default
             return SimpleNamespace(
@@ -52,15 +56,17 @@ class TestEagerIdleBackend(CustomTestCase):
                 positions=positions,
                 kwargs=kwargs,
                 moe_bound_getter=get_forward_context().moe_num_token_non_padded,
+                moe_dp_real_rows_getter=get_forward_context().moe_dp_real_rows,
             )
 
-        runner.model_runner = SimpleNamespace(
+        model_runner = SimpleNamespace(
+            model_context=nullcontext,
             attn_backend=default,
             device_timer=None,
             model=SimpleNamespace(forward=forward),
             _pp_kwargs=lambda tensors: {"pp_proxy_tensors": tensors},
         )
-        return runner
+        return _TestEagerRunner(model_runner, loaded_batch)
 
     @staticmethod
     def _batch(size):
@@ -70,6 +76,7 @@ class TestEagerIdleBackend(CustomTestCase):
             input_ids=object(),
             positions=object(),
             moe_num_token_non_padded=lambda: None,
+            moe_dp_real_rows=lambda: None,
         )
 
     def test_padded_idle_initializes_the_active_draft_child(self):
@@ -113,6 +120,7 @@ class TestEagerIdleBackend(CustomTestCase):
         self.assertIs(result.positions, loaded.positions)
         self.assertIs(result.kwargs["pp_proxy_tensors"], pp_inputs)
         self.assertIs(result.moe_bound_getter, loaded.moe_num_token_non_padded)
+        self.assertIs(result.moe_dp_real_rows_getter, loaded.moe_dp_real_rows)
 
     def test_default_context_and_direct_call_retain_default_backend(self):
         for direct in (False, True):
