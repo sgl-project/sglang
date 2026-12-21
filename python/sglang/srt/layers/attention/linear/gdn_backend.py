@@ -1434,7 +1434,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
         mixed_qkv: torch.Tensor,
         conv_states: torch.Tensor,
         cache_indices: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        split_qkv: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         block_table = self.forward_metadata.conv_block_table
         conv_kwargs = {"block_table": block_table} if block_table is not None else {}
         # The compiled CUDA conv assumes packed slots; Triton follows the strides.
@@ -1443,7 +1445,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if not conv_states.is_contiguous() and not is_cpu()
             else causal_conv1d_fn
         )
-        return conv_fn(
+        if split_qkv:
+            conv_kwargs["output_split_size"] = (layer.q_dim, layer.k_dim, layer.v_dim)
+        result = conv_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
             layer.bias,
@@ -1454,7 +1458,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             **conv_kwargs,
-        ).transpose(0, 1)[: mixed_qkv.shape[0]]
+        )
+        if split_qkv:
+            return result
+        return result.transpose(0, 1)[: mixed_qkv.shape[0]]
 
     @staticmethod
     def _prefill_gates(
@@ -1667,6 +1674,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states_contig = ssm_states
             state_cache_indices = cache_indices
 
+        planes = None
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
@@ -1698,17 +1706,43 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     mixed_qkv_to_track.to(conv_states.dtype)
                 )
 
-            mixed_qkv = self._convolve_prefill(
+            # The wide GDN path otherwise copies three strided slices
+            # before the chunk kernel. Keep graph capture and verify unchanged.
+            split_qkv = (
+                is_cuda()
+                and not torch.compiler.is_compiling()
+                and mixed_qkv.dtype == torch.bfloat16
+                and mixed_qkv.stride(-1) == 1
+                and 4096 <= mixed_qkv.shape[0] <= 16384
+                and mixed_qkv.shape[1:] == (10240,)
+                and (layer.q_dim, layer.k_dim, layer.v_dim) == (2048, 2048, 6144)
+                and (layer.head_q_dim, layer.head_k_dim, layer.head_v_dim)
+                == (128, 128, 128)
+                and layer.conv_weights.shape == (10240, 4)
+                and layer.activation in ("silu", "swish")
+                and torch.cuda.get_device_capability(mixed_qkv.device) == (12, 0)
+            )
+            result = self._convolve_prefill(
                 layer,
                 forward_batch,
                 mixed_qkv,
                 conv_states_contig,
                 state_cache_indices,
+                split_qkv=split_qkv,
             )
+            if split_qkv:
+                planes = result
+            else:
+                mixed_qkv = result
 
         actual_seq_len = mixed_qkv.shape[0]
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
-        if (
+        if planes is not None:
+            query, key, value = planes
+            query = query.view(1, actual_seq_len, layer.num_q_heads, layer.head_q_dim)
+            key = key.view(1, actual_seq_len, layer.num_k_heads, layer.head_k_dim)
+            value = value.view(1, actual_seq_len, layer.num_v_heads, layer.head_v_dim)
+        elif (
             (is_cuda() or is_hip() or is_xpu())
             and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
             and not self._use_strided_target_verify_qkv

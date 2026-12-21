@@ -73,6 +73,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     BLOCK_N: tl.constexpr,
     USE_BLOCK_TABLE: tl.constexpr = False,
     OUTPUT_SPLIT_SIZE: tl.constexpr = 0,
+    OUTPUT_V_SIZE: tl.constexpr = 0,
 ):
     conv_states_ptr = initial_states_ptr
     conv_state_indices_ptr = cache_indices_ptr
@@ -441,7 +442,22 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             output_token = (sequence_start_index + token_offset + idx_token).to(
                 tl.int64
             )
-            if OUTPUT_SPLIT_SIZE:
+            if OUTPUT_V_SIZE:
+                # Q and K each occupy one plane, V has its own token pitch.
+                # Use per-channel offsets even when a CTA spans a boundary.
+                start = (
+                    tl.minimum(idx_feats // OUTPUT_SPLIT_SIZE, 2) * OUTPUT_SPLIT_SIZE
+                )
+                pitch = tl.where(
+                    idx_feats < 2 * OUTPUT_SPLIT_SIZE, OUTPUT_SPLIT_SIZE, OUTPUT_V_SIZE
+                )
+                o_ptrs = (
+                    o_ptr
+                    + start.to(tl.int64) * total_tokens
+                    + output_token * pitch
+                    + (idx_feats - start)
+                )
+            elif OUTPUT_SPLIT_SIZE:
                 # Store each channel group as a contiguous [tokens, channels] plane.
                 # KDA can consume Q/K/V directly without three materialization copies.
                 o_ptrs = (
@@ -512,6 +528,7 @@ def _causal_conv1d_fn_triton(
     validate_data=False,
     block_table: Optional[torch.Tensor] = None,
     output_split_size: int = 0,
+    output_v_size: int = 0,
     **kwargs,
 ):
     """support varlen + continuous batching when x is 2D tensor
@@ -559,7 +576,8 @@ def _causal_conv1d_fn_triton(
     output_split_size: channel width of each independently contiguous output
         plane, or zero for the original layout. Must divide dim.
     out: same shape as `x`, or (dim // output_split_size, cu_seq_len,
-        output_split_size) when output_split_size is nonzero.
+        output_split_size) for equal planes. With output_v_size set,
+        return flat storage for the three differently pitched views.
     """
     if isinstance(activation, bool) and activation:
         activation = "silu"
@@ -574,7 +592,15 @@ def _causal_conv1d_fn_triton(
 
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
     dim, cu_seqlen = x.shape
-    if output_split_size:
+    if output_v_size:
+        if (
+            output_split_size <= 0
+            or output_v_size <= 0
+            or 2 * output_split_size + output_v_size != dim
+        ):
+            raise ValueError("Q, K and V widths must be positive and sum to dim")
+        out = o_ptr = torch.empty(dim * cu_seqlen, dtype=x.dtype, device=x.device)
+    elif output_split_size:
         if output_split_size < 0 or dim % output_split_size:
             raise ValueError("output_split_size must be positive and divide dim")
         out = o_ptr = torch.empty(
@@ -709,6 +735,7 @@ def _causal_conv1d_fn_triton(
         BLOCK_N=256,
         USE_BLOCK_TABLE=block_table is not None,
         OUTPUT_SPLIT_SIZE=output_split_size,
+        OUTPUT_V_SIZE=output_v_size,
         num_stages=2,
         num_warps=2,
     )
@@ -896,10 +923,21 @@ def causal_conv1d_fn(
     pad_slot_id: int = PAD_SLOT_ID,
     validate_data=False,
     block_table: Optional[torch.Tensor] = None,
-    output_split_size: int = 0,
+    output_split_size: Union[int, tuple[int, int, int]] = 0,
     **kwargs,
-) -> torch.Tensor:
-    return _CAUSAL_CONV1D_OP(
+) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """A tuple of (Q, K, V) channel widths requests three token-major outputs.
+
+    Q and K must have equal width. An integer retains the uniform split API.
+    """
+    sizes = output_split_size if isinstance(output_split_size, tuple) else None
+    if sizes is not None:
+        q, k, v = sizes
+        if q != k or q <= 0 or v <= 0 or q + k + v != x.shape[0]:
+            raise ValueError("Expected equal Q/K widths, all positive, summing to dim")
+        output_split_size = q
+        kwargs["output_v_size"] = v
+    result = _CAUSAL_CONV1D_OP(
         x,
         weight,
         bias,
@@ -915,6 +953,11 @@ def causal_conv1d_fn(
         output_split_size=output_split_size,
         **kwargs,
     )
+    if sizes is None:
+        return result
+    tokens = x.shape[1]
+    q_out, k_out, v_out = result.split([tokens * size for size in sizes])
+    return q_out.view(tokens, q), k_out.view(tokens, k), v_out.view(tokens, v)
 
 
 # HAS_EAGLE_TREE_CUSTOM_ATTN_MASK is added to support eagle tree attention mask
