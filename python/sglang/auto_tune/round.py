@@ -5,7 +5,7 @@
 
 This is a plain Python process, not a torchrun one. It
 
-  1. scans the AITER and SGLang trees for the communicators the tuner can build (``aiter_comms``, source files only,
+  1. scans the AITER and SGLang trees for the communicators the tuner can build (``scan_comms``, source files only,
      no GPU),
   2. for every mode, takes the backends in a random permutation (``--seed``) and starts
      ``python -m torch.distributed.run --standalone -m sglang.auto_tune.all_reduce_worker`` on the ``--devices`` GPUs,
@@ -63,7 +63,7 @@ from typing import (
     TypedDict,
 )
 
-from sglang.auto_tune.aiter_comms import (
+from sglang.auto_tune.scan_comms import (
     SCAN_DIRS,
     OpenerSpec,
     backend_plan,
@@ -95,6 +95,7 @@ META_KEYS = (
     "gfx",
     "partition",
     "aiter_pin",
+    "sglang_pin",
     "qr_quant",
     "qr_cast_bf16_to_fp16",
     "fly_algorithm",
@@ -281,11 +282,20 @@ def collect_meta(args: argparse.Namespace, world_size: int) -> Dict[str, str]:
             sha = metadata.version("aiter")
         except metadata.PackageNotFoundError:
             sha = "unknown"
+    sglang_sha = tree_commit(Path(__file__).resolve().parents[2])
+    if not sglang_sha:
+        from importlib import metadata
+
+        try:
+            sglang_sha = metadata.version("sglang")
+        except metadata.PackageNotFoundError:
+            sglang_sha = "unknown"
     return {
         "tp_size": str(world_size),
         "gfx": gfx,
         "partition": partition.group(1) if partition else "unknown",
         "aiter_pin": sha,
+        "sglang_pin": sglang_sha,
         "qr_quant": args.qr_quant,
         "qr_cast_bf16_to_fp16": str(int(args.qr_cast_bf16_to_fp16)),
         "fly_algorithm": args.fly_algorithm,
