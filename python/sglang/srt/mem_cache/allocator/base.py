@@ -16,12 +16,13 @@ limitations under the License.
 from __future__ import annotations
 
 import abc
+import math
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple
 
 import torch
 
-from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand, decode_reserve
 from sglang.srt.utils.device import is_float4_e2m1fn_x2
 
 if TYPE_CHECKING:
@@ -171,6 +172,7 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         eviction_interval: int,
         checkpoint_interval: int = 0,
         decode_retire_lag: int = 0,
+        projection_headroom: float | None = None,
         reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
         shares_prefixes: bool = True,
@@ -180,18 +182,31 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
 
         token_capacity is the scheduler's configured capacity, including its
         distributed token scaling. Shared pools use their physical byte layout.
-        The window retirement inputs (`demand.window_retirement`, and the
-        cache's `window_checkpoint_interval`) matter only to pools that keep
-        windows.
+        A projected request must fit its scaled peak strictly below capacity.
+        Otherwise the total budget only requires a single spare row, in
+        addition to fitting the decode allocation.
         """
         # Block admission charges the exact prompt plus the entire output
         # span. The guard page already covers a partial prompt page. Rounding
         # the prompt as well can turn a fitting last block into a short one.
         alignment = prompt_alignment or self.page_size
-        input_tokens = -(-input_tokens // alignment) * alignment
-        return max(
-            0, min(max_new_tokens, token_capacity - input_tokens - self.page_size - 1)
-        )
+        paged_input = -(-input_tokens // alignment) * alignment
+        room = token_capacity - paged_input - self.page_size
+        reserve = decode_reserve(decode_retire_lag)
+        budget = room
+        if projection_headroom is not None:
+            # Invert PrefillBudget._future_fits, including its strict comparison.
+            budget = math.floor(room / projection_headroom)
+            if (
+                paged_input + self.page_size + budget * projection_headroom
+                >= token_capacity
+            ):
+                budget -= 1
+        if budget < 2:
+            return 0
+        # Prefill alone can produce one token even when no decode step fits.
+        limit = max(1, budget - max(1, reserve))
+        return min(max_new_tokens, limit)
 
     def window_pool_names(self) -> Tuple[str, ...]:
         """The window pools this allocator keeps, by the names a

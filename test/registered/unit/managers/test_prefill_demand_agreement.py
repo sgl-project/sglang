@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
@@ -385,6 +386,50 @@ class TestAdmission(_AdderCase):
 
 
 class TestMemoryClip(_AdderCase):
+    def test_speculative_mamba_clip_matches_projection(self):
+        allocator = _storage(state=True, full_tokens=128).allocator
+        self.tree.supports_mamba.return_value = True
+        self.tree.logical_page_size = 4
+        for headroom in (1.0, 1.5):
+            with (
+                self.subTest(headroom=headroom),
+                envs.SGLANG_DECODE_PROJECTION_HEADROOM.override(headroom),
+                patch(
+                    "sglang.srt.mem_cache.prefill_budget.window_retirement",
+                    return_value=WindowRetirement(0, 32, 1, shares_prefixes=False),
+                ),
+                patch(
+                    "sglang.srt.managers.scheduler_components.prefill_admission.get_decode_ahead",
+                    return_value=32,
+                ),
+            ):
+                limit = allocator.max_new_tokens_for_memory(
+                    16,
+                    256,
+                    token_capacity=allocator.size_full,
+                    sliding_window_size=None,
+                    chunk_size=None,
+                    decode_retire_lag=32,
+                    shares_prefixes=False,
+                    projection_headroom=headroom,
+                    **RETIRE_AT_ONCE,
+                )
+                self.assertGreater(limit, 1)
+                for new in (limit, limit + 1):
+                    adder = self._adder(allocator, chunk=None)
+                    self.assertTrue(adder.memory_budget.projects_decodes)
+                    req = _req("exact", 16, max_new_tokens=new)
+                    req.origin_input_ids = req.full_untruncated_fill_ids
+                    req.sampling_params.ignore_eos = True
+                    self.assertEqual(
+                        adder._decode_projection(req).peak_tokens(),
+                        (new + 31) * headroom,
+                    )
+                    adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    self.assertEqual(req in adder.can_run_list, new == limit)
+
     def test_clip_agrees_with_a_lone_request(self):
         """The clip passes a prompt iff an empty pool admits it at the smallest
         chunk, and a lone request it passes runs to its last chunk."""

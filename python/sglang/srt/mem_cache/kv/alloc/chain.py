@@ -50,7 +50,9 @@ from sglang.srt.mem_cache.kv.alloc.band import (
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
+    decode_reserve,
     demand_inputs,
+    prefill_decode_ahead,
     smallest_admissible_chunk,
 )
 from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardSteps
@@ -1173,6 +1175,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         eviction_interval: int,
         checkpoint_interval: int = 0,
         decode_retire_lag: int = 0,
+        projection_headroom: float | None = None,
         reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
         shares_prefixes: bool = True,
@@ -1207,6 +1210,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             eviction_interval,
             checkpoint_interval,
             decode_retire_lag,
+            projection_headroom,
             reprefill_tail_tokens,
             shares_prefixes,
         )
@@ -1221,6 +1225,14 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         chunk = smallest_admissible_chunk(chunk_size, page, chunk_align) or chunk_size
 
         def fits(new_tokens):
+            # Prefill produces the first token. Only a longer generation
+            # allocates ahead. Scale the FULL peak only where ChainPrefillBudget
+            # projects decodes, without counting the reserve twice.
+            ahead = prefill_decode_ahead(new_tokens, decode_retire_lag)
+            extra = 0
+            if projection_headroom is not None and not shares_prefixes and not windows:
+                peak = new_tokens + decode_reserve(ahead)
+                extra = math.ceil(peak * projection_headroom) - peak
             return self.admits(
                 demand_inputs(
                     DemandPurpose.CEILING,
@@ -1232,7 +1244,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                     prefill_retire_lag=prefill_retire_lag,
                     eviction_interval=eviction_interval,
                     checkpoint_interval=checkpoint_interval,
-                    decode_retire_lag=decode_retire_lag,
+                    decode_retire_lag=ahead,
+                    extra_tokens=extra,
                     reprefill_tail_tokens=reprefill_tail_tokens,
                     state_slots=state_slots,
                     request_rows=int(bool(self.request_allocators)),

@@ -130,13 +130,37 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
     ):
         return SimpleNamespace(
             rid="test-req",
+            beam_group=None,
             bootstrap_host=bootstrap_host,
             origin_input_ids=[0] * input_len,
             bidir_prefix_len=-1,
             sampling_params=SimpleNamespace(
-                max_new_tokens=max_new_tokens, min_new_tokens=min_new_tokens
+                max_new_tokens=max_new_tokens,
+                min_new_tokens=min_new_tokens,
+                ignore_eos=False,
             ),
         )
+
+    def test_speculative_decode_reserve(self):
+        scheduler = self._new_scheduler(max_req_len=8192, max_total_num_tokens=4096)
+        with patch(
+            "sglang.srt.managers.scheduler.window_retirement",
+            return_value=WindowRetirement(0, 32, 1),
+        ):
+            for prompt, requested, headroom, expected in (
+                (4076, 17, 1.0, 1),
+                (4076, 1, 1.0, 1),
+                (4046, 100, 1.0, 17),
+                (4000, 100, 2.0, 16),
+            ):
+                with (
+                    self.subTest(prompt=prompt, requested=requested),
+                    envs.SGLANG_DECODE_PROJECTION_HEADROOM.override(headroom),
+                ):
+                    req = self._new_req(requested, input_len=prompt)
+                    req.sampling_params.ignore_eos = True
+                    scheduler.init_req_max_new_tokens(req)
+                    self.assertEqual(req.sampling_params.max_new_tokens, expected)
 
     def _init_and_check(self, scheduler, req) -> int:
         """Run init_req_max_new_tokens, then assert all admission rules hold
@@ -495,6 +519,20 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         scheduler.init_req_max_new_tokens(req)
         self.assertEqual(req.sampling_params.max_new_tokens, 1)
         self.assertEqual(req.sampling_params.min_new_tokens, 0)
+
+    def test_speculative_pd_handoff_fits_without_decode_space(self):
+        scheduler = self._new_scheduler(max_total_num_tokens=32)
+        get_context().override("test", disaggregation_mode="prefill")
+        req = self._new_req(17, input_len=28, bootstrap_host="10.0.0.1")
+        req.sampling_params.ignore_eos = True
+        # A bidirectional prompt goes through the memory clip even on prefill.
+        req.bidir_prefix_len = 28
+        with patch(
+            "sglang.srt.managers.scheduler.window_retirement",
+            return_value=WindowRetirement(0, 32, 1),
+        ):
+            scheduler.init_req_max_new_tokens(req)
+        self.assertEqual(req.sampling_params.max_new_tokens, 1)
 
     def test_pd_prefill_keeps_budget_of_request_it_answers_alone(self):
         """A hostless request on a real-backend prefill server has no decode

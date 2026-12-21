@@ -929,6 +929,51 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertEqual(outcome.scan_verdict, verdict)
                     self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
 
+    def test_speculative_decode_reserve(self):
+        from sglang.srt.mem_cache.allocation_sizing import get_decode_ahead
+
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+        with get_context().override_server_args(
+            speculative_algorithm="DFLASH", speculative_num_draft_tokens=16, page_size=1
+        ):
+            self.assertEqual(get_decode_ahead(), 32)
+            for prompt, new, fits in (
+                (4076, 17, False),
+                (4076, 1, True),
+                (4046, 17, True),
+            ):
+                with self.subTest(prompt=prompt, new=new):
+                    adder = self.create_adder()
+                    req = self.create_mock_req("spec", priority=0, max_new_tokens=new)
+                    req.sampling_params.ignore_eos = True
+                    req.origin_input_ids = req.full_untruncated_fill_ids = [0] * prompt
+                    projections = (
+                        adder._decode_bound(req),
+                        adder._decode_projection(req),
+                    )
+                    _add_req(adder, req)
+                    self.assertEqual(req in adder.can_run_list, fits)
+                    for projection in projections:
+                        expected = new + (31 if new > 1 else 1)
+                        self.assertEqual(projection.peak_tokens(), expected)
+
+    def test_last_decode_step_and_prefill_only_token_share_a_batch(self):
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        running = self.create_mock_req(
+            "running", priority=0, max_new_tokens=17, output_len=16
+        )
+        handoff = self.create_shared_req("handoff", max_new_tokens=1)
+        for req in (running, handoff):
+            req.sampling_params.ignore_eos = True
+            req.origin_input_ids = req.full_untruncated_fill_ids = [0] * 12
+        with patch.object(prefill_admission, "get_decode_ahead", return_value=32):
+            adder = self.create_adder(self.create_running_batch([running]))
+            # Only the running request still needs a speculative allocation.
+            self.assertEqual(adder._decode_bound(handoff).peak_tokens(), 32 + 2)
+            self.assertEqual(adder._decode_projection(handoff).peak_tokens(), 32 + 2)
+
     def test_a_later_admitted_request_is_in_the_next_projection(self):
         """An ignore-EOS request's decode projection counts every request
         admitted before it in the pass, one of an estimated length whole."""
