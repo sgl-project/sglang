@@ -50,11 +50,12 @@ def reserve_correct_drafts(batch, distribution, upstream_counts, attn_tp_group):
         tail_room = (-length) % page
         return (max(0, count - tail_room) + page - 1) // page
 
-    grid = (
-        mamba_track_grid(batch.tree_cache.page_size)
-        if batch.mamba_track_mask_cpu is not None
-        else None
-    )
+    tracking = batch.decode_tracking
+    grid = None
+    lookahead = 0
+    if tracking is not None and tracking.boundaries is not None:
+        grid = mamba_track_grid(batch.tree_cache.page_size)
+        lookahead = int(tracking.boundaries.next_mask is not None)
     limits = []
     for req, length in zip(batch.reqs, lengths, strict=True):
         # The native decode preparation already reserved the bonus token.
@@ -66,11 +67,10 @@ def reserve_correct_drafts(batch, distribution, upstream_counts, attn_tp_group):
         if grid:
             # Let native decode place each recurrent-state checkpoint.
             offset = length % grid
-            overlap = batch.mamba_track_mask_next_cpu is not None
             # Overlap precomputes the next row's mask and assumes one KV slot
             # of lookahead while retiring the previous checkpoint.
-            room_to_boundary = grid - offset - 1 - int(overlap)
-            limit = min(limit, room_to_boundary) if offset > int(overlap) else 0
+            room_to_boundary = grid - offset - 1 - lookahead
+            limit = min(limit, room_to_boundary) if offset > lookahead else 0
         if req.grammar is not None or req.return_logprob or req.beam_group is not None:
             limit = 0
         limits.append(max(0, limit))
