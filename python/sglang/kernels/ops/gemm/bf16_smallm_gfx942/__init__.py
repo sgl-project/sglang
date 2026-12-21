@@ -20,6 +20,9 @@ KERNELS = {
     "e": ("bf16_gfx942_n6416_k4096_a.co", "glm_kda_inproj_gfx942_a", 3208, 64),
     "f": ("bf16_gfx942_n6416_k4096_b.co", "glm_kda_inproj_gfx942_b", 6416, 128),
     "g": ("bf16_gfx942_n6416_k4096_c.co", "glm_kda_inproj_gfx942_c", 3208, 128),
+    "h": ("bf16_gfx942_n3336_k4096_a.co", "bf16_gfx942_n3336_k4096_a", 3584, 256),
+    "i": ("bf16_gfx942_n3336_k4096_b.co", "bf16_gfx942_n3336_k4096_b", 3336, 256),
+    "j": ("bf16_gfx942_n3336_k4096_c.co", "bf16_gfx942_n3336_k4096_c", 1668, 128),
 }
 # (N, K) -> kernel per M (index M - 1); MI300X.
 SHAPES = {
@@ -28,6 +31,7 @@ SHAPES = {
 REORDERED = {
     (4096, 2048): "rs",
     (6416, 4096): "efgg",
+    (3336, 4096): "hijj",
 }
 _fns = {}
 logger = logging.getLogger(__name__)
