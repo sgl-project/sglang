@@ -983,6 +983,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if forward_batch.mamba_track_indices is None
             else meta.track_dst[: forward_batch.batch_size],
         )
+        self._fold_decode_ring_before_extend(forward_batch)
 
     def _prefill_graph_track_rows(
         self, forward_batch: ForwardBatch
@@ -1016,12 +1017,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # Graph replay must not reuse an eager batch's schedule.
         self.kernel_prefill_metadata = None
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
+        if not in_capture:
+            self._fold_decode_ring_before_extend(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
+        self._fold_decode_ring_before_extend(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
         self.mis_metadata = None
         self.kernel_prefill_metadata = None
@@ -1071,6 +1075,50 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     ),
                 )
         self._init_prefill_conv_block_table(forward_batch)
+
+    def _fold_decode_ring_before_extend(self, forward_batch: ForwardBatch) -> None:
+        pool = getattr(self, "state_pool", None)
+        if (
+            pool is None
+            or not pool.enable_linear_replayssm
+            or pool.replayssm_is_kda
+            or pool.linear_replayssm_cache_len == 1
+        ):
+            return
+        # Eager relabels MIXED as EXTEND. A DP-padded decode still runs the
+        # decode kernel and has already advanced its cursor.
+        mode = forward_batch.logical_forward_mode
+        if not (
+            mode.is_mixed()
+            or (mode == ForwardMode.EXTEND and forward_batch.eager_mixed_as_extend)
+        ):
+            return
+
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_fold import (
+            commit_gdn_replayssm_fold_all_layers,
+        )
+
+        # Extend consumes temporal alone. Snapshot the pending counts once
+        # for all layers, using the translated physical slots, before it runs.
+        cache = pool.mamba_cache
+        slots = self.forward_metadata.mamba_cache_indices[: forward_batch.batch_size]
+        tail = (forward_batch.extend_seq_lens == 1) & (
+            forward_batch.extend_prefix_lens > 0
+        )
+        slots = torch.where(tail, slots, 0)
+        commit_gdn_replayssm_fold_all_layers(
+            checkpoint_state=cache.temporal,
+            rawv_cache=cache.replayssm_d,
+            rawk_cache=cache.replayssm_k,
+            g_cache=cache.replayssm_g,
+            beta_cache=None,
+            ssm_state_indices=slots,
+            accept_lens=pool.replayssm_write_pos[slots.clamp_min(0)],
+            max_cache_len=pool.linear_replayssm_cache_len,
+            num_k_heads=cache.replayssm_k.shape[2],
+            null_block_id=0,
+            decode_write_pos=pool.replayssm_write_pos,
+        )
 
     def _init_prefill_conv_block_table(self, forward_batch: ForwardBatch) -> None:
         metadata = self.forward_metadata
