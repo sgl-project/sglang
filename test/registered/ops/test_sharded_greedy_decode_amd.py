@@ -64,6 +64,7 @@ def _producer(model_class, local, vocab, cap, group):
     processor.defer_decode_gather = False
     processor.use_row_gather = False
     processor.vocab_size = vocab
+    processor.valid_vocab_size = None
     processor.final_logit_softcapping = cap
     processor.beam_trie_output_head = None
     processor._lm_head_vp_group = None

@@ -85,6 +85,7 @@ def _startup_worker(rank, world, rendezvous):
                 processor.defer_decode_gather_available = True
                 processor.defer_decode_gather = processor.defer_verify_gather = False
                 processor.vocab_size = 8
+                processor.valid_vocab_size = None
                 processor.beam_trie_output_head = processor.final_logit_softcapping = (
                     None
                 )

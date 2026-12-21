@@ -35,6 +35,7 @@ def _processor():
     processor.defer_decode_gather_available = True
     processor.beam_trie_output_head = None
     processor.vocab_size = 8
+    processor.valid_vocab_size = None
     processor.use_row_gather = False
     processor.final_logit_softcapping = None
     processor._lm_head_vp_group = None

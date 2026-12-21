@@ -86,7 +86,7 @@ def capture_pre_sample_logits(
         return
     if batch.beam_tail is not None:
         # The scheduler broadcasts the same beam tail on every TP rank.
-        logits_output.resolve_next_token_logits()
+        logits_output.materialize_logits()
         # Split off the reqs-aligned view: outside it the tail survives the
         # in-place sampling writes, but the leader rows do not, hence the clone.
         n = batch.beam_tail.num_base_rows

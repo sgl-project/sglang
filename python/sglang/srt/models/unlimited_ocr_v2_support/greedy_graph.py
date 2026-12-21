@@ -52,7 +52,7 @@ class UocrGreedyGraph:
         if out is None:
             return
         # Graph capture hooks execute on every TP rank.
-        out.resolve_next_token_logits()
+        out.materialize_logits()
         logits = out.next_token_logits
         torch.argmax(logits, dim=-1, keepdim=False, out=self.ids[: logits.shape[0]])
         if self._relay_tail is not None:
