@@ -7,9 +7,11 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.layers.attention import flashinfer_backend as flashinfer
 from sglang.srt.layers.attention import flashinfer_mla_backend as mla
 from sglang.srt.layers.attention import trtllm_mla_backend as trtllm_mla
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -24,6 +26,79 @@ def _init_mla_graph_state(backend):
 
 
 class TestFlashInferCudaGraphMetadataReuse(CustomTestCase):
+    def _make_full_prefill_swa_fixture(self):
+        backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
+        backend.use_sliding_window_kv_pool = True
+        backend.full_cg_prefill_wrappers = None
+        backend.num_wrappers = 1
+        backend.max_kv_len = 8
+        backend.workspace_buffer = torch.empty(1, dtype=torch.uint8)
+        backend._full_cg_prefill_workspace_bytes = Mock(return_value=1)
+        backend.prefill_backend = "fa2"
+        backend.kv_last_page_len = torch.ones(1, dtype=torch.int32)
+        backend.indices_updater_prefill = SimpleNamespace(
+            num_qo_heads=1, num_kv_heads=1, head_dim=64, update=Mock()
+        )
+
+        def write_ids(batch, kind):
+            self.assertIs(kind, IdSpaceKind.SLIDING_WINDOW)
+            return batch.out_cache_loc + 100
+
+        backend.runner_ids = SimpleNamespace(write_ids=write_ids)
+        lengths = torch.tensor([8])
+        batch = SimpleNamespace(
+            batch_size=1,
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=lengths,
+            seq_lens_cpu=lengths,
+            seq_lens_sum=8,
+            encoder_lens=None,
+            forward_mode=ForwardMode.EXTEND,
+            spec_info=None,
+            ragged_verify_layout=None,
+            iteration_ids=None,
+            positions=torch.arange(8),
+            extend_prefix_lens=torch.tensor([0]),
+            out_cache_loc=torch.arange(8),
+        )
+        return backend, batch
+
+    def test_swa_full_prefill_capture_does_not_require_decode_state(self):
+        backend, batch = self._make_full_prefill_swa_fixture()
+        with patch.object(
+            flashinfer, "BatchPrefillWithPagedKVCacheWrapper", create=True
+        ):
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
+
+        captured = backend.forward_metadata.swa_out_cache_loc
+        torch.testing.assert_close(captured, torch.zeros(8, dtype=torch.int64))
+        self.assertFalse(hasattr(backend, "cuda_graph_swa_out_cache_loc"))
+
+    def test_swa_full_prefill_replay_updates_captured_view_not_decode_buffer(self):
+        backend, batch = self._make_full_prefill_swa_fixture()
+        # Seed decode state so the old capture path reaches the replay check.
+        backend.cuda_graph_swa_out_cache_loc = torch.full((8,), 88)
+        with patch.object(
+            flashinfer, "BatchPrefillWithPagedKVCacheWrapper", create=True
+        ):
+            backend.init_forward_metadata_out_graph(batch, in_capture=True)
+        captured = backend.forward_metadata.swa_out_cache_loc
+
+        # Model decode state reinitialization without allocating CUDA tensors.
+        decode_buffer = torch.full((2,), 99)
+        backend.cuda_graph_swa_out_cache_loc = decode_buffer
+        for ids in ([7, 8], [1, 2, 3, 4, 5], [6, 7, 8]):
+            with self.subTest(ids=ids):
+                batch.out_cache_loc = torch.tensor(ids)
+                batch.seq_lens = batch.seq_lens_cpu = torch.tensor([len(ids)])
+                batch.seq_lens_sum = len(ids)
+                backend.init_forward_metadata_out_graph(batch)
+
+                expected = torch.zeros_like(captured)
+                expected[: len(ids)] = batch.out_cache_loc + 100
+                torch.testing.assert_close(captured, expected)
+                torch.testing.assert_close(decode_buffer, torch.full((2,), 99))
+
     def test_variants_share_wrappers_until_the_graph_state_is_reinitialized(self):
         for mode in (
             ForwardMode.DECODE,
