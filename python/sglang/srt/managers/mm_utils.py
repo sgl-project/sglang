@@ -97,6 +97,14 @@ class _OwnedPrivateMmap:
     the SHM FD immediately keeps pages shared copy-on-write with zero open FDs.
     """
 
+    __slots__ = (
+        "_addr",
+        "_nbytes",
+        "_munmap",
+        "__array_interface__",
+        "__weakref__",
+    )
+
     def __init__(self, addr: int, nbytes: int, munmap_fn) -> None:
         self._addr = addr
         self._nbytes = nbytes

@@ -2113,14 +2113,20 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     )
                 item_dict = getattr(item, "__dict__", None)
                 if isinstance(item_dict, dict):
-                    # Keep validation state off model_specific_data so item
-                    # identity hashing and msgpack encoding stay unchanged.
-                    item_dict[_VALIDATED_GRID_SIGNATURE_ATTR] = (
-                        grid_attr,
-                        weakref.ref(grid),
-                        grid._version,
-                        expected_rows,
-                    )
+                    if grid.is_inference():
+                        # Inference tensors (SGLANG_ENABLE_TORCH_INFERENCE_MODE)
+                        # track no version counter; skip caching so encoder
+                        # validation runs instead of raising on grid._version.
+                        item_dict.pop(_VALIDATED_GRID_SIGNATURE_ATTR, None)
+                    else:
+                        # Keep validation state off model_specific_data so item
+                        # identity hashing and msgpack encoding stay unchanged.
+                        item_dict[_VALIDATED_GRID_SIGNATURE_ATTR] = (
+                            grid_attr,
+                            weakref.ref(grid),
+                            grid._version,
+                            expected_rows,
+                        )
 
         return _validate
 
@@ -2144,6 +2150,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             and feature.dim() == 2
             and feature.shape[0] == expected_rows
             and isinstance(grid, torch.Tensor)
+            and not grid.is_inference()
             and grid_ref() is grid
             and grid._version == grid_version
         )

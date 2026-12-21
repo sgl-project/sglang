@@ -440,6 +440,130 @@ class TestGlm5NextFeatureMaterialization(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "Non-positive dimension"):
             dp_model.get_image_feature([item])
 
+    def test_ingress_validation_handles_inference_mode_grid_tensors(self):
+        from array import array
+
+        from sglang.srt.managers.io_struct import (
+            MMInputsProcessError,
+            TokenizedGenerateReqInput,
+        )
+        from sglang.srt.managers.req_types import (
+            MultimodalDataItem,
+            MultimodalInputs,
+            MultimodalProcessorOutput,
+        )
+        from sglang.srt.multimodal.modality import Modality
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        hf_cfg = SimpleNamespace(
+            vision_config=SimpleNamespace(
+                in_channels=3, temporal_patch_size=2, patch_size=1
+            )
+        )
+        validator = Glm5NextForConditionalGeneration.build_mm_input_validator(hf_cfg)
+        receiver = self._receiver(validator)
+
+        with torch.inference_mode():
+            img_grid = torch.tensor([[1, 2, 2]])
+            img_feat = torch.randn(4, 6)
+            vid_grid = torch.tensor([[2, 2, 2]])
+            vid_feat = torch.randn(8, 6)
+            bad_grid = torch.tensor([[0, 2, 2]])
+
+        self.assertTrue(img_grid.is_inference())
+        self.assertTrue(vid_grid.is_inference())
+
+        img_item = MultimodalDataItem(
+            feature=img_feat,
+            modality=Modality.IMAGE,
+            model_specific_data={"image_grid_thw": img_grid},
+        )
+        vid_item = MultimodalDataItem(
+            feature=vid_feat,
+            modality=Modality.VIDEO,
+            model_specific_data={"video_grid_thw": vid_grid},
+        )
+        mm_out = MultimodalProcessorOutput(mm_items=[img_item, vid_item])
+        req = TokenizedGenerateReqInput(
+            rid="inference-mode-mm",
+            input_text="describe",
+            input_ids=array("q", [1, 2, 3]),
+            input_embeds=None,
+            mm_inputs=mm_out,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=4),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            bootstrap_port=1,
+        )
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.request_receiver.get_parallel",
+            return_value=SimpleNamespace(attn_dp_enabled=False, tp_size=1),
+        ):
+            receiver._finalize_shm_features([req])
+
+        self.assertIs(req.mm_inputs, mm_out)
+        self.assertNotIsInstance(req.mm_inputs, MMInputsProcessError)
+        self.assertNotIn(
+            glm5_next._VALIDATED_GRID_SIGNATURE_ATTR,
+            img_item.__dict__,
+        )
+        self.assertNotIn(
+            glm5_next._VALIDATED_GRID_SIGNATURE_ATTR,
+            vid_item.__dict__,
+        )
+
+        # Both non-DP and DP encoder paths accept inference-mode grids cleanly.
+        visual = _RecordingVisual()
+        non_dp_model = self._model(visual, use_data_parallel=False)
+        dp_model = self._model(visual, use_data_parallel=True)
+
+        out = non_dp_model.get_image_feature([img_item])
+        self.assertTrue(torch.equal(out, img_feat.type(visual.dtype)))
+        vid_out = non_dp_model.get_video_feature([vid_item])
+        self.assertTrue(torch.equal(vid_out, vid_feat.type(visual.dtype)))
+        with patch.object(
+            glm5_next,
+            "run_dp_sharded_mrope_vision_model",
+            side_effect=lambda _v, _p, _g, **kw: kw["load_local_pixel_values"]([0]),
+        ):
+            dp_out = dp_model.get_image_feature([img_item])
+            self.assertTrue(torch.equal(dp_out, img_feat.type(visual.dtype)))
+
+        # Malformed inference-mode grids are still rejected.
+        bad_item = MultimodalDataItem(
+            feature=torch.randn(0, 6),
+            modality=Modality.IMAGE,
+            model_specific_data={"image_grid_thw": bad_grid},
+        )
+        with self.assertRaisesRegex(ValueError, "Non-positive dimension"):
+            validator(MultimodalInputs(mm_items=[bad_item]))
+
+        # Replacing a pre-validated normal grid with an inference tensor invalidates cache safely.
+        normal_grid = torch.tensor([[1, 2, 2]])
+        reused_item = MultimodalDataItem(
+            feature=torch.randn(4, 6),
+            modality=Modality.IMAGE,
+            model_specific_data={"image_grid_thw": normal_grid},
+        )
+        validator(MultimodalInputs(mm_items=[reused_item]))
+        self.assertIn(glm5_next._VALIDATED_GRID_SIGNATURE_ATTR, reused_item.__dict__)
+        reused_item.model_specific_data = {"image_grid_thw": img_grid}
+        self.assertFalse(
+            Glm5NextForConditionalGeneration._has_valid_grid_signature(
+                reused_item, "image_grid_thw", reused_item.feature, img_grid
+            )
+        )
+        # Re-validating with an inference tensor clears the stale signature.
+        validator(MultimodalInputs(mm_items=[reused_item]))
+        self.assertNotIn(
+            glm5_next._VALIDATED_GRID_SIGNATURE_ATTR, reused_item.__dict__
+        )
+
     def test_finalize_shm_features_returns_early_for_text_only_batch(self):
         from array import array
 
