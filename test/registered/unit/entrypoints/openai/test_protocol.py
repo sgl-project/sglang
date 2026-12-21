@@ -67,6 +67,31 @@ class TestCompletionRequest(CustomTestCase):
                 CompletionRequest(model="test-model", prompt="Hello", n=n).n, n
             )
 
+    def test_boolean_max_tokens_rejected(self):
+        """JSON booleans must not become a 0- or 1-token completion limit.
+
+        Lax integer parsing coerces ``true`` to ``1``. The existing
+        ``max_tokens <= 0`` check then accepts that value, so
+        ``/v1/completions`` would generate a single token instead of
+        rejecting the request. Chat already rejects the same input.
+        """
+        for value in (True, False):
+            with self.subTest(max_tokens=value):
+                with self.assertRaises(ValidationError):
+                    CompletionRequest.model_validate(
+                        {
+                            "model": "test-model",
+                            "prompt": "Hello",
+                            "max_tokens": value,
+                        }
+                    )
+        self.assertEqual(
+            CompletionRequest(
+                model="test-model", prompt="Hello", max_tokens=1
+            ).max_tokens,
+            1,
+        )
+
 
 class TestChatCompletionRequest(CustomTestCase):
     """Test ChatCompletionRequest protocol model"""
