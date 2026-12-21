@@ -80,6 +80,12 @@ def apply_ltx2_split_rotary_emb(
             "LTX2 split RoPE shape mismatch: "
             f"x={tuple(x.shape)}, cos={tuple(cos.shape)}, sin={tuple(sin.shape)}"
         )
+    if not x.is_contiguous() or cos.stride(-1) != 1 or sin.stride(-1) != 1:
+        raise ValueError(
+            "LTX2 split RoPE requires contiguous x and unit innermost stride "
+            f"for cos/sin: x_contiguous={x.is_contiguous()}, "
+            f"cos_stride={cos.stride()}, sin_stride={sin.stride()}"
+        )
 
     out = torch.empty_like(x)
     block_half = triton.next_power_of_2(half_dim)

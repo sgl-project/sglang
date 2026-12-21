@@ -346,6 +346,8 @@ def apply_split_rotary_emb(
         and x.is_contiguous()
         and cos.is_cuda
         and sin.is_cuda
+        and cos.stride(-1) == 1
+        and sin.stride(-1) == 1
     ):
         from sglang.kernels.ops.diffusion import apply_ltx2_split_rotary_emb
 
