@@ -279,13 +279,21 @@ class Pooler(nn.Module):
                 ]
 
         if self.normalize:
+            # Normalize half-precision (fp16/bf16) embeddings in float32:
+            # normalizing in the model dtype leaves the result measurably off
+            # unit length (norms ~0.997-1.003 in bf16), which silently skews
+            # dot-product indexes that assume unit vectors. The float32 result
+            # is kept (casting back would reintroduce the per-element rounding).
+            # fp32/fp64 paths are unchanged.
+            def _normalize(t: torch.Tensor) -> torch.Tensor:
+                if t.dtype in (torch.float16, torch.bfloat16):
+                    t = t.to(torch.float32)
+                return nn.functional.normalize(t, p=2, dim=-1)
+
             if isinstance(pooled_data, list):
-                pooled_data = [
-                    nn.functional.normalize(tensor, p=2, dim=-1)
-                    for tensor in pooled_data
-                ]
+                pooled_data = [_normalize(tensor) for tensor in pooled_data]
             else:
-                pooled_data = nn.functional.normalize(pooled_data, p=2, dim=-1)
+                pooled_data = _normalize(pooled_data)
 
         return EmbeddingPoolerOutput(embeddings=pooled_data)
 
