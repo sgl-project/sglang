@@ -2210,7 +2210,9 @@ class TestMooncakeDSAReplicatedStateTransfer(unittest.TestCase):
         swa_slice_mock: Mock | None = None,
     ):
         n = len(state_types)
-        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+        mgr = _construct_common_kv_manager(
+            self, manager_cls=MooncakeKVManager, mode=DisaggregationMode.PREFILL
+        )
         mgr.attn_tp_size = mgr.state_tp_size = src_attn_tp
         mgr.pp_size = pp_size
         mgr.kv_shard_rank, mgr.kv_shard_size = kv_shard_rank, kv_shard_size
