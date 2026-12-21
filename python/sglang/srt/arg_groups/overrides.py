@@ -1652,6 +1652,16 @@ def _mla_backend_page_constraints(view: Any) -> dict:
                 f"HPC-Ops attention only supports a page_size of 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
+    if "sm90_nvfp4" in (
+        view.attention_backend,
+        view.decode_attention_backend,
+        view.prefill_attention_backend,
+    ):
+        if page_size != 64:
+            logger.warning(
+                f"SM90 NVFP4 attention reads 64-token pages, changing page_size from {page_size} to 64."
+            )
+            page_size = 64
     if page_size != view.page_size:
         return {"page_size": page_size}
     return {}
