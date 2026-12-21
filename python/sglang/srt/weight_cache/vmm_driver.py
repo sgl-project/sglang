@@ -22,9 +22,7 @@ class CudaVmmDriver:
         pass
 
     def handle_type(self):
-        return (
-            self.cuda._get_cuda_driver().CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
-        )
+        return self.cuda._get_cuda_driver().CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
 
     def prop(self, device_id):
         return self.cuda.make_device_allocation_prop(
