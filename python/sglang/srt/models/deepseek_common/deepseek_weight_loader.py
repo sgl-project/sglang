@@ -54,6 +54,7 @@ from sglang.srt.layers.quantization.int8_utils import (
 )
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.layers.utils.common import bind_or_assign
+from sglang.srt.model_loader.post_load import defer_post_load_weights
 from sglang.srt.model_loader.utils import (
     maybe_executor_submit,
     should_async_load,
@@ -302,16 +303,37 @@ def _load_fused_expert_tensor(
     return None
 
 
-def _refresh_indexer_x_projections(model: torch.nn.Module, is_nextn: bool) -> None:
-    """Rebuild every k-pool indexer's stacked x projection, whichever weights were
-    loaded: a partial update may touch only the indexer, with no kv_b_proj name.
+def _refresh_indexer_x_projections(
+    model: torch.nn.Module,
+    is_nextn: bool,
+    weight_names: Optional[Iterable[str]] = None,
+) -> None:
+    """Rebuild affected k-pool indexers' stacked x projections.
 
     A module function, not a mixin method: models such as Glm5NextForConditionalGeneration
     call DeepseekV2WeightLoaderMixin.post_load_weights unbound, without the mixin."""
     if is_nextn:
         layers = [model.decoder]
-    else:
+    elif weight_names is None:
         layers = [model.layers[i] for i in range(model.start_layer, model.end_layer)]
+    else:
+        layer_ids: Set[int] = set()
+        fallback_all = False
+        for name in weight_names:
+            if "indexer" not in name:
+                continue
+            layer_id = get_layer_id(name)
+            if layer_id is None:
+                fallback_all = True
+                break
+            if model.start_layer <= layer_id < model.end_layer:
+                layer_ids.add(layer_id)
+        if fallback_all:
+            layers = [
+                model.layers[i] for i in range(model.start_layer, model.end_layer)
+            ]
+        else:
+            layers = [model.layers[i] for i in sorted(layer_ids)]
     for layer in layers:
         indexer = getattr(getattr(layer, "self_attn", None), "indexer", None)
         if hasattr(indexer, "fuse_x_projections"):
@@ -704,7 +726,8 @@ class DeepseekV2WeightLoaderMixin:
             unloaded_params=set(params_dict) - loaded_params,
             unresolved_indexer_pairs=set(pending_indexer_wk),
         )
-        self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        if not defer_post_load_weights(self, weight_names):
+            self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
     def _check_loaded_weights(
         self, unloaded_params: Set[str], unresolved_indexer_pairs: Set[str]
@@ -793,7 +816,7 @@ class DeepseekV2WeightLoaderMixin:
             is_nextn: Whether processing NextN weights
             weight_names: Optional list of loaded weight names to determine which layers to process
         """
-        _refresh_indexer_x_projections(self.model, is_nextn)
+        _refresh_indexer_x_projections(self.model, is_nextn, weight_names=weight_names)
 
         if is_nextn:
             layer_ids = [self.config.num_hidden_layers]
@@ -804,8 +827,13 @@ class DeepseekV2WeightLoaderMixin:
                 layer_ids = set()
                 for name in weight_names:
                     if "kv_b_proj" in name:
-                        layer_id = int(name.split(".")[2])
-                        if self.model.start_layer <= layer_id < self.model.end_layer:
+                        layer_id = get_layer_id(name)
+                        if (
+                            layer_id is not None
+                            and self.model.start_layer
+                            <= layer_id
+                            < self.model.end_layer
+                        ):
                             layer_ids.add(layer_id)
 
         for layer_id in layer_ids:

@@ -4,14 +4,91 @@
 
 from __future__ import annotations
 
+import inspect
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Iterator
+from typing import Iterable, Iterator, Optional, Set
 
 import torch
 from torch import nn
 
-__all__ = ["stage_module_for_post_load"]
+__all__ = [
+    "begin_deferred_post_load",
+    "call_model_post_load",
+    "defer_post_load_weights",
+    "discard_deferred_post_load",
+    "pop_deferred_post_load",
+    "stage_module_for_post_load",
+]
+
+_DEFERRED_POST_LOAD_ATTR = "_deferred_post_load_weight_names"
+
+
+def _accepts_weight_names(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "weight_names" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def call_model_post_load(
+    model: nn.Module,
+    weight_names: Optional[Iterable[str]] = None,
+) -> None:
+    """Invoke ``model.post_load_weights`` if defined, forwarding ``weight_names`` when accepted."""
+    post_load = getattr(model, "post_load_weights", None)
+    if not callable(post_load):
+        return
+    if weight_names is not None and _accepts_weight_names(post_load):
+        post_load(weight_names=weight_names)
+    else:
+        post_load()
+
+
+def begin_deferred_post_load(model: nn.Module) -> None:
+    """Defer ``post_load_weights`` on ``model`` (and submodules) until session end."""
+    for module in model.modules():
+        if callable(getattr(module, "post_load_weights", None)):
+            setattr(module, _DEFERRED_POST_LOAD_ATTR, set())
+
+
+def defer_post_load_weights(
+    model: nn.Module,
+    weight_names: Optional[Iterable[str]] = None,
+) -> bool:
+    """Record loaded weight names for a deferred ``post_load_weights`` call.
+
+    Returns True when a deferral session is active (caller should skip running
+    ``post_load_weights`` now), or False when outside a session.
+    """
+    pending: Optional[Set[Optional[str]]] = model.__dict__.get(_DEFERRED_POST_LOAD_ATTR)
+    if pending is None:
+        return False
+    if weight_names is None:
+        pending.add(None)
+    else:
+        pending.update(weight_names)
+    return True
+
+
+def pop_deferred_post_load(
+    model: nn.Module,
+) -> list[tuple[nn.Module, Set[Optional[str]]]]:
+    """Remove and return all deferred ``post_load_weights`` scopes under ``model``."""
+    entries: list[tuple[nn.Module, Set[Optional[str]]]] = []
+    for module in model.modules():
+        pending = module.__dict__.pop(_DEFERRED_POST_LOAD_ATTR, None)
+        if pending is not None:
+            entries.append((module, pending))
+    return entries
+
+
+def discard_deferred_post_load(model: nn.Module) -> None:
+    """Drop any active ``post_load_weights`` deferral state without running hooks."""
+    pop_deferred_post_load(model)
 
 
 @dataclass(slots=True)

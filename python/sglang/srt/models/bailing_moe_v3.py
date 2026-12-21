@@ -111,6 +111,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_bat
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
+from sglang.srt.model_loader.post_load import defer_post_load_weights
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
 )
@@ -3005,7 +3006,8 @@ class BailingMoeV3ForCausalLM(nn.Module):
                 f"{requantized_moe_layers} Bailing MoE layer(s) and "
                 f"{requantized_shared_mlps} standalone shared MLP(s).",
             )
-        self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        if not defer_post_load_weights(self, weight_names):
+            self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
         return loaded_params
 

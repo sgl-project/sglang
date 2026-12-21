@@ -49,7 +49,11 @@ from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
-from sglang.srt.model_loader.post_load import stage_module_for_post_load
+from sglang.srt.model_loader.post_load import (
+    call_model_post_load,
+    pop_deferred_post_load,
+    stage_module_for_post_load,
+)
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
     get_remote_instance_transfer_engine_info_per_rank,
@@ -418,14 +422,43 @@ def _skipped_vision_weight_prefixes(
     return prefixes
 
 
-def post_load_weights(model: nn.Module) -> None:
+def post_load_weights(
+    model: nn.Module,
+    weight_names: Optional[Iterable[str]] = None,
+) -> None:
     # Loaders that bypass `model.load_weights()` (dummy / sharded state / remote instance /
     # remote fs) must trigger the model's post-load fixup explicitly; `model.load_weights()`
     # would normally do it internally. NextN subclasses override the method to fill in
     # `is_nextn=True`, so the loader doesn't need to know.
-    if hasattr(model, "post_load_weights"):
-        model.post_load_weights()
+    call_model_post_load(model, weight_names=weight_names)
     clear_vision_geometry_caches(model)
+
+
+def flush_deferred_post_load(
+    model: nn.Module,
+    *,
+    force_root: bool = False,
+) -> None:
+    """Run ``post_load_weights`` once for all scopes deferred during an update session.
+
+    When multi-bucket ``load_weights`` calls deferred their post-load hook, this
+    invokes each module's ``post_load_weights`` once with the union of loaded
+    weight names across all buckets. When no module deferred and ``force_root``
+    is True (e.g. P2P/RDMA or IPC paths that bypassed ``load_weights`` or used
+    non-deferring models), falls back to full-scope ``post_load_weights(model)``.
+    """
+    deferred = [
+        (module, pending)
+        for module, pending in pop_deferred_post_load(model)
+        if pending
+    ]
+    if deferred:
+        for module, pending in deferred:
+            names = None if None in pending else pending
+            call_model_post_load(module, weight_names=names)
+        clear_vision_geometry_caches(model)
+    elif force_root:
+        post_load_weights(model)
 
 
 def _modules_with_quant_method(model: nn.Module):
