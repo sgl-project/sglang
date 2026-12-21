@@ -5597,6 +5597,7 @@ class Scheduler(
                     running_batch=running_batch,
                     num_held_rows=waiting_held_rows,
                 ),
+                num_waiting_reqs=len(self.waiting_queue),
             )
         ):
             return None, running_batch
