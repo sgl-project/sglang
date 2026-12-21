@@ -15,7 +15,7 @@ sub-configs it expects (``text_config`` / ``vision_config``) while legacy flat
 attributes (``query_num``, ``audio_config``, ``slice_config``) stay reachable.
 """
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 from transformers import PretrainedConfig, Qwen2Config, Qwen3Config
 from transformers.models.whisper.configuration_whisper import WhisperConfig
@@ -101,6 +101,29 @@ def _text_model_kind(
     if version is not None and version >= (4, 5):
         return "qwen3"
     return "qwen2"
+
+
+def _derive_full_attention_interval(layer_types: Sequence[str]) -> int:
+    """Infer the period ``Qwen3NextConfig.layers_block_type`` expands.
+
+    That property marks layer ``i`` as full attention iff
+    ``(i + 1) % full_attention_interval == 0``. Checkpoints that ship only
+    ``layer_types`` therefore encode the same information, and a pattern that
+    does not match any period is rejected rather than silently misread.
+    """
+    interval = 0
+    for position, layer_type in enumerate(layer_types, start=1):
+        is_full = layer_type == "full_attention"
+        if is_full and interval == 0:
+            interval = position
+        expected_full = interval != 0 and position % interval == 0
+        if is_full != expected_full:
+            raise ValueError(
+                "Cannot derive full_attention_interval from layer_types: "
+                f"layer {position - 1} is {layer_type!r}, expected "
+                f"{'full_attention' if expected_full else 'linear_attention'}"
+            )
+    return interval or len(layer_types) + 1
 
 
 def _sub_config(
@@ -232,6 +255,10 @@ class MiniCPMOConfig(PretrainedConfig):
             fields.update(text_config)
         elif text_config is not None:
             raise TypeError(f"Unsupported text_config type: {type(text_config)}")
+        if fields.get("full_attention_interval") is None and fields.get("layer_types"):
+            fields["full_attention_interval"] = _derive_full_attention_interval(
+                fields["layer_types"]
+            )
         fields["model_type"] = config_class.model_type
         fields["architectures"] = [config_class.__name__]
         return config_class(**fields)

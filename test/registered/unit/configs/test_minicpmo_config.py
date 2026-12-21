@@ -43,7 +43,6 @@ _HYBRID_CONFIG = {
     "linear_key_head_dim": 16,
     "linear_value_head_dim": 16,
     "linear_conv_kernel_dim": 2,
-    "full_attention_interval": 2,
     "linear_attn_config": {},
 }
 
@@ -72,6 +71,68 @@ class TestMiniCPMOConfig(CustomTestCase):
         self.assertIsInstance(config.text_config, Qwen3_5MoeTextConfig)
         self.assertEqual(config.text_config.num_experts, 4)
         self.assertEqual(config.vision_config.insert_layer_id, 6)
+        self.assertEqual(config.vision_config.window_kernel_size, (2, 2))
+
+    def test_hybrid_checkpoint_without_full_attention_interval_derives_it(self):
+        """A hybrid config carrying only layer_types still builds layers_block_type."""
+        config = self._load(_HYBRID_CONFIG)
+        self.assertEqual(config.text_config.full_attention_interval, 2)
+        self.assertEqual(
+            config.text_config.layers_block_type,
+            ["linear_attention", "attention"],
+        )
+
+    def test_four_layer_period_matches_explicit_full_attention_interval(self):
+        layer_types = ["linear_attention"] * 3 + ["full_attention"]
+        layer_types = layer_types * 2
+        base = {**_HYBRID_CONFIG, "num_hidden_layers": len(layer_types)}
+        derived = self._load({**base, "layer_types": layer_types})
+        explicit = self._load(
+            {
+                **base,
+                "layer_types": layer_types,
+                "full_attention_interval": 4,
+            }
+        )
+        self.assertEqual(derived.text_config.full_attention_interval, 4)
+        self.assertEqual(
+            derived.text_config.layers_block_type, explicit.text_config.layers_block_type
+        )
+
+    def test_irregular_layer_types_raise_instead_of_picking_a_wrong_period(self):
+        with self.assertRaisesRegex(ValueError, "full_attention_interval"):
+            self._load(
+                {
+                    **_HYBRID_CONFIG,
+                    "layer_types": [
+                        "full_attention",
+                        "linear_attention",
+                    ],
+                }
+            )
+
+    def test_final_vision_config_fields_parse(self):
+        config = self._load(
+            {
+                **_HYBRID_CONFIG,
+                "insert_layer_id": 6,
+                "vision_config": {
+                    **_BASE_CONFIG,
+                    "model_type": "minicpmv4_7_vision",
+                    "hidden_size": 1152,
+                    "intermediate_size": 4304,
+                    "num_hidden_layers": 27,
+                    "num_attention_heads": 16,
+                    "image_size": 980,
+                    "patch_size": 14,
+                    "insert_layer_id": 6,
+                    "window_kernel_size": [2, 2],
+                },
+            }
+        )
+        self.assertEqual(config.version, "5.0")
+        self.assertEqual(config.vision_config.insert_layer_id, 6)
+        self.assertEqual(config.vision_config.window_kernel_size, (2, 2))
 
     def test_tts_config_accepts_pretrained_config_instance(self):
         """Re-instantiating from an existing config must not raise TypeError."""
