@@ -52,8 +52,12 @@ from sglang.srt.kernel_plugins.amd.binding import (
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
+    check_remote_instance_nccl_param_names_digest,
+    compute_nccl_param_names_digest,
+    get_remote_instance_nccl_param_names_digest,
     get_remote_instance_transfer_engine_info_per_rank,
     register_memory_region,
+    trigger_init_weights_send_group_for_remote_instance_request,
     trigger_transferring_weights_request,
 )
 from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
@@ -66,6 +70,7 @@ from sglang.srt.runtime_context import (
     is_pure_pd_decode,
 )
 from sglang.srt.utils import get_available_gpu_memory
+from sglang.srt.utils.network import NetworkAddress
 
 # Try to import accelerate (optional dependency)
 try:
@@ -382,12 +387,13 @@ def _skipped_vision_weight_prefixes(
     model_config: ModelConfig,
     state_dict: Dict[str, torch.Tensor],
 ) -> tuple[str, ...]:
+    is_lm_only = getattr(model_config, "is_lm_only", False)
     prefixes = getattr(type(model), "vision_weight_prefixes", None)
     if prefixes is None:
-        prefixes = ("vision_tower.",) if model_config.is_lm_only else ()
+        prefixes = ("vision_tower.",) if is_lm_only else ()
     if (
         not prefixes
-        or not (model_config.is_lm_only or is_pure_pd_decode())
+        or not (is_lm_only or is_pure_pd_decode())
         or any(key.startswith(prefixes) for key in state_dict)
     ):
         return ()
@@ -3634,11 +3640,90 @@ class RemoteInstanceModelLoader(BaseModelLoader):
 
         return model.eval()
 
+    def _verify_nccl_param_names_digest(
+        self, model: nn.Module, model_config: ModelConfig
+    ) -> None:
+        load_config = self.load_config
+        tp_rank = load_config.tp_rank or 0
+        try:
+            pp_size = get_parallel().pp_size
+        except ValueError:
+            pp_size = 1
+        if pp_size > 1 or (
+            model_parallel_is_initialized() and get_parallel().pp_group.world_size > 1
+        ):
+            raise RuntimeError(
+                "Remote instance NCCL weight loading does not support pipeline "
+                f"parallelism ({pp_size=}) on {tp_rank=}."
+            )
+
+        skipped_vision = bool(
+            _skipped_vision_weight_prefixes(
+                model, model_config, dict(model.named_parameters())
+            )
+        )
+        seed_ip = load_config.remote_instance_weight_loader_seed_instance_ip
+        seed_port = load_config.remote_instance_weight_loader_seed_instance_service_port
+        if seed_ip is None or seed_port is None:
+            if skipped_vision:
+                raise RuntimeError(
+                    "Cannot load vision-tower-skipped model via NCCL without seed "
+                    f"/server_info endpoint on {tp_rank=}."
+                )
+            return
+
+        tp_group = (
+            get_parallel().tp_group
+            if model_parallel_is_initialized()
+            and get_parallel().tp_group.world_size > 1
+            else None
+        )
+        if tp_group is not None:
+            fetched = (
+                get_remote_instance_nccl_param_names_digest(seed_ip, seed_port)
+                if tp_group.rank_in_group == 0
+                else None
+            )
+            seed_result = tp_group.all_gather_object(fetched)[0]
+        else:
+            seed_result = get_remote_instance_nccl_param_names_digest(
+                seed_ip, seed_port
+            )
+
+        error = check_remote_instance_nccl_param_names_digest(
+            client_digest=compute_nccl_param_names_digest(model),
+            seed_result=seed_result,
+            client_skipped_vision=skipped_vision,
+            seed_url=NetworkAddress(seed_ip, seed_port).to_url(),
+            tp_rank=tp_rank,
+        )
+        if tp_group is not None:
+            errors = [e for e in tp_group.all_gather_object(error) if e is not None]
+            error = errors[0] if errors else None
+        if error is not None:
+            raise RuntimeError(error)
+
     def load_model_from_remote_instance_by_nccl(
         self, model, client, model_config: ModelConfig, device_config: DeviceConfig
     ) -> nn.Module:
         load_config = self.load_config
-        instance_ip = socket.gethostbyname(socket.gethostname())
+        self._verify_nccl_param_names_digest(model, model_config)
+
+        instance_ip = NetworkAddress.resolve_host(socket.gethostname())
+        seed_ip = load_config.remote_instance_weight_loader_seed_instance_ip
+        seed_port = load_config.remote_instance_weight_loader_seed_instance_service_port
+        send_ports = load_config.remote_instance_weight_loader_send_weights_group_ports
+        if (
+            load_config.tp_rank == 0
+            and seed_ip is not None
+            and seed_port is not None
+            and send_ports
+        ):
+            threading.Thread(
+                target=trigger_init_weights_send_group_for_remote_instance_request,
+                args=(seed_ip, seed_port, send_ports, instance_ip),
+            ).start()
+
         start_build_group_tic = time.time()
         client.build_group(
             gpu_id=device_config.gpu_id,
@@ -3651,13 +3736,18 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             f"finish building group for remote instance, time used: {(end_build_group_tic - start_build_group_tic):.4f}s"
         )
 
-        if load_config.tp_rank == 0:
+        if (
+            load_config.tp_rank == 0
+            and seed_ip is not None
+            and seed_port is not None
+            and send_ports
+        ):
             t = threading.Thread(
                 target=trigger_transferring_weights_request,
                 args=(
-                    load_config.remote_instance_weight_loader_seed_instance_ip,
-                    load_config.remote_instance_weight_loader_seed_instance_service_port,
-                    load_config.remote_instance_weight_loader_send_weights_group_ports,
+                    seed_ip,
+                    seed_port,
+                    send_ports,
                     instance_ip,
                 ),
             )

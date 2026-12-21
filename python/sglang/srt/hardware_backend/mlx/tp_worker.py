@@ -76,6 +76,9 @@ class MlxTpModelWorker(TpModelWorker):
     MlxModelRunner.
     """
 
+    def nccl_param_names_digest(self) -> Optional[str]:
+        return None
+
     def _init_model_runner(self):
         """Create MLX runner first (auto-sizes pool), then stub with matching size."""
         from sglang.srt.hardware_backend.mlx.model_runner_stub import (

@@ -218,6 +218,9 @@ class BaseTpWorker(ABC):
         )
         return success, message
 
+    def nccl_param_names_digest(self) -> Optional[str]:
+        return self.model_runner.weight_exporter.nccl_param_names_digest()
+
     def deserialize_own_rank(self, serialized_named_tensors):
         """Each rank deserializes only its own payload, at its engine world rank
         (tp_size * pp_rank + tp_rank); deserializing another rank's copy would

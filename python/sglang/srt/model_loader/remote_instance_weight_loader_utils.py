@@ -1,21 +1,153 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import enum
+import hashlib
 import logging
 import time
-from typing import List
+from typing import List, Optional
 
+import msgspec
 import requests
+from torch import nn
 
 from sglang.srt.runtime_context import get_serving
 from sglang.srt.utils.auth import bearer_auth_headers
+from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
+
+NCCL_PARAM_NAMES_DIGEST_KEY = "nccl_param_names_digest"
+_SERVER_INFO_TIMEOUT_S = 10
 
 
 def _seed_admin_headers() -> dict:
     # The seed instance's weight-send endpoints take its admin key; a deployment shares one.
     return bearer_auth_headers(get_serving().admin_api_key)
+
+
+def _seed_normal_headers() -> dict:
+    try:
+        api_key = get_serving().api_key
+    except ValueError:
+        api_key = None
+    return bearer_auth_headers(api_key)
+
+
+class SeedParamDigestResult(msgspec.Struct, frozen=True):
+    seed_digest: Optional[str] = None
+    error: Optional[str] = None
+
+
+def _is_multi_pp(mapping: dict) -> bool:
+    pp_size = mapping.get("pp_size")
+    return isinstance(pp_size, int) and not isinstance(pp_size, bool) and pp_size > 1
+
+
+def compute_nccl_param_names_digest(model: nn.Module) -> str:
+    """Deterministic SHA-256 over the ordered parameter names broadcast via NCCL."""
+    has_kvqr_remap = (
+        getattr(model, "post_remote_instance_nccl_recv_tensor", None) is not None
+        or getattr(model, "prepare_remote_instance_nccl_send_tensor", None) is not None
+    )
+    hasher = hashlib.sha256()
+    for name, _ in model.named_parameters():
+        # BaseLayerWithLoRA wraps loaded layers after RemoteInstanceModelLoader runs,
+        # inserting `.base_layer.` on unaliased parameters while broadcasting in place.
+        canonical = name.replace(".base_layer.", ".").removeprefix("base_layer.")
+        if (
+            has_kvqr_remap
+            and ".attn.kvqr." in canonical
+            and canonical.endswith((".weight", ".bias"))
+        ):
+            canonical = canonical.replace(".attn.kvqr.", ".attn.qkvr.")
+        encoded = canonical.encode("utf-8")
+        hasher.update(f"{len(encoded)}:".encode("ascii"))
+        hasher.update(encoded)
+    return hasher.hexdigest()
+
+
+def get_remote_instance_nccl_param_names_digest(
+    seed_ip: str, seed_port: int
+) -> SeedParamDigestResult:
+    seed_url = NetworkAddress(seed_ip, seed_port).to_url()
+    try:
+        response = requests.get(
+            f"{seed_url}/server_info",
+            headers=_seed_normal_headers(),
+            timeout=_SERVER_INFO_TIMEOUT_S,
+        )
+        if response.status_code != 200:
+            return SeedParamDigestResult(
+                error=f"HTTP {response.status_code} from {seed_url}/server_info"
+            )
+        data = response.json()
+    except Exception as exc:
+        return SeedParamDigestResult(error=str(exc))
+
+    if not isinstance(data, dict):
+        return SeedParamDigestResult(
+            error=f"Invalid JSON payload from {seed_url}/server_info"
+        )
+    internal_states = data.get("internal_states")
+    state_dicts = (
+        [s for s in internal_states if isinstance(s, dict)]
+        if isinstance(internal_states, list)
+        else []
+    )
+    if not state_dicts:
+        return SeedParamDigestResult(
+            error=f"Missing internal_states in {seed_url}/server_info"
+        )
+    if _is_multi_pp(data) or any(_is_multi_pp(s) for s in state_dicts):
+        return SeedParamDigestResult(
+            error=(
+                f"seed {seed_url} uses pipeline parallelism (pp_size > 1), which "
+                "remote_instance NCCL weight loading does not support"
+            )
+        )
+
+    digests = [s.get(NCCL_PARAM_NAMES_DIGEST_KEY) for s in state_dicts]
+    if all(d is None for d in digests):
+        return SeedParamDigestResult()
+    if not all(isinstance(d, str) and d and d == digests[0] for d in digests):
+        return SeedParamDigestResult(
+            error=(
+                f"Inconsistent {NCCL_PARAM_NAMES_DIGEST_KEY!r} across seed "
+                f"internal_states from {seed_url}: {digests!r}"
+            )
+        )
+    return SeedParamDigestResult(seed_digest=digests[0])
+
+
+def check_remote_instance_nccl_param_names_digest(
+    *,
+    client_digest: str,
+    seed_result: SeedParamDigestResult,
+    client_skipped_vision: bool,
+    seed_url: str,
+    tp_rank: int,
+) -> Optional[str]:
+    if seed_result.error is not None:
+        return (
+            f"Failed to verify remote instance NCCL parameter layout against "
+            f"{seed_url}/server_info on {tp_rank=}: {seed_result.error}"
+        )
+    if seed_result.seed_digest is not None:
+        if seed_result.seed_digest != client_digest:
+            return (
+                f"Remote instance NCCL parameter layout mismatch with seed {seed_url} "
+                f"on {tp_rank=}: seed_digest={seed_result.seed_digest!r} != "
+                f"{client_digest=} ({client_skipped_vision=}). Ensure seed and client "
+                "share the same model and vision-tower configuration, or use transfer_engine."
+            )
+        return None
+    if client_skipped_vision:
+        return (
+            f"Cannot load vision-tower-skipped model via NCCL from seed {seed_url} "
+            f"on {tp_rank=}: seed /server_info does not publish "
+            f"{NCCL_PARAM_NAMES_DIGEST_KEY!r} (pre-digest seeds carry the vision tower)."
+        )
+    return None
 
 
 class RemoteInstanceWeightLoaderBackend(str, enum.Enum):

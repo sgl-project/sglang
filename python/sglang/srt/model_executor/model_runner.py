@@ -219,7 +219,6 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     maybe_enable_ipc_weight_cache,
     maybe_precompile_model_kernels_after_loading,
     maybe_register_debug_tensor_dump_hook,
-    maybe_trigger_remote_instance_nccl_send_group,
     report_online_quantization,
     reserve_rope_cache_for_long_sequences,
     resolve_sliding_window_size,
@@ -1721,10 +1720,6 @@ class ModelRunner:
             )
 
         sync_before_load(model_config=self.model_config, load_config=self.load_config)
-        maybe_trigger_remote_instance_nccl_send_group(
-            tp_rank=get_parallel().tp_rank,
-            load_format=draft_load_format,
-        )
 
         if model_execution_config(self.model_role) is None:
             from sglang.srt.model_loader.loader import resolve_model_shared_experts

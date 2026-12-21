@@ -570,7 +570,7 @@ def should_skip_vision_tower(config: Any = None) -> bool:
         return False
     if config is not None and getattr(config, "language_model_only", False):
         return True
-    # shortcut: positional NCCL remote_instance loading assumes symmetric seed/client roles (Decode->Decode and Prefill->Prefill stay aligned; heterogeneous Prefill->Decode NCCL transfer is deferred to a follow-up PR)
+    # shortcut: positional NCCL remote_instance loading requires matching seed/client parameter layouts (mismatched or pre-digest seeds fail fast via Python /server_info nccl_param_names_digest before build_group; use transfer_engine for cross-role seeding or SGLANG_RUST_SERVER=1 when Rust InternalState omits the key)
     return is_pure_pd_decode()
 
 

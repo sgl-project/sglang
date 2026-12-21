@@ -17,6 +17,9 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
+from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
+    NCCL_PARAM_NAMES_DIGEST_KEY,
+)
 from sglang.srt.runtime_context import get_context, get_exec, get_lora, get_parallel
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
@@ -56,6 +59,7 @@ class SchedulerInternalStateController:
             self._add_topology,
             self._add_memory_usage,
             self._add_disaggregation,
+            self._add_weight_export,
             self._add_elastic_ep,
             self._add_speculative,
             self._add_lora,
@@ -121,6 +125,11 @@ class SchedulerInternalStateController:
                 "prefix": prealloc_queue.prefix_destinations,
                 "prefix_tokens": prealloc_queue.prefix_destination_tokens,
             }
+
+    def _add_weight_export(self, state: Dict[str, Any]) -> None:
+        digest = self.scheduler.tp_worker.nccl_param_names_digest()
+        if digest is not None:
+            state[NCCL_PARAM_NAMES_DIGEST_KEY] = digest
 
     def _add_elastic_ep(self, state: Dict[str, Any]) -> None:
         if get_exec().moe.elastic_ep_backend is None:
