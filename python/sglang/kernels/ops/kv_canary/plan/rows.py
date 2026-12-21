@@ -16,13 +16,14 @@ def resolve_rows(
     id_table_unit: int,
     num_label_rows: int,
     first_slot: int = 1,
+    allow_evicted: bool = False,
 ) -> torch.Tensor:
     """``id_table[id // id_table_unit] * id_table_unit + id % id_table_unit``
     (the id itself without a table) per id, int64, or ``UNBOUND_ROW`` for an id
     outside the table (any id, for an empty one), a table entry <= 0, or a row
     outside ``[first_slot, num_label_rows)``. An entry past
     ``(num_label_rows - 1) // id_table_unit`` is unbound before the multiply,
-    which could wrap."""
+    which could wrap. Only a sweep treats a valid zero entry as eviction."""
     orig_device = ids.device
     ids = ids.to(torch.int64)
     if id_table is None:
@@ -44,7 +45,12 @@ def resolve_rows(
             torch.where(bound, entry, 0) * id_table_unit
             + ids_on_table.remainder(id_table_unit),
             UNBOUND_ROW,
-        ).to(device=orig_device)
+        )
+        if allow_evicted:
+            rows = torch.where(in_table & (entry == 0), 0, rows)
+        rows = rows.to(device=orig_device)
     return torch.where(
-        (rows >= first_slot) & (rows < num_label_rows), rows, UNBOUND_ROW
+        (allow_evicted & (rows == 0)) | (rows >= first_slot) & (rows < num_label_rows),
+        rows,
+        UNBOUND_ROW,
     )

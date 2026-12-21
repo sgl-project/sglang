@@ -124,6 +124,7 @@ def install_canary(
     swa_window_size = model_runner.sliding_window_size or 0
     speculative_num_steps = int(get_spec().speculative_num_steps or 1)
     manager = CanaryManager(
+        backend_provider=lambda: model_runner.attn_backend,
         config=config,
         perturb_config=perturb_config,
         bands=bands,

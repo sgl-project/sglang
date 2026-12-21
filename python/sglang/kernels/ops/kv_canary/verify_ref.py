@@ -12,8 +12,9 @@ from sglang.kernels.ops.kv_canary.consts import (
     splitmix64,
     to_signed_int64,
 )
-from sglang.kernels.ops.kv_canary.label_rows import label_rows_on_host
+from sglang.kernels.ops.kv_canary.label_rows import label_rows_on_host, num_label_rows
 from sglang.kernels.ops.kv_canary.verify import (
+    ForwardChecks,
     RealKvSource,
     VerifyOrWriteContext,
     VerifyPlan,
@@ -23,7 +24,7 @@ from sglang.kernels.ops.kv_canary.verify import (
 def launch_canary_verify_kernel_torch_reference(
     *,
     context: VerifyOrWriteContext,
-    plan: VerifyPlan,
+    plan: VerifyPlan | ForwardChecks,
     check_verify_expected_token: bool,
     check_fingerprint: bool = True,
 ) -> None:
@@ -41,34 +42,85 @@ def launch_canary_verify_kernel_torch_reference(
     kernel_run_counter.add_(1)
 
     enable = int(plan.enable.detach().to("cpu").item())
-    if enable == 0:
+    if enable <= 0:
         return
 
     num_valid = int(
         plan.verify_slot_indices.new_empty(()).copy_(plan.verify_num_valid[0]).item()
     )
-    capacity = int(plan.verify_slot_indices.shape[0])
+    capacity = (
+        plan.reference_limit
+        if isinstance(plan, ForwardChecks)
+        else plan.verify_slot_indices.numel()
+    )
     active = max(0, min(num_valid, capacity))
     if active <= 0:
         return
 
-    slot_indices_host = plan.verify_slot_indices[:active].to(
-        device=work_device, dtype=torch.int64
-    )
-    if check_verify_expected_token:
-        expected_input_ids_host = plan.verify_expected_tokens[:active].to(
+    if isinstance(plan, ForwardChecks):
+        offsets = plan.offsets.to(work_device)
+        ids = torch.arange(active, device=work_device)
+        lanes = torch.searchsorted(offsets[1:], ids, right=True)
+        local = ids - offsets[lanes]
+        storage = plan.verify_slot_indices.to(work_device, torch.int64)
+        base, stop, offset, start, gap = plan.row_layout.to(work_device)[lanes].unbind(
+            1
+        )
+        sink = plan.rows.sink_tokens
+        expected_positions_host = start + local + torch.where(local >= sink, gap, 0)
+        relative = offset + local
+        col = base + relative // plan.rows.page_size
+        valid = (col >= base) & (col < stop) & (stop <= storage.numel()) & (base >= 0)
+        slot_indices_host = torch.full_like(ids, consts.UNBOUND_ROW)
+        blocks = storage[col[valid]]
+        limit = num_label_rows(canary_buf)
+        slots = blocks * plan.rows.page_size + relative[valid] % plan.rows.page_size
+        usable = (
+            (blocks >= 0)
+            & (blocks <= (limit - 1) // plan.rows.page_size)
+            & (slots >= plan.first)
+            & (slots < limit)
+        )
+        slot_indices_host[valid] = torch.where(usable, slots, consts.UNBOUND_ROW)
+        # Chain only consecutive positions. Position zero uses the anchor.
+        adjacent = (local > 0) & ((local != sink) | (gap == 0))
+        prev_slot_indices_host = torch.where(
+            adjacent,
+            slot_indices_host[ids - 1].clamp_min(0),
+            torch.where(expected_positions_host == 0, -1, 0),
+        )
+        expected_input_ids_host = torch.full_like(ids, -1)
+        if check_verify_expected_token:
+            bounds = plan.history_offsets.to(work_device)
+            history = plan.verify_expected_tokens.to(work_device)
+            positions = expected_positions_host + plan.token_shift
+            start = bounds[lanes]
+            end = bounds[lanes + 1]
+            mask = (
+                (start >= 0)
+                & (end <= history.numel())
+                & (positions >= 0)
+                & (positions < end - start)
+            )
+            expected_input_ids_host[mask] = history[(start + positions)[mask]]
+    else:
+        slot_indices_host = plan.verify_slot_indices[:active].to(
             device=work_device, dtype=torch.int64
         )
-    else:
-        expected_input_ids_host = torch.full(
-            (active,), -1, dtype=torch.int64, device=work_device
+        if check_verify_expected_token:
+            expected_input_ids_host = plan.verify_expected_tokens[:active].to(
+                device=work_device, dtype=torch.int64
+            )
+        else:
+            expected_input_ids_host = torch.full(
+                (active,), -1, dtype=torch.int64, device=work_device
+            )
+        expected_positions_host = plan.verify_expected_positions[:active].to(
+            device=work_device, dtype=torch.int64
         )
-    expected_positions_host = plan.verify_expected_positions[:active].to(
-        device=work_device, dtype=torch.int64
-    )
-    prev_slot_indices_host = plan.verify_prev_slot_indices[:active].to(
-        device=work_device, dtype=torch.int64
-    )
+        prev_slot_indices_host = plan.verify_prev_slot_indices[:active].to(
+            device=work_device, dtype=torch.int64
+        )
 
     slot_run_counter.add_(active)
 
@@ -94,11 +146,19 @@ def launch_canary_verify_kernel_torch_reference(
     prev_slot_indices_list: list[int] = kept_prev_slots
 
     buf_i64 = label_rows_on_host(canary_buf)
+    slot_limit = int(buf_i64.shape[0])
+
+    def _is_bound(slot_idx: int, prev_slot: int) -> bool:
+        return 0 <= slot_idx < slot_limit and -1 <= prev_slot < slot_limit
 
     host_real_kv_sources = materialize_real_kv_sources(
         real_kv_sources=real_kv_sources,
         real_kv_hash_mode=real_kv_hash_mode,
-        slot_indices=slot_indices_list,
+        slot_indices=[
+            s
+            for s, prev in zip(slot_indices_list, prev_slot_indices_list, strict=True)
+            if _is_bound(s, prev)
+        ],
         work_device=work_device,
     )
 
@@ -109,6 +169,20 @@ def launch_canary_verify_kernel_torch_reference(
         expected_position = expected_positions_list[k]
         expected_input_id = expected_input_ids_list[k]
         prev_slot = prev_slot_indices_list[k]
+
+        if not _is_bound(slot_idx, prev_slot):
+            row = [0] * consts.VIOLATION_FIELDS
+            row[consts.VIOLATION_FIELD_KERNEL_KIND] = int(kernel_kind)
+            row[consts.VIOLATION_FIELD_SLOT_IDX] = slot_idx
+            row[consts.VIOLATION_FIELD_POSITION] = expected_position
+            row[consts.VIOLATION_FIELD_STORED_TOKEN] = -1
+            row[consts.VIOLATION_FIELD_EXPECTED_TOKEN] = expected_input_id
+            row[consts.VIOLATION_FIELD_EXPECTED_AUX] = prev_slot
+            row[consts.VIOLATION_FIELD_FAIL_REASON_BITS] = int(
+                consts.FailReason.VERIFY_ROW_UNBOUND
+            )
+            violation_rows.append(row)
+            continue
 
         stored_token = int(buf_i64[slot_idx, consts.CANARY_FIELD_TOKEN].item())
         stored_position = int(buf_i64[slot_idx, consts.CANARY_FIELD_POSITION].item())

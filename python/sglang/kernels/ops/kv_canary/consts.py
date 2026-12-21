@@ -45,6 +45,7 @@ class FailReason(IntFlag):
     WRITE_POSITION_MISMATCH = 1 << 4
     VERIFY_TOKEN_MISMATCH = 1 << 5
     WRITE_ROW_UNBOUND = 1 << 6
+    VERIFY_ROW_UNBOUND = 1 << 7
 
 
 MAX_REAL_KV_SOURCES: Final[int] = 4

@@ -11,6 +11,7 @@ from sglang.kernels.ops.kv_canary.consts import (
 from sglang.kernels.ops.kv_canary.verify import (
     CanaryLaunchTag,
     CanaryPass,
+    ForwardChecks,
     RealKvSource,
     VerifyOrWriteContext,
     VerifyPlan,
@@ -34,7 +35,6 @@ class CanaryEndpoint:
 
     kernel_kind: CanaryLaunchTag
     canary_buf: torch.Tensor
-    full_to_swa_index_mapping: Optional[torch.Tensor]
     real_kv_sources: tuple[RealKvSource, ...]
     slot_run_counter_view: torch.Tensor
     kernel_run_counter_view: torch.Tensor
@@ -43,14 +43,13 @@ class CanaryEndpoint:
     def launch_per_forward(
         self,
         *,
-        verify_plan: VerifyPlan,
+        verify_plan: ForwardChecks,
         write_plan: WritePlan,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
-        out_cache_loc: torch.Tensor,
-        enable_write_input_assert: bool,
+        write_rows: torch.Tensor,
         enable_verify_token_assert: bool,
-        expected_inputs: ExpectedInputs,
+        expected_inputs: ExpectedInputs | None,
         violation_log: ViolationLog,
         real_kv_hash_mode: RealKvHashMode,
     ) -> None:
@@ -74,17 +73,9 @@ class CanaryEndpoint:
             write_plan=write_plan,
             input_ids=input_ids,
             positions=positions,
-            write_rows=(
-                self.full_to_swa_index_mapping[out_cache_loc]
-                if self.full_to_swa_index_mapping is not None
-                else out_cache_loc
-            ),
-            # The head checks the inputs; the tail sees the same ones.
-            expected_inputs=(
-                expected_inputs
-                if enable_write_input_assert and not self._seals
-                else None
-            ),
+            write_rows=write_rows,
+            # HEAD alone checks the saved inputs against the optional oracle.
+            expected_inputs=None if self._seals else expected_inputs,
         )
 
     def launch_write(
@@ -210,7 +201,6 @@ def build_endpoints_from_group(
             CanaryEndpoint(
                 kernel_kind=tag,
                 canary_buf=group.labels,
-                full_to_swa_index_mapping=group.swa_index_lut,
                 # The head stamps identity only; the tail seals the fingerprint.
                 real_kv_sources=(
                     () if canary_pass is CanaryPass.HEAD else group.real_kv_sources

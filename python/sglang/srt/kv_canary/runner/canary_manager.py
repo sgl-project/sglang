@@ -23,14 +23,16 @@ from sglang.srt.kv_canary.endpoint import (
 )
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.perturb.manager import PerturbManager
+from sglang.srt.kv_canary.req_to_expected_token_ids_manager import stage_history
 from sglang.srt.kv_canary.runner.health_checker import KernelRunCounterHealthChecker
 from sglang.srt.kv_canary.runner.stats_logger import PeriodicCanaryStatsLogger
 from sglang.srt.kv_canary.runner.swa_divergence import SwaDivergenceReporter
 from sglang.srt.kv_canary.runner.sweep import SweepOrchestrator
 from sglang.srt.kv_canary.runner.violation_manager import ViolationManager
+from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
 from sglang.srt.kv_canary.single_forward_manager.manager import (
+    PreparedForward,
     SingleForwardManager,
-    _PreOpsMaybeInsideGraphOutput,
 )
 from sglang.srt.kv_canary.state import CanaryDeviceState
 from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
@@ -61,6 +63,7 @@ class CanaryManager:
         swa_window_size: int = 0,
         token_oracle_manager: Optional[TokenOracleManager] = None,
         swa_allocator: Optional[SWATokenToKVPoolAllocator] = None,
+        backend_provider=None,
         speculative_num_steps: int = 1,
         is_eagle_draft_decode: bool = False,
     ) -> None:
@@ -75,9 +78,16 @@ class CanaryManager:
         self._bands: tuple[CanaryBand, ...] = tuple(bands)
         self._launch_capacities = launch_capacities
         self._is_eagle_draft_decode = is_eagle_draft_decode
+        # Canary info reads the first full band's labels.
+        self._canary_info_band: Optional[int] = next(
+            (i for i, band in enumerate(self._bands) if band.kind is PoolKind.FULL),
+            None,
+        )
         self._canary_info_buf: Optional[torch.Tensor] = (
-            next((g.labels for g in self._bands if g.kind is PoolKind.FULL), None)
-            if config.enable_info and not is_eagle_draft_decode
+            self._bands[self._canary_info_band].labels
+            if config.enable_info
+            and not is_eagle_draft_decode
+            and self._canary_info_band is not None
             else None
         )
         if config.enable_info and not is_eagle_draft_decode:
@@ -90,8 +100,6 @@ class CanaryManager:
             config=config,
             device=device,
             num_tags=len(CanaryLaunchTag),
-            req_to_token_alloc_size=req_to_token_pool.req_to_token.shape[0],
-            req_to_token_row_width=req_to_token_pool.row_width,
         )
         # Disable the chain-step position assert until warmup / cuda-graph capture finishes
         # (synthetic positions trip the +1 invariant). mark_init_finished() sets it to 1.
@@ -140,7 +148,6 @@ class CanaryManager:
             device_state=self._device_state,
             bands=self._bands,
             endpoints=self._endpoints,
-            swa_window_size=self._swa_window_size,
             outer_step_counter_getter=self._get_outer_step_counter,
         )
         self._perturb_manager = PerturbManager(
@@ -168,23 +175,37 @@ class CanaryManager:
             d2h_stream=self._d2h_stream,
         )
 
+        self._workspace = ForwardWorkspace.allocate(
+            history_capacity=req_to_token_pool.req_to_token.numel()
+            if config.enable_verify_token_assert
+            else 0,
+            enable_write_input_assert=config.enable_write_input_assert,
+            enable_info=self._canary_info_buf is not None,
+            token_shifts=tuple(b.kv_token_id_vs_position_offset for b in self._bands),
+            num_bands=len(self._bands),
+            verify_capacity=launch_capacities.per_forward_verify_capacity,
+            write_req_capacity=launch_capacities.per_forward_write_req_capacity,
+            write_entry_capacity=launch_capacities.per_forward_write_entry_capacity,
+            device=device,
+        )
         num_sfms = max(1, speculative_num_steps - 1)
         self._single_forward_managers: tuple[SingleForwardManager, ...] = tuple(
             SingleForwardManager(
+                backend_provider=backend_provider,
                 config=config,
                 device=device,
                 device_state=self._device_state,
                 bands=self._bands,
                 endpoints=self._endpoints,
-                req_to_token_pool=req_to_token_pool,
+                table_shape=req_to_token_pool.req_to_token.shape,
                 swa_window_size=self._swa_window_size,
-                per_forward_verify_capacity=launch_capacities.per_forward_verify_capacity,
-                per_forward_write_req_capacity=launch_capacities.per_forward_write_req_capacity,
-                per_forward_write_entry_capacity=launch_capacities.per_forward_write_entry_capacity,
+                workspace=self._workspace,
                 d2h_stream=self._d2h_stream,
                 token_oracle_manager=token_oracle_manager,
                 swa_divergence_report=self._swa_divergence_report,
                 is_eagle_draft_decode=is_eagle_draft_decode,
+                # Canary info reads them at sampling, after the scheduler may
+                # have rewritten the request table.
             )
             for _ in range(num_sfms)
         )
@@ -228,7 +249,7 @@ class CanaryManager:
 
     def pre_ops_maybe_inside_graph(
         self, forward_batch: ForwardBatch
-    ) -> _PreOpsMaybeInsideGraphOutput:
+    ) -> PreparedForward:
         assert self._active_single_forward_manager_index is not None, (
             "kv-canary: pre_ops_maybe_inside_graph called without active SingleForwardManager; "
             "caller must wrap in CanaryManager.with_active_single_forward_manager(i)"
@@ -239,7 +260,7 @@ class CanaryManager:
     def post_ops_maybe_inside_graph(
         self,
         forward_batch: ForwardBatch,
-        pre_ops_output: _PreOpsMaybeInsideGraphOutput,
+        pre_ops_output: PreparedForward,
     ) -> None:
         assert self._active_single_forward_manager_index is not None, (
             "kv-canary: post_ops_maybe_inside_graph called without active SingleForwardManager; "
@@ -276,6 +297,14 @@ class CanaryManager:
         for idx in single_forward_indices:
             self._single_forward_managers[idx].pre_ops_outside_graph(
                 maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch
+            )
+        # All inner forwards consume the same outer batch on this stream.
+        # Stage the diagnostic once, including when replaying a captured graph.
+        if single_forward_indices and self.config.enable_verify_token_assert:
+            stage_history(
+                forward_batch=maybe_inaccurate_forward_batch,
+                history=self._workspace.history,
+                offsets=self._workspace.history_offsets,
             )
         self._perturb_manager.perturb(
             maybe_inaccurate_forward_batch=maybe_inaccurate_forward_batch
@@ -345,14 +374,11 @@ class CanaryManager:
         if not self._canary_info_enabled:
             return
         bs = int(next_token_ids.shape[0])
-        last_slot_indices = self._req_to_token_pool.req_to_token[
-            forward_batch.req_pool_indices[:bs], forward_batch.seq_lens[:bs] - 1
-        ]
         logits_output.auxiliary_device_output = append_auxiliary_output(
             logits_output.auxiliary_device_output,
             self._compute_canary_info(
                 forward_batch=forward_batch,
-                out_cache_loc=last_slot_indices.view(bs, 1),
+                out_cache_loc=self._workspace.last_written_rows[:bs].view(bs, 1),
                 next_token_ids=next_token_ids.view(bs, 1),
                 accept_lens=None,
             ),
@@ -369,14 +395,16 @@ class CanaryManager:
     ) -> None:
         if not self._canary_info_enabled:
             return
+        bs = accept_lens.numel()
+        # The verify forward's new rows, as its plan resolved its out_cache_loc
+        # before the forward, in the same order; no forward of this manager ran since.
+        rows = self._workspace.write_rows[self._canary_info_band]
         logits_output.auxiliary_device_output = append_auxiliary_output(
             logits_output.auxiliary_device_output,
             self._compute_canary_info(
                 forward_batch=verify_forward_batch,
-                out_cache_loc=verify_forward_batch.out_cache_loc[
-                    : accept_lens.numel() * num_draft_tokens
-                ].view(accept_lens.numel(), num_draft_tokens),
-                next_token_ids=predict.view(accept_lens.numel(), num_draft_tokens),
+                out_cache_loc=rows[: bs * num_draft_tokens].view(bs, num_draft_tokens),
+                next_token_ids=predict.view(bs, num_draft_tokens),
                 accept_lens=accept_lens,
             ),
         )
@@ -452,7 +480,7 @@ class CanaryManager:
                 endpoints=endpoints,
                 tokens=tokens[start:],
                 positions=positions[start:],
-                # Translated once, as the forward's writes translate them.
+                # This transfer has no attention metadata. Resolve its slots here.
                 rows=band.resolve_rows(slots[start:num_tokens]),
                 seed=seed,
             )

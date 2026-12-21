@@ -26,6 +26,7 @@ def launch_canary_info_kernel_torch_reference(
     out: torch.Tensor,
 ) -> None:
     buf_i64 = label_rows_on_host(canary_buf)
+    num_label_rows = int(buf_i64.shape[0])
     slot_rows = out_cache_loc.detach().cpu().tolist()
     token_rows = next_token_ids.detach().cpu().tolist()
     lengths = None if accept_lens is None else accept_lens.detach().cpu().tolist()
@@ -52,7 +53,7 @@ def launch_canary_info_kernel_torch_reference(
                         )
                     )
                     if (lengths is None or col < lengths[row])
-                    and slot_rows[row][col] >= 0
+                    and 1 <= slot_rows[row][col] < num_label_rows
                     else 0
                 )
                 for col in range(out.shape[1])

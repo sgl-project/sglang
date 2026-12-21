@@ -1,15 +1,19 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import Callable
 
 import torch
 
 from sglang.kernels.ops.kv_canary.consts import (
     RealKvHashMode,
 )
-from sglang.kernels.ops.kv_canary.plan import launch_canary_plan_kernels
+from sglang.kernels.ops.kv_canary.plan.offsets_kernel import (
+    launch_plan_offsets_kernel,
+    snapshot_stores,
+)
 from sglang.kernels.ops.kv_canary.verify import (
     CanaryLaunchTag,
+    ForwardChecks,
     VerifyPlan,
 )
 from sglang.kernels.ops.kv_canary.write import WritePlan
@@ -17,42 +21,46 @@ from sglang.srt.kv_canary.endpoint import CanaryEndpoint, is_sweep_tag, launches
 from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
 from sglang.srt.kv_canary.plan_input import PlanInput
 from sglang.srt.kv_canary.state import ViolationLog
-from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
-
-if TYPE_CHECKING:
-    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-
-
-_BOUNDARY_INT_DTYPES = (torch.int32, torch.int64)
-_INPUT_IDS = "forward_batch.input_ids"
-_OUT_LOC = "forward_batch.out_cache_loc"
-_POSITIONS = "forward_batch.positions"
+from sglang.srt.kv_canary.storage.api import CanaryBand
 
 
 def invoke_plan(
     *,
     plan_input: PlanInput,
-    verify_plan: VerifyPlan,
+    verify_plan: ForwardChecks,
     write_plan: WritePlan,
-    group: CanaryBand,
-    req_to_token: torch.Tensor,
+    write_rows: torch.Tensor,
+    num_label_rows: int,
+    table_shape: tuple[int, int],
     swa_window_size: int,
-    req_to_verify_expected_tokens: Optional[torch.Tensor],
 ) -> None:
-    window = swa_window_size if group.kind is PoolKind.SWA else 0
-    launch_canary_plan_kernels(
-        verify_plan_out=verify_plan,
-        write_plan_out=write_plan,
+    """Borrow the active attention IDs and snapshot only this step's writes."""
+    rows, first_slot = verify_plan.rows, verify_plan.first
+    out_cache_loc = plan_input.out_cache_loc
+    if swa_window_size and out_cache_loc.numel() and rows.stores is None:
+        raise ValueError("Missing physical window write slice")
+    stores = rows.stores if rows.stores is not None else out_cache_loc
+    snapshot_stores(
+        stores, write_rows, first_slot, num_label_rows, out_cache_loc.numel()
+    )
+    launch_plan_offsets_kernel(
         req_pool_indices=plan_input.req_pool_indices,
         prefix_lens=plan_input.prefix_lens,
         extend_seq_lens=plan_input.extend_seq_lens,
-        req_to_token=req_to_token,
-        swa_window_size=window,
-        full_to_swa_index_mapping=group.swa_index_lut,
-        verify_capacity=int(verify_plan.verify_slot_indices.shape[0]),
-        req_to_verify_expected_tokens=req_to_verify_expected_tokens,
-        req_to_verify_expected_tokens_valid_lens=plan_input.req_to_verify_expected_tokens_valid_lens,
-        kv_token_id_vs_position_offset=group.kv_token_id_vs_position_offset,
+        table_shape=table_shape,
+        out_verify_offsets_scratch=verify_plan.offsets,
+        out_write_offsets=write_plan.write_offsets,
+        out_write_seed_slot_indices=write_plan.write_seed_slot_indices,
+        out_verify_num_valid=verify_plan.verify_num_valid,
+        out_verify_enable=verify_plan.enable,
+        out_write_num_valid_reqs=write_plan.write_num_valid_reqs,
+        num_tokens=out_cache_loc.numel(),
+        swa_window_size=swa_window_size,
+        verify_capacity=verify_plan.reference_limit,
+        rows=rows,
+        row_layout=verify_plan.row_layout,
+        first=first_slot,
+        limit=num_label_rows,
     )
 
 
@@ -61,29 +69,21 @@ def launch_endpoints_per_forward(
     endpoints: tuple[CanaryEndpoint, ...],
     group: CanaryBand,
     tag_filter: Callable[[CanaryLaunchTag], bool],
-    verify_plan: VerifyPlan,
+    verify_plan: ForwardChecks,
     write_plan: WritePlan,
-    forward_batch: ForwardBatch,
-    expected_inputs: ExpectedInputs,
+    write_rows: torch.Tensor,
+    inputs: PlanInput,
+    expected_inputs: ExpectedInputs | None,
     violation_log: ViolationLog,
     real_kv_hash_mode: RealKvHashMode,
-    enable_write_input_assert: bool,
     enable_verify_token_assert: bool,
 ) -> None:
-    positions = _canonicalize_boundary_int64(forward_batch.positions, _POSITIONS)
-    out_cache_loc = _canonicalize_boundary_int64(forward_batch.out_cache_loc, _OUT_LOC)
-    input_ids = _canonicalize_boundary_int64(forward_batch.input_ids, _INPUT_IDS)
-
-    num_tokens = int(positions.shape[0])
-    if expected_inputs.tokens.shape[0] != num_tokens:
+    if expected_inputs is not None and (
+        expected_inputs.tokens.shape != inputs.input_ids.shape
+        or expected_inputs.positions.shape != inputs.positions.shape
+    ):
         raise RuntimeError(
-            f"kv-canary: expected_inputs.tokens shape {expected_inputs.tokens.shape[0]} "
-            f"!= num_tokens {num_tokens}; caller must slice before invoking"
-        )
-    if expected_inputs.positions.shape[0] != num_tokens:
-        raise RuntimeError(
-            f"kv-canary: expected_inputs.positions shape {expected_inputs.positions.shape[0]} "
-            f"!= num_tokens {num_tokens}; caller must slice before invoking"
+            "kv-canary: write oracle must cover the current tokens and positions"
         )
 
     active_endpoints = [
@@ -99,10 +99,9 @@ def launch_endpoints_per_forward(
         endpoint.launch_per_forward(
             verify_plan=verify_plan,
             write_plan=write_plan,
-            input_ids=input_ids,
-            positions=positions,
-            out_cache_loc=out_cache_loc,
-            enable_write_input_assert=enable_write_input_assert,
+            input_ids=inputs.input_ids,
+            positions=inputs.positions,
+            write_rows=write_rows,
             enable_verify_token_assert=enable_verify_token_assert,
             expected_inputs=expected_inputs,
             violation_log=violation_log,
@@ -131,15 +130,3 @@ def launch_endpoints_sweep(
             violation_log=violation_log,
             real_kv_hash_mode=real_kv_hash_mode,
         )
-
-
-def _canonicalize_boundary_int64(
-    tensor: torch.Tensor | None, name: str
-) -> torch.Tensor | None:
-    if tensor is None:
-        return None
-    if tensor.dtype not in _BOUNDARY_INT_DTYPES:
-        raise TypeError(
-            f"kv-canary: {name} must have dtype torch.int32 or torch.int64, got {tensor.dtype}"
-        )
-    return tensor.to(torch.int64).contiguous()

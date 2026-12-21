@@ -8,7 +8,7 @@ from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.endpoint import CanaryEndpoint
 from sglang.srt.kv_canary.runner.kernel_launcher import launch_endpoints_sweep
 from sglang.srt.kv_canary.state import CanaryDeviceState
-from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
+from sglang.srt.kv_canary.storage.api import CanaryBand
 from sglang.srt.kv_canary.sweep_plan_builder import build_verify_plan_radix_sweep
 
 if TYPE_CHECKING:
@@ -25,14 +25,12 @@ class SweepOrchestrator:
         device_state: CanaryDeviceState,
         bands: tuple[CanaryBand, ...],
         endpoints: tuple[CanaryEndpoint, ...],
-        swa_window_size: int,
         outer_step_counter_getter: Callable[[], int],
     ) -> None:
         self._config = config
         self._device_state = device_state
         self._bands = bands
         self._endpoints = endpoints
-        self._swa_window_size = swa_window_size
         self._outer_step_counter_getter = outer_step_counter_getter
         self._radix_cache: Optional[BasePrefixCache] = None
 
@@ -62,11 +60,9 @@ class SweepOrchestrator:
 
         violation_log = self._device_state.violation_log
         for group in self._bands:
-            window = self._swa_window_size if group.kind is PoolKind.SWA else 0
             verify_plan = build_verify_plan_radix_sweep(
                 radix_cache=self._radix_cache,
-                swa_window_size=window,
-                full_to_swa_index_mapping=group.swa_index_lut,
+                band=group,
             )
             launch_endpoints_sweep(
                 endpoints=self._endpoints,

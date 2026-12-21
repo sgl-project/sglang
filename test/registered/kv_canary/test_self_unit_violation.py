@@ -46,6 +46,28 @@ def _make_row(
 
 
 class TestViolationReporter(CustomTestCase):
+    def test_unbound_rows_do_not_report_synthetic_prev_hashes(self) -> None:
+        for reason, position, description in (
+            (FailReason.VERIFY_ROW_UNBOUND, 5, "cached row unavailable"),
+            (FailReason.WRITE_ROW_UNBOUND, 6, "write destination or predecessor"),
+        ):
+            with self.subTest(reason=reason, position=position):
+                row = _make_row(
+                    slot_idx=consts.UNBOUND_ROW,
+                    position=position,
+                    expected_aux=17,
+                    fail_reason_bits=int(reason),
+                )
+                out = _format_violation(
+                    row=row, total=14, ring_overflow=False, step_when_pumped=7
+                )
+                summary, detail = out.split("\n", 1)
+                self.assertIn(f"fail_reason={reason.name.lower()} ", summary)
+                self.assertIn("expected_aux=0x0000000000000011", summary)
+                self.assertIn(description, detail)
+                self.assertNotIn("prev_hash=", detail)
+                self.assertIn("total_violations=14", detail)
+
     def test_format_violation_verify_path_labels_each_bit(self) -> None:
         """Verify verify-path violations render each fail-reason bit."""
         row = _make_row(

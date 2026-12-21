@@ -49,11 +49,14 @@ class CanaryBand(msgspec.Struct, frozen=True, kw_only=True):
     first_slot: int = 1
     swa_index_lut: Optional[torch.Tensor] = None
 
-    def resolve_rows(self, ids: torch.Tensor) -> torch.Tensor:
-        """Resolve full slots for warmup and fault injection outside a forward."""
+    def resolve_rows(
+        self, ids: torch.Tensor, *, allow_evicted: bool = False
+    ) -> torch.Tensor:
+        """Resolve full slots outside a forward. Only sweeps may skip evictions."""
         return resolve_rows(
             ids,
             id_table=self.swa_index_lut,
+            allow_evicted=allow_evicted,
             id_table_unit=1,
             first_slot=self.first_slot,
             num_label_rows=num_label_rows(self.labels),

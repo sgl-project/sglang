@@ -131,7 +131,11 @@ def _format_violation(
     )
 
     has_token_check = bool(bits_int & int(_TOKEN_BITS))
-    if bits_int & FailReason.WRITE_ROW_UNBOUND:
+    # An unbound row has no stored label. The auxiliary word can hold a
+    # predecessor and must never be printed as a chain hash.
+    if bits_int & FailReason.VERIFY_ROW_UNBOUND:
+        body = ["  address: cached row unavailable"]
+    elif bits_int & FailReason.WRITE_ROW_UNBOUND:
         body = ["  address: write destination or predecessor unavailable"]
     elif is_write:
         running_prev_hash = int(stored_chain_hash) & u64_mask

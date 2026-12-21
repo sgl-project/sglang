@@ -12,7 +12,8 @@ from sglang.kernels.ops.kv_canary.verify import CANARY_SLOT_BYTES, RealKvSource
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
+from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -245,7 +246,7 @@ def make_forward_batch(
         forward_mode = ForwardMode.DRAFT_EXTEND_V2
     else:
         forward_mode = ForwardMode.DECODE
-    return SimpleNamespace(
+    batch = SimpleNamespace(
         forward_mode=forward_mode,
         batch_size=bs,
         req_pool_indices=req_pool_indices,
@@ -263,6 +264,25 @@ def make_forward_batch(
         req_all_ids_flat=None,
         req_all_ids_lens=None,
     )
+
+    bind_iteration(batch, torch.empty(0, device=device))
+    return batch
+
+
+def bind_iteration(batch, req_to_token):
+    """Give manually constructed batches the same plan as a runner's own slots."""
+    runner = SimpleNamespace(
+        space=lambda kind: IdSpace(key=kind), req_to_token=req_to_token
+    )
+    plan = IterationIds(
+        source=runner,
+        req_pool_indices=batch.req_pool_indices,
+        seq_lens=batch.seq_lens,
+        seq_lens_cpu=None,
+        write_virtual=None,
+        write_slots=batch.out_cache_loc,
+    )
+    plan.bind(batch, runner)
 
 
 def make_band(
