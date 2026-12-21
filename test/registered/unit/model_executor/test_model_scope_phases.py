@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
 from sglang.srt.configs.model_execution import ModelExecutionConfig
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.model_executor import model_runner as mr
@@ -28,7 +29,7 @@ class TestModelScopePhases(CustomTestCase):
         self.runner = ModelRunner.__new__(ModelRunner)
         self.runner.init_sharded_greedy_configuration()
         self.runner._sampling_observer = self.runner._forward_observer = None
-        self.runner.model = SimpleNamespace()
+        self.runner.model = torch.nn.Module()
         # No table is installed in this process, so the runner's own entry is used.
         self.runner._unresolved_role_config = ModelExecutionConfig(
             shared_experts=self.layout

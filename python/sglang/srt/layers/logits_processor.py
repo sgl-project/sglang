@@ -166,13 +166,16 @@ def configure_deferred_decode_logits(model: nn.Module, *, enabled: bool = True) 
 
 def initialize_deferred_decode_logits(model: nn.Module, *, local_allowed: bool) -> bool:
     """Agree once before graph capture; only broadcast batch facts vary per step."""
+    if not envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.get():
+        configure_deferred_decode_logits(model, enabled=False)
+        return False
     locally_enabled = (
         configure_deferred_decode_logits(model) if local_allowed else False
     )
     allowed = locally_enabled
     parallel = get_parallel()
-    # Run on every HIP TP rank even if its local option/model is ineligible.
-    # A local option or installed plugin must never select a different collective.
+    # All TP ranks must enable the option; an ineligible model or plugin
+    # still participates so it can veto deferral across the group.
     if is_hip() and parallel.tp_size > 1:
         agreement = torch.tensor([allowed], dtype=torch.int32, device="cpu")
         torch.distributed.all_reduce(
@@ -294,7 +297,8 @@ class LogitsProcessorOutput:
     # The logits of the next tokens.       shape: [#seq, vocab_size]
     # None for prefill-only requests, while deferred, or after deferred sampling.
     next_token_logits: Optional[torch.Tensor]
-    # Deferred decode vocabulary storage; ordinary logits stay None until resolved.
+    # Decode consumers may treat columns as global ids without checking a layout;
+    # keep ordinary logits None until this separate shard is materialized.
     next_token_logits_shard: Optional[torch.Tensor] = dataclasses.field(
         default=None, kw_only=True
     )

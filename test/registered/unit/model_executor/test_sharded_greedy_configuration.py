@@ -11,15 +11,15 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
 from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor, sampler
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner_components import sharded_greedy
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -80,8 +80,13 @@ def _startup_worker(rank, world, rendezvous):
                     supports_deferred_decode_logits = True
 
                 model = Model()
-                processor = LogitsProcessor.__new__(LogitsProcessor)
-                torch.nn.Module.__init__(processor)
+                with (
+                    published_topology(),
+                    patch.object(logits_processor, "get_parallel", get_parallel),
+                ):
+                    processor = LogitsProcessor(
+                        SimpleNamespace(vocab_size=8), skip_all_gather=True
+                    )
                 processor.defer_decode_gather_available = True
                 processor.defer_decode_gather = processor.defer_verify_gather = False
                 processor.vocab_size = 8
@@ -117,8 +122,13 @@ def _startup_worker(rank, world, rendezvous):
                     if rank == veto_rank and veto == "custom_sampler"
                     else sampler.Sampler
                 )
-                sampling = sampler_type.__new__(sampler_type)
-                torch.nn.Module.__init__(sampling)
+                with (
+                    published_topology(),
+                    get_parallel().override(
+                        tp_group=SimpleNamespace(device_group=dist.group.WORLD)
+                    ),
+                ):
+                    sampling = sampler_type()
                 with patch.object(
                     sampler,
                     "_use_aiter",
@@ -154,6 +164,55 @@ def _startup_worker(rank, world, rendezvous):
 
 
 class TestStartupVeto(CustomTestCase):
+    def test_option_off_skips_startup_collective(self):
+        """Disabled decode deferral must not add a collective to runner startup."""
+        model = torch.nn.Module()
+        with published_topology():
+            processor = LogitsProcessor(
+                SimpleNamespace(vocab_size=8), skip_all_gather=True
+            )
+        processor.defer_decode_gather_available = True
+        processor.defer_decode_gather = True
+        model.logits_processor = processor
+        with (
+            published_topology(),
+            get_parallel().override(tp_group=SimpleNamespace(device_group=None)),
+        ):
+            sampling = sampler.Sampler()
+        pipeline = SamplingPipeline(sampler=sampling, watermark=None)
+        with (
+            envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(False),
+            patch.object(logits_processor, "is_hip", return_value=True),
+            patch.object(
+                logits_processor,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    tp_size=2, tp_group=SimpleNamespace(cpu_group=object())
+                ),
+            ),
+            patch.object(
+                dist,
+                "all_reduce",
+                side_effect=AssertionError("option-off startup entered a collective"),
+            ),
+        ):
+            for current in (None, pipeline):
+                with self.subTest(has_sampling_pipeline=current is not None):
+                    configuration = sharded_greedy.ShardedGreedyConfiguration()
+                    actual = configuration.freeze(
+                        model=model,
+                        sampling_pipeline=current,
+                        sampling_observer=None,
+                        forward_observer=None,
+                        uocr_greedy_graph=None,
+                        hf_config=SimpleNamespace(architectures=["GptOssForCausalLM"]),
+                    )
+                    self.assertIs(actual, current)
+                    self.assertFalse(processor.defer_decode_gather)
+                    configuration.check_observer_change(
+                        observer=object(), previous=None
+                    )
+
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(), "CPU Gloo required"
     )

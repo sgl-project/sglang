@@ -11,7 +11,6 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
 from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor
 from sglang.srt.layers.logits_processor import (
@@ -22,15 +21,20 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
 from sglang.srt.models.gemma4_unified import Gemma4UnifiedForConditionalGeneration
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
+from transformers import Gemma4Config, Gemma4TextConfig
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
 def _processor():
-    processor = LogitsProcessor.__new__(LogitsProcessor)
-    torch.nn.Module.__init__(processor)
+    with (
+        published_topology(),
+        patch.object(logits_processor, "get_parallel", get_parallel),
+    ):
+        processor = LogitsProcessor(SimpleNamespace(vocab_size=8), skip_all_gather=True)
     processor.defer_decode_gather = True
     processor.defer_decode_gather_available = True
     processor.beam_trie_output_head = None
@@ -78,16 +82,40 @@ def _suppression_worker(rank, world, rendezvous):
         # gather/copy behavior still run through the producing processor.
         processor._can_defer_decode_gather = lambda *a: processor.defer_decode_gather
         processor._can_use_tp_lm_head_all_to_all = lambda *a: False
-        model = Gemma4UnifiedForConditionalGeneration.__new__(
-            Gemma4UnifiedForConditionalGeneration
+        config = Gemma4Config(
+            text_config=Gemma4TextConfig(
+                vocab_size=8,
+                hidden_size=4,
+                intermediate_size=8,
+                num_hidden_layers=0,
+                num_attention_heads=1,
+                num_key_value_heads=1,
+            ),
+            language_model_only=True,
+            eoi_token_id=2,
+            eoa_token_id=6,
+            eoa_token_index=6,
         )
-        torch.nn.Module.__init__(model)
+        decoder = torch.nn.Module()
+        decoder.embed_tokens = torch.nn.Embedding(8, 4)
+        decoder.tie_weights = lambda: None
+        with (
+            published_topology(),
+            get_parallel().override(
+                pp_group=SimpleNamespace(
+                    world_size=1, is_first_rank=False, is_last_rank=True
+                )
+            ),
+            patch(
+                "sglang.srt.models.gemma4_unified.Gemma4TextModel", return_value=decoder
+            ),
+            patch("sglang.srt.models.gemma4_mm.Gemma4TextModel", return_value=decoder),
+        ):
+            model = Gemma4UnifiedForConditionalGeneration(config)
+            child = Gemma4ForConditionalGeneration(config)
         model.logits_processor = processor
-        child = Gemma4ForConditionalGeneration.__new__(Gemma4ForConditionalGeneration)
-        torch.nn.Module.__init__(child)
         child.logits_processor = processor
         model.capable_child = child
-        model.register_buffer("_suppress_idx", torch.tensor([2, 6]))
         metadata = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             next_token_logits_buffer=None,

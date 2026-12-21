@@ -18,13 +18,11 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
 from sglang.kernels.ops.activation.softcap import softcap_to_float32_logits
 from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor
 from sglang.srt.layers.logits_processor import (
     LogitsMetadata,
-    LogitsProcessor,
     LogitsProcessorOutput,
     initialize_deferred_decode_logits,
 )
@@ -32,10 +30,12 @@ from sglang.srt.layers.sampler import Sampler
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.gpt_oss import GptOssForCausalLM
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.logit_bias import LogitBiasRows
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.test_utils import published_topology
 
 register_amd_ci(est_time=90, stage="base-b", runner_config="2-gpu-large-amd")
 
@@ -56,10 +56,28 @@ class _Group:
 
 
 def _producer(model_class, local, vocab, cap, group):
-    model = model_class.__new__(model_class)
-    torch.nn.Module.__init__(model)
-    processor = LogitsProcessor.__new__(LogitsProcessor)
-    torch.nn.Module.__init__(processor)
+    with (
+        published_topology(),
+        patch.object(logits_processor, "get_parallel", get_parallel),
+        get_parallel().override(
+            pp_group=SimpleNamespace(
+                world_size=1, is_first_rank=True, is_last_rank=True
+            )
+        ),
+        patch(
+            "sglang.srt.models.gpt_oss.GptOssModel", return_value=torch.nn.Identity()
+        ),
+        patch(
+            "sglang.srt.models.gpt_oss.ParallelLMHead", return_value=torch.nn.Identity()
+        ),
+    ):
+        model = model_class(SimpleNamespace(vocab_size=vocab, hidden_size=4))
+        processor = model.logits_processor
+        lm_head = VocabParallelEmbedding(
+            num_embeddings=local.shape[1] * group.world_size,
+            embedding_dim=4,
+            enable_tp=False,
+        )
     processor.defer_decode_gather_available = True
     processor.defer_decode_gather = False
     processor.use_row_gather = False
@@ -85,10 +103,6 @@ def _producer(model_class, local, vocab, cap, group):
 
     processor._logits_gatherer = gather_full
     model.logits_processor = processor
-    lm_head = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
-    torch.nn.Module.__init__(lm_head)
-    lm_head.shard_indices = SimpleNamespace(num_added_elements_padded=0)
-    lm_head.num_embeddings_padded = local.shape[1] * group.world_size
     hidden = torch.ones(local.shape[0], 4, device=local.device)
 
     def produce():
@@ -172,8 +186,13 @@ def _worker(rank, world, rendezvous):
             ):
                 stack.enter_context(getattr(envs, name).override(False))
             stack.enter_context(envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(True))
-            sampler = Sampler.__new__(Sampler)
-            torch.nn.Module.__init__(sampler)
+            with (
+                published_topology(),
+                get_parallel().override(
+                    tp_group=SimpleNamespace(device_group=dist.group.WORLD)
+                ),
+            ):
+                sampler = Sampler()
             batch = SimpleNamespace(
                 sampling_info=SamplingBatchInfo(
                     vocab_size=8191,
