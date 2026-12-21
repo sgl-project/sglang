@@ -13,12 +13,7 @@ export const config = (() => {
     else if (s.hw === "arc_b" && s.version === "flux2-dev") {
       gpus = 4;
       tp = 4;
-      flags.push(
-        "--num-gpus 4",
-        "--tp-size 4",
-        "--component-residency dit=resident,text_encoder=layerwise-offload",
-        "--dit-cpu-offload False",
-      );
+      flags.push("--num-gpus 4", "--tp-size 4");
     } else if (s.hw === "arc_b") {
       gpus = 2;
       tp = 2;
