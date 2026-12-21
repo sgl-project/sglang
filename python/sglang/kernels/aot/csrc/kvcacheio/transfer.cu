@@ -366,6 +366,12 @@ void transfer_kv_launcher(
   TORCH_CHECK(dst_indices.scalar_type() == at::kLong, "Destination indices must be of type long");
   TORCH_CHECK(src_indices.numel() == dst_indices.numel(), "Source and destination indices must have the same length");
   TORCH_CHECK(item_size % 8 == 0, "Item byte size must be divisible by 8");
+  TORCH_CHECK(block_quota > 0, "block_quota must be positive, got ", block_quota);
+  TORCH_CHECK(
+      num_warps_per_block > 0, "num_warps_per_block must be positive, got ", num_warps_per_block);
+  if (src_indices.numel() == 0) {
+    return;
+  }
 
 #if !defined(USE_MUSA)
   const at::cuda::OptionalCUDAGuard device_guard(src_indices.device());

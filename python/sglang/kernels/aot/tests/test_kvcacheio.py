@@ -830,5 +830,41 @@ def test_default_mla_block_quota_ignores_invalid_override(override, monkeypatch)
     assert _default_mla_block_quota() == 8
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_transfer_kv_per_layer_empty_indices_is_noop():
+    src = torch.randn(8, 512, dtype=torch.float16, device="cuda")
+    dst = torch.zeros(8, 512, dtype=torch.float16, device="cuda")
+    empty = torch.tensor([], dtype=torch.int64, device="cuda")
+    # Empty indices used to divide by zero in the launcher grid math and
+    # kill the host process with SIGFPE; it must be a no-op instead.
+    transfer_kv_per_layer(src, dst, src, dst, empty, empty, item_size=1024)
+    torch.cuda.synchronize()
+    assert torch.equal(dst, torch.zeros_like(dst))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "block_quota,num_warps_per_block", [(0, 32), (-4, 32), (2, 0), (2, -1)]
+)
+def test_transfer_kv_per_layer_rejects_nonpositive_launch_params(
+    block_quota, num_warps_per_block
+):
+    src = torch.randn(8, 512, dtype=torch.float16, device="cuda")
+    dst = torch.zeros(8, 512, dtype=torch.float16, device="cuda")
+    indices = torch.tensor([1, 3], dtype=torch.int64, device="cuda")
+    with pytest.raises(RuntimeError, match="must be positive"):
+        transfer_kv_per_layer(
+            src,
+            dst,
+            src,
+            dst,
+            indices,
+            indices,
+            item_size=1024,
+            block_quota=block_quota,
+            num_warps_per_block=num_warps_per_block,
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
