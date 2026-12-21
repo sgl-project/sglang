@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -552,7 +553,10 @@ class TestMistralLarge4LoRA(CustomTestCase):
         self.assertFalse(DeepseekV2MoE.compute_shared_moe_prequant_eligible(moe)[0])
 
     def _assert_routed_target(self, model_config, target, expected):
-        cfg = SimpleNamespace(lora_target_modules=None, lora_paths=["a=/tmp/a"])
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        cfg = SimpleNamespace(
+            lora_target_modules=None, lora_paths=[f"a={directory}"], download_dir=None
+        )
         with patch(
             "sglang.srt.arg_groups.lora_hook.load_adapter_config",
             return_value={"target_modules": target},

@@ -305,6 +305,26 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                         f"*.{ext}", download.call_args.kwargs["allow_patterns"]
                     )
 
+    def test_hub_adapter_download_failure_stops_runner_selection(self):
+        """Startup must not reuse a partial snapshot after a shard download fails."""
+        with (
+            patch(
+                "sglang.srt.lora.lora_config.snapshot_download",
+                return_value=self.moe_adapter,
+            ),
+            patch(
+                "sglang.srt.model_loader.weight_utils.download_weights_from_hf",
+                side_effect=TimeoutError("experts.bin"),
+            ) as download,
+            self.assertRaisesRegex(TimeoutError, "experts.bin"),
+        ):
+            _resolve(
+                quantization="fp8",
+                lora_paths=["org/split"],
+                download_dir=self.moe_adapter,
+            )
+        self.assertEqual(download.call_args.kwargs["cache_dir"], self.moe_adapter)
+
     def test_minimax_m3_null_moe_layer_freq(self):
         config = PretrainedConfig(
             num_hidden_layers=2, num_experts=8, moe_layer_freq=None

@@ -256,19 +256,14 @@ def _mlp_projection_names(model_config: Any) -> Iterator[str]:
                 yield f"{base}.{expert}.{proj}"
 
 
-def _preload_tensor_names(path: str) -> Collection[str]:
+def _preload_tensor_names(folder: str) -> Collection[str]:
     import torch
 
     from sglang.srt.model_loader.weight_utils import (
-        download_weights_from_hf,
         filter_files_not_needed_for_inference,
         inspect_safetensors_tensor_names,
     )
 
-    # Caching just one file can make the loader skip the other adapter shards.
-    folder = download_weights_from_hf(
-        path, cache_dir=None, allow_patterns=["*.safetensors", "*.bin"]
-    )
     keys = inspect_safetensors_tensor_names(folder, local_files_only=True)
     if keys:
         return keys
@@ -282,10 +277,15 @@ def _preload_tensor_names(path: str) -> Collection[str]:
     return names
 
 
-def _preload_may_have_routed_weights(path: str) -> bool:
-    """Keep config-based routing if the adapter cannot be inspected."""
+def _preload_may_have_routed_weights(path: str, download_dir: str | None) -> bool:
+    from sglang.srt.model_loader.weight_utils import download_weights_from_hf
+
+    # A failed download can leave a partial snapshot that the loader would reuse.
+    folder = download_weights_from_hf(
+        path, cache_dir=download_dir, allow_patterns=["*.safetensors", "*.bin"]
+    )
     try:
-        keys = _preload_tensor_names(path)
+        keys = _preload_tensor_names(folder)
         return not keys or any(re.search(r"(?:^|\.)experts\.", key) for key in keys)
     except Exception:
         logger.debug("Unable to inspect LoRA tensor names for %s", path, exc_info=True)
@@ -330,7 +330,7 @@ def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
                 if parts[-1] not in MOE_LORA_PROJECTIONS:
                     continue
                 if routed is None:
-                    routed = _preload_may_have_routed_weights(path)
+                    routed = _preload_may_have_routed_weights(path, cfg.download_dir)
                 if routed:
                     if is_regex and parent.isdigit():
                         return True
