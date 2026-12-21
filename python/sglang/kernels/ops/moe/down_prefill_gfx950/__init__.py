@@ -38,9 +38,8 @@ _DIR = os.path.dirname(os.path.abspath(__file__))
 _SRC = os.path.join(_DIR, "down_prefill.hip")
 DIM, SLOTS, BLOCK_M = 4096, 9, 64
 # Per-rank intermediate size -> smallest dispatched batch. Below it aiter's CK down kernel is as fast or faster
-# (at 512 the crossover is between 2,048 and 4,096 tokens).
+# (the crossover is between 2,048 and 4,096 tokens at 512 and between 3,072 and 4,096 at 256).
 MIN_TOK_BY_INTER = {512: 4096, 256: 4096}
-MIN_TOK = MIN_TOK_BY_INTER[512]
 # Largest measured batch; it also bounds the scratch buffer (see the module docstring).
 MAX_TOK = 16384
 # fused_moe keyword arguments that fused_moe_prepare_stage2 also takes; `output` becomes the down stage's destination

@@ -82,7 +82,10 @@ class TestMoeDownPrefillGfx950(CustomTestCase):
             self.aiter.QuantType.per_1x128,
             self.aiter.ActivationType.Silu,
         )
-        for tok in (self.M.MIN_TOK, self.M.MIN_TOK + 333):
+        for tok in (
+            self.M.MIN_TOK_BY_INTER[self.INTER],
+            self.M.MIN_TOK_BY_INTER[self.INTER] + 333,
+        ):
             x, ids, wts = self._case(tok)
             self.assertTrue(self._supported(x, ids, w13, w2, s2))
             ref = fused_moe(
@@ -120,7 +123,7 @@ class TestMoeDownPrefillGfx950(CustomTestCase):
         del big, big_ids
         # below the crossover, with another top-k width, per-channel scales, unshuffled weights or a fused_moe
         # argument the split entry point does not take: stay on aiter
-        x, ids, _ = self._case(self.M.MIN_TOK)
+        x, ids, _ = self._case(self.M.MIN_TOK_BY_INTER[self.INTER])
         self.assertFalse(self._supported(x[:-1], ids[:-1], w13, w2, s2))
         self.assertFalse(self._supported(x, ids[:, :-1].contiguous(), w13, w2, s2))
         per_channel = torch.ones(self.E, self.DIM, 1, device=self.dev)
@@ -140,7 +143,7 @@ class TestMoeDownPrefillGfx950(CustomTestCase):
             self.aiter.QuantType.per_1x128,
             self.aiter.ActivationType.Silu,
         )
-        tok = self.M.MIN_TOK + 64
+        tok = self.M.MIN_TOK_BY_INTER[self.INTER] + 64
         x, ids, wts = self._case(tok)
         pad = torch.zeros(tok, dtype=torch.bool, device=self.dev)
         pad[tok // 2 - 300 : tok // 2] = True  # the tail of the first DP rank's slot
@@ -172,6 +175,13 @@ class TestMoeDownPrefillGfx950(CustomTestCase):
             self.assertEqual(out[pad].abs().max().item(), 0.0)
             rel = ((out[~pad] - ref[~pad]).norm() / ref[~pad].norm()).item()
             self.assertLess(rel, 1e-2, f"poison={poison}: rel_l2={rel:.3e}")
+
+
+@unittest.skipUnless(_gfx950(), "gfx950 (MI35x) only")
+class TestMoeDownPrefillGfx950Tp8(TestMoeDownPrefillGfx950):
+    """GLM-5.3-Flash FP8 at TP8: per-rank intermediate 256."""
+
+    INTER = 256
 
 
 if __name__ == "__main__":
