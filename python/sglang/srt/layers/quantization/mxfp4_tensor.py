@@ -18,11 +18,18 @@ from typing import Optional
 import torch
 
 
+def _make_e2m1_pairs(magnitudes):
+    values = magnitudes + [-v for v in magnitudes]
+    # The low nibble varies fastest and encodes the first element in each pair.
+    return tuple((low, high) for high in values for low in values)
+
+
 # https://github.com/NVIDIA/TensorRT-Model-Optimizer/blob/main/modelopt/torch/quantization/qtensor/mxfp4_tensor.py
 class MXFP4QuantizeUtil:
     E2M1_max = 6.0
 
-    E2M1_values = [0, 0.5, 1, 1.5, 2, 3, 4, 6]
+    E2M1_values = [0.0, 0.5, 1, 1.5, 2, 3, 4, 6]
+    _E2M1_PAIRS = _make_e2m1_pairs(E2M1_values)
     E2M1_bounds = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5])
 
     @classmethod
@@ -75,61 +82,10 @@ class MXFP4QuantizeUtil:
 
     @classmethod
     def dequantize(cls, quantized_data, dtype: torch.dtype, scale, block_sizes):
-        """Dequantze MXFP4 packed tensor to a target dtype."""
-
-        def unfuse_uint8_to_uint4(x):
-            """Unfuse uint8 values back to uint4 values.
-            This is the inverse operation of fuse_uint4_to_uint8.
-            """
-            # Extract the lower 4 bits (even indices)
-            left_side = x & 0x0F
-
-            # Extract the upper 4 bits (odd indices)
-            right_side = (x >> 4) & 0x0F
-
-            # Create a new tensor with alternating values
-            shape = list(x.shape)
-            shape[-1] = shape[-1] * 2
-            result = torch.zeros(shape, dtype=torch.uint8, device=x.device)
-
-            # Fill in the values - even indices get low bits, odd indices get high bits
-            result[..., 0::2] = left_side  # Even indices from low bits
-            result[..., 1::2] = right_side  # Odd indices from high bits
-
-            return result
-
-        e8m0_scale = scale
-        block_size = block_sizes[-1]
-
-        # Unfuse the uint8 values back to uint4
-        x_unfused = unfuse_uint8_to_uint4(quantized_data)
-        # Extract sign and magnitude
-        sign = 1 - 2 * ((x_unfused & 0b1000) >> 3).to(
-            torch.float32
-        )  # Extract sign bit and convert to +1/-1
-        magnitude = x_unfused & 0b0111  # Extract magnitude bits
-        magnitude = magnitude.to(torch.long)
-
-        # Create a tensor with the E2M1 values
-        values = torch.tensor(cls.E2M1_values, device=quantized_data.device)
-
-        # Use gather to index the values tensor properly
-        # We need to reshape magnitude to match the dimensions we want to gather along
-        original_shape = magnitude.shape
-        x_float = values[magnitude.reshape(-1)].reshape(original_shape)
-
-        # Apply sign and scale
-        x_float = sign.float() * x_float
-
-        # Reshape to apply block-wise scaling
-        x_float = x_float.reshape(-1, block_size)
-
-        # Apply the E8M0 scale
-        scale_factor = torch.exp2(e8m0_scale.float() - 127)
-        scale_factor = scale_factor.reshape(-1, 1)  # Reshape for proper broadcasting
-
-        # Apply scaling and reshape back to original shape
-        x_float = x_float * scale_factor
-
-        # Reshape back to the original shape
-        return x_float.reshape(original_shape).to(dtype)
+        """Decode packed E2M1 pairs and apply one E8M0 scale per block."""
+        *leading_dims, packed_dim = quantized_data.shape
+        lut = quantized_data.new_tensor(cls._E2M1_PAIRS, dtype=torch.float32)
+        indices = quantized_data.to(torch.uint8).flatten().int()
+        values = lut.index_select(0, indices).view(-1, block_sizes[-1])
+        scale_factor = torch.exp2(scale.float() - 127).reshape(-1, 1)
+        return (values * scale_factor).view(*leading_dims, packed_dim * 2).to(dtype)
