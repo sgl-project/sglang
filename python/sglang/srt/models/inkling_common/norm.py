@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_npu
 
 try:
     from sgl_kernel import rmsnorm
@@ -22,7 +22,7 @@ class RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.numel() == 0:
             return x
-        if not is_cuda() or not x.is_cuda or rmsnorm is None:
+        if is_npu() or not x.is_cuda or rmsnorm is None:
             return F.rms_norm(
                 x, (self.hidden_size,), self.weight, self.variance_epsilon
             )

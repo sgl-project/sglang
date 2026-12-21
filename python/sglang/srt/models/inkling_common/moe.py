@@ -243,7 +243,7 @@ def renorm_topk_logits_scaled(
     route_scale: float,
     global_scale: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    if not is_cuda() or not logits.is_cuda:
+    if is_npu() or not logits.is_cuda:
         weights = _renorm_topk_logits(logits, topk_indices, n_shared_experts, "sigmoid")
         weights = weights * route_scale
         weights = weights * global_scale
@@ -342,7 +342,7 @@ class InklingGate(nn.Module):
         # before CUDA graph capture (with --skip-server-warmup nothing runs
         # eagerly first, so allocating lazily would land in the capture pool).
         if (
-            is_cuda()
+            not is_npu()
             and envs.SGLANG_OPT_GATE_GEMV_MODE.get() >= GateGemvMode.FUSED
             and torch.cuda.is_available()
             and torch.version.hip is None
@@ -406,7 +406,7 @@ class InklingGate(nn.Module):
         # the standard path; the fused kernel's packed output never exposes them, so
         # bypass the fused shortcut whenever an experts capturer is active.
         if (
-            is_cuda()
+            not is_npu()
             and x.is_cuda
             and get_global_experts_capturer() is None
             and envs.SGLANG_OPT_USE_FUSED_GATE_TOPK.get()

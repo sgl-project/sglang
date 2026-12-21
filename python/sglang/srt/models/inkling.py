@@ -674,7 +674,7 @@ class InklingCausalLLM(nn.Module):
         # Custom-AR resources must exist BEFORE any CUDA-graph capture (with
         # the prefill graph disabled and --skip-server-warmup there is no eager
         # forward to build them lazily; decode capture would bake the fallback).
-        if is_cuda() and envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get():
+        if not is_npu() and envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get():
             ensure_inkling_ar_resources(get_parallel().tp_group)
             ensure_inkling_ar_resources(get_parallel().attn_tp_group)
 
@@ -1890,7 +1890,7 @@ class InklingForConditionalGenerationMTP(nn.Module):
         if is_npu():
             torch.npu.empty_cache()
             torch.npu.synchronize()
-        elif is_cuda():
+        elif torch.cuda.is_available():
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
 

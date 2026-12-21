@@ -16,7 +16,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -86,8 +86,10 @@ def apply_log_scaling_tau(x: torch.Tensor, tau: torch.Tensor) -> torch.Tensor:
     if rows == 0 or inner == 0 or not inner_contiguous:
         return (x.float() * tau).to(x.dtype)
 
+    # torch_npu's transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu;
+    # skip the CUDA-JIT kernel on NPU so it falls back to the Triton kernel below.
     if (
-        is_cuda()
+        not is_npu()
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and inner % 8 == 0

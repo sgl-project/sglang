@@ -39,7 +39,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
-from sglang.srt.utils import get_current_device_stream_fast, is_cuda
+from sglang.srt.utils import get_current_device_stream_fast, is_npu
 
 try:
     import cutlass.cute as cute
@@ -142,8 +142,9 @@ def _rel_proj_kernel_eligible(r: torch.Tensor) -> bool:
     """rel_proj_small_t input contract: bf16 CUDA, [t, h, d_rel] with a
     contiguous (h*d_rel) inner block (token rows may be strided), d_rel a
     vector multiple, 16B-aligned base and token stride."""
+    # torch_npu's transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu.
     return (
-        is_cuda()
+        not is_npu()
         and r.is_cuda
         and r.dtype == torch.bfloat16
         and r.stride(-1) == 1
@@ -213,8 +214,9 @@ class RelLogitsProj(nn.Module):
         if r.shape[0] <= _REL_PROJ_MATMUL_MAX_T:
             return r @ self.proj  # zero-copy strided-batched GEMM over t
         rows, inner = r.shape[0], r.shape[1] * r.shape[2]
+        # torch_npu's transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu.
         if (
-            is_cuda()
+            not is_npu()
             and r.is_cuda
             and r.dtype == torch.bfloat16
             and r.stride(-1) == 1

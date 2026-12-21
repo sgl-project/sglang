@@ -4,7 +4,7 @@ import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_npu
 
 DEFAULT_BLOCK_SIZE = 4096
 BLOCK_SIZE_M = 128
@@ -342,7 +342,9 @@ def silu_and_mul_triton(
         )
         assert topk_weights.ndim == 1, f"{topk_weights.shape=}"
 
-    if not is_cuda() or not gateup_output.is_cuda:
+    # torch_npu's transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu;
+    # keep NVIDIA CUDA and AMD ROCm on the Triton kernel while falling back on NPU.
+    if is_npu() or not gateup_output.is_cuda:
         return silu_and_mul(
             gateup_output, topk_weights, out_dtype=out_dtype, use_interleaved=True
         )

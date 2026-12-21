@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from sglang.srt.utils import is_npu
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=60, suite="extra-a-test-npu")
+register_npu_ci(est_time=60, suite="extra-b-test-1-npu-a3")
 
 pytestmark = pytest.mark.skipif(not is_npu(), reason="Requires Ascend NPU")
 

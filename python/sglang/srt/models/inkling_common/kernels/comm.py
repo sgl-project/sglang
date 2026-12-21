@@ -15,7 +15,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -609,7 +609,7 @@ def _symm_mem_comm(group: GroupCoordinator, input: torch.Tensor, full_numel: int
     comm = group.torch_symm_mem_comm
     if comm is None or comm.disabled:
         return None
-    if not is_cuda() or not input.is_cuda or input.dtype != comm.dtype:
+    if is_npu() or not input.is_cuda or input.dtype != comm.dtype:
         return None
     if group.world_size not in _INKLING_AR_WORLD_SIZES:
         return None
