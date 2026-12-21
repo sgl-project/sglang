@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from array import array
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, cast
 
 import numpy as np
 import torch
@@ -368,14 +368,32 @@ def _evict_until_allocatable(
 def retraction_needs_rebootstrap(
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
 ) -> bool:
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
-    # Neither a DeepSeek-V4 pool nor a HiSparse allocator can take a host copy of a
-    # retracted request's KV, so the prefill recomputes it.
-    return isinstance(
-        token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
-    ) or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
+    if isinstance(token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator):
+        return True
+    pool = token_to_kv_pool_allocator.get_kvcache()
+    # Ascend split KV stores main KV at the indexer's physical token IDs.
+    # Freeing those pages also releases the host KV for reuse.
+    return isinstance(pool, DeepSeekV4TokenToKVPool) or (
+        isinstance(pool, NPUMLATokenToKVPool) and pool.pd_host_pool is not None
+    )
+
+
+def decode_retraction_strategy(
+    allocator: BaseTokenToKVPoolAllocator, backend: str
+) -> Literal["abort", "rebootstrap", "snapshot"]:
+    """Select the pool's backup path before checking individual requests."""
+    state = allocator.state
+    if backend == "none" or (state is not None and not state.backs_up_state):
+        return "abort"
+    if retraction_needs_rebootstrap(allocator):
+        return "rebootstrap"
+    if backend not in ("cpu_tensor", "host_pool"):
+        raise ValueError(f"Unknown retraction backup backend: {backend}")
+    return "snapshot"
 
 
 def backup_kv_cache(
@@ -387,21 +405,22 @@ def backup_kv_cache(
 ) -> bool:
     """Returns False when the request can be neither backed up nor recomputed;
     the caller aborts it."""
-    state = token_to_kv_pool_allocator.state
-    if backend == "none" or (state is not None and not state.backs_up_state):
+    strategy = decode_retraction_strategy(
+        allocator=token_to_kv_pool_allocator, backend=backend
+    )
+    if strategy == "abort":
         return False
-    if retraction_needs_rebootstrap(token_to_kv_pool_allocator):
+    if strategy == "rebootstrap":
         if not req.resumable_by_rebootstrap:
             return False
         # Drain the in-flight forward before its slots can receive recomputed KV.
         device = token_to_kv_pool_allocator.get_kvcache().device
         torch.get_device_module(device).synchronize(device)
         return True
+    assert req.inflight_steps == 0, "Cannot snapshot a request with a pending result"
     if backend == "cpu_tensor":
         req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
         return True
-    if backend != "host_pool":
-        raise ValueError(f"Unknown retraction backup backend: {backend}")
     if req.seqlen <= 1:
         return True
 

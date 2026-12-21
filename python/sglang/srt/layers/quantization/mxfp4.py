@@ -81,6 +81,14 @@ def _is_sm107_supported() -> bool:
     return get_device_capability() == (10, 7)
 
 
+def _get_cpu_mxfp4_quant_method() -> CPUQuantMethod:
+    return (
+        CPUQuantMethod.MXFP4_W4A8_INT8
+        if envs.SGLANG_ENABLE_CPU_MXFP4_W4A8.get()
+        else CPUQuantMethod.MXFP4_W4A16
+    )
+
+
 def _prepare_flashinfer_mxfp8_activations(
     x: torch.Tensor, hidden_size: int
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
@@ -1233,27 +1241,45 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 torch.stack(gemm2_bias_shuffled).reshape(E, -1),
                 requires_grad=False,
             )
-            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
                 cuda_mxfp4_decode_moe_supported,
+                cuda_mxfp4_prefill_moe_supported,
+            )
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 reserve_trtllm_mxfp4_moe_workspace,
             )
 
-            layer.use_cuda_mxfp4_decode_moe = getattr(
-                runner_config, "is_gated", True
-            ) and cuda_mxfp4_decode_moe_supported(
-                layer,
-                "situ",
-                layer.w13_weight.shape[1] // 2,  # after the 128 padding
-                self.hidden_size,
-                self.with_bias,
-                self.flashinfer_mxfp4_moe_precision,
+            is_gated = getattr(runner_config, "is_gated", True)
+            padded_inter = layer.w13_weight.shape[1] // 2  # after the 128 padding
+            layer.use_cuda_mxfp4_decode_moe = (
+                is_gated
+                and cuda_mxfp4_decode_moe_supported(
+                    layer,
+                    "situ",
+                    padded_inter,
+                    self.hidden_size,
+                    self.with_bias,
+                    self.flashinfer_mxfp4_moe_precision,
+                )
             )
-            reserve_trtllm_mxfp4_moe_workspace(
-                layer=layer,
-                hidden_size=self.hidden_size,
-                intermediate_size=self.intermediate_size_per_partition,
-                precision=self.flashinfer_mxfp4_moe_precision,
+            layer.use_cuda_mxfp4_prefill_moe = (
+                is_gated
+                and cuda_mxfp4_prefill_moe_supported(
+                    layer,
+                    "situ",
+                    padded_inter,
+                    self.hidden_size,
+                    self.with_bias,
+                    self.flashinfer_mxfp4_moe_precision,
+                )
             )
+            if not layer.use_cuda_mxfp4_prefill_moe:
+                reserve_trtllm_mxfp4_moe_workspace(
+                    layer=layer,
+                    hidden_size=self.hidden_size,
+                    intermediate_size=self.intermediate_size_per_partition,
+                    precision=self.flashinfer_mxfp4_moe_precision,
+                )
             return
         if self.use_aiter_moe:
             if getattr(layer, "w13_weight_bias", None) is not None:
@@ -1360,20 +1386,21 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         if _is_cpu and _is_cpu_amx_available:
-            _amx_process_weight_after_loading(layer, ["w13_weight", "w2_weight"])
+            quant_method = _get_cpu_mxfp4_quant_method()
+            _amx_process_weight_after_loading(
+                layer,
+                ["w13_weight", "w13_weight_scale"],
+                None,
+                quant_method,
+            )
+            _amx_process_weight_after_loading(
+                layer,
+                ["w2_weight", "w2_weight_scale"],
+                None,
+                quant_method,
+            )
             if use_intel_amx_backend(layer):
-                packed_w13_weight_scale = torch.ops.sgl_kernel.convert_scale_packed(
-                    layer.w13_weight_scale
-                )
-                packed_w2_weight_scale = torch.ops.sgl_kernel.convert_scale_packed(
-                    layer.w2_weight_scale
-                )
-                layer.w13_weight_scale = Parameter(
-                    packed_w13_weight_scale, requires_grad=False
-                )
-                layer.w2_weight_scale = Parameter(
-                    packed_w2_weight_scale, requires_grad=False
-                )
+                layer.cpu_mxfp4_quant_method = int(quant_method)
                 if hasattr(layer, "w13_weight_bias"):
                     layer.w13_weight_bias = Parameter(
                         layer.w13_weight_bias.float(), requires_grad=False
@@ -1981,6 +2008,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             hidden_size=self.hidden_size,
             flashinfer_mxfp4_moe_precision=self.flashinfer_mxfp4_moe_precision,
             use_cuda_mxfp4_decode_moe=layer.use_cuda_mxfp4_decode_moe,
+            use_cuda_mxfp4_prefill_moe=layer.use_cuda_mxfp4_prefill_moe,
         )
 
     def apply(
@@ -2083,11 +2111,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     topk_weights,
                     topk_ids,
                     False,  # inplace See [Note] inplace should be False in fused_experts.
-                    CPUQuantMethod.MXFP4,
+                    layer.cpu_mxfp4_quant_method,
                     layer.w13_weight_scale,  # w1_scale
                     layer.w2_weight_scale,  # w2_scale
-                    None,  # w1_zp
-                    None,  # w2_zp
+                    layer.w13_weight_shift,  # w1_zp / group_shifts
+                    layer.w2_weight_shift,  # w2_zp / group_shifts
                     None,  # block_size
                     getattr(layer, "w13_weight_bias", None),
                     getattr(layer, "w2_weight_bias", None),
@@ -2114,10 +2142,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
             assert TopKOutputChecker.format_is_standard(topk_output)
             topk_weights, topk_ids, _ = topk_output
-            topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
-            )
             moe_runner_config = self.moe_runner_config
+            topk_weights, topk_ids = route_dropped_experts_to_local(
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                moe_runner_config=moe_runner_config,
+            )
             output = sgl_fused_experts(
                 x,
                 layer.w13_weight,

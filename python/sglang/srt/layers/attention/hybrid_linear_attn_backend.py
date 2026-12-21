@@ -61,7 +61,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import is_pin_memory_available
+from sglang.srt.utils import is_hip, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
@@ -82,6 +82,7 @@ _FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
+    supports_retained_recurrent_state: bool = False
 
     @classmethod
     def validate_mis_support(cls, server_args) -> None:
@@ -1751,6 +1752,9 @@ def _reconstruct_ssm_from_tuples(
 class HybridLinearAttnBackend(AttentionBackend):
     """Manages a full and linear attention backend"""
 
+    # Off is main's cast path; __init__ turns it on for the ROCm Kimi-K3.1 master.
+    conv_scatter_raw_indices: bool = False
+
     def window_capacity_children(self) -> list:
         # Window layers attend through the full-attention child only.
         return [self.full_attn_backend]
@@ -1767,6 +1771,13 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_layers = full_attn_layers
         self.full_attn_backend = full_attn_backend
         self.linear_attn_backend = linear_attn_backend
+        self.supports_retained_recurrent_state = getattr(
+            linear_attn_backend, "supports_retained_recurrent_state", False
+        )
+        # uncast conv-window scatter indices are verified on ROCm only
+        self.conv_scatter_raw_indices = (
+            is_hip() and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        )
         self.attn_backend_list = [full_attn_backend, linear_attn_backend]
         self.token_to_kv_pool = full_attn_backend.token_to_kv_pool
         self.req_to_token_pool = full_attn_backend.req_to_token_pool
@@ -2191,6 +2202,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
                 ring_indices=ring_indices,
+                conv_raw_indices=self.conv_scatter_raw_indices,
             )
             return
 
@@ -2223,6 +2235,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 mamba_steps_to_track=mamba_steps_to_track,
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
+                conv_raw_indices=self.conv_scatter_raw_indices,
             )
             self._update_ple_state_after_mtp_verify(
                 state_indices_tensor,
@@ -2254,6 +2267,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                     state_indices_tensor,
                     last_correct_step_indices,
                     src_indices_raw,
+                    raw_indices=self.conv_scatter_raw_indices,
                 )
             if mamba_pool.verify_scratch_by_request_unit:
                 assert state_slots.request_units is not None, (
@@ -2332,6 +2346,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
             skip_ssm=u_tuple_cache is not None,
+            conv_raw_indices=self.conv_scatter_raw_indices,
         )
 
         self._update_ple_state_after_mtp_verify(

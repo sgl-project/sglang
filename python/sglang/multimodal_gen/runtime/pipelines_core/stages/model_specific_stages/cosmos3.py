@@ -53,6 +53,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     use_vae_decode_quality,
 )
+from sglang.multimodal_gen.runtime.observability.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
     expand_request_outputs,
 )
@@ -98,7 +99,6 @@ from sglang.multimodal_gen.runtime.post_training.rollout_scheduler import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.utils.vision import (
     load_image,
     load_video,
@@ -1285,6 +1285,9 @@ class Cosmos3TimestepPreparationStage(PipelineStage):
         return batch
 
 
+_BATCHED_CFG_MARGIN_BYTES = 1 * 1024**3
+
+
 class Cosmos3DenoisingStage(PipelineStage):
     """Cosmos3 denoise loop, including CFG and the parallelism modes.
 
@@ -1408,8 +1411,8 @@ class Cosmos3DenoisingStage(PipelineStage):
         self,
         latents: torch.Tensor,
         timestep: torch.Tensor,
-        text_ids: torch.Tensor,
-        text_mask: torch.Tensor,
+        text_ids: torch.Tensor | None,
+        text_mask: torch.Tensor | None,
         video_shape: tuple[int, int, int],
         fps: float,
         cache_key: str = "default",
@@ -1423,6 +1426,9 @@ class Cosmos3DenoisingStage(PipelineStage):
         action_fps: float | None = None,
         action_start_frame_offset: int = 1,
         control_latents: list[torch.Tensor] | None = None,
+        cfg_text_branches: (
+            tuple[tuple[str, torch.Tensor, torch.Tensor, int | None], ...] | None
+        ) = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Run transformer forward pass.
 
@@ -1439,6 +1445,9 @@ class Cosmos3DenoisingStage(PipelineStage):
         """
         if current_timestep is None:
             current_timestep = int(timestep.flatten()[0].item())
+        extra_kwargs = dict(self._extra_transformer_kwargs)
+        if cfg_text_branches is not None:
+            extra_kwargs["cfg_text_branches"] = cfg_text_branches
         with set_forward_context(
             current_timestep=current_timestep,
             attn_metadata=None,
@@ -1464,8 +1473,148 @@ class Cosmos3DenoisingStage(PipelineStage):
                 transfer_share_vision_temporal_positions=getattr(
                     self, "_share_vision_temporal_positions", True
                 ),
-                **self._extra_transformer_kwargs,
+                **extra_kwargs,
             )
+
+    def _estimate_batched_cfg_activation_bytes(
+        self,
+        *,
+        video_shape: tuple[int, int, int],
+        sound_latents: torch.Tensor | None,
+        action_latents: torch.Tensor | None,
+        branch_batch: int,
+        cond_text_seq_len: int,
+        uncond_text_seq_len: int,
+        dtype: torch.dtype,
+    ) -> int:
+        """Estimate live GEN activations plus uncached UND KV caches for B=2 CFG."""
+        T, H, W = video_shape
+        p = max(1, int(getattr(self.transformer, "latent_patch_size", 1)))
+        Hp = (H + p - 1) // p
+        Wp = (W + p - 1) // p
+        gen_tokens = T * Hp * Wp
+        if sound_latents is not None:
+            gen_tokens += sound_latents.shape[-1]
+        if action_latents is not None:
+            gen_tokens += action_latents.shape[1]
+        hidden = int(getattr(self.transformer, "hidden_size", 0))
+        intermediate = int(getattr(self.transformer, "intermediate_size", 0))
+        if gen_tokens <= 0 or hidden <= 0 or intermediate <= 0:
+            return 0
+        # Live GEN-layer peak per row: SwiGLU gate_up (2 * intermediate) +
+        # SwiGLU output (intermediate) + hidden/residual/norm buffers (~4 * hidden).
+        gen_bytes = (
+            2
+            * max(1, branch_batch)
+            * gen_tokens
+            * (3 * intermediate + 4 * hidden)
+            * dtype.itemsize
+        )
+        # Include UND K/V caches that will be allocated and retained across all
+        # layers for any text branch not yet cached on the transformer.
+        cached_kv = getattr(self.transformer, "cached_kv", None)
+        uncached_text_tokens = 0
+        for key, seq_len in (
+            ("uncond", uncond_text_seq_len),
+            ("cond", cond_text_seq_len),
+        ):
+            if seq_len > 0 and (
+                not isinstance(cached_kv, dict) or key not in cached_kv
+            ):
+                uncached_text_tokens += seq_len
+        num_layers = int(getattr(self.transformer, "num_hidden_layers", 0))
+        num_attn_heads = int(getattr(self.transformer, "num_attention_heads", 0))
+        num_kv_heads = int(getattr(self.transformer, "num_key_value_heads", 0))
+        head_dim = int(getattr(self.transformer, "head_dim", 0))
+        # Each cached UND V is a slice of the full QKV projection
+        # (num_attn_heads + 2 * num_kv_heads) while K_gen is a separate
+        # num_kv_heads tensor, so caching (K_gen, V) retains
+        # num_attn_heads + 3 * num_kv_heads heads per layer.
+        retained_und_heads = (
+            num_attn_heads + 3 * num_kv_heads
+            if num_attn_heads > 0
+            else 2 * num_kv_heads
+        )
+        und_kv_bytes = (
+            num_layers
+            * max(1, branch_batch)
+            * uncached_text_tokens
+            * retained_und_heads
+            * head_dim
+            * dtype.itemsize
+        )
+        return gen_bytes + und_kv_bytes
+
+    @staticmethod
+    def _batched_cfg_fits(need_bytes: int, device: torch.device) -> bool:
+        """Return whether free device memory covers batched CFG activations plus margin."""
+        if need_bytes <= 0 or device.type in ("cpu", "meta"):
+            return True
+        try:
+            free_bytes = int(
+                current_platform.get_available_gpu_memory(
+                    device_id=device.index or 0, empty_cache=False
+                )
+                * 1024**3
+            )
+        except NotImplementedError:
+            return True
+        if device.type == "cuda":
+            # Unused cached blocks from earlier stages are reusable by the B=2 forward.
+            free_bytes += torch.cuda.memory_reserved(
+                device
+            ) - torch.cuda.memory_allocated(device)
+        if need_bytes + _BATCHED_CFG_MARGIN_BYTES <= free_bytes:
+            return True
+        logger.info_once(
+            "Running ragged Cosmos3 CFG branches serially: batching them needs about "
+            "%.2f GiB (estimate plus margin) and %.2f GiB is free.",
+            (need_bytes + _BATCHED_CFG_MARGIN_BYTES) / 1024**3,
+            free_bytes / 1024**3,
+        )
+        return False
+
+    def _can_batch_ragged_text_cfg(
+        self,
+        *,
+        batch: Req,
+        server_args: ServerArgs,
+        video_shape: tuple[int, int, int],
+        sound_latents: torch.Tensor | None,
+        action_latents: torch.Tensor | None,
+        latents: torch.Tensor,
+        cond_text_seq_len: int = 0,
+        uncond_text_seq_len: int = 0,
+    ) -> bool:
+        """Gate ragged B=2 text CFG by quality tier, parallelism, and VRAM budget."""
+        # Batching changes reduction order and can switch B200 cross-attention from
+        # cuDNN to FA4, so the bit-exact tier stays on the serial path.
+        if getattr(batch.sampling_params, "quality", None) == "exact":
+            return False
+        if self._extra_transformer_kwargs:
+            return False
+        if not getattr(self.transformer, "supports_ragged_cfg_batching", False):
+            return False
+        # Per-rank free-VRAM checks could diverge across FSDP ranks and deadlock.
+        if bool(getattr(server_args, "use_fsdp_inference", False)) and (
+            get_world_size() > 1
+        ):
+            return False
+        branch_batch = (
+            int(latents.shape[0])
+            if hasattr(latents, "shape") and len(latents.shape) > 0
+            else 1
+        )
+        need_bytes = self._estimate_batched_cfg_activation_bytes(
+            video_shape=video_shape,
+            sound_latents=sound_latents,
+            action_latents=action_latents,
+            branch_batch=branch_batch,
+            cond_text_seq_len=cond_text_seq_len,
+            uncond_text_seq_len=uncond_text_seq_len,
+            dtype=latents.dtype,
+        )
+        return self._batched_cfg_fits(need_bytes, latents.device)
 
     @staticmethod
     def _cfg_active_at(t: float, interval: tuple[float, float] | None) -> bool:
@@ -1826,6 +1975,9 @@ class Cosmos3DenoisingStage(PipelineStage):
         timestep_values = timesteps.tolist()
         # UND cache keys of the branches the previous step split across CFG ranks.
         prev_step_cfg_split: tuple[str, ...] | None = None
+        # Evaluated at most once per request so per-rank free VRAM is queried
+        # before step 0 allocates activations and cannot flap mid-request.
+        ragged_text_cfg_allowed: bool | None = None
 
         for i, t in progress_bar:
             # Precision is chosen once per step, before any transformer call,
@@ -1904,8 +2056,27 @@ class Cosmos3DenoisingStage(PipelineStage):
                 cond_text_seq_len = batch.extra["cond_text_seq_len"]
                 uncond_text_seq_len = batch.extra["uncond_text_seq_len"]
                 text_seq_lens_differ = cond_text_seq_len != uncond_text_seq_len
+                single_cfg_rank_control_free = (
+                    cfg_world_size == 1 and control_latents is None
+                )
+                if single_cfg_rank_control_free and text_seq_lens_differ:
+                    if ragged_text_cfg_allowed is None:
+                        ragged_text_cfg_allowed = self._can_batch_ragged_text_cfg(
+                            batch=batch,
+                            server_args=server_args,
+                            video_shape=video_shape,
+                            sound_latents=sound_latents,
+                            action_latents=action_latents,
+                            latents=latents,
+                            cond_text_seq_len=cond_text_seq_len,
+                            uncond_text_seq_len=uncond_text_seq_len,
+                        )
+                    can_batch_ragged_text_cfg = ragged_text_cfg_allowed
+                else:
+                    can_batch_ragged_text_cfg = False
                 if (
                     text_seq_lens_differ
+                    and not can_batch_ragged_text_cfg
                     and not self._logged_cfg_split
                     and not self._current_batch_is_warmup
                 ):
@@ -1916,11 +2087,8 @@ class Cosmos3DenoisingStage(PipelineStage):
                         "the CFG branches in separate forwards to keep padding "
                         "out of the cross-attention"
                     )
-                single_cfg_rank_control_free = (
-                    cfg_world_size == 1 and control_latents is None
-                )
-                can_batch_text_cfg = (
-                    single_cfg_rank_control_free and not text_seq_lens_differ
+                can_batch_text_cfg = single_cfg_rank_control_free and (
+                    not text_seq_lens_differ or can_batch_ragged_text_cfg
                 )
                 if can_batch_text_cfg:
                     # Single-CFG-rank, control-free text CFG: one batched forward
@@ -1937,6 +2105,8 @@ class Cosmos3DenoisingStage(PipelineStage):
                         guidance_scale=effective_scale,
                         noisy_frame_mask=velocity_mask,
                         max_text_seq_len=cond_text_seq_len,
+                        cond_text_seq_len=cond_text_seq_len,
+                        uncond_text_seq_len=uncond_text_seq_len,
                         current_timestep=i,
                         sound_latents=sound_latents,
                         action_latents=action_latents,
@@ -2358,6 +2528,8 @@ class Cosmos3DenoisingStage(PipelineStage):
         guidance_scale: float,
         noisy_frame_mask: torch.Tensor | None = None,
         max_text_seq_len: int | None = None,
+        cond_text_seq_len: int | None = None,
+        uncond_text_seq_len: int | None = None,
         current_timestep: int | None = None,
         sound_latents: torch.Tensor | None = None,
         action_latents: torch.Tensor | None = None,
@@ -2370,14 +2542,33 @@ class Cosmos3DenoisingStage(PipelineStage):
 
         Kept only for the non-parallel, control-free text path: one batched
         forward has lower kernel-launch overhead than two serial ones, and
-        doubling the GEN tokens is cheap here. The caller does not route control
-        through this (batching the larger control-in forwards risks OOM on big
-        models — that path uses ``_predict_noise_cfg`` instead) and CFG parallel
-        splits branches across ranks rather than batching.
+        doubling the GEN tokens is cheap here. When prompt and negative prompt
+        tokenize to different lengths, each branch runs its UND pass at its own
+        native length and GEN cross-attends against the ragged prefixes without
+        padding. The caller does not route control through this (batching the
+        larger control-in forwards risks OOM on big models — that path uses
+        ``_predict_noise_cfg`` instead) and CFG parallel splits branches across
+        ranks rather than batching.
         """
         latents_b = torch.cat([latents, latents], dim=0)
-        text_ids_b = torch.cat([uncond_text_ids, cond_text_ids], dim=0)
-        text_mask_b = torch.cat([uncond_text_mask, cond_text_mask], dim=0)
+        is_ragged = (
+            cond_text_seq_len is not None
+            and uncond_text_seq_len is not None
+            and cond_text_seq_len != uncond_text_seq_len
+        )
+        if is_ragged:
+            text_ids_b = None
+            text_mask_b = None
+            cfg_text_branches = (
+                ("uncond", uncond_text_ids, uncond_text_mask, uncond_text_seq_len),
+                ("cond", cond_text_ids, cond_text_mask, cond_text_seq_len),
+            )
+            cache_key = "cfg_batched_ragged"
+        else:
+            text_ids_b = torch.cat([uncond_text_ids, cond_text_ids], dim=0)
+            text_mask_b = torch.cat([uncond_text_mask, cond_text_mask], dim=0)
+            cfg_text_branches = None
+            cache_key = "cfg_batched"
         timestep_b = torch.cat([timestep, timestep], dim=0)
         mask_b = (
             torch.cat([noisy_frame_mask, noisy_frame_mask], dim=0)
@@ -2405,16 +2596,16 @@ class Cosmos3DenoisingStage(PipelineStage):
             else None
         )
 
-        out = self._run_transformer(
+        run_kwargs = dict(
             latents=latents_b,
             timestep=timestep_b,
             text_ids=text_ids_b,
             text_mask=text_mask_b,
             video_shape=video_shape,
             fps=fps,
-            cache_key="cfg_batched",
+            cache_key=cache_key,
             noisy_frame_mask=mask_b,
-            max_text_seq_len=max_text_seq_len,
+            max_text_seq_len=None if is_ragged else max_text_seq_len,
             current_timestep=current_timestep,
             sound_latents=sound_b,
             action_latents=action_b,
@@ -2424,6 +2615,9 @@ class Cosmos3DenoisingStage(PipelineStage):
             action_start_frame_offset=action_start_frame_offset,
             control_latents=None,
         )
+        if cfg_text_branches is not None:
+            run_kwargs["cfg_text_branches"] = cfg_text_branches
+        out = self._run_transformer(**run_kwargs)
 
         def _combine(o: torch.Tensor) -> torch.Tensor:
             uncond, cond = o.chunk(2, dim=0)

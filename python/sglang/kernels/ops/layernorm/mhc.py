@@ -2638,6 +2638,7 @@ def _hc_mix_stats_bf16x3_kernel(
     MIX_PAD: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    TRANSPOSE_DOT: tl.constexpr,
 ):
     # M stays runtime-valued so variable prefill lengths reuse the same binary.
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -2659,9 +2660,16 @@ def _hc_mix_stats_bf16x3_kernel(
         w_hi = tl.load(W_HI + offsets, cols[None, :] < MIX_COLS, 0)
         w_mid = tl.load(W_MID + offsets, cols[None, :] < MIX_COLS, 0)
         w_lo = tl.load(W_LO + offsets, cols[None, :] < MIX_COLS, 0)
-        hi = tl.dot(x, w_hi, hi)
-        mid = tl.dot(x, w_mid, mid)
-        lo = tl.dot(x, w_lo, lo)
+        if TRANSPOSE_DOT:
+            # On Hopper, pipelined WGMMA can still be reading X when the next
+            # prefetch reuses its shared memory. A 32-row LHS selects mma.sync.
+            hi = tl.dot(w_hi.T, x.T, hi.T).T
+            mid = tl.dot(w_mid.T, x.T, mid.T).T
+            lo = tl.dot(w_lo.T, x.T, lo.T).T
+        else:
+            hi = tl.dot(x, w_hi, hi)
+            mid = tl.dot(x, w_mid, mid)
+            lo = tl.dot(x, w_lo, lo)
         xf = x.to(tl.float32)
         sq += tl.sum(xf * xf, 1)
     offsets = (tl.program_id(1) * M + rows[:, None]) * MIX_COLS + cols[None, :]
@@ -2746,6 +2754,7 @@ def hc_mix_stats_sinkhorn_bf16x3(
         MIX_PAD=triton.next_power_of_2(mix),
         BLOCK_K=_HC_MIX_BF16X3_BLOCK_K,
         BLOCK_M=block_m,
+        TRANSPOSE_DOT=get_platform().is_sm90,
         num_warps=4,
         num_stages=3,
     )
