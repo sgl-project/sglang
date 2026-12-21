@@ -1,12 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """The VMM snapshot wire contract, including private copies and preflight."""
 
+import os
 import socket
 import unittest
 from unittest import mock
 
 import torch
+from test_weight_cache_vmm_fd import (
+    CPU,
+    GRANULARITY,
+    _FdExportDriver,
+    _host_vmm,
+    _open_fd_count,
+)
 
+from sglang.srt.utils import cuda_vmm_utils
+from sglang.srt.weight_cache import transport
 from sglang.srt.weight_cache.protocol import PROTOCOL_VERSION, recv_msg, send_msg
 from sglang.srt.weight_cache.schema import SnapshotManifest, StorageMeta
 from sglang.srt.weight_cache.transport import VmmWeightStorage
@@ -20,26 +30,36 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 class TestVmmTransport(CustomTestCase):
     def setUp(self):
-        self.storage = mock.create_autospec(VmmWeightStorage, instance=True)
-        self.storage.allocation_sizes = []
-        self.storage.prepare_export.return_value = {}
-        self.owner = VmmTransport(self.storage)
+        self.enterContext(mock.patch.object(transport, "is_hip", return_value=False))
+        self.enterContext(mock.patch("torch.cuda.current_device", return_value=0))
+        platform = self.enterContext(
+            mock.patch("sglang.srt.weight_cache.vmm_transport.current_platform")
+        )
+        platform.get_device_uuid.return_value = "gpu"
+        self.owner = VmmTransport(
+            VmmWeightStorage(device=torch.device("cuda", 0), granularity=GRANULARITY)
+        )
+        self.addCleanup(self.owner.close)
+        self.storage = VmmWeightStorage()
         self.meta = StorageMeta(nbytes=4, device="cpu")
         self.data = torch.arange(4, dtype=torch.uint8)
-        with (
-            mock.patch("torch.cuda.current_device", return_value=0),
-            mock.patch(
-                "sglang.srt.weight_cache.vmm_transport.current_platform"
-            ) as platform,
-        ):
-            platform.get_device_uuid.return_value = "gpu"
-            source = self.owner.publish(
-                storages={"0": self.data}, storages_meta={"0": self.meta}
+
+    def publish(self, shared=None):
+        storages = {"0": self.data}
+        metadata = {"0": self.meta}
+        if shared is not None:
+            storages["1"] = shared
+            metadata["1"] = StorageMeta(
+                nbytes=shared.numel(),
+                device="cuda",
+                device_uuid="gpu",
+                sharing="shared_ro",
             )
+        source = self.owner.publish(storages=storages, storages_meta=metadata)
         self.manifest = SnapshotManifest(
             version="v1",
             spec_digest="rank0",
-            storages={"0": self.meta},
+            storages=metadata,
             source=source,
             load_diff=b"",
             attestation=b"",
@@ -72,7 +92,8 @@ class TestVmmTransport(CustomTestCase):
     def fetch(self, *, version="v1", truncate=False):
         client, server = socket.socketpair()
         reader = VmmTransport(self.storage, connect=lambda: client)
-        with client, server, mock.patch.object(reader, "check_manifest"):
+        self.addCleanup(reader.close)
+        with client, server:
             send_msg(
                 server,
                 dict(
@@ -91,22 +112,71 @@ class TestVmmTransport(CustomTestCase):
             self.assertEqual(recv_msg(server)["type"], "handshake")
             req = recv_msg(server)
             self.assertEqual((req["version"], req["spec_digest"]), ("v1", "rank0"))
-            self.assertFalse(reader.zero_copy)
-            reader.close()
-            return result["0"]
+            return reader, result
 
     def test_private_bytes_are_frozen_and_independent(self):
+        self.publish()
         self.data.zero_()
-        first = self.fetch()
-        first.zero_()
-        self.assertEqual(self.fetch().tolist(), [0, 1, 2, 3])
+        reader, first = self.fetch()
+        self.assertFalse(reader.zero_copy)
+        first["0"].zero_()
+        _, second = self.fetch()
+        self.assertEqual(second["0"].tolist(), [0, 1, 2, 3])
+
+    def test_shared_fd_then_private_bytes(self):
+        # Report a CUDA device to publish, keeping the underlying storage on CPU.
+        class CudaBytes(torch.Tensor):
+            device = torch.device("cuda", 0)
+
+        self.enterContext(_host_vmm())
+        self.publish((self.data + 10).as_subclass(CudaBytes))
+        self.assertEqual(set(self.manifest.source["entries"]), {"1"})
+        packed = self.owner.storage._reservation
+        mapping = mock.Mock(base=packed.base)
+
+        def map_imported(fds, sizes):
+            (fd,) = fds
+            self.assertEqual(os.pread(fd, 32, 0), b"handle@0")
+            self.assertEqual(sizes, [GRANULARITY])
+            self.storage._reservation = mapping
+            self.storage._device = CPU
+            self.storage._alloc_sizes = list(sizes)
+            self.storage._alloc_offsets = [0]
+
+        before = _open_fd_count()
+        with (
+            mock.patch.object(
+                cuda_vmm_utils, "_get_cuda_driver", return_value=_FdExportDriver()
+            ),
+            mock.patch.object(self.storage, "_map_imported", side_effect=map_imported),
+        ):
+            reader, result = self.fetch()
+        self.assertEqual(_open_fd_count(), before)
+        self.assertTrue(reader.zero_copy)
+        self.assertEqual(reader.preloaded_weights_bytes, GRANULARITY)
+        self.assertEqual(result["1"].data_ptr(), packed.base)
+        self.assertEqual(result["1"].tolist(), [10, 11, 12, 13])
+        self.assertEqual(result["0"].tolist(), [0, 1, 2, 3])
+        del result
+        reader.close()
+        reader.close()
+        mapping.close.assert_called_once_with()
+        self.assertFalse(reader.zero_copy)
+        self.assertEqual(reader.preloaded_weights_bytes, 0)
+        self.owner.close()
+        self.assertEqual(packed.close_calls, 1)
 
     def test_replacement_precedes_fd_import(self):
-        with self.assertRaisesRegex(RuntimeError, "changed"):
+        self.publish()
+        with (
+            mock.patch.object(self.storage, "receive_fds") as receive_fds,
+            self.assertRaisesRegex(RuntimeError, "changed"),
+        ):
             self.fetch(version="v2")
-        self.storage.receive_fds.assert_not_called()
+        receive_fds.assert_not_called()
 
     def test_truncated_private_bytes(self):
+        self.publish()
         with self.assertRaisesRegex(ConnectionError, "Truncated"):
             self.fetch(truncate=True)
 
