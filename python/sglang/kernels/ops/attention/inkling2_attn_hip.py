@@ -592,6 +592,28 @@ def _t2_part(b, kvh, split, nb, nkv, SPLITS: tl.constexpr, S_BASE: tl.constexpr)
     return tl.where(split < S_BASE, lo, hi)
 
 
+# Long-KV verify split geometry (_t2_geometry): a request takes the base split count up
+# to base * VERIFY_LONG_KV_SPLIT_KEYS keys and doubles it at each further multiple, up
+# to VERIFY_LONG_KV_MAX_SPLITS. VERIFY_LONG_KV_SPLIT_KEYS is the kernels' TARGET.
+VERIFY_LONG_KV_SPLIT_KEYS = 8192
+VERIFY_LONG_KV_MAX_SPLITS = 128
+
+
+def long_kv_verify_splits(context_len, base_splits):
+    """Splits per request that the long-KV verify launches for prefixes of up to
+    context_len keys: base_splits, doubled while a split would hold more than
+    VERIFY_LONG_KV_SPLIT_KEYS keys, up to VERIFY_LONG_KV_MAX_SPLITS. The grid and the
+    partial buffers are sized by it, so a shorter context needs less workspace; None
+    (unknown) takes the most. A longer prefix is still reduced in full: its splits
+    just hold more keys."""
+    splits = base_splits
+    while splits < VERIFY_LONG_KV_MAX_SPLITS and (
+        context_len is None or splits * VERIFY_LONG_KV_SPLIT_KEYS < context_len
+    ):
+        splits *= 2
+    return splits
+
+
 # Extends up to this many tokens per request take rel_verify_attention.
 REL_VERIFY_MAX_EXTEND = 16
 
@@ -615,6 +637,7 @@ def rel_verify_attention(
     page_size=1,
     causal=True,
     gate_sink=None,
+    context_len=None,
 ):
     """rel_extend_attention for short extends (MTP verify): split-KV over the prefix,
     all query heads of a KV head in one tile. Same arguments and results. The grid is
@@ -622,7 +645,10 @@ def rel_verify_attention(
     prefix (MIN_CHUNK keys each at least) contribute an empty partial.
     causal=False makes the extend's own keys bidirectional (MTP draft blocks).
     gate_sink=(gate, sinks, y) also writes gate_sink(o, gate, lse, sinks) into y
-    (tokens, heads * d), bitwise, from the same reduction."""
+    (tokens, heads * d), bitwise, from the same reduction.
+    context_len is the most keys a prefix can hold (the server's context length): with
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV it bounds the splits, and so the partial
+    buffers, of the global layers; None takes the kernels' most."""
     tokens, heads, d = q.shape
     kv_heads = k_ext.shape[1]
     group = heads // kv_heads
@@ -642,9 +668,9 @@ def rel_verify_attention(
     t2_kw, t2_combine_kw = {}, {}
     if tuned and window < 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV.get():
         # Each request picks its split count from the live KV length within
-        # this fixed graph grid.
+        # this fixed graph grid, sized for the longest prefix the server admits.
         base_splits = splits
-        splits = 128
+        splits = long_kv_verify_splits(context_len, base_splits)
         t2_kw = dict(T2=True, S_BASE=base_splits, SKEW=batch % 2 == 0)
         t2_combine_kw = dict(kv_indptr=kv_indptr, T2=True, S_BASE=base_splits)
     kb = k_buf.view(-1, page_size, kv_heads, d)

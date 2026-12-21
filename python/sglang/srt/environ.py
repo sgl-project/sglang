@@ -2588,7 +2588,8 @@ class Envs:
     # softmax reduction order.
     SGLANG_OPT_INKLING2_VERIFY_REL_BIAS_KERNEL = EnvBool(False)
 
-    # Use length-dependent splits for global verify attention on gfx950.
+    # Use length-dependent splits for global verify attention on gfx950; the split
+    # buffers are sized by the context length.
     SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV = EnvBool(False)
     # Decode and MTP verify attention all-reduce through the push all-reduce
     # (rank-order FP32 sum) instead of the multimem one-shot.
