@@ -95,6 +95,7 @@ fn context(
             prefill_answers_alone: false,
             media_url_policy: None,
             server_info_missing: false,
+            model_info_unreachable: false,
         };
         registry.add_with_cb(spec, None, profile).unwrap();
     }

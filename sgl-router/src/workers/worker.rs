@@ -57,6 +57,8 @@ pub struct EngineProfile {
     pub prefill_answers_alone: bool,
     pub media_url_policy: Option<MediaUrlPolicy>,
     pub server_info_missing: bool,
+    /// `/model_info` did not answer, so the PD role may be the launch role.
+    pub model_info_unreachable: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -77,6 +79,7 @@ impl From<WireProtocol> for EngineProfile {
             prefill_answers_alone: false,
             media_url_policy: None,
             server_info_missing: false,
+            model_info_unreachable: false,
         }
     }
 }
@@ -281,6 +284,7 @@ pub struct Worker {
     prefill_answers_alone: bool,
     media_url_policy: Option<MediaUrlPolicy>,
     server_info_missing: bool,
+    model_info_unreachable: bool,
 }
 
 impl Worker {
@@ -305,6 +309,7 @@ impl Worker {
             prefill_answers_alone,
             media_url_policy,
             server_info_missing,
+            model_info_unreachable,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -339,6 +344,7 @@ impl Worker {
             prefill_answers_alone,
             media_url_policy,
             server_info_missing,
+            model_info_unreachable,
         }
     }
 
@@ -364,6 +370,10 @@ impl Worker {
 
     pub(crate) fn server_info_missing(&self) -> bool {
         self.server_info_missing
+    }
+
+    pub(crate) fn model_info_unreachable(&self) -> bool {
+        self.model_info_unreachable
     }
 
     /// Whether this prefill engine answers a request for at most one token by

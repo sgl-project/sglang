@@ -90,6 +90,9 @@ pub struct ServerInfo {
     pub prefill_answers_alone: bool,
     pub media_url_policy: Option<crate::workers::worker::MediaUrlPolicy>,
     pub server_info_missing: bool,
+    /// `/model_info` failed through every retry, so the PD role may be the
+    /// launch role from `/server_info` rather than the live one.
+    pub model_info_unreachable: bool,
 }
 
 /// PD classification derived from a worker's introspection.
@@ -159,12 +162,14 @@ impl WorkerIntrospector {
         // A worker that answers one endpoint and not the other still gets
         // registered with whatever did answer.
         // Parsed apart, so an engine that reports them oddly loses only OpenAI lowering.
-        let server_info_missing = parsed.is_none();
+        let server_info_missing = parsed.is_err();
         let openai = parsed
             .as_ref()
+            .ok()
             .filter(|info| info.get("incremental_streaming_output").is_some())
             .and_then(|info| OpenAiSettings::deserialize(info).ok());
         let parsed: ServerInfoBody = parsed
+            .ok()
             .and_then(|info| {
                 serde_json::from_value(info)
                     .map_err(|e| {
@@ -179,6 +184,9 @@ impl WorkerIntrospector {
         // the launch record, kept as the fallback for workers that predate the
         // fields there. An empty string is the same as absent on either.
         let non_empty = |value: String| Some(value).filter(|value| !value.is_empty());
+        // An older engine refuses the request; one that did not answer may have
+        // a live role the launch record lacks, so reconcile reads it again.
+        let model_info_unreachable = model_info.as_ref().err() == Some(&NoBody::Unreachable);
         let (live_name, live_mode) = model_info
             .map(|body| (body.served_model_name, body.disaggregation_mode))
             .unwrap_or_default();
@@ -242,18 +250,18 @@ impl WorkerIntrospector {
                 }
             }),
             server_info_missing,
+            model_info_unreachable,
         }
     }
 
     /// Issue one introspection GET with bounded retry on transient errors.
-    /// Returns `Some(body)` on success, `None` after exhausting retries or on
-    /// an authoritative answer (4xx, unparsable JSON). The caller decides what
-    /// a missing body costs — each endpoint carries different fields.
+    /// The caller decides what a missing body costs — each endpoint carries
+    /// different fields.
     async fn fetch_with_retry<T: serde::de::DeserializeOwned>(
         client: &reqwest::Client,
         url: &str,
         worker_url: &str,
-    ) -> Option<T> {
+    ) -> Result<T, NoBody> {
         let mut delay = FETCH_BACKOFF_BASE;
         for attempt in 1..=FETCH_MAX_ATTEMPTS {
             match client.get(url).send().await {
@@ -282,10 +290,10 @@ impl WorkerIntrospector {
                         status = %resp.status(),
                         "introspect: returned non-2xx; treating the endpoint as absent"
                     );
-                    return None;
+                    return Err(NoBody::Refused);
                 }
                 Ok(resp) => match resp.json::<T>().await {
-                    Ok(body) => return Some(body),
+                    Ok(body) => return Ok(body),
                     Err(e) => {
                         warn!(
                             worker_url = %worker_url,
@@ -293,7 +301,7 @@ impl WorkerIntrospector {
                             error = %e,
                             "introspect: JSON parse failed; treating the endpoint as absent"
                         );
-                        return None;
+                        return Err(NoBody::Refused);
                     }
                 },
             }
@@ -308,8 +316,17 @@ impl WorkerIntrospector {
             attempts = FETCH_MAX_ATTEMPTS,
             "introspect: failed after retries; treating the endpoint as absent"
         );
-        None
+        Err(NoBody::Unreachable)
     }
+}
+
+/// Why an introspection GET returned no body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoBody {
+    /// A 4xx or an unparsable body: the worker answered, so a retry won't help.
+    Refused,
+    /// Network errors or 5xx through every attempt.
+    Unreachable,
 }
 
 /// Map the worker's resolved `disaggregation_mode` and its `/server_info`
@@ -916,6 +933,31 @@ mod tests {
                 "launch={launch} live={live:?}",
             );
         }
+    }
+
+    /// Only a `/model_info` that never answers leaves the role for reconcile;
+    /// an older engine's 404, or an answer without the field, keeps the launch role.
+    #[tokio::test]
+    async fn only_an_unanswered_model_info_is_marked_unreachable() {
+        let launch = json!({"served_model_name": "m", "disaggregation_mode": "decode"});
+        let (older, _older) = spawn_fake_worker(launch.clone()).await;
+        let (no_field, _no_field) =
+            spawn_fake_worker_with_model_info(launch, Some(json!({"served_model_name": "m"})))
+                .await;
+        for url in [older, no_field] {
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(
+                info.disaggregation_role,
+                Some(DisaggregationRole::Decode),
+                "{url}"
+            );
+            assert!(!info.model_info_unreachable, "{url}");
+        }
+
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        assert!(fast_introspector().fetch(&url).await.model_info_unreachable);
     }
 
     /// `enable_http2: true` is surfaced so the manager forwards over h2c.

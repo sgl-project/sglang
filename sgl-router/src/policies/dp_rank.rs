@@ -156,6 +156,7 @@ mod tests {
             prefill_answers_alone: false,
             media_url_policy: None,
             server_info_missing: false,
+            model_info_unreachable: false,
         };
         Worker::with_cb_config(spec, None, profile)
     }

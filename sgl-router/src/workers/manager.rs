@@ -361,6 +361,7 @@ async fn run_manager(
                         w.model_ids.is_empty()
                             || w.lacks_bootstrap_port()
                             || w.server_info_missing()
+                            || w.model_info_unreachable()
                     },
                 );
             }
@@ -928,6 +929,7 @@ async fn register_one(
         prefill_answers_alone: info.prefill_answers_alone,
         media_url_policy: info.media_url_policy,
         server_info_missing: info.server_info_missing,
+        model_info_unreachable: info.model_info_unreachable,
     };
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration
@@ -1865,6 +1867,102 @@ mod tests {
             registry.get(&id).unwrap().model_ids,
             vec![ModelId("m".into())],
             "recovered worker must carry the resolved model id",
+        );
+
+        drop(tx);
+        let _ = manager_handle.await;
+    }
+
+    /// A worker switched from its launch role reaches its live pool once
+    /// `/model_info` recovers, with no new discovery event. Until then it
+    /// registers with the launch role `/server_info` reports.
+    #[tokio::test]
+    async fn reconcile_moves_worker_to_its_live_role_once_model_info_recovers() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::time::timeout;
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_t = ready.clone();
+        let (worker_url, _shutdown) = serve(
+            Router::new()
+                .route(
+                    "/server_info",
+                    get(|| async {
+                        Json(json!({
+                            "served_model_name": "m",
+                            "disaggregation_mode": "decode",
+                            "disaggregation_bootstrap_port": 8998,
+                        }))
+                    }),
+                )
+                .route(
+                    "/model_info",
+                    get(move || {
+                        let ready = ready_t.clone();
+                        async move {
+                            if !ready.load(Ordering::SeqCst) {
+                                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            }
+                            Json(
+                                json!({"served_model_name": "m", "disaggregation_mode": "prefill"}),
+                            )
+                            .into_response()
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let registry = Arc::new(WorkerRegistry::default());
+        let (tx, rx) = mpsc::channel::<DiscoveryEvent>(8);
+        let manager_handle = tokio::spawn(run_with_introspector_and_reconcile(
+            rx,
+            registry.clone(),
+            None,
+            None,
+            None,
+            fast_introspector(),
+            Duration::from_millis(150),
+        ));
+        let id = WorkerId("w-switched".into());
+        let spec = WorkerSpec {
+            id: id.clone(),
+            url: worker_url,
+            mode: WorkerMode::Decode,
+            ..Default::default()
+        };
+        tx.send(DiscoveryEvent::Added(spec)).await.unwrap();
+
+        let role_of = |registry: &WorkerRegistry| {
+            registry
+                .get(&id)
+                .filter(|w| !w.model_ids.is_empty())
+                .map(|w| (w.mode(), w.bootstrap_port()))
+        };
+        let launch_role = timeout(Duration::from_secs(2), async {
+            while role_of(&registry) != Some((WorkerMode::Decode, None)) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            launch_role.is_ok(),
+            "worker should register with its launch role while /model_info fails"
+        );
+
+        ready.store(true, Ordering::SeqCst);
+        let live_role = timeout(Duration::from_secs(3), async {
+            while role_of(&registry) != Some((WorkerMode::Prefill, Some(8998))) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            live_role.is_ok(),
+            "reconcile must move the worker to its live role once /model_info recovers, got {:?}",
+            role_of(&registry),
         );
 
         drop(tx);
