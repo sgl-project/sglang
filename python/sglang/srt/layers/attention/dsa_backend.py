@@ -3411,7 +3411,6 @@ class DeepseekSparseAttnBackend(
                 q_nope=q_nope,
                 q_rope=q_rope,
                 kv_cache=kv_cache,
-                v_head_dim=layer.v_head_dim,
                 sm_scale=layer.scaling,
                 metadata=metadata,
             )
@@ -3643,7 +3642,6 @@ class DeepseekSparseAttnBackend(
                 kv_cache=kv_cache,
                 page_table_1=page_table_1,
                 sm_scale=layer.scaling,
-                v_head_dim=layer.v_head_dim,
             )
 
         else:
@@ -4749,7 +4747,6 @@ class DeepseekSparseAttnBackend(
         kv_cache: torch.Tensor,
         page_table_1: torch.Tensor,
         sm_scale: float,
-        v_head_dim: int,
     ) -> torch.Tensor:
         """Sparse decode for XPU using flash_mla_decode with gathered KV.
 
@@ -4813,7 +4810,6 @@ class DeepseekSparseAttnBackend(
         q_nope: torch.Tensor,
         q_rope: torch.Tensor,
         kv_cache: torch.Tensor,
-        v_head_dim: int,
         sm_scale: float,
         metadata: DSAMetadata,
     ) -> torch.Tensor:
@@ -6041,7 +6037,6 @@ class DeepseekSparseAttnMultiStepBackend:
                     bs=bs,
                     req_pool_indices=forward_batch.req_pool_indices,
                     seq_lens=forward_batch.seq_lens,
-                    seq_lens_cpu=forward_batch.seq_lens_cpu,
                     forward_mode=ForwardMode.DECODE,
                 )
                 backend.init_forward_metadata_replay_cuda_graph_from_precomputed(
@@ -6056,7 +6051,6 @@ class DeepseekSparseAttnMultiStepBackend:
             bs=bs,
             req_pool_indices=forward_batch.req_pool_indices,
             seq_lens=forward_batch.seq_lens,
-            seq_lens_cpu=forward_batch.seq_lens_cpu,
             forward_mode=ForwardMode.DECODE,
         )
 

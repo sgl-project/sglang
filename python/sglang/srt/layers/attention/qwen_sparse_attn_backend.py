@@ -1277,7 +1277,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 seq_lens=seq_lens,
                 forward_mode=forward_mode,
                 spec_info=spec_info,
-                seq_lens_cpu=seq_lens_cpu,
                 num_padding=num_padding,
             )
             self.forward_metadata = metadata
@@ -1357,7 +1356,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         seq_lens,
         forward_mode,
         spec_info,
-        seq_lens_cpu,
         num_padding: int = 0,
         seq_offset: int = 0,
     ) -> None:
@@ -3046,7 +3044,6 @@ class QwenSparseMultiStepDraftBackend:
                     seq_lens=forward_batch.seq_lens,
                     forward_mode=ForwardMode.DECODE,
                     spec_info=forward_batch.spec_info,
-                    seq_lens_cpu=forward_batch.seq_lens_cpu,
                     num_padding=num_padding,
                     seq_offset=step + 1,
                 )
