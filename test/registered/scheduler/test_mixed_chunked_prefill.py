@@ -4,6 +4,8 @@ from sglang.srt.environ import envs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.eval_accuracy_kit import GSM8KMixin
+from sglang.test.kits.sampling_penalty_kit import PenalizedEOSMixin
+from sglang.test.server_fixtures.default_fixture import DefaultServerBase
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -48,6 +50,21 @@ class TestMixedChunkedPrefillNoRadixCache(TestMixedChunkedPrefill):
         "--chunked-prefill-size",
         "32",
         "--disable-radix-cache",
+    ]
+
+
+class TestReplaySSMMixedChunk(PenalizedEOSMixin, DefaultServerBase):
+    """ReplaySSM used to crash on the first decode graph replay during warmup."""
+
+    model = "Qwen/Qwen3.5-0.8B"
+    other_args = TestMixedChunkedPrefillNoRadixCache.extra_args + [
+        "--enable-linear-replayssm",
+        "--attention-backend",
+        "triton",
+        "--cuda-graph-backend-decode",
+        "full",
+        "--cuda-graph-max-bs-decode",
+        "4",
     ]
 
 
