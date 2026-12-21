@@ -173,6 +173,7 @@ __all__ = ["argmax", "cake_softmax", "nemotron_diffusion_step", "softmax"]
 
 # Migrated from srt/layers/utils/hash.py (RFC #29630, Phase 2.5).
 register_op("sampling.murmur_hash32", KernelBackend.TRITON, module="murmur_hash")
+register_op("sampling.seeded_multinomial", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 
 register_op(

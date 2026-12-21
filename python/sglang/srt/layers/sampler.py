@@ -10,6 +10,7 @@ from sglang._lazy_import import LazyImport
 from sglang.kernels.ops.sampling import argmax as sampler_argmax
 from sglang.kernels.ops.sampling import softmax as sampler_softmax
 from sglang.kernels.ops.sampling.murmur_hash import murmur_hash32
+from sglang.kernels.ops.sampling.seeded_multinomial import seeded_multinomial
 from sglang.srt.arg_groups.choices import BUILT_IN_SAMPLING_BACKENDS
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
@@ -64,6 +65,7 @@ if is_musa() or is_xpu():
         top_p_renorm_prob,
     )
 
+_is_cuda = is_cuda()
 _is_hip = is_hip()
 _use_aiter = use_aiter()
 if _use_aiter:
@@ -1012,7 +1014,6 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
     return batch_next_token_ids, filtered_probs
 
 
-@torch.compile(dynamic=True, disable=is_npu())
 def multinomial_with_seed(
     logprobs: torch.Tensor, seed: torch.Tensor, positions: torch.Tensor
 ) -> torch.Tensor:
@@ -1034,6 +1035,15 @@ def multinomial_with_seed(
         A tensor of shape (n,) where the i-th element is an index sampled
         from the distribution in `inputs[i]` using `seed[i]`.
     """
+    if _is_cuda and logprobs.is_cuda:
+        return seeded_multinomial(logprobs, seed, positions).unsqueeze(1)
+    return _multinomial_with_seed_torch(logprobs, seed, positions)
+
+
+@torch.compile(dynamic=True, disable=is_npu())
+def _multinomial_with_seed_torch(
+    logprobs: torch.Tensor, seed: torch.Tensor, positions: torch.Tensor
+) -> torch.Tensor:
     n, m = logprobs.shape
     seed = seed.to(torch.uint64)
     col_indices = torch.arange(m, device=logprobs.device)
