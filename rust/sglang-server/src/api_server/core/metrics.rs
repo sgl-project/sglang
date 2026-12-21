@@ -20,9 +20,10 @@
 //!   `tokenizer` and `mm` (the worker pools'), `scheduler` (the scheduler's
 //!   request ring);
 //! * `sglang:frontend_queue_full_total` (counter, `stage`): generations failed
-//!   as overloaded (503, or a 503 error item in a stream or batch) because a
+//!   as overloaded (503 by default; 429 for `mm` with `SGLANG_MM_QUEUE_FULL_SHED`) because a
 //!   stage queue was full: `tokenizer`, `mm` or `scheduler` (intake waits for
-//!   room instead);
+//!   room instead); and, as `mm_family`, those MM family admission turned
+//!   away above the MM queue's high-water mark (429, or a 429 error item);
 //! * `sglang:frontend_media_fetch_slot_wait_seconds` (histogram): how long a
 //!   media fetch waited for one of the process's fetch slots.
 //!
@@ -617,7 +618,8 @@ impl FrontendMetrics {
             )?,
             queue_full: CounterFamily::new(
                 "sglang:frontend_queue_full_total",
-                "Generations the frontend failed as overloaded because a stage queue was full.",
+                "Generations the frontend failed as overloaded because a stage queue was full \
+                 (stage mm_family: turned away above the MM queue's high-water mark).",
             ),
             fetch_slot_wait: HistogramFamily::new(
                 "sglang:frontend_media_fetch_slot_wait_seconds",
@@ -875,6 +877,14 @@ impl RequestMetrics {
             Some(ResponseItem::Error(Error::QueueFull(stage))) => {
                 self.terminal = true;
                 self.metrics.queue_full(*stage).inc(1);
+            }
+            Some(ResponseItem::Error(Error::MmOffloadFull)) => {
+                self.terminal = true;
+                self.metrics.queue_full(QueueStage::Mm).inc(1);
+            }
+            Some(ResponseItem::Error(Error::MmFamilyShed)) => {
+                self.terminal = true;
+                self.metrics.queue_full(QueueStage::MmFamily).inc(1);
             }
             Some(_) | None => self.terminal = true,
         }
@@ -1279,7 +1289,7 @@ mod tests {
     }
 
     fn stop() -> Option<FinishReason> {
-        Some(FinishReason::Known(FinishKind::Stop { matched: None }))
+        Some(FinishReason::Known(FinishKind::stop(None)))
     }
 
     /// A terminal chunk with the given extras metadata.
@@ -1543,6 +1553,8 @@ mod tests {
                 message: None,
                 status_code: None,
                 err_type: None,
+                error_frame: None,
+                extra: Default::default(),
             },
         ))));
         let mut aborted = metrics.start_request(&request(true, None), Instant::now());
@@ -1771,13 +1783,19 @@ mod tests {
                 ))
             })
         };
-        assert_eq!(refused(), [Some(0.0); 3]);
+        assert_eq!(refused(), [Some(0.0); 4]);
         let mut call = metrics.start_request(&request(false, None), Instant::now());
         call.observe(Some(&ResponseItem::Error(Error::Disconnected)));
-        assert_eq!(refused(), [Some(0.0); 3]);
+        assert_eq!(refused(), [Some(0.0); 4]);
         let mut call = metrics.start_request(&request(true, None), Instant::now());
         call.observe(Some(&ResponseItem::Error(Error::QueueFull(QueueStage::Mm))));
-        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0)]);
+        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0), Some(0.0)]);
+        let mut call = metrics.start_request(&request(true, None), Instant::now());
+        call.observe(Some(&ResponseItem::Error(Error::MmFamilyShed)));
+        assert_eq!(refused(), [Some(0.0), Some(1.0), Some(0.0), Some(1.0)]);
+        let mut call = metrics.start_request(&request(true, None), Instant::now());
+        call.observe(Some(&ResponseItem::Error(Error::MmOffloadFull)));
+        assert_eq!(refused(), [Some(0.0), Some(2.0), Some(0.0), Some(1.0)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

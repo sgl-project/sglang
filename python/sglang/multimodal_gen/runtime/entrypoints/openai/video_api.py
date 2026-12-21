@@ -25,6 +25,10 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     generate_request_id,
 )
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+    admit_media,
+    request_media_scope,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
@@ -61,12 +65,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.video_progress import (
     VIDEO_PROGRESS,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
+from sglang.multimodal_gen.runtime.observability.logging import log_generation_failure
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    init_logger,
-    log_generation_failure,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.observability.trace import extract_trace_headers
 
 logger = init_logger(__name__)
@@ -366,7 +368,9 @@ async def _dispatch_job_async(
     scheduler_batches: list[Req] | None = None,
     output_persistent: bool = True,
 ) -> None:
-    from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
+    from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+        async_scheduler_client,
+    )
 
     try:
         save_file_path_list, result = await process_generation_batch(
@@ -522,7 +526,8 @@ async def create_video(
             sampling_params_cls=sampling_params_cls,
         )
 
-    async with AsyncExitStack() as resources:
+    async with AsyncExitStack() as resources, AsyncExitStack() as admission:
+        admission.enter_context(request_media_scope(resources))
         uploads_dir = resources.enter_context(
             temp_dir_if_disabled(server_args.input_save_path)
         )
@@ -762,7 +767,11 @@ async def create_video(
                 req.prompt,
                 enabled=req.enhance_prompt,
                 task="video",
-                image_paths=[image_path] if image_path else None,
+                image_paths=(
+                    [admit_media(image_path)]
+                    if req.enhance_prompt and image_path
+                    else None
+                ),
             )
             sampling_params = _build_video_sampling_params(request_id, req)
 
