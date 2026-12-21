@@ -22,7 +22,8 @@ class VictimL3Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     lenders: int = 1
     wait_s: float = 1200.0
     # Ranks that split every lender's memory;
-    # 0 means tp * pp * attn_cp of one prefill worker.
+    # 0 means every rank of this server (dp * tp * pp),
+    # so servers that share lenders set it.
     sharers: int = 0
     # RDMA device of each local GPU, indexed by GPU id modulo the list;
     # empty spreads the lenders' devices over gpus_per_node GPUs.

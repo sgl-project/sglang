@@ -50,6 +50,7 @@ from sglang.srt.mem_cache.storage.victim_l3.registry import (
 )
 from sglang.srt.mem_cache.storage.victim_l3.store import VictimL3Storage
 from sglang.srt.mem_cache.storage.victim_l3.transport import VictimTransport
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.server_args import ServerArgs
 
 PAGE = 4  # tokens per page
@@ -211,10 +212,19 @@ class _HostPool:
         return idx, data
 
 
-def _make_backend(n_blocks=8, hybrid=True, expect_enabled=True, slot=0, **conf):
+def _make_backend(
+    n_blocks=8,
+    hybrid=True,
+    expect_enabled=True,
+    slot=0,
+    tp_size=1,
+    attn_cp_size=1,
+    **conf,
+):
     transport = LocalTransport()
     lender, lend = make_lender(n_blocks=n_blocks, transport=transport)
     section = {
+        "sharers": 1,
         "pd_devices": ["pd0"],
         "put_staging_mib": 1,
         "get_staging_mib": 1,
@@ -225,11 +235,11 @@ def _make_backend(n_blocks=8, hybrid=True, expect_enabled=True, slot=0, **conf):
     }
     cfg = HiCacheStorageConfig(
         tp_rank=0,
-        tp_size=1,
+        tp_size=tp_size,
         pp_rank=0,
         pp_size=1,
         attn_cp_rank=0,
-        attn_cp_size=1,
+        attn_cp_size=attn_cp_size,
         is_mla_model=False,
         enable_storage_metrics=False,
         is_page_first_layout=True,
@@ -449,6 +459,51 @@ class TestVictimL3Storage(unittest.TestCase):
             release_slot(registry=d, slot=0, ident="another-rank")
             with self.assertRaises(RuntimeError):
                 claim_slot(registry=d, sharers=1, ident="rank-c")
+
+    def test_unset_sharers_split_each_lender_among_the_server_ranks(self):
+        """With sharers unset, every rank of an 8-GPU server claims its own slot,
+        and the 8 slices cover each lender.
+        Under DP attention the storage config's tp_size is the attention TP size,
+        attention CP ranks are already counted in the TP size,
+        and each DP replica has its own TP ranks."""
+        n_blocks = 8
+        # (layout, server widths, the storage config's tp_size and attn_cp_size)
+        layouts = (
+            ("dp attention", {"tp_size": 8, "attn_dp_size": 8}, 1, 1),
+            ("attention cp", {"tp_size": 8, "attn_cp_size": 2}, 8, 2),
+            ("dp replicas", {"tp_size": 4, "dp_size": 2}, 4, 1),
+        )
+        for name, widths, cfg_tp, cfg_cp in layouts:
+            server = {
+                "dp_size": 1,
+                "attn_dp_size": 1,
+                "attn_cp_size": 1,
+                "pp_size": 1,
+                **widths,
+            }
+            with (
+                self.subTest(name),
+                tempfile.TemporaryDirectory() as d,
+                get_parallel().override(**server),
+            ):
+                ranks = [
+                    _make_backend(
+                        n_blocks=n_blocks,
+                        slot=None,
+                        tp_size=cfg_tp,
+                        attn_cp_size=cfg_cp,
+                        registry=d,
+                        sharers=0,
+                    )[0]
+                    for _ in range(8)
+                ]
+                self.assertEqual(sorted(b.slot for b in ranks), list(range(8)))
+                # Page alignment leaves less than a page of each slice unused.
+                self.assertGreater(
+                    sum(b.capacity for b in ranks), n_blocks * BLOCK_BYTES - 8 * 4096
+                )
+                for b in ranks:
+                    b.close()
 
     def test_an_exited_holder_slot_is_taken_over_once(self):
         """A killed server leaves its claims behind. On restart,

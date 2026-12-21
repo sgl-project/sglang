@@ -64,6 +64,7 @@ from sglang.srt.mem_cache.storage.victim_l3.transport import (
     MooncakeVictimTransport,
     VictimTransport,
 )
+from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,13 @@ def _parallel_copy(pairs, executor, nworkers: int, min_split: int = 8 << 20) -> 
             ctypes.memmove(d, s, k)
 
     list(executor.map(run, chunks))
+
+
+def _server_rank_count() -> int:
+    # The storage config's tp_size is the attention TP size under DP attention,
+    # so count from the server's widths; attention CP ranks are among the TP ranks.
+    parallel = get_parallel()
+    return parallel.dp_size * parallel.tp_size * parallel.pp_size
 
 
 def _alloc_staging(nbytes: int) -> torch.Tensor:
@@ -291,8 +299,8 @@ class VictimL3Storage(HiCacheStorage):
     def _connect(
         self, lenders: Optional[list[LenderInfo]], slot: Optional[int]
     ) -> None:
-        c, cfg = self.conf, self.cfg
-        sharers = c.sharers or cfg.tp_size * cfg.pp_size * max(1, cfg.attn_cp_size)
+        c = self.conf
+        sharers = c.sharers or _server_rank_count()
         if lenders is None:
             if not c.registry:
                 raise RuntimeError("victim_l3.registry is not set")

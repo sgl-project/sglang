@@ -51,7 +51,7 @@ All settings go in the `"victim_l3"` object of `--hicache-storage-backend-extra-
 | `registry` | `""` | directory shared by the lenders and the ranks |
 | `lenders` | `1` | lender files to wait for at startup |
 | `wait_s` | `1200` | how long to wait for them, in seconds |
-| `sharers` | `0` | ranks that split every lender; `0` means tp x pp x attn_cp of one server |
+| `sharers` | `0` | ranks that split every lender; `0` means every rank of one server, dp x tp x pp (attention DP and attention CP ranks are among the tp ranks); set it when several servers share the lenders |
 | `rank_devices` | `[]` | RDMA device for each local GPU (GPU id modulo the list); empty: the lender's devices spread over `gpus_per_node` GPUs |
 | `gpus_per_node` | `4` | GPUs per node, for the spread above |
 | `local_ip` | `""` | address this rank's transfer engine binds; empty: the route to the first lender |
