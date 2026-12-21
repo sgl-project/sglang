@@ -15,6 +15,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     is_symmetric_memory_enabled,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.utils.int_exact_mode import is_int_exact
 from sglang.srt.managers.req_types import TokenIdRows
 from sglang.srt.model_executor.runner_utils.pool import (
     borrow_graph_pool,
@@ -79,6 +80,16 @@ class LogprobResult:
             logits_output.next_token_token_ids_logprobs_idx = (
                 self.token_ids_logprobs_idx
             )
+
+
+def input_log_softmax(logits: torch.Tensor) -> torch.Tensor:
+    """Log-softmax of input-token logits; under quantization="int_exact" the sampler's exact
+    log-softmax, so a token's logprob is the same whether it was decoded or prefilled."""
+    if is_int_exact():
+        from sglang.kernels.ops.sampling.int_exact_sampling import int_exact_log_softmax
+
+        return int_exact_log_softmax(logits.float())
+    return torch.nn.functional.log_softmax(logits, dim=-1)
 
 
 def compute_row_log_normalizer(
@@ -593,6 +604,7 @@ class InputLogprobProcessor:
         self.enable_fast_input_logprobs = (
             envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.get()
             and not _deterministic_inference_enabled()
+            and not is_int_exact()
         )
 
     def forward(
@@ -944,9 +956,7 @@ class InputLogprobProcessor:
                     # keeping all three alive is a 3x peak, which OOMs when the
                     # single chunk covers a large batch.
                     chunk_log_normalizer = None
-                    chunk_logprobs = torch.nn.functional.log_softmax(
-                        chunk_logprobs, dim=-1
-                    )
+                    chunk_logprobs = input_log_softmax(chunk_logprobs)
 
                 # Get the logprob of top-k tokens
                 if logits_metadata.extend_return_top_logprob:
