@@ -56,6 +56,10 @@ class DFlashVerifyInput(SpecInput):
     # part of it this verify writes (`IterationIds.write_ids`).
     iteration_ids: Optional[IterationIds] = None
     iteration_cols: Optional[Cols] = None
+    # Only the stock worker can authorize a greedy verify graph for this round.
+    fold_greedy_accept: bool = False
+    # Set by the runner only after the selected graph actually ran.
+    replayed_greedy_accept: bool = False
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)
