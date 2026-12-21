@@ -360,10 +360,16 @@ class DataParallelController:
     def _dispatch_elastic_scale_request(self, obj: ScaleElasticEPReqInput) -> None:
         """Forward so retirees start draining, then stop routing new work to them."""
         self.send_control_message(obj)
-        if obj.new_ep_size < self._active_count_cache:
+        try:
+            new_dp_size = physical_ep_size_to_dp_size(
+                obj.new_ep_size, self.attn_replica_size
+            )
+        except ValueError:
+            return
+        if new_dp_size < self._active_count_cache:
             # Retirees are the contiguous tail of the active list.
             self._draining_slots = {
-                slot for slot in self._active_workers if slot >= obj.new_ep_size
+                slot for slot in self._active_workers if slot >= new_dp_size
             }
 
     def _dispatch_elastic_scale_update(self, msg: ElasticScaleUpdateReq) -> None:

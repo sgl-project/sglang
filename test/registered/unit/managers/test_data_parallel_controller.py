@@ -39,6 +39,7 @@ from sglang.srt.managers.data_parallel_controller import (
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
+    ScaleElasticEPReqInput,
     TokenizedGenerateReqInput,
     WorkerPortHandshake,
 )
@@ -77,7 +78,9 @@ def _load(**overrides) -> LoadSnapshot:
 
 
 def _make_controller(
-    num_dp_ranks: int, max_dp_size: int | None = None
+    num_dp_ranks: int,
+    max_dp_size: int | None = None,
+    attn_replica_size: int = 1,
 ) -> DataParallelController:
     """Bypass __init__; inject only the attrs dispatch methods read."""
     if max_dp_size is None:
@@ -86,6 +89,7 @@ def _make_controller(
     ctl.workers = [MagicMock(name=f"worker_{i}") for i in range(max_dp_size)]
     ctl.max_dp_size = max_dp_size
     ctl.launch_dp_size = num_dp_ranks
+    ctl.attn_replica_size = attn_replica_size
     ctl.dp_active = [True] * num_dp_ranks + [False] * (max_dp_size - num_dp_ranks)
     ctl.status = list(ctl.dp_active)
     ctl._active_workers = list(range(num_dp_ranks))
@@ -897,6 +901,38 @@ class TestDPAttentionAbortRoute(CustomTestCase):
 
                 self.assertEqual(first[1] + second[1], [gen, abort])
                 self.assertEqual((first[0] + second[0]).count(abort), 1)
+
+
+class TestElasticEPDrainingSlots(CustomTestCase):
+    def test_shrink_converts_physical_ep_size_to_dp_slot_count(self):
+        """With attn_replica_size > 1, new_ep_size is in physical ranks while
+        _active_workers and _draining_slots are indexed by DP slot."""
+        # 4 active DP slots with attn_replica_size=2 => physical EP=8.
+        ctl = _make_controller(num_dp_ranks=4, attn_replica_size=2)
+        ctl.send_control_message = MagicMock()
+
+        # Shrink physical EP 8 -> 4 (DP slots 4 -> 2): slots {2, 3} must drain.
+        ctl._dispatch_elastic_scale_request(ScaleElasticEPReqInput(new_ep_size=4))
+        self.assertEqual(ctl._draining_slots, {2, 3})
+        self.assertEqual(ctl._routable_workers(), [0, 1])
+
+        # Shrink physical EP 8 -> 2 (DP slots 4 -> 1): slots {1, 2, 3} must drain.
+        ctl._draining_slots = set()
+        ctl._dispatch_elastic_scale_request(ScaleElasticEPReqInput(new_ep_size=2))
+        self.assertEqual(ctl._draining_slots, {1, 2, 3})
+        self.assertEqual(ctl._routable_workers(), [0])
+
+    def test_shrink_with_replica_size_one_and_invalid_ep_size(self):
+        ctl = _make_controller(num_dp_ranks=4, attn_replica_size=1)
+        ctl.send_control_message = MagicMock()
+        ctl._dispatch_elastic_scale_request(ScaleElasticEPReqInput(new_ep_size=2))
+        self.assertEqual(ctl._draining_slots, {2, 3})
+
+        # Non-divisible physical EP size must not crash or drain arbitrary slots.
+        ctl2 = _make_controller(num_dp_ranks=4, attn_replica_size=2)
+        ctl2.send_control_message = MagicMock()
+        ctl2._dispatch_elastic_scale_request(ScaleElasticEPReqInput(new_ep_size=3))
+        self.assertEqual(ctl2._draining_slots, set())
 
 
 if __name__ == "__main__":
