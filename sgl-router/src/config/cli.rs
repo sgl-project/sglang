@@ -142,8 +142,8 @@ pub struct ServerArgs {
     #[arg(long)]
     pub strict_openai_lowering: bool,
 
-    /// Send the OpenAI requests the router lowers to a worker's gRPC Generate,
-    /// streamed, in place of its HTTP /generate. Every worker needs --grpc-port.
+    /// Send the OpenAI requests the router lowers to a worker's gRPC Generate
+    /// in place of its HTTP /generate. Every worker needs --grpc-port.
     #[arg(long)]
     pub lower_openai_over_grpc: bool,
 

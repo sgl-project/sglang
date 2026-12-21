@@ -922,31 +922,24 @@ async fn lowered_completion(
     (status, body, seen.last().await)
 }
 
-/// A gateway between the router and its engines speaks `Generate` and needs
-/// the first output frame, so a lowered request is streamed from the engine
-/// even for a client that asked for one JSON response.
+/// A lowered completion goes to the engine's `Generate` with the client's
+/// `stream`, and its reply is answered in OpenAI's shape.
 #[tokio::test]
-async fn a_lowered_completion_is_streamed_from_the_engine_for_a_buffered_client() {
+async fn a_lowered_completion_is_answered_over_grpc() {
     let request = json!({"model": MODEL, "prompt": "hi", "max_tokens": 4});
-    for (incremental, second) in [(false, "ok"), (true, "k")] {
-        let settings = OpenAiSettings {
-            incremental_streaming_output: incremental,
-            ..Default::default()
-        };
-        let frames = vec![frame("o", false), frame(second, true)];
 
-        let (status, body, sent) = lowered_completion(settings, frames, request.clone()).await;
+    let (status, body, sent) =
+        lowered_completion(Default::default(), vec![frame("ok", true)], request).await;
 
-        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-        let response: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(response["object"], "text_completion");
-        assert_eq!(response["choices"][0]["text"], "ok");
-        assert_eq!(response["choices"][0]["finish_reason"], "stop");
-        assert_eq!(sent.stream, Some(true));
-        // The router mints the engine's rid, as over HTTP.
-        let rid = sent.rid.unwrap().value.unwrap();
-        assert!(matches!(rid, string_or_list::Value::One(rid) if !rid.is_empty()));
-    }
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["object"], "text_completion");
+    assert_eq!(response["choices"][0]["text"], "ok");
+    assert_eq!(response["choices"][0]["finish_reason"], "stop");
+    assert_ne!(sent.stream, Some(true));
+    // The router mints the engine's rid, as over HTTP.
+    let rid = sent.rid.unwrap().value.unwrap();
+    assert!(matches!(rid, string_or_list::Value::One(rid) if !rid.is_empty()));
 }
 
 #[tokio::test]
@@ -967,11 +960,14 @@ async fn a_lowered_completion_stream_becomes_openai_chunks() {
 }
 
 #[tokio::test]
-async fn a_lowered_chat_is_streamed_from_the_engine() {
+async fn a_lowered_chat_is_answered_over_grpc() {
     let messages = json!([{"role": "user", "content": "hi"}]);
     for stream in [false, true] {
         let request = json!({"model": MODEL, "messages": messages, "stream": stream});
-        let frames = vec![frame("o", false), frame("ok", true)];
+        let mut frames = vec![frame("ok", true)];
+        if stream {
+            frames.insert(0, frame("o", false));
+        }
 
         let (status, body, sent) = lowered_completion(Default::default(), frames, request).await;
 
@@ -994,7 +990,7 @@ async fn a_lowered_chat_is_streamed_from_the_engine() {
                 .into()
         };
         assert_eq!(content, "ok");
-        assert_eq!(sent.stream, Some(true));
+        assert_eq!(sent.stream.unwrap_or(false), stream);
         // The router rendered the chat; the engine gets its token ids.
         assert!(sent.input_ids.is_some());
     }
@@ -1017,7 +1013,7 @@ async fn an_engine_rejection_of_a_lowered_completion_keeps_its_status() {
 }
 
 /// The typed request sent over gRPC is the body sent over HTTP, apart from
-/// what each call adds: the router's rid and the forced `stream`.
+/// the rid the router adds to each call.
 #[tokio::test]
 async fn a_lowered_request_is_the_same_over_grpc_and_http() {
     fn comparable(mut request: Value) -> Value {
@@ -1034,7 +1030,6 @@ async fn a_lowered_request_is_the_same_over_grpc_and_http() {
         drop_nulls(&mut request);
         let fields = request.as_object_mut().unwrap();
         fields.remove("rid");
-        fields.remove("stream");
         request
     }
     let tool =
@@ -1154,36 +1149,43 @@ async fn a_rejected_lowered_completion_is_retried_on_another_worker() {
     }
 }
 
-/// Each choice of a buffered request is joined from its own delta frames,
-/// however the choices interleave.
+/// The engine replies as each choice or prompt finishes; a buffered response
+/// lists them by index, as the engine's HTTP list does.
 #[tokio::test]
-async fn a_lowered_completion_joins_each_choices_deltas() {
-    let delta = |index, text: &str, finished| {
-        let mut item = frame(text, finished);
+async fn a_lowered_completion_orders_its_choices_by_index() {
+    let choice = |index, text: &str| {
+        let mut item = frame(text, true);
         let Some(generate_stream_item::Item::Frame(frame)) = &mut item.item else {
             unreachable!()
         };
         frame.index = Some(index);
         item
     };
-    let settings = OpenAiSettings {
-        incremental_streaming_output: true,
-        ..Default::default()
-    };
-    let frames = vec![
-        delta(1, "x", false),
-        delta(0, "o", false),
-        delta(0, "k", true),
-        delta(1, "y", true),
-    ];
-    let request = json!({"model": MODEL, "prompt": "hi", "n": 2});
+    for request in [
+        json!({"model": MODEL, "prompt": "hi", "n": 2}),
+        json!({"model": MODEL, "prompt": ["first", "second"]}),
+    ] {
+        let replies = vec![choice(1, "second"), choice(0, "first")];
 
-    let (status, body, _) = lowered_completion(settings, frames, request).await;
+        let (status, body, _) = lowered_completion(Default::default(), replies, request).await;
 
-    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["choices"][0]["text"], "first");
+        assert_eq!(response["choices"][1]["text"], "second");
+    }
+}
+
+/// An engine that answers a buffered request with nothing is a router error.
+#[tokio::test]
+async fn an_empty_reply_to_a_lowered_completion_is_an_upstream_error() {
+    let request = json!({"model": MODEL, "prompt": "hi"});
+
+    let (status, body, _) = lowered_completion(Default::default(), vec![], request).await;
+
+    assert_eq!(status, 502);
     let response: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(response["choices"][0]["text"], "ok");
-    assert_eq!(response["choices"][1]["text"], "xy");
+    assert_eq!(response["error"]["code"], "upstream_body_incomplete");
 }
 
 /// A client that leaves a lowered stream aborts the engine request, by the
@@ -1233,8 +1235,8 @@ async fn a_client_leaving_a_lowered_stream_aborts_the_engine_request() {
     assert_eq!(rid, string_or_list::Value::One(aborts.last().await.rid));
 }
 
-/// The legs of a prefill and decode pair get the same lowered request, both
-/// streamed, with the rendezvous the router adds to each call.
+/// The legs of a prefill and decode pair get the same lowered request, with
+/// the rendezvous the router adds to each call.
 #[tokio::test]
 async fn a_lowered_completion_reaches_both_pd_legs() {
     let (prefills, decodes) = (Seen::new(), Seen::new());
@@ -1259,7 +1261,7 @@ async fn a_lowered_completion_reaches_both_pd_legs() {
     let response: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(response["choices"][0]["text"], "ok");
     let (p, d) = (prefills.last().await, decodes.last().await);
-    assert_eq!((p.stream, d.stream), (Some(true), Some(true)));
+    assert_eq!(p.stream, d.stream);
     assert_eq!((&p.input_ids, &p.text), (&d.input_ids, &d.text));
     assert!(p.rid.is_some() && p.rid == d.rid);
     assert!(p.bootstrap_room.is_some() && p.bootstrap_room == d.bootstrap_room);

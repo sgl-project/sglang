@@ -49,18 +49,6 @@ impl Responder {
         }
     }
 
-    /// The buffered response of a request the engine answered as a stream.
-    pub fn unary_from_stream(
-        self,
-        frames: impl IntoIterator<Item = Result<GenerateResponse, GenerateStreamError>>,
-    ) -> Option<Reply> {
-        let incremental = match &self {
-            Self::Completion(responder) => responder.incremental(),
-            Self::Chat(responder) => responder.incremental(),
-        };
-        self.unary(wire::fold_stream(frames, incremental))
-    }
-
     /// One decoded `/generate` stream item. `Err` replaces the whole stream,
     /// before anything was sent.
     pub fn stream_data(

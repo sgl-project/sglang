@@ -92,8 +92,7 @@ pub(super) async fn respond(
     Response::from_parts(parts, Body::from_stream(events))
 }
 
-/// [`respond`] for an engine reached over gRPC `Generate`, which streams its
-/// reply whether or not the client asked for a stream.
+/// [`respond`] for an engine reached over gRPC `Generate`.
 pub(super) async fn respond_grpc(
     responder: &mut Option<Responder>,
     reply: GrpcResponse,
@@ -106,21 +105,26 @@ pub(super) async fn respond_grpc(
     if !streaming || status != StatusCode::OK {
         let mut output = Vec::new();
         while let Some(item) = outputs.next().await {
-            let Ok(item) = item else {
-                return empty_response(StatusCode::BAD_GATEWAY);
-            };
-            output.push(item);
+            match item {
+                Ok(item) => output.push(item),
+                Err(status) => return ApiError::UpstreamGrpc(status).into_response(),
+            }
         }
+        // The engine replies in completion order; the response lists choices by index.
+        output.sort_by_key(|item| match item {
+            Ok(frame) => frame.index,
+            Err(error) => error.index,
+        });
         // Keep the responder for a retry when the engine rejects this attempt.
         let reply = if status != StatusCode::OK {
             output.into_iter().find_map(Responder::rejection)
         } else {
             let responder = responder.take().expect("OpenAI responder");
-            responder.unary_from_stream(output)
+            responder.unary(output)
         };
         return match reply {
             Some(reply) => json_response(reply),
-            None if status == StatusCode::OK => empty_response(StatusCode::BAD_GATEWAY),
+            None if status == StatusCode::OK => ApiError::UpstreamStatus { status }.into_response(),
             None => empty_response(status),
         };
     }

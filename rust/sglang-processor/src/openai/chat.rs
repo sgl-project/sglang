@@ -1133,11 +1133,6 @@ pub struct ChatResponder {
 }
 
 impl ChatResponder {
-    /// Whether the engine streams deltas (`--incremental-streaming-output`).
-    pub(super) fn incremental(&self) -> bool {
-        self.settings.incremental_streaming_output
-    }
-
     pub fn use_kimi_messages_stream(&mut self) {
         self.kimi_messages_stream = true;
         self.continuous_usage_stats = false;

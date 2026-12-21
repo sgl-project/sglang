@@ -303,7 +303,8 @@ pub(super) struct PreparedRequest {
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
-    /// The typed request `responder` answers, as `body` carries it.
+    /// The typed request `responder` answers, as `body` carries it, under
+    /// `--lower-openai-over-grpc`.
     pub(super) lowered: Option<Arc<GenerateRequest>>,
     pub(super) prefill_metadata: PrefillMetadata,
 }
@@ -328,6 +329,7 @@ impl Preprocessor {
         mut body: Bytes,
         needs_request_tokens: bool,
         strict_lowering: bool,
+        over_grpc: bool,
     ) -> Result<PreparedRequest, ApiError> {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
@@ -369,14 +371,18 @@ impl Preprocessor {
                     .record_input_ids_forwarding(&model.0, InputIdsForwarding::Forwarded);
             }
             let prepared = self.generate_value(model, generate, None)?;
-            // The typed request takes the token ids the body got in place of its text.
-            let ids = prepared.parsed_body.as_ref().map(|body| &body["input_ids"]);
-            if let (Some(_), Some(ids)) = (&lowered.text, ids.and_then(typed_input_ids)) {
-                (lowered.text, lowered.input_ids) = (None, Some(ids));
-            }
+            // Kept only to be sent over gRPC, with the token ids the body got
+            // in place of its text.
+            let lowered = over_grpc.then(|| {
+                let ids = prepared.parsed_body.as_ref().map(|body| &body["input_ids"]);
+                if let (Some(_), Some(ids)) = (&lowered.text, ids.and_then(typed_input_ids)) {
+                    (lowered.text, lowered.input_ids) = (None, Some(ids));
+                }
+                Arc::new(lowered)
+            });
             return Ok(PreparedRequest {
                 responder: Some(responder),
-                lowered: Some(Arc::new(lowered)),
+                lowered,
                 media: fields.media,
                 ..prepared
             });

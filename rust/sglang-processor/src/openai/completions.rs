@@ -332,11 +332,6 @@ pub struct CompletionResponder {
 }
 
 impl CompletionResponder {
-    /// Whether the engine streams deltas (`--incremental-streaming-output`).
-    pub(super) fn incremental(&self) -> bool {
-        self.settings.incremental_streaming_output
-    }
-
     /// `_handle_non_streaming_request` over a `/generate` response.
     pub fn unary(self, ret: Vec<GenerateResponse>) -> Option<Reply> {
         let mut choices = Vec::with_capacity(ret.len());
