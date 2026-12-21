@@ -7,8 +7,10 @@ import torch
 from sglang.srt.hardware_backend.npu import disaggregation
 from sglang.srt.hardware_backend.npu.attention import dsa_index_k
 from sglang.srt.mem_cache import kv_cache_configurator
+from sglang.srt.model_executor import model_runner
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.pool_configurator_fixtures import make_model_runner
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -16,19 +18,24 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 class TestNpuDcpIndexK(unittest.TestCase):
     @patch.object(kv_cache_configurator, "_is_npu", True)
     def _pool(self, dcp_size, *, rank=0, is_draft=False):
-        hf_config = SimpleNamespace(
-            architectures=["KimiK31ForConditionalGeneration"], index_topk=2048
+        runner = make_model_runner(
+            self, num_layers=2, page_size=128, use_mla_backend=True
         )
-        kvc = object.__new__(kv_cache_configurator.KVCacheConfigurator)
-        kvc.model_config = SimpleNamespace(hf_config=hf_config)
-        kvc.use_mla_backend = True
-        kvc.is_draft_worker = is_draft
-        with get_parallel().override(
-            attn_dcp_size=dcp_size,
-            attn_dcp_rank=rank,
-            enable_dsa_cache_layer_split=False,
+        runner.pp_group.world_size = runner.pp_size
+        runner.is_draft_worker = is_draft
+        hf_config = runner.model_config.hf_config
+        hf_config.architectures = ["KimiK31ForConditionalGeneration"]
+        hf_config.index_topk = 2048
+        with (
+            get_parallel().override(
+                attn_dcp_size=dcp_size,
+                attn_dcp_rank=rank,
+                enable_dsa_cache_layer_split=False,
+            ),
+            patch.object(model_runner, "is_post_capture_kv_active", return_value=False),
         ):
-            pool_class = kvc._hybrid_full_attention_pool_class(
+            model_runner.ModelRunner.init_kv_cache_configurator(runner)
+            pool_class = runner.kv_cache_configurator._hybrid_full_attention_pool_class(
                 mha_pool_class=object, mla_pool_class=object, dsa_pool_class=object
             )
             return pool_class(

@@ -161,6 +161,7 @@ class TestNpuDcpPackedForward(CustomTestCase):
             layer_id=0,
             next_skip_topk=True,
             num_local_heads=1,
+            kv_lora_rank=2,
             v_head_dim=2,
             w_vc=torch.empty(1),
             o_proj=lambda x: (x, None),
