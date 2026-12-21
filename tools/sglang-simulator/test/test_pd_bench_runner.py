@@ -24,6 +24,7 @@ from sglang_simulator.simulation.sglang.kv_waves import (
     Wave,
     plan_kv_transfers,
     resolve_wave_options,
+    room_transfer_queue,
     schedule_transfers,
     waves_from_chunks,
 )
@@ -111,7 +112,7 @@ def test_pd_blocking_is_rejected_before_starting_instances(
     engine_factory = Mock(side_effect=AssertionError("engine must not start"))
     monkeypatch.setattr(pd_bench_runner, "PDRouter", router_factory)
     monkeypatch.setattr(pd_bench_runner, "SGLangBenchmarkRunner", engine_factory)
-    with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
+    with pytest.raises(ValueError, match="two-pass PD benchmark requires OFFLINE"):
         pd_bench_runner.PDDisaggBenchmarkRunner(object(), object())
     router_factory.assert_not_called()
     engine_factory.assert_not_called()
@@ -503,32 +504,6 @@ def module(monkeypatch, name, **attrs):
     result.__dict__.update(attrs)
     monkeypatch.setitem(sys.modules, name, result)
     return result
-
-
-@pytest.mark.parametrize("mode", ["OFFLINE", "BLOCKING"])
-@pytest.mark.parametrize("role", ["prefill", "decode", "null"])
-@pytest.mark.parametrize("as_dict", [False, True])
-def test_pd_clock_mode_is_checked_at_launch_and_in_workers(
-    monkeypatch, mode, role, as_dict
-):
-    from sglang_simulator.compat import (
-        SIMULATOR_SERVER_ARG_OVERRIDES,
-        apply_simulator_server_args,
-        validate_simulator_server_args,
-    )
-
-    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", mode)
-    values = {"disaggregation_mode": role, **SIMULATOR_SERVER_ARG_OVERRIDES}
-    target = dict(values) if as_dict else SimpleNamespace(**values)
-    if mode == "BLOCKING" and role in ("prefill", "decode"):
-        with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
-            apply_simulator_server_args(target)
-        assert (target if as_dict else vars(target)) == values
-        with pytest.raises(ValueError, match="PD simulation requires OFFLINE"):
-            validate_simulator_server_args(SimpleNamespace(**values))
-    else:
-        apply_simulator_server_args(target)
-        validate_simulator_server_args(SimpleNamespace(**target) if as_dict else target)
 
 
 def test_class_registration_defers_transport_until_runtime_start(monkeypatch):
@@ -1008,8 +983,8 @@ def test_disabled_chunking_degrades_to_one_wave():
 LAYOUT = {"page_size": 256, "bytes_per_token": 2.0, "chunked_prefill_size": 256}
 
 
-def _plan(decode=1, layouts=(LAYOUT,), **config):
-    routes = {f"r{index}": (0, index) for index in range(decode)}
+def _plan(rooms=(0,), decode=1, layouts=(LAYOUT,), **config):
+    routes = {f"r{index}": (0, index % decode) for index in range(len(rooms))}
     stats = {
         req_id: {
             "created_time": 0.0,
@@ -1024,6 +999,7 @@ def _plan(decode=1, layouts=(LAYOUT,), **config):
         {**routes, "unfinished": (0, 0)},
         list(layouts),
         {"bandwidth_gbps": 1e-6, **config},
+        rooms=dict(zip(routes, rooms)),
     )
 
 
@@ -1042,13 +1018,32 @@ def test_plan_without_a_kv_layout_is_an_error():
         _plan(transfer_queues=0)
 
 
+# With four queues, rooms 0 and 1 land on queues 3 and 1; rooms 1 and 3 share queue 1.
 @pytest.mark.parametrize(
-    ("transfer_queues", "waits"), [(4, [2.048, 2.048]), (1, [1.024, 2.048])]
+    ("rooms", "decode", "transfer_queues", "num_queues", "waits"),
+    [
+        ((0, 1), 1, 4, 2, [2.048, 2.048]),
+        ((0, 1), 1, 1, 1, [1.024, 2.048]),
+        ((1, 3), 2, 4, 1, [1.024, 2.048]),
+    ],
 )
-def test_decode_instances_share_the_prefill_node_or_its_queue(transfer_queues, waits):
-    plan = _plan(decode=2, max_inflight_waves=1, transfer_queues=transfer_queues)
-    assert plan.num_queues == min(transfer_queues, 2)
+def test_requests_share_the_prefill_node_or_their_room_queue(
+    rooms, decode, transfer_queues, num_queues, waits
+):
+    plan = _plan(rooms, decode, max_inflight_waves=1, transfer_queues=transfer_queues)
+    assert plan.num_queues == num_queues
     assert [plan.transfers[f"r{i}"].visible_s for i in range(2)] == pytest.approx(waits)
+
+
+def test_room_transfer_queue_matches_mooncake():
+    from sglang.srt.disaggregation.mooncake.conn import _mix_room_id
+
+    # Rooms of one DP shard share their low bits; 2**63 - 1 is the largest room.
+    rooms = [0, 1, 3, 2**63 - 1, *range(100, 228, 4)]
+    for queues in (1, 3, 4):
+        assert [room_transfer_queue(room, queues) for room in rooms] == [
+            _mix_room_id(room) % queues for room in rooms
+        ]
 
 
 def test_example_network_profiles_load_from_file(tmp_path):

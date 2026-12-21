@@ -58,7 +58,9 @@ class Pi05PipelineConfig(PipelineConfig):
     prompt_token_buckets: list[int] = field(default_factory=list)
     prefix_cuda_graph_max_entries: int = 1
     enable_action_cuda_graph: bool = True
-    action_cuda_graph_max_entries: int = 4
+    # One graph per exact prompt length, which the discretized robot state moves;
+    # 16 held every length seen in closed-loop tests (8-12), ~120 MiB each.
+    action_cuda_graph_max_entries: int = 16
     prefix_cache_max_entries: int = 1
     prefix_cache_layout_version: str = "pi05-prefix-v1"
     offload_prefix_image_encoder: bool = False
