@@ -25,12 +25,25 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
+class _StubDraftModel(Inkling2ForConditionalGenerationMTP):
+    """Minimal Inkling2ForConditionalGenerationMTP subclass for CPU unit tests."""
+
+    def __init__(self, hidden_size: int = 8):
+        torch.nn.Module.__init__(self)
+        self.config = SimpleNamespace(hidden_size=hidden_size)
+        self._f_rnn_buf = None
+
+
+class _StubInkling2MTPWorker(Inkling2MTPWorker):
+    def __init__(self, draft_model, *, is_pd_prefill: bool):
+        self.draft_model = draft_model
+        self._is_pd_prefill = is_pd_prefill
+
+
 def _make_stub_draft_model(hidden_size: int = 8, req_pool_size: int = 16):
     """Minimal Inkling2ForConditionalGenerationMTP with real _f_rnn_buf staging."""
-    model = object.__new__(Inkling2ForConditionalGenerationMTP)
-    model.config = SimpleNamespace(hidden_size=hidden_size)
+    model = _StubDraftModel(hidden_size=hidden_size)
     model.mask_embed = torch.zeros(1, hidden_size, dtype=torch.bfloat16)
-    model._f_rnn_buf = None
     model.ensure_propose_staging(req_pool_size)
     # Deterministic projection so tests check exact values without GPU kernels.
     model.compute_f_rnn = lambda rows: (rows * 2.0 + 0.5).to(torch.bfloat16)
@@ -38,10 +51,7 @@ def _make_stub_draft_model(hidden_size: int = 8, req_pool_size: int = 16):
 
 
 def _make_stub_worker(draft_model, *, is_pd_prefill: bool):
-    worker = object.__new__(Inkling2MTPWorker)
-    worker.draft_model = draft_model
-    worker._is_pd_prefill = is_pd_prefill
-    return worker
+    return _StubInkling2MTPWorker(draft_model, is_pd_prefill=is_pd_prefill)
 
 
 def _make_stub_req(
@@ -78,16 +88,16 @@ def _make_swa_pool(
     mapping: torch.Tensor,
     swa_uses_full_indices: bool = False,
 ):
-    pool = object.__new__(SWAKVPool)
+    pool = MagicMock(spec=SWAKVPool)
     pool.layer_num = full_layers + swa_layers
     pool.full_layer_nums = full_layers
     pool.swa_layer_nums = swa_layers
     pool.full_to_swa_index_mapping = mapping
     pool.swa_uses_full_indices = swa_uses_full_indices
-    pool.swa_kv_pool = object.__new__(MHATokenToKVPool)
+    pool.swa_kv_pool = MagicMock(spec=MHATokenToKVPool)
     pool.swa_kv_pool.kv_cache_layout = "nhd"
     pool.swa_kv_pool.layer_num = swa_layers
-    pool.full_kv_pool = object.__new__(MHATokenToKVPool)
+    pool.full_kv_pool = MagicMock(spec=MHATokenToKVPool)
     pool.full_kv_pool.layer_num = full_layers
     pool.full_kv_pool.kv_cache_layout = "nhd"
     pool.layer_router = SimpleNamespace(
@@ -368,9 +378,7 @@ def test_prune_to_ctx_kv_injection_preserves_compute_f_rnn():
         weight=torch.ones(hidden_size, dtype=torch.bfloat16),
         variance_epsilon=1e-6,
     )
-    model = object.__new__(Inkling2ForConditionalGenerationMTP)
-    torch.nn.Module.__init__(model)
-    model.config = SimpleNamespace(hidden_size=hidden_size)
+    model = _StubDraftModel(hidden_size=hidden_size)
     model.num_context_features = 2
     model.markov_head = SimpleNamespace(dflare_norm=dflare_norm)
     model.confidence_head = object()
@@ -402,6 +410,7 @@ def test_prune_to_ctx_kv_injection_preserves_compute_f_rnn():
 def test_retraction_needs_rebootstrap_for_unbacked_inkling2_draft_state():
     from sglang.srt.mem_cache.common import (
         backup_kv_cache,
+        decode_retraction_strategy,
         retraction_needs_rebootstrap,
     )
 
@@ -412,6 +421,13 @@ def test_retraction_needs_rebootstrap_for_unbacked_inkling2_draft_state():
     )
     assert not retraction_needs_rebootstrap(allocator)
     assert retraction_needs_rebootstrap(allocator, has_unbacked_draft_state=True)
+    assert decode_retraction_strategy(allocator, "cpu_tensor") == "snapshot"
+    assert (
+        decode_retraction_strategy(
+            allocator, "cpu_tensor", has_unbacked_draft_state=True
+        )
+        == "rebootstrap"
+    )
 
     # Without rebootstrap support, backup_kv_cache returns False (clean abort)
     # instead of offloading target-only KV and crashing on resume without f_rnn.
@@ -451,17 +467,18 @@ def test_retraction_needs_rebootstrap_for_unbacked_inkling2_draft_state():
     # request_retirer.has_unbacked_draft_state is True instead of queueing into retracted_queue.
     from sglang.srt.disaggregation.decode import DecodePreallocQueue
 
-    queue = object.__new__(DecodePreallocQueue)
-    queue.token_to_kv_pool_allocator = allocator
-    queue.request_retirer = SimpleNamespace(has_unbacked_draft_state=True)
-    queue._check_if_req_exceed_kv_capacity = lambda req: False
     enqueued = []
     fake_decode_req = SimpleNamespace(kv_receiver=SimpleNamespace(init=MagicMock()))
-    queue._create_receiver_and_enqueue = lambda req, is_rebootstrap=False: (
-        enqueued.append((req, is_rebootstrap)) or fake_decode_req
+    queue = SimpleNamespace(
+        token_to_kv_pool_allocator=allocator,
+        request_retirer=SimpleNamespace(has_unbacked_draft_state=True),
+        _check_if_req_exceed_kv_capacity=lambda req: False,
+        _create_receiver_and_enqueue=lambda req, is_rebootstrap=False: (
+            enqueued.append((req, is_rebootstrap)) or fake_decode_req
+        ),
+        _resolve_prefill_dp_rank=lambda req: None,
+        _start_prefill_dp_rank_query=MagicMock(),
     )
-    queue._resolve_prefill_dp_rank = lambda req: None
-    queue._start_prefill_dp_rank_query = MagicMock()
     retracted_req = SimpleNamespace(
         rid="req-retract",
         bootstrap_host="127.0.0.1",
@@ -469,6 +486,76 @@ def test_retraction_needs_rebootstrap_for_unbacked_inkling2_draft_state():
         bootstrap_room=42,
         time_stats=SimpleNamespace(set_retract_time=MagicMock()),
     )
-    queue.add(retracted_req, is_retracted=True)
+    DecodePreallocQueue.add(queue, retracted_req, is_retracted=True)
     retracted_req.time_stats.set_retract_time.assert_called_once()
     assert enqueued == [(retracted_req, True)]
+
+
+def test_process_batch_result_disagg_prefill_dspark_on_device_and_host():
+    from sglang.srt.disaggregation import prefill as pf
+    from sglang.srt.managers.utils import GenerationBatchResult
+    from sglang.srt.runtime_context import get_context
+
+    def _run(on_device: bool, hidden_states: torch.Tensor):
+        req = MagicMock(
+            discard_output_reason=None,
+            finished_reason=None,
+            return_sampling_mask=False,
+            return_logprob=False,
+            grammar=None,
+            output_ids=[],
+            pending_bootstrap=True,
+            output_topk_p=None,
+            output_topk_index=None,
+        )
+        sched = pf.SchedulerDisaggregationPrefillMixin()
+        sched.spec_algorithm = SpeculativeAlgorithm.DSPARK
+        sched.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["Inkling2ForConditionalGeneration"]
+            )
+        )
+        sched.chunked_req = None
+        sched.disagg_prefill_transfer_queue = MagicMock()
+        sched.batch_result_processor = MagicMock()
+        sched.batch_result_processor.snapshot_auxiliary_output_starts.return_value = []
+        sched.checkpoint_disagg_prefill = MagicMock()
+        sched.metrics_reporter = MagicMock()
+        sched.maybe_send_health_check_signal = MagicMock()
+        sched.disagg_metadata_buffers = MagicMock(
+            spec=MetadataBuffers, on_device=on_device
+        )
+        draft = make_next_draft_input(
+            bonus_tokens=torch.tensor([11], dtype=torch.int64),
+            new_seq_lens=torch.tensor([4], dtype=torch.int64),
+            hidden_states=hidden_states,
+        )
+        batch = SimpleNamespace(
+            reqs=[req],
+            chunked_req=None,
+            spec_info=draft,
+            prefill_stats=None,
+            dp_cooperation_info=None,
+            is_prefill_only=False,
+        )
+        res = GenerationBatchResult(
+            next_token_ids=torch.tensor([11]),
+            next_draft_input=draft,
+        )
+        with get_context().override_server_args(), patch(f"{pf.__name__}.move"):
+            sched.process_batch_result_disagg_prefill(batch, res)
+        return req
+
+    dev = "cuda" if torch.cuda.is_available() else "meta"
+    req_dev = _run(True, torch.empty((1, 8), dtype=torch.bfloat16, device=dev))
+    assert req_dev.hidden_states_tensor.device.type == dev
+    assert req_dev.output_topk_p is None
+    assert req_dev.output_topk_index is None
+
+    host_hs = torch.ones((1, 8), dtype=torch.bfloat16)
+    req_host = _run(False, host_hs)
+    assert req_host.hidden_states_tensor.device.type == "cpu"
+    assert torch.equal(req_host.hidden_states_tensor, host_hs[0])
+
+    req_empty = _run(False, None)
+    assert req_empty.hidden_states_tensor is None

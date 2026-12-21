@@ -12,7 +12,7 @@ from sglang.multimodal_gen.configs.sample.wan import Wan2_2_TI2V_5B_SamplingPara
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
-from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 
 
 def _ti2v_server_args():
@@ -90,7 +90,7 @@ def test_text_only_warmup_resolution_aligns_to_the_patch_grid():
     # requested resolution reaches the DiT as is
     server_args.enable_breakable_cuda_graph = True
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=Wan2_2_TI2V_5B_SamplingParam(),
     ):
         reqs = build_warmup_reqs(
