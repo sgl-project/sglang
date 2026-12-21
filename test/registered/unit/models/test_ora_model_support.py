@@ -24,14 +24,13 @@ T, Z = torch.tensor, torch.zeros
 
 
 def _fp4_cfg(exclude, hf_cfg=None, algo="NVFP4_AWQ"):
-    cfg = ModelOptFp4Config.from_config(
-        {
-            "quant_algo": algo,
-            "group_size": 16,
-            "exclude_modules": exclude,
-            "hf_config": hf_cfg or NS(),
-        }
+    d = dict(
+        quant_algo=algo,
+        group_size=16,
+        exclude_modules=exclude,
+        hf_config=hf_cfg or NS(),
     )
+    cfg = ModelOptFp4Config.from_config(d)
     cfg.packed_modules_mapping = {}
     return cfg
 
@@ -53,13 +52,8 @@ def test_row_fp8_expansion_parity_and_w8a8_corrections():
     assert torch.equal(patched, (p2.float() * s[:, None].float()).to(torch.bfloat16))
 
     bf16 = torch.ones(4, dtype=torch.bfloat16)
-    items = [
-        ("norm.weight", bf16),
-        ("proj.row_scale", s),
-        ("proj.weight", p),
-        ("proj.w8a8_indices", idx),
-        ("proj.w8a8_values", val),
-    ]
+    items = [("norm.weight", bf16), ("proj.row_scale", s), ("proj.weight", p)]
+    items += [("proj.w8a8_indices", idx), ("proj.w8a8_values", val)]
     out = list(rfp8.expand_row_scale_weights(items, apply_w8a8_corrections=True))
     assert out[0] == ("norm.weight", bf16) and out[1][0] == "proj.weight"
     assert torch.equal(out[1][1], patched)
@@ -100,13 +94,18 @@ def test_model_config_auto_detects_ora_precision():
         ("bf16", "modelopt_fp4", False, None),
         ("nvfp4", "modelopt_fp4", False, None),
         ("fp8", "modelopt_fp4", False, "fp8"),
-        ("fp8", None, True, None),  # explicit draft unquant opt-out
+        ("fp8", None, True, None),
         ("bf16", "fp8", True, "fp8"),
     ]:
-        got = rfp8.resolve_row_fp8_quantization(
-            _cfg(prec), base_q, is_draft_model=True, is_draft_quantization_explicit=expl
+        assert (
+            rfp8.resolve_row_fp8_quantization(
+                _cfg(prec),
+                base_q,
+                is_draft_model=True,
+                is_draft_quantization_explicit=expl,
+            )
+            == exp
         )
-        assert got == exp
 
 
 def test_modelopt_fp4_mixed_row_fp8_dispatch():
@@ -257,28 +256,30 @@ def test_dflash2_selector_quant_and_mask_embedding_and_skip_hook():
     # Remaining-token check short-circuits BEFORE reading sampling_info or thresholds.
     with patch(spec_p, side_effect=AssertionError("must not read spec")):
         assert skip(w, NS(reqs=[r2], sampling_info=None)) is False
-    # Sampled selector without target-only verify rejects BEFORE iterating reqs.
-    w_no = NS(**vars(w))
-    w_no._target_only_sampling_verify_available, w_no._needs_sampled_proposal_rows = (
-        False,
-        True,
+    w_no = NS(
+        **{
+            **vars(w),
+            "_target_only_sampling_verify_available": False,
+            "_needs_sampled_proposal_rows": True,
+        }
     )
     assert skip(w_no, NS(reqs=[NS()], sampling_info=s)) is False
     # Greedy-only backend keeps 1-token skip without reading sampling_info or thresholds.
-    w_pl = NS(**vars(w))
-    w_pl.selector, w_pl._target_only_sampling_verify_available = None, False
+    w_pl = NS(
+        **{**vars(w), "selector": None, "_target_only_sampling_verify_available": False}
+    )
     with patch(spec_p, side_effect=AssertionError("must not read spec")):
         assert skip(w_pl, NS(reqs=[r1], sampling_info=None)) is True
 
 
 def _make_dflash2_cfg(**extra):
-    dc = dict(
-        block_size=4,
-        mask_token_id=60,
-        selector_rank=8,
-        selector_top_k=4,
-        target_layer_ids=[0, 1],
-    )
+    dc = {
+        "block_size": 4,
+        "mask_token_id": 60,
+        "selector_rank": 8,
+        "selector_top_k": 4,
+        "target_layer_ids": [0, 1],
+    }
     dc.update(extra.pop("dflash_config", {}))
     base = dict(
         hidden_size=32,
@@ -407,18 +408,14 @@ def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
     assert pt[0][0] == "plain.weight" and pt[0][1] is p
 
     tcfg = NS(
-        **dict(
-            model_type="qwen3_5_text",
-            hidden_size=16,
-            vocab_size=32,
-            num_hidden_layers=0,
-        ),
-        **dict(
-            layers_block_type=[],
-            rms_norm_eps=1e-6,
-            tie_word_embeddings=True,
-            num_experts=0,
-        ),
+        model_type="qwen3_5_text",
+        hidden_size=16,
+        vocab_size=32,
+        num_hidden_layers=0,
+        layers_block_type=[],
+        rms_norm_eps=1e-6,
+        tie_word_embeddings=True,
+        num_experts=0,
     )
     pp = NS(is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1)
     mp = patch(

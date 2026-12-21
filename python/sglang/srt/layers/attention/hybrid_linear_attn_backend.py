@@ -1771,8 +1771,8 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_layers = full_attn_layers
         self.full_attn_backend = full_attn_backend
         self.linear_attn_backend = linear_attn_backend
-        self.supports_retained_recurrent_state = (
-            linear_attn_backend.supports_retained_recurrent_state
+        self.supports_retained_recurrent_state = getattr(
+            linear_attn_backend, "supports_retained_recurrent_state", False
         )
         # uncast conv-window scatter indices are verified on ROCm only
         self.conv_scatter_raw_indices = (
