@@ -66,12 +66,17 @@ fn renders_single_and_multi_image_chats_with_control_segments() {
         .count();
     assert_eq!(control_slots, 3);
 
-    // Consecutive text parts ("Compare " + "these: ") are merged into one
-    // ordinary text segment so BPE matches HF `encoding_k3.py`.
+    // Consecutive text parts ("Compare " and "these: ") stay separate segments
+    // so BPE tokenization matches HF `encoding_k3.py` per-segment encoding.
     assert!(
         segments
             .iter()
-            .any(|seg| !seg.allow_special && seg.text == "Compare these: ")
+            .any(|seg| !seg.allow_special && seg.text == "Compare ")
+    );
+    assert!(
+        segments
+            .iter()
+            .any(|seg| !seg.allow_special && seg.text == "these: ")
     );
 }
 
@@ -219,7 +224,7 @@ fn maps_minimal_reasoning_effort_and_declines_ambiguous_medium_for_media() {
 }
 
 #[test]
-fn neutralizes_each_text_part_before_merging_consecutive_parts() {
+fn preserves_split_text_parts_without_merging_into_placeholder() {
     let formatter = ChatFormatter::KimiK3;
     let split_placeholder = json!({
         "model": "moonshotai/Kimi-K3.1-Pro",
@@ -238,6 +243,11 @@ fn neutralizes_each_text_part_before_merging_consecutive_parts() {
     assert!(
         segments
             .iter()
-            .any(|seg| !seg.allow_special && seg.text == "<|kimi_image_placeholder|>")
+            .any(|seg| !seg.allow_special && seg.text == "<|kimi_image_")
+    );
+    assert!(
+        segments
+            .iter()
+            .any(|seg| !seg.allow_special && seg.text == "placeholder|>")
     );
 }
