@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.auto_kv_sizing import (
     record_auto_kv_sizing,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -369,22 +370,28 @@ def handle_mem_fraction_static(server_args: Any):
             mem_fraction_static=mem_fraction_static,
         )
 
-    # aiter with a long context keeps attention workspace outside the static pool.
+    # TLX inherits AITER's long-context attention workspace reservation.
     model_config = model_config_of(server_args)
-    if (
-        resolved_view(server_args).attention_backend == "aiter"
-        and model_config.context_len > 8192
-    ):
+    view = resolved_view(server_args)
+    if "tlx" in attention_backends_of(view):
+        attention_backend = "tlx"
+    elif view.attention_backend == "aiter":
+        attention_backend = "aiter"
+    else:
+        return
+
+    if model_config.context_len > 8192:
         if (
             caller_supplied(server_args, "mem_fraction_static")
             and envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.get()
         ):
             logger.warning(
-                "attention_backend=aiter with context_len=%d (>8192) normally "
+                "attention_backend=%s with context_len=%d (>8192) normally "
                 "scales mem_fraction_static by 0.85 to reserve non-static "
                 "workspace, but SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION is set, "
                 "so mem_fraction_static=%.3f is used as-is. Ensure enough memory "
                 "is left for attention workspace and CUDA graphs.",
+                attention_backend,
                 model_config.context_len,
                 cfg.mem_fraction_static,
             )

@@ -30,6 +30,7 @@ from sglang.srt.arg_groups.overrides import (
     _intel_xpu_page_constraint,
     _mla_backend_page_constraints,
     _mla_kv_cache_dtype_checks,
+    _tlx_page_constraint,
     declare_resolution,
     max_speculative_num_draft_tokens,
     run_post_process_pass,
@@ -248,6 +249,7 @@ def handle_attention_backend_compatibility(server_args: Any):
 
     run_post_process_pass(server_args, _fa4_page_constraint)
 
+    run_post_process_pass(server_args, _tlx_page_constraint)
     # Other platforms backends
     run_post_process_pass(server_args, _attention_backend_platform_fallbacks)
 

@@ -73,6 +73,21 @@ for _mod, _fn in _TRITON_KERNELS:
     register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+# Keep the optional uTLX plugin behind lazy registration; the entry points
+# additionally enforce gfx1250 and their shape/dtype contracts.
+for _op, _module, _function in (
+    ("tlx_paged_attention", "paged", "unified_attention"),
+    ("tlx_gfx1250_paged_prefill", "gfx1250_prefill", "paged_prefill"),
+    ("tlx_gfx1250_paged_decode", "gfx1250_decode", "paged_decode"),
+):
+    register_op(
+        f"attention.{_op}",
+        KernelBackend.TLX,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.attention.tlx.{_module}:{_function}",
+    )
+del _op, _module, _function
+
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
 
