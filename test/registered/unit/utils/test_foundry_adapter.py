@@ -505,6 +505,62 @@ class TestFoundryAdapter(CustomTestCase):
                 else:
                     workspace.assert_not_called()
 
+    def test_muse_spark_fused_gather_norm_quant_is_prebuilt_where_used(self):
+        """A layer whose gathered pre-expert projection takes FlashInfer's fused
+        gather + norm + NVFP4 quant builds that op (collective, compiled) before
+        capture; layers that keep the plain gather, or no gather, build nothing."""
+        from sglang.srt.models import muse_spark
+
+        def moe(fused=True, tp_size=8, proj=True):
+            return SimpleNamespace(
+                tp_size=tp_size,
+                pre_expert_proj=(
+                    SimpleNamespace(
+                        weight=torch.empty(4096, 8, dtype=torch.bfloat16, device="meta")
+                    )
+                    if proj
+                    else None
+                ),
+                pre_expert_norm=SimpleNamespace(eps=1e-5),
+                _fuse_ag_norm_quant=lambda hidden_states: fused,
+            )
+
+        comm = SimpleNamespace(has_multicast=True, world_size=8)
+        for layer, multicast, expected in (
+            (moe(), True, True),
+            (moe(fused=False), True, False),
+            (moe(tp_size=2), True, False),
+            (moe(proj=False), True, False),
+            (moe(), False, False),
+        ):
+            with self.subTest(expected=expected, multicast=multicast):
+                comm.has_multicast = multicast
+                with (
+                    mock.patch.object(muse_spark, "muse_workspace", return_value=comm),
+                    mock.patch.object(
+                        torch.cuda, "get_device_capability", return_value=(10, 0)
+                    ),
+                    mock.patch.object(
+                        muse_spark.glue, "sliced_projection_gpu", return_value=False
+                    ),
+                    mock.patch.object(
+                        muse_spark,
+                        "gemm_ag_supported",
+                        side_effect=lambda comm, x, weight, pooler: comm.has_multicast,
+                    ) as supported,
+                    mock.patch.object(
+                        muse_spark, "prebuild_gemm_ag_norm_fp4_quant"
+                    ) as build,
+                ):
+                    self.assertEqual(muse_spark.prebuild_ag_norm_quant(layer), expected)
+                if expected:
+                    build.assert_called_once_with(comm, n=4096, eps=1e-5)
+                    # The forward's own rule, asked for one row.
+                    self.assertEqual(supported.call_args.args[1].shape, (1, 8))
+                    self.assertTrue(supported.call_args.kwargs["pooler"])
+                else:
+                    build.assert_not_called()
+
     def test_muse_spark_verify_attention_is_prebuilt_only_for_dflash(self):
         """The fused verify attention builds its module and per-theta frequency rows
         (a device-to-host read) before capture, for DFlash only; afterwards the

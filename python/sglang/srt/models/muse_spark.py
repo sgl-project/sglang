@@ -62,6 +62,7 @@ from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag_norm_fp4_quant_supported,
     gemm_local,
     muse_workspace,
+    prebuild_gemm_ag_norm_fp4_quant,
     reserve_projection_workspace,
 )
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -965,7 +966,12 @@ class MuseSpark1xMoE(nn.Module):
     def prebuild_capture_state(self) -> dict[str, int]:
         """Under CUDA graph persistence, before the first capture of a save or load
         start: what this layer's first forward otherwise builds inside a captured graph."""
-        return {"weight caches": int(self.prebuild_split_router())}
+        return {
+            "weight caches": int(self.prebuild_split_router()),
+            "fused gather + norm + quant projections": int(
+                prebuild_ag_norm_quant(self)
+            ),
+        }
 
     def _side_stream(self) -> torch.cuda.Stream:
         if self.side_stream is None:
@@ -2506,6 +2512,30 @@ def prebuild_sp_workspace(
         module for module in layers.modules() if hasattr(module, "_sp_fused_min_tokens")
     ]
     return layernorm_sp.prebuild_torch_symm_mem_workspace(linears, max_tokens)
+
+
+def prebuild_ag_norm_quant(moe: MuseSpark1xMoE) -> bool:
+    """Under CUDA graph persistence, before capture: FlashInfer's gather + norm + NVFP4
+    quant op of the gathered pre-expert projection, which its first call builds
+    collectively and compiles; SAVE would build it inside a capture, LOAD never.
+    Returns whether this layer takes that path."""
+    if _is_cpu or moe.pre_expert_proj is None:
+        return False
+    weight = moe.pre_expert_proj.weight
+    comm = muse_workspace()
+    # One row, the smallest batch: the forward's own rule decides.
+    row = weight.new_empty((1, weight.shape[1]))
+    if not (
+        _gathers_expert_projection(
+            comm, row, weight, tp_size=moe.tp_size, sp_active=False
+        )
+        and moe._fuse_ag_norm_quant(row)
+    ):
+        return False
+    prebuild_gemm_ag_norm_fp4_quant(
+        comm, n=weight.shape[0], eps=moe.pre_expert_norm.eps
+    )
+    return True
 
 
 def prebuild_verify_attention(layers) -> int:
