@@ -521,10 +521,19 @@ def compute_spec_logprobs(
         # Every row asks for the same k: one [bs * width, k] pair, so the
         # result is copied to the host and converted to lists once per step
         # instead of once per row.
+        select_topk = torch.topk
+        if (
+            gathered_logprobs.device.type == "npu"
+            and batch.sampling_info.facts.all_greedy
+            and top_k == 5
+        ):
+            from sglang.kernels.ops.sampling.topk import radix_topk
+
+            select_topk = radix_topk
         (
             logits_output.next_token_top_logprobs_val,
             logits_output.next_token_top_logprobs_idx,
-        ) = gathered_logprobs.topk(top_k, dim=-1)
+        ) = select_topk(gathered_logprobs, top_k)
     elif batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums):
         top_logprobs_nums_expanded = [
             num for num in batch.top_logprobs_nums for _ in range(width)
