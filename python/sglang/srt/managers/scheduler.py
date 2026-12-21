@@ -4341,9 +4341,8 @@ class Scheduler(
                 vars(self.model_config.hf_text_config).get("max_position_embeddings", 0)
                 or self.model_config.context_len
             )
-            spec_draft_tokens = get_spec().speculative_num_draft_tokens or 0
             spec_margin = (
-                max(0, int(spec_draft_tokens) - 1)
+                max(0, int(get_spec().speculative_num_draft_tokens or 0) - 1)
                 if self.spec_algorithm.is_dflash()
                 else 0
             )

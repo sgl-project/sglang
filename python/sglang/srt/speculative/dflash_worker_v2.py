@@ -3023,8 +3023,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             or not batch.reqs
         ):
             return False
-        is_sampled = not batch.sampling_info.facts.all_greedy
-        if is_sampled and self._needs_sampled_proposal_rows:
+        if (
+            self._needs_sampled_proposal_rows
+            and not batch.sampling_info.facts.all_greedy
+        ):
             return False
         if not all(
             req.sampling_params.max_new_tokens is not None
@@ -3032,7 +3034,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             for req in batch.reqs
         ):
             return False
-        if is_sampled and self._target_only_sampling_verify_available:
+        if (
+            self._target_only_sampling_verify_available
+            and not batch.sampling_info.facts.all_greedy
+        ):
             spec = get_spec()
             if (
                 float(spec.speculative_accept_threshold_single) < 1.0

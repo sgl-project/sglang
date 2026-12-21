@@ -247,46 +247,40 @@ def test_dflash2_selector_quant_and_mask_embedding_and_skip_hook():
     assert skip(w, NS(reqs=[r1, r2], sampling_info=g)) is False
     assert skip(w, NS(reqs=[], sampling_info=g)) is False
     spec_p = "sglang.srt.speculative.dflash_worker_v2.get_spec"
-    d_sp = NS(
-        speculative_accept_threshold_single=1.0, speculative_accept_threshold_acc=1.0
+    _sp = lambda x: NS(
+        speculative_accept_threshold_single=x, speculative_accept_threshold_acc=1.0
     )
-    r_sp = NS(
-        speculative_accept_threshold_single=0.1, speculative_accept_threshold_acc=1.0
-    )
-    with patch(spec_p, return_value=d_sp):
+    with patch(spec_p, return_value=_sp(1.0)):
         assert skip(w, NS(reqs=[r1], sampling_info=s)) is True
-    with patch(spec_p, return_value=r_sp):
+    with patch(spec_p, return_value=_sp(0.1)):
         assert skip(w, NS(reqs=[r1], sampling_info=s)) is False
-    # Remaining-token check short-circuits before reading speculative thresholds.
+    # Remaining-token check short-circuits BEFORE reading sampling_info or thresholds.
     with patch(spec_p, side_effect=AssertionError("must not read spec")):
-        assert skip(w, NS(reqs=[r2], sampling_info=s)) is False
-    # Sampled selector without target-only sampling verify rejects BEFORE iterating reqs.
-    w_no = NS(
-        **{
-            **vars(w),
-            "_target_only_sampling_verify_available": False,
-            "_needs_sampled_proposal_rows": True,
-        }
+        assert skip(w, NS(reqs=[r2], sampling_info=None)) is False
+    # Sampled selector without target-only verify rejects BEFORE iterating reqs.
+    w_no = NS(**vars(w))
+    w_no._target_only_sampling_verify_available, w_no._needs_sampled_proposal_rows = (
+        False,
+        True,
     )
     assert skip(w_no, NS(reqs=[NS()], sampling_info=s)) is False
-    # Greedy-only backend (plain DFlash, no selector) keeps 1-token skip under relaxed thresholds.
-    w_pl = NS(
-        **{**vars(w), "selector": None, "_target_only_sampling_verify_available": False}
-    )
+    # Greedy-only backend keeps 1-token skip without reading sampling_info or thresholds.
+    w_pl = NS(**vars(w))
+    w_pl.selector, w_pl._target_only_sampling_verify_available = None, False
     with patch(spec_p, side_effect=AssertionError("must not read spec")):
-        assert skip(w_pl, NS(reqs=[r1], sampling_info=s)) is True
+        assert skip(w_pl, NS(reqs=[r1], sampling_info=None)) is True
 
 
 def _make_dflash2_cfg(**extra):
-    dc = {
-        "block_size": 4,
-        "mask_token_id": 60,
-        "selector_rank": 8,
-        "selector_top_k": 4,
-        "target_layer_ids": [0, 1],
-    }
+    dc = dict(
+        block_size=4,
+        mask_token_id=60,
+        selector_rank=8,
+        selector_top_k=4,
+        target_layer_ids=[0, 1],
+    )
     dc.update(extra.pop("dflash_config", {}))
-    cfg = NS(
+    base = dict(
         hidden_size=32,
         intermediate_size=64,
         num_hidden_layers=1,
@@ -300,8 +294,8 @@ def _make_dflash2_cfg(**extra):
         rope_theta=10000.0,
         layer_types=["full_attention"],
         dflash_config=dc,
-        **extra,
     )
+    cfg = NS(**{**base, **extra})
     cfg.get_text_config = lambda: cfg
     return cfg
 
@@ -370,16 +364,14 @@ def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
     save_file(d0, s0)
     save_file(d1, s1)
     assert rfp8.read_safetensors_tensor_names([s0, s1]) == set(d0) | set(d1)
-    stopped, _it = [], rfp8.row_fp8_safetensors_weights_iterator
+    stopped, _ex = [], rfp8.expand_row_scale_weights
     pf = NS(stop=lambda: stopped.append(True))
-    out = dict(
-        _it(
-            [s0, s1],
-            apply_w8a8_corrections=True,
-            disable_mmap=True,
-            prefetch_fn=lambda: pf,
+    _load = lambda c, **kw: dict(
+        rfp8.row_fp8_safetensors_weights_iterator(
+            [s0, s1], apply_w8a8_corrections=c, disable_mmap=True, **kw
         )
     )
+    out = _load(True, prefetch_fn=lambda: pf)
     assert stopped == [True] and set(out) == {"p0.weight", "p1.weight"}
     exp0 = rfp8.expand_row_scale_weight(
         p, s, w8a8_indices=ci, w8a8_values=cv, apply_w8a8_corrections=True
@@ -388,29 +380,13 @@ def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
     assert not torch.equal(exp0, exp1)
     assert torch.equal(out["p0.weight"], exp0) and torch.equal(out["p1.weight"], exp1)
     w8 = rfp8.should_apply_row_fp8_w8a8_corrections("fp8", "w8a8_fp8")
-    assert torch.equal(
-        dict(_it([s0, s1], apply_w8a8_corrections=w8, disable_mmap=True))["p0.weight"],
-        exp0,
-    )
-    assert torch.equal(
-        dict(_it([s0, s1], apply_w8a8_corrections=False, disable_mmap=True))[
-            "p0.weight"
-        ],
-        exp1,
-    )
+    assert torch.equal(_load(w8)["p0.weight"], exp0)
+    assert torch.equal(_load(False)["p0.weight"], exp1)
 
-    st = [
-        ("p0.row_scale", s),
-        ("p0.weight", p),
-        ("p1.row_scale", s),
-        ("p1.weight", p),
-        ("p0.w8a8_indices", ci),
-        ("p0.w8a8_values", cv),
-    ]
+    st = [("p0.row_scale", s), ("p0.weight", p), ("p1.row_scale", s), ("p1.weight", p)]
+    st += [("p0.w8a8_indices", ci), ("p0.w8a8_values", cv)]
     exp = dict(
-        rfp8.expand_row_scale_weights(
-            st, apply_w8a8_corrections=True, known_tensor_names=[n for n, _ in st]
-        )
+        _ex(st, apply_w8a8_corrections=True, known_tensor_names=[n for n, _ in st])
     )
     assert torch.equal(exp["p0.weight"], exp0) and torch.equal(exp["p1.weight"], exp1)
     sp = [
@@ -419,35 +395,30 @@ def test_row_fp8_streaming_releases_each_projection_before_next_shard(tmp_path):
         ("p0.row_scale", s),
         ("p0.w8a8_values", cv),
     ]
-    assert torch.equal(
-        dict(rfp8.expand_row_scale_weights(sp, apply_w8a8_corrections=False))[
-            "p0.weight"
-        ],
-        exp1,
-    )
+    assert torch.equal(dict(_ex(sp, apply_w8a8_corrections=False))["p0.weight"], exp1)
     with pytest.raises(ValueError, match="without .row_scale"):
         list(
-            rfp8.expand_row_scale_weights(
+            _ex(
                 [("p0.w8a8_indices", ci), ("p0.weight", p)],
                 apply_w8a8_corrections=False,
             )
         )
-    pt = list(
-        rfp8.expand_row_scale_weights(
-            [("plain.weight", p)], apply_w8a8_corrections=False
-        )
-    )
+    pt = list(_ex([("plain.weight", p)], apply_w8a8_corrections=False))
     assert pt[0][0] == "plain.weight" and pt[0][1] is p
 
     tcfg = NS(
-        model_type="qwen3_5_text",
-        hidden_size=16,
-        vocab_size=32,
-        num_hidden_layers=0,
-        layers_block_type=[],
-        rms_norm_eps=1e-6,
-        tie_word_embeddings=True,
-        num_experts=0,
+        **dict(
+            model_type="qwen3_5_text",
+            hidden_size=16,
+            vocab_size=32,
+            num_hidden_layers=0,
+        ),
+        **dict(
+            layers_block_type=[],
+            rms_norm_eps=1e-6,
+            tie_word_embeddings=True,
+            num_experts=0,
+        ),
     )
     pp = NS(is_first_rank=True, is_last_rank=True, rank_in_group=0, world_size=1)
     mp = patch(
