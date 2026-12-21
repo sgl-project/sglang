@@ -403,6 +403,13 @@ class TestPPUShellScripts(unittest.TestCase):
             self.assertRegex(pin, pattern)
         self.assertNotRegex("sgl-eval==0.1.2", pattern)
 
+    def test_warmup_initializes_sglang_before_flashinfer(self):
+        script = Path(__file__).with_name("build_and_test.sh").read_text()
+        init = script.index("from sglang.srt.platforms import current_platform")
+        self.assertLess(init, script.index("import flashinfer."))
+        self.assertIn("sampling.get_sampling_module()", script)
+        self.assertIn("topk.get_topk_module()", script)
+
     def test_offline_wheel_and_proxy_isolation(self):
         build_script = Path(__file__).with_name("build_and_test.sh").read_text()
         for snippet in (
