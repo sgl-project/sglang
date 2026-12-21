@@ -14,6 +14,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
@@ -732,6 +733,63 @@ class TestShardConfig(unittest.TestCase):
             with open(os.path.join(tmp, PreshardedModelLoader.CHECKSUM_FILENAME)) as f:
                 plan = json.load(f)
             self.assertEqual(plan["shard_config"]["tp"], 8)
+
+
+class TestLoadFromPresharded(unittest.TestCase):
+    """A cache hit restores weights without load_weights or post_load_weights, so
+    it must tell the model the initial load is done; models that check the
+    initial load (Qwen3-VL family) would otherwise treat the first partial
+    update (e.g. update_weights_from_tensor) as the initial load."""
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+            self.initial_load_marks = 0
+
+        def mark_initial_weights_loaded(self):
+            self.initial_load_marks += 1
+
+    def _dump_and_load(self, model, state_dict):
+        extra = {"hash_num_threads": 1, "verify_on_load": True}
+        loader = PreshardedModelLoader(LoadConfig(model_loader_extra_config=extra))
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                PreshardedModelLoader, "_world_rank_and_size", return_value=(0, 1)
+            ),
+            mock.patch.object(
+                PreshardedModelLoader, "_world_barrier", return_value=None
+            ),
+            mock.patch.object(
+                PreshardedModelLoader, "model_quant_config", return_value=None
+            ),
+            mock.patch(
+                "sglang.srt.model_loader.loader._initialize_model", return_value=model
+            ),
+        ):
+            loader._dump_state_to_disk(
+                state_dict=state_dict, extras={}, presharded_dir=tmp, shard_config={}
+            )
+            loaded = loader._load_from_presharded(
+                SimpleNamespace(dtype=torch.float32),
+                SimpleNamespace(device="cpu"),
+                tmp,
+            )
+        self.assertIs(loaded, model)
+        return model
+
+    def test_cache_hit_marks_initial_load(self):
+        weight = torch.arange(4, dtype=torch.float32)
+        model = self._dump_and_load(self._Model(), {"weight": weight})
+        torch.testing.assert_close(model.weight, weight)
+        self.assertEqual(model.initial_load_marks, 1)
+
+    def test_incomplete_cache_raises_before_marking(self):
+        model = self._Model()
+        with self.assertRaisesRegex(ValueError, "Missing keys"):
+            self._dump_and_load(model, {})
+        self.assertEqual(model.initial_load_marks, 0)
 
 
 if __name__ == "__main__":

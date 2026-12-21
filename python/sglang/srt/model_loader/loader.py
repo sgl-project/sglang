@@ -2923,6 +2923,11 @@ class PreshardedModelLoader(DefaultModelLoader):
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
 
+        # A cache hit restores weights without load_weights or post_load_weights
+        # (the dump is already post-processed); the missing-key check above covers
+        # this load, so later load_weights calls are partial updates.
+        if hasattr(model, "mark_initial_weights_loaded"):
+            model.mark_initial_weights_loaded()
         return model.eval()
 
 
