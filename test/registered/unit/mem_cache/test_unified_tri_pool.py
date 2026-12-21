@@ -799,6 +799,7 @@ class TestTriFactorySizing(_PoolTestCase):
                     kw = self._factory_kwargs(
                         enable_mamba_extra_buffer=True,
                         enable_mamba_extra_buffer_lazy=True,
+                        disable_overlap_schedule=False,
                         lazy_compaction=True,
                     )
                     with get_parallel().override(attn_dcp_size=1):
