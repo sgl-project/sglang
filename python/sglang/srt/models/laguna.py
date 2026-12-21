@@ -41,7 +41,10 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
-from sglang.srt.layers.moe.utils import adds_replicated_output_to_partial
+from sglang.srt.layers.moe.utils import (
+    adds_replicated_output_to_partial,
+    post_experts_output_is_complete,
+)
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -182,7 +185,10 @@ class LagunaMoE(nn.Module):
         # TP-sharding it, for checkpoints whose shared-expert quant scales are
         # not divisible by the global TP size (e.g. block-FP8 [128,128] with
         # shared_expert_intermediate_size=512 at TP=8 → 64-per-rank shards).
-        self._shared_expert_tp1 = envs.SGLANG_SHARED_EXPERT_TP1.get()
+        self._shared_expert_tp1 = (
+            envs.SGLANG_SHARED_EXPERT_TP1.get()
+            or post_experts_output_is_complete(is_tp_path=True)
+        )
         self.shared_expert = LagunaMLP(
             hidden_size=config.hidden_size,
             intermediate_size=config.shared_expert_intermediate_size,

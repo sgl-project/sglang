@@ -506,6 +506,11 @@ def validate_symm_ep(server_args: Any) -> None:
             "single-batch overlap (--enable-two-batch-overlap / "
             "--enable-single-batch-overlap)."
         )
+    if getattr(view, "enable_fused_moe_sum_all_reduce", False):
+        raise ValueError(
+            "SymmEP (--moe-a2a-backend symm_ep) is incompatible with "
+            "--enable-fused-moe-sum-all-reduce."
+        )
     runner_backend = getattr(view, "moe_runner_backend", None)
     if runner_backend is not None and runner_backend not in (
         "auto",

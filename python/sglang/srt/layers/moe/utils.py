@@ -108,7 +108,7 @@ class MoeA2ABackend(Enum):
     def runs_persistent_kernel(self) -> bool:
         # The MoE kernel keeps its whole grid resident and syncs across ranks in
         # kernel, so it must not overlap a collective issued on another stream.
-        return self.is_megamoe() or self.is_flashinfer_megamoe()
+        return self.is_megamoe() or self.is_flashinfer_megamoe() or self.is_symm_ep()
 
     def is_customized(self):
         return self == MoeA2ABackend.CUSTOMIZED

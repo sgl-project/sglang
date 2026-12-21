@@ -152,7 +152,14 @@ class SymmEPDispatcher(BaseDispatcher):
             return True, None
         if backend.is_deep_gemm():
             from sglang.srt.layers import deep_gemm_wrapper
+            from sglang.srt.layers.moe.moe_runner import deep_gemm_sm120
 
+            if deep_gemm_sm120._is_sm120:
+                return (
+                    False,
+                    "DeepGEMM on SM120 requires standard BF16 activations for "
+                    "contiguous pre-permute",
+                )
             if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0:
                 return (
                     False,
@@ -207,9 +214,14 @@ class SymmEPDispatcher(BaseDispatcher):
         m = hidden_states.shape[0]
         cap = self.max_tokens_per_rank
         if m <= cap:
-            return self.communicator.dispatch_fp8_b128(
-                hidden_states, orig_topk_ids, orig_topk_weights
-            )
+            try:
+                return self.communicator.dispatch_fp8_b128(
+                    hidden_states, orig_topk_ids, orig_topk_weights
+                )
+            except Exception:
+                if m > 0:
+                    self._collective_poisoned = True
+                raise
 
         ep = self.communicator.world_size
         hidden_size = hidden_states.shape[1]
@@ -225,7 +237,6 @@ class SymmEPDispatcher(BaseDispatcher):
         recv_w = torch.empty((ep, m, top_k), dtype=torch.float32, device=device)
         recv_mask = torch.empty((ep, m), dtype=torch.uint8, device=device)
 
-        chunks_launched = 0
         try:
             for start in range(0, m, cap):
                 end = min(start + cap, m)
@@ -235,15 +246,13 @@ class SymmEPDispatcher(BaseDispatcher):
                     orig_topk_ids[start:end],
                     orig_topk_weights[start:end],
                 )
-                chunks_launched += 1
                 recv_q[:, start:end, :] = cq.view(ep, chunk_m, hidden_size)
                 recv_s[:, start:end, :] = cs.view(ep, chunk_m, num_groups)
                 recv_ids[:, start:end, :] = cids.view(ep, chunk_m, top_k)
                 recv_w[:, start:end, :] = cw.view(ep, chunk_m, top_k)
                 recv_mask[:, start:end] = cmask.view(ep, chunk_m)
         except Exception:
-            if chunks_launched > 0:
-                self._collective_poisoned = True
+            self._collective_poisoned = True
             raise
 
         return (
@@ -263,9 +272,14 @@ class SymmEPDispatcher(BaseDispatcher):
         m = hidden_states.shape[0]
         cap = self.max_tokens_per_rank
         if m <= cap:
-            return self.communicator.dispatch_bf16(
-                hidden_states, orig_topk_ids, orig_topk_weights
-            )
+            try:
+                return self.communicator.dispatch_bf16(
+                    hidden_states, orig_topk_ids, orig_topk_weights
+                )
+            except Exception:
+                if m > 0:
+                    self._collective_poisoned = True
+                raise
 
         ep = self.communicator.world_size
         hidden_size = hidden_states.shape[1]
@@ -277,7 +291,6 @@ class SymmEPDispatcher(BaseDispatcher):
         recv_w = torch.empty((ep, m, top_k), dtype=torch.float32, device=device)
         recv_mask = torch.empty((ep, m), dtype=torch.uint8, device=device)
 
-        chunks_launched = 0
         try:
             for start in range(0, m, cap):
                 end = min(start + cap, m)
@@ -287,14 +300,12 @@ class SymmEPDispatcher(BaseDispatcher):
                     orig_topk_ids[start:end],
                     orig_topk_weights[start:end],
                 )
-                chunks_launched += 1
                 recv_x[:, start:end, :] = cx.view(ep, chunk_m, hidden_size)
                 recv_ids[:, start:end, :] = cids.view(ep, chunk_m, top_k)
                 recv_w[:, start:end, :] = cw.view(ep, chunk_m, top_k)
                 recv_mask[:, start:end] = cmask.view(ep, chunk_m)
         except Exception:
-            if chunks_launched > 0:
-                self._collective_poisoned = True
+            self._collective_poisoned = True
             raise
 
         return (
@@ -417,7 +428,7 @@ class SymmEPDispatcher(BaseDispatcher):
         m = state.orig_topk_ids.shape[0]
         cap = self.max_tokens_per_rank
         ep = self.communicator.world_size
-        chunks_launched = 0
+        collective_entered = False
         try:
             hidden_states = combine_input.hidden_states
             if hidden_states.dtype != torch.bfloat16:
@@ -432,6 +443,7 @@ class SymmEPDispatcher(BaseDispatcher):
                         f"{expected_2d}, got {tuple(hidden_states.shape)}."
                     )
                 if m <= cap:
+                    collective_entered = m > 0
                     return self.communicator.combine_bf16(
                         hidden_states,
                         state.orig_topk_ids,
@@ -446,6 +458,7 @@ class SymmEPDispatcher(BaseDispatcher):
                 )
                 local_view = hidden_states.reshape(ep, m, hidden_size)
                 mask_view = state.recv_active_mask.view(ep, m)
+                collective_entered = True
                 for start in range(0, m, cap):
                     end = min(start + cap, m)
                     chunk_m = end - start
@@ -457,7 +470,6 @@ class SymmEPDispatcher(BaseDispatcher):
                         mask_view[:, start:end].contiguous().view(ep * chunk_m),
                         routed_scaling_factor=routed_scaling_factor,
                     )
-                    chunks_launched += 1
                 return out
             if hidden_states.ndim == 3:
                 expected_3d = (ep * m, self.top_k, self.hidden_size)
@@ -466,7 +478,15 @@ class SymmEPDispatcher(BaseDispatcher):
                         "SymmEPDispatcher.combine() expected 3D shape "
                         f"{expected_3d}, got {tuple(hidden_states.shape)}."
                     )
+                comm_cfg = getattr(self.communicator, "config", None)
+                if comm_cfg is not None and not getattr(
+                    comm_cfg, "allow_routes_combine", True
+                ):
+                    raise RuntimeError(
+                        "SymmEPCommunicator was configured with allow_routes_combine=False."
+                    )
                 if m <= cap:
+                    collective_entered = m > 0
                     return self.communicator.combine_routes_bf16(
                         hidden_states,
                         state.orig_topk_ids,
@@ -483,6 +503,7 @@ class SymmEPDispatcher(BaseDispatcher):
                 )
                 local_view = hidden_states.reshape(ep, m, top_k, hidden_size)
                 recv_ids_view = state.recv_topk_ids.view(ep, m, top_k)
+                collective_entered = True
                 for start in range(0, m, cap):
                     end = min(start + cap, m)
                     chunk_m = end - start
@@ -497,14 +518,13 @@ class SymmEPDispatcher(BaseDispatcher):
                         .view(ep * chunk_m, top_k),
                         routed_scaling_factor=routed_scaling_factor,
                     )
-                    chunks_launched += 1
                 return out
             raise ValueError(
                 "SymmEPDispatcher.combine() expects 2D [EP*M, H] or 3D [EP*M, K, H] "
                 f"hidden_states, got shape {tuple(hidden_states.shape)}."
             )
         except Exception:
-            if chunks_launched > 0:
+            if collective_entered:
                 self._collective_poisoned = True
             raise
         finally:

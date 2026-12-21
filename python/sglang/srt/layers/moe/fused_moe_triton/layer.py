@@ -346,6 +346,22 @@ def create_moe_dispatcher(
                 f"ep_size ({ep_group.world_size}) != "
                 f"num_experts ({moe_runner_config.num_experts})."
             )
+        if (
+            quant_method is not None
+            or moe_runner_config.runner_backend is not None
+        ) and (
+            moe_runner_config.runner_backend is None
+            or not (
+                moe_runner_config.runner_backend.is_triton()
+                or moe_runner_config.runner_backend.is_deep_gemm()
+            )
+        ):
+            raise ValueError(
+                "SymmEP (--moe-a2a-backend symm_ep) requires the 'triton' or "
+                "'deep_gemm' MoE runner, got "
+                f"{moe_runner_config.runner_backend!r} "
+                f"(quant_method={type(quant_method).__name__})."
+            )
         return SymmEPDispatcher(
             group=ep_group.cpu_group,
             device=ep_group.device,

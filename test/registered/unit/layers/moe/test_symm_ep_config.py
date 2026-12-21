@@ -1099,6 +1099,232 @@ class TestSymmEPConfig(CustomTestCase):
                                     f"rank {rank} got {out[0,0].item()} != {expected}",
                                 )
 
+    def test_single_chunk_and_chunk0_collective_failure_poisons_dispatcher(self):
+        """Mid-collective failure on single-chunk (m<=cap) or chunk 0 must poison
+        the dispatcher so skewed peer epochs can never cause silent deadlock,
+        whereas pre-collective validation (allow_routes_combine=False) must NOT."""
+
+        def _build(
+            *,
+            max_tokens_per_rank: int = 16,
+            hidden_size: int = 128,
+            top_k: int = 2,
+            allow_routes_combine: bool = False,
+            runner_backend=None,
+        ):
+            cfg = _make_runner_config(hidden_size=hidden_size, top_k=top_k)
+            if runner_backend is not None:
+                cfg.runner_backend = runner_backend
+            with (
+                patch.object(
+                    symm_ep_dispatcher, "SymmEPCommunicator", _StubCommunicator
+                ),
+                patch.object(
+                    symm_ep_dispatcher,
+                    "uses_speculative_a2a_workspace",
+                    return_value=False,
+                ),
+            ):
+                return SymmEPDispatcher(
+                    group=object(),
+                    device=torch.device("cpu"),
+                    moe_runner_config=cfg,
+                    max_tokens_per_rank=max_tokens_per_rank,
+                    allow_routes_combine=allow_routes_combine,
+                )
+
+        # Case 1: Single-chunk dispatch failure (m <= cap) poisons dispatcher.
+        d_single = _build(max_tokens_per_rank=16, hidden_size=128, top_k=2)
+        d_single.communicator.dispatch_bf16 = lambda *a, **kw: (_ for _ in ()).throw(
+            RuntimeError("simulated single-chunk CUDA failure")
+        )
+        x = torch.randn((4, 128), dtype=torch.bfloat16)
+        topk_out = StandardTopKOutput(
+            topk_weights=torch.ones((4, 2), dtype=torch.float32),
+            topk_ids=torch.zeros((4, 2), dtype=torch.int32),
+            router_logits=torch.zeros((4, 8), dtype=torch.float32),
+        )
+        with self.assertRaisesRegex(RuntimeError, "simulated single-chunk"):
+            d_single.dispatch(x, topk_out)
+        self.assertTrue(d_single._collective_poisoned)
+        with self.assertRaisesRegex(RuntimeError, "cannot be reused"):
+            d_single.dispatch(x, topk_out)
+
+        # Case 2: Chunk-0 multi-chunk dispatch failure (m > cap) poisons dispatcher.
+        d_chunk0 = _build(max_tokens_per_rank=4, hidden_size=128, top_k=2)
+        d_chunk0.communicator.dispatch_bf16 = lambda *a, **kw: (_ for _ in ()).throw(
+            RuntimeError("simulated chunk-0 failure")
+        )
+        x_big = torch.randn((8, 128), dtype=torch.bfloat16)
+        topk_big = StandardTopKOutput(
+            topk_weights=torch.ones((8, 2), dtype=torch.float32),
+            topk_ids=torch.zeros((8, 2), dtype=torch.int32),
+            router_logits=torch.zeros((8, 8), dtype=torch.float32),
+        )
+        with self.assertRaisesRegex(RuntimeError, "simulated chunk-0"):
+            d_chunk0.dispatch(x_big, topk_big)
+        self.assertTrue(d_chunk0._collective_poisoned)
+
+        # Case 3: Deterministic allow_routes_combine=False validation in combine()
+        # clears _active_state WITHOUT poisoning the dispatcher.
+        d_routes = _build(
+            max_tokens_per_rank=16,
+            hidden_size=128,
+            top_k=2,
+            allow_routes_combine=False,
+        )
+        d_routes.communicator.config = SimpleNamespace(
+            max_tokens_per_rank=16, allow_routes_combine=False
+        )
+        d_routes.dispatch(x, topk_out)
+        with self.assertRaisesRegex(RuntimeError, "allow_routes_combine=False"):
+            d_routes.combine(
+                StandardCombineInput(
+                    hidden_states=torch.zeros((16, 2, 128), dtype=torch.bfloat16)
+                )
+            )
+        self.assertIsNone(d_routes._active_state)
+        self.assertFalse(d_routes._collective_poisoned)
+
+        # Case 4: create_moe_dispatcher rejects quant methods without triton/deep_gemm runner.
+        ep_group = SimpleNamespace(
+            cpu_group=object(), device=torch.device("cpu"), world_size=4
+        )
+        fake_parallel = SimpleNamespace(
+            tp_group=ep_group,
+            moe_ep_group=ep_group,
+            tp_size=4,
+            moe_ep_size=4,
+            moe_tp_size=1,
+        )
+        cfg_none_runner = _make_runner_config(num_experts=64, num_local_experts=16)
+        cfg_none_runner.runner_backend = None
+        with (
+            patch.object(
+                moe_layer, "get_moe_a2a_backend", return_value=MoeA2ABackend.SYMM_EP
+            ),
+            patch.object(moe_layer, "get_parallel", return_value=fake_parallel),
+            self.assertRaisesRegex(ValueError, "requires the 'triton' or 'deep_gemm'"),
+        ):
+            moe_layer.create_moe_dispatcher(
+                moe_runner_config=cfg_none_runner,
+                quant_method=object(),
+            )
+
+    def test_sm120_deep_gemm_falls_back_to_bf16_and_rejects_pre_quant_fallthrough(self):
+        """SM120 DeepGEMM must fall back to BF16 dispatch (never feed pre_quant
+        into the corrupted masked/swizzled layout)."""
+        from sglang.srt.layers.moe.moe_runner import deep_gemm, deep_gemm_sm120
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+
+        cfg = _make_runner_config(hidden_size=128, top_k=2)
+        cfg.runner_backend = MoeRunnerBackend.DEEP_GEMM
+        with (
+            patch.object(
+                symm_ep_dispatcher, "SymmEPCommunicator", _StubCommunicator
+            ),
+            patch.object(
+                symm_ep_dispatcher,
+                "uses_speculative_a2a_workspace",
+                return_value=False,
+            ),
+        ):
+            d = SymmEPDispatcher(
+                group=object(),
+                device=torch.device("cpu"),
+                moe_runner_config=cfg,
+                max_tokens_per_rank=16,
+            )
+        d.set_quant_config(
+            {
+                "weight_dtype": torch.float8_e4m3fn,
+                "use_mxfp8": False,
+                "weight_block_size": [128, 128],
+                "scale_fmt": None,
+            }
+        )
+        with patch.object(deep_gemm_sm120, "_is_sm120", True):
+            self.assertFalse(d._should_use_fp8_dispatch())
+
+        # Direct call to pre_permute_standard_to_deep_gemm with pre_quant when
+        # SM120 contiguous path is eligible must raise ValueError instead of
+        # silently falling through to the wrong layout.
+        hidden = torch.empty((1024, 128), dtype=torch.bfloat16)
+        topk_out = StandardTopKOutput(
+            topk_weights=torch.ones((1024, 2), dtype=torch.float32),
+            topk_ids=torch.zeros((1024, 2), dtype=torch.int32),
+            router_logits=torch.zeros((1024, 8), dtype=torch.float32),
+        )
+        pre_q = (
+            torch.zeros((1024, 128), dtype=torch.float8_e4m3fn),
+            torch.ones((1024, 1), dtype=torch.float32),
+        )
+        dispatch_out = StandardDispatchOutput(
+            hidden_states=hidden,
+            hidden_states_scale=pre_q[1],
+            topk_output=topk_out,
+            hidden_states_pre_quant=pre_q,
+        )
+        fake_qinfo = SimpleNamespace(
+            w13_weight=torch.empty((8, 256, 128), dtype=torch.float8_e4m3fn),
+            block_shape=[128, 128],
+            use_mxfp8=False,
+        )
+        fake_rcfg = SimpleNamespace(
+            num_experts=8,
+            num_local_experts=8,
+            top_k=2,
+            no_combine=False,
+        )
+        with (
+            patch.object(deep_gemm_sm120, "_is_sm120", True),
+            self.assertRaisesRegex(ValueError, "SM120"),
+        ):
+            deep_gemm.pre_permute_standard_to_deep_gemm(
+                dispatch_out, fake_qinfo, fake_rcfg, {}
+            )
+
+    def test_persistent_kernel_fused_sum_ar_rejection_and_extra_shared_expert_models(
+        self,
+    ):
+        """Verify runs_persistent_kernel(), --enable-fused-moe-sum-all-reduce
+        rejection, and shared-expert replication across additional MoE models."""
+        from sglang.srt.arg_groups import moe_hook
+
+        self.assertTrue(MoeA2ABackend.SYMM_EP.runs_persistent_kernel())
+
+        with (
+            patch.object(
+                moe_hook, "get_platform", return_value=SimpleNamespace(is_cuda=True)
+            ),
+            self.assertRaisesRegex(ValueError, "enable-fused-moe-sum-all-reduce"),
+        ):
+            validate_symm_ep(
+                _make_server_args(enable_fused_moe_sum_all_reduce=True)
+            )
+
+        import pathlib
+
+        models_root = (
+            pathlib.Path(__file__).resolve().parents[5]
+            / "python"
+            / "sglang"
+            / "srt"
+            / "models"
+        )
+        for model_file, marker in [
+            ("laguna.py", "post_experts_output_is_complete"),
+            ("hunyuan_v3.py", "post_experts_output_is_complete"),
+            ("kimi_linear.py", "post_experts_output_is_complete"),
+            ("exaone_moe.py", "is_symm_ep()"),
+            ("llada2.py", "is_symm_ep()"),
+        ]:
+            src = (models_root / model_file).read_text()
+            self.assertIn(marker, src, f"{model_file} missing {marker}")
+
 
 if __name__ == "__main__":
     unittest.main()

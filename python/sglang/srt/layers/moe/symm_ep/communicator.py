@@ -78,9 +78,13 @@ class SymmEPCommunicator:
                 f"SymmEP requires num_experts ({config.num_experts}) to be divisible "
                 f"by EP world_size ({self.world_size})."
             )
-        if config.hidden_size % 128 != 0:
+        if config.hidden_size <= 0 or config.hidden_size % 128 != 0:
             raise ValueError(
-                f"SymmEP requires hidden_size ({config.hidden_size}) to be a multiple of 128."
+                f"SymmEP requires hidden_size ({config.hidden_size}) to be a positive multiple of 128."
+            )
+        if not (1 <= config.top_k <= 32):
+            raise ValueError(
+                f"SymmEP requires 1 <= top_k <= 32, got {config.top_k}."
             )
 
         slot_bytes = symm_ep_push_slot_bytes(

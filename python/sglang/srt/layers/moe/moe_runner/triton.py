@@ -143,10 +143,25 @@ class TritonRunnerCore(MoeRunnerCore):
                     "TritonRunnerCore cannot combine pre-quantized FP8 activations "
                     "(hidden_states_pre_quant) with MoE LoRA hooks."
                 )
-            if not quant_info.use_fp8_w8a8 or quant_info.block_shape is None:
+            if self.config.apply_router_weight_on_input:
+                raise ValueError(
+                    "TritonRunnerCore cannot combine pre-quantized FP8 activations "
+                    "(hidden_states_pre_quant) with apply_router_weight_on_input=True."
+                )
+            if (
+                not quant_info.use_fp8_w8a8
+                or quant_info.use_mxfp8
+                or quant_info.block_shape is None
+                or len(quant_info.block_shape) != 2
+                or quant_info.block_shape[1] != 128
+            ):
                 raise ValueError(
                     "TritonRunnerCore received pre-quantized FP8 activations "
-                    "for a non-blockwise-FP8 layer."
+                    "for a non-block128-FP8 layer."
+                )
+            if runner_input.a1_scale is None:
+                raise ValueError(
+                    "TritonRunnerCore received pre-quantized a1_q without a1_scale."
                 )
             a1_q = runner_input.a1_q
             a1_scale = runner_input.a1_scale
