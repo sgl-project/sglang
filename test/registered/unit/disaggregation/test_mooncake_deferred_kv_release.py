@@ -283,6 +283,19 @@ class TestMooncakeAbortNotification(
                 manager.send_aux.assert_called_once()
                 self.assertEqual(manager._sent, [])
 
+    def test_non_staging_chunk_does_not_allocate_peer_state(self):
+        manager = _manager(status=KVPoll.Transferring)
+        self._prepare_worker(manager)
+        chunk = _chunk()
+        queue = MagicMock()
+        queue.get.side_effect = [chunk, None]
+
+        manager.transfer_worker(queue, MagicMock())
+
+        self.assertEqual(manager.send_kvcache.call_count, 1)
+        self.assertIsNone(chunk.completed_peers)
+        self.assertIsNone(chunk.peer_polls)
+
 
 class TestMooncakeLastChunkWithoutAux(CustomTestCase):
     """A PP prefill stage that sends its last chunk before its first token
@@ -579,6 +592,46 @@ class TestMooncakeStagingFanoutDefer(CustomTestCase):
             sorted(kwargs["targets"]),
             [(DECODE_IP, DECODE_PORT), (DECODE_IP, DECODE_PORT + 1)],
         )
+
+    def test_failed_aux_concludes_room_without_retrying_deferred_peer(self):
+        manager, transfers = self._make_staging_manager()
+        manager.send_aux = MagicMock(
+            side_effect=lambda req, *args: (
+                1 if req.mooncake_session_id == "decode-session-0" else 0
+            )
+        )
+        ready_calls = defaultdict(int)
+
+        def check_ready(req, page_start, num_pages):
+            peer = req.mooncake_session_id
+            if peer == "decode-session-1":
+                ready_calls[peer] += 1
+                if ready_calls[peer] > 1:
+                    raise AssertionError("deferred peer retried after aux failure")
+                return (False, 0, 0, 0, 0)
+            return (True, 0, 0, 0, 0)
+
+        manager._try_create_staging_strategy.return_value.check_ready = check_ready
+        chunk = _last_chunk()
+        pending = [chunk]
+
+        class Queue:
+            def get(self):
+                return pending.pop(0) if pending else None
+
+            def put(self, item):
+                pending.append(item)
+
+        manager.transfer_worker(Queue(), MagicMock(), staging_buffer=object())
+
+        self.assertEqual(transfers, ["decode-session-0"])
+        self.assertEqual(manager.send_chunk_ready.call_count, 1)
+        self.assertEqual(manager.send_aux.call_count, 1)
+        self.assertEqual(manager.conclude_failure.call_count, 1)
+        self.assertEqual(manager.conclude_transfer.call_count, 0)
+        kwargs = manager.conclude_failure.call_args.kwargs
+        self.assertEqual(kwargs["bootstrap_room"], ROOM)
+        self.assertIn("Failed to send aux data", kwargs["failure_reason"])
 
 
 if __name__ == "__main__":

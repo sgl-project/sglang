@@ -31,15 +31,13 @@ class TransferKVChunk:
     # Set when the staging worker first counts this chunk toward the per-room
     # outstanding count; stays set across re-enqueue on a watermark defer.
     staging_counted: bool = False
-    # Peers whose per-peer send already finished. A chunk re-enqueued after a
-    # staging defer retries only the remaining peers, so a completed peer's
-    # staging slot is not overwritten by a duplicate write.
-    completed_peers: Set[str] = dataclasses.field(default_factory=set)
+    # Peers whose per-peer send already finished. Allocated lazily only for
+    # staging fan-out chunks that can defer; non-staging chunks and MoRI keep
+    # it None.
+    completed_peers: Optional[Set[str]] = None
     # Mooncake last-chunk peer results and targets, kept across a retry so the
     # room is concluded only after every peer has completed once.
-    peer_polls: Dict[str, Tuple[bool, Tuple[str, int]]] = dataclasses.field(
-        default_factory=dict
-    )
+    peer_polls: Optional[Dict[str, Tuple[bool, Tuple[str, int]]]] = None
     # GPU event to synchronize before reading KV a forward may still write (optional).
     wait_event: Optional[object] = None
     # Must complete before reading asynchronously copied host indices.

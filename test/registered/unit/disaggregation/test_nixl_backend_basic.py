@@ -988,6 +988,19 @@ class TestNixlTransferWorker(CustomTestCase):
         self.assertEqual(mgr.send_aux.call_count, 2)
         self.assertEqual(mgr.request_status[room], KVPoll.Success)
 
+    def test_non_staging_chunk_does_not_allocate_completed_peers(self):
+        room = 29
+        mgr = self._make_manager(room)
+        mgr.send_kvcache = MagicMock(return_value=["kv"])
+        mgr.send_aux = MagicMock(return_value=["aux"])
+        mgr._cp_slice_pack_buffers = []
+        chunk = self._make_chunk(room, [1], is_last_chunk=True)
+
+        self._run_worker_once(mgr, chunk)
+
+        self.assertIsNone(chunk.completed_peers)
+        self.assertEqual(mgr.send_kvcache.call_count, 1)
+
     def test_early_send_wait_event_is_synchronized_before_the_staging_gather(self):
         """With staging on, the wait precedes the staging strategy build.
 
