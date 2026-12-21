@@ -1223,7 +1223,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 prefix, self.exclude_modules, self.packed_modules_mapping
             ) or self.is_layer_excluded(prefix):
                 return None
-            if quant_algo == "NVFP4":
+            if quant_algo in ("NVFP4", "W4A16_NVFP4"):
                 return ModelOptNvFp4EmbeddingMethod(self.nvfp4_config)
             return None
 

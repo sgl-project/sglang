@@ -11,7 +11,10 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
-from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
+from sglang.srt.arg_groups.kv_cache_hook import (
+    draft_rows_refusal,
+    uses_global_only_nvfp4,
+)
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.deepseek_v4 import COMPRESS_RATIO_NEXTN_LAYER
@@ -50,6 +53,7 @@ from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    NVFP4KVCacheMethod,
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
 )
@@ -504,6 +508,7 @@ class KVCacheConfigurator:
     # Published by the pool configurator after sizing succeeds.
     sparse_kv_budget_plan: Optional[BudgetPlan] = field(default=None, init=False)
     kv_cache_dtype_str: Optional[str] = None
+    full_only_nvfp4: Optional[NVFP4KVCacheMethod] = field(init=False, default=None)
     extra_mamba_cache_bytes_per_req: int = 0
     extra_mamba_cache_bytes_per_request_row: int = 0
     allocate_intermediate_ssm: bool = True
@@ -545,6 +550,17 @@ class KVCacheConfigurator:
         return MemoryPoolConfig
 
     def __post_init__(self) -> None:
+        if (
+            self.kv_cache_dtype_str == "nvfp4"
+            and not self.is_draft_worker
+            and uses_global_only_nvfp4(self.model_config)
+        ):
+            self.full_only_nvfp4 = NVFP4KVCacheMethod(
+                num_layers=self.layer_info.end_layer,
+                device=self.device,
+                page_size=self.page_size,
+                native_flashinfer_prefill=True,
+            )
         aux = self.spec_aux_config
         if (
             not self.is_draft_worker
@@ -3131,6 +3147,13 @@ class KVCacheConfigurator:
             if self.draft_swa_full_capacity
             else swa_max_total_num_tokens
         )
+        quant_method = self.full_only_nvfp4 or self._build_mha_quant_method(
+            num_layers=self.layer_info.num_effective_layers
+        )
+        if quant_method is not None:
+            kwargs["quant_method"] = quant_method
+        if self.full_only_nvfp4 is not None:
+            kwargs["swa_dtype"] = torch.bfloat16
         token_to_kv_pool = (hybrid_pool_class or SWAKVPool)(
             size=full_max_total_num_tokens,
             size_swa=size_swa,

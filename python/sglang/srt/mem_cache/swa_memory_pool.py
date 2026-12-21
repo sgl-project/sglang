@@ -131,6 +131,8 @@ class SWAKVPool(BaseSWAKVPool):
                 "allocation_label": "SWA",
                 **kwargs,
             }
+            if swa_dtype is not None:
+                swa_kv_pool_kwargs.pop("quant_method", None)
 
         self.full_kv_pool = full_kv_pool_class(
             size=size,
@@ -342,7 +344,7 @@ class SWAKVPool(BaseSWAKVPool):
             )
         else:
             pool.set_kv_buffer(
-                None,
+                layer,
                 loc,
                 cache_k,
                 cache_v,

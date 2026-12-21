@@ -2052,9 +2052,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
     ]:
         assert self.is_nvfp4_kvcache
         if self.is_xqa_impl:
-            k_fp4, v_fp4, k_scale, v_scale = self.token_to_kv_pool.get_raw_kv_buffer(
+            k_fp4, v_fp4, k_scale, v_scale = self.kv_layers.read(
                 layer.layer_id
-            )
+            ).raw_kv()
         else:
             k_fp4, v_fp4, k_scale, v_scale = _trtllm_native_nvfp4_kv_buffer(
                 self.token_to_kv_pool, layer.layer_id
@@ -2131,20 +2131,20 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         else:
             q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
 
-        if self.is_nvfp4_kvcache:
+        if self.is_nvfp4_kvcache and (
+            not self.is_xqa_impl
+            or self.kv_layers.layer(layer.layer_id).view.is_quantized_kv_cache
+        ):
             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
+            k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
+            bmm1_scale = q_scale * k_scale * layer.scaling
+            bmm2_scale = v_scale
         else:
             k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
             kv_cache = self._reshape_paged_kv_cache(
                 k_cache, v_cache, layer, layer.head_dim
             )
             kv_cache_block_scales = None
-
-        if self.is_nvfp4_kvcache:
-            k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
-            bmm1_scale = q_scale * k_scale * layer.scaling
-            bmm2_scale = v_scale
-        else:
             bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, q_scale, kv_dtype)
         attention_sink = kwargs.get("sinks", None)
 
@@ -2285,7 +2285,18 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
 
         kv_pool_is_hnd = False
-        if uses_native_fp4:
+        xqa_nvfp4 = (
+            self.is_nvfp4_kvcache
+            and self.is_xqa_impl
+            and not uses_native_fp4
+            and self.kv_layers.layer(layer.layer_id).view.is_quantized_kv_cache
+        )
+        if uses_native_fp4 or xqa_nvfp4:
+            # SM120 XQA decode consumes the native FP4 cache (packed fp4 +
+            # block scales) for quantized layers; a target-verify extend routed
+            # to this decode child (speculative_attention_mode=decode) must
+            # build that same view while leaving BF16 SWA layers on the
+            # unquantized path below.
             kv_cache, kv_cache_block_scales = self._get_nvfp4_decode_kv_cache(layer)
             k_cache, v_cache = kv_cache
         else:
@@ -2318,7 +2329,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             kv_cache_block_scales = None
         # sink: additional value per head in the denominator of the softmax.
         attention_sink = kwargs.get("sinks", None)
-        if uses_native_fp4:
+        if uses_native_fp4 or xqa_nvfp4:
             k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
             bmm1_scale = q_scale * k_scale * layer.scaling
             bmm2_scale = v_scale

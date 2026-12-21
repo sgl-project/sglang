@@ -3095,6 +3095,10 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                     k_shape, v_shape = self._kv_buffer_shapes()
 
                     def _zeros(shape):
+                        if self.store_dtype == getattr(torch, "float4_e2m1fn_x2", None):
+                            return torch.zeros(
+                                shape, dtype=torch.uint8, device=self.device
+                            ).view(self.store_dtype)
                         return torch.zeros(
                             shape, dtype=self.store_dtype, device=self.device
                         )
@@ -3415,7 +3419,13 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         self._check_physical_write_loc(loc_info, "set_kv_buffer (MHA)")
         # Catch stale slot ids here instead of as illegal-addr / silent KV
         # corruption in the store_kvcache write (gated on SGLANG_ENABLE_ASYNC_ASSERT).
-        maybe_detect_oob(loc, 0, self.size + self.page_size, "set_kv_buffer (MHA)")
+        if envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
+            maybe_detect_oob(
+                loc.clamp(min=0) if self.is_quantized_kv_cache else loc,
+                0,
+                self.size + self.page_size,
+                "set_kv_buffer (MHA)",
+            )
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
@@ -3842,6 +3852,41 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         v_scale: Optional[float] = None,
         layer_id_override: Optional[int] = None,
     ):
+        if self.is_quantized_kv_cache:
+            if loc_2d.ndim != 2 or commit_lens.shape != (loc_2d.shape[0],):
+                raise ValueError(
+                    "Prefix commit lengths must match the physical row table."
+                )
+            if cache_k.shape[0] != loc_2d.numel() or cache_v.shape[0] != loc_2d.numel():
+                raise ValueError("KV rows must match the physical row table.")
+            cols = loc_2d.shape[1]
+            cached_arange = getattr(self, "_prefix_valid_arange", None)
+            if (
+                cached_arange is None
+                or cached_arange.device != loc_2d.device
+                or cached_arange.numel() < cols
+            ):
+                cached_arange = torch.arange(
+                    cols, device=loc_2d.device, dtype=torch.int64
+                )
+                self._prefix_valid_arange = cached_arange
+            commit_lens_i64 = (
+                commit_lens
+                if commit_lens.dtype == torch.int64
+                else commit_lens.to(torch.int64)
+            )
+            valid = cached_arange[:cols].unsqueeze(0) < commit_lens_i64.unsqueeze(1)
+            loc = torch.where(valid, loc_2d, -1).reshape(-1)
+            self.set_kv_buffer(
+                layer,
+                KVWriteLoc(loc, physical=True),
+                cache_k,
+                cache_v,
+                k_scale,
+                v_scale,
+                layer_id_override=layer_id_override,
+            )
+            return
         _set_mha_kv_buffer_prefix_valid(
             self,
             layer,
