@@ -475,6 +475,10 @@ def test_hip_megamoe_syncs_every_dp_count_under_dp_lm_head(
         moe_dense_tp_size=1,
         enable_dp_lm_head=True,
         tp_size=4,
+        attn_tp_size=1,
+        attn_cp_size=1,
+        attn_dp_size=4,
+        lm_head_vp_size=1,
     )
     monkeypatch.setattr(dp_attention, "_is_hip", hip)
     monkeypatch.setattr(dp_attention, "_is_gfx1250", gfx1250)

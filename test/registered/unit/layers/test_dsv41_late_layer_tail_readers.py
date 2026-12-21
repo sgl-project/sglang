@@ -348,6 +348,8 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
                 prefill=SimpleNamespace(backend=Backend.DISABLED)
             ),
             enable_encoder_swa_bounded_replay=False,
+            enable_lora=False,
+            lora_paths=None,
             speculative_algorithm="DSPARK",
             enable_hisparse=False,
             enable_two_batch_overlap=False,

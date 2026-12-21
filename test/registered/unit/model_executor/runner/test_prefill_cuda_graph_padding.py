@@ -411,11 +411,6 @@ class TestMaterializesDummyExtendNoHostSync(CustomTestCase):
                 forward_batch_info, "is_pin_memory_available", return_value=False
             ),
             mock.patch.object(
-                forward_batch_info,
-                "_mega_moe_materializes_idle_rank",
-                return_value=False,
-            ),
-            mock.patch.object(
                 forward_batch_info, "_dspark_fixed_block_alignment", return_value=None
             ),
             mock.patch.object(
