@@ -163,6 +163,7 @@ class TestFlashKDASoftplusCPU(CustomTestCase):
                     self.assertIs(result, output)
 
         with (
+            patch.object(torch.cuda, "is_available", return_value=True),
             patch.object(torch.cuda, "is_current_stream_capturing", return_value=True),
             patch.object(kda_flashkda.FlashKDAKernel, "_softplus_eligible") as eligible,
             patch.object(
