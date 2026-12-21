@@ -195,14 +195,21 @@ class MuseGlimmerAttention(nn.Module):
 
         # Split q/k/v; one module holds one quant format.
         self.unfused_qkv = quant_config is not None
+        self.kv_head_replicated = (
+            self.unfused_qkv and self.total_num_kv_heads < tp_size
+        )
         if self.unfused_qkv:
-            if self.total_num_kv_heads < tp_size:
-                raise ValueError(
-                    "Muse Glimmer unfused q/k/v needs num_key_value_heads >= tp_size "
-                    f"(got {self.total_num_kv_heads} kv heads, tp_size={tp_size}); "
-                    "the KV-head replication QKVParallelLinear does is not "
-                    "reproduced here."
+            if self.kv_head_replicated:
+                # KV-head replication (same mapping QKVParallelLinear applies):
+                # each rank keeps the KV head its query heads attend to, so the
+                # K/V projections are replicated in full and sliced below.
+                self.kv_head_replicas = tp_size // self.total_num_kv_heads
+                self.kv_head_index = (
+                    get_parallel().tp_rank // self.kv_head_replicas
                 )
+                kv_proj_cls = ReplicatedLinear
+            else:
+                kv_proj_cls = ColumnParallelLinear
             self.q_proj = ColumnParallelLinear(
                 config.hidden_size,
                 self.total_num_heads * self.head_dim,
@@ -210,14 +217,14 @@ class MuseGlimmerAttention(nn.Module):
                 quant_config=quant_config,
                 prefix=add_prefix("q_proj", prefix),
             )
-            self.k_proj = ColumnParallelLinear(
+            self.k_proj = kv_proj_cls(
                 config.hidden_size,
                 self.total_num_kv_heads * self.head_dim,
                 bias=False,
                 quant_config=quant_config,
                 prefix=add_prefix("k_proj", prefix),
             )
-            self.v_proj = ColumnParallelLinear(
+            self.v_proj = kv_proj_cls(
                 config.hidden_size,
                 self.total_num_kv_heads * self.head_dim,
                 bias=False,
@@ -296,6 +303,10 @@ class MuseGlimmerAttention(nn.Module):
             q, _ = self.q_proj(hidden_states)
             k, _ = self.k_proj(hidden_states)
             v, _ = self.v_proj(hidden_states)
+            if self.kv_head_replicated:
+                kv_offset = self.kv_head_index * self.head_dim
+                k = k[:, kv_offset : kv_offset + self.head_dim].contiguous()
+                v = v[:, kv_offset : kv_offset + self.head_dim].contiguous()
         else:
             qkv, _ = self.qkv_proj(hidden_states)
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
