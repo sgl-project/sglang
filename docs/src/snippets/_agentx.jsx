@@ -765,7 +765,7 @@ export const AgentX = ({ data: input }) => {
       boxDecorationBreak: "clone", WebkitBoxDecorationBreak: "clone",
       overflowWrap: "anywhere",
     },
-    a: { color: isDark ? "#f08a73" : "#c2410c", textDecoration: "underline", textUnderlineOffset: "2px" },
+    a: { color: isDark ? "#f08a73" : "#c2410c", textDecoration: "underline", textUnderlineOffset: "0.34em", textDecorationThickness: "1px", textDecorationSkipInk: "none" },
   };
 
   const T = (data.hardwareText || {})[hw] || data.source.text || {};
@@ -976,7 +976,7 @@ export const AgentX = ({ data: input }) => {
         )}
         {status === "derived" && (
           <ul style={S.list}>
-            <li>Derived from the verified launch ({routerLabel[cell.submitted]}, {KV_LABEL[point.kv].toLowerCase()}). {T.notRun || "SemiAnalysis did not run this combination"}.</li>
+            <li>Derived from the verified launch ({routerLabel[cell.submitted]}, {KV_LABEL[point.kv]}). {T.notRun || "SemiAnalysis did not run this combination"}.</li>
             {router !== cell.submitted && (
               <li>Router: re-rendered with {router === "dynamo" ? "srt-slurm's Dynamo frontend" : "sgl-router"}. Engine flags are unchanged, and only the launcher, routing, and router-specific flags differ.</li>
             )}
