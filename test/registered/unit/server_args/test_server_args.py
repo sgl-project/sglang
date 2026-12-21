@@ -2006,7 +2006,8 @@ class TestKV4Compatibility(unittest.TestCase):
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     @patch("sglang.srt.arg_groups.kv_cache_hook.mambaish_config", return_value=None)
-    def test_sm100_native_nvfp4_rejects_unsupported_host_tiered_cache(self, _):
+    @patch("sglang.srt.arg_groups.kv_cache_hook._is_sdsa_hybrid", return_value=False)
+    def test_sm100_native_nvfp4_rejects_unsupported_host_tiered_cache(self, *_):
         for overrides in (
             {"enable_lmcache": True},
             {"enable_hierarchical_cache": True, "hicache_mem_layout": "layer_first"},
