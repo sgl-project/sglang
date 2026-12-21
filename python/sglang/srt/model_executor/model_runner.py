@@ -3163,9 +3163,6 @@ def _is_block_fp8(layer: torch.nn.Module) -> bool:
         and not method.use_marlin
         and method.weight_block_size == [128, 128]
         and layer.weight.dtype == torch.float8_e4m3fn
-        # An aiter-preshuffled weight is no longer row-major, so it cannot be
-        # gathered along the output dim.
-        and not getattr(layer, "aiter_bpreshuffled", False)
     )
 
 
@@ -3174,15 +3171,21 @@ def _gather_block_fp8_linear(layer: torch.nn.Module, group) -> torch.nn.Module:
     from sglang.srt.layers.quantization.fp8_utils import (
         inverse_transform_scale_ue8m0,
         transform_scale_ue8m0,
+        unshuffle_aiter_fp8_weight,
     )
 
     scale = layer.weight_scale_inv.data
     packed_ue8m0 = scale.dtype == torch.int32  # DeepGEMM layout
     if packed_ue8m0:
         scale = inverse_transform_scale_ue8m0(scale, mn=layer.weight.shape[0])
+    weight = layer.weight.data
+    if getattr(layer, "aiter_bpreshuffled", False):
+        # Gather the row-major weight; the post-load step below preshuffles the
+        # replica for its own shape.
+        weight = unshuffle_aiter_fp8_weight(weight)
     replica = torch.nn.Module()
     replica.weight = torch.nn.Parameter(
-        group.all_gather(layer.weight.data, dim=0), requires_grad=False
+        group.all_gather(weight, dim=0), requires_grad=False
     )
     scale = group.all_gather(scale, dim=0)
     if packed_ue8m0:

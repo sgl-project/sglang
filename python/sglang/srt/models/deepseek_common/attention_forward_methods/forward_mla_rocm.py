@@ -35,6 +35,7 @@ from sglang.srt.layers.dcp.layout import (
 from sglang.srt.layers.dcp.prefill_route import DcpOwnedRoute
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale_tuple,
@@ -844,11 +845,7 @@ class DeepseekMLARocmForwardMixin:
             else:
                 k_nope = k_nope.unsqueeze(1)
                 if q_replicate_active:
-                    q = a16w16_linear(q, self.q_b_proj_qrep_weight).view(
-                        -1,
-                        self.num_local_heads * self.dcp_size,
-                        self.qk_head_dim,
-                    )
+                    q = self._dcp_q_b_proj_replicated(q)
                 else:
                     q = self.q_b_proj_forward(q)
 
@@ -867,11 +864,7 @@ class DeepseekMLARocmForwardMixin:
                         )
         else:
             if q_replicate_active:
-                q = a16w16_linear(hidden_states, self.q_b_proj_qrep_weight).view(
-                    -1,
-                    self.num_local_heads * self.dcp_size,
-                    self.qk_head_dim,
-                )
+                q = self._dcp_q_b_proj_replicated(hidden_states)
             else:
                 q = self.q_proj(hidden_states)[0].view(
                     -1, self.num_local_heads, self.qk_head_dim
@@ -1402,8 +1395,9 @@ class DeepseekMLARocmForwardMixin:
     def _dcp_project_before_merge(self: DeepseekV2AttentionMLA) -> bool:
         return dcp_projects_before_merge(
             w_vc_replicated=self.w_vc_qrep is not None,
-            o_proj_unquantized=isinstance(
-                self.o_proj.quant_method, UnquantizedLinearMethod
+            o_proj_takes_bf16=isinstance(
+                self.o_proj.quant_method,
+                (UnquantizedLinearMethod, Fp8LinearMethod),
             ),
             kv_b_lora_active=is_kv_b_lora_active(self)
             or _SGLANG_EXPERIMENTAL_LORA_OPTI,
@@ -1425,8 +1419,23 @@ class DeepseekMLARocmForwardMixin:
         return (
             not self.use_deep_gemm_bmm
             and self.w_kc_qrep is not None
-            and self.q_b_proj_qrep_weight is not None
+            and (
+                self.q_b_proj_qrep_weight is not None
+                or self.q_b_proj_qrep is not None
+            )
         )
+
+    def _dcp_q_b_proj_replicated(
+        self: DeepseekV2AttentionMLA, x: torch.Tensor
+    ) -> torch.Tensor:
+        """Every DCP group head's query from the full-head Q weights; ``x`` may
+        be the (fp8, scale) pair the fused q_a norm emits for a block-FP8
+        q_b_proj."""
+        if self.q_b_proj_qrep is not None:
+            q = self.q_b_proj_qrep.quant_method.apply(self.q_b_proj_qrep, x)
+        else:
+            q = a16w16_linear(x, self.q_b_proj_qrep_weight)
+        return q.view(-1, self.num_local_heads * self.dcp_size, self.qk_head_dim)
 
     def _dcp_project_partials(
         self: DeepseekV2AttentionMLA, attn_output: torch.Tensor
