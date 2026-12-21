@@ -203,27 +203,26 @@ def _base_persistent_configs() -> dict:
     return configs
 
 
-# Pipeline depth that fits in shared memory, per (device, dtype).
-_resolved_num_stages: Dict[Tuple[torch.device, torch.dtype], int] = {}
+# Pipeline depth that fits in shared memory, per (kernel, device, dtype, B row-major).
+_resolved_num_stages: Dict[Tuple[Any, ...], int] = {}
 
 
 def _launch_fitting_shared_memory(
     launch: Callable[[dict], Any],
     config: dict,
-    device: torch.device,
-    dtype: torch.dtype,
+    key: Tuple[Any, ...],
 ):
     """Run ``launch(config)``, lowering num_stages until the kernel compiles.
 
-    The 3-stage defaults do not fit the 64 KB of shared memory on RDNA or gfx928,
-    and the kernel then fails to launch at all. The depth that does fit is found
-    by compiling rather than computed: Triton's accounting is not a function of
-    the tile sizes alone, and on gfx1200 the larger 128x128x64 bf16 tile fits at 3
-    stages while the smaller 128x128x32 fp32 one needs 2. The answer depends only
-    on the device and the dtype, never on the shape, so every call on a device
-    uses one config and the op stays batch-invariant.
+    The 3-stage defaults need more than the 64 KB of shared memory on RDNA and
+    gfx928, and the kernel then fails to launch at all. The depth that fits is
+    found by compiling, not computed: Triton's accounting is not a function of
+    the tile sizes, and it varies with B's layout as well as the dtype.
+
+    Lowering the depth does not break batch invariance. num_stages pipelines the
+    K loop without reordering the accumulation, and the output was bitwise equal
+    at every depth that compiles, measured on gfx1200, gfx1151 and sm_89.
     """
-    key = (device, dtype)
     num_stages = _resolved_num_stages.get(key, config["num_stages"])
     while True:
         try:
@@ -312,8 +311,7 @@ def _matmul_persistent_triton(
             **config,
         ),
         configs[a.dtype],
-        a.device,
-        a.dtype,
+        ("matmul", a.device, a.dtype, b.stride(-1) == 1),
     )
     return c
 
@@ -1153,8 +1151,7 @@ def bmm_batch_invariant(a, b, *, out=None):
                 **launch_config,
             ),
             config,
-            a.device,
-            dtype,
+            ("bmm", a.device, dtype, b.stride(-1) == 1),
         )
 
         return c
