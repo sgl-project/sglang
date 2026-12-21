@@ -1,9 +1,12 @@
+import tempfile
 import unittest
+from pathlib import Path
 
 import torch
 
 from sglang.benchmark.dspark_sts_fit import (
     default_temperature_grid,
+    fit,
     fit_sts_temperatures,
 )
 from sglang.srt.models.dspark import DSparkConfidenceHead
@@ -29,6 +32,32 @@ class TestApplySts(CustomTestCase):
 
 
 class TestFitStsTemperatures(CustomTestCase):
+    def test_invalid_shard_does_not_overwrite_calibration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shard = Path(directory) / "data.pt"
+            out = Path(directory) / "calibration.json"
+            for field, value in (("logits", torch.nan), ("prefix_mask", torch.inf)):
+                with self.subTest(field=field):
+                    data = {
+                        "logits": torch.zeros(2, 3),
+                        "prefix_mask": torch.ones(2, 3),
+                    }
+                    data[field][0, 1] = value
+                    torch.save(data, shard)
+                    out.write_text("previous", encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, field):
+                        fit(data_glob=str(shard), out=out)
+                    self.assertEqual(out.read_text(encoding="utf-8"), "previous")
+
+    def test_saturated_logits_are_valid(self):
+        result = fit_sts_temperatures(
+            logits=torch.tensor([[torch.inf, -torch.inf]]),
+            prefix_mask=torch.tensor([[1.0, 0.0]]),
+            grid=torch.ones(1),
+        )
+        self.assertEqual(result["temperatures"], [1.0, 1.0])
+        self.assertLess(max(result["ece_after"]), 1e-6)
+
     def test_recovers_scale_and_reduces_ece(self):
         torch.manual_seed(0)
         num_samples, gamma, scale = 60000, 4, 2.5

@@ -57,6 +57,12 @@ def fit_sts_temperatures(
     num_samples, gamma = logits.shape
     if num_samples == 0:
         raise ValueError("fit_sts_temperatures requires at least one sample.")
+    # NaN survives the sigmoid and poisons every later prefix. Infinite
+    # logits, in contrast, have well-defined probabilities of zero or one.
+    if torch.isnan(logits).any():
+        raise ValueError("STS logits contain NaN.")
+    if not torch.isfinite(prefix_mask).all():
+        raise ValueError("STS prefix_mask contains non-finite values.")
     grid_values = grid.to(torch.float64).tolist()
 
     temperatures: list[float] = []
