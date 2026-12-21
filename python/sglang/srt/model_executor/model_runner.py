@@ -156,7 +156,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
     cuda_graph_fully_disabled,
-    should_capture_decode_graphs_on_role_switch,
 )
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
@@ -1972,12 +1971,12 @@ class ModelRunner:
             self.capture_tail_hooks.append(self.uocr_greedy_graph.capture_tail_hook)
 
     @_in_model_scope
-    def init_decode_cuda_graph(self):
+    def init_decode_cuda_graph(self, capture_bs: tuple[int, ...] | None = None):
         release_decode_cuda_graph(
             decode_runner=self.decode_cuda_graph_runner, eager_runner=self.eager_runner
         )
         self.decode_cuda_graph_runner = None
-        capture = capture_decode_graph(model_runner=self)
+        capture = capture_decode_graph(model_runner=self, capture_bs=capture_bs)
         self.decode_cuda_graph_runner = capture.runner
         self.graph_memory_usage = replace_graph_memory_usage(
             self.graph_memory_usage,
@@ -2010,7 +2009,7 @@ class ModelRunner:
             return
         self.init_decode_cuda_graph()
 
-    def ensure_decode_cuda_graphs(self, capture_bs: Optional[list[int]] = None):
+    def ensure_decode_cuda_graphs(self, capture_bs: tuple[int, ...]):
         """Idempotently capture decode CUDA graphs after startup.
 
         Used by the PD role switch: an instance launched as prefill runs fully
@@ -2023,11 +2022,8 @@ class ModelRunner:
             return
 
         cfg = get_exec().graph.cuda_graph_config
-        if not should_capture_decode_graphs_on_role_switch(self.server_args, cfg):
-            return
-
-        was_disabled = cfg.decode.backend == Backend.DISABLED
-        if was_disabled:
+        cfg.decode.bs = list(capture_bs)
+        if cfg.decode.backend == Backend.DISABLED:
             # Prefill was launched with the decode CUDA graph disabled; enable it
             # for the decode role.
             logger.info(
@@ -2038,18 +2034,8 @@ class ModelRunner:
                 "model_runner.ensure_decode_cuda_graphs", disable_cuda_graph=False
             )
 
-        if capture_bs:
-            # Capture-to-fit: only the requested (router-sized) batch sizes.
-            filtered_bs = sorted({int(b) for b in capture_bs if int(b) > 0})
-            if filtered_bs:
-                cfg.decode.bs = filtered_bs
-
-        if was_disabled:
-            # graph_shared_output is skipped at startup when decode is disabled,
-            # so build it now (before the decode runner reads its logits buffer).
-            self.graph_shared_output = GraphSharedOutput.create_for_model_runner(self)
-
-        self.init_decode_cuda_graph()
+        self.graph_shared_output = GraphSharedOutput.create_for_model_runner(self)
+        self.init_decode_cuda_graph(capture_bs)
 
     @_in_model_scope
     def init_prefill_cuda_graph(self, force_for_draft_worker: bool = False):

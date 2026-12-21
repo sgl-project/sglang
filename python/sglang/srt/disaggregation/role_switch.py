@@ -15,7 +15,6 @@ import torch
 
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
@@ -84,7 +83,7 @@ def handle_pd_role_switch(
         )
 
     rejection, capture_bs = _check_before_role_switch(
-        scheduler, recv_req, new_role, ep_group, a2a_backend
+        scheduler, recv_req, new_role, ep_group
     )
     if rejection is not None:
         return _fail(*rejection)
@@ -119,20 +118,16 @@ def handle_pd_role_switch(
         scheduler.init_disaggregation()
 
         if capture_bs is not None:
+            worker = scheduler.tp_worker
             try:
-                scheduler.tp_worker.ensure_decode_cuda_graphs(list(capture_bs) or None)
+                worker.ensure_decode_cuda_graphs(capture_bs)
             except Exception:
                 if ep_group is not None:
                     raise
                 # Preserve best-effort capture without EP communication.
                 logger.exception("Decode CUDA graph capture on role switch failed")
-            if (
-                ep_group is not None
-                and tuple(scheduler.tp_worker.get_decode_cuda_graph_bs()) != capture_bs
-            ):
-                raise RuntimeError(
-                    "Decode CUDA graph capture did not match the EP plan"
-                )
+            if ep_group is not None and not worker.get_decode_cuda_graph_bs():
+                raise RuntimeError("Decode CUDA graph capture produced no graphs")
         if ep_group is not None:
             ep_group.barrier()
 
@@ -159,17 +154,14 @@ def _check_before_role_switch(
     req: PdRoleSwitchReqInput,
     new_role: str,
     ep_group: GroupCoordinator | None,
-    a2a_backend: str,
 ) -> tuple[tuple[str, bool] | None, tuple[int, ...] | None]:
     """Check this rank, then combine the results across the expert ranks."""
     if ep_group is None:
-        return _check_rank_can_switch(scheduler, req, new_role, None)
+        return _check_rank_can_switch(scheduler, req, new_role)
 
     # EP rank: check only this rank, then gather results from all ranks.
     try:
-        rejection, capture_bs = _check_rank_can_switch(
-            scheduler, req, new_role, a2a_backend
-        )
+        rejection, capture_bs = _check_rank_can_switch(scheduler, req, new_role)
     except Exception as e:
         # Even a rank that fails its check must join the gather.
         logger.exception("PD role switch check failed")
@@ -204,7 +196,6 @@ def _check_rank_can_switch(
     scheduler: Scheduler,
     req: PdRoleSwitchReqInput,
     new_role: str,
-    ep_backend: str | None,
 ) -> tuple[tuple[str, bool] | None, tuple[int, ...] | None]:
     """Check whether this rank can switch and return any capture buckets it needs."""
     rejection = _reject_reason(scheduler, new_role)
@@ -235,31 +226,12 @@ def _check_rank_can_switch(
             "decode_cuda_graph_memory_gb must be finite and non-negative",
             True,
         ), None
-    if ep_backend is not None:
-        capture_bs = tuple(worker.compute_decode_cuda_graph_capture_bs(capture_bs))
-        rows = max(capture_bs)
-        if ep_backend == "megamoe":
-            from sglang.srt.arg_groups.mega_moe_hook import (
-                mega_moe_decode_input_rows_per_rank,
-            )
-            from sglang.srt.arg_groups.model_override_base import resolving_view
-
-            rows = mega_moe_decode_input_rows_per_rank(
-                resolving_view(scheduler.server_args),
-                worker.model_config.hf_config.architectures[0],
-                rows,
-            )
-            capacity = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
-            backend_name = "MegaMoE"
-        else:
-            capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
-            backend_name = "DeepEP"
-        if rows > capacity:
-            return (
-                f"decode CUDA graph rows {rows} exceed {backend_name} per-rank "
-                f"dispatch capacity {capacity}",
-                True,
-            ), None
+    capture_bs = tuple(worker.compute_decode_cuda_graph_capture_bs(capture_bs))
+    if not capture_bs:
+        return (
+            "no aligned decode CUDA graph batch size fits the dispatch capacity",
+            True,
+        ), None
     available = get_available_gpu_memory(scheduler.device, get_device().gpu_id)
     if available < required:
         return (

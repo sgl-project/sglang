@@ -252,6 +252,19 @@ def mega_moe_decode_input_rows_per_rank(
     return rows
 
 
+def mega_moe_decode_row_multiplier(cfg) -> tuple[int, int]:
+    """Per-rank dispatch rows per decode token for PD role switching."""
+    if not cfg.enable_pd_role_switch or cfg.moe_a2a_backend != "megamoe":
+        return 1, 1
+    attn_tp_size = attn_tp_size_of(cfg)
+    if attn_tp_size == 1:
+        return 1, 1
+    # Use a full attention-TP group so sharding divides evenly before rounding.
+    arch = model_config_of(cfg).hf_config.architectures[0]
+    rows = mega_moe_decode_input_rows_per_rank(cfg, arch, attn_tp_size)
+    return rows, attn_tp_size
+
+
 def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":

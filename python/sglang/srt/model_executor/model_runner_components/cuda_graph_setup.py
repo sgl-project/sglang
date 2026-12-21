@@ -783,7 +783,10 @@ def capture_prefill_graph(
 
 
 def capture_decode_graph(
-    *, model_runner: ModelRunner, prefill_runner: Optional[BaseRunner] = None
+    *,
+    model_runner: ModelRunner,
+    prefill_runner: Optional[BaseRunner] = None,
+    capture_bs: tuple[int, ...] | None = None,
 ) -> GraphCapture:
     """Capture device graphs."""
     if get_exec().moe.enable_paged_experts and not model_runner.is_draft_worker:
@@ -887,7 +890,10 @@ def capture_decode_graph(
             },
         )
         GraphRunnerCls = graph_runners[model_runner.device]
-    runner = GraphRunnerCls(model_runner)
+    if capture_bs is not None and model_runner.device == "cuda":
+        runner = GraphRunnerCls(model_runner, capture_bs=capture_bs)
+    else:
+        runner = GraphRunnerCls(model_runner)
 
     after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     memory_usage_gb = before_mem - after_mem

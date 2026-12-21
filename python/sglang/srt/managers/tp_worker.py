@@ -469,7 +469,7 @@ class TpModelWorker(BaseTpWorker):
         for mr in self.model_runner_list[1:]:
             mr.init_cuda_graphs(capture_decode_cuda_graph=capture_decode_cuda_graph)
 
-    def ensure_decode_cuda_graphs(self, capture_bs: Optional[List[int]] = None):
+    def ensure_decode_cuda_graphs(self, capture_bs: tuple[int, ...]):
         """Idempotently capture decode cuda graphs for all model runners (used
         for the on-flip capture during a runtime PD role switch)."""
         self.model_runner.ensure_decode_cuda_graphs(capture_bs)
@@ -491,10 +491,20 @@ class TpModelWorker(BaseTpWorker):
     def compute_decode_cuda_graph_capture_bs(
         self, requested_bs: Sequence[int]
     ) -> List[int]:
-        """Compute capture sizes using the decode runner's alignment and pool limits."""
+        """Apply the runner's alignment, request pool and EP dispatch limits."""
         from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
             get_batch_sizes_to_capture,
         )
+
+        backend = get_exec().moe.moe_a2a_backend
+        dispatch_max_bs = None
+        if backend == "deepep":
+            dispatch_max_bs = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        elif backend == "megamoe":
+            capacity = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+            numerator, denominator = get_exec().graph.mega_moe_decode_row_multiplier
+            # ceil(bs * numerator / denominator) must fit the per-rank capacity.
+            dispatch_max_bs = capacity * denominator // numerator
 
         runner = self.model_runner
         return get_batch_sizes_to_capture(
@@ -502,6 +512,7 @@ class TpModelWorker(BaseTpWorker):
             runner.decode_num_tokens_per_req(),
             gathered_buffer_required=any(runner.decode_graph_gather_requirements()),
             capture_bs=requested_bs or None,
+            dispatch_max_bs=dispatch_max_bs,
         )[0]
 
     def get_decode_cuda_graph_bs(self) -> List[int]:

@@ -66,6 +66,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s._pd_role_switch_unhealthy = False
         s.tp_worker = MagicMock()
         s.tp_worker.needs_decode_cuda_graph_capture.return_value = False
+        s.tp_worker.compute_decode_cuda_graph_capture_bs.return_value = [1, 2]
         return s
 
     def test_decode_graph_is_captured_once_unless_disabled(self):
@@ -118,14 +119,62 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
                     worker.ensure_decode_cuda_graphs.call_count, int(not kwargs)
                 )
 
+    def test_role_switch_filters_buckets_with_startup_row_multiplier(self):
+        from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
+        from sglang.srt.managers.tp_worker import TpModelWorker
+
+        for backend, arch, gathered, multiplier, expected in (
+            ("deepep", "DeepseekV4ForCausalLM", False, (1, 1), 128),
+            ("megamoe", "DeepseekV4ForCausalLM", True, (2, 2), 128),
+            ("megamoe", ERNIE5_5_MOE_ARCH, True, (1, 2), 256),
+            ("megamoe", ERNIE5_5_MOE_ARCH, False, (4, 2), 64),
+        ):
+            with self.subTest(backend=backend, arch=arch, gathered=gathered):
+                args = ServerArgs(
+                    model_path="dummy",
+                    disaggregation_mode="prefill",
+                    enable_pd_role_switch=True,
+                    tp_size=4,
+                    ep_size=4,
+                    attn_dp_size=2,
+                    moe_a2a_backend=backend,
+                    moe_dense_tp_size=1,
+                    enable_dp_lm_head=True,
+                    disable_attn_tp_gather=not gathered,
+                )
+                args._model_config = SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[arch])
+                )
+                rc.get_context().set_server_args(args)
+                self.assertEqual(
+                    rc.get_exec().graph.mega_moe_decode_row_multiplier, multiplier
+                )
+                runner = MagicMock(server_args=args)
+                runner.req_to_token_pool.size = 512
+                runner.decode_num_tokens_per_req.return_value = 1
+                runner.decode_graph_gather_requirements.return_value = (gathered, False)
+                worker = SimpleNamespace(model_runner=runner)
+                with (
+                    envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128),
+                    envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(
+                        128
+                    ),
+                ):
+                    buckets = TpModelWorker.compute_decode_cuda_graph_capture_bs(
+                        worker, [512]
+                    )
+                self.assertEqual(buckets, [expected])
+
     def test_ep_capture_error_is_fatal(self):
+        self._check_ep_capture_failure(RuntimeError("capture failed"), "capture failed")
+        self._check_ep_capture_failure(None, "capture produced no graphs")
+
+    def _check_ep_capture_failure(self, error, message):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s.device = "cuda"
         s.tp_worker.needs_decode_cuda_graph_capture.return_value = True
-        s.tp_worker.compute_decode_cuda_graph_capture_bs.return_value = [1, 2]
-        s.tp_worker.ensure_decode_cuda_graphs.side_effect = RuntimeError(
-            "capture failed"
-        )
+        s.tp_worker.ensure_decode_cuda_graphs.side_effect = error
+        s.tp_worker.get_decode_cuda_graph_bs.return_value = []
         group = MagicMock()
         group.all_gather_object.side_effect = lambda record: [record, record]
         with (
@@ -143,7 +192,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
             envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128),
             patch.object(role_switch, "get_available_gpu_memory", return_value=2.0),
             patch.object(role_switch.torch.cuda, "synchronize"),
-            self.assertRaisesRegex(RuntimeError, "capture failed"),
+            self.assertRaisesRegex(RuntimeError, message),
         ):
             Scheduler.handle_pd_role_switch(
                 s,
@@ -164,16 +213,12 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
             Scheduler.handle_pd_role_switch(s, PdRoleSwitchReqInput(new_role="decode"))
         s.teardown_disaggregation.assert_not_called()
 
-    def test_decode_graph_plan_must_fit_ep_capacity(self):
-        from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
-
+    def test_ep_uses_only_the_agreed_capture_plan(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
-        # ERNIE shards rows across the two attention TP ranks; DeepSeek V4
-        # must not apply the ERNIE adjustment to its capacity check.
-        s.server_args.tp_size = 2
         s.device = "cuda"
         s.tp_worker.needs_decode_cuda_graph_capture.return_value = True
-        group = SimpleNamespace(all_gather_object=lambda record: [record] * 2)
+        group = MagicMock()
+        group.all_gather_object.side_effect = lambda record: [record] * 2
         self.enterContext(
             patch.object(
                 role_switch,
@@ -188,33 +233,29 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         )
         req = PdRoleSwitchReqInput(
             new_role="decode",
-            prepare_only=True,
+            decode_cuda_graph_bs=[1, 256],
             decode_cuda_graph_memory_gb=1.0,
         )
-        mega_capacity = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
-        for backend, arch, capacity, max_bs in (
-            ("deepep", None, envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK, 128),
-            ("megamoe", "DeepseekV4ForCausalLM", mega_capacity, 128),
-            ("megamoe", ERNIE5_5_MOE_ARCH, mega_capacity, 256),
+        compute_bs = s.tp_worker.compute_decode_cuda_graph_capture_bs
+        with (
+            rc.get_context().override_server_args(
+                disaggregation_mode="prefill", moe_a2a_backend="deepep"
+            ),
+            patch.object(role_switch.torch.cuda, "synchronize"),
         ):
-            with (
-                self.subTest(backend=backend, arch=arch),
-                rc.get_context().override_server_args(
-                    disaggregation_mode="prefill", moe_a2a_backend=backend
-                ),
-                capacity.override(128),
-            ):
-                s.tp_worker.model_config.hf_config.architectures = [arch]
-                compute_bs = s.tp_worker.compute_decode_cuda_graph_capture_bs
-                compute_bs.return_value = [1, max_bs]
-                out = Scheduler.handle_pd_role_switch(s, req)
-                self.assertTrue(out.success, out.message)
-                compute_bs.return_value = [1, max_bs + 2]
-                out = Scheduler.handle_pd_role_switch(s, req)
-                self.assertFalse(out.success)
-                self.assertTrue(out.safe_to_restore)
-                self.assertIn("dispatch capacity 128", out.message)
-        s.teardown_disaggregation.assert_not_called()
+            compute_bs.return_value = []
+            out = Scheduler.handle_pd_role_switch(s, req)
+            self.assertFalse(out.success)
+            self.assertTrue(out.safe_to_restore)
+            s.teardown_disaggregation.assert_not_called()
+            compute_bs.reset_mock()
+            compute_bs.return_value = [1]
+            s.tp_worker.get_decode_cuda_graph_bs.return_value = [1]
+            out = Scheduler.handle_pd_role_switch(s, req)
+            self.assertTrue(out.success, out.message)
+            compute_bs.assert_called_once_with((1, 256))
+            group.all_gather_object.assert_called_with((None, ("prefill", (1,))))
+            s.tp_worker.ensure_decode_cuda_graphs.assert_called_once_with((1,))
 
     def test_rejected_when_not_idle(self):
         s = self._scheduler(DisaggregationMode.PREFILL, idle=False)
@@ -802,6 +843,12 @@ class TestStartupDecodeGraphReuse(unittest.TestCase):
                     runner.decode_cuda_graph_captured = False
                     runner.decode_cuda_graph_capture_bs = []
                     runner.init_decode_cuda_graph = MagicMock()
+                    runner.device = "cpu"
+                    runner.req_to_token_pool = SimpleNamespace(size=16)
+                    runner.decode_num_tokens_per_req = MagicMock(return_value=1)
+                    runner.decode_graph_gather_requirements = MagicMock(
+                        return_value=(False, False)
+                    )
                     capture = SimpleNamespace(
                         eager_runner=MagicMock(),
                         prefill=SimpleNamespace(runner=None),
@@ -819,12 +866,13 @@ class TestStartupDecodeGraphReuse(unittest.TestCase):
                         TpModelWorker.get_decode_cuda_graph_bs(worker),
                         [1, 2, 4] if graph is not None else [],
                     )
-                    runner.ensure_decode_cuda_graphs()
+                    runner.ensure_decode_cuda_graphs((1, 8))
                     if graph is not None:
                         runner.init_decode_cuda_graph.assert_not_called()
                         self.assertIs(runner.decode_cuda_graph_runner, graph)
                     else:
-                        runner.init_decode_cuda_graph.assert_called_once_with()
+                        runner.init_decode_cuda_graph.assert_called_once_with((1, 8))
+                        self.assertGreaterEqual(runner.graph_shared_output.max_rows, 8)
                 finally:
                     rc.reset_context()
 

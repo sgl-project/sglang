@@ -740,6 +740,14 @@ class ExecGraph(msgspec.Struct):
     _NS_PATH = "exec.graph"
 
     # -------------------------------------------------------------------------
+    # PD role switching
+    # -------------------------------------------------------------------------
+    mega_moe_decode_row_multiplier = Derived(
+        fn="sglang.srt.arg_groups.mega_moe_hook.mega_moe_decode_row_multiplier",
+        doc="Per-rank MegaMoE decode row multiplier as (numerator, denominator).",
+    )
+
+    # -------------------------------------------------------------------------
     # Cuda graphs
     # -------------------------------------------------------------------------
     cuda_graph_config: A[

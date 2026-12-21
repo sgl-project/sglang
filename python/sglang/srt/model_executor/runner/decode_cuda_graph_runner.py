@@ -96,6 +96,7 @@ from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     BaseCudaGraphRunner,
     freeze_gc,
     get_batch_sizes_to_capture,
+    get_compile_batch_sizes,
 )
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
     capture_with_flashinfer_replay,
@@ -310,6 +311,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         speculative_num_steps: Optional[int] = None,
         speculative_num_draft_tokens: Optional[int] = None,
         record_nolora_graph: bool = False,
+        capture_bs: tuple[int, ...] | None = None,
     ):
         super().__init__(model_runner)
         # The env only opts in to the automatic LoRA variant pair; explicit
@@ -417,11 +419,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._resolve_attention_variant = self.attention_graph_variants.select
 
         # --- bucket sizes ---------------------------------------------
-        self.capture_bs, self.compile_bs = get_batch_sizes_to_capture(
-            model_runner,
-            self.captured_req_width,
-            gathered_buffer_required=self.require_gathered_buffer,
-        )
+        if capture_bs is None:
+            self.capture_bs, self.compile_bs = get_batch_sizes_to_capture(
+                model_runner,
+                self.captured_req_width,
+                gathered_buffer_required=self.require_gathered_buffer,
+            )
+        else:
+            # The PD preflight already agreed on these exact buckets across ranks.
+            self.capture_bs = list(capture_bs)
+            self.compile_bs = get_compile_batch_sizes(capture_bs)
         self.max_bs = max(self.capture_bs)
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
