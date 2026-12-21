@@ -291,10 +291,18 @@ class TestMlaDCPMatchesFullAttention(CustomTestCase):
             device=device,
             req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
             kv_layers=SimpleNamespace(read=lambda _: SimpleNamespace(key=lambda: kv)),
+            workspace_decode=torch.empty(0, device=device, dtype=torch.uint8),
+            workspace_prefill=torch.empty(0, device=device, dtype=torch.uint8),
+            _MLA_DECODE_NUM_KV_SPLITS=XPUAttentionBackend._MLA_DECODE_NUM_KV_SPLITS,
         )
-        backend._ensure_mla_workspaces = MethodType(
-            XPUAttentionBackend._ensure_mla_workspaces, backend
-        )
+        for name in (
+            "_mla_workspace_kwargs",
+            "_check_mla_workspace_size",
+            "_ensure_mla_decode_workspace",
+            "_ensure_mla_prefill_workspace",
+        ):
+            method = getattr(XPUAttentionBackend, name)
+            setattr(backend, name, MethodType(method, backend))
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             batch_size=bs,

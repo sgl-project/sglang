@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
-from sglang.srt.disaggregation.common.dcp_pack import (
+from sglang.srt.disaggregation.common.dcp.pack import (
     dcp_pack_buffer_bytes,
     init_dcp_pack_buffers,
 )

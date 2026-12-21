@@ -6,11 +6,11 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.common.dcp_pack import (
+from sglang.srt.disaggregation.common.dcp.pack import (
     dcp_pack_buffer_bytes,
     try_pack_dcp_src,
 )
-from sglang.srt.disaggregation.common.utils import (
+from sglang.srt.disaggregation.common.dcp.plan import (
     build_dcp_token_transfer_plan,
     dcp_pack_windows,
 )
@@ -286,11 +286,11 @@ class TestTryDcpPack(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.device_stream_context",
+                "sglang.srt.disaggregation.common.dcp.pack.device_stream_context",
                 return_value=nullcontext(),
             ),
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.copy_mla_rows_into_pack"
+                "sglang.srt.disaggregation.common.dcp.pack.copy_mla_rows_into_pack"
             ) as copy_mock,
         ):
             packed = mgr._pack_dcp_rank_once(buf, dst, src, {})
@@ -330,11 +330,11 @@ class TestTryDcpPack(CustomTestCase):
         )()
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.device_stream_context",
+                "sglang.srt.disaggregation.common.dcp.pack.device_stream_context",
                 return_value=nullcontext(),
             ),
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.copy_mla_rows_into_pack"
+                "sglang.srt.disaggregation.common.dcp.pack.copy_mla_rows_into_pack"
             ) as copy_mock,
         ):
             packed = try_pack_dcp_src(
@@ -448,7 +448,7 @@ class TestDcpPackPlatformGate(CustomTestCase):
     )
 
     def test_gate_admits_cuda_and_xpu_whatever_the_index(self):
-        from sglang.srt.disaggregation.common.dcp_pack import dcp_pack_supported
+        from sglang.srt.disaggregation.common.dcp.pack import dcp_pack_supported
 
         # "xpu:0" is what get_device().device hands the caller; the index must
         # change no decision either way.
@@ -460,7 +460,7 @@ class TestDcpPackPlatformGate(CustomTestCase):
                 self.assertFalse(dcp_pack_supported(device_type))
 
     def test_excluded_device_allocates_no_pack_buffer(self):
-        from sglang.srt.disaggregation.common.dcp_pack import init_dcp_pack_buffers
+        from sglang.srt.disaggregation.common.dcp.pack import init_dcp_pack_buffers
 
         for device_type in ("cpu", "hpu"):
             with self.subTest(device_type=device_type):
@@ -473,7 +473,7 @@ class TestDcpPackPlatformGate(CustomTestCase):
 
     def test_the_geometry_itself_is_packable(self):
         """So the empty return above is the platform gate, not a sizing failure."""
-        from sglang.srt.disaggregation.common.dcp_pack import dcp_pack_buffer_bytes
+        from sglang.srt.disaggregation.common.dcp.pack import dcp_pack_buffer_bytes
 
         self.assertGreater(
             dcp_pack_buffer_bytes(self.KV_ARGS.kv_item_lens, 64, 512, 2), 0
