@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 import torch
 
@@ -55,3 +57,7 @@ def test_verify_conv_stable_intermediate_rows(monkeypatch, index_dtype, state_dt
         fused_qwen4_verify_conv(
             *args, indexed_cache, intermediate_state_indices=rows.float()
         )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
