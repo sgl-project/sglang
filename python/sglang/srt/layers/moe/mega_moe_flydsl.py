@@ -536,19 +536,16 @@ def _shared_expert_fits_shared_in(moe: DeepseekV2MoE) -> bool:
     """What aiter's shared_in cannot check of the layer: an unfused shared expert
     on (16, 16)-preshuffled MXFP8 weights without bias, and a routed scale folded
     into the top-k weights, since nothing may scale routed + shared afterwards."""
-    fits = getattr(moe, "_mega_shared_in_fits", None)
-    if fits is None:
-        mlp = getattr(moe, "shared_experts", None)
-        fits = moe._mega_shared_in_fits = bool(
-            mlp is not None
-            and moe.num_fused_shared_experts == 0
-            and moe.routed_scaling_factor_fused_in_topk
-            and all(
-                getattr(proj, "mxfp8_aiter_preshuffled", False) and proj.bias is None
-                for proj in (mlp.gate_up_proj, mlp.down_proj)
-            )
+    mlp = moe.shared_experts
+    return (
+        mlp is not None
+        and moe.num_fused_shared_experts == 0
+        and moe.routed_scaling_factor_fused_in_topk
+        and all(
+            getattr(proj, "mxfp8_aiter_preshuffled", False) and proj.bias is None
+            for proj in (mlp.gate_up_proj, mlp.down_proj)
         )
-    return fits
+    )
 
 
 def _mega_call_plan(moe: DeepseekV2MoE, num_rows: int, forward_batch):

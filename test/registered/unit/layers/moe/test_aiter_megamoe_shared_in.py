@@ -84,7 +84,10 @@ def _moe(rows=4):
         num_fused_shared_experts=0,
         experts=SimpleNamespace(num_experts=EXPERTS),
         shared_experts=SimpleNamespace(gate_up_proj=_proj(), down_proj=_proj()),
-        gate=lambda h: torch.zeros(h.shape[0], EXPERTS),
+        gate=Mock(
+            side_effect=lambda h: torch.zeros(h.shape[0], EXPERTS),
+            e_score_correction_bias_vl=None,
+        ),
         topk=topk,
         is_hash=False,
         layer_id=0,
