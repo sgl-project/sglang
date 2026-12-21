@@ -29,6 +29,20 @@ from sglang.srt.layers.deep_gemm_wrapper import compile_utils
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+def _patch_sail_runner(stack, runner_module, ep_module):
+    for module in (runner_module, ep_module):
+        for name, value in (
+            ("dispose_tensor", lambda x: None),
+            ("get_parallel", lambda: SimpleNamespace(tp_group=None)),
+            ("use_symmetric_memory", lambda *a, **kw: nullcontext()),
+            ("is_allocation_symmetric", lambda: False),
+        ):
+            stack.enter_context(patch.object(module, name, value))
+    # Only the SAIL core branches on the platform; the shared runner
+    # keeps the upstream path.
+    stack.enter_context(patch.object(ep_module, "_is_sail", True))
+
+
 class TestDeepGemmMaskedActivationContract(CustomTestCase):
     def test_oai_validation_and_unsupported_mxfp4_fail_before_launch(self):
         """Invalid activation combinations must raise instead of degrading to plain
@@ -198,17 +212,7 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
                     stack.enter_context(
                         self.subTest(variant=variant, interleaved=interleaved)
                     )
-                    for module in (runner_module, ep_module):
-                        for name, value in (
-                            ("dispose_tensor", lambda x: None),
-                            ("get_parallel", lambda: SimpleNamespace(tp_group=None)),
-                            ("use_symmetric_memory", lambda *a, **kw: nullcontext()),
-                            ("is_allocation_symmetric", lambda: False),
-                        ):
-                            stack.enter_context(patch.object(module, name, value))
-                    # Only the SAIL core branches on the platform; the shared runner
-                    # keeps the upstream path.
-                    stack.enter_context(patch.object(ep_module, "_is_sail", True))
+                    _patch_sail_runner(stack, runner_module, ep_module)
                     stack.enter_context(patch.object(sail_entrypoint, gemm_name, gemm))
                     for flag in (
                         "DEEPGEMM_SCALE_UE8M0",
@@ -326,17 +330,7 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
 
                 with ExitStack() as stack:
                     stack.enter_context(self.subTest(variant=variant, alpha=alpha))
-                    for module in (runner_module, ep_module):
-                        for name, value in (
-                            ("dispose_tensor", lambda x: None),
-                            ("get_parallel", lambda: SimpleNamespace(tp_group=None)),
-                            ("use_symmetric_memory", lambda *a, **kw: nullcontext()),
-                            ("is_allocation_symmetric", lambda: False),
-                        ):
-                            stack.enter_context(patch.object(module, name, value))
-                    # Only the SAIL core branches on the platform; the shared runner
-                    # keeps the upstream path.
-                    stack.enter_context(patch.object(ep_module, "_is_sail", True))
+                    _patch_sail_runner(stack, runner_module, ep_module)
                     stack.enter_context(patch.object(sail_entrypoint, gemm_name, gemm))
                     stack.enter_context(
                         patch.object(
@@ -424,17 +418,7 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
             raise AssertionError("masked bf16 SiTU must not run oai-swiglu")
 
         with ExitStack() as stack:
-            for module in (runner_module, ep_module):
-                for name, value in (
-                    ("dispose_tensor", lambda x: None),
-                    ("get_parallel", lambda: SimpleNamespace(tp_group=None)),
-                    ("use_symmetric_memory", lambda *a, **kw: nullcontext()),
-                    ("is_allocation_symmetric", lambda: False),
-                ):
-                    stack.enter_context(patch.object(module, name, value))
-            # Only the SAIL core branches on the platform; the shared runner keeps
-            # the upstream path.
-            stack.enter_context(patch.object(ep_module, "_is_sail", True))
+            _patch_sail_runner(stack, runner_module, ep_module)
             stack.enter_context(
                 patch.object(
                     sail_entrypoint,
@@ -496,17 +480,7 @@ class TestDeepGemmMaskedActivationContract(CustomTestCase):
             raise AssertionError("must not use the shared wrapper")
 
         with ExitStack() as stack:
-            for module in (runner_module, ep_module):
-                for name, value in (
-                    ("dispose_tensor", lambda x: None),
-                    ("get_parallel", lambda: SimpleNamespace(tp_group=None)),
-                    ("use_symmetric_memory", lambda *a, **kw: nullcontext()),
-                    ("is_allocation_symmetric", lambda: False),
-                ):
-                    stack.enter_context(patch.object(module, name, value))
-            # Only the SAIL core branches on the platform; the shared runner keeps
-            # the upstream path.
-            stack.enter_context(patch.object(ep_module, "_is_sail", True))
+            _patch_sail_runner(stack, runner_module, ep_module)
             stack.enter_context(
                 patch.object(runner_module, "_varlen_deep_gemm_silu_mul_quant", act)
             )
@@ -1380,6 +1354,9 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
             pre_permute_deepep_ll_to_deep_gemm,
         )
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.token_dispatcher.deepep import (
+            DeepEPLLDispatchOutput,
+        )
 
         ids = torch.tensor([[1, 0]], dtype=torch.int32)
         weights = torch.tensor([[0.25, 0.75]])
@@ -1393,7 +1370,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
             scale = None if scale_width is None else torch.empty((2, 3, scale_width))
             state = {}
             payload = pre_permute_deepep_ll_to_deep_gemm(
-                (x, scale, ids, weights, counts, 1),
+                DeepEPLLDispatchOutput(x, scale, ids, weights, counts, 1),
                 None,
                 MoeRunnerConfig(top_k=2),
                 state,

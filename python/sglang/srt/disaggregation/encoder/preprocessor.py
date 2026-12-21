@@ -336,7 +336,13 @@ class EncoderPreprocessor:
                 with decoding_admitted_media(
                     data if content_hash is not None else None
                 ):
-                    img, _ = load_image(data, gpu_image_decode)
+                    img, _ = load_image(
+                        data,
+                        gpu_image_decode,
+                        apply_exif_orientation=(
+                            self.encoder_media_processor_config.apply_exif_orientation
+                        ),
+                    )
                 if (
                     discard_alpha_channel
                     and not isinstance(img, torch.Tensor)

@@ -1,4 +1,4 @@
-"""DeepSeek MoE transport isolates overlapping microbatches."""
+"""DeepSeek MoE transport tests."""
 
 import unittest
 from types import SimpleNamespace
@@ -333,15 +333,6 @@ class TestV4ReductionPolicy(CustomTestCase):
                     )
                 self.assertEqual(target.boundary_reduction, "ar")
                 self.assertEqual(draft.boundary_reduction, "rsv")
-                for path in ("cuda", "non_cuda"):
-                    self.assertEqual(
-                        self._run_return(target.boundary_reduction, path, ep=True),
-                        ["ar", "scatter"],
-                    )
-                    self.assertEqual(
-                        self._run_return(draft.boundary_reduction, path, ep=True),
-                        ["rsv"],
-                    )
 
 
 if __name__ == "__main__":

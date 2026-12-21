@@ -41,10 +41,10 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.arcee import ArceeForCausalLM
 from sglang.srt.models.siglip2 import Siglip2Model
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.modality import MultimodalInputFormat
 
 
@@ -402,6 +402,15 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
                     for i, seq_len in enumerate(forward_batch.extend_seq_lens_cpu)
                     if forward_batch.mm_inputs[i] is not None
                 ]
+                owner_rids = (
+                    None
+                    if forward_batch.rids is None
+                    else [
+                        rid
+                        for i, rid in enumerate(forward_batch.rids)
+                        if forward_batch.mm_inputs[i] is not None
+                    ]
+                )
                 input_embeds, _ = embed_mm_inputs(
                     mm_inputs_list=mm_inputs_list,
                     extend_prefix_lens=extend_prefix_lens,
@@ -409,6 +418,7 @@ class Cosmos3EdgeForConditionalGeneration(ArceeForCausalLM):
                     input_ids=input_ids,
                     input_embedding=self.get_input_embeddings(),
                     multimodal_model=self,
+                    owner_rids=owner_rids,
                 )
 
                 for mm_input in mm_inputs_list:
