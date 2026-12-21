@@ -4116,38 +4116,46 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def _on_register(self, decode_kv_args: KVArgsRegisterInfo) -> None:
         mooncake_session_id = decode_kv_args.mooncake_session_id
-        decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
-            decode_kv_args.dst_dcp_size,
-            decode_kv_args.dst_dcp_rank,
-        )
-        if decode_kv_args.requires_dcp_relayout:
-            num_entries = len(self.kv_args.kv_item_lens)
-            num_draft = self.kv_args.num_draft_entries
-            dst_item_lens: List[Optional[int]] = [decode_kv_args.dst_kv_item_len] * (
-                num_entries - num_draft
-            ) + [None] * num_draft
-            if is_npu() and decode_kv_args.dst_kv_item_lens:
-                dst_item_lens = decode_kv_args.dst_kv_item_lens
-                if self.kv_args.kv_layer_ids or decode_kv_args.dst_kv_layer_ids:
-                    dst_indices = resolve_dcp_dst_entry_indices(
-                        self.kv_args.kv_layer_ids,
-                        decode_kv_args.dst_kv_layer_ids,
-                        num_entries,
-                        len(dst_item_lens),
-                    )
-                    dst_item_lens = [dst_item_lens[j] for j in dst_indices]
-                else:
-                    _, dst_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
-                        self.kv_args.kv_item_lens, dst_item_lens
-                    )
-            decode_kv_args.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
-                dst_item_lens,
+        try:
+            decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
                 decode_kv_args.dst_dcp_size,
-                draft_rows_collapsed=decode_kv_args.dst_draft_rows_dcp_collapsed,
+                decode_kv_args.dst_dcp_rank,
             )
-            self._init_dcp_pack_buffers_once(
-                decode_kv_args.dst_dcp_size, include_draft=True
+            if decode_kv_args.requires_dcp_relayout:
+                num_entries = len(self.kv_args.kv_item_lens)
+                num_draft = self.kv_args.num_draft_entries
+                dst_item_lens: List[Optional[int]] = [
+                    decode_kv_args.dst_kv_item_len
+                ] * (num_entries - num_draft) + [None] * num_draft
+                if is_npu() and decode_kv_args.dst_kv_item_lens:
+                    dst_item_lens = decode_kv_args.dst_kv_item_lens
+                    if self.kv_args.kv_layer_ids or decode_kv_args.dst_kv_layer_ids:
+                        dst_indices = resolve_dcp_dst_entry_indices(
+                            self.kv_args.kv_layer_ids,
+                            decode_kv_args.dst_kv_layer_ids,
+                            num_entries,
+                            len(dst_item_lens),
+                        )
+                        dst_item_lens = [dst_item_lens[j] for j in dst_indices]
+                    else:
+                        _, dst_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
+                            self.kv_args.kv_item_lens, dst_item_lens
+                        )
+                decode_kv_args.dcp_token_item_lens = self.prepare_dcp_token_item_lens(
+                    dst_item_lens,
+                    decode_kv_args.dst_dcp_size,
+                    draft_rows_collapsed=decode_kv_args.dst_draft_rows_dcp_collapsed,
+                )
+                self._init_dcp_pack_buffers_once(
+                    decode_kv_args.dst_dcp_size, include_draft=True
+                )
+        except (RuntimeError, ValueError) as exc:
+            logger.error(
+                "Rejecting registration from decode session %s: %s",
+                mooncake_session_id,
+                exc,
             )
+            return
         layout_mismatch = self._publish_peer_registration(
             mooncake_session_id, decode_kv_args
         )
