@@ -299,6 +299,16 @@ class TestGlm4vDecodeImageSizes(CustomTestCase):
         # 2. Override max_image_tokens=64 -> 560x280 shrinks to 50 tokens
         proc_small = self._make_processor({"max_image_tokens": 64})
         self.assertTrue(proc_small.supports_image_size_only_decode)
+        # Even with identical hf_config and mm_process_config, differing effective
+        # image_processor parameters must produce distinct processor fingerprints.
+        from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
+
+        proc_alt = self._make_processor()
+        proc_alt._processor.image_processor.max_image_tokens = 64
+        self.assertNotEqual(
+            build_processor_fingerprint(proc_default, proc_default.hf_config),
+            build_processor_fingerprint(proc_alt, proc_alt.hf_config),
+        )
         out_small = asyncio.run(
             proc_small.process_mm_data_from_image_sizes_async(
                 image_sizes=[ImageSizeSpec(560, 280, _SHA)],

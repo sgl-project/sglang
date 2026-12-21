@@ -404,6 +404,72 @@ def resolve_multimodal_item_hash(
     )
 
 
+_EFFECTIVE_SUBPROCESSOR_ATTRS = (
+    "size",
+    "min_pixels",
+    "max_pixels",
+    "patch_size",
+    "merge_size",
+    "spatial_merge_size",
+    "temporal_patch_size",
+    "max_image_tokens",
+    "min_dynamic_patch",
+    "max_dynamic_patch",
+    "max_long_side_pixel",
+    "shortest_edge",
+    "longest_edge",
+    "resample",
+    "do_resize",
+    "do_rescale",
+    "rescale_factor",
+    "do_normalize",
+    "image_mean",
+    "image_std",
+    "fps",
+    "max_frames",
+)
+
+
+def _json_safe_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe_value(v) for k, v in value.items()}
+    return str(value)
+
+
+def _effective_subprocessor_configs(processor: Any) -> dict[str, Any]:
+    """Capture effective HF image/video/feature sub-processor parameters."""
+    hf_proc = getattr(processor, "_processor", None)
+    if hf_proc is None:
+        return {}
+    configs: dict[str, Any] = {}
+    for name in ("image_processor", "video_processor", "feature_extractor"):
+        sub = getattr(hf_proc, name, None)
+        if sub is None:
+            continue
+        entry: dict[str, Any] = {}
+        to_dict = getattr(sub, "to_dict", None)
+        if callable(to_dict):
+            try:
+                raw = to_dict()
+                if isinstance(raw, Mapping):
+                    entry = _json_safe_value(raw)
+            except Exception:
+                entry = {}
+        if not entry:
+            for attr in _EFFECTIVE_SUBPROCESSOR_ATTRS:
+                if hasattr(sub, attr):
+                    val = getattr(sub, attr)
+                    if not callable(val):
+                        entry[attr] = _json_safe_value(val)
+        if entry:
+            configs[name] = entry
+    return configs
+
+
 def build_processor_fingerprint(
     processor: Any,
     hf_config: Any,
@@ -433,6 +499,7 @@ def build_processor_fingerprint(
         "model_revision": get_model().revision,
         "processor_revision": get_model().revision,
         "mm_process_config": get_mm().mm_process_config or {},
+        "effective_subprocessors": _effective_subprocessor_configs(processor),
         "processor": processor_payload,
         "extra": extra or {},
     }
