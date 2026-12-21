@@ -298,6 +298,21 @@ def unshuffle_aiter_fp8_weight(weight: torch.Tensor) -> torch.Tensor:
     )
 
 
+def is_block_fp8_linear(layer: torch.nn.Module) -> bool:
+    """Whether ``layer`` runs Fp8LinearMethod's 128x128 block-FP8 path on
+    e4m3fn weights (not Marlin, not the MXFP8 view)."""
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+    method = getattr(layer, "quant_method", None)
+    return (
+        isinstance(method, Fp8LinearMethod)
+        and not method.use_mxfp8
+        and not method.use_marlin
+        and method.weight_block_size == [128, 128]
+        and layer.weight.dtype == torch.float8_e4m3fn
+    )
+
+
 def materialize_bpreshuffle_fp8_scale_tuple(
     value: Tuple[torch.Tensor, ...],
 ) -> Tuple[torch.Tensor, ...]:

@@ -12,8 +12,11 @@ stub in symbol resolution.
 """
 
 import ctypes
+import logging
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def _loaded_hip_runtime():
@@ -32,3 +35,8 @@ if torch.version.hip is not None:
     _hip_runtime = _loaded_hip_runtime()
     if _hip_runtime is not None:
         ctypes.CDLL(_hip_runtime, mode=ctypes.RTLD_GLOBAL)
+    else:
+        logger.warning(
+            "libamdhip64.so is not mapped in this process; AITER kernels loaded "
+            "after TileLang may read a misaligned hipDeviceProp_t."
+        )

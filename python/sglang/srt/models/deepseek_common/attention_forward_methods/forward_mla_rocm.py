@@ -34,9 +34,9 @@ from sglang.srt.layers.dcp.layout import (
 from sglang.srt.layers.dcp.prefill_route import DcpOwnedRoute
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
-from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
+    is_block_fp8_linear,
     materialize_bpreshuffle_fp8_scale_tuple,
     view_aiter_fused_rms_transposed_fp8_scale_tuple,
 )
@@ -1387,9 +1387,9 @@ class DeepseekMLARocmForwardMixin:
         return dcp_projects_before_merge(
             w_vc_replicated=self.w_vc_qrep is not None,
             o_proj_takes_bf16=isinstance(
-                self.o_proj.quant_method,
-                (UnquantizedLinearMethod, Fp8LinearMethod),
-            ),
+                self.o_proj.quant_method, UnquantizedLinearMethod
+            )
+            or is_block_fp8_linear(self.o_proj),
             kv_b_lora_active=is_kv_b_lora_active(self)
             or _SGLANG_EXPERIMENTAL_LORA_OPTI,
         )

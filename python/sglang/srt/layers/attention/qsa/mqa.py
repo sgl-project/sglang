@@ -21,7 +21,9 @@ except ImportError:
     pass
 
 try:
-    import sglang.kernels.tilelang_hip_preload  # noqa: F401  # isort: skip
+    import sglang.kernels.tilelang_hip_preload  # noqa: F401
+
+    # isort: split
     import tilelang
     from tilelang import language as T
 

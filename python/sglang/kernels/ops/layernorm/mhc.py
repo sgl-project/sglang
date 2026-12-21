@@ -168,6 +168,8 @@ def _load_tilelang():
     if _real_tilelang is None:
         with _tilelang_load_lock:
             if _real_tilelang is None:
+                import sglang.kernels.tilelang_hip_preload  # noqa: F401
+
                 try:
                     new_tilelang = importlib.import_module("tilelang")
                     new_T = importlib.import_module("tilelang.language")

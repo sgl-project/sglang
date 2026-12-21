@@ -3154,16 +3154,16 @@ class ModelRunner:
 
 
 def _is_block_fp8(layer: torch.nn.Module) -> bool:
-    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.layers.quantization.fp8_utils import is_block_fp8_linear
 
-    method = layer.quant_method
-    return (
-        isinstance(method, Fp8LinearMethod)
-        and not method.use_mxfp8
-        and not method.use_marlin
-        and method.weight_block_size == [128, 128]
-        and layer.weight.dtype == torch.float8_e4m3fn
-    )
+    if not is_block_fp8_linear(layer):
+        return False
+    if getattr(layer, "aiter_bpreshuffled", False):
+        # _gather_block_fp8_linear unshuffles the (16, 16) layout, which needs
+        # N % 16 == 0 and K % 32 == 0; any other shape keeps the Q all-gather.
+        n, k = layer.weight.shape[-2:]
+        return n % 16 == 0 and k % 32 == 0
+    return True
 
 
 def _gather_block_fp8_linear(layer: torch.nn.Module, group) -> torch.nn.Module:

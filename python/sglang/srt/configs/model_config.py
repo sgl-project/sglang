@@ -2635,17 +2635,31 @@ class ModelConfig:
         BF16 experts (GLM-5.2 MXFP4): Mxfp4Config quantizes the draft's FusedMoE
         experts online and keeps every linear layer BF16 on HIP. A checkpoint that
         already quantizes them (GLM-5.3 MXFP4) keeps its quark draft."""
-        return (
+        if not (
             self.is_draft_model
             and self.is_draft_quantization_explicit
             and is_hip()
             and self.quantization == "mxfp4"
             and checkpoint_quant_method == "quark"
-            and any(
-                ".mlp.experts." in name
-                for name in (quant_cfg or {}).get("exclude") or ()
+        ):
+            return False
+        bf16_experts = [
+            name
+            for name in (quant_cfg or {}).get("exclude") or ()
+            if ".mlp.experts." in name
+        ]
+        if bf16_experts:
+            logger.info_once(
+                "Draft mxfp4 over quark: the checkpoint excludes the MoE experts "
+                f"from quantization ({bf16_experts[:3]}), so they are quantized to "
+                "MXFP4 online."
             )
-        )
+        else:
+            logger.info_once(
+                "Draft mxfp4 over quark: no quark exclude entry contains "
+                "'.mlp.experts.', so the draft keeps the checkpoint's quark experts."
+            )
+        return bool(bf16_experts)
 
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:

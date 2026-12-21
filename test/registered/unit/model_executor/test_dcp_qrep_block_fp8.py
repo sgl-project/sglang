@@ -1,0 +1,54 @@
+"""Which block-FP8 linears the DCP owned route takes: --dcp-replicate-q-proj
+gathers q_b_proj only when an aiter-preshuffled weight can be unshuffled, and
+project-before-merge admits the same block-FP8 o_proj (not Marlin or MXFP8)."""
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+maybe_stub_sgl_kernel()
+
+import unittest  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+import torch  # noqa: E402
+
+from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod  # noqa: E402
+from sglang.srt.layers.quantization.fp8_utils import is_block_fp8_linear  # noqa: E402
+from sglang.srt.model_executor.model_runner import _is_block_fp8  # noqa: E402
+
+
+def _layer(n=256, k=512, *, preshuffled=False, marlin=False, mxfp8=False):
+    method = object.__new__(Fp8LinearMethod)
+    method.use_marlin = marlin
+    method.use_mxfp8 = mxfp8
+    method.weight_block_size = [128, 128]
+    layer = SimpleNamespace(
+        quant_method=method,
+        weight=torch.empty(n, k, dtype=torch.float8_e4m3fn),
+    )
+    if preshuffled:
+        layer.aiter_bpreshuffled = True
+    return layer
+
+
+class TestDcpQrepBlockFp8(CustomTestCase):
+    def test_block_fp8_linear(self):
+        self.assertTrue(is_block_fp8_linear(_layer()))
+        self.assertFalse(is_block_fp8_linear(_layer(marlin=True)))
+        self.assertFalse(is_block_fp8_linear(_layer(mxfp8=True)))
+        bf16 = _layer()
+        bf16.weight = torch.empty(256, 512, dtype=torch.bfloat16)
+        self.assertFalse(is_block_fp8_linear(bf16))
+
+    def test_preshuffled_q_b_proj_needs_the_aiter_tile(self):
+        self.assertTrue(_is_block_fp8(_layer(preshuffled=True)))
+        self.assertTrue(_is_block_fp8(_layer(n=136, k=512)))
+        self.assertFalse(_is_block_fp8(_layer(n=136, k=512, preshuffled=True)))
+        self.assertFalse(_is_block_fp8(_layer(n=256, k=528, preshuffled=True)))
+        self.assertFalse(_is_block_fp8(_layer(preshuffled=True, marlin=True)))
+
+
+if __name__ == "__main__":
+    unittest.main()

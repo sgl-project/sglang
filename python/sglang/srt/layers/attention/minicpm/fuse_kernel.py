@@ -1,12 +1,9 @@
 import math
 from functools import partial
 
-# isort: off
-# Promote the real HIP runtime before TileLang's stub enters the global
-# symbol scope; it has to stay above `import tilelang`.
 import sglang.kernels.tilelang_hip_preload  # noqa: F401
 
-# isort: on
+# isort: split
 import tilelang
 import tilelang.language as T
 import tilelang.math
