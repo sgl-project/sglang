@@ -13,29 +13,18 @@ warm-up or graph capture in practice); the opt-out restores the previous kernels
 
 from __future__ import annotations
 
-import functools
-
 import torch
 
+from sglang.srt.batch_invariant_ops.flashinfer_support import flashinfer_bi_supported
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.mxfp8_input import (
     batch_invariant_or_deterministic,
 )
-from sglang.srt.utils.device import is_flashinfer_available
-
-# Compute capabilities of FlashInfer's batch-invariant quantizer and GEMM kernels.
-_FLASHINFER_BI_QUANT_ARCHS = ((10, 0), (10, 3), (10, 7))
 
 
-@functools.lru_cache(maxsize=None)
 def flashinfer_bi_quant_supported(device_index: int) -> bool:
-    if not is_flashinfer_available():
-        return False
-    from flashinfer.batch_invariant import is_supported_device
-
-    return is_supported_device(
-        torch.device("cuda", device_index), _FLASHINFER_BI_QUANT_ARCHS
-    )
+    # The gate also selects the batch-invariant MXFP8 GEMM, so it needs both lists.
+    return flashinfer_bi_supported(device_index, "mxfp8_quantize", "mm_mxfp8")
 
 
 def flashinfer_bi_quant_device_ok(device: torch.device) -> bool:
