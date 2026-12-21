@@ -1233,11 +1233,14 @@ class BufferModePipeline:
             list(entry.keys_by_pool[PoolName.KV]) if intent.pool == PoolName.KV else []
         )
         prefix_keys = snapshot.prefix_keys
-        if intent.pool in {c.pool_name for c in self._swa_components()}:
+        if intent.pool != PoolName.KV and any(
+            t.name == intent.pool and t.hit_policy == PoolHitPolicy.TRAILING_PAGES
+            for t in storage_xfers
+        ):
             keys = entry.keys_by_pool[intent.pool]
             skipped_pages = len(snapshot.hash_values) - len(keys)
             if skipped_pages > 0:
-                # A pool-only suffix starts after the omitted node pages.
+                # A trailing pool-only write starts after the omitted node pages.
                 prefix_keys = self._cache.cache_controller.extend_storage_prefix(
                     prefix_keys, snapshot.hash_values[:skipped_pages]
                 )

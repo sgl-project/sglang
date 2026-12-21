@@ -727,6 +727,79 @@ class TestBufferModeSidecar(unittest.TestCase):
         )
         self.assertEqual(cache.prefetch_loaded_storage_start_by_reqid[req_id], 0)
 
+    def test_mamba_trailing_backup_extends_storage_prefix_keys(self):
+        """A multi-page node's Mamba trailing-page backup must extend
+        prefix_keys over the skipped leading pages so write and read chains
+        agree under --hicache-storage-pass-prefix-keys, while non-trailing
+        pool writes keep the node's base prefix_keys."""
+        from sglang.srt.mem_cache.buffer_mode.pipeline import (
+            _UnifiedBackupIntent,
+            _UnifiedBufferBackupEntry,
+        )
+
+        hashes = ["page-0", "page-1", "page-2"]
+        snapshot = BufferBackupSnapshot(
+            node_id=7,
+            parent_node_id=3,
+            parent_is_root=False,
+            parent_last_hash="page-p",
+            hash_values=hashes,
+            key=RadixKey(array("q", [1, 2, 3, 4, 5, 6])),
+            prefix_keys=["page-p"],
+        )
+
+        cases = (
+            (
+                PoolName.MAMBA,
+                PoolHitPolicy.TRAILING_PAGES,
+                ["page-2"],
+                ["page-p", "page-0", "page-1"],
+            ),
+            (
+                PoolName.DEEPSEEK_V4_C4_INDEXER_STATE,
+                PoolHitPolicy.BLOCK_GROUPS,
+                ["page-0"],
+                ["page-p"],
+            ),
+        )
+        for pool, policy, keys, expected_prefix in cases:
+            with self.subTest(pool=pool, policy=policy):
+                cache = MagicMock()
+                cache.cache_controller.extend_storage_prefix.side_effect = (
+                    lambda base, extra: list(base) + list(extra)
+                )
+                cache.cache_controller.write_storage.return_value = 55
+                pipeline = BufferModePipeline.__new__(BufferModePipeline)
+                pipeline._cache = cache
+                pipeline._swa_component = None
+                pipeline._further_window_components = ()
+                transfer = PoolTransfer(
+                    name=pool,
+                    host_indices=torch.arange(1, dtype=torch.int64),
+                    keys=keys,
+                    hit_policy=policy,
+                )
+                intent = _UnifiedBackupIntent(
+                    snapshot=snapshot, pool=pool, keys=list(keys)
+                )
+                pipeline.ongoing_write_through = {
+                    -1: _UnifiedBufferBackupEntry(
+                        intent=intent,
+                        lock_params=None,
+                        host_indices=torch.empty(0, dtype=torch.int64),
+                        occupied_units=1,
+                        aux_xfers=[transfer],
+                        keys_by_pool={pool: list(keys)},
+                    )
+                }
+                pipeline.ongoing_backup = {}
+
+                pipeline.finish_backup_ack(-1)
+
+                call = cache.cache_controller.write_storage.call_args
+                self.assertEqual(call.args[2], [])
+                self.assertEqual(call.args[3], expected_prefix)
+
 
 if __name__ == "__main__":
     unittest.main()
