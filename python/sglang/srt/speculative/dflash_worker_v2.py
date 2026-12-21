@@ -3119,8 +3119,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         seq_lens_pre_verify: torch.Tensor,
         seq_lens_post_verify: torch.Tensor,
         commit_lens: torch.Tensor,
+        state_slots=None,
+        commit_buffers: Optional[tuple] = None,
     ) -> None:
         """Commit Mamba intermediate states for accepted verify steps.
+        ``state_slots`` / ``commit_buffers``: the post-verify graph's staged copies.
 
         During TARGET_VERIFY, Mamba kernels run with `disable_state_update=True` and
         cache per-step intermediate states. After acceptance, we need to commit the
@@ -3133,14 +3136,18 @@ class DFlashWorkerV2(BaseSpecWorker):
         mamba_steps_to_track = None
         if self._use_commit_metadata:
             bs = commit_lens.numel()
-            if (
+            if commit_buffers is None and (
                 self._mamba_commit_buffers is None
                 or self._mamba_commit_buffers[0].numel() < bs
             ):
                 self._mamba_commit_buffers = tuple(
                     torch.empty_like(commit_lens, dtype=torch.int64) for _ in range(2)
                 )
-            last_buf, track_buf = self._mamba_commit_buffers
+            last_buf, track_buf = (
+                commit_buffers
+                if commit_buffers is not None
+                else self._mamba_commit_buffers
+            )
             last_correct_step_indices = last_buf[:bs]
             has_track = batch.mamba_track_indices is not None
             _prepare_dflash_mamba_commit(
@@ -3186,8 +3193,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 model=model_runner.model,
                 req_pool_indices=batch.req_pool_indices[:num_requests],
                 # Views of the verify's metadata: no forward has run since.
-                state_slots=attn_backend.forward_state_slots(
-                    num_requests, batch.mamba_track_indices
+                state_slots=(
+                    state_slots
+                    if state_slots is not None
+                    else attn_backend.forward_state_slots(
+                        num_requests, batch.mamba_track_indices
+                    )
                 ),
             )
 
@@ -3257,10 +3268,19 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         sparse_support: Optional[SparseSupport] = None,
+        out_buffers: Optional[tuple] = None,
+        forced_num_accept_tokens: Optional[int] = None,
     ) -> BlockAccept:
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
-        it verified; cap_trim_lens counts the accepted drafts the cutoff cut."""
+        it verified; cap_trim_lens counts the accepted drafts the cutoff cut.
+        ``out_buffers``: the caller's (num_correct_drafts, accept_lens, bonus_tokens,
+        tokens, new_seq_lens) in place of the worker's alternating ones."""
+        next_buffers = (
+            (lambda: out_buffers)
+            if out_buffers is not None
+            else (lambda: self._next_accept_bonus_buffers(bs))
+        )
         accept_tokens = None
         new_seq_lens = None
         cap_trim_lens = None
@@ -3336,7 +3356,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                         bonus_tokens,
                         accept_tokens,
                         new_seq_lens,
-                    ) = self._next_accept_bonus_buffers(bs)
+                    ) = next_buffers()
                     _compute_dflash_accept_bonus_triton_unchecked(
                         candidates=candidates,
                         target_top1=target_predict,
@@ -3370,9 +3390,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
         if accept_tokens is None:
             if self._use_triton_accept_bonus:
-                _, accept_lens, _, accept_tokens, new_seq_lens = (
-                    self._next_accept_bonus_buffers(bs)
-                )
+                _, accept_lens, _, accept_tokens, new_seq_lens = next_buffers()
                 dflash_commit_block(
                     candidates=candidates,
                     num_correct_drafts=num_correct_drafts,
@@ -3403,6 +3421,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 generator=self._simulated_acc_len_rng,
                 prefix_lens=prefix_lens,
                 new_seq_lens=new_seq_lens,
+                forced_num_accept_tokens=forced_num_accept_tokens,
             )
             cap_trim_lens = None
         if new_seq_lens is None:
@@ -3499,6 +3518,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             # A pending aux append may own draft KV rows this forward reuses; only the
             # decode draft prep (no KV writes) runs beside it, up to the draft forward.
             self._join_aux()
+            self._join_post_verify()
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._note_non_decode_step()
@@ -3796,21 +3816,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                 device=device,
             )
             verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
-        self._fill_draft_block(batch, block_ids)
-
-        if self._full_embed_gpu is not None:
-            # A borrowed embedding may use target-wide collectives, while
-            # other DP replicas are idle or looking up different token IDs.
-            noise_embedding = torch.nn.functional.embedding(
-                block_ids, self._full_embed_gpu
-            )
-        else:
-            noise_embedding = embed_module(block_ids)
-        if self._noise_embed_scale != 1.0:
-            noise_embedding = noise_embedding * self._noise_embed_scale
-        input_embeds = self._condition_draft_embeds(
-            noise_embedding.view(-1, noise_embedding.shape[-1])
-        )
 
         positions = positions_2d.reshape(-1)
         verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
@@ -3870,14 +3875,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=bs,
-            input_ids=block_ids.flatten(),
+            input_ids=None,
             req_pool_indices=batch.req_pool_indices,
             seq_lens=draft_seq_lens,
             out_cache_loc=verify_out_cache_loc,
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=seq_lens_cpu,
             positions=positions,
-            input_embeds=input_embeds,
+            input_embeds=None,
             spec_algorithm=SpeculativeAlgorithm.DFLASH,
             spec_info=self._draft_block_spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
@@ -3910,6 +3915,27 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
             forward_batch.out_cache_loc = ring_block_locs
             forward_batch.out_cache_loc_virtual = None
+
+        # The side-stream T1 proposal joins only here, so the T1-independent draft
+        # prep above overlaps it.
+        self._join_post_verify_mtp()
+        self._fill_draft_block(batch, block_ids)
+
+        if self._full_embed_gpu is not None:
+            # A borrowed embedding may use target-wide collectives, while
+            # other DP replicas are idle or looking up different token IDs.
+            noise_embedding = torch.nn.functional.embedding(
+                block_ids, self._full_embed_gpu
+            )
+        else:
+            noise_embedding = embed_module(block_ids)
+        if self._noise_embed_scale != 1.0:
+            noise_embedding = noise_embedding * self._noise_embed_scale
+        input_embeds = self._condition_draft_embeds(
+            noise_embedding.view(-1, noise_embedding.shape[-1])
+        )
+        forward_batch.input_ids = block_ids.flatten()
+        forward_batch.input_embeds = input_embeds
 
         if (
             self.selector is not None
@@ -4134,6 +4160,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         confidence, verify_token_budget, layout = self._plan_verify(
             batch=batch, draft_input=draft_input, prefix_lens=prefix_lens
         )
+        # The previous round's side-stream target Mamba commit lands before the verify
+        # reads the recurrent state.
+        self._join_post_verify_mamba()
         run_compact = self._verify_planner is not None and (
             self._verify_planner.should_run_compact(layout=layout)
         )
@@ -4236,17 +4265,42 @@ class DFlashWorkerV2(BaseSpecWorker):
                 target_predict = target_lp.deferred_argmax(logits).view(
                     bs, int(self.block_size)
                 )
-        accept = self._accept_block(
-            candidates=draft_tokens,
-            next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
-            sampling_info=info,
+        # The accept, the state commits and the post-verify draft work in graph(s).
+        accept = self._run_post_verify_graph(
+            eligible=(
+                can_run_cuda_graph
+                and target_predict is None
+                and sparse_support is None
+                and logits is logits_output.next_token_logits
+                and not run_compact
+                and layout is None
+                and ring_block_locs is None
+                and batch.hisparse_coordinator is None
+                and self.corrector is None
+            ),
+            batch=batch,
+            logits=logits,
+            hidden_states=logits_output.hidden_states,
+            draft_tokens=draft_tokens,
             draft_input=draft_input,
-            prefix_lens=prefix_lens,
-            bs=bs,
-            target_predict=target_predict,
-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
-            sparse_support=sparse_support,
+            positions=positions,
+            verify_cache_loc=verify_out_cache_loc,
         )
+        fused = accept is not None
+        if not fused:
+            accept = self._accept_block(
+                candidates=draft_tokens,
+                next_token_logits=(
+                    None if argmax_on_shard or sparse_on_shard else logits
+                ),
+                sampling_info=info,
+                draft_input=draft_input,
+                prefix_lens=prefix_lens,
+                bs=bs,
+                target_predict=target_predict,
+                cutoff_verify_lens=None if layout is None else layout.verify_lens,
+                sparse_support=sparse_support,
+            )
         accept = verify.commit(accept, logits_output=logits_output)
         if argmax_on_shard or sparse_on_shard:
             # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
@@ -4277,7 +4331,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_lens=accept.accept_lens,
             )
 
-        if self._need_mamba_verify_commit:
+        if self._need_mamba_verify_commit and not fused:
             assert seq_lens_pre_verify is not None
             self._update_target_mamba_state_after_verify(
                 batch=batch,
@@ -4305,53 +4359,59 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_lens=accept.accept_lens,
             )
 
-        # --- 3) Materialize committed verify-input tokens into draft KV cache.
-        hidden, extra_hidden = self._split_target_hidden(logits_output.hidden_states)
-        if hidden is None:
-            raise RuntimeError(
-                "DFLASH verify requires target hidden states, but got None."
+        if not fused:
+            # --- 3) Materialize committed verify-input tokens into draft KV cache.
+            hidden, extra_hidden = self._split_target_hidden(
+                logits_output.hidden_states
             )
-        hidden = hidden.view(bs, int(self.block_size), -1)
-
-        # Consume in this step: every decode graph size shares one aux output,
-        # which the next target forward overwrites (resolve_aux_hidden_states_width).
-        cache_loc = (
-            ring_block_locs
-            if ring_block_locs is not None
-            else self._draft_write_ids(iteration_ids)
-        )
-        self._append_target_hidden_decode(
-            target_hidden=hidden.reshape(-1, hidden.shape[-1]),
-            cache_loc=cache_loc,
-            cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
-            positions=positions,
-            commit_lens=accept.accept_lens,
-            corrector_locs=(
-                self.corrector_context.verify_locs(
-                    batch.req_pool_indices,
-                    positions.view(bs, block_size),
-                    accept.accept_lens,
+            if hidden is None:
+                raise RuntimeError(
+                    "DFLASH verify requires target hidden states, but got None."
                 )
-                if self.corrector is not None
-                else None
-            ),
-            swa_cache_loc=(
-                None
+            hidden = hidden.view(bs, int(self.block_size), -1)
+
+            # Consume in this step: every decode graph size shares one aux output,
+            # which the next target forward overwrites (resolve_aux_hidden_states_width).
+            cache_loc = (
+                ring_block_locs
                 if ring_block_locs is not None
-                else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
-            ),
-        )
+                else self._draft_write_ids(iteration_ids)
+            )
+            self._append_target_hidden_decode(
+                target_hidden=hidden.reshape(-1, hidden.shape[-1]),
+                cache_loc=cache_loc,
+                cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
+                positions=positions,
+                commit_lens=accept.accept_lens,
+                corrector_locs=(
+                    self.corrector_context.verify_locs(
+                        batch.req_pool_indices,
+                        positions.view(bs, block_size),
+                        accept.accept_lens,
+                    )
+                    if self.corrector is not None
+                    else None
+                ),
+                swa_cache_loc=(
+                    None
+                    if ring_block_locs is not None
+                    else self._draft_write_ids(
+                        iteration_ids, IdSpaceKind.SLIDING_WINDOW
+                    )
+                ),
+            )
+
+            self._after_target_verify(
+                batch,
+                extra_hidden,
+                accept.tokens,
+                accept.accept_lens,
+                accept.new_seq_lens,
+                iteration_ids,
+            )
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
-        self._after_target_verify(
-            batch,
-            extra_hidden,
-            accept.tokens,
-            accept.accept_lens,
-            accept.new_seq_lens,
-            iteration_ids,
-        )
 
         next_draft_input = self._make_next_draft_input_decode(
             bonus_tokens=accept.bonus_tokens,
@@ -4364,7 +4424,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             accept_lens=accept.accept_lens,
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
-            side_stream_done=self._aux_done if self._aux_pending else None,
+            side_stream_done=(
+                self._post_verify_side_stream_done()
+                or (self._aux_done if self._aux_pending else None)
+            ),
             speculative_num_draft_tokens=int(self.block_size),
             # The non-overlap (sync) scheduler path advances batch.seq_lens
             # from the result; overlap carries it via next_draft_input instead.
@@ -4400,6 +4463,22 @@ class DFlashWorkerV2(BaseSpecWorker):
         self, batch, extra_hidden, out_tokens, commit_lens, new_seq_lens, iteration_ids
     ) -> None:
         pass
+
+    def _run_post_verify_graph(self, *, eligible, **kwargs) -> Optional[BlockAccept]:
+        """The accept when a graph ran the whole post-verify section, else None."""
+        return None
+
+    def _join_post_verify(self) -> None:
+        pass
+
+    def _join_post_verify_mtp(self) -> None:
+        pass
+
+    def _join_post_verify_mamba(self) -> None:
+        pass
+
+    def _post_verify_side_stream_done(self):
+        return None
 
     def _note_non_decode_step(self) -> None:
         self._info_dumper.note_non_decode_step()
