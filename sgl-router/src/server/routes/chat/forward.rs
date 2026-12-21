@@ -123,13 +123,16 @@ pub(super) async fn forward_request_grpc(
                 break;
             }
         }
-        let workers = match routing
+        let mut workers = match routing
             .select_workers(ctx, request, &headers, &excluded)
             .await
         {
             Ok(workers) => workers,
             Err(error) => return failed.unwrap_or((Err(error), None)),
         };
+        if request.media.images > 0 {
+            resolve_compatible_pd_workers(ctx, request, &mut workers, &excluded);
+        }
         if failed.is_some() {
             ctx.metrics.record_retry(&request.model.0);
         }
@@ -158,6 +161,52 @@ pub(super) async fn forward_request_grpc(
         failed = Some(result);
     }
     failed.expect("at least one attempt")
+}
+
+/// Re-select a compatible PD pair (respecting `version_group` and `excluded`)
+/// when the chosen prefill and decode workers report conflicting
+/// `mm_processor_fingerprint`s on an image request. Tries replacing decode
+/// first, then replacing prefill (for 2P1D pools).
+fn resolve_compatible_pd_workers(
+    ctx: &AppContext,
+    request: &PreparedRequest,
+    workers: &mut SelectedWorkers,
+    excluded: &[WorkerId],
+) {
+    let Some(chosen_decode) = workers.decode.as_ref() else {
+        return;
+    };
+    if !super::decode_image_sizes::pd_mm_fingerprints_conflict(&workers.prefill, chosen_decode) {
+        return;
+    }
+    let pool = ctx.registry.workers_for(&request.model);
+    let prefill_vg = workers.prefill.version_group();
+    if let Some(compat_decode) = pool
+        .iter()
+        .filter(|w| {
+            w.mode() == WorkerMode::Decode
+                && !excluded.contains(&w.id)
+                && w.version_group() == prefill_vg
+                && !super::decode_image_sizes::pd_mm_fingerprints_conflict(&workers.prefill, w)
+        })
+        .min_by_key(|w| w.router_inflight_load())
+    {
+        workers.decode = Some(Arc::clone(compat_decode));
+        return;
+    }
+    let decode_vg = chosen_decode.version_group();
+    if let Some(compat_prefill) = pool
+        .iter()
+        .filter(|w| {
+            w.mode() == WorkerMode::Prefill
+                && !excluded.contains(&w.id)
+                && w.version_group() == decode_vg
+                && !super::decode_image_sizes::pd_mm_fingerprints_conflict(w, chosen_decode)
+        })
+        .min_by_key(|w| w.router_inflight_load())
+    {
+        workers.prefill = Arc::clone(compat_prefill);
+    }
 }
 
 struct Dispatched<R> {
@@ -233,28 +282,7 @@ async fn dispatch_once<T: Transport>(
         decode,
         track_dispatch_timestamps,
     } = workers;
-    let mut decode = decode.filter(|_| !prefill_answers_alone(ctx, request, &prefill));
-    // In a mixed PD pool, if the chosen decode worker's mm_processor_fingerprint
-    // conflicts with prefill on an image request, re-select a compatible decode
-    // worker before returning 503.
-    if request.media.images > 0 {
-        if let Some(chosen) = decode.as_ref() {
-            if super::decode_image_sizes::pd_mm_fingerprints_conflict(&prefill, chosen) {
-                let replacement = ctx
-                    .registry
-                    .workers_for(&request.model)
-                    .into_iter()
-                    .filter(|w| {
-                        w.mode() == WorkerMode::Decode
-                            && !super::decode_image_sizes::pd_mm_fingerprints_conflict(&prefill, w)
-                    })
-                    .min_by_key(|w| w.router_inflight_load());
-                if let Some(compat) = replacement {
-                    decode = Some(compat);
-                }
-            }
-        }
-    }
+    let decode = decode.filter(|_| !prefill_answers_alone(ctx, request, &prefill));
     let decode_url_header = decode
         .as_ref()
         .and_then(|worker| parse_decode_url_header(&worker.url));
