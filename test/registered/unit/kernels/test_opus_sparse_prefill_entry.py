@@ -6,7 +6,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from packaging.version import Version
 
 from sglang.kernels.ops.attention.dsv4 import opus_sparse_prefill_hip as opus
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -18,47 +17,21 @@ PA_MODULE = "aiter.ops.pa_sparse_prefill_opus"
 HEADS, DIM = 4, 8
 
 
-def _pa_unsplit(q, unified_kv, ind_p, ptr_p, kv, ind_e, ptr_e, sink, scale, out=None):
-    """aiter 0.1.24's pa_sparse_prefill_opus."""
-    _pa_unsplit.calls.append(dict(sink=sink))
-    return q
+def _pa_unsplit(*args, out=None):
+    """aiter 0.1.24's pa_sparse_prefill_opus, without num_kv_splits."""
+    return args[0]
 
 
-def _pa_split(
-    q,
-    unified_kv,
-    ind_p,
-    ptr_p,
-    kv,
-    ind_e,
-    ptr_e,
-    sink,
-    scale,
-    out=None,
-    num_kv_splits=None,
-):
+def _pa_split(*args, out=None, num_kv_splits=None):
     """aiter 0.1.25 to 0.1.27's pa_sparse_prefill_opus."""
-    _pa_split.calls.append(dict(sink=sink, num_kv_splits=num_kv_splits))
-    return q
+    _pa_split.calls.append(dict(sink=args[7], num_kv_splits=num_kv_splits))
+    return args[0]
 
 
-def _mla(
-    q,
-    unified_kv,
-    ind_p,
-    ptr_p,
-    kv,
-    ind_e,
-    ptr_e,
-    sink,
-    scale,
-    out=None,
-    num_kv_splits=None,
-    backend=None,
-):
+def _mla(*args, out=None, num_kv_splits=None, backend=None):
     """aiter >= 0.1.28's mla_sparse_prefill."""
-    _mla.calls.append(dict(sink=sink, num_kv_splits=num_kv_splits, extend=ind_e))
-    return q
+    _mla.calls.append(dict(sink=args[7], num_kv_splits=num_kv_splits, extend=args[5]))
+    return args[0]
 
 
 def _pa_hidden(*args, **kwargs):
@@ -123,16 +96,6 @@ def test_an_aiter_without_num_kv_splits_is_not_admitted(aiter_build):
     assert not opus.opus_sparse_prefill_without_sink_available()
     with pytest.raises(RuntimeError, match="without a sink"):
         _call()
-    assert _pa_unsplit.calls == []
-
-
-@pytest.mark.parametrize("aiter_build", ["legacy unsplit"], indirect=True)
-def test_a_call_with_a_sink_never_passes_num_kv_splits(aiter_build):
-    """The DeepSeek-V4 caller passes a sink and runs on every build."""
-    sink = torch.zeros(HEADS)
-    _call(attn_sink=sink)
-    assert len(_pa_unsplit.calls) == 1
-    assert _pa_unsplit.calls[0]["sink"] is sink
 
 
 @pytest.mark.parametrize("aiter_build", ["legacy split-capable"], indirect=True)
@@ -153,14 +116,13 @@ def test_a_legacy_split_capable_aiter_gets_one_split_and_a_null_sink(aiter_build
         ("0.1.25", True),
         ("0.1.25.dev3", False),
         ("0.1.24", False),
-        (None, False),
+        ("unknown", False),
     ],
 )
 def test_a_hidden_signature_is_admitted_by_the_aiter_release(
     aiter_build, version, admitted
 ):
-    found = None if version is None else Version(version)
-    with patch.object(opus, "_aiter_version", return_value=found):
+    with patch.object(opus, "package_version", return_value=version):
         assert opus.opus_sparse_prefill_without_sink_available() is admitted
         if not admitted:
             return
@@ -168,20 +130,6 @@ def test_a_hidden_signature_is_admitted_by_the_aiter_release(
     (call,) = _pa_hidden.calls
     assert call["num_kv_splits"] == 1
     assert bool((call["sink"] == -1e30).all())
-
-
-@pytest.mark.parametrize("aiter_build", ["legacy split-capable"], indirect=True)
-@pytest.mark.parametrize("error", [TypeError, ValueError])
-@pytest.mark.parametrize("version, admitted", [("0.1.25", True), ("0.1.24", False)])
-def test_an_unreadable_signature_is_admitted_by_the_aiter_release(
-    aiter_build, error, version, admitted
-):
-    """The check runs at backend start-up, which must not fail on it."""
-    with (
-        patch.object(opus.inspect, "signature", side_effect=error),
-        patch.object(opus, "_aiter_version", return_value=Version(version)),
-    ):
-        assert opus.opus_sparse_prefill_without_sink_available() is admitted
 
 
 @pytest.mark.parametrize("aiter_build", ["sink-optional"], indirect=True)

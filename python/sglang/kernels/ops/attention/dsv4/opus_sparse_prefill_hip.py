@@ -80,41 +80,33 @@ def combined_to_csr(
 _NUM_KV_SPLITS_SINCE = Version("0.1.25")
 
 
-def _aiter_version() -> Optional[Version]:
-    try:
-        return Version(package_version("amd-aiter"))
-    except (PackageNotFoundError, InvalidVersion):
-        return None
-
-
 def _aiter_release_takes_num_kv_splits() -> bool:
-    aiter_version = _aiter_version()
-    return aiter_version is not None and aiter_version >= _NUM_KV_SPLITS_SINCE
+    try:
+        return Version(package_version("amd-aiter")) >= _NUM_KV_SPLITS_SINCE
+    except (PackageNotFoundError, InvalidVersion):
+        return False
 
 
 def _takes_num_kv_splits(entry: Callable) -> bool:
     try:
         params = inspect.signature(entry).parameters.values()
     except (TypeError, ValueError):
-        # Python cannot read every callable's signature, e.g. a compiled op's.
-        return _aiter_release_takes_num_kv_splits()
-    if params and all(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params):
-        # Older aiter torch_compile_guard wrappers hide the signature behind
-        # (*args, **kwargs), so the release decides.
-        return _aiter_release_takes_num_kv_splits()
-    return any(p.name == "num_kv_splits" for p in params)
+        params = ()
+    if any(p.name == "num_kv_splits" for p in params):
+        return True
+    # Older aiter torch_compile_guard wrappers hide the signature behind
+    # (*args, **kwargs), and Python cannot read every callable's; then the
+    # release decides.
+    hidden = all(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params)
+    return hidden and _aiter_release_takes_num_kv_splits()
 
 
 @functools.cache
 def _sink_free_entry() -> Optional[Tuple[Callable, bool]]:
-    """aiter's entry for a call without a sink, and whether it takes
-    attn_sink=None; None when this aiter has no usable one.
+    """aiter's entry for a sink-free call, and whether it takes attn_sink=None.
 
-    Such a call pins num_kv_splits=1, so the entry must take that keyword:
-    mla_sparse_prefill (aiter >= 0.1.28) takes None for the sink, and
-    pa_sparse_prefill_opus (aiter 0.1.25 to 0.1.27) is given one that adds
-    nothing. aiter 0.1.24's pa_sparse_prefill_opus predates the keyword and is
-    not used.
+    Such a call pins num_kv_splits=1, so an entry without that keyword (aiter
+    0.1.24's pa_sparse_prefill_opus) gives None.
     """
     for module, name, takes_no_sink in (
         ("aiter.ops.mla_sparse_prefill", "mla_sparse_prefill", True),
