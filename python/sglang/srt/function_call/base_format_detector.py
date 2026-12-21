@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Literal, Optional, Union
 
@@ -35,6 +36,9 @@ _MAX_STEPS_PER_CHUNK = 1024
 
 class BaseFormatDetector(ABC):
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
+
+    # A missing or overridden native tag would break a requested constraint.
+    requires_native_tool_constraint = False
 
     def __init__(self):
         # Streaming state management
@@ -510,3 +514,88 @@ class BaseFormatDetector(ABC):
         to constrain only the payload after that token.
         """
         return None
+
+    def get_inline_reasoning_format(self):
+        """Close the reasoning span opened by the prompt before the answer or calls."""
+        from xgrammar.structural_tag import AnyTextFormat, TagFormat
+
+        return TagFormat(
+            begin="",
+            content=AnyTextFormat(excludes=["<think>", "</think>"]),
+            end="</think>",
+        )
+
+    def supports_json_answer_or_tools(self) -> bool:
+        """Whether this detector's tool calls can be combined with a JSON
+        ``response_format`` in an ``OrFormat(json_answer, tool_calls)`` grammar.
+
+        Detectors whose tool syntax collides with bare JSON (e.g. Llama 3.2),
+        use explicit answer channels without a custom override (e.g. Harmony),
+        or use token-ID framing override this to ``False``.
+        """
+        return True
+
+    def get_answer_structural_tag(
+        self,
+        tools: List[Tool],
+        answer_format: Any,
+        *,
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+        strict_arguments: bool = False,
+        any_whitespace: bool = True,
+        max_whitespace_cnt: Optional[int] = None,
+    ) -> Optional[StructuralTag]:
+        """Return a model-native structural tag for automatic tool choice that
+        admits either tool calls or a final answer matching ``answer_format``.
+
+        Detectors with explicit answer channels (e.g. Kimi-K3) override this;
+        standard detectors return ``None`` and use generic ``OrFormat``
+        composition in ``FunctionCallParser``.
+        """
+        return None
+
+
+class InvokeFormatDetector(BaseFormatDetector):
+    """Parse non-streaming <invoke> blocks with model-specific parameter types."""
+
+    def __init__(self):
+        super().__init__()
+        self.tool_call_function_regex = re.compile(
+            r"<invoke name=\"(.*?)</invoke>|<invoke name=\"(.*)$", re.DOTALL
+        )
+        self.tool_call_parameter_regex = re.compile(
+            r"<parameter name=\"(.*?)</parameter>|<parameter name=\"(.*?)$", re.DOTALL
+        )
+
+    @abstractmethod
+    def _parse_parameter(
+        self, fname: str, pname: str, pval: str, tools: List[Tool]
+    ) -> Any: ...
+
+    def _parse_block(self, block: str, tools: List[Tool]) -> List[ToolCallItem]:
+        res: List[ToolCallItem] = []
+        for m in self.tool_call_function_regex.findall(block):
+            txt = m[0] or m[1]
+            if '">' not in txt:
+                continue
+            idx = txt.index('">')
+            fname = txt[:idx].strip()
+            body = txt[idx + 2 :]
+            params: Dict[str, Any] = {}
+            for pm in self.tool_call_parameter_regex.findall(body):
+                ptxt = pm[0] or pm[1]
+                if '">' not in ptxt:
+                    continue
+                pidx = ptxt.index('">')
+                pname = ptxt[:pidx].strip()
+                pval = ptxt[pidx + 2 :].lstrip("\n").rstrip("\n")
+                params[pname] = self._parse_parameter(fname, pname, pval, tools)
+            raw = {"name": fname, "arguments": params}
+            try:
+                res.extend(self.parse_base_json(raw, tools))
+            except Exception:
+                logging.getLogger(type(self).__module__).warning(
+                    "invalid tool call for %s dropped", fname
+                )
+        return res

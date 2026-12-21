@@ -12,12 +12,14 @@ pub(super) use crate::proxy::grpc::BootstrapFields;
 use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
+use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
 use crate::tokenizer::prompt::{
     has_caller_input_ids, request_tokens_for, request_tokens_for_worker, RequestTokens,
 };
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
+use crate::workers::{MediaUrlPolicy, Worker};
 use axum::http::HeaderMap;
 use bytes::Bytes;
 use serde::de::IgnoredAny;
@@ -296,10 +298,17 @@ pub(super) struct PreparedRequest {
     input_ids_forwarding: Option<InputIdsForwarding>,
     /// Set by the first outgoing body, so a retry does not book it again.
     forwarding_booked: bool,
+    parsed_body: Option<Value>,
+    engine_body: Option<EngineBody>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
     pub(super) prefill_metadata: PrefillMetadata,
+}
+
+struct EngineBody {
+    bytes: Bytes,
+    policy: MediaUrlPolicy,
 }
 
 impl Preprocessor {
@@ -413,6 +422,8 @@ impl Preprocessor {
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
+            engine_body: None,
+            parsed_body,
             sampling_defaults,
             responder: None,
             prefill_metadata: PrefillMetadata {
@@ -528,6 +539,8 @@ impl Preprocessor {
             media: generate_media(&value),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
+            parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
@@ -656,6 +669,8 @@ impl Preprocessor {
             media: view.media,
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
+            parsed_body: None,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
             cache_namespace: CacheNamespace::default(),
@@ -710,6 +725,8 @@ impl PreparedRequest {
             media: MediaCounts::default(),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            engine_body: None,
+            parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
@@ -731,6 +748,60 @@ impl PreparedRequest {
         Some(uuid::Uuid::new_v4().simple().to_string())
     }
 
+    pub(super) async fn prefetch_media(
+        &mut self,
+        ctx: &crate::server::app_context::AppContext,
+    ) -> Result<(), ApiError> {
+        let Some(prefetcher) = ctx.mm_prefetch.as_deref() else {
+            return Ok(());
+        };
+        if self.path != CHAT_PATH || self.body.is_empty() {
+            return Ok(());
+        }
+        let workers = ctx.registry.workers_for(&self.model);
+        let Some(policy) = shared_media_url_policy(&workers) else {
+            return Ok(());
+        };
+        let value = match self.parsed_body.take() {
+            Some(value) => value,
+            None if !may_carry_http_image(&self.body) => return Ok(()),
+            None => match crate::off_worker::run(|| serde_json::from_slice::<Value>(&self.body)) {
+                Ok(value) => value,
+                // `parse_routing_fields` already accepted this body (for example
+                // an out-of-range float literal such as `1e400` that serde_json
+                // rejects). Skip prefetch and let the engine apply its own
+                // media URL policy.
+                Err(_) => return Ok(()),
+            },
+        };
+        let Some(media) = prefetcher.prefetch(&value, &self.model.0, &policy).await? else {
+            self.parsed_body = Some(value);
+            return Ok(());
+        };
+        let (bytes, value) = crate::off_worker::run(|| {
+            let mut value = value;
+            media.apply(&mut value);
+            serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value))
+        })
+        .map_err(|e| {
+            ApiError::Internal(anyhow::Error::new(e).context("serialize the prefetched body"))
+        })?;
+        self.engine_body = Some(EngineBody { bytes, policy });
+        self.parsed_body = Some(value);
+        Ok(())
+    }
+
+    pub(super) fn keep_prefetch_for<'w>(&mut self, mut workers: impl Iterator<Item = &'w Worker>) {
+        let Some(engine_body) = &self.engine_body else {
+            return;
+        };
+        if workers.all(|worker| worker.media_url_policy() == Some(&engine_body.policy)) {
+            return;
+        }
+        self.engine_body = None;
+        self.parsed_body = None;
+    }
+
     /// The engine body for one dispatch attempt; each attempt brings its own
     /// bootstrap fields and rid.
     pub(super) fn outgoing_body(
@@ -747,8 +818,12 @@ impl PreparedRequest {
             .as_ref()
             .filter(|_| self.input_ids_forwarding == Some(InputIdsForwarding::Forwarded))
             .map(|tokens| tokens.ids.as_slice());
+        // Prefer the prefetched engine body when present; rebuild via RawValue
+        // so untouched fields (including integers past 64 bits) stay verbatim.
         let body = build_outgoing_body(
-            &self.body,
+            self.engine_body
+                .as_ref()
+                .map_or(&self.body, |engine_body| &engine_body.bytes),
             input_ids,
             bootstrap,
             &self.sampling_defaults,
@@ -1297,29 +1372,31 @@ fn build_outgoing_body(
             return Ok(spliced);
         }
     }
-    // Keep every untouched JSON value verbatim, including integers past 64 bits
-    // and numbers outside f64 range, rather than round-tripping through Value.
-    let mut body_fields: BTreeMap<String, Box<RawValue>> =
-        serde_json::from_slice(body).map_err(|_| invalid_request())?;
-    if let Some(rid) = rid {
-        body_fields.insert("rid".into(), to_raw_field(&rid)?);
-    }
-    for (field, default) in sampling_defaults {
-        body_fields.insert(field.wire_name().into(), to_raw_field(default)?);
-    }
-    if let Some(token_ids) = input_ids {
-        body_fields.insert("input_ids".into(), to_raw_field(&token_ids)?);
-    }
-    if let Some(bootstrap) = bootstrap {
-        body_fields.insert("bootstrap_host".into(), to_raw_field(&bootstrap.host)?);
-        // A missing port must be JSON null, not omitted; the engine's validator distinguishes them.
-        body_fields.insert("bootstrap_port".into(), to_raw_field(&bootstrap.port)?);
-        body_fields.insert("bootstrap_room".into(), to_raw_field(&bootstrap.room)?);
-    }
-    let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
-        ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
-    })?;
-    Ok(Bytes::from(bytes))
+    crate::off_worker::run_for_body(body.len(), || {
+        // Keep every untouched JSON value verbatim, including integers past 64 bits
+        // and numbers outside f64 range, rather than round-tripping through Value.
+        let mut body_fields: BTreeMap<String, Box<RawValue>> =
+            serde_json::from_slice(body).map_err(|_| invalid_request())?;
+        if let Some(rid) = rid {
+            body_fields.insert("rid".into(), to_raw_field(&rid)?);
+        }
+        for (field, default) in sampling_defaults {
+            body_fields.insert(field.wire_name().into(), to_raw_field(default)?);
+        }
+        if let Some(token_ids) = input_ids {
+            body_fields.insert("input_ids".into(), to_raw_field(&token_ids)?);
+        }
+        if let Some(bootstrap) = bootstrap {
+            body_fields.insert("bootstrap_host".into(), to_raw_field(&bootstrap.host)?);
+            // A missing port must be JSON null, not omitted; the engine's validator distinguishes them.
+            body_fields.insert("bootstrap_port".into(), to_raw_field(&bootstrap.port)?);
+            body_fields.insert("bootstrap_room".into(), to_raw_field(&bootstrap.room)?);
+        }
+        let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
+            ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
+        })?;
+        Ok(Bytes::from(bytes))
+    })
 }
 
 /// Forward generated IDs only for request shapes verified against the engine.

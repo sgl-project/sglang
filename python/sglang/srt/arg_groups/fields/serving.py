@@ -271,7 +271,7 @@ class Serving(msgspec.Struct):
     ] = None
     allow_auto_truncate: A[
         bool,
-        "Allow automatically truncating requests that exceed the maximum input length instead of returning an error.",
+        "Allow automatically truncating requests that exceed the maximum input length instead of returning an error. Not supported with PD disaggregation.",
     ] = False
 
     # -------------------------------------------------------------------------

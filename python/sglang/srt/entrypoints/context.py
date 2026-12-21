@@ -2,7 +2,7 @@
 # Copied from vLLM
 import logging
 from abc import ABC, abstractmethod
-from typing import Union
+from typing import Any, Union
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +22,20 @@ from sglang.srt.entrypoints.tool import Tool
 from sglang.srt.utils.json_response import loads_strict_json
 
 
+def _builtin_tool_for(recipient: str | None) -> str | None:
+    if recipient is None:
+        return None
+    if recipient.startswith("browser."):
+        return "browser"
+    if recipient.startswith("python"):
+        return "python"
+    return None
+
+
 class ConversationContext(ABC):
+    # One tool instance serves every request, so its per-request state lives here.
+    tool_state: dict[str, Any]
+
     @abstractmethod
     def append_output(self, output) -> None:
         pass
@@ -43,6 +56,7 @@ class ConversationContext(ABC):
 class SimpleContext(ConversationContext):
     def __init__(self):
         self.last_output = None
+        self.tool_state = {}
 
     def append_output(self, output) -> None:
         self.last_output = output
@@ -62,14 +76,24 @@ class HarmonyContext(ConversationContext):
         self,
         messages: list,
         tool_sessions: dict[str, Union["ClientSession", Tool]],
+        *,
+        max_tool_calls: int | None = None,
+        max_output_tokens: int | None = None,
     ):
         # TODO: Remove the hack of Union[ClientSession, Tool] by using MCP
         # when demo.
         self._messages = messages
         self.tool_sessions = tool_sessions
+        self.tool_state = {}
+        self.max_tool_calls = max_tool_calls
+        self.max_output_tokens = max_output_tokens
+        self.num_tool_calls = 0
+        # Indices into ``messages`` of tool calls this server will not dispatch.
+        self.unexecuted_tool_calls: set[int] = set()
 
         self.parser = get_streamable_parser_for_assistant()
         self.num_init_messages = len(messages)
+        self._num_checked_messages = self.num_history_messages
         # TODO
         self.num_prompt_tokens = 0
         self.num_cached_tokens = 0
@@ -98,8 +122,68 @@ class HarmonyContext(ConversationContext):
 
         else:
             output_msgs = output
+            # The next turn is a new completion that starts inside the assistant
+            # header, which the parser cannot reach from the <|call|> that ended
+            # the turn before it.
+            self.parser = get_streamable_parser_for_assistant()
 
         self._messages.extend(output_msgs)
+        self._record_unexecutable_tool_call()
+
+    @property
+    def num_history_messages(self) -> int:
+        """How many of ``messages`` this request replayed rather than generated."""
+        return self.num_init_messages
+
+    def _generated_index(self) -> int:
+        """Index of the newest message this request generated, or -1 for none.
+
+        The history a follow-up replays can itself end in a tool call this
+        server already refused, so only a generated message may be dispatched.
+        """
+        index = len(self.messages) - 1
+        return index if index >= self.num_history_messages else -1
+
+    @property
+    def remaining_output_tokens(self) -> int | None:
+        if self.max_output_tokens is None:
+            return None
+        return max(0, self.max_output_tokens - self.num_output_tokens)
+
+    def _record_unexecutable_tool_call(self) -> None:
+        """Flag a trailing tool call this server will not dispatch.
+
+        A call needs a declared tool and both tool and output budget.
+        Streaming serializes it as soon as its turn ends.
+        """
+        messages = self.messages
+        if len(messages) == self._num_checked_messages:
+            return
+        # The count starts at the history boundary, so the newest message here
+        # is always one this request generated.
+        self._num_checked_messages = len(messages)
+        index = len(messages) - 1
+
+        tool_name = _builtin_tool_for(messages[index].recipient)
+        if tool_name is None:
+            return
+        if self.remaining_output_tokens == 0:
+            self.unexecuted_tool_calls.add(index)
+            return
+        if tool_name in self.tool_sessions and (
+            self.max_tool_calls is None or self.num_tool_calls < self.max_tool_calls
+        ):
+            return
+        logger.warning(
+            "Not dispatching %s: the request did not declare the tool, or spent "
+            "its max_tool_calls budget",
+            messages[index].recipient,
+        )
+        self.unexecuted_tool_calls.add(index)
+
+    def ends_with_unexecuted_tool_call(self) -> bool:
+        """Whether the response stopped on a refused call, so it carries no answer."""
+        return self._generated_index() in self.unexecuted_tool_calls
 
     def _record_finish_reason(self, meta_info: dict) -> None:
         # Last non-null wins: a builtin-tool continuation turn supersedes the
@@ -113,29 +197,30 @@ class HarmonyContext(ConversationContext):
         return self._messages
 
     def need_builtin_tool_call(self) -> bool:
-        if not self.messages:
+        index = self._generated_index()
+        if index < 0 or index in self.unexecuted_tool_calls:
             return False
-        last_msg = self.messages[-1]
-        recipient = last_msg.recipient
-        return recipient is not None and (
-            recipient.startswith("browser.") or recipient.startswith("python")
-        )
+        return _builtin_tool_for(self.messages[index].recipient) is not None
 
     async def call_tool(self) -> list[Message]:
         if not self.messages:
             return []
         last_msg = self.messages[-1]
         recipient = last_msg.recipient
-        if recipient is not None:
-            if recipient.startswith("browser."):
-                return await self.call_search_tool(
-                    self.tool_sessions["browser"], last_msg
-                )
-            elif recipient.startswith("python"):
-                return await self.call_python_tool(
-                    self.tool_sessions["python"], last_msg
-                )
-        raise ValueError("No tool call found")
+        tool_name = _builtin_tool_for(recipient)
+        if tool_name is None:
+            raise ValueError("No tool call found")
+
+        tool_session = self.tool_sessions.get(tool_name)
+        if tool_session is None:
+            # need_builtin_tool_call() already refused this call, so getting here
+            # is a caller bug rather than a missing key.
+            raise ValueError(f"No {tool_name} tool session for {recipient}")
+
+        self.num_tool_calls += 1
+        if tool_name == "browser":
+            return await self.call_search_tool(tool_session, last_msg)
+        return await self.call_python_tool(tool_session, last_msg)
 
     def render_for_completion(self) -> list[int]:
         return render_for_completion(self.messages)
@@ -184,10 +269,18 @@ class StreamingHarmonyContext(HarmonyContext):
 
         self.parser = get_streamable_parser_for_assistant()
         self.encoding = get_encoding()
+        # Reading the parser's messages rebuilds the whole list, so only look
+        # when a token that ends a message landed in the chunk.
+        self._message_end_tokens = frozenset(self.encoding.stop_tokens())
         self.last_tok = None
         self.num_processed_tokens = 0
         # Output tokens of the generation turns before the current one.
         self.num_prior_turns_output_tokens = 0
+
+    @property
+    def num_history_messages(self) -> int:
+        # ``messages`` is the parser's, which holds only this request's own.
+        return 0
 
     @property
     def messages(self) -> list:
@@ -227,8 +320,12 @@ class StreamingHarmonyContext(HarmonyContext):
                 )
             self._record_finish_reason(meta_info)
 
+            ended_a_message = False
             for token_id in new_token_ids:
                 self.parser.process(token_id)
+                ended_a_message |= token_id in self._message_end_tokens
+            if ended_a_message:
+                self._record_unexecutable_tool_call()
 
         else:
             # Handle the case of tool output in direct message format
