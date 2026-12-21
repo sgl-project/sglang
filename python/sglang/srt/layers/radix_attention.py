@@ -60,6 +60,21 @@ class AttentionType(Enum):
     ENCODER_ONLY = "encoder_only"
 
 
+def init_tp_attention_heads(
+    layer: nn.Module, num_heads: int, num_kv_heads: int, tp_size: int
+) -> None:
+    """Partition attention heads across TP ranks, replicating KV heads when needed."""
+    layer.total_num_heads = num_heads
+    assert layer.total_num_heads % tp_size == 0
+    layer.num_heads = layer.total_num_heads // tp_size
+    layer.total_num_kv_heads = num_kv_heads
+    if layer.total_num_kv_heads >= tp_size:
+        assert layer.total_num_kv_heads % tp_size == 0
+    else:
+        assert tp_size % layer.total_num_kv_heads == 0
+    layer.num_kv_heads = max(1, layer.total_num_kv_heads // tp_size)
+
+
 def _note_attention_break(layer: RadixAttention, *_args, **_kwargs) -> None:
     note_prefill_attention_break(layer, get_forward_batch())
 

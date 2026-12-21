@@ -5,6 +5,7 @@ from unittest.mock import patch
 from sglang.srt.arg_groups import auto_kv_sizing
 from sglang.srt.arg_groups.auto_kv_sizing import (
     VALIDATED_ARCHITECTURES,
+    VALIDATED_MODELS,
     AutoKVSizingDecision,
     AutoKVSizingInputs,
 )
@@ -60,12 +61,46 @@ def _decide(check_graphs=True, **overrides):
 
 class TestAutoKVSizingDecision(CustomTestCase):
     def test_every_validated_architecture_is_enabled(self):
+        self.assertEqual(VALIDATED_ARCHITECTURES, frozenset(VALIDATED_MODELS))
         for architecture in VALIDATED_ARCHITECTURES:
             with self.subTest(architecture=architecture):
                 decision = _decide(architectures=(architecture,))
                 self.assertTrue(decision.active)
                 self.assertFalse(decision.outside_allowlist)
                 self.assertIn(architecture, decision.reason)
+
+    def test_per_model_parallelism_allowlist(self):
+        axes = (
+            ("attn_dp", dict(attn_dp_size=2), "DP attention"),
+            ("dcp", dict(dcp_size=2), "decode context parallelism"),
+            ("arbitrary_ep", dict(ep_size=2), "expert parallelism"),
+        )
+        for arch, scope in VALIDATED_MODELS.items():
+            for attr, overrides, reason in axes:
+                allowed = getattr(scope, attr)
+                with self.subTest(model=arch, axis=attr):
+                    decision = _decide(architectures=(arch,), **overrides)
+                    self.assertEqual(decision.active, allowed)
+                    if allowed:
+                        self.assertFalse(decision.outside_allowlist)
+                    else:
+                        self.assertIn(reason, decision.reason)
+                        self.assertIn(arch, decision.reason)
+                        opt_in = _decide(
+                            architectures=(arch,), env_switch=True, **overrides
+                        )
+                        self.assertTrue(opt_in.active)
+                        self.assertTrue(opt_in.outside_allowlist)
+
+        # Combined validated parallelisms on KimiK31 stay inside the allowlist.
+        k31 = _decide(
+            architectures=("KimiK31ForConditionalGeneration",),
+            attn_dp_size=2,
+            dcp_size=2,
+            ep_size=2,
+        )
+        self.assertTrue(k31.active)
+        self.assertFalse(k31.outside_allowlist)
 
     def test_validated_speculative_algorithms(self):
         for algorithm in (
@@ -183,21 +218,23 @@ class TestAutoKVSizingDecision(CustomTestCase):
         self.assertFalse(_decide(env_switch=True, enable_kv_cache_sharding=True).active)
         self.assertFalse(_decide(env_switch=True, caller_set_mem_fraction=True).active)
 
-    def test_unified_memory_capabilities_under_env_on(self):
-        # DCP is outside the allowlist but supported once the env opts in;
-        # NIXL cannot register a unified arena.
-        self.assertFalse(_decide(dcp_size=2).active)
-        self.assertTrue(_decide(env_switch=True, dcp_size=2).active)
-        # SCALA still fixes pool addresses before capture, including under DCP.
+    def test_scala_keeps_pre_capture_sizing_with_dcp(self):
+        # SCALA needs fixed pools even when native DCP is allowlisted or forced on.
         for check_graphs in (False, True):
-            decision = _decide(
-                check_graphs=check_graphs,
-                env_switch=True,
-                dcp_size=2,
-                enable_scala=True,
-            )
-            self.assertFalse(decision.active)
-            self.assertIn("SCALA", decision.reason)
+            for case in (
+                dict(architectures=("KimiK31ForConditionalGeneration",)),
+                dict(env_switch=True),
+            ):
+                with self.subTest(check_graphs=check_graphs, **case):
+                    inputs = dict(check_graphs=check_graphs, dcp_size=2, **case)
+                    self.assertTrue(_decide(**inputs).active)
+                    decision = _decide(enable_scala=True, **inputs)
+                    self.assertFalse(decision.active)
+                    self.assertIn("SCALA", decision.reason)
+
+    def test_unified_memory_capabilities_under_env_on(self):
+        # Unified memory with DCP works under env=1; NIXL cannot register a
+        # unified arena.
         self.assertTrue(
             _decide(env_switch=True, dcp_size=2, enable_unified_memory=True).active
         )

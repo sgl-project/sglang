@@ -437,6 +437,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
         max_verify_batch_size: Optional[int] = None,
+        mamba_post_capture: bool = False,
     ):
         DecodeReqToTokenPool.__init__(
             self,
@@ -475,6 +476,8 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
                 )
         else:
             effective_mamba_size = max_slots_needed
+        self.mamba_post_capture = mamba_post_capture
+        self.mamba_min_slots = max_slots_needed
         self.start_layer = start_layer if start_layer is not None else 0
         # In-transfer reqs never verify, so the scratch only needs padded verify rows;
         # ReplaySSM-spec rings and PP-spec stable rows index it by req_pool_idx.
