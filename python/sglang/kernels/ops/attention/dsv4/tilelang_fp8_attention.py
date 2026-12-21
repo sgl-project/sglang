@@ -3,6 +3,7 @@ signature, MODEL1_FP8Sparse KV cache)."""
 
 from typing import Any, Optional, Tuple
 
+import sglang.kernels.tilelang_hip_preload  # noqa: F401  # isort: skip
 import tilelang
 import tilelang.language as T
 import torch
