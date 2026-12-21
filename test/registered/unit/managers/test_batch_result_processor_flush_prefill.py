@@ -138,6 +138,7 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
         tree_cache=SimpleNamespace(
             lease_checkpoint_state_slots=lambda reqs: nullcontext(),
             supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
         ),
         hisparse_coordinator=hisparse_coordinator,
         request_retirer=release_only_retirer(
