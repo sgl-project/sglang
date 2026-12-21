@@ -790,9 +790,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             not native
             and not (web_tool_config is not None and web_tool_config.max_calls)
             and request.tool_choice == "required"
-            and not any(
-                tool.type in ("function", "custom") for tool in (request.tools or [])
-            )
+            and not self._declares_tool(request)
         ):
             return self.create_error_response(
                 'tool_choice="required" requires at least one tool with '
@@ -804,10 +802,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         if (
             not native
             and isinstance(tool_choice, dict)
-            and not any(
-                tool.type in ("function", "custom") and tool.name == tool_choice["name"]
-                for tool in request.tools or []
-            )
+            and not self._declares_tool(request, tool_choice)
         ):
             return self.create_error_response(
                 f"Tool {tool_choice['name']!r} is not declared in tools",
@@ -1979,13 +1974,32 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
         return not self._tool_parser_owns_format(probe)
 
-    @staticmethod
-    def _chat_tool_choice(tool_choice: Any) -> Any:
+    def _declares_tool(
+        self, request: ResponsesRequest, choice: Optional[dict] = None
+    ) -> bool:
+        """Check a required or named choice against the tools chat can render."""
+        if self.tool_call_parser == "muse":
+            members = namespace_function_names(request.tools)
+            if choice is None and members:
+                return True
+            if choice is not None and choice.get("namespace") is not None:
+                member = (choice["namespace"], choice["name"])
+                return choice["type"] == "function" and member in members.values()
+        return any(
+            tool.type in ("function", "custom")
+            and (choice is None or tool.name == choice["name"])
+            for tool in request.tools
+        )
+
+    def _chat_tool_choice(self, tool_choice: Any) -> Any:
         """Nest an ``effective_tool_choice()`` result the way chat expects:
         ``{"type":"function","name":X}`` -> ``{...,"function":{"name":X}}``."""
         if not isinstance(tool_choice, dict):
             return tool_choice
-        return {"type": "function", "function": {"name": tool_choice["name"]}}
+        name = tool_choice["name"]
+        if self.tool_call_parser == "muse" and tool_choice.get("namespace") is not None:
+            name = f"{tool_choice['namespace']}.{name}"
+        return {"type": "function", "function": {"name": name}}
 
     def _renders_natively(self, request: ResponsesRequest) -> bool:
         """Whether the served encoding renders the request in its own wire form,
