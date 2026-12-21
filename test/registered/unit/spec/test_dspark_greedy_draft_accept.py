@@ -2,6 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.dspark import dspark_accept
@@ -9,12 +10,84 @@ from sglang.srt.layers import logits_processor as logits_processor_mod
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dspark_components import dspark_verify
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
+from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
+    DsparkDraftSampler,
+    make_draft_sampler_buffers,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 BS, GAMMA, VOCAB = 3, 4, 50
+
+
+class TestDraftSamplerBuffers(CustomTestCase):
+    def test_adopts_only_compatible_sampling_buffers(self):
+        model = SimpleNamespace(
+            markov_head=SimpleNamespace(
+                vocab_shard=None, step_logits_dtype=lambda dtype: dtype
+            ),
+            lm_head=SimpleNamespace(org_vocab_size=VOCAB),
+            sample_from_anchor=False,
+            confidence_head=None,
+        )
+        buffers = make_draft_sampler_buffers(
+            model=model,
+            gamma=GAMMA,
+            max_bs=BS,
+            device="cpu",
+            greedy_draft=False,
+            sharded_accept=False,
+        )
+
+        def build(candidate, walker=None):
+            return DsparkDraftSampler(
+                model=model,
+                gamma=GAMMA,
+                max_bs=BS,
+                device="cpu",
+                noise=None,
+                tp_sync=None,
+                greedy_draft=False,
+                sampling_params_table=None,
+                buffers=candidate,
+                markov_walker=walker,
+            )
+
+        logits = buffers.step_logits
+        replace = msgspec.structs.replace
+        with mock.patch(
+            "sglang.srt.kernel_plugins.nvidia.dspark_binding.megakernel_draft_sampler",
+            return_value=None,
+        ):
+            sampler = build(buffers)
+            self.assertIs(sampler.params, buffers.params)
+            self.assertIs(sampler.step_logits, logits)
+
+            walker = SimpleNamespace(gamma=GAMMA, vocab=VOCAB)
+            self.assertIs(build(buffers, walker).step_logits, logits)
+            with self.assertRaisesRegex(ValueError, "INT8 Markov"):
+                build(buffers, SimpleNamespace(gamma=GAMMA, vocab=VOCAB + 1))
+
+            for candidate, error in (
+                (replace(buffers, greedy_draft=True), "mode mismatch"),
+                (
+                    replace(
+                        buffers,
+                        params=buffers.params._replace(temperatures=torch.ones(BS - 1)),
+                    ),
+                    "temperatures shape",
+                ),
+                (replace(buffers, step_logits=None), "require step logits"),
+                (replace(buffers, step_logits=logits[:-1]), "step logits shape"),
+                (replace(buffers, step_logits=logits.float()), "step logits dtype"),
+            ):
+                with (
+                    self.subTest(error=error),
+                    self.assertRaisesRegex(AssertionError, error),
+                ):
+                    build(candidate)
 
 
 class TestGreedyDraftAccept(CustomTestCase):

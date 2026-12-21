@@ -16,14 +16,35 @@ from sglang.test.tree_slots import index_slots
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
+def _mamba_cache():
+    cache = object.__new__(UnifiedRadixCache)
+    cache.disable = False
+    cache.tree_components = (ComponentType.FULL, ComponentType.MAMBA)
+    index_slots(cache, cache.tree_components)
+    cache.is_swa_enabled = False
+    return cache
+
+
+def _state_eviction_queue(cache, mamba_allocator, quota):
+    cache.token_to_kv_pool_allocator = MagicMock()
+    cache.token_to_kv_pool_allocator.pools_share_memory = False
+    cache.token_to_kv_pool_allocator.state_slots = mamba_allocator
+    cache.req_to_token_pool = MagicMock()
+
+    evicted_leaves = {"count": 0}
+
+    def next_node(component_type, tracker):
+        if tracker[component_type] >= quota[component_type]:
+            return None, False
+        return evicted_leaves["count"] + 1, True
+
+    return evicted_leaves, next_node
+
+
 class TestUnifiedRadixAllocationEviction(CustomTestCase):
     @staticmethod
     def _build_cache(*, collateral_capacity_gain: int):
-        cache = object.__new__(UnifiedRadixCache)
-        cache.disable = False
-        cache.tree_components = (ComponentType.FULL, ComponentType.MAMBA)
-        index_slots(cache, cache.tree_components)
-        cache.is_swa_enabled = False
+        cache = _mamba_cache()
         cache.evicts_by_joint_lru = False
         cache.cache_controller = None
         cache.metrics_collector = None
@@ -110,11 +131,7 @@ class TestUnifiedRadixAllocationEviction(CustomTestCase):
         self.assertEqual(result.mamba_num_evicted, 4)
 
     def test_mamba_allocation_counts_collateral_full_capacity(self):
-        cache = object.__new__(UnifiedRadixCache)
-        cache.disable = False
-        cache.tree_components = (ComponentType.FULL, ComponentType.MAMBA)
-        index_slots(cache, cache.tree_components)
-        cache.is_swa_enabled = False
+        cache = _mamba_cache()
         cache.cache_controller = None
         cache.metrics_collector = None
         cache.tree_core = MagicMock()
@@ -154,11 +171,7 @@ class TestUnifiedRadixAllocationEviction(CustomTestCase):
         """A pinned state slot frees no pool slot immediately; when an external
         linker can pin device slots, allocation-driven TREE_STATE eviction must
         walk past the request quota until the demanded slot fits."""
-        cache = object.__new__(UnifiedRadixCache)
-        cache.disable = False
-        cache.tree_components = (ComponentType.FULL, ComponentType.MAMBA)
-        index_slots(cache, cache.tree_components)
-        cache.is_swa_enabled = False
+        cache = _mamba_cache()
         cache.cache_controller = None
         cache.metrics_collector = None
         cache.linker = MagicMock(cache_linker=MagicMock(publishes_inserted_kv=True))
@@ -172,17 +185,7 @@ class TestUnifiedRadixAllocationEviction(CustomTestCase):
         mamba_allocator.schedulable_available_size.side_effect = lambda: capacity[
             "available"
         ]
-        cache.token_to_kv_pool_allocator = MagicMock()
-        cache.token_to_kv_pool_allocator.pools_share_memory = False
-        cache.token_to_kv_pool_allocator.state_slots = mamba_allocator
-        cache.req_to_token_pool = MagicMock()
-
-        evicted_leaves = {"count": 0}
-
-        def next_node(component_type, tracker):
-            if tracker[component_type] >= quota[component_type]:
-                return None, False
-            return evicted_leaves["count"] + 1, True
+        evicted_leaves, next_node = _state_eviction_queue(cache, mamba_allocator, quota)
 
         def evict_leaf(_node_id, tracker):
             evicted_leaves["count"] += 1
@@ -211,11 +214,7 @@ class TestUnifiedRadixAllocationEviction(CustomTestCase):
         """Without a peer-pinning linker (e.g. int8 Mamba checkpoints whose
         eviction returns slots to a separate checkpoint pool rather than the
         active pool), TREE_STATE eviction must not sweep every evictable leaf."""
-        cache = object.__new__(UnifiedRadixCache)
-        cache.disable = False
-        cache.tree_components = (ComponentType.FULL, ComponentType.MAMBA)
-        index_slots(cache, cache.tree_components)
-        cache.is_swa_enabled = False
+        cache = _mamba_cache()
         cache.cache_controller = None
         cache.metrics_collector = None
         cache.linker = None
@@ -227,17 +226,7 @@ class TestUnifiedRadixAllocationEviction(CustomTestCase):
         mamba_allocator = MagicMock()
         # Active pool stays empty when checkpoint eviction frees only ckpt slots.
         mamba_allocator.schedulable_available_size.return_value = 0
-        cache.token_to_kv_pool_allocator = MagicMock()
-        cache.token_to_kv_pool_allocator.pools_share_memory = False
-        cache.token_to_kv_pool_allocator.state_slots = mamba_allocator
-        cache.req_to_token_pool = MagicMock()
-
-        evicted_leaves = {"count": 0}
-
-        def next_node(component_type, tracker):
-            if tracker[component_type] >= quota[component_type]:
-                return None, False
-            return evicted_leaves["count"] + 1, True
+        evicted_leaves, next_node = _state_eviction_queue(cache, mamba_allocator, quota)
 
         def evict_leaf(_node_id, tracker):
             evicted_leaves["count"] += 1

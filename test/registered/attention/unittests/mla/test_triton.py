@@ -4,7 +4,7 @@ import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.kits.attention_unittest import mla_cases
+from sglang.test.kits.attention_unittest import case_checks, mla_cases
 from sglang.test.kits.attention_unittest.attention_methods.mla_attention import (
     MLAAttentionCase,
     make_mla_cases,
@@ -105,9 +105,7 @@ class TestTritonMLAAttentionBackendCorrectness(CustomTestCase):
     )
 
     def test_tiny_deepseek_mla_attention_cases(self):
-        for case in self.CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_mla_attention_case(self, case)
+        case_checks.run_cases(self, self.CASES, run_mla_attention_case)
 
     # Layout-robustness. See dense/test_triton.py for the full
     # rationale. shuffled_pages is the default for all tests via
@@ -118,91 +116,52 @@ class TestTritonMLAAttentionBackendCorrectness(CustomTestCase):
     LAYOUT_ROBUSTNESS_CASES = mla_cases.layout_cases("triton")
 
     def test_layout_robustness_cases(self):
-        for case in self.LAYOUT_ROBUSTNESS_CASES:
-            for layout in ("interleaved_pages", "non_monotonic_extend"):
-                if layout == "non_monotonic_extend" and case.forward_mode.is_decode():
-                    continue
-                with self.subTest(case=case.name, layout=layout):
-                    run_mla_attention_case(self, case, loc_layout=layout)
+        case_checks.check_layouts(
+            self, self.LAYOUT_ROBUSTNESS_CASES, run_mla_attention_case
+        )
 
     def test_runner_mode_cuda_graph_decode_cases(self):
-        for case in self.CUDA_GRAPH_CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_mla_cuda_graph_decode_case(self, case)
+        case_checks.run_cases(
+            self, self.CUDA_GRAPH_CASES, run_mla_cuda_graph_decode_case
+        )
 
     def test_runner_mode_split_op_extend_cases(self):
-        for case, static_num_tokens in self.SPLIT_OP_CASES:
-            for breakable in (False, True):
-                runner = "bcg" if breakable else "pcg"
-                with self.subTest(
-                    case=case.name,
-                    backend=case.backend,
-                    runner=runner,
-                ):
-                    run_mla_split_op_extend_case(
-                        self,
-                        case,
-                        breakable=breakable,
-                        static_num_tokens=static_num_tokens,
-                    )
+        case_checks.check_split_op(
+            self, self.SPLIT_OP_CASES, run_mla_split_op_extend_case
+        )
 
     def test_runner_mode_eagle_verify_cases(self):
-        for case, topk, spec_kind in self.EAGLE_VERIFY_CASES:
-            with self.subTest(
-                case=case.name,
-                backend=case.backend,
-                topk=topk,
-                spec_kind=spec_kind,
-            ):
-                run_mla_eagle_verify_case(self, case, topk=topk, spec_kind=spec_kind)
+        case_checks.check_spec_verify(
+            self, self.EAGLE_VERIFY_CASES, run_mla_eagle_verify_case
+        )
 
     def test_runner_mode_eagle_verify_cuda_graph_cases(self):
-        for case, topk, spec_kind in self.EAGLE_VERIFY_CUDA_GRAPH_CASES:
-            with self.subTest(
-                case=case.name,
-                backend=case.backend,
-                topk=topk,
-                spec_kind=spec_kind,
-            ):
-                run_mla_eagle_verify_cuda_graph_case(
-                    self, case, topk=topk, spec_kind=spec_kind
-                )
+        case_checks.check_spec_verify(
+            self,
+            self.EAGLE_VERIFY_CUDA_GRAPH_CASES,
+            run_mla_eagle_verify_cuda_graph_case,
+        )
 
     def test_runner_mode_eagle_draft_extend_v2_cuda_graph_cases(self):
-        for case in self.DRAFT_EXTEND_V2_CUDA_GRAPH_CASES:
-            for pad_style in ("small_real", "prod_fill"):
-                for capture_bs in (
-                    case.batch_size,
-                    case.batch_size * 2,
-                    case.batch_size * 4,
-                ):
-                    with self.subTest(
-                        case=case.name,
-                        backend=case.backend,
-                        pad_style=pad_style,
-                        capture_bs=capture_bs,
-                    ):
-                        run_mla_draft_extend_v2_cuda_graph_case(
-                            self,
-                            case,
-                            cuda_graph_capture_batch_size=capture_bs,
-                            pad_style=pad_style,
-                        )
+        case_checks.check_draft_extend(
+            self,
+            self.DRAFT_EXTEND_V2_CUDA_GRAPH_CASES,
+            run_mla_draft_extend_v2_cuda_graph_case,
+        )
 
     def test_runner_mode_eagle_draft_extend_v2_cuda_graph_runner_cases(self):
-        for case in self.EAGLE_DRAFT_EXTEND_V2_RUNNER_CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_mla_eagle_draft_extend_v2_cuda_graph_runner_case(self, case)
+        case_checks.run_cases(
+            self,
+            self.EAGLE_DRAFT_EXTEND_V2_RUNNER_CASES,
+            run_mla_eagle_draft_extend_v2_cuda_graph_runner_case,
+        )
 
     def test_runner_mode_eagle_draft_cuda_graph_runner_cases(self):
-        for case, topk, num_draft_tokens in self.EAGLE_DRAFT_RUNNER_CASES:
-            with self.subTest(case=case.name, backend=case.backend, topk=topk):
-                run_mla_eagle_draft_cuda_graph_runner_case(
-                    self,
-                    case,
-                    topk=topk,
-                    speculative_num_draft_tokens=num_draft_tokens,
-                )
+        case_checks.check_eagle_draft(
+            self,
+            self.EAGLE_DRAFT_RUNNER_CASES,
+            run_mla_eagle_draft_cuda_graph_runner_case,
+        )
 
 
 if __name__ == "__main__":

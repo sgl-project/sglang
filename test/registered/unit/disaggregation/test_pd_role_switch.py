@@ -23,6 +23,12 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+def _switch_role(scheduler, role, **options):
+    return Scheduler.handle_pd_role_switch(
+        scheduler, PdRoleSwitchReqInput(new_role=role, **options)
+    )
+
+
 class TestHandlePdRoleSwitch(unittest.TestCase):
     """Cover the control-plane contract of Scheduler.handle_pd_role_switch.
 
@@ -61,9 +67,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
 
     def test_rejected_when_not_idle(self):
         s = self._scheduler(DisaggregationMode.PREFILL, idle=False)
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
         self.assertFalse(out.success)
         self.assertTrue(out.safe_to_restore)
         self.assertIn("not idle", out.message)
@@ -75,9 +79,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         held = IndexedReqList(ListKind.PD_HELD)
         move([MagicMock(owner_list=None)], held)
         s.request_lists.return_value = {ListKind.PD_HELD: held}
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="prefill")
-        )
+        out = _switch_role(s, "prefill")
         self.assertFalse(out.success)
         self.assertTrue(out.safe_to_restore)
         s.teardown_disaggregation.assert_not_called()
@@ -85,9 +87,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
     def test_rejected_when_decode_graph_headroom_is_missing(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s.tp_worker.get_decode_cuda_graph_bs.return_value = []
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
 
         self.assertFalse(out.success)
         self.assertTrue(out.safe_to_restore)
@@ -99,13 +99,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.device = "cuda"
         s.tp_worker.get_decode_cuda_graph_bs.return_value = []
         with patch.object(role_switch, "get_available_gpu_memory", return_value=0.5):
-            out = Scheduler.handle_pd_role_switch(
-                s,
-                PdRoleSwitchReqInput(
-                    new_role="decode",
-                    decode_cuda_graph_memory_gb=1.0,
-                ),
-            )
+            out = _switch_role(s, "decode", decode_cuda_graph_memory_gb=1.0)
 
         self.assertFalse(out.success)
         self.assertTrue(out.safe_to_restore)
@@ -116,9 +110,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
     def test_rejected_when_switch_in_progress(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s._pd_role_switch_in_progress = True
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
         self.assertFalse(out.success)
         self.assertFalse(out.safe_to_restore)
         self.assertIn("in progress", out.message)
@@ -127,9 +119,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
     def test_rejected_when_unhealthy(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s._pd_role_switch_unhealthy = True
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
         self.assertFalse(out.success)
         self.assertFalse(out.safe_to_restore)
         self.assertIn("unhealthy", out.message)
@@ -140,9 +130,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         # Rebuild of the new role fails after the old role was torn down.
         s.init_disaggregation = MagicMock(side_effect=RuntimeError("boom"))
 
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
 
         # Fail loud (notify), mark unhealthy, no in-place rollback attempt.
         self.assertFalse(out.success)
@@ -158,9 +146,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         # The override stands: every reader sees the new role.
         self.assertEqual(s.disaggregation_mode, DisaggregationMode.DECODE)
         # A subsequent switch is rejected because the instance is unhealthy.
-        out2 = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="prefill")
-        )
+        out2 = _switch_role(s, "prefill")
         self.assertFalse(out2.success)
         self.assertIn("unhealthy", out2.message)
 
@@ -171,9 +157,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s.teardown_disaggregation.side_effect = RuntimeError("boom")
 
-        out = Scheduler.handle_pd_role_switch(
-            s, PdRoleSwitchReqInput(new_role="decode")
-        )
+        out = _switch_role(s, "decode")
 
         self.assertFalse(out.success)
         self.assertFalse(out.safe_to_restore)
