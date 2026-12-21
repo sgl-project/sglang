@@ -713,22 +713,25 @@ def test_aiter_ep_reduce_keeps_the_fake_quantized_paths_dtypes(monkeypatch, toke
 @_needs_gfx950
 def test_aiter_layout_is_off_under_deterministic_inference():
     """AITER's stage 2 accumulates atomically, so deterministic inference keeps the experts off its path, decided
-    before batch-invariant mode is on; the same layer takes it otherwise, but only in the measured layout (at most
-    64 local experts)."""
+    before batch-invariant mode is on; the same layer takes it otherwise, but only in the measured layout (EP8, at
+    most 64 local experts) and not with SGLANG_OPT_USE_INKLING2_AITER_MOE=0."""
     pytest.importorskip("aiter")
     from sglang.srt.environ import envs
     from sglang.srt.models.inkling_common.inkling2_moe_aiter import applies
     from sglang.srt.runtime_context import get_context
 
-    def decide(deterministic, num_local=48):
+    def decide(deterministic, ep_size=8, num_local=48, enabled=True):
         override = get_context().override_server_args(
             enable_deterministic_inference=deterministic
         )
         override.install()
         try:
-            with envs.SGLANG_USE_AITER.override(True):
+            with (
+                envs.SGLANG_USE_AITER.override(True),
+                envs.SGLANG_OPT_USE_INKLING2_AITER_MOE.override(enabled),
+            ):
                 return applies(
-                    fmt="nvfp4", hidden=HIDDEN, intermediate=INTER, moe_tp_size=1,
+                    fmt="nvfp4", hidden=HIDDEN, intermediate=INTER, moe_tp_size=1, ep_size=ep_size,
                     num_local=num_local,
                 )  # fmt: skip
         finally:
@@ -736,9 +739,13 @@ def test_aiter_layout_is_off_under_deterministic_inference():
 
     assert decide(False)
     assert not decide(True)
-    # only the measured layout: Inkling-2-Small at EP8 (48 local experts); EP4 / EP2 (96 / 192) keep the existing path
+    assert not decide(False, enabled=False)
+    # only the measured layout: Inkling-2-Small at EP8 (48 local experts); EP16 (24), EP4 / EP2 (96 / 192) keep the
+    # existing path, as does EP8 with more local experts than the fused front covers
     assert decide(False, num_local=64)
     assert not decide(False, num_local=96)
+    for ep_size in (2, 4, 16):
+        assert not decide(False, ep_size=ep_size, num_local=384 // ep_size)
 
 
 @_needs_gfx950
@@ -918,9 +925,12 @@ def test_older_aiter_pins_fall_back_instead_of_failing():
 
 
 @_needs_gfx950
-def test_decode_configs_pass_only_the_resolvers_keywords(monkeypatch):
+@pytest.mark.parametrize("takes_block_size", [False, True])
+def test_decode_configs_pass_only_the_resolvers_keywords(monkeypatch, takes_block_size):
     """AITER pins differ in get_2stage_cfgs' keywords (a pin without _has_input_activation_scales made every load
-    raise); the front's resolver call passes only those the installed resolver takes."""
+    raise); the front's resolver call passes only those the installed resolver takes. One that takes block_size_M
+    (AITER main, which discards tuned rows of another block_m) gets the front's 32, as fused_moe_2stages passes it
+    in the forward, so the check approves the config the forward runs."""
     pytest.importorskip("aiter")
     import aiter.fused_moe as fused_moe
     from aiter import dtypes
@@ -935,7 +945,14 @@ def test_decode_configs_pass_only_the_resolvers_keywords(monkeypatch):
     ):  # fmt: skip
         return _row()
 
-    monkeypatch.setattr(fused_moe, "get_2stage_cfgs", older_resolver)
+    block_sizes = []
+
+    def newer_resolver(*args, block_size_M=None, **keywords):
+        block_sizes.append(block_size_M)
+        return older_resolver(*args, **keywords)
+
+    resolver = newer_resolver if takes_block_size else older_resolver
+    monkeypatch.setattr(fused_moe, "get_2stage_cfgs", resolver)
     state = SimpleNamespace(
         w13=torch.empty(48, 2 * 2304, 4608 // 2, device="meta"),
         w2=torch.empty(48, 4608, 2304 // 2, device="meta"),
@@ -946,6 +963,7 @@ def test_decode_configs_pass_only_the_resolvers_keywords(monkeypatch):
         state=state, gate_cap=GATE_CAP, up_cap=UP_CAP
     )
     assert configs.keys() == _ALL_32.keys()
+    assert block_sizes == ([32] * len(_ALL_32) if takes_block_size else [])
 
 
 @_needs_gfx950
