@@ -1627,6 +1627,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     _simulated_acc_len_rng: Optional[torch.Generator] = None
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
     _async_copy_disagg_draft_to_cpu: bool = False
+    _tail_draft_needs_cpu_seq_lens: Optional[bool] = None
 
     @property
     def draft_parallel_layout(self):
@@ -1898,10 +1899,20 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 # head-of-iteration draft always sees None (the scheduler
                 # clears it), so mirror that state.
                 batch.input_ids = None
-                # Attention metadata planning reads the CPU copies; one D2H
-                # per round (TODO: async or upper-bound estimate).
-                batch.seq_lens_cpu = batch_output.new_seq_lens.to("cpu")
-                batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+                if self._tail_draft_needs_cpu_seq_lens is None:
+                    from sglang.srt.managers.overlap_utils import (
+                        decide_needs_cpu_seq_lens,
+                    )
+
+                    self._tail_draft_needs_cpu_seq_lens = decide_needs_cpu_seq_lens(
+                        self.spec_v2_attn_backends
+                    )
+                if self._tail_draft_needs_cpu_seq_lens:
+                    batch.seq_lens_cpu = batch_output.new_seq_lens.to("cpu")
+                    batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
+                else:
+                    batch.seq_lens_cpu = None
+                    batch.seq_lens_sum = None
                 with (
                     draft_tp_context(self.draft_worker.parallel_layout),
                     draft_model_scope(),

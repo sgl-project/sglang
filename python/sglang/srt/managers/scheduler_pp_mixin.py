@@ -64,7 +64,7 @@ from sglang.srt.state_capturer.routed_experts import (
     returned_routed_experts_output,
 )
 from sglang.srt.utils import DynamicGradMode, point_to_point_pyobj
-from sglang.srt.utils.device import async_d2h, is_npu
+from sglang.srt.utils.device import async_d2h, async_h2d, is_npu
 from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
@@ -152,6 +152,8 @@ def _pp_snapshot_forward_batch(batch: ScheduleBatch) -> Optional[ScheduleBatch]:
         return None
     fwd_batch = batch.copy()
     fwd_batch.req_pool_indices = batch.req_pool_indices.clone()
+    if batch.seq_lens is not None:
+        fwd_batch.seq_lens = batch.seq_lens.clone()
     return fwd_batch
 
 
@@ -211,6 +213,7 @@ class SchedulerPPMixin:
     # Copy PP prefill EAGLE draft rows to host (`init_pp_loop_state`).
     _pp_prefill_draft_async_d2h: bool = False
     disagg_metadata_buffers: Optional[MetadataBuffers] = None
+    future_map = None
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -1718,33 +1721,68 @@ class SchedulerPPMixin:
                 mb_metadata.verify_out_cache_loc,
                 pp_outputs,
             )
+            needs_cpu_lens = bool(getattr(self.future_map, "needs_cpu_seq_lens", True))
             if live_rids == fwd_rids:
                 batch.seq_lens = new_seq_lens
-                if batch.seq_lens_cpu is not None:
+                if not needs_cpu_lens:
+                    batch.seq_lens_cpu = None
+                    batch.seq_lens_sum = None
+                elif batch.seq_lens_cpu is not None:
                     batch.seq_lens_cpu = new_seq_lens.to("cpu")
                     batch.seq_lens_sum = int(batch.seq_lens_cpu.sum())
             else:
                 row_by_rid = {rid: i for i, rid in enumerate(fwd_rids)}
-                new_cpu = new_seq_lens.tolist()
-                cur_cpu = batch.seq_lens.tolist()
-                merged = [
-                    new_cpu[row_by_rid[rid]] if rid in row_by_rid else cur_cpu[j]
-                    for j, rid in enumerate(live_rids)
-                ]
-                batch.seq_lens = torch.tensor(
-                    merged, dtype=batch.seq_lens.dtype, device=batch.seq_lens.device
-                )
-                if batch.seq_lens_cpu is not None:
-                    batch.seq_lens_cpu = torch.tensor(
-                        merged, dtype=batch.seq_lens_cpu.dtype
+                if not needs_cpu_lens:
+                    merged_gpu = batch.seq_lens.clone()
+                    if not batch.seq_lens.is_cpu:
+                        batch.seq_lens.record_stream(
+                            self.device_module.current_stream()
+                        )
+                    pairs = [
+                        (j, row_by_rid[rid])
+                        for j, rid in enumerate(live_rids)
+                        if rid in row_by_rid
+                    ]
+                    if pairs:
+                        dst_idx, src_idx = zip(*pairs)
+                        dev = merged_gpu.device
+                        if not new_seq_lens.is_cpu:
+                            new_seq_lens.record_stream(
+                                self.device_module.current_stream()
+                            )
+                        merged_gpu[
+                            async_h2d(list(dst_idx), dtype=torch.long, device=dev)
+                        ] = new_seq_lens[
+                            async_h2d(
+                                list(src_idx),
+                                dtype=torch.long,
+                                device=new_seq_lens.device,
+                            )
+                        ].to(device=dev, dtype=merged_gpu.dtype)
+                    batch.seq_lens = merged_gpu
+                    batch.seq_lens_cpu = None
+                    batch.seq_lens_sum = None
+                else:
+                    new_cpu = new_seq_lens.tolist()
+                    cur_cpu = batch.seq_lens.tolist()
+                    merged = [
+                        new_cpu[row_by_rid[rid]] if rid in row_by_rid else cur_cpu[j]
+                        for j, rid in enumerate(live_rids)
+                    ]
+                    batch.seq_lens = torch.tensor(
+                        merged, dtype=batch.seq_lens.dtype, device=batch.seq_lens.device
                     )
-                    batch.seq_lens_sum = int(sum(merged))
+                    if batch.seq_lens_cpu is not None:
+                        batch.seq_lens_cpu = torch.tensor(
+                            merged, dtype=batch.seq_lens_cpu.dtype
+                        )
+                        batch.seq_lens_sum = int(sum(merged))
             self._pp_spec_adopt_relayed_tree(batch, fwd_rids, pp_outputs)
             output_result = GenerationBatchResult(
                 logits_output=logits_output,
                 pp_hidden_states_proxy_tensors=None,
-                next_token_ids=pp_outputs["next_token_ids"].cpu(),
-                accept_lens=pp_outputs["spec_accept_lens"].cpu(),
+                next_token_ids=async_d2h(pp_outputs["next_token_ids"]),
+                accept_lens=async_d2h(pp_outputs["spec_accept_lens"]),
                 new_seq_lens=new_seq_lens,
                 speculative_num_draft_tokens=get_spec().speculative_num_draft_tokens,
                 extend_input_len_per_req=extend_input_len_per_req,
@@ -1893,14 +1931,18 @@ class SchedulerPPMixin:
             if verify_out_cache_loc is not None
             else batch.seq_lens.device
         )
-        if fwd_batch.seq_lens_cpu is not None:
+        if fwd_batch.seq_lens is not None:
+            if not fwd_batch.seq_lens.is_cpu:
+                fwd_batch.seq_lens.record_stream(self.device_module.current_stream())
+            seq_lens = fwd_batch.seq_lens.to(device=device, dtype=torch.int64)
+        elif fwd_batch.seq_lens_cpu is not None:
             seq_lens = fwd_batch.seq_lens_cpu.to(device=device, dtype=torch.int64)
         elif live_rids == fwd_rids:
             seq_lens = batch.seq_lens
         else:
             raise RuntimeError(
                 "PP-spec delayed relay cannot commit a recomposed micro-batch "
-                "without its forward-time seq_lens_cpu snapshot"
+                "without its forward-time seq_lens snapshot"
             )
         fwd_batch.seq_lens = seq_lens
         # copy() drops tree_cache, which the tracking-grid commit needs.
@@ -2246,8 +2288,11 @@ class SchedulerPPMixin:
                     self.copy_stream.wait_stream(self.schedule_stream)
                 if output_recv_event is not None:
                     self.copy_stream.wait_event(output_recv_event)
+                next_md = mb_metadata[next_mb_id]
+                if next_md is not None and next_md.forward_done is not None:
+                    self.copy_stream.wait_event(next_md.forward_done)
                 batch_result = self._pp_prep_batch_result(
-                    target, mb_metadata[next_mb_id], next_pp_outputs
+                    target, next_md, next_pp_outputs
                 )
                 if self._pp_prefill_result_async_d2h:
                     # Before the result event, so its synchronize covers the copies.
@@ -2256,7 +2301,7 @@ class SchedulerPPMixin:
                         copy_draft=self._pp_prefill_draft_async_d2h
                         and any(req is not target.chunked_req for req in target.reqs),
                     )
-                d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
+                d2h_event = self._pp_result_done_event(None)
                 if (
                     batch_result.logits_output is not None
                     and batch_result.logits_output.sampling_mask_output is not None
@@ -2359,10 +2404,13 @@ class SchedulerPPMixin:
                 next_pp_outputs = PPProxyTensors(recv_dict)
                 with self.copy_stream_ctx:
                     self.copy_stream.wait_stream(self.schedule_stream)
+                    next_md = mb_metadata[next_mb_id]
+                    if next_md is not None and next_md.forward_done is not None:
+                        self.copy_stream.wait_event(next_md.forward_done)
                     batch_result = self._pp_prep_batch_result(
-                        target_recv, mb_metadata[next_mb_id], next_pp_outputs
+                        target_recv, next_md, next_pp_outputs
                     )
-                    d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
+                    d2h_event = self._pp_result_done_event(None)
 
         # ---- Execute communication ----
         if send_dict is not None and should_recv:
@@ -2419,6 +2467,9 @@ class SchedulerPPMixin:
                     for tensor in pp_proxy_tensors.tensors.values():
                         if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
                             tensor.record_stream(self.forward_stream)
+                seq_lens = getattr(cur_batch, "seq_lens", None)
+                if isinstance(seq_lens, torch.Tensor) and not seq_lens.is_cpu:
+                    seq_lens.record_stream(self.forward_stream)
                 result = self.run_batch(cur_batch, pp_proxy_tensors)
                 if verdict_chunked_req is not None:
                     # After run_batch, so this forward's own early send still runs.
@@ -2434,6 +2485,7 @@ class SchedulerPPMixin:
                     trace_only=True,
                     attrs={"pp_mb_id": mb_id},
                 )
+                fwd_batch = _pp_snapshot_forward_batch(cur_batch)
                 event = self.device_module.Event()
                 event.record(self.device_module.current_stream())
                 mb_metadata[mb_id] = PPBatchMetadata(
@@ -2441,7 +2493,7 @@ class SchedulerPPMixin:
                     linker_load_reqs=(
                         tuple(cur_batch.reqs) if cur_batch.pp_linker_load else None
                     ),
-                    fwd_batch=_pp_snapshot_forward_batch(cur_batch),
+                    fwd_batch=fwd_batch,
                     verify_out_cache_loc=result.spec_verify_out_cache_loc,
                     fpm_timing=result.fpm_timing,
                     routed_experts_slots=_pp_routed_experts_slots(result),
