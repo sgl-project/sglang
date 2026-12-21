@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from unittest.mock import patch
@@ -24,6 +24,26 @@ def _make_params(n: int = 64, k: int = 128):
     return weight, weight_scale
 
 
+def _requant(
+    weight,
+    weight_scale,
+    block_size,
+    *,
+    use_deepgemm_runner=True,
+    output_dtype=torch.bfloat16,
+    **options,
+):
+    return fp8_utils.requant_block_scale_ue8m0_for_deepgemm(
+        weight,
+        weight_scale,
+        block_size,
+        use_deepgemm_runner=use_deepgemm_runner,
+        output_dtype=output_dtype,
+        weight_shape=weight.shape,
+        **options,
+    )
+
+
 class TestDeepGemmUE8M0Requant(CustomTestCase):
     def _enabled_deepgemm_ue8m0(self):
         return patch.multiple(
@@ -39,22 +59,8 @@ class TestDeepGemmUE8M0Requant(CustomTestCase):
             self._enabled_deepgemm_ue8m0(),
             patch.object(fp8_utils, "requant_weight_ue8m0_inplace") as requant,
         ):
-            fired = fp8_utils.requant_block_scale_ue8m0_for_deepgemm(
-                weight,
-                weight_scale,
-                BLOCK_SIZE,
-                use_deepgemm_runner=True,
-                output_dtype=torch.bfloat16,
-                weight_shape=weight.shape,
-            )
-            fired_again = fp8_utils.requant_block_scale_ue8m0_for_deepgemm(
-                weight,
-                weight_scale,
-                BLOCK_SIZE,
-                use_deepgemm_runner=True,
-                output_dtype=torch.bfloat16,
-                weight_shape=weight.shape,
-            )
+            fired = _requant(weight, weight_scale, BLOCK_SIZE)
+            fired_again = _requant(weight, weight_scale, BLOCK_SIZE)
 
         self.assertTrue(fired)
         self.assertFalse(fired_again)
@@ -72,21 +78,8 @@ class TestDeepGemmUE8M0Requant(CustomTestCase):
             patch.object(model_loader_utils, "get_device_sm", return_value=120),
             patch.object(fp8_utils, "requant_weight_ue8m0_inplace") as requant,
         ):
-            dense_fired = fp8_utils.requant_block_scale_ue8m0_for_deepgemm(
-                *dense,
-                BLOCK_SIZE,
-                use_deepgemm_runner=True,
-                output_dtype=torch.bfloat16,
-                weight_shape=dense[0].shape,
-            )
-            experts_fired = fp8_utils.requant_block_scale_ue8m0_for_deepgemm(
-                *experts,
-                BLOCK_SIZE,
-                use_deepgemm_runner=True,
-                output_dtype=torch.bfloat16,
-                weight_shape=experts[0].shape,
-                grouped_moe=True,
-            )
+            dense_fired = _requant(*dense, BLOCK_SIZE)
+            experts_fired = _requant(*experts, BLOCK_SIZE, grouped_moe=True)
 
         self.assertFalse(dense_fired)
         self.assertTrue(experts_fired)
@@ -99,13 +92,8 @@ class TestDeepGemmUE8M0Requant(CustomTestCase):
             self._enabled_deepgemm_ue8m0(),
             patch.object(fp8_utils, "requant_weight_ue8m0_inplace") as requant,
         ):
-            fired = fp8_utils.requant_block_scale_ue8m0_for_deepgemm(
-                weight,
-                weight_scale,
-                BLOCK_SIZE,
-                use_deepgemm_runner=True,
-                output_dtype=torch.float16,
-                weight_shape=weight.shape,
+            fired = _requant(
+                weight, weight_scale, BLOCK_SIZE, output_dtype=torch.float16
             )
 
         self.assertFalse(fired)
@@ -119,14 +107,7 @@ class TestDeepGemmUE8M0Requant(CustomTestCase):
             self._enabled_deepgemm_ue8m0(),
             patch.object(fp8_utils, "requant_weight_ue8m0_inplace") as requant,
         ):
-            fired = fp8_utils.requant_block_scale_ue8m0_for_deepgemm(
-                weight,
-                weight_scale,
-                BLOCK_SIZE,
-                use_deepgemm_runner=True,
-                output_dtype=torch.bfloat16,
-                weight_shape=weight.shape,
-            )
+            fired = _requant(weight, weight_scale, BLOCK_SIZE)
 
         self.assertFalse(fired)
         self.assertFalse(weight_scale.format_ue8m0)
@@ -139,13 +120,8 @@ class TestDeepGemmUE8M0Requant(CustomTestCase):
             self._enabled_deepgemm_ue8m0(),
             patch.object(fp8_utils, "requant_weight_ue8m0_inplace") as requant,
         ):
-            fired = fp8_utils.requant_block_scale_ue8m0_for_deepgemm(
-                weight,
-                weight_scale,
-                BLOCK_SIZE,
-                use_deepgemm_runner=False,
-                output_dtype=torch.bfloat16,
-                weight_shape=weight.shape,
+            fired = _requant(
+                weight, weight_scale, BLOCK_SIZE, use_deepgemm_runner=False
             )
 
         self.assertFalse(fired)
@@ -160,14 +136,7 @@ class TestDeepGemmUE8M0Requant(CustomTestCase):
             self._enabled_deepgemm_ue8m0(),
             patch.object(fp8_utils, "requant_weight_ue8m0_inplace") as requant,
         ):
-            fired = fp8_utils.requant_block_scale_ue8m0_for_deepgemm(
-                weight,
-                weight_scale,
-                unsupported_block_size,
-                use_deepgemm_runner=True,
-                output_dtype=torch.bfloat16,
-                weight_shape=weight.shape,
-            )
+            fired = _requant(weight, weight_scale, unsupported_block_size)
 
         self.assertFalse(fired)
         self.assertFalse(weight_scale.format_ue8m0)
