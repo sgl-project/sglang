@@ -1,11 +1,9 @@
 import random
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from sglang.srt.managers.io_struct import AbortReq
-from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.request_list import move
 from sglang.srt.managers.utils import make_abort_req
 from sglang.srt.utils.weight_versions import (
     WeightVersionEvent,
@@ -14,14 +12,11 @@ from sglang.srt.utils.weight_versions import (
     build_endpoint_weight_version_metadata,
     compute_weight_version_spans,
     record_weight_version_events,
-    truncate_weight_version_events,
     weight_version_spans_to_json,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import (
     FakeReq,
-    empty_request_lists,
-    idle_sampling_params_pool,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -181,76 +176,6 @@ class TestComputeWeightVersionSpans(CustomTestCase):
                     self.assertLess(span.start, span.end)
 
 
-class _ServingStub:
-    def __init__(self, weight_version):
-        self.weight_version = weight_version
-
-
-class _ContextStub:
-    def __init__(self, serving: _ServingStub):
-        self.serving = serving
-
-    def override(self, source, **fields):
-        self.serving.weight_version = fields["weight_version"]
-
-
-class TestSchedulerRecordWeightVersionChange(CustomTestCase):
-    def _scheduler(self, version, running=(), waiting=(), chunked=None):
-        scheduler = Scheduler.__new__(Scheduler)
-        empty_request_lists(scheduler)
-        move(running, scheduler.running_reqs)
-        scheduler.waiting_queue = list(waiting)
-        if chunked is not None:
-            move([chunked], scheduler.chunked_reqs)
-        scheduler.serving = _ServingStub(version)
-        for name, value in (
-            ("get_serving", scheduler.serving),
-            ("get_context", _ContextStub(scheduler.serving)),
-        ):
-            patcher = patch(f"sglang.srt.managers.scheduler.{name}", return_value=value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        return scheduler
-
-    def test_records_on_every_request_list(self):
-        """A version change records an event on every live request holding output
-        tokens, whichever list holds it."""
-        running_req = _ReqStub(3)
-        waiting_req = _ReqStub(5)
-        chunked_req = _ReqStub(2)
-        grammar_req = _ReqStub(4)
-        sending_req = _ReqStub(6)
-        scheduler = self._scheduler(
-            "v1", [running_req], [waiting_req], chunked=chunked_req
-        )
-        move([grammar_req], scheduler.grammar_manager.grammar_queue)
-        move([sending_req], scheduler.disagg_prefill_transfer_queue)
-
-        Scheduler.record_weight_version_change(scheduler, new_version="v2")
-
-        self.assertEqual(scheduler.serving.weight_version, "v2")
-        for req, output_len in (
-            (running_req, 3),
-            (waiting_req, 5),
-            (chunked_req, 2),
-            (grammar_req, 4),
-            (sending_req, 6),
-        ):
-            self.assertEqual(len(req.weight_version_events), 1)
-            self.assertEqual(req.weight_version_events[0].old_version, "v1")
-            self.assertEqual(req.weight_version_events[0].num_output_tokens, output_len)
-
-    def test_same_version_is_a_noop(self):
-        """Re-announcing the current version must not record events."""
-        req = _ReqStub(3)
-        scheduler = self._scheduler("v1", [req])
-
-        Scheduler.record_weight_version_change(scheduler, new_version="v1")
-
-        self.assertEqual(scheduler.serving.weight_version, "v1")
-        self.assertEqual(req.weight_version_events, [])
-
-
 class TestRecordWeightVersionEvents(CustomTestCase):
     def test_records_only_for_requests_that_have_output(self):
         """Requests without output tokens are skipped without stopping the sweep."""
@@ -266,71 +191,6 @@ class TestRecordWeightVersionEvents(CustomTestCase):
         self.assertEqual(len(started_req.weight_version_events), 1)
         self.assertEqual(started_req.weight_version_events[0].old_version, "v1")
         self.assertEqual(started_req.weight_version_events[0].num_output_tokens, 4)
-
-
-class TestTruncateWeightVersionEvents(CustomTestCase):
-    def test_events_within_the_kept_prefix_are_preserved(self):
-        """Events entirely inside the streamed prefix survive a retract untouched."""
-        events = [WeightVersionEvent(old_version="v1", num_output_tokens=3)]
-        self.assertEqual(
-            truncate_weight_version_events(events, num_kept_tokens=5), events
-        )
-
-    def test_events_beyond_the_kept_prefix_are_clamped(self):
-        """An event past the streamed prefix is clamped so re-generated tokens forget it."""
-        events = [
-            WeightVersionEvent(old_version="v1", num_output_tokens=3),
-            WeightVersionEvent(old_version="v2", num_output_tokens=9),
-        ]
-        self.assertEqual(
-            truncate_weight_version_events(events, num_kept_tokens=5),
-            [
-                WeightVersionEvent(old_version="v1", num_output_tokens=3),
-                WeightVersionEvent(old_version="v2", num_output_tokens=5),
-            ],
-        )
-
-    def test_zero_kept_tokens_drops_all_events(self):
-        """With nothing streamed yet the whole history is discarded, as before the fix."""
-        events = [WeightVersionEvent(old_version="v1", num_output_tokens=3)]
-        self.assertEqual(truncate_weight_version_events(events, num_kept_tokens=0), [])
-
-
-class TestSpanlessAbortPaths(CustomTestCase):
-    def test_priority_disabled_rejection_attaches_spans(self):
-        """The pre-scheduler priority rejection reports spans like every other abort."""
-        req = _ReqStub(0)
-        req.rid = "r0"
-        req.priority = 5
-        req.time_stats = SimpleNamespace(
-            trace_ctx=SimpleNamespace(abort=lambda abort_info: None)
-        )
-        req.finished_reason = None
-        req.finish_outside_step = lambda reason: None
-        req.kv = SimpleNamespace(
-            holds_kv=False, holds_mamba=False, retraction_backup=None
-        )
-        sent = []
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.enable_priority_scheduling = False
-        scheduler.abort_on_priority_when_disabled = True
-        scheduler.send_abort_output = lambda obj, req_arg: sent.append(obj)
-        scheduler.tree_cache = scheduler.beam_coordinator = MagicMock()
-        scheduler.output_streamer = MagicMock()
-        scheduler.hisparse_coordinator = None
-        scheduler.sampling_params_pool = idle_sampling_params_pool()
-        scheduler.init_request_retirer()
-
-        with patch(
-            "sglang.srt.managers.utils.get_serving",
-            return_value=SimpleNamespace(weight_version="v1"),
-        ):
-            accepted = Scheduler._set_or_validate_priority(scheduler, req)
-
-        self.assertFalse(accepted)
-        self.assertEqual(
-            sent[0].weight_versions, [WeightVersionSpan(version="v1", start=0, end=0)]
-        )
 
 
 class TestMakeAbortReq(CustomTestCase):

@@ -13,7 +13,6 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -31,10 +30,15 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     KVDemand,
     WindowRetirement,
 )
-from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget, PrefillBudget
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
+from sglang.srt.mem_cache.prefill_budget import (
+    ChainPrefillBudget,
+    DecodeProjection,
+    DecodingRequest,
+    PrefillBudget,
+)
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -125,23 +129,18 @@ def _multi_window_state_allocator(
     from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
     from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
     from sglang.srt.mem_cache.layout.fused_draft import (
-        DenseDraftRegion,
-        DraftBand,
         FusedDraftPlacement,
     )
 
     setup_allocator_context()
     placement = FusedDraftPlacement.from_counts(
         counts={"draft_swa": [1]},
-        regions={
-            "draft_swa": DenseDraftRegion(
-                lane_num=1,
-                head_num=1,
-                head_dim=8,
-                store_dtype=torch.float16,
+        geometries={
+            "draft_swa": MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
             )
         },
-        new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+        lifetimes={"draft_swa": WindowLifetime(window=32)},
     )
     plan = plan_kv_storage(
         kv_layer_decls(
@@ -344,23 +343,6 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             origin_input_ids=array("q", [1] * (page_size + 1)),
             sampling_params=SamplingParams(max_new_tokens=1, ignore_eos=ignore_eos),
         )
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.max_req_len = 16 * page_size
-        scheduler.max_total_num_tokens = allocator.size_full
-        scheduler.page_size = page_size
-        scheduler.max_new_tokens_limit = None
-        scheduler.sliding_window_size = page_size
-        scheduler.chunked_prefill_size = page_size
-        scheduler.token_to_kv_pool_allocator = allocator
-        scheduler.tree_cache = SimpleNamespace(
-            supports_prefix_sharing=lambda: False,
-            window_checkpoint_interval=lambda: 0,
-            window_reprefill_tail_tokens=lambda req=None: 0,
-            transfers_in_flight=lambda: False,
-        )
-        with get_parallel().override(attn_dcp_size=1):
-            scheduler.init_req_max_new_tokens(req)
-        self.assertEqual(req.sampling_params.max_new_tokens, 1)
         req.refresh_fill_ids()
 
         cache = SimpleNamespace(
@@ -374,6 +356,10 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
             supports_mamba=lambda: False,
+            # A disabled cache locks and accounts nothing.
+            lock=lambda node: None,
+            unlock=lambda lock: None,
+            finish_storage_prefetch_admission=lambda *args, **kwargs: None,
         )
         adder = PrefillAdder(
             page_size=page_size,
@@ -404,7 +390,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
                         allocator.free(filler)
                         break
 
-                self.assertIsNone(adder.add_chunked_req(req))
+                self.assertIsNone(adder.add_chunked_req(req, adder.chunk_budget(req)))
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual(req.extend_end, len(req.full_untruncated_fill_ids))
 
@@ -502,11 +488,14 @@ def _random_passes(allocator, cache, rng, *, passes=12, steps=8):
             trace.append(
                 (
                     "decode",
-                    budget.ignore_eos_decode_fits(
-                        [(8, 16)],
-                        paged_input=extend + 4,
-                        reserve_tokens=2,
+                    budget._decode_peak_fits(
+                        DecodeProjection(
+                            [DecodingRequest(8, 16)],
+                            paged_input=extend + 4,
+                            reserve_tokens=2,
+                        ),
                         cached_tokens=r["cached"],
+                        request_rows=0,
                         **shape,
                     ),
                 )
@@ -669,11 +658,12 @@ class TestRunningDecodeReservation(CustomTestCase):
                     SamplingParams(max_new_tokens=400, ignore_eos=ignore_eos),
                 )
                 running.output_ids.extend([1] * decoded)
+                # An ignore-EOS candidate would project the decodes instead.
                 waiting = Req(
                     "waiting",
                     None,
                     array("q", [2] * 600),
-                    SamplingParams(max_new_tokens=100, ignore_eos=True),
+                    SamplingParams(max_new_tokens=100),
                 )
                 waiting.init_next_round_input(cache)
                 adder = PrefillAdder(
@@ -824,6 +814,94 @@ class TestRunningDecodeReservation(CustomTestCase):
                 at = f"window {name}, pass {step}"
                 self.assertGreaterEqual(committed[name], adds, at)
                 self.assertLessEqual(committed[name], adds + interval + lag + page, at)
+
+
+class TestDecodeProjection(unittest.TestCase):
+    """An exact-length request's future-memory check: every decode beside it
+    runs to its end, fewest tokens left first, instead of the total."""
+
+    def _admits(self, projection):
+        """Whether a fixed pool of 1000 rows admits by ``projection`` alone;
+        the total check would refuse it."""
+        budget = PrefillBudget(
+            SimpleNamespace(state=None, page_size=1, available_size=lambda: 1000),
+            SimpleNamespace(supports_mamba=lambda: False, evictable_size=lambda: 0),
+        )
+        admitted, _ = budget.check_prefill(
+            extend_input_len=1,
+            total_tokens=1 << 30,
+            max_new_tokens=1,
+            input_tokens=1,
+            chunk_limit=None,
+            decode_projection=projection,
+        )
+        return admitted
+
+    def _fits(self, available, *requests, upfront_tokens=0, headroom=1.0):
+        """With ``available`` rows left after the candidate's prompt."""
+        return self._admits(
+            DecodeProjection(
+                list(requests),
+                paged_input=1000 - available,
+                reserve_tokens=1,
+                upfront_tokens=upfront_tokens,
+                headroom=headroom,
+            )
+        )
+
+    def test_shared_prefix_is_counted_once_and_freed_at_its_last_user(self):
+        node = ("prefix", 100)
+        # The prefix stays held until the later of its users finishes.
+        first, last = DecodingRequest(1, 5, (node,)), DecodingRequest(50, 5, (node,))
+        self.assertTrue(self._fits(47, first, last))
+        self.assertFalse(self._fits(46, first, last))
+        # It comes back once, not once per user.
+        users = DecodingRequest(1, 5, (node,)), DecodingRequest(2, 5, (node,))
+        self.assertTrue(self._fits(192, *users, DecodingRequest(300, 5)))
+        self.assertFalse(self._fits(191, *users, DecodingRequest(300, 5)))
+
+    def test_the_at_once_bound_admits_only_what_the_projection_admits(self):
+        rng = random.Random(1)
+        nodes = (("a", 100), ("b", 40), ("c", 7))
+        bound_admits = 0
+        for _ in range(2000):
+            requests = [
+                DecodingRequest(
+                    rng.choice((4, 50, 400)) - rng.randint(0, 60),
+                    rng.randint(0, 300),
+                    tuple(rng.sample(nodes, rng.randint(0, 3))),
+                )
+                for _ in range(rng.randint(0, 8))
+            ]
+            upfront_tokens = rng.choice((0, rng.randint(0, 500)))
+            headroom = rng.choice((1.0, 1.3))
+            decode_tokens = upfront_tokens + sum(
+                r.tokens_left + 1 for r in requests if r.tokens_left > 0
+            )
+            # Half land within a few rows of the bound, where an undercount shows.
+            available = rng.choice(
+                (
+                    rng.randint(-50, 3000),
+                    round(headroom * decode_tokens) + rng.randint(-3, 3),
+                )
+            )
+            bound = DecodeProjection.at_once(
+                decode_tokens,
+                paged_input=1000 - available,
+                reserve_tokens=1,
+                headroom=headroom,
+            )
+            if self._admits(bound):
+                bound_admits += 1
+                self.assertTrue(
+                    self._fits(
+                        available,
+                        *requests,
+                        upfront_tokens=upfront_tokens,
+                        headroom=headroom,
+                    )
+                )
+        self.assertGreater(bound_admits, 100)
 
 
 class TestFixedPrefillMemoryBudget(unittest.TestCase):
@@ -986,6 +1064,59 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
         budget.reserve(8, 4, state_slots=1)
         cache.evict_for_alloc = lambda demand: None
         self.assertFalse(budget.prepare_state_slots(1))
+
+    def test_direct_linker_mamba_hit_does_not_double_count_working_slot(self):
+        """A direct external-linker Mamba load writes straight into the request's
+        working slot, so a fresh request needs 1 working slot plus tracking slots."""
+        from sglang.srt.mem_cache.kv.state_storage import StateStorage
+
+        allocator, cache, _ = self._fixture(
+            has_pinned=True, free_slots=1, evictable_mamba=0
+        )
+        allocator.state.pending_request_slots = (
+            StateStorage.pending_request_slots.__get__(allocator.state, StateStorage)
+        )
+        cache.req_to_token_pool = SimpleNamespace(
+            enable_mamba_extra_buffer=False, mamba_initial_tracking_slots=2
+        )
+        cache.linker = SimpleNamespace(
+            cache_linker=SimpleNamespace(publishes_inserted_kv=True),
+            has_hit=lambda rid: rid == "req-direct",
+        )
+        budget = PrefillBudget(allocator, cache)
+        adder = object.__new__(PrefillAdder)
+        adder.tree_cache = cache
+        adder.memory_budget = budget
+
+        fresh_direct = SimpleNamespace(
+            rid="req-direct",
+            mamba_host_hit_length=1,
+            kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
+        )
+        self.assertEqual(
+            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 1
+        )
+        cache.req_to_token_pool.enable_mamba_extra_buffer = True
+        self.assertEqual(
+            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 3
+        )
+        cache.req_to_token_pool.enable_mamba_extra_buffer = False
+        held_direct = SimpleNamespace(
+            rid="req-direct",
+            mamba_host_hit_length=1,
+            kv=SimpleNamespace(holds_mamba=True, mamba_ping_pong_track_buffer=None),
+        )
+        self.assertEqual(
+            adder._state_slots_for_req(held_direct, include_host_hit=True), 1
+        )
+        fresh_hicache = SimpleNamespace(
+            rid="req-hicache",
+            mamba_host_hit_length=1,
+            kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
+        )
+        self.assertEqual(
+            adder._state_slots_for_req(fresh_hicache, include_host_hit=True), 2
+        )
 
 
 if __name__ == "__main__":

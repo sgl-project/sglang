@@ -28,7 +28,7 @@ build or a later one.
 | Expert Parallelism            | `--moe-a2a-backend deepep \`<br/>`--deepep-mode normal` (prefill), `--deepep-mode low_latency` (decode), or `--deepep-mode auto` (single-node PD mixed) |
 | Sliding Window Attention      | `--swa-full-tokens-ratio 0.3` (prefill and single-node PD mixed) or `--swa-full-tokens-ratio 0.1` (decode) |
 | Quantization                  | MXFP4 weights loaded from the checkpoint (950PR/DT Series only)                               |
-| Chunked Prefill               | `--chunked-prefill-size 16384` (prefill and single-node PD mixed)                             |
+| Chunked Prefill               | `--chunked-prefill-size 8192` (prefill and single-node PD mixed)                             |
 | NPU Graph                     | enabled by default; control range via `--cuda-graph-bs-decode`; e.g., `--cuda-graph-bs-decode 1 2 4 8 12 16` |
 | Speculative Decoding          | `--speculative-algorithm DFLASH \`<br/>`--speculative-draft-model-path /path/to/draft-model-weights \`<br/>`--speculative-num-draft-tokens 8` |
 | Overlap Schedule              | `export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1`                                                  |
@@ -97,7 +97,7 @@ The command requires
 [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name
@@ -125,8 +125,8 @@ docker exec -it "$NAME" bash
 ```
 
 <Tip>
-- If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
-  container, for example: `-v /path/to/models:/models`.
+If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
+container, for example: `-v /path/to/models:/models`.
 </Tip>
 
 ## Online service deployment
@@ -189,8 +189,9 @@ For the multi-node PD disaggregation deployment commands and benchmark data, see
 ## Functional verification
 
 The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
-Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
-`docker exec -it ${NAME} bash` session) and invoke the model:
+Once the logs print `The server is fired up and ready to roll!`, open another terminal on the host (or run
+`docker exec -it sglang-mimo-v2-5-pro bash` to enter another container session; replace the container name if you
+changed `NAME` during installation) and invoke the model:
 
 ```shell
 curl http://127.0.0.1:6688/v1/chat/completions \
@@ -233,7 +234,7 @@ For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend
 A quick performance benchmark with random input/output lengths:
 
 ```shell
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \

@@ -1,0 +1,62 @@
+name: Build and Push AgentX Docker Images
+#
+# Same build as release-docker-dev.yml, run by hand from any branch and
+# published to lmsysorg/sglang-agentx:<tag> (the tag is used as given).
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to build the image from"
+        required: true
+        default: "main"
+      tag:
+        description: "Image tag, used as given (e.g. 'glm53-agentx' -> lmsysorg/sglang-agentx:glm53-agentx)"
+        required: true
+      image_repo:
+        description: "Docker Hub repo to push to. Use lmsysorg/sglang-staging for testing."
+        required: false
+        default: "lmsysorg/sglang-agentx"
+
+concurrency:
+  group: release-agentx-image-${{ inputs.tag }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    if: github.repository == 'sgl-project/sglang'
+    runs-on: ubuntu-latest
+    outputs:
+      checkout_ref: ${{ steps.config.outputs.checkout_ref }}
+      extra_build_args: ${{ steps.config.outputs.extra_build_args }}
+      tag_config: ${{ steps.config.outputs.tag_config }}
+    steps:
+      - name: Compute build configuration
+        id: config
+        env:
+          BRANCH: ${{ inputs.branch }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! git check-ref-format --branch "${BRANCH}" >/dev/null 2>&1; then
+            echo "::error::Invalid branch name: ${BRANCH}" >&2
+            exit 1
+          fi
+          if ! [[ "${TAG}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Invalid Docker tag: ${TAG}" >&2
+            exit 1
+          fi
+
+          echo "checkout_ref=${BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "extra_build_args=--build-arg BRANCH_TYPE=local --build-arg CMAKE_BUILD_PARALLEL_LEVEL=\$(nproc)" >> "$GITHUB_OUTPUT"
+          echo "tag_config=$(jq -cn --arg t "${TAG}" '[{cuda:"cu134",tags:[$t]}]')" >> "$GITHUB_OUTPUT"
+
+  build-and-publish:
+    needs: prepare
+    uses: ./.github/workflows/_docker-build-and-publish.yml
+    with:
+      docker_target: framework_final
+      checkout_ref: ${{ needs.prepare.outputs.checkout_ref }}
+      extra_build_args: ${{ needs.prepare.outputs.extra_build_args }}
+      tag_config: ${{ needs.prepare.outputs.tag_config }}
+      image_repo: ${{ inputs.image_repo || 'lmsysorg/sglang-agentx' }}
+    secrets: inherit
