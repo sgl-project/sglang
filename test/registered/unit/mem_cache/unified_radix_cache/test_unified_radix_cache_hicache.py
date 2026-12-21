@@ -733,6 +733,16 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         self._backup_node(cache, node)
         cache.evict(EvictParams(num_tokens=len(seq)))
 
+        initial_host_ptr = None
+        if selected_tree_core_test_backend() == "python":
+            py_host_val = (
+                cache.tree_core.node_by_id(node)
+                .component_data[ComponentType.FULL]
+                .host_value
+            )
+            self.assertIsNotNone(py_host_val)
+            initial_host_ptr = py_host_val.data_ptr()
+
         for remaining_pages in range(num_pages - 1, 0, -1):
             keep_len = remaining_pages * ps
             evicted = cache.evict_host(ps)
@@ -748,6 +758,13 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
                 )
                 host_val = py_node.component_data[ComponentType.FULL].host_value
                 self.assertIsNotNone(host_val)
+                if remaining_pages >= num_pages // 2:
+                    self.assertEqual(host_val.data_ptr(), initial_host_ptr)
+                elif remaining_pages == num_pages // 2 - 1:
+                    self.assertEqual(
+                        host_val.untyped_storage().nbytes(),
+                        keep_len * host_val.element_size(),
+                    )
                 self.assertLessEqual(
                     host_val.untyped_storage().nbytes(),
                     keep_len * host_val.element_size() * 2,

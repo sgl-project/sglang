@@ -2576,9 +2576,7 @@ class TestShardedHostLeafEviction(_TreeCoreBackendCase):
                     core = tree.tree_core
                     core.set_hicache_enabled()
                     tokens = list(range(N * PS))
-                    dev = _alloc_extend(
-                        allocator, 0, N * PS, rotation_base=victim_base
-                    )
+                    dev = _alloc_extend(allocator, 0, N * PS, rotation_base=victim_base)
                     leaf = _insert(
                         tree, tokens, rotation_base=victim_base, value=dev
                     ).last_device_node

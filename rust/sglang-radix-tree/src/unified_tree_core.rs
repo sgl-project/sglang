@@ -3476,10 +3476,43 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
+        self.evict_host_leaf_up_to_(
+            node_id,
+            None,
+            tracker,
+            device_frees,
+            host_frees,
+            cache_actions,
+        );
+    }
+
+    /// Evict a host leaf, trimming only the needed page-aligned tail in place
+    /// when `max_tokens` is given and the leaf is eligible; otherwise
+    /// atomically evict all components on the leaf.
+    pub(crate) fn evict_host_leaf_up_to_(
+        &mut self,
+        node_id: NodeIdx_,
+        max_tokens: Option<usize>,
+        tracker: &mut HashMap<ComponentType, usize>,
+        device_frees: &mut DeviceFrees,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        cache_actions: &mut CacheActions,
+    ) {
         assert!(
             self.is_evictable_host_leaf_(self.arena.node(node_id)),
             "node {node_id} is not an H-leaf"
         );
+        if let Some(remaining) = max_tokens
+            && self.try_trim_host_leaf_tail_(node_id, remaining, tracker, host_frees)
+        {
+            if let Some(heap) = self.full_evict_host_heap.as_mut() {
+                let key = self
+                    .eviction_strategy
+                    .get_priority(self.arena.node(node_id));
+                heap.push(Reverse((key, node_id)));
+            }
+            return;
+        }
         self.record_remove_event_(node_id, StorageMedium::Cpu);
         for i in 0..self.components.len() {
             let component_type = self.components[i].component_type();
@@ -3510,7 +3543,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// host-L2-only unsharded tree (no L3 storage, linker, buffer-only mode,
     /// or page-interleave sharded chains), sole native Full component, unlocked
     /// H-leaf with settled host KV and no in-flight copies.
-    pub(crate) fn can_trim_host_leaf_tail_(&self, node_id: NodeIdx_) -> bool {
+    fn can_trim_host_leaf_tail_(&self, node_id: NodeIdx_) -> bool {
         if !self.enable_hicache
             || self.is_host_memory_buffer_only
             || self.enable_storage
@@ -3536,45 +3569,28 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             && node.host_value_len(FULL) == node_len
     }
 
-    /// Compute the non-empty page-aligned prefix length to retain when trimming
-    /// `node_id` to satisfy `remaining_tokens`, or `None` when whole-leaf
-    /// eviction should run instead.
-    pub(crate) fn host_leaf_tail_trim_keep_len_(
-        &self,
+    /// Release only the page-aligned tail needed for `remaining_tokens` in
+    /// place while preserving `node_id`'s prefix, handle, and recency.
+    /// Returns `false` when whole-leaf eviction should run instead.
+    fn try_trim_host_leaf_tail_(
+        &mut self,
         node_id: NodeIdx_,
         remaining_tokens: usize,
-    ) -> Option<usize> {
+        tracker: &mut HashMap<ComponentType, usize>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+    ) -> bool {
         if remaining_tokens == 0 || !self.can_trim_host_leaf_tail_(node_id) {
-            return None;
+            return false;
         }
         let node_len = self.arena.node(node_id).key.atom_len();
         if remaining_tokens >= node_len {
-            return None;
+            return false;
         }
         let trim_len = remaining_tokens.div_ceil(self.page_size) * self.page_size;
-        (trim_len < node_len).then_some(node_len - trim_len)
-    }
-
-    /// Release the trailing `node_len - keep_len` host slots of a pure Full KV
-    /// host leaf in place while preserving its prefix, node handle, and recency.
-    pub(crate) fn trim_host_leaf_tail_(
-        &mut self,
-        node_id: NodeIdx_,
-        keep_len: usize,
-        tracker: &mut HashMap<ComponentType, usize>,
-        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
-    ) {
-        assert!(
-            self.can_trim_host_leaf_tail_(node_id),
-            "node {node_id} is not eligible for host tail trimming"
-        );
-        let node_len = self.arena.node(node_id).key.atom_len();
-        assert!(
-            keep_len > 0 && keep_len < node_len && keep_len.is_multiple_of(self.page_size),
-            "trim_host_leaf_tail_: invalid keep_len {keep_len} for node_len {node_len} (page_size={})",
-            self.page_size
-        );
-        let trim_len = node_len - keep_len;
+        if trim_len >= node_len {
+            return false;
+        }
+        let keep_len = node_len - trim_len;
         let keep_pages = keep_len / self.page_size;
 
         self.record_remove_event_from_page_(node_id, keep_pages, StorageMedium::Cpu);
@@ -3617,6 +3633,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
         host_frees.entry(FULL).or_default().push(tail);
         *tracker.entry(FULL).or_insert(0) += trim_len;
+        true
     }
 
     /// Release a node's device KV once its host copy exists; the node stays in the

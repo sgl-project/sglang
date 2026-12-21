@@ -2383,11 +2383,21 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         device_frees: dict[ComponentType, list[torch.Tensor]],
         host_frees: dict[ComponentType, list[torch.Tensor]],
         cache_actions: list[CacheAction | ComponentAction],
+        *,
+        max_tokens: Optional[int] = None,
     ) -> None:
-        """Atomically evict all components on a host leaf.
+        """Evict a host leaf, trimming only the needed page-aligned tail in
+        place when ``max_tokens`` is given and the leaf is eligible; otherwise
+        atomically evict all components on the leaf.
 
         All freed tokens are accumulated into *tracker*."""
         assert self._is_host_leaf(node), f"node {node.id} is not an H-leaf"
+
+        if max_tokens is not None and self._try_trim_host_leaf_tail(
+            node, max_tokens, tracker, host_frees
+        ):
+            self.components_by_type[BASE_COMPONENT_TYPE].on_host_leaf_added(node)
+            return
 
         self.kv_events.record_remove(node, medium=StorageMedium.CPU)
         for comp in self.components:
@@ -2440,41 +2450,27 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             and len(host_val) == node_len
         )
 
-    def _host_leaf_tail_trim_keep_len(
-        self, node: UnifiedTreeNode, remaining_tokens: int
-    ) -> Optional[int]:
-        """Return the non-empty page-aligned prefix length to retain when
-        trimming ``node`` to satisfy ``remaining_tokens``, or None when
-        whole-leaf eviction should run instead."""
-        if remaining_tokens <= 0 or not self._can_trim_host_leaf_tail(node):
-            return None
-        node_len = len(node.key)
-        if remaining_tokens >= node_len:
-            return None
-        ps = self.page_size
-        trim_len = ((remaining_tokens + ps - 1) // ps) * ps
-        return node_len - trim_len if trim_len < node_len else None
-
-    def _trim_host_leaf_tail(
+    def _try_trim_host_leaf_tail(
         self,
         node: UnifiedTreeNode,
-        keep_len: int,
+        remaining_tokens: int,
         tracker: dict[ComponentType, int],
         host_frees: dict[ComponentType, list[torch.Tensor]],
-    ) -> None:
-        """Release the trailing ``len(node.key) - keep_len`` host slots of a
-        pure Full KV host leaf in place while preserving its prefix, handle,
-        and recency."""
-        assert self._can_trim_host_leaf_tail(node), (
-            f"node {node.id} is not eligible for host tail trimming"
-        )
+    ) -> bool:
+        """Release only the page-aligned tail needed for ``remaining_tokens``
+        in place while preserving ``node``'s prefix, handle, and recency.
+        Returns False when whole-leaf eviction should run instead."""
+        if remaining_tokens <= 0 or not self._can_trim_host_leaf_tail(node):
+            return False
         node_len = len(node.key)
-        assert 0 < keep_len < node_len and keep_len % self.page_size == 0, (
-            f"_trim_host_leaf_tail: invalid keep_len {keep_len} for "
-            f"node_len {node_len} (page_size={self.page_size})"
-        )
-        trim_len = node_len - keep_len
-        keep_pages = keep_len // self.page_size
+        if remaining_tokens >= node_len:
+            return False
+        ps = self.page_size
+        trim_len = ((remaining_tokens + ps - 1) // ps) * ps
+        if trim_len >= node_len:
+            return False
+        keep_len = node_len - trim_len
+        keep_pages = keep_len // ps
 
         self.kv_events.record_remove(
             node, medium=StorageMedium.CPU, start_page=keep_pages
@@ -2498,6 +2494,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         cd.host_value = head
         host_frees[BASE_COMPONENT_TYPE].append(tail)
         tracker[BASE_COMPONENT_TYPE] += trim_len
+        return True
 
     def demote(self, node_id: NodeId) -> DemoteResult:
         """Release a node's device KV once its host copy exists; the node stays in the
