@@ -204,6 +204,30 @@ class BaseReasoningFormatDetector:
             self._detect_and_parse_impl(text)
         )
 
+    def _split_leading_whitespace_before_think_start(
+        self, text: str, think_start_text: str
+    ) -> Tuple[str, str]:
+        """Drop an opening marker that is preceded only by whitespace.
+
+        ``startswith`` strips the marker at index 0 only, so a leading newline
+        or spaces before the marker used to leave the literal marker itself
+        inside ``reasoning_text``. The whitespace before it is reasoning
+        when the block was already open and content otherwise, which is where
+        the streaming path routes it. Returns ``(processed_text, leading_text)``
+        with ``leading_text`` to be emitted as normal text.
+        """
+        stripped = text.lstrip()
+        leading = text[: len(text) - len(stripped)]
+        if not leading or not stripped.startswith(think_start_text):
+            return text, ""
+
+        rest = stripped
+        while rest.startswith(think_start_text):
+            rest = rest[len(think_start_text) :]
+        if self._in_reasoning:
+            return leading + rest, ""
+        return rest, leading
+
     def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
         in_reasoning = self._in_reasoning or self.think_start_token in text
 
@@ -212,7 +236,9 @@ class BaseReasoningFormatDetector:
 
         # The text is considered to be in a reasoning block.
         think_start_text = self.think_start_token + self.think_start_self_label
-        processed_text = text
+        processed_text, leading_normal_text = (
+            self._split_leading_whitespace_before_think_start(text, think_start_text)
+        )
         while processed_text.startswith(think_start_text):
             processed_text = processed_text[len(think_start_text) :]
 
@@ -224,28 +250,31 @@ class BaseReasoningFormatDetector:
             if tool_idx != -1 and (end_idx == -1 or tool_idx < end_idx):
                 reasoning_text = processed_text[:tool_idx]
                 # Preserve tool_start_token in normal text
-                normal_text = processed_text[tool_idx:]
+                normal_text = leading_normal_text + processed_text[tool_idx:]
                 return StreamingParseResult(
                     normal_text=normal_text, reasoning_text=reasoning_text
                 )
             if end_idx == -1:
                 # Assume reasoning was truncated before end token
                 return StreamingParseResult(
-                    reasoning_text=self._strip_partial_tool_start(processed_text)
+                    normal_text=leading_normal_text,
+                    reasoning_text=self._strip_partial_tool_start(processed_text),
                 )
 
         # Extract reasoning content
         if end_idx != -1:
             splits = processed_text.split(self.think_end_token, maxsplit=1)
             reasoning_text = splits[0]
-            normal_text = splits[1]
+            normal_text = leading_normal_text + splits[1]
 
             return StreamingParseResult(
                 normal_text=normal_text, reasoning_text=reasoning_text
             )
         else:
             # think_end_token is in self.previous_content for continue_final_message=True case
-            return StreamingParseResult(normal_text=processed_text)
+            return StreamingParseResult(
+                normal_text=leading_normal_text + processed_text
+            )
 
     def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
         """

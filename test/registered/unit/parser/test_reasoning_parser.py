@@ -802,6 +802,54 @@ class TestReasoningParser(CustomTestCase):
         self.assertEqual(reasoning, "Let me think")
         self.assertEqual(normal, "The answer is 42.")
 
+    def test_parse_non_stream_strips_think_start_after_leading_whitespace(self):
+        """A marker preceded by leading whitespace is still a marker, not reasoning
+        payload. The whitespace is content unless reasoning was forced, matching
+        the streaming path."""
+        open_tag = "\x3cthink\x3e"
+        close_tag = "\x3c/think\x3e"
+        text = (
+            "\n   "
+            + open_tag
+            + "\n  Step 1: 2+2=4\n   "
+            + close_tag
+            + "\n  The answer is 4."
+        )
+
+        reasoning, normal = ReasoningParser("qwen3").parse_non_stream(text)
+        self.assertEqual(reasoning, "\n  Step 1: 2+2=4\n   ")
+        self.assertEqual(normal, "\n   \n  The answer is 4.")
+
+        reasoning, normal = ReasoningParser("deepseek-r1").parse_non_stream(text)
+        self.assertEqual(reasoning, "\n   \n  Step 1: 2+2=4\n   ")
+        self.assertEqual(normal, "\n  The answer is 4.")
+
+    def test_parse_stream_leading_whitespace_matches_non_stream(self):
+        """Char-by-char streaming and parse_non_stream agree on the split."""
+        open_tag = "\x3cthink\x3e"
+        close_tag = "\x3c/think\x3e"
+        text = (
+            "\n   "
+            + open_tag
+            + "\n  Step 1: 2+2=4\n   "
+            + close_tag
+            + "\n  The answer is 4."
+        )
+        for model_type in ("qwen3", "deepseek-r1"):
+            with self.subTest(model_type=model_type):
+                expected = ReasoningParser(model_type).parse_non_stream(text)
+                chunks = [text[i : i + 1] for i in range(len(text))]
+                streaming = _stream_chunks(ReasoningParser(model_type), chunks)
+                self.assertEqual(streaming, expected)
+
+    def test_parse_non_stream_leading_whitespace_without_marker_is_content(self):
+        """Whitespace-only lead with no marker is unchanged."""
+        parser = ReasoningParser("qwen3")
+        text = "\n   just an answer"
+        reasoning, normal = parser.parse_non_stream(text)
+        self.assertEqual(reasoning, "")
+        self.assertEqual(normal, text)
+
     def test_parse_non_stream_preserves_payload_whitespace(self):
         """Non-streaming parsing must not rewrite text inside or after reasoning."""
         parser = ReasoningParser("qwen3")
