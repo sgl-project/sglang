@@ -3289,6 +3289,86 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
         self.assertEqual([b[0] for b in branches], ["uncond", "cond"])
         self.assertEqual([b[3] for b in branches], [6, 10])
 
+    def test_ragged_cfg_gate_respects_quality_parallelism_and_vram_budget(self):
+        """Ragged CFG batching stays serial for quality='exact', multi-rank FSDP/TP, or tight VRAM."""
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
+            cosmos3 as cosmos3_stage,
+        )
+
+        transformer = types.SimpleNamespace(
+            supports_ragged_cfg_batching=True,
+            latent_patch_size=2,
+            hidden_size=4096,
+            intermediate_size=12288,
+        )
+        stage = Cosmos3DenoisingStage(
+            transformer=transformer,
+            scheduler=types.SimpleNamespace(),
+        )
+        stage._extra_transformer_kwargs = {}
+
+        def _make_batch(quality: str) -> types.SimpleNamespace:
+            return types.SimpleNamespace(
+                sampling_params=types.SimpleNamespace(quality=quality)
+            )
+
+        server_args = types.SimpleNamespace(use_fsdp_inference=False)
+        fake_cuda_latents = types.SimpleNamespace(
+            dtype=torch.bfloat16, device=torch.device("cuda", 0)
+        )
+
+        def _run_gate(
+            *,
+            quality: str = "lossless",
+            video_shape: tuple[int, int, int] = (1, 30, 52),
+            free_gb: float = 20.0,
+            use_fsdp: bool = False,
+            world_size: int = 1,
+        ) -> bool:
+            server_args.use_fsdp_inference = use_fsdp
+            with (
+                mock.patch.object(
+                    cosmos3_stage.current_platform,
+                    "get_available_gpu_memory",
+                    return_value=free_gb,
+                ),
+                mock.patch.object(torch.cuda, "memory_reserved", return_value=0),
+                mock.patch.object(torch.cuda, "memory_allocated", return_value=0),
+                mock.patch.object(
+                    cosmos3_stage, "get_world_size", return_value=world_size
+                ),
+            ):
+                return stage._can_batch_ragged_text_cfg(
+                    batch=_make_batch(quality),
+                    server_args=server_args,
+                    video_shape=video_shape,
+                    sound_latents=None,
+                    action_latents=None,
+                    latents=fake_cuda_latents,
+                )
+
+        # quality="exact" stays serial even when VRAM is plentiful.
+        self.assertFalse(_run_gate(quality="exact", free_gb=80.0))
+        # Short T2I sequence (390 GEN tokens) batches under default "lossless".
+        self.assertTrue(
+            _run_gate(quality="lossless", video_shape=(1, 30, 52), free_gb=20.0)
+        )
+        # Long 1280x720 189f I2V sequence (44,160 GEN tokens -> ~8.76 GiB + 1 GiB margin)
+        # stays serial when VRAM is tight, and batches when VRAM is plentiful.
+        self.assertFalse(
+            _run_gate(quality="lossless", video_shape=(48, 45, 80), free_gb=6.0)
+        )
+        self.assertTrue(
+            _run_gate(quality="lossless", video_shape=(48, 45, 80), free_gb=12.0)
+        )
+        # Multi-rank FSDP stays serial so ranks cannot diverge on free VRAM.
+        self.assertFalse(_run_gate(use_fsdp=True, world_size=2, free_gb=80.0))
+        # Transformer disables ragged batching when tp_size > 1.
+        model = self._tiny_transformer()
+        self.assertTrue(model.supports_ragged_cfg_batching)
+        model.tp_size = 2
+        self.assertFalse(model.supports_ragged_cfg_batching)
+
 
 if __name__ == "__main__":
     unittest.main()

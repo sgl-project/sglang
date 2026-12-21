@@ -1285,6 +1285,9 @@ class Cosmos3TimestepPreparationStage(PipelineStage):
         return batch
 
 
+_BATCHED_CFG_MARGIN_BYTES = 1 * 1024**3
+
+
 class Cosmos3DenoisingStage(PipelineStage):
     """Cosmos3 denoise loop, including CFG and the parallelism modes.
 
@@ -1472,6 +1475,89 @@ class Cosmos3DenoisingStage(PipelineStage):
                 ),
                 **extra_kwargs,
             )
+
+    def _estimate_batched_cfg_activation_bytes(
+        self,
+        *,
+        video_shape: tuple[int, int, int],
+        sound_latents: torch.Tensor | None,
+        action_latents: torch.Tensor | None,
+        dtype: torch.dtype,
+    ) -> int:
+        """Estimate live GEN layer activation bytes for a B=2 CFG forward."""
+        T, H, W = video_shape
+        p = max(1, int(getattr(self.transformer, "latent_patch_size", 1)))
+        Hp = (H + p - 1) // p
+        Wp = (W + p - 1) // p
+        gen_tokens = T * Hp * Wp
+        if sound_latents is not None:
+            gen_tokens += sound_latents.shape[-1]
+        if action_latents is not None:
+            gen_tokens += action_latents.shape[1]
+        hidden = int(getattr(self.transformer, "hidden_size", 0))
+        intermediate = int(getattr(self.transformer, "intermediate_size", 0))
+        if gen_tokens <= 0 or hidden <= 0 or intermediate <= 0:
+            return 0
+        # Live GEN-layer peak per row: SwiGLU gate_up (2 * intermediate) +
+        # SwiGLU output (intermediate) + hidden/residual/norm buffers (~4 * hidden).
+        return 2 * gen_tokens * (3 * intermediate + 4 * hidden) * dtype.itemsize
+
+    @staticmethod
+    def _batched_cfg_fits(need_bytes: int, device: torch.device) -> bool:
+        """Return whether free device memory covers batched CFG activations plus margin."""
+        if need_bytes <= 0 or device.type != "cuda":
+            return True
+        free_bytes = int(
+            current_platform.get_available_gpu_memory(
+                device_id=device.index or 0, empty_cache=False
+            )
+            * 1024**3
+        )
+        # Unused cached blocks from earlier stages are reusable by the B=2 forward.
+        free_bytes += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
+            device
+        )
+        if need_bytes + _BATCHED_CFG_MARGIN_BYTES <= free_bytes:
+            return True
+        logger.info_once(
+            "Running ragged Cosmos3 CFG branches serially: batching them needs about "
+            "%.2f GiB (estimate plus margin) and %.2f GiB is free.",
+            (need_bytes + _BATCHED_CFG_MARGIN_BYTES) / 1024**3,
+            free_bytes / 1024**3,
+        )
+        return False
+
+    def _can_batch_ragged_text_cfg(
+        self,
+        *,
+        batch: Req,
+        server_args: ServerArgs,
+        video_shape: tuple[int, int, int],
+        sound_latents: torch.Tensor | None,
+        action_latents: torch.Tensor | None,
+        latents: torch.Tensor,
+    ) -> bool:
+        """Gate ragged B=2 text CFG by quality tier, parallelism, and VRAM budget."""
+        # Batching changes reduction order and can switch B200 cross-attention from
+        # cuDNN to FA4, so the bit-exact tier stays on the serial path.
+        if getattr(batch.sampling_params, "quality", None) == "exact":
+            return False
+        if self._extra_transformer_kwargs:
+            return False
+        if not getattr(self.transformer, "supports_ragged_cfg_batching", False):
+            return False
+        # Per-rank free-VRAM checks could diverge across FSDP ranks and deadlock.
+        if bool(getattr(server_args, "use_fsdp_inference", False)) and (
+            get_world_size() > 1
+        ):
+            return False
+        need_bytes = self._estimate_batched_cfg_activation_bytes(
+            video_shape=video_shape,
+            sound_latents=sound_latents,
+            action_latents=action_latents,
+            dtype=latents.dtype,
+        )
+        return self._batched_cfg_fits(need_bytes, latents.device)
 
     @staticmethod
     def _cfg_active_at(t: float, interval: tuple[float, float] | None) -> bool:
@@ -1832,6 +1918,9 @@ class Cosmos3DenoisingStage(PipelineStage):
         timestep_values = timesteps.tolist()
         # UND cache keys of the branches the previous step split across CFG ranks.
         prev_step_cfg_split: tuple[str, ...] | None = None
+        # Evaluated at most once per request so per-rank free VRAM is queried
+        # before step 0 allocates activations and cannot flap mid-request.
+        ragged_text_cfg_allowed: bool | None = None
 
         for i, t in progress_bar:
             # Precision is chosen once per step, before any transformer call,
@@ -1913,12 +2002,19 @@ class Cosmos3DenoisingStage(PipelineStage):
                 single_cfg_rank_control_free = (
                     cfg_world_size == 1 and control_latents is None
                 )
-                can_batch_ragged_text_cfg = (
-                    single_cfg_rank_control_free
-                    and text_seq_lens_differ
-                    and not self._extra_transformer_kwargs
-                    and getattr(self.transformer, "supports_ragged_cfg_batching", False)
-                )
+                if single_cfg_rank_control_free and text_seq_lens_differ:
+                    if ragged_text_cfg_allowed is None:
+                        ragged_text_cfg_allowed = self._can_batch_ragged_text_cfg(
+                            batch=batch,
+                            server_args=server_args,
+                            video_shape=video_shape,
+                            sound_latents=sound_latents,
+                            action_latents=action_latents,
+                            latents=latents,
+                        )
+                    can_batch_ragged_text_cfg = ragged_text_cfg_allowed
+                else:
+                    can_batch_ragged_text_cfg = False
                 if (
                     text_seq_lens_differ
                     and not can_batch_ragged_text_cfg

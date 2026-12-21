@@ -1434,6 +1434,7 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         # Ulysses sequence parallelism. When CFG-parallel is also enabled
         # the SP group only spans ranks that share a CFG context (cond or
         # uncond), so ``sp_size`` here is the per-context shard count.
+        self.tp_size = get_tp_world_size()
         self.sp_size = get_sp_world_size()
         self.sp_group = get_sp_group() if self.sp_size > 1 else None
         self.sp_rank = self.sp_group.rank_in_group if self.sp_group else 0
@@ -1707,7 +1708,11 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
     @property
     def supports_ragged_cfg_batching(self) -> bool:
         """Whether this transformer can batch CFG branches with unequal text lengths."""
-        return type(self) is Cosmos3OmniTransformer and self.sp_size == 1
+        return (
+            type(self) is Cosmos3OmniTransformer
+            and self.sp_size == 1
+            and self.tp_size == 1
+        )
 
     def reset_cache(self, cache_key: str | None = None):
         """Reset cached K/V from UND pathway.
