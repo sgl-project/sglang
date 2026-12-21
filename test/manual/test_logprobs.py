@@ -507,9 +507,6 @@ def main():
             print(f"   This will download ShareGPT data and generate a local baseline.")
             return 1
 
-        # Set environment variable for testing
-        os.environ["RETURN_ORIGINAL_LOGPROB"] = "True"
-
         # Create test instance and run
         test_instance = TestLogprobsDense()
         test_instance.setUpClass()

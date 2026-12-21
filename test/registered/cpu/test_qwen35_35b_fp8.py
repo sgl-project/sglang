@@ -14,8 +14,6 @@ from sglang.test.xeon_nightly_baselines import XEON_NIGHTLY_BASELINES
 
 register_cpu_ci(est_time=3900, suite="nightly-test-cpu-intel")
 
-# export SGLANG_DEEPSEEK_FP8A8=1
-# build sgl-kernel using SGLANG_CPU_FP8_BRGEMM=1 on DMR
 MODEL_PATH = "Qwen/Qwen3.5-35B-A3B-FP8"
 BASELINE = XEON_NIGHTLY_BASELINES[MODEL_PATH]
 
