@@ -303,9 +303,9 @@ class MLUDSAIndexerMetadata(
         else:
             page_columns = torch.div(columns, page_size, rounding_mode="floor")
             offsets = columns % page_size
-        page_ids = page_columns + row_offsets[:, None]
+        page_ids = page_columns.add_(row_offsets[:, None])
         pages = table.reshape(-1).index_select(0, page_ids.reshape(-1)).view_as(indices)
-        slots = pages * page_size + offsets
+        slots = pages.mul_(page_size).add_(offsets)
         return slots.masked_fill_(invalid, -1)
 
 
