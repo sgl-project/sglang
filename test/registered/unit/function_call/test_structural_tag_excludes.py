@@ -75,6 +75,34 @@ class TestStripStructuralTagExcludes(unittest.TestCase):
             [["<tool_call>"], ["</tool>"], []],
         )
 
+    def test_dispatch_rule_contents_in_dict(self):
+        text = {"type": "any_text", "excludes": ["</think>", "</answer>"]}
+        tag = {"type": "dispatch", "rules": [["<think>", text]]}
+
+        strip_structural_tag_excludes(tag, THINK_TOKENS)
+
+        self.assertEqual(tag["rules"][0][0], "<think>")
+        self.assertEqual(text["excludes"], ["</answer>"])
+
+    @unittest.skipIf(get_model_structural_tag is None, "xgrammar builtin tags absent")
+    def test_nested_dispatch_rule_contents_in_model(self):
+        from xgrammar.structural_tag import (
+            AnyTextFormat,
+            DispatchFormat,
+            TokenDispatchFormat,
+        )
+
+        text = AnyTextFormat(excludes=["<think>", "</answer>"])
+        inner = DispatchFormat(rules=[("<answer>", text)])
+        tag = TokenDispatchFormat(rules=[(42, inner)], exclude_tokens=[11])
+
+        strip_structural_tag_excludes(tag, THINK_TOKENS)
+
+        token, dispatch = tag.rules[0]
+        self.assertEqual(token, 42)
+        self.assertEqual(tag.exclude_tokens, [11])
+        self.assertEqual(dispatch.rules[0][1].excludes, ["</answer>"])
+
     def test_no_tokens_is_a_no_op(self):
         tag = {"type": "any_text", "excludes": ["<think>"]}
 
