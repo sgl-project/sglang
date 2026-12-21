@@ -36,9 +36,10 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, quantization method, deployment strategy, and thinking capabilities.
 
-import { GLM46Deployment } from "/src/snippets/autoregressive/glm-46-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/zai-org/glm-46.jsx";
 
-<GLM46Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
