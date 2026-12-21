@@ -207,7 +207,7 @@ jobs:
             # Servers are detached (-d on spur) docker containers, so scancel
             # alone leaves them holding GPU memory. Remove each job's containers
             # (by spur_job_id label) first.
-            bash scripts/ci/slurm/spur_reap.sh $STALE_JOBS
+            bash scripts/ci/slurm/spur_reap.sh $STALE_JOBS || true
             scancel $STALE_JOBS
           fi
 
@@ -281,6 +281,7 @@ jobs:
       - name: Clean up Slurm jobs on failure/cancel
         if: failure() || cancelled()
         continue-on-error: true
+        timeout-minutes: 10
         run: |
           # Cancel only THIS leg's allocation -- match the full job name
           # mi355x-ci-<RUNNER_NAME>-<GITHUB_RUN_ID>-<config>. GITHUB_RUN_ID +
@@ -292,7 +293,7 @@ jobs:
             echo "Cancelling jobs for ${JOB_TAG}: $ACTIVE_JOBS"
             # On cancel/timeout the runner signals only this step's shell, so
             # launch_mi355x.sh's exit trap never runs; reap its containers here.
-            bash scripts/ci/slurm/spur_reap.sh $ACTIVE_JOBS
+            bash scripts/ci/slurm/spur_reap.sh $ACTIVE_JOBS || true
             scancel $ACTIVE_JOBS
           fi
 

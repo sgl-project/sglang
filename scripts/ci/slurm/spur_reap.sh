@@ -21,11 +21,15 @@ for job in "$@"; do
         echo "[reap] job $job: no nodes resolved from NodeList='${nodelist}'" >&2
         continue
     fi
+    # Nodes in parallel, so the wall time is one timeout, not one per node.
     for node in $nodes; do
-        out=$(timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$node" \
-            "docker ps -aq --filter label=spur_job_id=$job | xargs -r docker rm -f" 2>&1)
-        rc=$?
-        echo "[reap] job $job node $node rc=$rc removed: $(echo "$out" | tr '\n' ' ')" >&2
+        (
+            out=$(timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$node" \
+                "docker ps -aq --filter label=spur_job_id=$job | xargs -r docker rm -f" 2>&1)
+            rc=$?
+            echo "[reap] job $job node $node rc=$rc removed: $(echo "$out" | tr '\n' ' ')" >&2
+        ) &
     done
+    wait
 done
 exit 0
