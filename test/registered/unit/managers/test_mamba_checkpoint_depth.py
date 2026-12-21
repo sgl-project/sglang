@@ -22,6 +22,7 @@ from sglang.kernels.ops.mamba.sconv_tracking import (
 )
 from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
+    build_prefill_track_metadata,
     build_prefill_track_plan,
     encode_track_seqlen,
 )
@@ -30,6 +31,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.prefill_checkpoint import (
     PrefillCheckpoint,
     prepare_checkpoint,
+    prepare_prefill_checkpoints,
 )
 from sglang.srt.mem_cache.prefill_plan import (
     GridPolicy,
@@ -159,6 +161,38 @@ class TestMambaCheckpointDepth(unittest.TestCase):
         self.assertEqual(plan.recompute_rows, [1])
         self.assertEqual(plan.recompute_end_locs, [37 + 512])
         self.assertEqual(plan.h_src, [])
+
+    def test_same_depth_selects_different_rows_for_different_model_chunks(self):
+        # The 512-token tree page ends 128 tokens before the extend does.
+        # Only a 256-token state chunk leaves that page as the last snapshot.
+        for chunk, wire in ((64, 577), (256, 704)):
+            with (
+                self.subTest(chunk=chunk),
+                get_context().override_server_args(
+                    disable_radix_cache=False,
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=CHUNK,
+                ),
+            ):
+                req = Req("r", None, array("q", [1] * 704), SamplingParams())
+                req.prefix_len = 64
+                req.extend_end = 704
+                req.kv.mamba_next_track_idx = 0
+                batch = prepare_prefill_checkpoints(
+                    [req],
+                    tree_cache=SimpleNamespace(page_size=512),
+                    model_config=SimpleNamespace(
+                        hf_text_config=SimpleNamespace(mamba_chunk_size=chunk)
+                    ),
+                    pool=SimpleNamespace(get_mamba_ping_pong_other_idx=lambda i: 1 - i),
+                    allocator=SimpleNamespace(storage=None),
+                )
+                self.assertEqual(batch.rows[0].depth, 576)
+                metadata = build_prefill_track_metadata(
+                    batch, [req], torch.device("cpu")
+                )
+                self.assertEqual(metadata.seqlens_cpu, [wire])
+                self.assertEqual(metadata.seqlens.tolist(), [wire])
 
     def test_branch_in_partial_state_chunk(self):
         """Synthetic fork below the tree grid exercises the selector's open
