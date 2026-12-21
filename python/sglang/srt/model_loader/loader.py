@@ -49,7 +49,10 @@ from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
-from sglang.srt.model_loader.post_load import stage_module_for_post_load
+from sglang.srt.model_loader.post_load import (
+    TwoPhaseWeightLoading,
+    stage_module_for_post_load,
+)
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
     get_remote_instance_transfer_engine_info_per_rank,
@@ -495,12 +498,19 @@ def _load_validated_weights(
     *,
     validate_complete: bool = True,
 ) -> None:
+    two_phase = isinstance(model, TwoPhaseWeightLoading)
+    if two_phase and not validate_complete:
+        raise ValueError("Two-phase weight loading requires a full checkpoint")
     validate = validate_complete and isinstance(model, _FullWeightLoadValidatedModel)
     if validate:
         model.begin_full_weight_load()
     model.load_weights(weights)
     if validate:
         model.validate_loaded_weights()
+    # The original projection may be unreadable after quantization repacks it.
+    if two_phase:
+        with torch.no_grad():
+            model.transform_weights()
 
 
 class DefaultModelLoader(BaseModelLoader):
@@ -1707,7 +1717,12 @@ class DummyModelLoader(BaseModelLoader):
             # random values to the weights.
             initialize_dummy_weights(model)
 
-            post_load_weights(model)
+            if isinstance(model, TwoPhaseWeightLoading):
+                with torch.no_grad():
+                    model.transform_weights()
+                clear_vision_geometry_caches(model)
+            else:
+                post_load_weights(model)
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
@@ -3885,6 +3900,9 @@ def load_model_with_cpu_quantization(
 
         if not isinstance(self, DummyModelLoader):
             _load_validated_weights(model, self._get_all_weights(model_config, model))
+        elif isinstance(model, TwoPhaseWeightLoading):
+            with torch.no_grad():
+                model.transform_weights()
 
         for _, module in model.named_modules():
             quant_method = getattr(module, "quant_method", None)

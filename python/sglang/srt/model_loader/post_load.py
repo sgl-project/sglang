@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device staging for post-load weight processing."""
+"""Model post-load hooks and device staging for weight processing."""
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Iterator
@@ -11,7 +12,24 @@ from typing import Iterator
 import torch
 from torch import nn
 
-__all__ = ["stage_module_for_post_load"]
+__all__ = ["TwoPhaseWeightLoading", "stage_module_for_post_load"]
+
+
+class TwoPhaseWeightLoading(ABC):
+    """Opt a top-level model into separate raw and serving phases.
+
+    The root owns delegation to its children. Its load_weights() only ingests
+    checkpoint tensors and must not run either hook or a legacy post-load tail.
+    See model_loader/README.md for the contract and migration checklist.
+    """
+
+    @abstractmethod
+    def transform_weights(self) -> None:
+        """Derive registered weights from a complete checkpoint before quant packing."""
+
+    @abstractmethod
+    def bind_runtime(self) -> None:
+        """Bind local views and scratch after final placement, without changing weights."""
 
 
 @dataclass(slots=True)
