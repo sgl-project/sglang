@@ -76,6 +76,9 @@ class TestXPUFp8W8A16Dispatch(CustomTestCase):
     def _backends(self, device_supported: bool):
         import sgl_kernel
 
+        from sglang.srt.hardware_backend.xpu.quantization.fp8_online_linear import (
+            XPUOnlineFp8LinearMethod,
+        )
         from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 
         layer = _make_layer(torch.empty(64, 64, dtype=torch.bfloat16))
@@ -95,7 +98,11 @@ class TestXPUFp8W8A16Dispatch(CustomTestCase):
             for name, config in configs.items():
                 method = config.get_quant_method(layer, prefix="")
                 # W8A16 is an execution backend of Fp8LinearMethod, not a new method.
-                self.assertIs(type(method), Fp8LinearMethod, name)
+                # Online FP8 uses the subclass that quantizes while loading.
+                expected = (
+                    XPUOnlineFp8LinearMethod if name == "online" else Fp8LinearMethod
+                )
+                self.assertIs(type(method), expected, name)
                 backends[name] = method.use_xpu_w8a16
         return backends
 

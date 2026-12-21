@@ -1,8 +1,8 @@
 """Online FP8 linear layers on XPU (``--quantization fp8`` on an unquantized checkpoint)
 quantize each weight while it loads (``XPUOnlineFp8LinearMethod`` in
 ``hardware_backend/xpu/quantization/fp8_online_linear.py``). The result must be bitwise
-identical to the path every other platform takes (``Fp8LinearMethod``): load the weight
-in the checkpoint dtype and quantize it after loading."""
+identical to the path without it (``Fp8LinearMethod``): load the weight in the
+checkpoint dtype and quantize it after loading."""
 
 import unittest
 from unittest import mock
@@ -89,8 +89,9 @@ def _layer(kind):
 
 
 def _reference_layer(kind):
-    """The same layer with the method every other platform uses."""
-    with mock.patch(f"{FP8_MODULE}._is_xpu", False):
+    """The same layer with Fp8LinearMethod, which loads the weight in the
+    checkpoint dtype and quantizes it after loading."""
+    with mock.patch(f"{ONLINE_MODULE}.XPUOnlineFp8LinearMethod", Fp8LinearMethod):
         layer = _layer(kind)
     assert type(layer.quant_method) is Fp8LinearMethod
     return layer
@@ -170,6 +171,10 @@ class TestXpuOnlineFp8Linear(CustomTestCase):
         self.assertEqual(
             layer.quant_method.use_per_token_if_dynamic,
             ref.quant_method.use_per_token_if_dynamic,
+        )
+        # Both run the same GEMM (W8A16 or scaled_mm).
+        self.assertEqual(
+            getattr(layer, "xpu_fp8_w8a16", None), getattr(ref, "xpu_fp8_w8a16", None)
         )
 
     def test_bitwise_identical_to_quantizing_after_loading(self):
