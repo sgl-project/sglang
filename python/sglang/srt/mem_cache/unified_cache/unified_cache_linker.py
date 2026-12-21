@@ -225,6 +225,10 @@ class LookupCoverage(NamedTuple):
     valid_end_pages: list[int]
 
 
+class UncertainCopyError(RuntimeError):
+    """Raised when a device copy failed without proving the GPU transfer drained."""
+
+
 class UnifiedCacheLinker(ABC):
     """External KV store reached directly from the device pools.
 
@@ -420,6 +424,14 @@ class UnifiedCacheLinker(ABC):
     @abstractmethod
     def cancel_queued_load(self, rid: str) -> bool:
         """Cancel a load that has not started yet."""
+
+    def release_lookup_lease(self, rid: str) -> None:
+        """Release any lookup-time lease retained for ``rid`` that was never consumed."""
+
+    @property
+    def fail_stopped(self) -> bool:
+        """True once an uncertain device copy forbids further mutations or slot frees."""
+        return False
 
     @abstractmethod
     def offload(
@@ -878,10 +890,12 @@ class UnifiedCacheLinkerWrapper:
             )
             req.external_cache_store_start = prepared.device_hit_len
         if hit_pages == 0:
+            self.cache_linker.release_lookup_lease(req.rid)
             return result
         hit_tokens = hit_pages * page
         total_hit = prepared.device_hit_len + hit_tokens
         if req.bidir_prefix_len >= 0 and total_hit < req.bidir_prefix_len:
+            self.cache_linker.release_lookup_lease(req.rid)
             return result
         by_pool = {transfer.name: transfer for transfer in prepared.transfers}
 
@@ -1066,6 +1080,7 @@ class UnifiedCacheLinkerWrapper:
                 len(hashes), restorable, req=req, device_hit_len=start
             )
             if not pages:
+                self.cache_linker.release_lookup_lease(req.rid)
                 return
         anchor_lock = self.cache.inc_lock_ref(anchor_node_id).to_dec_params()
         state = _ExternalCachePrefetch(
@@ -1235,6 +1250,12 @@ class UnifiedCacheLinkerWrapper:
         try:
             if done and future is not None and not future.cancelled():
                 landed = future.result() is True
+        except UncertainCopyError:
+            logger.error(
+                "External linker prefetch ended in uncertain device state",
+                exc_info=True,
+            )
+            return 1, -1
         except Exception:
             logger.warning("External linker prefetch failed", exc_info=True)
         return int(done), int(landed and not state.discard)
@@ -1263,6 +1284,8 @@ class UnifiedCacheLinkerWrapper:
         load_progress = [self._load_progress(state) for _, state in load_pending]
         # Keep the same operation order on every rank, including discarded
         # reads. Local cancellation must not change collective participation.
+        # Uncertain copy errors are encoded as landed=-1 so MIN all-reduce
+        # propagates fail-stop across all TP ranks before raising in lockstep.
         if not has_publications and not lookup_pending:
             synced = torch.tensor(load_progress, dtype=torch.int)
             self.cache._all_reduce_attn_groups(synced, torch.distributed.ReduceOp.MIN)
@@ -1275,7 +1298,12 @@ class UnifiedCacheLinkerWrapper:
             if has_publications:
                 packed.append(self._completed_publications())
             packed.extend(
-                int(state.lookup_future.done()) for _, state in lookup_pending
+                (
+                    -1
+                    if self.cache_linker.fail_stopped
+                    else int(state.lookup_future.done())
+                )
+                for _, state in lookup_pending
             )
             for pair in load_progress:
                 packed.extend(pair)
@@ -1290,13 +1318,22 @@ class UnifiedCacheLinkerWrapper:
         # unlocked/published slots are available to lookups entering allocation.
         if has_publications:
             self._finish_publications(pub_done)
+        any_uncertain = any(ready < 0 for ready in lookup_ready)
         for (request, _), (done, landed) in zip(
             load_pending, load_verdicts, strict=True
         ):
+            if landed < 0:
+                any_uncertain = True
             if done:
-                self._finish_prefetch(request, publish=bool(landed))
+                self._finish_prefetch(
+                    request, publish=landed > 0, global_uncertain=landed < 0
+                )
+        if any_uncertain:
+            raise UncertainCopyError(
+                "External linker prefetch ended in uncertain device state on one or more ranks"
+            )
         for (request, _), done in zip(lookup_pending, lookup_ready, strict=True):
-            if done:
+            if done > 0:
                 self._finish_prefetch_lookup(request)
 
     def _finish_prefetch_lookup(self, request: CacheRequestHandle) -> None:
@@ -1525,10 +1562,17 @@ class UnifiedCacheLinkerWrapper:
         alloc_t = torch.tensor([alloc_ready, alloc_ok], dtype=torch.int)
         self.cache._all_reduce_attn_groups(alloc_t, torch.distributed.ReduceOp.MIN)
         all_alloc_ready, all_alloc_ok = alloc_t.tolist()
+        local_uncertain: UncertainCopyError | None = None
         if all_alloc_ready:
             try:
                 state.load_future = submit_fn(
                     [transfer for _, transfer in state.component_transfers]
+                )
+            except UncertainCopyError as error:
+                local_uncertain = error
+                logger.error(
+                    "External linker prefetch submission ended in uncertain device state: %s",
+                    error,
                 )
             except Exception:
                 logger.warning(
@@ -1536,9 +1580,22 @@ class UnifiedCacheLinkerWrapper:
                 )
                 if self.metrics is not None:
                     self.metrics.increment_linker_failures("load")
+        if (
+            local_uncertain is None
+            and state.load_future is not None
+            and state.load_future.done()
+            and not state.load_future.cancelled()
+            and isinstance(state.load_future.exception(), UncertainCopyError)
+        ):
+            local_uncertain = state.load_future.exception()
+        accepted_flag = (
+            -1
+            if (local_uncertain is not None or self.cache_linker.fail_stopped)
+            else int(state.load_future is not None)
+        )
         accepted = torch.tensor(
             [
-                state.load_future is not None,
+                accepted_flag,
                 state.load_future is None or state.load_future.done(),
                 all_alloc_ok,
             ],
@@ -1546,6 +1603,15 @@ class UnifiedCacheLinkerWrapper:
         )
         self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
         all_accepted, all_done, all_alloc_ok = accepted.tolist()
+        if all_accepted < 0:
+            if all_done:
+                self._finish_prefetch(request, publish=False, global_uncertain=True)
+            raise (
+                local_uncertain
+                or UncertainCopyError(
+                    "External linker prefetch ended in uncertain device state on one or more ranks"
+                )
+            )
         if not all_accepted:
             state.stop_reason = "rejected"
             state.hbm_alloc_rejected = not all_alloc_ok
@@ -1561,7 +1627,13 @@ class UnifiedCacheLinkerWrapper:
             if all_done:
                 self._finish_prefetch(request, publish=False)
 
-    def _finish_prefetch(self, request: CacheRequestHandle, *, publish: bool) -> None:
+    def _finish_prefetch(
+        self,
+        request: CacheRequestHandle,
+        *,
+        publish: bool,
+        global_uncertain: bool = False,
+    ) -> None:
         state = self.prefetches.pop(request, None)
         if state is None:
             return
@@ -1569,14 +1641,31 @@ class UnifiedCacheLinkerWrapper:
         for future in (state.lookup_future, state.load_future):
             if future is not None:
                 assert future.done()
+        uncertain = global_uncertain or (
+            state.load_future is not None
+            and not state.load_future.cancelled()
+            and isinstance(state.load_future.exception(), UncertainCopyError)
+        )
         end = len(state.key)
         if self.metrics is not None and (
             state.load_future is not None or state.stop_reason
         ):
-            outcome = "published" if publish else (state.stop_reason or "failed")
+            outcome = (
+                "published"
+                if (publish and not uncertain)
+                else (state.stop_reason or "failed")
+            )
             self.metrics.increment_linker_prefetch_requests(outcome)
         try:
+            if uncertain:
+                logger.error(
+                    "External linker prefetch ended in uncertain device state for rid=%s; "
+                    "keeping destination slots pinned",
+                    request.rid,
+                )
+                return
             if not publish:
+                self.cache_linker.release_lookup_lease(request.rid)
                 if (
                     state.hbm_alloc_rejected
                     and not state.rejection_published
@@ -1590,6 +1679,7 @@ class UnifiedCacheLinkerWrapper:
                     ExternalLinkerLoadPhase.ABORT, None, state.component_transfers, end
                 )
                 return
+            self.cache_linker.release_lookup_lease(request.rid)
             by_pool = {t.name: t for _, t in state.component_transfers}
             storage = self.cache.kv_storage()
             full = by_pool[PoolName.KV].device_indices
@@ -1678,14 +1768,25 @@ class UnifiedCacheLinkerWrapper:
         self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
     ) -> int:
         """The agreed ``pages`` if every rank holds it leased, else 0."""
-        leased = torch.tensor(
-            self._lease_agreed_prefix(
+        try:
+            ok = self._lease_agreed_prefix(
                 rid=rid, hashes=hashes, restorable=restorable, pages=pages
-            ),
-            dtype=torch.int,
-        )
+            )
+        except Exception:
+            logger.warning(
+                "External linker agreed-prefix re-lookup failed for rid=%s",
+                rid,
+                exc_info=True,
+            )
+            if self.metrics is not None:
+                self.metrics.increment_linker_failures("lookup")
+            ok = False
+        leased = torch.tensor(int(ok), dtype=torch.int)
         self.cache._all_reduce_attn_groups(leased, torch.distributed.ReduceOp.MIN)
-        return pages if leased.item() else 0
+        if not leased.item():
+            self.cache_linker.release_lookup_lease(rid)
+            return 0
+        return pages
 
     def _lease_agreed_prefix(
         self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
@@ -1754,6 +1855,7 @@ class UnifiedCacheLinkerWrapper:
                     LinkerTransferPhase.LOAD, None, tail_hashes
                 )
             if transfer is None:
+                self.cache_linker.release_lookup_lease(req.rid)
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT,
                     req,
@@ -1777,6 +1879,7 @@ class UnifiedCacheLinkerWrapper:
             )
         except Exception:
             if not pp_bound:
+                self.cache_linker.release_lookup_lease(req.rid)
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
                 )
@@ -1784,12 +1887,14 @@ class UnifiedCacheLinkerWrapper:
             logger.exception("Could not queue PP linker load for %s", req.rid)
             queued = False
         except BaseException:
+            self.cache_linker.release_lookup_lease(req.rid)
             self._update_load(
                 ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
             )
             raise
         if not queued:
             if not pp_bound:
+                self.cache_linker.release_lookup_lease(req.rid)
                 self._update_load(
                     ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
                 )
@@ -2141,6 +2246,8 @@ class UnifiedCacheLinkerWrapper:
                 continue
             try:
                 ok = bool(self.cache_linker.offload_sync(group, wait_ready=wait_ready))
+            except UncertainCopyError:
+                raise
             except Exception:
                 logger.warning(
                     "Synchronous eviction write-back failed for group", exc_info=True
@@ -2245,6 +2352,8 @@ class UnifiedCacheLinkerWrapper:
                 fut = self.cache_linker.offload_async_evict(
                     group, wait_ready=wait_ready
                 )
+            except UncertainCopyError:
+                raise
             except BaseException:
                 logger.exception("Async eviction write-back submit failed")
                 fut = None
@@ -2258,6 +2367,8 @@ class UnifiedCacheLinkerWrapper:
             for group, fut in futures:
                 try:
                     ok = bool(fut.result())
+                except UncertainCopyError:
+                    raise
                 except BaseException:
                     logger.exception("Async eviction write-back failed")
                     ok = False
@@ -2268,6 +2379,8 @@ class UnifiedCacheLinkerWrapper:
                     ok = bool(
                         self.cache_linker.offload_sync(group, wait_ready=wait_ready)
                     )
+                except UncertainCopyError:
+                    raise
                 except BaseException:
                     logger.exception("Synchronous eviction write-back fallback failed")
                     ok = False
@@ -2317,7 +2430,22 @@ class UnifiedCacheLinkerWrapper:
             self.metrics.increment_linker_offload_tokens(offload_tokens)
         return True
 
+    def has_uncertain_eviction_offload(self) -> bool:
+        if self.cache_linker.fail_stopped:
+            return True
+        for entry in self.pending_eviction_offloads:
+            for future in entry.futures:
+                if (
+                    future.done()
+                    and not future.cancelled()
+                    and isinstance(future.exception(), UncertainCopyError)
+                ):
+                    return True
+        return False
+
     def ready_eviction_offload_seq(self) -> int:
+        if self.has_uncertain_eviction_offload():
+            return -1
         ready = self._local_finalized_evict_seq
         for entry in self.pending_eviction_offloads:
             if not all(f.done() for f in entry.futures):
@@ -2335,14 +2463,32 @@ class UnifiedCacheLinkerWrapper:
             for result in entry.results
         )
 
-    def _finalize_eviction_offload(self, entry: _PendingEvictionOffload) -> int:
+    def _finalize_eviction_offload(
+        self, entry: _PendingEvictionOffload, *, allow_uncertain: bool = False
+    ) -> int:
         all_ok = True
+        uncertain_err: UncertainCopyError | None = None
         for future in entry.futures:
             try:
                 all_ok &= bool(future.result())
+            except UncertainCopyError as error:
+                logger.error(
+                    "Async eviction write-back ended in uncertain device state; "
+                    "keeping evicted slots pinned"
+                )
+                all_ok = False
+                if uncertain_err is None:
+                    uncertain_err = error
             except BaseException:
                 logger.exception("Async eviction write-back failed")
                 all_ok = False
+        if uncertain_err is not None:
+            self._local_finalized_evict_seq = max(
+                self._local_finalized_evict_seq, entry.seq
+            )
+            if not allow_uncertain:
+                raise uncertain_err
+            return 0
         try:
             if all_ok and self.cache_linker.wants_prefix_touch and entry.touch_keys:
                 try:
@@ -2388,11 +2534,12 @@ class UnifiedCacheLinkerWrapper:
             )
         return freed
 
-    def drain_all_eviction_offloads(self) -> int:
+    def drain_all_eviction_offloads(self, *, allow_uncertain: bool = False) -> int:
         freed = 0
         while self.pending_eviction_offloads:
             freed += self._finalize_eviction_offload(
-                self.pending_eviction_offloads.popleft()
+                self.pending_eviction_offloads.popleft(),
+                allow_uncertain=allow_uncertain,
             )
         return freed
 
@@ -2578,9 +2725,14 @@ class UnifiedCacheLinkerWrapper:
         index, self.inflight_load_index = self.inflight_load_index, -1
         failed = set(rids) & self.rejected_pp_loads
         self.rejected_pp_loads.difference_update(failed)
+        uncertain_err: UncertainCopyError | None = None
         if index >= 0:
             start = time.perf_counter()
-            if not self.cache_linker.finish_layer_wise_loading(index):
+            try:
+                if not self.cache_linker.finish_layer_wise_loading(index):
+                    failed.update(rids)
+            except UncertainCopyError as error:
+                uncertain_err = error
                 failed.update(rids)
             finish_wait = time.perf_counter() - start
             counter = self.cache_linker.layer_done_counter
@@ -2592,9 +2744,23 @@ class UnifiedCacheLinkerWrapper:
             if self.metrics is not None:
                 self.metrics.observe_linker_load_waits(forward_wait, finish_wait)
         rows = rids if reqs is None else [req.rid for req in reqs]
-        landed = torch.tensor([rid not in failed for rid in rows], dtype=torch.int)
+        local_uncertain = uncertain_err is not None or self.cache_linker.fail_stopped
+        landed = torch.tensor(
+            [-1 if local_uncertain else int(rid not in failed) for rid in rows],
+            dtype=torch.int,
+        )
         self.cache._all_reduce_attn_groups(landed, torch.distributed.ReduceOp.MIN)
-        failures = [rid for rid, ok in zip(rows, landed.tolist()) if not ok]
+        verdicts = landed.tolist()
+        if any(v < 0 for v in verdicts):
+            for rid in rids:
+                self.private_load_indices.pop(rid, None)
+            raise (
+                uncertain_err
+                or UncertainCopyError(
+                    "External linker layer-wise load ended in uncertain device state on one or more ranks"
+                )
+            )
+        failures = [rid for rid, ok in zip(rows, verdicts) if not ok]
         loaded_tokens = 0
         for rid in rids:
             indices = self.private_load_indices.pop(rid, None)
@@ -2616,12 +2782,12 @@ class UnifiedCacheLinkerWrapper:
     # ---- lifecycle ----
 
     def reset(self) -> None:
-        self.drain_all_eviction_offloads()
+        self.drain_all_eviction_offloads(allow_uncertain=True)
         self.cache_linker.reset()
         self._clear_state()
 
     def _clear_state(self) -> None:
-        self.drain_all_eviction_offloads()
+        self.drain_all_eviction_offloads(allow_uncertain=True)
         self._write_back_inflight_ready.clear()
         self._write_back_skip_keys.clear()
         self._next_evict_offload_seq = 0
@@ -2629,7 +2795,9 @@ class UnifiedCacheLinkerWrapper:
         self._committed_evict_offload_seq = 0
         for request, state in list(self.prefetches.items()):
             state.stop_reason = state.stop_reason or "released"
-            self._finish_prefetch(request, publish=False)
+            self._finish_prefetch(
+                request, publish=False, global_uncertain=self.cache_linker.fail_stopped
+            )
         self.hit_markers.clear()
         self.inflight_load_rids.clear()
         self.rejected_pp_loads.clear()
@@ -2641,6 +2809,11 @@ class UnifiedCacheLinkerWrapper:
         self.acked_offloads.clear()
         self._finish_publications(len(self.pending_publications))
         for pending in self.pending_offloads:
+            if self.cache_linker.fail_stopped:
+                logger.error(
+                    "Skipping pending offload unlock during clear after uncertain device copy"
+                )
+                continue
             self.cache.tree_core.finish_external_linker_offload(
                 pending.publish_node_ids, pending.lock_node_id, False
             )
@@ -2652,6 +2825,8 @@ class UnifiedCacheLinkerWrapper:
     def release_request(self, request: CacheRequestHandle) -> None:
         rid = request.rid
         self.hit_markers.pop(rid, None)
+        if not self.cache_linker.fail_stopped:
+            self.cache_linker.release_lookup_lease(rid)
         self.cache.prefetch_rejected_tokens_by_reqid.pop(request, None)
         state = self.prefetches.get(request)
         if state is not None:
@@ -2667,7 +2842,7 @@ class UnifiedCacheLinkerWrapper:
             self.private_load_indices.pop(rid, None)
 
     def close(self) -> None:
-        self.drain_all_eviction_offloads()
+        self.drain_all_eviction_offloads(allow_uncertain=True)
         self.cache_linker.close()
         self._clear_state()
         self.cache.tree_core.enable_external_cache_linker = False

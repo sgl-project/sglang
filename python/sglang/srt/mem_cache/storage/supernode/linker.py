@@ -31,6 +31,7 @@ from sglang.srt.mem_cache.unified_cache.linker_factory import (
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     PrefetchLookupResult,
     PrefetchSubmitFn,
+    UncertainCopyError,
     UnifiedCacheLinker,
 )
 
@@ -397,6 +398,10 @@ class SupernodeLinker(UnifiedCacheLinker):
             fallback_future = self.fallback_linkers[fallback].prefetch(
                 fallback_transfers
             )
+        except UncertainCopyError as error:
+            failed_future: Future[bool] = Future()
+            failed_future.set_exception(error)
+            fallback_future = failed_future
         except Exception:
             logger.warning(
                 "Supernode fallback prefetch submission failed for %s",
@@ -484,7 +489,19 @@ class SupernodeLinker(UnifiedCacheLinker):
         return True
 
     def cancel_queued_load(self, rid):
-        return False
+        self.release_lookup_lease(rid)
+        cancelled = False
+        for fallback in self.fallback_linkers:
+            cancelled |= bool(fallback.cancel_queued_load(rid))
+        return cancelled
+
+    def release_lookup_lease(self, rid: str) -> None:
+        for fallback in self.fallback_linkers:
+            fallback.release_lookup_lease(rid)
+
+    @property
+    def fail_stopped(self) -> bool:
+        return any(fallback.fail_stopped for fallback in self.fallback_linkers)
 
     def reset(self) -> None:
         self.lookup_workers.shutdown(cancel_futures=True)
@@ -518,6 +535,8 @@ def _cascade_on_failure(
             return
         try:
             out.set_result(child.result() is True)
+        except UncertainCopyError as error:
+            out.set_exception(error)
         except Exception:
             out.set_result(False)
 
@@ -531,12 +550,18 @@ def _cascade_on_failure(
             if done.result() is True:
                 out.set_result(True)
                 return
+        except UncertainCopyError as error:
+            out.set_exception(error)
+            return
         except Exception:
             pass
         if out.done():
             return
         try:
             backup = fallback_submit()
+        except UncertainCopyError as error:
+            out.set_exception(error)
+            return
         except Exception:
             logger.warning("Supernode backup prefetch submission failed", exc_info=True)
             backup = None
@@ -557,19 +582,27 @@ def _join_transfers(*transfers: Future[bool] | None) -> Future[bool] | None:
     # A running result cannot be cancelled while a child may still write slots.
     result.set_running_or_notify_cancel()
     landed = pending == len(transfers)
+    uncertain_error: UncertainCopyError | None = None
     lock = threading.Lock()
 
     def finish(child):
-        nonlocal pending, landed
+        nonlocal pending, landed, uncertain_error
         with lock:
             try:
                 success = child.result() is True
+            except UncertainCopyError as error:
+                success = False
+                if uncertain_error is None:
+                    uncertain_error = error
             except Exception:
                 success = False
             landed &= success
             pending -= 1
             if pending == 0:
-                result.set_result(landed)
+                if uncertain_error is not None:
+                    result.set_exception(uncertain_error)
+                else:
+                    result.set_result(landed)
 
     for child in transfers:
         if child is not None:

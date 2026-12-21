@@ -2669,6 +2669,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         post_capture_active: bool = False,
         allocation_label: Optional[str] = None,
         fixed_fabric_pool: bool = False,
+        total_num_kv_heads: Optional[int] = None,
     ):
         self.k_buffer = None
         self.v_buffer = None
@@ -2694,6 +2695,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         )
         self.post_capture_active = post_capture_active
         self._post_capture_owner = None
+        self.total_num_kv_heads = total_num_kv_heads
         self.head_num = swa_head_num if swa_head_num is not None else head_num
         self.head_dim = swa_head_dim if swa_head_dim is not None else head_dim
         self.v_head_dim = (

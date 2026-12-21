@@ -3624,6 +3624,10 @@ class KVCacheConfigurator:
             pool_cls = PageInterleaveMHATokenToKVPool
             pool_kwargs["shard_spec"] = self.kv_shard_spec
             pool_kwargs["shard_group"] = self.kv_shard_group
+        if isinstance(pool_cls, type) and issubclass(pool_cls, MHATokenToKVPool):
+            pool_kwargs["total_num_kv_heads"] = (
+                self.model_config.get_total_num_kv_heads()
+            )
         token_to_kv_pool = pool_cls(
             max_total_num_tokens,
             page_size=self.pool_page_size,

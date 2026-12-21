@@ -125,6 +125,7 @@ from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
     select_tree_core_backend,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    UncertainCopyError,
     UnifiedCacheLinker,
     UnifiedCacheLinkerWrapper,
 )
@@ -1455,18 +1456,27 @@ class UnifiedRadixCache(BasePrefixCache):
                 if evicted_keys is None:
                     evicted_keys = []
                 evicted_keys.extend(keys)
+        uncertain = False
         try:
             if prepared:
                 self.linker.offload_sync_batch(prepared)
-        finally:
-            cm = (
-                self.linker.unpublishing_evicted_keys(evicted_keys)
-                if evicted_keys is not None
-                else nullcontext()
+        except UncertainCopyError:
+            uncertain = True
+            logger.error(
+                "Synchronous eviction write-back ended in uncertain device state; "
+                "keeping evicted source slots pinned"
             )
-            with cm:
-                for _, _, result in batch:
-                    self._apply_eviction_result(result)
+            raise
+        finally:
+            if not uncertain:
+                cm = (
+                    self.linker.unpublishing_evicted_keys(evicted_keys)
+                    if evicted_keys is not None
+                    else nullcontext()
+                )
+                with cm:
+                    for _, _, result in batch:
+                        self._apply_eviction_result(result)
 
     def _drain_for_linker_write_back(self, target_tokens: int) -> int:
         """Proactively queue write-back eviction copies without freeing their slots yet."""
@@ -5987,6 +5997,11 @@ class UnifiedRadixCache(BasePrefixCache):
         self._all_reduce_attn_groups(state_t, torch.distributed.ReduceOp.MIN)
         min_ready_seq = int(state_t[0].item())
         global_min_pending_seq = int(state_t[1].item())
+        if min_ready_seq < 0:
+            self.linker.drain_all_eviction_offloads(allow_uncertain=True)
+            raise UncertainCopyError(
+                "External linker eviction write-back ended in uncertain device state on one or more ranks"
+            )
         self.linker.commit_eviction_offloads_through(min_ready_seq)
         if global_min_pending_seq <= min_ready_seq:
             # At least one rank finalized an entry above: re-align post-commit

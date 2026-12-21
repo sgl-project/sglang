@@ -104,13 +104,17 @@ def create_unified_cache_linker(
         # Built-ins need these options while constructing their workers.
         extra_config["load_mode"] = effective_load_mode
         extra_config["prefetch_async_lookup"] = effective_async_lookup
-    linker = linker_cls(
-        server_args,
-        params,
+    kwargs: dict[str, Any] = dict(
         components=components,
         extra_config=deepcopy(extra_config),
         forward_stream=forward_stream,
     )
+    try:
+        if "load_mode" in inspect.signature(linker_cls).parameters:
+            kwargs["load_mode"] = effective_load_mode
+    except (TypeError, ValueError):
+        pass
+    linker = linker_cls(server_args, params, **kwargs)
     if load_mode is not None or not isinstance(linker_cls, type):
         linker.load_mode = effective_load_mode
     linker.prefetch_policy = prefetch_policy

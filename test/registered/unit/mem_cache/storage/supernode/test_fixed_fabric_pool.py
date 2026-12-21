@@ -487,6 +487,7 @@ class ConfiguratorTests(CustomTestCase):
                 head_dim=8,
                 v_head_dim=8,
                 get_num_kv_heads=lambda tp, dcp: 2,
+                get_total_num_kv_heads=lambda: 2,
             ),
             layer_info=NS(start_layer=0, end_layer=2, num_effective_layers=2),
         )
