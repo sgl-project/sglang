@@ -254,6 +254,7 @@ def _parallel(**overrides):
     fields = dict(
         tp_size=4,
         attn_tp_size=4,
+        attn_dp_size=1,
         attn_cp_size=1,
         attn_dcp_size=1,
         moe_dp_size=1,
@@ -281,6 +282,18 @@ class TestParallelLayout(CustomTestCase):
         self._check(_parallel(moe_ep_size=2))
         self._check(_parallel(attn_tp_size=2))
         self._check(_parallel(attn_tp_size=1, moe_ep_size=4))
+
+    def test_flashinfer_all_to_all_needs_attention_dp_and_tp1(self):
+        dep = dict(attn_dp_size=4, attn_tp_size=1, moe_ep_size=4)
+        self._check(_parallel(**dep), MoeA2ABackend.FLASHINFER)
+        for parallel, a2a in (
+            (_parallel(**{**dep, "attn_dp_size": 1}), MoeA2ABackend.FLASHINFER),
+            (_parallel(**{**dep, "attn_tp_size": 2}), MoeA2ABackend.FLASHINFER),
+            (_parallel(**dep), MoeA2ABackend.DEEPEP),
+        ):
+            with self.subTest(parallel=parallel, a2a=a2a):
+                with self.assertRaises(NotImplementedError):
+                    self._check(parallel, a2a)
 
     def test_other_layouts_are_rejected(self):
         for parallel, a2a in (
@@ -433,6 +446,47 @@ class TestDpMoeReduceScatter(CustomTestCase):
         self.assertEqual(tuple(got.shape), (0, self.HIDDEN))
         # an idle rank still joins both collectives, or the other DP ranks hang
         self.assertEqual(calls, ["gather", "reduce_scatter"])
+
+
+class TestDpMoeAllToAll(CustomTestCase):
+    """One simulated rank: only local rows are routed and projected."""
+
+    HIDDEN, LATENT = 16, 8
+
+    def _moe(self, calls):
+        def experts(latent, topk):
+            calls.append(latent.shape[0])
+            return latent * 2.0
+
+        weight = torch.randn(self.HIDDEN, self.LATENT)
+        moe = SimpleNamespace(
+            experts=experts,
+            fc2_norm=torch.nn.LayerNorm(self.LATENT, elementwise_affine=False),
+            fc2_latent_proj=lambda x: (x @ weight.t(), None),
+            shared_experts=lambda x: x * 0.5,
+            reduce_routed=False,
+            gate=SimpleNamespace(weight=torch.zeros(6, self.HIDDEN)),
+            fc1_latent_proj=SimpleNamespace(output_size=self.LATENT),
+        )
+        experts.top_k = 2
+        moe._routed_latent = lambda x: moe.experts(x[:, : self.LATENT], None)
+        return moe
+
+    def test_matches_plain_path(self):
+        torch.manual_seed(0)
+        calls = []
+        moe = self._moe(calls)
+        x = torch.randn(5, self.HIDDEN)
+        got = NemotronShortcutMoE._forward_dp_a2a(moe, x, x)
+        torch.testing.assert_close(got, NemotronShortcutMoE._forward(moe, x, x))
+
+    def test_idle_rank_joins_with_zero_rows(self):
+        calls = []
+        got = NemotronShortcutMoE._forward_dp_a2a(
+            self._moe(calls), torch.empty(0, self.HIDDEN), torch.empty(0, self.HIDDEN)
+        )
+        self.assertEqual(tuple(got.shape), (0, self.HIDDEN))
+        self.assertEqual(calls, [0])
 
 
 class TestDecayClamp(CustomTestCase):
