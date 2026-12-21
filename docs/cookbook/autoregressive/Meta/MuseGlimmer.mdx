@@ -125,7 +125,7 @@ Muse Glimmer is a multimodal reasoning model. You can serve Muse Glimmer in four
 
 **The NVFP4 checkpoint.** `RadixArk/Muse-Glimmer-NVFP4` is a ready-to-serve NVFP4 + MXFP8 checkpoint. No conversion needed — point `--model-path` straight at it.
 
-**NVFP4 on DGX Spark.** GB10 (SM121) defaults to `--fp4-gemm-backend flashinfer_cutlass` (W4A4), which scales past 12 concurrent DFlash requests. Pass `marlin` for W4A16.
+**NVFP4 on DGX Spark.** GB10 (SM121) defaults to `--fp4-gemm-backend flashinfer_cutlass` (W4A4).
 
 **The DFlash draft.** `meta-models/Muse-Glimmer-30B-assistant` is the vendor's native draft export and serves directly. No conversion needed.
 
