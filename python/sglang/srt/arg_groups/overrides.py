@@ -1642,16 +1642,23 @@ def _cutedsl_prefill_backend_fill(view: Any) -> dict:
 
 @register_post_process
 def _attention_backend_fa3_fp8_fallback(view: Any) -> dict:
-    if view.kv_cache_dtype != "fp8_e5m2":
-        return {}
-
+    declared = {}
     # Split backends take precedence over the base. Leave unset phases inherited.
-    fields = (
-        "attention_backend",
-        "prefill_attention_backend",
-        "decode_attention_backend",
-    )
-    declared = {field: "triton" for field in fields if getattr(view, field) == "fa3"}
+    if view.kv_cache_dtype == "fp8_e5m2":
+        for field in (
+            "attention_backend",
+            "prefill_attention_backend",
+            "decode_attention_backend",
+        ):
+            if getattr(view, field) == "fa3":
+                declared[field] = "triton"
+
+    # An explicit draft backend uses the draft pool's dtype, which defaults
+    # to the target's only when the draft dtype is unset.
+    draft_dtype = view.speculative_draft_kv_cache_dtype or view.kv_cache_dtype
+    if draft_dtype == "fp8_e5m2" and view.speculative_draft_attention_backend == "fa3":
+        declared["speculative_draft_attention_backend"] = "triton"
+
     if declared:
         logger.warning(
             "FlashAttention3 only supports fp8_e4m3 if using FP8. "

@@ -2627,7 +2627,7 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
 
 
 class TestFa3Fp8Fallback(CustomTestCase):
-    def _resolve(self, base, prefill, decode, dtype="fp8_e5m2"):
+    def _resolve_view(self, base, prefill, decode, dtype="fp8_e5m2", **kwargs):
         from sglang.srt.arg_groups.model_override_base import resolved_view
 
         args = ServerArgs(
@@ -2636,15 +2636,50 @@ class TestFa3Fp8Fallback(CustomTestCase):
             prefill_attention_backend=prefill,
             decode_attention_backend=decode,
             kv_cache_dtype=dtype,
+            **kwargs,
         )
         args._model_config = MagicMock()
         handle_attention_backend_compatibility(args)
-        view = resolved_view(args)
+        return resolved_view(args)
+
+    def _resolve(self, base, prefill, decode, **kwargs):
+        view = self._resolve_view(base, prefill, decode, **kwargs)
         return (
             view.attention_backend,
             view.prefill_attention_backend,
             view.decode_attention_backend,
         )
+
+    def test_split_fallback_with_default_base(self):
+        with patch(
+            "sglang.srt.arg_groups.overrides.get_default_attn_backend",
+            return_value="flashinfer",
+        ):
+            self.assertEqual(
+                self._resolve(None, "fa3", "triton"),
+                ("flashinfer", "triton", "triton"),
+            )
+
+    def test_draft_uses_its_own_kv_dtype_when_set(self):
+        for target, draft, expected_target, expected_draft in (
+            ("fp8_e5m2", None, "triton", "triton"),
+            ("fp8_e5m2", "fp8_e4m3", "triton", "fa3"),
+            ("fp8_e5m2", "auto", "triton", "fa3"),
+            ("fp8_e4m3", "fp8_e5m2", "fa3", "triton"),
+        ):
+            with self.subTest(target=target, draft=draft):
+                view = self._resolve_view(
+                    "fa3",
+                    None,
+                    None,
+                    dtype=target,
+                    speculative_draft_attention_backend="fa3",
+                    speculative_draft_kv_cache_dtype=draft,
+                )
+                self.assertEqual(view.attention_backend, expected_target)
+                self.assertEqual(
+                    view.speculative_draft_attention_backend, expected_draft
+                )
 
     def test_split_fallback_preserves_other_backend(self):
         self.assertEqual(
