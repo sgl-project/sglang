@@ -117,4 +117,7 @@ def create_unified_cache_linker(
     if prefetch_async_lookup is not None or not isinstance(linker_cls, type):
         linker.prefetch_async_lookup = effective_async_lookup
     linker.prefetch_lookahead = options.prefetch_lookahead
+    linker.write_policy = options.write_policy
+    linker.write_through_threshold = options.write_through_threshold
+    linker.write_back_headroom_ratio = options.write_back_headroom_ratio
     return linker

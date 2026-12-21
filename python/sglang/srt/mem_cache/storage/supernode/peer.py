@@ -86,9 +86,8 @@ class SlotGuard:
         self._evict_pinned_by_pool: dict[PoolName, set[int]] | None = None
         self._evict_deferred_by_pool: dict[PoolName, set[int]] | None = None
         self._publish_gen: int = 0
-        self._key_gen: dict[str, int] = {}
-        self._orphaned_by_key: dict[object, list[tuple[int, tuple]]] = defaultdict(list)
-        self._orphan_keys_by_slot: dict[tuple, set[object]] = defaultdict(set)
+        self._entry_gen: dict[tuple[object, PoolName], int] = {}
+        self._active_pinned_ids: dict[PoolName, set[int]] = defaultdict(set)
 
     def current_gen(self) -> int:
         with self.lock:
@@ -99,9 +98,7 @@ class SlotGuard:
         with self.lock:
             self._publish_gen += 1
             gen = self._publish_gen
-            prev_gens: dict[str, int] = {}
             for pool, key, row, slot in entries:
-                prev_gen = prev_gens.setdefault(key, self._key_gen.get(key, 0))
                 previous = self.catalog[key].get(pool)
                 if previous is not None:
                     old_slot = previous[1]
@@ -112,18 +109,17 @@ class SlotGuard:
                         self.tracked_by_pool[old_slot[0]] -= 1
                         if self.refs[old_slot] > 0:
                             self.resident_pinned_slots_by_pool[old_slot[0]] -= 1
-                            if old_slot != slot:
-                                self._orphaned_by_key[key].append((prev_gen, old_slot))
-                                self._orphan_keys_by_slot[old_slot].add(key)
                 self.catalog[key][pool] = (row, slot)
-                self._key_gen[key] = gen
+                self._entry_gen[(key, pool)] = gen
                 if slot not in self.by_slot:
                     self.tracked_by_pool[slot[0]] += 1
                     if self.refs[slot] > 0:
                         self.resident_pinned_slots_by_pool[slot[0]] += 1
                 self.by_slot[slot].add((key, pool))
-                changed.add(key)
-            self.on_change(changed)
+                if previous != (row, slot):
+                    changed.add(key)
+            if changed:
+                self.on_change(changed)
 
     def restorable(self, keys, full_pools, terminal_pools) -> tuple[int, list[int]]:
         with self.lock:
@@ -167,6 +163,7 @@ class SlotGuard:
             for slot in slots:
                 if not self.refs[slot]:
                     self.pinned_slots_by_pool[slot[0]] += 1
+                    self._active_pinned_ids[slot[0]].add(slot[1])
                     if slot in self.by_slot:
                         self.resident_pinned_slots_by_pool[slot[0]] += 1
                 self.refs[slot] += 1
@@ -193,21 +190,9 @@ class SlotGuard:
                 if self.refs[slot] == 0:
                     del self.refs[slot]
                     self.pinned_slots_by_pool[slot[0]] -= 1
+                    self._active_pinned_ids[slot[0]].discard(slot[1])
                     if slot in self.by_slot:
                         self.resident_pinned_slots_by_pool[slot[0]] -= 1
-                    orphan_keys = self._orphan_keys_by_slot.pop(slot, None)
-                    if orphan_keys is not None:
-                        for orphan_key in orphan_keys:
-                            entries = self._orphaned_by_key.get(orphan_key)
-                            if entries is None:
-                                continue
-                            entries[:] = [
-                                (gen, orphan_slot)
-                                for gen, orphan_slot in entries
-                                if orphan_slot != slot
-                            ]
-                            if not entries:
-                                self._orphaned_by_key.pop(orphan_key, None)
 
     @contextmanager
     def unpublishing_keys(self, keys, max_gen: int | None = None):
@@ -220,31 +205,17 @@ class SlotGuard:
         with self.lock:
             changes = set()
             for key in keys:
-                orphans = self._orphaned_by_key.get(key)
-                if orphans:
-                    keep = []
-                    for old_gen, old_slot in orphans:
-                        if max_gen is not None and old_gen > max_gen:
-                            keep.append((old_gen, old_slot))
-                            continue
-                        orphan_keys = self._orphan_keys_by_slot.get(old_slot)
-                        if orphan_keys is not None:
-                            orphan_keys.discard(key)
-                            if not orphan_keys:
-                                self._orphan_keys_by_slot.pop(old_slot, None)
-                        if self.refs[old_slot] > 0:
-                            pinned_by_pool[old_slot[0]].add(old_slot[1])
-                    if keep:
-                        self._orphaned_by_key[key] = keep
-                    else:
-                        self._orphaned_by_key.pop(key, None)
-                if max_gen is not None and self._key_gen.get(key, 0) > max_gen:
-                    continue
-                records = self.catalog.pop(key, None)
-                self._key_gen.pop(key, None)
+                records = self.catalog.get(key)
                 if records is None:
                     continue
-                for name, (_row, slot) in records.items():
+                for name, (_row, slot) in list(records.items()):
+                    if (
+                        max_gen is not None
+                        and self._entry_gen.get((key, name), 0) > max_gen
+                    ):
+                        continue
+                    del records[name]
+                    self._entry_gen.pop((key, name), None)
                     owners = self.by_slot.get(slot)
                     if owners is not None:
                         owners.discard((key, name))
@@ -254,8 +225,11 @@ class SlotGuard:
                             if self.refs[slot] > 0:
                                 self.resident_pinned_slots_by_pool[slot[0]] -= 1
                     changes.add(key)
-                    if self.refs[slot] > 0:
-                        pinned_by_pool[slot[0]].add(slot[1])
+                if not records:
+                    self.catalog.pop(key, None)
+            for pool_name, ids in self._active_pinned_ids.items():
+                if ids:
+                    pinned_by_pool[pool_name].update(ids)
             if changes:
                 self.on_change(changes)
         prev_pinned = self._evict_pinned_by_pool
@@ -273,27 +247,20 @@ class SlotGuard:
         if self._evict_pinned_by_pool is not None:
             # Keys of this eviction were unpublished on entry, so nothing here
             # needs the catalog scan; only pinned slots are filtered on-device.
-            pinned_ids = self._evict_pinned_by_pool.get(pool)
             deferred_here = self._evict_deferred_by_pool.get(pool)
             if deferred_here is None:
                 deferred_here = self._evict_deferred_by_pool[pool] = set()
-            if not pinned_ids and not deferred_here:
+            with self.lock:
+                live_pinned = self._active_pinned_ids.get(pool)
+                active_candidates = (
+                    sorted(live_pinned - deferred_here) if live_pinned else []
+                )
+                already_deferred = sorted(deferred_here)
+            if not active_candidates and not already_deferred:
                 release(*batches, **kwargs)
                 return
             sample = next((b for b in batches if b.numel()), None)
             if sample is None:
-                return
-            with self.lock:
-                active_candidates = (
-                    [pid for pid in sorted(pinned_ids) if self.refs[(pool, pid)] > 0]
-                    if pinned_ids
-                    else []
-                )
-                if pinned_ids:
-                    pinned_ids.intersection_update(active_candidates)
-                already_deferred = sorted(deferred_here)
-            if not active_candidates and not already_deferred:
-                release(*batches, **kwargs)
                 return
             matched_candidates: list[int] = []
             if active_candidates:
@@ -318,7 +285,6 @@ class SlotGuard:
             # or release it inline here, never lose or prematurely defer it.
             with self.lock:
                 for pid in matched_candidates:
-                    pinned_ids.discard(pid)
                     if self.refs[(pool, pid)] > 0:
                         deferred_here.add(pid)
                         slot = (pool, pid)
@@ -363,9 +329,9 @@ class SlotGuard:
                             self.resident_pinned_slots_by_pool[pool] -= 1
                         for key, name in owners:
                             del self.catalog[key][name]
+                            self._entry_gen.pop((key, name), None)
                             if not self.catalog[key]:
                                 del self.catalog[key]
-                                self._key_gen.pop(key, None)
                             changes.add(key)
                     if self.refs[slot]:
                         if slot not in self.deferred:
@@ -403,9 +369,7 @@ class SlotGuard:
                 self.by_slot.clear()
                 self.tracked_by_pool.clear()
                 self.resident_pinned_slots_by_pool.clear()
-                self._key_gen.clear()
-                self._orphaned_by_key.clear()
-                self._orphan_keys_by_slot.clear()
+                self._entry_gen.clear()
                 self.on_change(old_keys)
                 return
             if self.pinned_slots_by_pool[pool]:
@@ -418,27 +382,11 @@ class SlotGuard:
                 self.tracked_by_pool[pool] -= 1
                 for key, name in owners:
                     self.catalog[key].pop(name, None)
+                    self._entry_gen.pop((key, name), None)
                     if not self.catalog[key]:
                         del self.catalog[key]
-                        self._key_gen.pop(key, None)
                     changed.add(key)
             self.resident_pinned_slots_by_pool[pool] = 0
-            for orphan_key in list(self._orphaned_by_key):
-                entries = self._orphaned_by_key[orphan_key]
-                keep = []
-                for gen, orphan_slot in entries:
-                    if orphan_slot[0] != pool:
-                        keep.append((gen, orphan_slot))
-                        continue
-                    orphan_keys = self._orphan_keys_by_slot.get(orphan_slot)
-                    if orphan_keys is not None:
-                        orphan_keys.discard(orphan_key)
-                        if not orphan_keys:
-                            self._orphan_keys_by_slot.pop(orphan_slot, None)
-                if keep:
-                    self._orphaned_by_key[orphan_key] = keep
-                else:
-                    self._orphaned_by_key.pop(orphan_key, None)
             self.deferred = {
                 slot: value for slot, value in self.deferred.items() if slot[0] != pool
             }
@@ -839,14 +787,6 @@ class PeerTier:
             transfers, allow_partial=True, allow_missing_kv=True
         )
         if not placement_transfers:
-            return None
-        with self.guard.lock:
-            published = all(
-                t.name in self.guard.catalog.get(key, {})
-                for t in placement_transfers
-                for key in t.keys
-            )
-        if published:
             return None
         return self.publish_worker.submit(
             self._publish, placement_transfers, self.record_transfer_ready()

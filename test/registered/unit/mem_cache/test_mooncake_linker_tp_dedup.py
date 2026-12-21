@@ -1,4 +1,5 @@
 import itertools
+import threading
 import unittest
 from collections import deque
 from queue import Queue
@@ -204,6 +205,7 @@ class TestOffloadAcks(CustomTestCase):
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
         linker.offload_queue, linker.offload_results = Queue(), Queue()
         linker.stats = {"offload": 0}
+        linker._stats_lock = threading.Lock()
         linker.storage = MagicMock()
         linker.storage.batch_set_v2.return_value = {PoolName.KV: [False]}
         ready = SimpleNamespace(synchronize=lambda: None)

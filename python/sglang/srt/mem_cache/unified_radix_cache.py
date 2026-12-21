@@ -7,7 +7,7 @@ import threading
 import time
 import zlib
 from array import array
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from http import HTTPStatus
@@ -230,6 +230,9 @@ class _PPSyncAddressRelay:
             raise RuntimeError("PP0 has no HiCache PP store this tick")
         self.address = (bytes(data[2 : 2 + size].tolist()).decode(), port)
         return self.address
+
+
+_PREPARED_UNSET = object()
 
 
 class _OngoingWriteThrough(NamedTuple):
@@ -1009,6 +1012,10 @@ class UnifiedRadixCache(BasePrefixCache):
                     assert not result.cache_actions
                     if self.linker is not None and not result.rotation_tail_declined:
                         self.linker.publish_inserted_kv(result.last_device_node)
+                        if self._linker_is_write_back():
+                            self.linker.note_write_back_insert(
+                                result.last_device_node, result.prefix_len
+                            )
                     return result
                 step = self.tree_core.resume_insert()
         finally:
@@ -1162,6 +1169,9 @@ class UnifiedRadixCache(BasePrefixCache):
             for name, n in evictable_by_sub_pool(self).items()
         }
 
+    def _linker_is_write_back(self) -> bool:
+        return self.linker is not None and self.linker.is_write_back
+
     def _evict_units(
         self, units: dict[str, int], demands: dict[str, int], result: EvictResult
     ) -> None:
@@ -1180,7 +1190,11 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         if not (params.num_tokens or params.window_num_tokens or params.mamba_num):
             return
-        if params.num_tokens and not windows and self.is_write_back:
+        if (
+            params.num_tokens
+            and not windows
+            and (self.is_write_back or self._linker_is_write_back())
+        ):
             # Evicted as one token target so write-back victims share one copy
             # and wait; a per-victim stop would split it. With state, a victim's
             # checkpoint frees bytes too, so only what no state free serves.
@@ -1404,13 +1418,123 @@ class UnifiedRadixCache(BasePrefixCache):
             return self.tree_core.get_hash_values(node_id)
         return None
 
+    def _evict_device_leaf_for_linker_write_back(
+        self,
+        node_id: NodeId,
+        tracker: dict[ComponentType, int],
+        prepared=_PREPARED_UNSET,
+    ):
+        evicted_keys = self._linker_evicted_keys(node_id)
+        node_hashes = (
+            list(self.tree_core.get_hash_values(node_id))
+            if self.linker is not None and self.linker._write_back_skip_keys
+            else None
+        )
+        if prepared is _PREPARED_UNSET:
+            prepared = self.linker.prepare_write_back_eviction(node_id)
+        result = self.tree_core.evict_device_leaf(node_id, False)
+        if node_hashes:
+            self.linker.discard_write_back_skip_keys(node_hashes)
+        if self._tracks_write_through_unbacked_evictions():
+            self._record_dropped_tokens(
+                result.unbacked_tokens,
+                reason="write_through_unbacked_eviction",
+            )
+        self._accumulate_tracker(tracker, result.tracker)
+        return prepared, evicted_keys, result
+
+    def _flush_linker_write_back_evictions(self, pending_evictions: list) -> None:
+        if not pending_evictions:
+            return
+        batch = list(pending_evictions)
+        pending_evictions.clear()
+        prepared = [item for item, _, _ in batch if item is not None]
+        evicted_keys = None
+        for _, keys, _ in batch:
+            if keys is not None:
+                if evicted_keys is None:
+                    evicted_keys = []
+                evicted_keys.extend(keys)
+        try:
+            if prepared:
+                self.linker.offload_sync_batch(prepared)
+        finally:
+            cm = (
+                self.linker.unpublishing_evicted_keys(evicted_keys)
+                if evicted_keys is not None
+                else nullcontext()
+            )
+            with cm:
+                for _, _, result in batch:
+                    self._apply_eviction_result(result)
+
+    def _drain_for_linker_write_back(self, target_tokens: int) -> int:
+        """Proactively queue write-back eviction copies without freeing their slots yet."""
+        ct = BASE_COMPONENT_TYPE
+        tracker = defaultdict(int)
+        batch = []
+        drained = 0
+        backed_cushion = 0
+        self.tree_core.evict_device_start(ct, target_tokens)
+        try:
+            while drained + backed_cushion < target_tokens:
+                node_id, made_progress = self._evict_device_next_node(ct, tracker)
+                if node_id is None:
+                    if not made_progress:
+                        break
+                    continue
+                prepared = self.linker.prepare_write_back_eviction(node_id)
+                if prepared is None:
+                    # Already external-backed leaves can be evicted synchronously
+                    # without I/O under real allocation pressure, so count them
+                    # as cushion here instead of proactively dropping hot cache.
+                    val = self.tree_core.get_component_device_value(node_id, ct)
+                    backed_cushion += len(val) if val is not None else 0
+                    continue
+                entry = self._evict_device_leaf_for_linker_write_back(
+                    node_id, tracker, prepared=prepared
+                )
+                batch.append(entry)
+                drained += entry[2].tracker.get(ct, 0)
+        except BaseException:
+            if batch:
+                self._flush_linker_write_back_evictions(batch)
+            raise
+        finally:
+            self.tree_core.evict_device_end(ct)
+        any_work = torch.tensor(
+            [1 if any(item is not None for item, _, _ in batch) else 0],
+            dtype=torch.int,
+            device="cpu",
+        )
+        self._all_reduce_attn_groups(any_work, torch.distributed.ReduceOp.MAX)
+        if any_work[0].item() == 0:
+            if batch:
+                self._flush_linker_write_back_evictions(batch)
+            return 0
+        self.linker.submit_async_write_back_evictions(batch, drained)
+        return drained
+
     def _evict_device_leaf(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
     ) -> Optional[BackupKV]:
         """Evict one device leaf, consuming its step result; returns the
         deferred write-back BackupKV when one must run before the demote."""
+        # External linker is mutually exclusive with host HiCache (self.is_write_back
+        # is always False when _linker_is_write_back() is True).
+        if self._linker_is_write_back():
+            entry = self._evict_device_leaf_for_linker_write_back(node_id, tracker)
+            self._flush_linker_write_back_evictions([entry])
+            return entry[2].backup_kv
         evicted_keys = self._linker_evicted_keys(node_id)
+        node_hashes = (
+            list(self.tree_core.get_hash_values(node_id))
+            if self.linker is not None and self.linker._write_back_skip_keys
+            else None
+        )
         result = self.tree_core.evict_device_leaf(node_id, self.is_write_back)
+        if node_hashes:
+            self.linker.discard_write_back_skip_keys(node_hashes)
         if evicted_keys is not None:
             with self.linker.unpublishing_evicted_keys(evicted_keys):
                 self._apply_eviction_result(result)
@@ -1427,7 +1551,14 @@ class UnifiedRadixCache(BasePrefixCache):
     def _demote(self, node_id: NodeId, tracker: dict[ComponentType, int]) -> None:
         """Demote a backed-up node, consuming its step result."""
         evicted_keys = self._linker_evicted_keys(node_id)
+        node_hashes = (
+            list(self.tree_core.get_hash_values(node_id))
+            if self.linker is not None and self.linker._write_back_skip_keys
+            else None
+        )
         result = self.tree_core.demote(node_id)
+        if node_hashes:
+            self.linker.discard_write_back_skip_keys(node_hashes)
         if evicted_keys is not None:
             with self.linker.unpublishing_evicted_keys(evicted_keys):
                 self._apply_eviction_result(result)
@@ -1535,6 +1666,8 @@ class UnifiedRadixCache(BasePrefixCache):
         takes another entry."""
         pending: list[NodeId] = []
         pending_tokens = 0
+        pending_linker: list = []
+        pending_linker_tokens = 0
         # Nodes whose device slots the queued copies read.
         copied: set[NodeId] = set()
 
@@ -1553,6 +1686,31 @@ class UnifiedRadixCache(BasePrefixCache):
             pending_tokens = 0
             copied.clear()
 
+        def flush_linker() -> None:
+            nonlocal pending_linker_tokens
+            self._flush_linker_write_back_evictions(pending_linker)
+            pending_linker_tokens = 0
+
+        if (
+            self._linker_is_write_back()
+            and not self.is_write_back
+            and self.linker.pending_eviction_offloads
+        ):
+            if demand is not None and ct in demand:
+                # Re-check the target component's actual pool availability so
+                # non-FULL components (e.g. Mamba/SWA) and peer-pinned slots
+                # drain until the real shortfall is satisfied.
+                while (
+                    self.linker.pending_eviction_offloads
+                    and self._pool_available(ct) < demand[ct]
+                ):
+                    self.linker.drain_eviction_offloads_for_tokens(1)
+            elif satisfied is not None:
+                while self.linker.pending_eviction_offloads and not satisfied():
+                    self.linker.drain_eviction_offloads_for_tokens(1)
+            if target_reached(ct):
+                return
+
         self.tree_core.evict_device_start(ct, walk_quota)
         try:
             while True:
@@ -1570,6 +1728,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 ):
                     pending.append(node_id)
                     pending_tokens += self.tree_core.mark_write_back_queued(node_id)
+                elif self._linker_is_write_back() and not self.is_write_back:
+                    entry = self._evict_device_leaf_for_linker_write_back(
+                        node_id, tracker
+                    )
+                    pending_linker.append(entry)
+                    pending_linker_tokens += entry[2].tracker.get(ct, 0)
+                    if satisfied is not None:
+                        flush_linker()
+                    elif (
+                        demand is not None
+                        and ct in demand
+                        and self._pool_available(ct) + pending_linker_tokens
+                        >= demand[ct]
+                    ):
+                        flush_linker()
                 else:
                     if node_id in copied and self.tree_core.is_backuped(node_id):
                         # Land the batch first: a demote frees slots its copies read.
@@ -1620,10 +1793,11 @@ class UnifiedRadixCache(BasePrefixCache):
                             )
                 if pending and pending_tokens >= batch_need():
                     demote_queued()
-                if not pending and target_reached(ct):
+                if not pending and not pending_linker and target_reached(ct):
                     break
         finally:
             try:
+                self._flush_linker_write_back_evictions(pending_linker)
                 self._demote_backed_up(pending, tracker)
             finally:
                 self.tree_core.evict_device_end(ct)
@@ -5716,7 +5890,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 + ", ".join(dead)
             )
 
-    def check_hicache_events(self) -> None:
+    def check_hicache_events(self, *, allow_proactive_drain: bool = True) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
             if self.pp_size > 1:
@@ -5725,6 +5899,14 @@ class UnifiedRadixCache(BasePrefixCache):
             # skip this per-step CPU all-reduce together when none is in flight.
             elif self.linker.pending_offloads:
                 self._commit_linker_offloads()
+            if (
+                self.pp_size == 1
+                and self._linker_is_write_back()
+                and self.linker.supports_async_evict_write_back()
+            ):
+                self._step_linker_write_back_evictions(
+                    allow_proactive_drain=allow_proactive_drain
+                )
             self.linker.check_prefetch_events()
             return
 
@@ -5779,6 +5961,85 @@ class UnifiedRadixCache(BasePrefixCache):
             if not hasattr(storage_metrics, "prefetch_stats"):
                 storage_metrics.prefetch_stats = self.prefetch_outcome_stats_snapshot()
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
+
+    def _step_linker_write_back_evictions(
+        self, *, allow_proactive_drain: bool = True
+    ) -> None:
+        """Commit ranked eviction copies and keep a small free-HBM headroom."""
+        ready_seq = self.linker.ready_eviction_offload_seq()
+        min_pending_seq = (
+            self.linker.pending_eviction_offloads[0].seq
+            if self.linker.pending_eviction_offloads
+            else (1 << 62)
+        )
+        state_t = torch.tensor(
+            [
+                ready_seq,
+                min_pending_seq,
+                self._pool_available(BASE_COMPONENT_TYPE),
+                self.full_evictable_size(),
+                -self.linker.pending_eviction_tokens(),
+                -len(self.linker.pending_eviction_offloads),
+            ],
+            dtype=torch.int64,
+            device="cpu",
+        )
+        self._all_reduce_attn_groups(state_t, torch.distributed.ReduceOp.MIN)
+        min_ready_seq = int(state_t[0].item())
+        global_min_pending_seq = int(state_t[1].item())
+        self.linker.commit_eviction_offloads_through(min_ready_seq)
+        if global_min_pending_seq <= min_ready_seq:
+            # At least one rank finalized an entry above: re-align post-commit
+            # availability and queue depth so every rank computes the same deficit
+            # even if one rank had emergency-drained earlier.
+            post_t = torch.tensor(
+                [
+                    self._pool_available(BASE_COMPONENT_TYPE),
+                    self.full_evictable_size(),
+                    -self.linker.pending_eviction_tokens(),
+                    -len(self.linker.pending_eviction_offloads),
+                ],
+                dtype=torch.int64,
+                device="cpu",
+            )
+            self._all_reduce_attn_groups(post_t, torch.distributed.ReduceOp.MIN)
+            min_avail = int(post_t[0].item())
+            min_evictable = int(post_t[1].item())
+            max_inflight = int(-post_t[2].item())
+            max_queue_len = int(-post_t[3].item())
+        else:
+            min_avail = int(state_t[2].item())
+            min_evictable = int(state_t[3].item())
+            max_inflight = int(-state_t[4].item())
+            max_queue_len = int(-state_t[5].item())
+        total = self.token_to_kv_pool_allocator.size
+        headroom = int(self.linker.write_back_headroom_ratio * total)
+        # Arbitrary heuristic floor (4% of KV pool) so proactive background drain
+        # leaves a small hot tail cached under sustained high utilization.
+        evictable_floor = min(headroom, int(0.04 * total))
+        max_drainable = max(0, min_evictable - evictable_floor)
+        if (
+            allow_proactive_drain
+            and total > 0
+            and headroom > 0
+            and min_avail < headroom
+            and (min_avail + max_inflight) < headroom
+            and max_queue_len < 8
+            and max_drainable > 0
+        ):
+            # Arbitrary heuristic step cap (at least 2% of KV pool or half headroom)
+            # to spread background write-back across steps without stalling admission.
+            max_step_drain = max(
+                self.page_size * 16,
+                int(max(0.02, self.linker.write_back_headroom_ratio / 2.0) * total),
+            )
+            deficit = min(
+                headroom - (min_avail + max_inflight),
+                max_step_drain,
+                max_drainable,
+            )
+            if deficit > 0:
+                self._drain_for_linker_write_back(deficit)
 
     def _commit_linker_offloads(self) -> None:
         finish_counts = torch.tensor(
@@ -6189,7 +6450,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def full_protected_size(self) -> int:
         return self.tree_core.full_protected_size() + (
-            self.linker.prefetch_size(PoolName.KV) if self.linker is not None else 0
+            (
+                self.linker.prefetch_size(PoolName.KV)
+                + self.linker.pending_eviction_tokens()
+            )
+            if self.linker is not None
+            else 0
         )
 
     def window_evictable_size(self, sub_pool: str) -> int:
@@ -6219,14 +6485,22 @@ class UnifiedRadixCache(BasePrefixCache):
         except KeyError:
             return 0
         return self.tree_core.component_protected_size(component) + (
-            self.linker.prefetch_size(self.components[component].pool_name)
+            (
+                self.linker.prefetch_size(self.components[component].pool_name)
+                + self.linker.pending_eviction_component_size(component)
+            )
             if self.linker is not None
             else 0
         )
 
     def mamba_protected_size(self) -> int:
         return self.tree_core.mamba_protected_size() + (
-            self.linker.prefetch_size(PoolName.MAMBA) if self.linker is not None else 0
+            (
+                self.linker.prefetch_size(PoolName.MAMBA)
+                + self.linker.pending_eviction_component_size(ComponentType.MAMBA)
+            )
+            if self.linker is not None
+            else 0
         )
 
     def total_size(self) -> tuple[int, int]:

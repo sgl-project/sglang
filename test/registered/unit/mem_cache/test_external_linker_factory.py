@@ -147,6 +147,9 @@ class TestExternalLinkerConfig(unittest.TestCase):
             "prefetch_policy",
             "prefetch_async_lookup",
             "prefetch_lookahead",
+            "write_policy",
+            "write_through_threshold",
+            "write_back_headroom_ratio",
         ):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 handle_hicache(
@@ -155,17 +158,27 @@ class TestExternalLinkerConfig(unittest.TestCase):
                         unified_cache_external_linker_config={key: "invalid"},
                     )
                 )
-        for bad in (True, -2, (1 << 64)):
+        for key, bad in (
+            ("prefetch_lookahead", True),
+            ("prefetch_lookahead", -2),
+            ("prefetch_lookahead", 1 << 64),
+            ("write_through_threshold", True),
+            ("write_through_threshold", 0),
+            ("write_through_threshold", 1 << 63),
+            ("write_back_headroom_ratio", True),
+            ("write_back_headroom_ratio", -0.01),
+            ("write_back_headroom_ratio", 0.26),
+            ("write_back_headroom_ratio", float("nan")),
+            ("write_back_headroom_ratio", 10**400),
+        ):
             with (
-                self.subTest(bad=bad),
-                self.assertRaisesRegex(ValueError, "prefetch_lookahead"),
+                self.subTest(key=key, bad=bad),
+                self.assertRaisesRegex(ValueError, key),
             ):
                 handle_hicache(
                     ServerArgs(
                         model_path="dummy",
-                        unified_cache_external_linker_config={
-                            "prefetch_lookahead": bad
-                        },
+                        unified_cache_external_linker_config={key: bad},
                     )
                 )
 
@@ -224,11 +237,17 @@ class TestExternalLinkerFactory(unittest.TestCase):
             prefetch_policy="wait_complete",
             prefetch_async_lookup=True,
             prefetch_lookahead=4,
+            write_policy="write_back",
+            write_through_threshold=3,
+            write_back_headroom_ratio=0.12,
         )
         self.assertEqual(linker.load_mode, "prefetch")
         self.assertEqual(linker.prefetch_policy, "wait_complete")
         self.assertTrue(linker.prefetch_async_lookup)
         self.assertEqual(linker.prefetch_lookahead, 4)
+        self.assertEqual(linker.write_policy, "write_back")
+        self.assertEqual(linker.write_through_threshold, 3)
+        self.assertAlmostEqual(linker.write_back_headroom_ratio, 0.12)
         self.assertEqual(linker.args[:3], ("args", "params", {"full"}))
         self.assertEqual(linker.args[3], _CONFIG["linker_extra_config"])
         linker.args[3]["nested"]["directory"] = "changed"
@@ -242,6 +261,9 @@ class TestExternalLinkerFactory(unittest.TestCase):
         linker = self._create(linker="AsyncPrefetchLinker")
         self.assertEqual(linker.load_mode, "prefetch")
         self.assertTrue(linker.prefetch_async_lookup)
+        self.assertEqual(linker.write_policy, "write_through")
+        self.assertEqual(linker.write_through_threshold, 1)
+        self.assertAlmostEqual(linker.write_back_headroom_ratio, 0.08)
 
         overridden = self._create(
             linker="AsyncPrefetchLinker",

@@ -7631,7 +7631,11 @@ class Scheduler(
                 or (
                     self.enable_unified_cache_external_linker
                     and self.tree_cache.linker is not None
-                    and self.tree_cache.linker.prefetches
+                    and (
+                        self.tree_cache.linker.prefetches
+                        or self.tree_cache.linker.pending_offloads
+                        or self.tree_cache.linker.has_uncommitted_eviction_offloads()
+                    )
                 )
             ):
                 # Storage, transfer, and deferred-output workers need the GIL
@@ -7679,9 +7683,13 @@ class Scheduler(
         if (
             self.enable_unified_cache_external_linker
             and self.tree_cache.linker is not None
-            and self.tree_cache.linker.pending_offloads
+            and (
+                self.tree_cache.linker.prefetches
+                or self.tree_cache.linker.pending_offloads
+                or self.tree_cache.linker.has_uncommitted_eviction_offloads()
+            )
         ):
-            self.tree_cache.check_hicache_events()
+            self.tree_cache.check_hicache_events(allow_proactive_drain=False)
 
     def _record_scheduler_state_for_paused_engine(self) -> None:
         self.process_paused_linker_io()
@@ -7776,7 +7784,11 @@ class Scheduler(
             ):
                 # An offload pins its nodes until its ack commits.
                 linker = self.tree_cache.linker
-                idle &= not linker.prefetches and not linker.pending_offloads
+                idle &= (
+                    not linker.prefetches
+                    and not linker.pending_offloads
+                    and not linker.has_uncommitted_eviction_offloads()
+                )
 
         return idle
 

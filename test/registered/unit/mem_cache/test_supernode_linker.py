@@ -748,6 +748,46 @@ class TestSlotGuardTTL(CustomTestCase):
         with self.assertRaises(ValueError):
             tier.guard.pin("reply-fail", 15.0, {PoolName.KV: ["k1"]})
 
+    def test_slot_guard_per_pool_generation_unpublishes_stale_mamba_after_kv_republish(
+        self,
+    ):
+        kv_freed = []
+        mamba_freed = []
+        guard = SlotGuard(lambda changed: None)
+        guard.releasers = {
+            PoolName.KV: lambda t, **kw: kv_freed.extend(t.tolist()),
+            PoolName.MAMBA: lambda t, **kw: mamba_freed.extend(t.tolist()),
+        }
+        # Gen 1: leaf ending at K publishes both KV slot 10 and Mamba slot 1.
+        guard.publish(
+            [
+                (PoolName.KV, "k1", 10, (PoolName.KV, 10)),
+                (PoolName.MAMBA, "k1", 1, (PoolName.MAMBA, 1)),
+            ]
+        )
+        evict_gen = guard.current_gen()
+        # Remote peer pins the old Mamba slot while async write-back is in flight.
+        guard.pin("remote-mamba", 15.0, {PoolName.MAMBA: ["k1"]})
+        # Gen 2: recomputed longer prefix republishes K with ONLY a new KV slot 20
+        # (Mamba checkpoint moved to a deeper leaf).
+        guard.publish([(PoolName.KV, "k1", 20, (PoolName.KV, 20))])
+
+        # Old write-back finishes with max_gen=evict_gen: KV(gen=2) stays published,
+        # stale MAMBA(gen=1) is unpublished AND its pinned slot 1 is deferred!
+        with guard.unpublishing_keys(["k1"], max_gen=evict_gen):
+            guard.release(PoolName.KV, (torch.tensor([10], dtype=torch.int64),), {})
+            guard.release(PoolName.MAMBA, (torch.tensor([1], dtype=torch.int64),), {})
+
+        self.assertIn(PoolName.KV, guard.catalog["k1"])
+        self.assertEqual(guard.catalog["k1"][PoolName.KV][1], (PoolName.KV, 20))
+        self.assertNotIn(PoolName.MAMBA, guard.catalog["k1"])
+        self.assertEqual(kv_freed, [10])
+        self.assertEqual(mamba_freed, [])
+        # Once the remote reader unpins, the deferred Mamba slot is freed on drain.
+        guard.unpin("remote-mamba", 15.0)
+        guard.drain()
+        self.assertEqual(mamba_freed, [1])
+
 
 class TestZeroSyncRelease(CustomTestCase):
     """Eviction inside unpublishing_keys never copies batches to host."""
@@ -948,9 +988,61 @@ class TestZeroSyncRelease(CustomTestCase):
         guard.drain()
         self.assertEqual(len(self.released), 1)
         self.assertTrue(torch.equal(self.released[0], torch.tensor([0])))
-        self.assertNotIn("k0", guard._orphaned_by_key)
-        self.assertNotIn((PoolName.KV, 0), guard._orphan_keys_by_slot)
+        self.assertFalse(guard._active_pinned_ids[PoolName.KV])
         self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_newer_sync_eviction_does_not_lose_pin_for_older_async_slot(self):
+        guard = self._guard(num_slots=1)
+        gen1 = guard.current_gen()
+        guard.pin("lease-old", 15.0, {PoolName.KV: ["k0"]})
+        # Newer copy republishes k0 at slot 10 while old slot 0 is pending async write-back.
+        guard.publish([(PoolName.KV, "k0", 10, (PoolName.KV, 10))])
+
+        # Newer copy is evicted synchronously first (unbounded max_gen=None), releasing slot 10.
+        with guard.unpublishing_keys(["k0"]):
+            guard.release(PoolName.KV, [torch.tensor([10])], {})
+        self.assertEqual(len(self.released), 1)
+        self.assertTrue(torch.equal(self.released[0], torch.tensor([10])))
+        self.assertNotIn((PoolName.KV, 0), guard.deferred)
+
+        # Older async batch finishes later and releases slot 0: pin must still defer slot 0.
+        with guard.unpublishing_keys(["k0"], max_gen=gen1):
+            guard.release(PoolName.KV, [torch.tensor([0])], {})
+        self.assertEqual(len(self.released), 1)
+        self.assertIn((PoolName.KV, 0), guard.deferred)
+
+        guard.unpin("lease-old", 15.0)
+        guard.drain()
+        self.assertEqual(len(self.released), 2)
+        self.assertTrue(torch.equal(self.released[1], torch.tensor([0])))
+        self._assert_slot_guard_invariants(guard, PoolName.KV)
+
+    def test_publish_inserted_kv_republishes_same_keys_on_moved_slots(self):
+        guard = self._guard(num_slots=1)
+        gen1 = guard.current_gen()
+        submitted = []
+        peer = SimpleNamespace(
+            guard=guard,
+            group=SimpleNamespace(
+                resolve_transfers=lambda transfers, **_kw: list(transfers)
+            ),
+            record_transfer_ready=lambda: object(),
+            _publish=lambda transfers, ready: None,
+            publish_worker=SimpleNamespace(
+                submit=lambda fn, transfers, ready: submitted.append(transfers)
+            ),
+        )
+        transfer = PoolTransfer(
+            name=PoolName.KV,
+            keys=["k0"],
+            device_indices=torch.tensor([10], dtype=torch.int64),
+        )
+        PeerTier.publish_inserted_kv(peer, [transfer])
+        self.assertEqual(len(submitted), 1)
+        guard.publish([(PoolName.KV, "k0", 10, (PoolName.KV, 10))])
+        with guard.unpublishing_keys(["k0"], max_gen=gen1):
+            guard.release(PoolName.KV, [torch.tensor([0])], {})
+        self.assertEqual(guard.catalog["k0"][PoolName.KV], (10, (PoolName.KV, 10)))
 
     def test_unrelated_eviction_does_not_defer_or_double_free_orphaned_pin(self):
         guard = self._guard(num_slots=1)
@@ -1130,6 +1222,274 @@ class TestZeroSyncRelease(CustomTestCase):
                 {pool: ["k0"]},
                 deadline=time.monotonic() - 0.1,
             )
+
+
+class TestSupernodeWriteBackDelegation(CustomTestCase):
+    def _make_linker(self, peer_tier, fallback, page_size: int = 2):
+        with (
+            patch(
+                "sglang.srt.mem_cache.storage.supernode.linker.create_peer_tier",
+                return_value=peer_tier,
+            ),
+            patch(
+                "sglang.srt.mem_cache.storage.supernode.linker._create_fallback_linkers",
+                return_value=((fallback,), fallback),
+            ),
+        ):
+            linker = SupernodeLinker(
+                server_args=None,
+                params=SimpleNamespace(page_size=page_size),
+                components=set(),
+                extra_config={"max_prefetch_tokens": 32},
+            )
+        self.addCleanup(linker.close)
+        return linker
+
+    def test_wrapper_offload_nodes_touches_through_supernode(self):
+        from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+            UnifiedCacheLinkerWrapper,
+        )
+
+        class _TouchingFallback(_FakeFallbackLinker):
+            wants_prefix_touch = True
+
+            def __init__(self):
+                super().__init__()
+                self.touched: list[list[str]] = []
+
+            def touch_prefix(self, keys: list[str]) -> None:
+                self.touched.append(list(keys))
+
+        fallback = _TouchingFallback()
+        linker = self._make_linker(None, fallback)
+        cache = SimpleNamespace(
+            components={},
+            _components_tuple=(),
+            tree_components=(),
+            window_slots=lambda: (),
+            token_to_kv_pool_allocator=None,
+            pp_size=1,
+            write_through_threshold=1,
+            page_size=1,
+            metrics_collector=None,
+            tree_core=SimpleNamespace(
+                build_external_linker_offload_transfers=lambda node_id: ["t"],
+                get_prefix_hash_values=lambda node_id: ["h0"],
+                get_hash_values=lambda node_id: ["h1"],
+            ),
+        )
+        wrapper = UnifiedCacheLinkerWrapper(cache, linker)
+        offloaded = []
+        wrapper._offload_node = lambda node_id, transfers: offloaded.append(node_id)
+        wrapper.offload_nodes([11])
+        self.assertEqual(offloaded, [11])
+        self.assertEqual(fallback.touched, [["h0", "h1"]])
+
+    def test_no_touch_when_fallback_does_not_want_it(self):
+        class _TouchingFallback(_FakeFallbackLinker):
+            wants_prefix_touch = False
+
+            def __init__(self):
+                super().__init__()
+                self.touched: list[list[str]] = []
+
+            def touch_prefix(self, keys: list[str]) -> None:
+                self.touched.append(list(keys))
+
+        fallback = _TouchingFallback()
+        linker = self._make_linker(None, fallback)
+        self.assertFalse(linker.wants_prefix_touch)
+        linker.touch_prefix(["h0"])
+        self.assertEqual(fallback.touched, [])
+
+    def test_supernode_delegates_sync_and_async_evict_offload(self):
+        class _WriteBackFallback(_FakeFallbackLinker):
+            supports_async_evict_offload = True
+
+            def __init__(self):
+                super().__init__()
+                self.sync_calls = []
+                self.async_calls = []
+
+            def offload_sync(self, transfers, wait_ready: bool = True) -> bool:
+                self.sync_calls.append((list(transfers), wait_ready))
+                return True
+
+            def offload_async_evict(self, transfers, wait_ready: bool = True):
+                fut: Future[bool] = Future()
+                fut.set_result(True)
+                self.async_calls.append((list(transfers), wait_ready))
+                return fut
+
+        fallback = _WriteBackFallback()
+        linker = self._make_linker(None, fallback)
+        transfer = PoolTransfer(
+            name=PoolName.KV,
+            keys=["p0"],
+            device_indices=torch.tensor([0, 1], dtype=torch.int64),
+        )
+        self.assertTrue(linker.offload_sync([transfer], wait_ready=False))
+        self.assertEqual(len(fallback.sync_calls), 1)
+        self.assertFalse(fallback.sync_calls[0][1])
+        self.assertTrue(linker.supports_async_evict_offload)
+        fut = linker.offload_async_evict([transfer], wait_ready=False)
+        self.assertIsNotNone(fut)
+        self.assertTrue(fut.result())
+        self.assertEqual(len(fallback.async_calls), 1)
+        self.assertFalse(fallback.async_calls[0][1])
+
+    def test_async_eviction_write_back_deferred_free_unpublishes_and_touches(self):
+        from array import array
+        from contextlib import contextmanager
+
+        from sglang.srt.mem_cache.base_prefix_cache import (
+            EvictParams,
+            InsertParams,
+            MatchPrefixParams,
+        )
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang.srt.runtime_context import get_context
+        from sglang.test.kits.unified_radix_cache import fixtures as shared_cache_suite
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+        from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
+
+        class _FakeGuard:
+            def __init__(self):
+                self.catalog: set[str] = set()
+                self.unpublished: list[str] = []
+
+            def current_gen(self):
+                return 0
+
+            @contextmanager
+            def unpublishing_keys(self, keys, max_gen=None):
+                for key in keys:
+                    self.catalog.discard(key)
+                    self.unpublished.append(key)
+                yield
+
+        class _PeerTier:
+            def __init__(self):
+                self.domain = "dom0"
+                self.sources = ("peer0",)
+                self.pools = {PoolName.KV: SimpleNamespace(page_size=2)}
+                self.layer_done_counter = object()
+                self.guard = _FakeGuard()
+
+            def pinned_slots(self, pool):
+                return 0
+
+            def publish_inserted_kv(self, transfers):
+                for transfer in transfers:
+                    if transfer.name == PoolName.KV:
+                        self.guard.catalog.update(transfer.keys)
+                return None
+
+            def reset(self):
+                pass
+
+            def close(self):
+                pass
+
+        class _AsyncFallback(_FakeFallbackLinker):
+            wants_prefix_touch = True
+            supports_async_evict_offload = True
+
+            def __init__(self):
+                super().__init__()
+                self.touched: list[list[str]] = []
+                self.sync_calls = []
+                self.evict_futures = []
+
+            def touch_prefix(self, keys: list[str]) -> None:
+                self.touched.append(list(keys))
+
+            def offload_sync(self, transfers, wait_ready: bool = True) -> bool:
+                self.sync_calls.append((list(transfers), wait_ready))
+                return True
+
+            def offload_async_evict(self, transfers, wait_ready: bool = True):
+                fut: Future[bool] = Future()
+                fut.set_running_or_notify_cancel()
+                keys = list(next(t.keys for t in transfers if t.name == PoolName.KV))
+                self.evict_futures.append((keys, wait_ready, fut))
+                return fut
+
+        def _build(ratio: float):
+            cfg = CacheConfig(
+                page_size=2,
+                components=(ComponentType.FULL,),
+                kv_size=32,
+                num_layers=2,
+                full_attention_layer_ids=(0,),
+            )
+            with patch.object(shared_cache_suite, "get_device", return_value="cpu"):
+                cache, allocator, _ = build_fixture(cfg, tree_core_backend="python")
+            peer = _PeerTier()
+            fallback = _AsyncFallback()
+            linker = self._make_linker(peer, fallback, page_size=cfg.page_size)
+            linker.prefetch_async_lookup = True
+            linker.write_policy = "write_back"
+            linker.write_back_headroom_ratio = ratio
+            with get_context().override_server_args(
+                hicache_storage_prefetch_policy="best_effort",
+                unified_cache_external_linker_config={
+                    "load_mode": "prefetch",
+                    "prefetch_policy": "wait_complete",
+                    "prefetch_timeout_base": 1,
+                    "prefetch_timeout_per_ki_token": 512,
+                    "write_policy": "write_back",
+                    "write_back_headroom_ratio": ratio,
+                },
+            ):
+                cache.init_cache_linker(linker)
+            self.addCleanup(cache.linker.close)
+            return cache, allocator, peer, fallback
+
+        # 1) Async deferred free holds HBM slots and catalog entries until future completes.
+        cache, allocator, peer, fallback = _build(0.04)
+        tokens = [71, 72]
+        slots = allocator.alloc(len(tokens))
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", tokens)), value=slots, inserted_len=len(tokens)
+            )
+        )
+        cache.check_hicache_events()
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
+        keys = list(cache.tree_core.get_hash_values(match.last_device_node))
+        self.assertIn(keys[0], peer.guard.catalog)
+        avail_before = allocator.available_size()
+
+        self.assertEqual(cache._drain_for_linker_write_back(2), 2)
+        self.assertEqual(len(fallback.evict_futures), 1)
+        self.assertEqual(allocator.available_size(), avail_before)
+        self.assertIn(keys[0], peer.guard.catalog)
+
+        fallback.evict_futures[0][2].set_result(True)
+        cache.check_hicache_events()
+        self.assertEqual(allocator.available_size(), avail_before + 2)
+        self.assertNotIn(keys[0], peer.guard.catalog)
+        self.assertIn(keys[0], peer.guard.unpublished)
+        self.assertEqual(fallback.touched, [keys])
+        self.assertFalse(cache.linker.pending_eviction_offloads)
+        cache.sanity_check()
+
+        # 2) Zero headroom stays on the synchronous write-back path.
+        cache2, allocator2, _, fallback2 = _build(0.0)
+        self.assertFalse(cache2.linker.supports_async_evict_write_back())
+        slots2 = allocator2.alloc(2)
+        cache2.insert(
+            InsertParams(
+                key=RadixKey(array("q", [91, 92])), value=slots2, inserted_len=2
+            )
+        )
+        cache2.check_hicache_events()
+        cache2.evict(EvictParams(num_tokens=2))
+        self.assertEqual(len(fallback2.sync_calls), 1)
+        self.assertEqual(fallback2.evict_futures, [])
+        cache2.sanity_check()
 
 
 if __name__ == "__main__":

@@ -163,6 +163,9 @@ class SupernodeLinker(UnifiedCacheLinker):
         self.supernode_domain = (
             self.peer_tier.domain if self.peer_tier is not None else None
         )
+        self.wants_prefix_touch = bool(
+            self.offload_linker is not None and self.offload_linker.wants_prefix_touch
+        )
         primary = (
             self.peer_tier if self.peer_tier is not None else self.fallback_linkers[0]
         )
@@ -430,6 +433,30 @@ class SupernodeLinker(UnifiedCacheLinker):
             transfers, session_id=session_id
         )
 
+    def offload_sync(self, transfers, *, wait_ready: bool = True) -> bool:
+        return self.offload_linker is not None and self.offload_linker.offload_sync(
+            transfers, wait_ready=wait_ready
+        )
+
+    @property
+    def supports_sync_evict_offload(self) -> bool:
+        return (
+            self.offload_linker is not None
+            and self.offload_linker.supports_sync_evict_offload
+        )
+
+    @property
+    def supports_async_evict_offload(self) -> bool:
+        return (
+            self.offload_linker is not None
+            and self.offload_linker.supports_async_evict_offload
+        )
+
+    def offload_async_evict(self, transfers, *, wait_ready: bool = True):
+        if self.offload_linker is None:
+            return None
+        return self.offload_linker.offload_async_evict(transfers, wait_ready=wait_ready)
+
     def num_completed_offloads(self) -> int:
         return (
             self.offload_linker.num_completed_offloads()
@@ -439,6 +466,10 @@ class SupernodeLinker(UnifiedCacheLinker):
 
     def pop_completed_offload(self) -> bool:
         return self.offload_linker.pop_completed_offload()
+
+    def touch_prefix(self, keys: list[str]) -> None:
+        if self.offload_linker is not None and self.offload_linker.wants_prefix_touch:
+            self.offload_linker.touch_prefix(keys)
 
     def lookup(self, rid, transfers):
         return []

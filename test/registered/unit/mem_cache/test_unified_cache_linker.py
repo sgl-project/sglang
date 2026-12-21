@@ -298,10 +298,12 @@ class TestMooncakePrefetch(CustomTestCase):
         linker.storage.store = SimpleNamespace(batch_get_into_multi_buffers=read)
         linker.load_thread = threading.Thread(target=linker.load_thread_func)
         linker.load_thread.start()
+        linker._evict_offload_executor = ThreadPoolExecutor(max_workers=1)
 
         def stop():
             linker.load_queue.put(None)
             linker.load_thread.join(5)
+            linker._evict_offload_executor.shutdown(wait=True)
             assert not linker.load_thread.is_alive()
 
         self.addCleanup(stop)
@@ -1308,10 +1310,10 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         w0, c0, ev0 = make_rank(avail=4, evictable=4)
         w1, c1, ev1 = make_rank(avail=3, evictable=4)
         c0._all_reduce_attn_groups = lambda v, op: v.copy_(
-            torch.minimum(v, torch.tensor([1, 0, 0, 1, 3, 4, 0], dtype=torch.int64))
+            torch.minimum(v, torch.tensor([1, 0, 0, 1, 3, 4, 0, 0], dtype=torch.int64))
         )
         c1._all_reduce_attn_groups = lambda v, op: v.copy_(
-            torch.minimum(v, torch.tensor([1, 1, 0, 1, 4, 4, 0], dtype=torch.int64))
+            torch.minimum(v, torch.tensor([1, 1, 0, 1, 4, 4, 0, 0], dtype=torch.int64))
         )
         self.assertEqual(w0._prefetch_pre_evict_consensus(True, 8), (True, False))
         self.assertEqual(w1._prefetch_pre_evict_consensus(True, 8), (True, False))
@@ -1354,12 +1356,12 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         w0, c0 = make_evicting_rank(r0_state, ev_r0)
         w1, c1 = make_evicting_rank(r1_state, ev_r1)
         steps0 = [
-            torch.tensor([1, 1, 0, 1, 3, 6, 0], dtype=torch.int64),
-            torch.tensor([1, 1, 1, 1, 8, 1, 0], dtype=torch.int64),
+            torch.tensor([1, 1, 0, 1, 3, 6, 0, 0], dtype=torch.int64),
+            torch.tensor([1, 1, 1, 1, 8, 1, 0, 0], dtype=torch.int64),
         ]
         steps1 = [
-            torch.tensor([1, 1, 0, 1, 3, 6, 0], dtype=torch.int64),
-            torch.tensor([1, 1, 1, 1, 8, 1, 0], dtype=torch.int64),
+            torch.tensor([1, 1, 0, 1, 3, 6, 0, 0], dtype=torch.int64),
+            torch.tensor([1, 1, 1, 1, 8, 1, 0, 0], dtype=torch.int64),
         ]
         c0._all_reduce_attn_groups = lambda v, op: v.copy_(steps0.pop(0))
         c1._all_reduce_attn_groups = lambda v, op: v.copy_(steps1.pop(0))
@@ -2137,6 +2139,7 @@ def test_async_offload_pins_node_until_completion():
         id=node_id,
         external_cache_stored=False,
         write_through_pending_id=None,
+        last_access_time=123.0,
     )
     cache = _cache_for_wrapper(
         tree_core=_FakeExternalTreeCore({node_id: node}),
@@ -2158,7 +2161,292 @@ def test_async_offload_pins_node_until_completion():
 
     assert not node.external_cache_stored
     assert node.write_through_pending_id is None
+    assert node.last_access_time == 123.0
     assert unlocks == [(node_id, lock_params)]
+
+
+def test_write_back_insert_threshold_and_sync_offload_node():
+    class _SyncLinker(_FakeLinker):
+        def __init__(self):
+            super().__init__()
+            self.sync_calls = []
+
+        def offload_sync(self, transfers, wait_ready=True):
+            self.sync_calls.append((list(transfers), wait_ready))
+            return True
+
+    node = SimpleNamespace(
+        id=7, external_cache_stored=False, write_through_pending_id=None
+    )
+    cache = _cache_for_wrapper(
+        tree_core=_FakeExternalTreeCore({node.id: node}), write_through_threshold=5
+    )
+    linker = _SyncLinker()
+    linker.write_policy = "write_back"
+    wrapper = UnifiedCacheLinkerWrapper(cache, linker)
+
+    assert wrapper.is_write_back
+    assert wrapper.write_back_headroom_ratio == pytest.approx(0.08)
+    assert cache.write_through_threshold == 1 << 30
+    assert wrapper.offload_sync_node(node.id)
+    assert linker.sync_calls == [
+        (
+            [PoolTransfer(name=PoolName.KV, keys=["page"])],
+            not wrapper._tracks_write_back_ready(),
+        )
+    ]
+    assert linker.queued_offloads == []  # no insert/write-through style async queue
+
+
+class _InsertReadyEvent:
+    def __init__(self, done):
+        self.done = done
+        self.sync_count = 0
+
+    def query(self):
+        return self.done
+
+    def synchronize(self):
+        self.sync_count += 1
+        self.done = True
+
+
+class _InsertReadyLinker(_FakeLinker):
+    def __init__(self):
+        super().__init__()
+        self.next_insert_done = True
+        self.insert_events = []
+        self.sync_calls = []
+
+    def record_transfer_ready(self):
+        event = _InsertReadyEvent(self.next_insert_done)
+        self.insert_events.append(event)
+        return TransferReady(event)
+
+    def offload_sync(self, transfers, wait_ready=True):
+        self.sync_calls.append((list(transfers), wait_ready))
+        return True
+
+
+def _write_back_ready_wrapper(paths, hashes):
+    nodes = {
+        node_id: SimpleNamespace(
+            id=node_id, external_cache_stored=False, write_through_pending_id=None
+        )
+        for path in paths.values()
+        for node_id, _ in path
+    }
+    tree = _FakeExternalTreeCore(nodes)
+    tree.collect_path_info = lambda node_ids: (
+        tuple(
+            SimpleNamespace(node_id=node_id, path_end=path_end)
+            for node_id, path_end in paths[node_ids[0]]
+        ),
+    )
+    tree.get_hash_values = lambda node_id: list(hashes[node_id])
+    cache = _cache_for_wrapper(tree_core=tree, page_size=1)
+    linker = _InsertReadyLinker()
+    linker.write_policy = "write_back"
+    wrapper = UnifiedCacheLinkerWrapper(cache, linker)
+    return wrapper, linker
+
+
+def _prepared_write_back(keys):
+    return [
+        (
+            [PoolTransfer(name=PoolName.KV, keys=list(keys), device_indices=None)],
+            [],
+        )
+    ]
+
+
+def test_write_back_insert_ready_done_evicts_without_insert_sync():
+    wrapper, linker = _write_back_ready_wrapper({7: ((7, 4),)}, {7: ["k3", "k4"]})
+    linker.next_insert_done = True
+    wrapper.note_write_back_insert(7, prev_prefix_len=2)
+
+    assert not wrapper._write_back_inflight_ready
+    assert wrapper.offload_sync_batch(_prepared_write_back(["k3", "k4"]))
+    assert linker.insert_events[0].sync_count == 0
+    assert linker.sync_calls[0][1] is False
+
+
+def test_write_back_hot_insert_after_split_syncs_exact_event_once():
+    paths = {7: ((5, 2), (7, 4))}
+    hashes = {5: ["k1"], 7: ["k3", "k4"]}
+    wrapper, linker = _write_back_ready_wrapper(paths, hashes)
+    linker.next_insert_done = False
+    wrapper.note_write_back_insert(7, prev_prefix_len=2)
+
+    assert len(wrapper._write_back_inflight_ready) == 1
+    assert wrapper._write_back_inflight_ready[0][0] == frozenset({"k3", "k4"})
+    assert wrapper.offload_sync_batch(_prepared_write_back(["k3", "k4"]))
+    assert linker.insert_events[0].sync_count == 1
+    assert linker.sync_calls[0][1] is False
+    assert not wrapper._write_back_inflight_ready
+
+
+def test_write_back_disjoint_inflight_insert_is_not_synchronized():
+    paths = {7: ((7, 2),), 8: ((8, 2),)}
+    hashes = {7: ["victim"], 8: ["unrelated"]}
+    wrapper, linker = _write_back_ready_wrapper(paths, hashes)
+    linker.next_insert_done = True
+    wrapper.note_write_back_insert(7, prev_prefix_len=0)
+    linker.next_insert_done = False
+    wrapper.note_write_back_insert(8, prev_prefix_len=0)
+
+    assert len(wrapper._write_back_inflight_ready) == 1
+    assert wrapper.offload_sync_batch(_prepared_write_back(["victim"]))
+    assert linker.insert_events[1].sync_count == 0
+    assert len(wrapper._write_back_inflight_ready) == 1
+    assert linker.sync_calls[0][1] is False
+
+
+def test_evict_device_leaf_write_back_prepares_syncs_then_frees():
+    order = []
+    item = ([PoolTransfer(name=PoolName.KV, keys=["page"])], [])
+    result = SimpleNamespace(
+        unbacked_tokens=0,
+        tracker={},
+        backup_kv=None,
+    )
+
+    def evict_leaf(node_id, is_write_back):
+        order.append(("evict", node_id, is_write_back))
+        return result
+
+    cache = SimpleNamespace(
+        linker=SimpleNamespace(
+            is_write_back=True,
+            _write_back_skip_keys=set(),
+            prepare_write_back_eviction=lambda node_id: (
+                order.append(("prepare", node_id)) or item
+            ),
+            offload_sync_batch=lambda prepared: (
+                order.append(("sync", list(prepared))) or True
+            ),
+        ),
+        _linker_evicted_keys=lambda node_id: None,
+        tree_core=SimpleNamespace(evict_device_leaf=evict_leaf),
+        is_write_back=False,
+        _apply_eviction_result=lambda got: order.append(("apply", got)),
+        _tracks_write_through_unbacked_evictions=lambda: False,
+        _accumulate_tracker=lambda tracker, delta: tracker.update(delta),
+    )
+    cache._linker_is_write_back = lambda: UnifiedRadixCache._linker_is_write_back(cache)
+    cache._evict_device_leaf_for_linker_write_back = lambda *args, **kwargs: (
+        UnifiedRadixCache._evict_device_leaf_for_linker_write_back(
+            cache, *args, **kwargs
+        )
+    )
+    cache._flush_linker_write_back_evictions = lambda pending: (
+        UnifiedRadixCache._flush_linker_write_back_evictions(cache, pending)
+    )
+
+    tracker = {}
+    assert UnifiedRadixCache._evict_device_leaf(cache, 7, tracker) is None
+    assert order == [
+        ("prepare", 7),
+        ("evict", 7, False),
+        ("sync", [item]),
+        ("apply", result),
+    ]
+
+
+def test_alloc_consensus_prevents_asymmetric_prefetch_submit(full_linker_component):
+    backend = _FakeLinker()
+    submit = MagicMock(return_value=Future())
+    reduce_calls = []
+
+    def reduce_alloc(tensor, op):
+        reduce_calls.append(tensor.clone())
+        if len(reduce_calls) == 2:
+            tensor.fill_(0)  # a peer failed allocation: nobody may submit
+
+    cache = _cache_for_wrapper(
+        _components_tuple=(full_linker_component,),
+        components={ComponentType.FULL: full_linker_component},
+        page_size=2,
+        _all_reduce_attn_groups=reduce_alloc,
+        prefetch_rejected_tokens_by_reqid={},
+    )
+    wrapper = UnifiedCacheLinkerWrapper(cache, backend)
+    wrapper._cancel_prefetch = lambda request, reason="": None
+    finishes = []
+    wrapper._finish_prefetch = lambda request, publish: finishes.append(publish)
+    state = SimpleNamespace(
+        hashes=["h0", "h1"],
+        key=list(range(4)),
+        device_hit_len=0,
+        component_transfers=[],
+        load_future=None,
+        lookup_future=None,
+        stop_reason="",
+        hbm_alloc_rejected=False,
+        discard=False,
+        released=False,
+        rejection_published=False,
+    )
+    request = CacheRequestHandle("rid", 0)
+
+    wrapper._start_prefetch_load(request, state, 2, [1, 2], submit=submit)
+
+    submit.assert_not_called()
+    assert state.load_future is None
+    assert len(reduce_calls) == 3  # pre-evict gate, alloc consensus, submit consensus
+    assert finishes == [False]
+
+
+def test_alloc_consensus_runs_unconditionally_on_local_lease_or_build_failure(
+    full_linker_component,
+):
+    for mode in ("lease_false", "build_raises"):
+        backend = _FakeLinker()
+        submit = MagicMock(return_value=Future())
+        backend.prefetch = submit
+        shapes = []
+
+        def record_reduce(tensor, op):
+            shapes.append((tensor.numel(), tensor.dtype))
+
+        comp = SimpleNamespace(**vars(full_linker_component))
+        if mode == "build_raises":
+            comp.build_external_linker_transfer = MagicMock(
+                side_effect=AssertionError("mamba checkpoint missing")
+            )
+        cache = _cache_for_wrapper(
+            _components_tuple=(comp,),
+            components={ComponentType.FULL: comp},
+            page_size=2,
+            _all_reduce_attn_groups=record_reduce,
+            prefetch_rejected_tokens_by_reqid={},
+        )
+        wrapper = UnifiedCacheLinkerWrapper(cache, backend)
+        if mode == "lease_false":
+            wrapper._lease_agreed_prefix = lambda **kw: False
+        wrapper._cancel_prefetch = lambda request, reason="": None
+        wrapper._finish_prefetch = lambda request, publish: None
+        state = SimpleNamespace(
+            hashes=["h0", "h1"],
+            key=list(range(4)),
+            device_hit_len=0,
+            component_transfers=[],
+            load_future=None,
+            lookup_future=None,
+            stop_reason="",
+            hbm_alloc_rejected=False,
+            discard=False,
+            released=False,
+            rejection_published=False,
+        )
+        wrapper._start_prefetch_load(
+            CacheRequestHandle("rid", 0), state, 2, [1, 2], submit=None
+        )
+        submit.assert_not_called()
+        # Collective layout is identical across every failure mode (no rank skew).
+        assert shapes == [(1, torch.int), (2, torch.int), (3, torch.int)]
+        if mode == "build_raises":
+            assert state.hbm_alloc_rejected is True
 
 
 def test_offload_carries_the_inserting_session():
@@ -2454,6 +2742,7 @@ def test_check_hicache_events_commits_common_rank_results():
     cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
     cache.pp_size = 1
     cache.linker = SimpleNamespace(
+        is_write_back=False,
         pending_offloads=[object()] * 3,
         num_completed_offloads=lambda: 3,
         take_completed_offloads=lambda count: [True] * count,
@@ -2485,6 +2774,7 @@ def test_check_hicache_events_skips_the_reduction_without_pending_offloads():
     cache.pp_size = 1
     prefetch_checks = []
     cache.linker = SimpleNamespace(
+        is_write_back=False,
         pending_offloads=[],
         check_prefetch_events=lambda: prefetch_checks.append(True),
     )
@@ -2880,6 +3170,915 @@ def test_prefetch_pre_evict_consensus_covers_mamba_state_slots():
     assert (all_can_load, all_can_fit) == (True, True)
     assert len(evict_calls) == 1
     assert evict_calls[0].mamba_num == 1
+
+
+class _AsyncEvictLinker(_InsertReadyLinker):
+    def __init__(self, async_supported=True):
+        super().__init__()
+        self.async_supported = async_supported
+        self.async_calls = []
+        self.touch_calls = []
+        self.unpublish_events = []
+        self.wants_prefix_touch = True
+
+    def offload_async_evict(self, transfers, wait_ready=True):
+        if not self.async_supported:
+            return None
+        future = Future()
+        future.set_running_or_notify_cancel()
+        keys = list(next(t.keys for t in transfers if t.name == PoolName.KV) or [])
+        self.async_calls.append((keys, wait_ready, future))
+        return future
+
+    def touch_prefix(self, keys):
+        self.touch_calls.append(list(keys))
+
+    def unpublishing_evicted_keys(self, keys):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def manager():
+            self.unpublish_events.append(("enter", list(keys)))
+            try:
+                yield
+            finally:
+                self.unpublish_events.append(("exit", list(keys)))
+
+        return manager()
+
+
+def _async_write_back_wrapper(linker=None, ratio=0.08):
+    cache = _cache_for_wrapper(tree_core=_FakeExternalTreeCore({}))
+    cache.applied = []
+    cache._apply_eviction_result = lambda result: cache.applied.append(result)
+    linker = linker or _AsyncEvictLinker()
+    linker.write_policy = "write_back"
+    linker.write_back_headroom_ratio = ratio
+    wrapper = UnifiedCacheLinkerWrapper(cache, linker)
+    return wrapper, linker, cache
+
+
+def _async_evict_batch(key="victim", touch_key="victim", result=None):
+    item = (
+        [PoolTransfer(name=PoolName.KV, keys=[key], device_indices=None)],
+        [touch_key],
+    )
+    return [(item, [key], result if result is not None else object())]
+
+
+def test_async_eviction_submit_defers_free_until_consensus_and_touches_prefix():
+    wrapper, linker, cache = _async_write_back_wrapper()
+    result = object()
+
+    assert wrapper.supports_async_evict_write_back()
+    assert wrapper.submit_async_write_back_evictions(
+        _async_evict_batch(result=result), 2
+    )
+
+    assert len(linker.async_calls) == 1
+    assert wrapper.pending_eviction_tokens() == 2
+    assert cache.applied == []
+    assert wrapper.ready_eviction_offload_seq() == 0
+
+    linker.async_calls[0][2].set_result(True)
+    assert wrapper.ready_eviction_offload_seq() == 1
+    freed = wrapper.commit_eviction_offloads_through(1)
+
+    assert freed == 2
+    assert cache.applied == [result]
+    assert linker.touch_calls == [["victim"]]
+    assert linker.unpublish_events == [
+        ("enter", ["victim"]),
+        ("exit", ["victim"]),
+    ]
+    assert not wrapper.pending_eviction_offloads
+    assert wrapper.pending_eviction_tokens() == 0
+
+
+def test_async_eviction_seq_consensus_tolerates_one_rank_draining_early():
+    wrapper, linker, cache = _async_write_back_wrapper()
+    first = object()
+    second = object()
+    assert wrapper.submit_async_write_back_evictions(
+        _async_evict_batch("k1", result=first), 2
+    )
+    assert wrapper.submit_async_write_back_evictions(
+        _async_evict_batch("k2", result=second), 2
+    )
+
+    # Out-of-order completion alone cannot skip the earlier sequence.
+    linker.async_calls[1][2].set_result(True)
+    assert wrapper.ready_eviction_offload_seq() == 0
+    linker.async_calls[0][2].set_result(True)
+    assert wrapper.ready_eviction_offload_seq() == 2
+
+    # An allocation emergency on this rank finalizes the first entry early.
+    assert wrapper.drain_eviction_offloads_for_tokens(1) == 2
+    assert cache.applied == [first]
+    assert wrapper._local_finalized_evict_seq == 1
+
+    # The group consensus later finalizes exactly the remaining prefix.
+    assert wrapper.commit_eviction_offloads_through(2) == 2
+    assert cache.applied == [first, second]
+    assert not wrapper.pending_eviction_offloads
+
+
+def test_async_eviction_fallback_syncs_and_commits_on_consensus():
+    linker = _AsyncEvictLinker(async_supported=False)
+    wrapper, linker, cache = _async_write_back_wrapper(linker)
+    result = object()
+
+    assert wrapper.supports_async_evict_write_back()
+    assert not wrapper.submit_async_write_back_evictions(
+        _async_evict_batch(result=result), 2
+    )
+    assert len(linker.sync_calls) == 1
+    # Sequence stays aligned and immediately ready for rank consensus commit.
+    assert wrapper.ready_eviction_offload_seq() == 1
+    assert wrapper.has_uncommitted_eviction_offloads()
+    assert cache.applied == []
+    assert wrapper.commit_eviction_offloads_through(1) == 2
+    assert cache.applied == [result]
+    assert linker.touch_calls == [["victim"]]
+    assert not wrapper.pending_eviction_offloads
+    assert not wrapper.has_uncommitted_eviction_offloads()
+
+
+def test_two_rank_async_eviction_fallback_early_drain_and_pause_stay_locked():
+    w0, l0, c0 = _async_write_back_wrapper(_AsyncEvictLinker(async_supported=False))
+    w1, l1, c1 = _async_write_back_wrapper(_AsyncEvictLinker(async_supported=True))
+    r0_a, r1_a = object(), object()
+
+    # Batch 1: rank 0 falls back synchronously while rank 1 submits async.
+    assert not w0.submit_async_write_back_evictions(
+        _async_evict_batch("k1", result=r0_a), 2
+    )
+    assert w1.submit_async_write_back_evictions(
+        _async_evict_batch("k1", result=r1_a), 2
+    )
+    assert w0.ready_eviction_offload_seq() == 1
+    assert w1.ready_eviction_offload_seq() == 0
+    assert min(w0.ready_eviction_offload_seq(), w1.ready_eviction_offload_seq()) == 0
+    l1.async_calls[0][2].set_result(True)
+    min_seq = min(w0.ready_eviction_offload_seq(), w1.ready_eviction_offload_seq())
+    assert min_seq == 1
+    assert w0.commit_eviction_offloads_through(min_seq) == 2
+    assert w1.commit_eviction_offloads_through(min_seq) == 2
+    assert c0.applied == [r0_a] and c1.applied == [r1_a]
+
+    # Batch 2: rank 0 emergency-drains early before pause, rank 1 stays pending.
+    w0_async, l0_b, c0_b = _async_write_back_wrapper(
+        _AsyncEvictLinker(async_supported=True)
+    )
+    w1_async, l1_b, c1_b = _async_write_back_wrapper(
+        _AsyncEvictLinker(async_supported=True)
+    )
+    assert w0_async.submit_async_write_back_evictions(_async_evict_batch("k2"), 10)
+    assert w1_async.submit_async_write_back_evictions(_async_evict_batch("k2"), 10)
+    l0_b.async_calls[0][2].set_result(True)
+    assert w0_async.drain_eviction_offloads_for_tokens(1) == 10
+    # Both ranks agree uncommitted evictions exist during pause so neither skips collectives.
+    assert w0_async.has_uncommitted_eviction_offloads()
+    assert w1_async.has_uncommitted_eviction_offloads()
+
+    # Post-commit alignment: both ranks compute the identical deficit even though
+    # rank 0 drained early (freed=0 on commit) and rank 1 freed 10 on commit.
+    l1_b.async_calls[0][2].set_result(True)
+    drains0, drains1 = [], []
+    avail = [30, 20]
+
+    def make_step_cache(idx, wrapper, drain_log):
+        c = SimpleNamespace(
+            linker=wrapper,
+            page_size=1,
+            token_to_kv_pool_allocator=SimpleNamespace(size=1000),
+            _pool_available=lambda ct: avail[idx],
+            full_evictable_size=lambda: 500,
+            _drain_for_linker_write_back=lambda n: drain_log.append(n) or n,
+        )
+        orig_apply = wrapper.cache._apply_eviction_result
+
+        def on_apply(res):
+            orig_apply(res)
+            avail[idx] += 10
+
+        wrapper.cache._apply_eviction_result = on_apply
+        return c
+
+    sc0 = make_step_cache(0, w0_async, drains0)
+    sc1 = make_step_cache(1, w1_async, drains1)
+    # Run the two collectives in lockstep between rank 0 and rank 1.
+    step_t0 = torch.tensor(
+        [w0_async.ready_eviction_offload_seq(), 1 << 62, avail[0], 500, 0, 0],
+        dtype=torch.int64,
+    )
+    step_t1 = torch.tensor(
+        [
+            w1_async.ready_eviction_offload_seq(),
+            w1_async.pending_eviction_offloads[0].seq,
+            avail[1],
+            500,
+            -w1_async.pending_eviction_tokens(),
+            -len(w1_async.pending_eviction_offloads),
+        ],
+        dtype=torch.int64,
+    )
+    merged1 = torch.minimum(step_t0, step_t1)
+    merged2 = torch.tensor([30, 500, 0, 0], dtype=torch.int64)
+    q0 = [merged1.clone(), merged2.clone()]
+    q1 = [merged1.clone(), merged2.clone()]
+    sc0._all_reduce_attn_groups = lambda t, op: t.copy_(q0.pop(0))
+    sc1._all_reduce_attn_groups = lambda t, op: t.copy_(q1.pop(0))
+    UnifiedRadixCache._step_linker_write_back_evictions(sc0)
+    UnifiedRadixCache._step_linker_write_back_evictions(sc1)
+    assert drains0 == drains1 == [40]
+    assert not w0_async.has_uncommitted_eviction_offloads()
+    assert not w1_async.has_uncommitted_eviction_offloads()
+
+
+def test_write_back_rejects_backend_without_sync_evict_offload():
+    cache = _cache_for_wrapper(tree_core=_FakeExternalTreeCore({}))
+    linker = _FakeLinker()
+    linker.write_policy = "write_back"
+    with pytest.raises(ValueError, match="write_policy='write_back'"):
+        UnifiedCacheLinkerWrapper(cache, linker)
+
+
+def test_write_back_preserves_skip_offload_prefix_for_full_and_partial_nodes():
+    n1 = SimpleNamespace(
+        id=1, external_cache_stored=False, write_through_pending_id=None
+    )
+    n2 = SimpleNamespace(
+        id=2, external_cache_stored=False, write_through_pending_id=None
+    )
+    tree = _FakeExternalTreeCore({1: n1, 2: n2})
+    marked = []
+    tree.collect_path_info = lambda ids: (
+        (
+            SimpleNamespace(node_id=1, parent_id=0, path_end=4),
+            SimpleNamespace(node_id=2, parent_id=1, path_end=8),
+        ),
+    )
+    tree.get_hash_values = lambda nid: ["h0", "h1"] if nid == 1 else ["h2", "h3"]
+    tree.mark_external_cache_stored_path = lambda nid, pid: (
+        marked.append((nid, pid))
+        or setattr(tree.nodes[nid], "external_cache_stored", True)
+    )
+    tree.build_external_linker_offload_transfers = lambda nid: (
+        None
+        if tree.nodes[nid].external_cache_stored
+        else [
+            PoolTransfer(
+                name=PoolName.KV,
+                keys=tree.get_hash_values(nid),
+                device_indices=torch.tensor([10, 11, 12, 13], dtype=torch.int64),
+                start_owner=1,
+            )
+        ]
+    )
+    cache = _cache_for_wrapper(tree_core=tree, page_size=2)
+    linker = _InsertReadyLinker()
+    linker.write_policy = "write_back"
+    wrapper = UnifiedCacheLinkerWrapper(cache, linker)
+
+    # First 6 tokens (pages h0, h1, h2) delegated to prefill; h3 stays local.
+    with wrapper.skip_offload_prefix(6):
+        wrapper.note_write_back_insert(2, prev_prefix_len=0)
+
+    assert marked == [(1, 0)]
+    assert wrapper.prepare_write_back_eviction(1) is None
+    prepared = wrapper.prepare_write_back_eviction(2)
+    assert prepared is not None
+    (kv_transfer,) = prepared[0]
+    assert kv_transfer.keys == ["h3"]
+    assert kv_transfer.device_indices.tolist() == [12, 13]
+    assert kv_transfer.start_owner == 2
+
+
+def test_emergency_drain_rechecks_target_component_availability():
+    avail = {ComponentType.MAMBA: 0}
+    drained = []
+
+    def drain_one(_tokens):
+        step = len(drained)
+        drained.append(step)
+        if step == 1:
+            avail[ComponentType.MAMBA] = 2
+        return 128
+
+    pending = [object(), object()]
+
+    def drain_pop(tokens):
+        pending.pop(0)
+        return drain_one(tokens)
+
+    cache = SimpleNamespace(
+        is_write_back=False,
+        _linker_is_write_back=lambda: True,
+        linker=SimpleNamespace(
+            pending_eviction_offloads=pending,
+            drain_eviction_offloads_for_tokens=drain_pop,
+        ),
+        _pool_available=lambda ct: avail[ct],
+        tree_core=SimpleNamespace(
+            evict_device_start=lambda *a: None,
+            evict_device_end=lambda *a: None,
+        ),
+    )
+    UnifiedRadixCache._evict_device_walk(
+        cache,
+        ComponentType.MAMBA,
+        walk_quota=2,
+        request_cnt=2,
+        tracker={ComponentType.MAMBA: 0},
+        target_reached=lambda ct: avail[ct] >= 2,
+        demand={ComponentType.MAMBA: 2},
+        satisfied=None,
+    )
+    # Must drain past the first batch (0 Mamba slots freed, 128 FULL tokens) to the second.
+    assert drained == [0, 1]
+
+
+def test_pd_decode_polls_external_linker_events_without_pending_offloads():
+    from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
+
+    polled = []
+    fake = SimpleNamespace(
+        enable_decode_hicache=False,
+        tree_cache=SimpleNamespace(
+            linker=SimpleNamespace(pending_offloads=[]),
+            check_hicache_events=lambda: polled.append(True),
+        ),
+        disagg_decode_transfer_queue=SimpleNamespace(
+            resolve_deferred_releases=lambda: None,
+            publish_pending_metadata=lambda: None,
+            pop_transferred=lambda: [],
+            queue=[],
+        ),
+        disagg_decode_prealloc_queue=SimpleNamespace(
+            publish_pending_destinations=lambda: None,
+            move_resumed=lambda q: None,
+            retracted_queue=[],
+            pop_preallocated=lambda: [],
+            queue=[],
+        ),
+        waiting_queue=[],
+        polling_count=0,
+        polling_interval=999,
+        scheduler_stage_metrics=None,
+    )
+    with patch(
+        "sglang.srt.disaggregation.decode.get_disagg",
+        return_value=SimpleNamespace(
+            disaggregation_decode_enable_offload_kvcache=False,
+            disaggregation_decode_polling_interval=999,
+        ),
+    ):
+        SchedulerDisaggregationDecodeMixin.process_decode_queue(fake)
+    assert polled == [True]
+
+
+def test_zero_write_back_headroom_disables_async_eviction_path():
+    wrapper, linker, cache = _async_write_back_wrapper(ratio=0.0)
+    assert wrapper.is_write_back
+    assert not wrapper.supports_async_evict_write_back()
+
+
+def test_invalid_write_back_headroom_ratio_is_rejected():
+    cache = _cache_for_wrapper(tree_core=_FakeExternalTreeCore({}))
+    linker = _AsyncEvictLinker()
+    linker.write_policy = "write_back"
+    linker.write_back_headroom_ratio = 0.26
+    with pytest.raises(ValueError, match="write_back_headroom_ratio"):
+        UnifiedCacheLinkerWrapper(cache, linker)
+
+
+def test_clear_state_drains_pending_eviction_offloads_and_resets_sequence():
+    wrapper, linker, cache = _async_write_back_wrapper()
+    result = object()
+    assert wrapper.submit_async_write_back_evictions(
+        _async_evict_batch(result=result), 2
+    )
+    linker.async_calls[0][2].set_result(True)
+
+    wrapper._clear_state()
+
+    assert cache.applied == [result]
+    assert not wrapper.pending_eviction_offloads
+    assert wrapper._next_evict_offload_seq == 0
+    assert wrapper._local_finalized_evict_seq == 0
+
+
+def test_write_back_headroom_step_commits_consensus_and_drains_deficit():
+    cache = SimpleNamespace()
+    calls = []
+    avail = {"value": 20}
+    pending = [SimpleNamespace(seq=7)]
+
+    def commit(seq):
+        calls.append(("commit", seq))
+        pending.clear()
+        avail["value"] += 10
+        return 10
+
+    linker = SimpleNamespace(
+        ready_eviction_offload_seq=lambda: 7,
+        commit_eviction_offloads_through=commit,
+        write_back_headroom_ratio=0.04,
+        pending_eviction_tokens=lambda: 10 if pending else 0,
+        pending_eviction_offloads=pending,
+    )
+    cache.linker = linker
+    cache._pool_available = lambda ct: avail["value"]
+    cache.token_to_kv_pool_allocator = SimpleNamespace(size=1000)
+    cache.tree_core = SimpleNamespace(page_size=1, full_evictable_size=lambda: 500)
+    cache.page_size = 1
+    cache.full_evictable_size = lambda: cache.tree_core.full_evictable_size()
+    cache._all_reduce_attn_groups = lambda tensor, op: None
+    cache._drain_for_linker_write_back = lambda tokens: (
+        calls.append(("drain", tokens)) or tokens
+    )
+
+    UnifiedRadixCache._step_linker_write_back_evictions(cache)
+
+    # headroom is 40; commit frees 10 of the 20 initially free tokens, leaving a deficit of 10.
+    assert calls == [("commit", 7), ("drain", 10)]
+
+
+def test_write_back_headroom_step_preserves_evictable_floor_under_high_utilization():
+    cache = SimpleNamespace()
+    calls = []
+    evictable = {"value": 40}
+    linker = SimpleNamespace(
+        ready_eviction_offload_seq=lambda: 3,
+        commit_eviction_offloads_through=lambda seq: calls.append(("commit", seq)) or 0,
+        write_back_headroom_ratio=0.04,
+        pending_eviction_tokens=lambda: 0,
+        pending_eviction_offloads=[],
+    )
+    cache.linker = linker
+    cache._pool_available = lambda ct: 0
+    cache.token_to_kv_pool_allocator = SimpleNamespace(size=1000)
+    cache.tree_core = SimpleNamespace(
+        page_size=1,
+        full_evictable_size=lambda: evictable["value"],
+    )
+    cache.page_size = 1
+    cache.full_evictable_size = lambda: cache.tree_core.full_evictable_size()
+    cache._all_reduce_attn_groups = lambda tensor, op: None
+    cache._drain_for_linker_write_back = lambda tokens: (
+        calls.append(("drain", tokens)) or tokens
+    )
+
+    for value in (30, 40):
+        calls.clear()
+        evictable["value"] = value
+        UnifiedRadixCache._step_linker_write_back_evictions(cache)
+
+        # headroom is 40; evictable tokens at or below it are not drainable.
+        assert calls == [("commit", 3)]
+
+    calls.clear()
+    evictable["value"] = 55
+    UnifiedRadixCache._step_linker_write_back_evictions(cache)
+
+    # The high-utilization deficit is 40, but only 15 tokens are above the evictable floor.
+    assert calls == [("commit", 3), ("drain", 15)]
+
+
+def test_flush_write_back_empty_evicted_keys_still_unpublishes():
+    from contextlib import contextmanager
+
+    events = []
+
+    class Linker:
+        def offload_sync_batch(self, prepared):
+            raise AssertionError(f"unexpected prepared offload: {prepared}")
+
+        def unpublishing_evicted_keys(self, keys):
+            @contextmanager
+            def manager():
+                events.append(("enter", list(keys)))
+                try:
+                    yield
+                finally:
+                    events.append(("exit", list(keys)))
+
+            return manager()
+
+    cache = SimpleNamespace()
+    cache.linker = Linker()
+    applied = []
+    cache._apply_eviction_result = lambda result: applied.append(result)
+    result = object()
+    pending = [(None, [], result)]
+
+    UnifiedRadixCache._flush_linker_write_back_evictions(cache, pending)
+
+    assert events == [("enter", []), ("exit", [])]
+    assert applied == [result]
+    assert pending == []
+
+
+def test_submit_async_write_back_empty_evicted_keys_still_unpublishes_without_prepared():
+    wrapper, linker, cache = _async_write_back_wrapper()
+    result = object()
+
+    assert wrapper.submit_async_write_back_evictions([(None, [], result)], 1)
+
+    assert cache.applied == [result]
+    assert linker.unpublish_events == [("enter", []), ("exit", [])]
+
+
+def test_submit_async_write_back_fallback_empty_evicted_keys_still_unpublishes():
+    linker = _AsyncEvictLinker(async_supported=False)
+    wrapper, linker, cache = _async_write_back_wrapper(linker)
+    result = object()
+    batch = _async_evict_batch(result=result)
+    batch[0] = (batch[0][0], [], result)
+
+    assert not wrapper.submit_async_write_back_evictions(batch, 1)
+    assert wrapper.commit_eviction_offloads_through(1) == 1
+
+    assert cache.applied == [result]
+    assert linker.unpublish_events == [("enter", []), ("exit", [])]
+
+
+def test_finalize_async_write_back_empty_evicted_keys_still_unpublishes():
+    wrapper, linker, cache = _async_write_back_wrapper()
+    result = object()
+    batch = _async_evict_batch(result=result)
+    batch[0] = (batch[0][0], [], result)
+
+    assert wrapper.submit_async_write_back_evictions(batch, 1)
+    linker.async_calls[0][2].set_result(True)
+    assert wrapper.commit_eviction_offloads_through(1) == 1
+
+    assert cache.applied == [result]
+    assert linker.unpublish_events == [("enter", []), ("exit", [])]
+
+
+def test_write_back_headroom_high_ratio_drains_above_capped_evictable_floor():
+    cache = SimpleNamespace()
+    calls = []
+    linker = SimpleNamespace(
+        ready_eviction_offload_seq=lambda: 3,
+        commit_eviction_offloads_through=lambda seq: calls.append(("commit", seq)) or 0,
+        write_back_headroom_ratio=0.12,
+        pending_eviction_tokens=lambda: 0,
+        pending_eviction_offloads=[],
+    )
+    cache.linker = linker
+    cache._pool_available = lambda ct: 0
+    cache.token_to_kv_pool_allocator = SimpleNamespace(size=1000)
+    cache.tree_core = SimpleNamespace(page_size=1, full_evictable_size=lambda: 100)
+    cache.page_size = 1
+    cache.full_evictable_size = lambda: cache.tree_core.full_evictable_size()
+    cache._all_reduce_attn_groups = lambda tensor, op: None
+    cache._drain_for_linker_write_back = lambda tokens: (
+        calls.append(("drain", tokens)) or tokens
+    )
+
+    UnifiedRadixCache._step_linker_write_back_evictions(cache)
+
+    # headroom is 120, but the non-drainable evictable floor is capped at 40;
+    # min(120 deficit, 60 step cap, 100 - 40 drainable) therefore drains 60.
+    assert calls == [("commit", 3), ("drain", 60)]
+
+
+def test_drain_for_linker_write_back_skips_already_backed_prefetched_leaves():
+    def step_result(node_id, made_progress=True):
+        return SimpleNamespace(
+            mamba_backup_node_id=None,
+            swa_backup_node_id=None,
+            device_frees=[],
+            host_frees=[],
+            tracker={},
+            cache_actions=[],
+            node_id=node_id,
+            made_progress=made_progress,
+        )
+
+    def run_drain(
+        nodes, values, prepared_by_node, token_counts, target, reduce_any_work=None
+    ):
+        cache = SimpleNamespace()
+        sequence = list(nodes)
+        prepare_calls = []
+        evict_leaf_calls = []
+        submit_calls = []
+        applied = []
+        starts = []
+        ends = []
+
+        def next_node(ct, tracker):
+            if sequence:
+                return step_result(sequence.pop(0))
+            return step_result(None, made_progress=False)
+
+        def evict_leaf(node_id, is_write_back):
+            evict_leaf_calls.append((node_id, is_write_back))
+            return SimpleNamespace(
+                unbacked_tokens=0,
+                tracker={ComponentType.FULL: token_counts[node_id]},
+                backup_kv=None,
+            )
+
+        def prepare(node_id):
+            prepare_calls.append(node_id)
+            return prepared_by_node[node_id]
+
+        tree_core = SimpleNamespace(
+            evict_device_start=lambda ct, tokens: starts.append((ct, tokens)),
+            evict_device_next_node=next_node,
+            evict_device_end=lambda ct: ends.append(ct),
+            get_component_device_value=lambda node_id, ct: values.get(node_id),
+            evict_device_leaf=evict_leaf,
+        )
+
+        def submit(batch, drained):
+            submit_calls.append((batch, drained))
+            return True
+
+        linker = SimpleNamespace(
+            prepare_write_back_eviction=prepare,
+            submit_async_write_back_evictions=submit,
+            _write_back_skip_keys=set(),
+        )
+        cache.linker = linker
+        cache.tree_core = tree_core
+        cache._linker_evicted_keys = lambda node_id: None
+        cache._apply_eviction_result = lambda result: applied.append(result)
+        cache._tracks_write_through_unbacked_evictions = lambda: False
+        cache._accumulate_tracker = lambda tracker, delta: tracker.update(delta)
+        cache._all_reduce_attn_groups = reduce_any_work or (lambda tensor, op: None)
+        cache._evict_device_next_node = lambda *args, **kwargs: (
+            UnifiedRadixCache._evict_device_next_node(cache, *args, **kwargs)
+        )
+        cache._evict_device_leaf_for_linker_write_back = lambda *args, **kwargs: (
+            UnifiedRadixCache._evict_device_leaf_for_linker_write_back(
+                cache, *args, **kwargs
+            )
+        )
+
+        drained = UnifiedRadixCache._drain_for_linker_write_back(cache, target)
+        return dict(
+            drained=drained,
+            prepare_calls=prepare_calls,
+            evict_leaf_calls=evict_leaf_calls,
+            submit_calls=submit_calls,
+            starts=starts,
+            ends=ends,
+        )
+
+    backed_only = run_drain(
+        [101],
+        values={101: [0] * 12},
+        prepared_by_node={101: None},
+        token_counts={101: 12},
+        target=10,
+    )
+    assert backed_only["drained"] == 0
+    assert backed_only["prepare_calls"] == [101]
+    assert backed_only["evict_leaf_calls"] == []
+    # When every rank has only already-backed leaves, skip creating a synthetic
+    # empty pending sequence so normal scheduling can still reach idle/flush.
+    assert backed_only["submit_calls"] == []
+    assert backed_only["starts"] == [(ComponentType.FULL, 10)]
+    assert backed_only["ends"] == [ComponentType.FULL]
+
+    # When another rank has real work (MAX all-reduce == 1), the empty rank
+    # still submits an empty placeholder to keep cross-rank sequence IDs locked.
+    peer_has_work = run_drain(
+        [101],
+        values={101: [0] * 12},
+        prepared_by_node={101: None},
+        token_counts={101: 12},
+        target=10,
+        reduce_any_work=lambda tensor, op: tensor.fill_(1),
+    )
+    assert peer_has_work["drained"] == 0
+    assert peer_has_work["submit_calls"] == [([], 0)]
+
+    prepared_item = object()
+    mixed = run_drain(
+        [201, 202],
+        values={201: [0] * 4, 202: [0] * 6},
+        prepared_by_node={201: None, 202: prepared_item},
+        token_counts={201: 4, 202: 6},
+        target=5,
+    )
+    assert mixed["drained"] == 6
+    assert mixed["prepare_calls"] == [201, 202]
+    assert mixed["evict_leaf_calls"] == [(202, False)]
+    assert len(mixed["submit_calls"]) == 1
+    batch, submitted_tokens = mixed["submit_calls"][0]
+    assert submitted_tokens == 6
+    assert len(batch) == 1
+    assert batch[0][0] is prepared_item
+
+
+def test_pending_async_eviction_slots_count_as_protected_until_commit():
+    wrapper, linker, _ = _async_write_back_wrapper()
+    result = SimpleNamespace(
+        tracker={
+            ComponentType.FULL: 2,
+            ComponentType.SWA: 3,
+            ComponentType.MAMBA: 1,
+        }
+    )
+    assert wrapper.submit_async_write_back_evictions(
+        _async_evict_batch(result=result), 2
+    )
+
+    cache = SimpleNamespace(
+        linker=wrapper,
+        tree_core=SimpleNamespace(
+            full_protected_size=lambda: 10,
+            component_protected_size=lambda component: 20,
+            mamba_protected_size=lambda: 30,
+        ),
+        components={
+            ComponentType.SWA: SimpleNamespace(pool_name=PoolName.SWA),
+        },
+        window_slot_of=lambda sub_pool: ComponentType.SWA,
+    )
+    cache.full_protected_size = lambda: UnifiedRadixCache.full_protected_size(cache)
+
+    assert UnifiedRadixCache.full_protected_size(cache) == 12
+    assert UnifiedRadixCache.protected_size(cache) == 12
+    # The detached leaves close the pool-conservation gap while their copies drain:
+    # available(18) + evictable(2) + protected(12) == total(32).
+    assert 18 + 2 + UnifiedRadixCache.full_protected_size(cache) == 32
+    assert UnifiedRadixCache.window_protected_size(cache, "window") == 23
+    assert UnifiedRadixCache.mamba_protected_size(cache) == 31
+
+    linker.async_calls[0][2].set_result(True)
+    assert wrapper.commit_eviction_offloads_through(1) == 2
+
+    assert UnifiedRadixCache.full_protected_size(cache) == 10
+    assert UnifiedRadixCache.protected_size(cache) == 10
+    assert UnifiedRadixCache.window_protected_size(cache, "window") == 20
+    assert UnifiedRadixCache.mamba_protected_size(cache) == 30
+
+
+def test_scheduler_waits_for_and_polls_pending_async_eviction_offloads():
+    wrapper, linker, _ = _async_write_back_wrapper()
+    result = SimpleNamespace(tracker={ComponentType.FULL: 2})
+    assert wrapper.submit_async_write_back_evictions(
+        _async_evict_batch(result=result), 2
+    )
+
+    tree_cache = SimpleNamespace(
+        linker=wrapper,
+        check_hicache_events=MagicMock(),
+    )
+    scheduler = SimpleNamespace(
+        running_batch=SimpleNamespace(is_empty=lambda: True),
+        last_batch=None,
+        _pp_microbatches_drained=lambda: True,
+        pause_state=SimpleNamespace(paused=False),
+        request_receiver=SimpleNamespace(has_pending=lambda: False),
+        uocr_runtime=None,
+        disaggregation_mode=None,
+        decode_offload_manager=None,
+        enable_hierarchical_cache=False,
+        enable_lmcache=False,
+        enable_unified_cache_external_linker=True,
+        tree_cache=tree_cache,
+        request_lists=lambda: {},
+    )
+
+    with get_context().override_server_args(disable_overlap_schedule=True):
+        assert not Scheduler.is_fully_idle(scheduler)
+
+    Scheduler.process_paused_linker_io(scheduler)
+    tree_cache.check_hicache_events.assert_called_once_with(allow_proactive_drain=False)
+
+    linker.async_calls[0][2].set_result(True)
+    assert wrapper.commit_eviction_offloads_through(1) == 2
+    tree_cache.check_hicache_events.reset_mock()
+    Scheduler.process_paused_linker_io(scheduler)
+    tree_cache.check_hicache_events.assert_not_called()
+
+    with get_context().override_server_args(disable_overlap_schedule=True):
+        assert Scheduler.is_fully_idle(scheduler)
+
+
+def test_empty_async_write_back_batch_still_advances_seq_for_consensus():
+    w0, l0, _ = _async_write_back_wrapper()
+    w1, _, _ = _async_write_back_wrapper()
+
+    assert w0.submit_async_write_back_evictions(_async_evict_batch("k1"), 2)
+    assert w1.submit_async_write_back_evictions([], 0)
+    assert w0._next_evict_offload_seq == 1
+    assert w1._next_evict_offload_seq == 1
+    assert w1.ready_eviction_offload_seq() == 1
+    assert w1.has_uncommitted_eviction_offloads()
+
+    l0.async_calls[0][2].set_result(True)
+    assert min(w0.ready_eviction_offload_seq(), w1.ready_eviction_offload_seq()) == 1
+    w0.commit_eviction_offloads_through(1)
+    w1.commit_eviction_offloads_through(1)
+    assert not w0.has_uncommitted_eviction_offloads()
+    assert not w1.has_uncommitted_eviction_offloads()
+
+
+def test_touch_prefix_exception_still_finalizes_and_advances_seq():
+    wrapper, linker, cache = _async_write_back_wrapper()
+    linker.touch_prefix = MagicMock(side_effect=RuntimeError("touch failed"))
+    result = object()
+    assert wrapper.submit_async_write_back_evictions(
+        _async_evict_batch("k1", result=result), 2
+    )
+    linker.async_calls[0][2].set_result(True)
+    assert wrapper.commit_eviction_offloads_through(1) == 2
+    assert cache.applied == [result]
+    assert wrapper._local_finalized_evict_seq == 1
+    assert not wrapper.has_uncommitted_eviction_offloads()
+
+
+def test_close_drains_pending_eviction_offloads_before_closing_linker():
+    wrapper, linker, cache = _async_write_back_wrapper()
+    events = []
+    result = object()
+    cache._apply_eviction_result = lambda r: events.append(("apply", r))
+    linker.close = lambda: events.append(("close", None))
+    assert wrapper.submit_async_write_back_evictions(
+        _async_evict_batch("k1", result=result), 2
+    )
+    linker.async_calls[0][2].set_result(True)
+
+    wrapper.close()
+    assert events == [("apply", result), ("close", None)]
+
+
+def test_prepare_failure_in_submit_async_eviction_still_releases_and_advances_seq():
+    wrapper, linker, cache = _async_write_back_wrapper()
+    linker.publish_generation = MagicMock(side_effect=RuntimeError("boom"))
+    result = object()
+    assert not wrapper.submit_async_write_back_evictions(
+        _async_evict_batch("k1", result=result), 2
+    )
+    assert cache.applied == [result]
+    assert wrapper._next_evict_offload_seq == 1
+    assert wrapper.ready_eviction_offload_seq() == 1
+
+
+def test_discard_write_back_skip_keys_reclaims_evicted_keys():
+    wrapper, _, _ = _async_write_back_wrapper()
+    wrapper._write_back_skip_keys.update(["k1", "k2", "k3"])
+    wrapper.discard_write_back_skip_keys(["k1", "k2"])
+    assert wrapper._write_back_skip_keys == {"k3"}
+
+
+def test_offload_sync_batch_catches_per_group_exception_and_continues():
+    """A recoverable storage exception in one sync write-back group must not skip remaining groups."""
+    wrapper, linker, _ = _async_write_back_wrapper()
+    linker.wants_prefix_touch = True
+    linker.touch_prefix = MagicMock()
+    seen = []
+
+    def offload_sync(group, *, wait_ready=True):
+        seen.append(group[0].keys[0])
+        if len(seen) == 1:
+            raise OSError("transient storage failure on group 0")
+        return True
+
+    linker.offload_sync = offload_sync
+    g0 = [
+        PoolTransfer(
+            name=PoolName.KV,
+            keys=["k0"],
+            host_indices=torch.tensor([0]),
+            device_indices=torch.tensor([0]),
+        ),
+        PoolTransfer(
+            name=PoolName.MAMBA,
+            keys=["m0"],
+            host_indices=torch.tensor([0]),
+            device_indices=torch.tensor([0]),
+        ),
+    ]
+    g1 = [
+        PoolTransfer(
+            name=PoolName.KV,
+            keys=["k1"],
+            host_indices=torch.tensor([1]),
+            device_indices=torch.tensor([1]),
+        ),
+        PoolTransfer(
+            name=PoolName.MAMBA,
+            keys=["m1"],
+            host_indices=torch.tensor([1]),
+            device_indices=torch.tensor([1]),
+        ),
+    ]
+
+    ok = wrapper.offload_sync_batch([(g0, ["k0"]), (g1, ["k1"])])
+    assert not ok
+    assert seen == ["k0", "k1"]
+    linker.touch_prefix.assert_not_called()
 
 
 if __name__ == "__main__":
