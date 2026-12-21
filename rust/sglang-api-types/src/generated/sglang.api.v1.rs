@@ -1240,7 +1240,7 @@ pub struct GenerateRequest {
     pub top_logprobs_num: ::core::option::Option<Int64OrList>,
     #[prost(message, optional, tag = "9")]
     pub token_ids_logprob: ::core::option::Option<TokenIdsOrList>,
-    /// Sent by gRPC clients built before field 42, booleans only;
+    /// Sent by gRPC clients built before field 43, booleans only;
     /// answered on GenerateMetaInfo field 11. HTTP refuses this key.
     #[prost(message, optional, tag = "10")]
     pub legacy_return_hidden_states: ::core::option::Option<BoolOrList>,
@@ -1335,7 +1335,7 @@ pub struct GenerateRequest {
     pub encoder_handoff: ::core::option::Option<::prost::alloc::string::String>,
     /// true: every position. false: none. "last": the final position's
     /// vector only. The schema takes any string; the server checks it.
-    #[prost(message, optional, tag = "42")]
+    #[prost(message, optional, tag = "43")]
     pub return_hidden_states: ::core::option::Option<BoolOrStringOrList>,
 }
 /// Per-request Unlimited-OCR options. The processor owns mode validation and

@@ -30,7 +30,7 @@ message GenerateRequest {
   Int64OrList logprob_start_len = 7;
   Int64OrList top_logprobs_num = 8;
   TokenIdsOrList token_ids_logprob = 9;
-  // Sent by gRPC clients built before field 42, booleans only;
+  // Sent by gRPC clients built before field 43, booleans only;
   // answered on GenerateMetaInfo field 11. HTTP refuses this key.
   BoolOrList legacy_return_hidden_states = 10;
   optional bool return_text_in_logprobs = 11;
@@ -95,7 +95,7 @@ message GenerateRequest {
   optional string encoder_handoff = 41 [(sglang.json.v1.field_json).raw_json = true];
   // true: every position. false: none. "last": the final position's
   // vector only. The schema takes any string; the server checks it.
-  BoolOrStringOrList return_hidden_states = 42;
+  BoolOrStringOrList return_hidden_states = 43;
 }
 
 // Per-request Unlimited-OCR options. The processor owns mode validation and

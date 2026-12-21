@@ -15,7 +15,7 @@ from sglang.srt.managers.req_types import get_return_hidden_states_mode
 # The Rust server's text for the same refusal (`message/wire.rs`).
 LEGACY_RETURN_HIDDEN_STATES_ERROR = (
     "legacy_return_hidden_states is for gRPC clients built before "
-    "return_hidden_states moved to field 42; send return_hidden_states."
+    "return_hidden_states moved to field 43; send return_hidden_states."
 )
 
 
@@ -25,7 +25,7 @@ def generate_contract_error(body: Any) -> Optional[str]:
         request = GenerateRequest.from_json_value(body)
     except JsonContractError as e:
         return str(e)
-    # Field 10 of the gRPC schema, kept for clients built before field 42;
+    # Field 10 of the gRPC schema, kept for clients built before field 43;
     # only the Rust gRPC service reads it.
     if request.legacy_return_hidden_states is not None:
         return LEGACY_RETURN_HIDDEN_STATES_ERROR

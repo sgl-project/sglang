@@ -63,7 +63,7 @@ pub fn return_hidden_states_contract_error(v: &api::BoolOrStringOrList) -> Optio
 
 /// The refusal of `legacy_return_hidden_states` anywhere but the gRPC service,
 /// which alone moves it to `return_hidden_states`.
-pub const LEGACY_RETURN_HIDDEN_STATES_ERROR: &str = "legacy_return_hidden_states is for gRPC clients built before return_hidden_states moved to field 42; send return_hidden_states.";
+pub const LEGACY_RETURN_HIDDEN_STATES_ERROR: &str = "legacy_return_hidden_states is for gRPC clients built before return_hidden_states moved to field 43; send return_hidden_states.";
 
 /// The `return_hidden_states` value that asks for what `legacy_return_hidden_states` asks.
 pub fn from_legacy_return_hidden_states(v: api::BoolOrList) -> api::BoolOrStringOrList {

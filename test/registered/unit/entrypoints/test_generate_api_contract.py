@@ -76,7 +76,7 @@ class TestGenerateContract(CustomTestCase):
                 )
 
     def test_legacy_return_hidden_states_is_grpc_only(self):
-        """Field 10 of the gRPC schema, kept for clients built before field 42."""
+        """Field 10 of the gRPC schema, kept for clients built before field 43."""
         for value in (True, False, [True]):
             with self.subTest(value=value):
                 self.assertEqual(

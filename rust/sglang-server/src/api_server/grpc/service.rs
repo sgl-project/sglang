@@ -217,7 +217,7 @@ impl SglangService for GrpcService {
         request: Request<api::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
         let mut request = request.into_inner();
-        // A client built before field 42 asks on field 10 and reads field 11.
+        // A client built before field 43 asks on field 10 and reads field 11.
         let legacy_hidden_states = native_api::take_legacy_return_hidden_states(&mut request)?;
         // Read before the fills below: only a `max_new_tokens` the client set
         // is checked against the context window.
