@@ -2,7 +2,7 @@ import sys
 
 import pytest
 import torch
-from sgl_kernel import cutlass_w4a8_moe_mm
+from sgl_kernel import cutlass_w4a8_moe_mm, get_cutlass_w4a8_moe_mm_data
 from utils import is_hopper
 
 from sglang.kernels.ops.quantization.per_tensor_quant_fp8 import (
@@ -283,6 +283,58 @@ def ref_grouped_gemm(
         c_ref[token_idx] = c.to(dtype)
 
     return c_ref
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="get_cutlass_w4a8_moe_mm_data requires CUDA",
+)
+def test_get_cutlass_w4a8_moe_mm_data_validation():
+    # Regression test: mismatched dtype/size must raise instead of silently
+    # writing int32 values out of bounds through the caller buffers.
+    num_experts = 4
+    device = "cuda"
+
+    def make_args():
+        return [
+            torch.randint(0, num_experts, (16,), dtype=torch.int32, device=device),
+            torch.zeros(num_experts + 1, dtype=torch.int32, device=device),
+            torch.zeros(num_experts * 3, dtype=torch.int32, device=device),
+            torch.zeros(num_experts * 3, dtype=torch.int32, device=device),
+            torch.zeros(16, dtype=torch.int32, device=device),
+            torch.zeros(16, dtype=torch.int32, device=device),
+        ]
+
+    # Valid inputs run and fill problem_sizes1 with (2 * n, count, k) rows.
+    args = make_args()
+    get_cutlass_w4a8_moe_mm_data(*args, num_experts, 256, 1024)
+    torch.cuda.synchronize()
+    problem_sizes1 = args[2].view(num_experts, 3)
+    assert (problem_sizes1[:, 0] == 512).all()
+    assert (problem_sizes1[:, 2] == 1024).all()
+    assert problem_sizes1[:, 1].sum().item() == 16
+
+    # fp16 problem_sizes1 (type confusion) must raise.
+    args = make_args()
+    args[2] = torch.zeros(num_experts * 3, dtype=torch.float16, device=device)
+    with pytest.raises(RuntimeError, match="problem_sizes1 must be int32"):
+        get_cutlass_w4a8_moe_mm_data(*args, num_experts, 512, 1024)
+
+    # Undersized buffers for the declared num_experts must raise.
+    args = make_args()
+    with pytest.raises(RuntimeError, match="problem_sizes1 must have at least"):
+        get_cutlass_w4a8_moe_mm_data(*args, 64, 512, 1024)
+
+    args = make_args()
+    args[1] = torch.zeros(num_experts, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="expert_offsets must have at least"):
+        get_cutlass_w4a8_moe_mm_data(*args, num_experts, 512, 1024)
+
+    # Non-contiguous buffers must raise (kernels use flat data_ptr indexing).
+    args = make_args()
+    args[2] = torch.zeros(num_experts * 6, dtype=torch.int32, device=device)[::2]
+    with pytest.raises(RuntimeError, match="problem_sizes1 must be contiguous"):
+        get_cutlass_w4a8_moe_mm_data(*args, num_experts, 512, 1024)
 
 
 if __name__ == "__main__":
