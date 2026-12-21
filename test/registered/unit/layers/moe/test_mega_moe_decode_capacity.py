@@ -143,7 +143,10 @@ def runtime(monkeypatch):
             ),
             num_fused_shared_experts=0,
             experts=state.layer if layer is None else layer,
-            gate=lambda h: torch.zeros(h.shape[0], EXPERTS),
+            gate=Mock(
+                side_effect=lambda h: torch.zeros(h.shape[0], EXPERTS),
+                e_score_correction_bias_vl=None,
+            ),
             topk=topk,
             is_hash=False,
             # The last layer: its large-input slot exists only if the build sized them.

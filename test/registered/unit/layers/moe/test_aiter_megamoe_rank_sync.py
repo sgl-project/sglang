@@ -442,7 +442,7 @@ def test_mega_routed_takes_the_decode_router_and_fills_only_unmasked_rows(
         layer_id=0,
         is_nextn=False,
         is_hash=is_hash,
-        gate=SimpleNamespace(),
+        gate=SimpleNamespace(e_score_correction_bias_vl=None),
         topk=Router(),
     )
     mega._run_mega_routed(moe, torch.zeros(4, _FLASH[0]), None, "ids")

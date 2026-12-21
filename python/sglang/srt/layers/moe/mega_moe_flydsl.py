@@ -142,24 +142,13 @@ def _routes_per_call(op_cls) -> bool:
 
 
 def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
-    """The source-row count of the widest EP rank, as MegaMoEv2 takes it.
-
-    Every rank must plan a call alike, idle ranks with zero rows included, or
-    the collective dispatch hangs. aiter takes the bound as ``max_tokens``,
-    which picks the route (small-input, large-input or staged). Builds without
-    it, and prefill CP, whose DP counts are not per-rank rows, keep aiter's
-    per-call default.
-    ``max_tokens`` is the gathered DP max alone: a rank whose own rows exceed it
-    makes aiter raise rather than plan a route its peers do not.
-    The route follows from the rows alone, captured or eager, and a graph bakes
-    the route of its bucket's rows. So the ranks of one call must read the same
-    DP counts. On a decode step the DP group replays the graph on every rank or
-    runs eagerly on every rank. On a prefill step the ranks replay one shared
-    bucket (prefill_graph_tolerates_sum_len), an idle rank padded to it, or all
-    run eagerly.
-    A batch without a count per DP rank (a DP-local draft, a skipped MLP
-    all-gather) names this rank's rows alone, so it keeps the default too.
-    """
+    """``max_tokens`` of this call: the rows of the widest DP rank, which pick aiter's
+    route. Every EP rank must pass the same value, idle ranks included, or the
+    collective dispatch hangs, so it is the gathered DP max alone: aiter refuses a
+    rank whose own rows exceed it. Empty (aiter's per-call default) for an aiter
+    without ``max_tokens``, for prefill CP, whose DP counts are not per-rank rows,
+    and for a batch without a count per DP rank (a DP-local draft, a skipped MLP
+    all-gather)."""
     if not _routes_per_call(type(mega)) or is_dsa_enable_prefill_cp():
         return {}
     global_num_tokens = get_dp_global_num_tokens()
@@ -544,7 +533,7 @@ def _run_mega_routed(
     if num_tokens:
         use_vision_topk = (
             not moe.is_hash
-            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
+            and moe.gate.e_score_correction_bias_vl is not None
             and batch_has_images(forward_batch)
         )
         router_logits, router_logits_partials = forward_gate(
