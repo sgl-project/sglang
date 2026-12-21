@@ -352,6 +352,46 @@ class TestStateEntryAgreement(CustomTestCase):
         self.assertEqual(response.status, 400)
         self.assertIn("one pipeline stage", response.text)
 
+    def test_a_current_dense_prefill_does_not_pair_with_a_decode_ring(self):
+        """BUG REGRESSION. A current dense prefill omits its empty state
+        wire (as a prefill predating state entries would) but states its aux
+        row sizes; a decode registering a DFLASH draft ring must still be
+        refused instead of reading the omission as "unknown"."""
+        decode_wire = [["draft_ring", None], ["request_row", None]]
+        decode = SimpleNamespace(
+            pp_size=1,
+            pp_rank=0,
+            kv_args=SimpleNamespace(
+                state_types=[entry[0] for entry in decode_wire],
+                state_wire_keys=[None] * len(decode_wire),
+                state_window_tails=[None] * len(decode_wire),
+            ),
+        )
+        current = PrefillServerInfo(
+            attn_tp_size=1,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=4,
+            kv_cache_dtype="auto",
+            follow_bootstrap_room=False,
+            aux_item_lens=[64],
+        )
+        with self.assertRaisesRegex(RuntimeError, "only the decode server"):
+            CommonKVManager._check_prefill_state_entries(decode, current)
+        # A prefill predating both fields stays unchecked, and a current
+        # dense prefill still pairs with a dense decode.
+        older = dataclasses.replace(current, aux_item_lens=None)
+        CommonKVManager._check_prefill_state_entries(decode, older)
+        dense_decode = SimpleNamespace(
+            pp_size=1,
+            pp_rank=0,
+            kv_args=SimpleNamespace(
+                state_types=[], state_wire_keys=[], state_window_tails=[]
+            ),
+        )
+        CommonKVManager._check_prefill_state_entries(dense_decode, current)
+
     def test_a_dense_prefill_answers_as_before_state_entries(self):
         """BUG REGRESSION. A prefill without state entries must answer only the
         fields a decode that predates state entries can read."""

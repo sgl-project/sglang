@@ -1978,7 +1978,15 @@ class CommonKVManager(BaseKVManager):
         its own stage when the stage counts match, else every prefill stage."""
         decode_wire = state_wire(self.kv_args)
         if info.state_wire is not None or not info.state_wires:
-            check_state_wire(info.state_wire, decode_wire)
+            prefill_wire = info.state_wire
+            if prefill_wire is None and info.aux_item_lens is not None:
+                # A current prefill states its aux row sizes and states a
+                # non-empty state wire, so omitting the wire means it
+                # registers no state entries -- not that it predates them.
+                # Reading that omission as "unknown" would let a decode-only
+                # DFLASH draft ring pair with a prefill that has no ring.
+                prefill_wire = []
+            check_state_wire(prefill_wire, decode_wire)
             return
         wires = info.state_wires
         if info.pp_size == self.pp_size:
