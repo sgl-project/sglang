@@ -1899,6 +1899,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             getattr(self, "_pd_decode_metadata_only_mm_inputs", False)
         ) and bool(getattr(self.mm_processor, "supports_image_size_only_decode", False))
 
+    @property
+    def mm_processor_fingerprint(self) -> Optional[str]:
+        proc = getattr(self, "mm_processor", None)
+        if proc is None:
+            return None
+        fp = getattr(proc, "processor_fingerprint", None)
+        if fp is not None:
+            return fp
+        hf_config = getattr(proc, "hf_config", None)
+        if hf_config is None:
+            return None
+        from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
+
+        fp = build_processor_fingerprint(proc, hf_config)
+        proc.processor_fingerprint = fp
+        return fp
+
     def _can_use_decode_image_sizes(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],

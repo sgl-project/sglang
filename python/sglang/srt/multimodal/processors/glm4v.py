@@ -515,6 +515,15 @@ def _passthrough_video_metadata(video, video_config):
     return _glm_video_metadata(num_frames, fps, num_frames / fps, range(num_frames))
 
 
+def _glm4v_uses_mrope(hf_config) -> bool:
+    """Match ``ModelConfig.model_is_mrope`` so processor and runner stay aligned."""
+    text_config = getattr(hf_config, "text_config", None) or hf_config
+    rope_cfg = getattr(text_config, "rope_parameters", None) or getattr(
+        text_config, "rope_scaling", None
+    )
+    return isinstance(rope_cfg, dict) and "mrope_section" in rope_cfg
+
+
 class Glm4vImageProcessor(SGLangBaseProcessor):
     pixel_values_in_model_dtype = True
     smart_rgb_conversion = True
@@ -907,16 +916,23 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             else:
                 expanded_ids.append(tid)
 
-        input_ids_tensor = torch.tensor(expanded_ids, dtype=torch.long)
-        image_grid_thw = torch.tensor(grids, dtype=torch.long)
-        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
-            input_ids=input_ids_tensor.unsqueeze(0),
-            hf_config=self.hf_config,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=None,
-            attention_mask=torch.ones((1, len(expanded_ids)), dtype=torch.long),
-        )
-        mrope_positions = mrope_positions.squeeze(1)
+        if _glm4v_uses_mrope(self.hf_config):
+            input_ids_tensor = torch.tensor(expanded_ids, dtype=torch.long)
+            image_grid_thw = torch.tensor(grids, dtype=torch.long)
+            mrope_positions, mrope_position_delta = (
+                MRotaryEmbedding.get_rope_index_glm4v(
+                    input_ids=input_ids_tensor.unsqueeze(0),
+                    hf_config=self.hf_config,
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=None,
+                    attention_mask=torch.ones(
+                        (1, len(expanded_ids)), dtype=torch.long
+                    ),
+                )
+            )
+            mrope_positions = mrope_positions.squeeze(1)
+        else:
+            mrope_positions, mrope_position_delta = None, None
 
         cfg_key = ",".join(
             f"{k}={v!r}" for k, v in sorted((self.image_config or {}).items())
