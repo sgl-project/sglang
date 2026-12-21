@@ -80,6 +80,9 @@ class TestDSAIndexerDecodeGraphMLU(CustomTestCase):
             with backend.capture_session(torch.mlu.Stream()):
                 backend.capture_one(shape, graph_forward)
             self.assertTrue(capture_states[-1])
+            cache = attn_backend.token_to_kv_pool.get_index_k_buffer(0)
+            cache = cache.view(-1, k.shape[-1])
+            expected_cache = cache.clone()
             for step, (requests, lengths) in enumerate(
                 (
                     ([1, 2, 0], [576, 37440, 37440]),
@@ -98,14 +101,15 @@ class TestDSAIndexerDecodeGraphMLU(CustomTestCase):
                     ]
                 )
                 attn_backend.init_forward_metadata_out_graph(case.batch)
+                # Poison the targets so a missed write cannot reuse a warmup key.
+                slots = case.batch.out_cache_loc
+                cache[slots] = -1
+                expected_cache[slots] = k
+                expected_cache[slots, -1] = positions.to(k.dtype)
                 capture_states.clear()
                 actual = backend.replay(shape, case.batch).clone()
                 self.assertEqual(capture_states, [])
-                cache = attn_backend.token_to_kv_pool.get_index_k_buffer(0)
-                torch.testing.assert_close(
-                    cache.view(-1, k.shape[-1])[case.batch.out_cache_loc, -1],
-                    positions.to(k.dtype),
-                )
+                torch.testing.assert_close(cache, expected_cache, rtol=0, atol=0)
                 attn_backend.init_forward_metadata(case.batch)
                 torch.testing.assert_close(actual, forward(), rtol=0, atol=0)
                 if step == 0:
