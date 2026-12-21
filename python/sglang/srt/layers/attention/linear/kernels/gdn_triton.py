@@ -281,6 +281,26 @@ class TritonGDNKernel(LinearAttnKernelBase):
             # control. Its existing behavior is equivalent to True.
             inplace_update_args = {}
 
+        if (
+            kwargs.get("sm120_full_prefill", False)
+            and not kwargs.get("needs_track_state", True)
+            and kwargs.get("track_state") is None
+            and kwargs.get("track_chunk_idx") is None
+            and not graph_table_args
+            and not output_args
+            and use_qk_l2norm_in_kernel
+            and inplace_update
+            and q.is_cuda
+        ):
+            from sglang.kernels.ops.attention.fla.sm120_gdn import (
+                can_fuse_gdn_prefill,
+                fused_gdn_prefill,
+            )
+
+            args = (q, k, v, g, beta, ssm_states, cache_indices)
+            if can_fuse_gdn_prefill(*args, query_start_loc):
+                return fused_gdn_prefill(*args), None, None
+
         return chunk_gated_delta_rule(
             q=q,
             k=k,

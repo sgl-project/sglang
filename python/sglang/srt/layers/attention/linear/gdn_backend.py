@@ -774,6 +774,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
         validate_gdn_mis_backend(backends.prefill)
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        self._sm120_fused_gdn_prefill = (
+            envs.SGLANG_OPT_SM120_FUSED_GDN_PREFILL.get()
+            and isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel)
+        )
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -1862,6 +1866,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 layer_id=layer.layer_id,
                 extend_prefix_lens=forward_batch.extend_prefix_lens,
                 track_state=h_track_buf,
+                # Only a full single sequence can omit the per-chunk states.
+                # Use the host metadata to exclude padded and tracked requests.
+                sm120_full_prefill=(
+                    self._sm120_fused_gdn_prefill
+                    and not forward_metadata.has_mamba_track_mask
+                    and forward_batch.extend_seq_lens_cpu is not None
+                    and len(forward_batch.extend_seq_lens_cpu) == 1
+                    and forward_batch.extend_seq_lens_cpu[0] == actual_seq_len
+                ),
                 needs_track_state=(
                     forward_metadata.has_mamba_track_mask
                     and forward_metadata.track_ssm_h_src.numel() > 0

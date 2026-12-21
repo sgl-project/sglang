@@ -381,6 +381,9 @@ def chunk_gated_delta_rule_fwd_intra(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
+    *,
+    sm120_wide_tiles: bool = False,
+    sm120_chunk_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""
     GDN intra-chunk forward: fused kkt + solve_tril + recompute_w_u.
@@ -408,6 +411,10 @@ def chunk_gated_delta_rule_fwd_intra(
             The chunk size. Default: 64.
         chunk_indices (torch.LongTensor):
             Precomputed chunk indices. Default: `None`.
+
+        sm120_wide_tiles (bool): Use 128-wide W/U tiles.
+        sm120_chunk_major (bool): Return W and U in [B, T // BT, H, BT, D]
+            order for the fused SM120 consumer. Requires complete fixed-length chunks.
 
     Returns:
         w (torch.Tensor): shape `[B, T, H, K]`
@@ -453,5 +460,7 @@ def chunk_gated_delta_rule_fwd_intra(
         g_cumsum=g,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        sm120_wide_tiles=sm120_wide_tiles,
+        sm120_chunk_major=sm120_chunk_major,
     )
     return w, u, A
