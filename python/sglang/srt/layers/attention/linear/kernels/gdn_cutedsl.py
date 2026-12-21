@@ -121,6 +121,7 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         query_start_loc: torch.Tensor,
         chunk_indices: Optional[torch.Tensor] = None,
         chunk_offsets: Optional[torch.Tensor] = None,
+        needs_track_state: bool = False,
         **kwargs,
     ) -> tuple:
         head_k_dim = k.shape[-1]
@@ -150,7 +151,7 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         # Inside CUDA-graph replay, padded rows past the batch are not written by
         # o_cutedsl; zero-init matches Triton chunk_fwd_o's zero-tail contract.
         core_attn_out = torch.zeros_like(v_in[0]) if in_graph else None
-        need_h = in_graph or bool(kwargs.get("needs_track_state", False))
+        need_h = in_graph or needs_track_state
 
         res = self._extend_fn(
             q=q_norm,
@@ -164,7 +165,7 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
             chunk_offsets=chunk_offsets,
             core_attn_out=core_attn_out,
             initial_state_indices=ssm_cache_indices,
-            return_chunk_states=need_h,
+            return_intermediate_states=need_h,
         )
         if need_h:
             output, _, h = res
