@@ -18,7 +18,6 @@ from transformers import CONFIG_MAPPING
 from transformers import Lfm2MoeConfig as HFLfm2MoeConfig
 
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
-from sglang.srt.runtime_context import get_parallel
 
 
 class Lfm2MoeConfig(HFLfm2MoeConfig):
@@ -62,20 +61,7 @@ class Lfm2MoeConfig(HFLfm2MoeConfig):
         conv_kernel = int(self.conv_L_cache)
         # actual cache size is kernel_size - 1 (e.g., 2 for kernel=3)
 
-        try:
-            tp_size = get_parallel().attn_tp_size
-        except (AssertionError, RuntimeError):
-            tp_size = 1
-
-        shape = Mamba2StateShape.create(
-            tp_world_size=tp_size,
-            intermediate_size=hidden_size,
-            n_groups=1,
-            num_heads=tp_size,  # Ensures divide works; temporal state is empty anyway
-            head_dim=hidden_size,
-            state_size=0,
-            conv_kernel=conv_kernel,
-        )
+        shape = Mamba2StateShape.create_short_conv(hidden_size, conv_kernel)
 
         # Uses default mamba2_state_dtype() which reads SGLANG_MAMBA_CONV_DTYPE env var
         # (defaults to bfloat16). Set SGLANG_MAMBA_CONV_DTYPE=float16 for fp16 inference.
