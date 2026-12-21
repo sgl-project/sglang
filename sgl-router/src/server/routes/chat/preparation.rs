@@ -313,6 +313,35 @@ struct EngineBody {
 }
 
 impl Preprocessor {
+    /// A completion that stays on its OpenAI route still has the same prompt
+    /// boundaries as the corresponding `/generate` request.
+    fn completion_array_tokens(&self, model: &ModelId, prompt: &Value) -> Option<RoutingTokens> {
+        let items = prompt.as_array()?;
+        match items.first()? {
+            Value::Number(_) => Some(RoutingTokens::Ids(RequestTokens {
+                ids: Vec::deserialize(prompt).ok()?,
+                rendered_from_chat: false,
+            })),
+            Value::Array(_) => {
+                let rows = caller_token_rows(prompt)?;
+                Some(RoutingTokens::Lengths(
+                    rows.iter().map(|ids| ids.len().max(1)).collect(),
+                ))
+            }
+            Value::String(_) => crate::off_worker::run(|| {
+                let lengths = items.iter().map(|item| {
+                    let text = item.as_str()?;
+                    Some(self.tokenizers.encode_prompt(&model.0, text).map_or_else(
+                        || estimate_prefill_tokens(text.len()),
+                        |ids| ids.len().max(1),
+                    ))
+                });
+                lengths.collect::<Option<_>>().map(RoutingTokens::Lengths)
+            }),
+            _ => None,
+        }
+    }
+
     /// OpenAI chat and completions go to the engine's `/generate` when SGLang's
     /// OpenAI layer is reproduced for them, else to its own route as sent.
     #[allow(clippy::too_many_arguments)]
@@ -385,21 +414,42 @@ impl Preprocessor {
             Some(serde_json::from_slice(&body).map_err(|_| invalid_request())?)
         };
         let routing_tokens = parsed_body.as_ref().and_then(|parsed_body| {
+            if path == COMPLETIONS_PATH
+                && !has_caller_input_ids(parsed_body)
+                && parsed_body["prompt"].is_array()
+            {
+                return self.completion_array_tokens(&model, &parsed_body["prompt"]);
+            }
             request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
         });
-        let (tokens, estimate) = match routing_tokens {
+        let (tokens, lengths) = match routing_tokens {
             Some(RoutingTokens::Ids(tokens)) => (Some(tokens), None),
-            Some(RoutingTokens::Estimate(count)) => (None, Some(count)),
+            Some(RoutingTokens::Lengths(lengths)) => (None, Some(lengths)),
             None => (None, None),
         };
-        let input_tokens = estimate.unwrap_or_else(|| input_token_count(tokens.as_ref(), &body));
+        let (input_tokens, sequence_tokens, prompts) = match &lengths {
+            Some(lengths) => (
+                lengths.iter().sum(),
+                lengths.iter().copied().max().unwrap_or(1),
+                lengths.len() as u64,
+            ),
+            None => {
+                let count = input_token_count(tokens.as_ref(), &body);
+                (count, count, 1)
+            }
+        };
+        let samples = if path == COMPLETIONS_PATH {
+            sample_count(&fields, &sampling_defaults)
+        } else {
+            1
+        };
         let cache_namespace = parsed_body
             .as_ref()
             .map(|body| cache_namespace(path, body))
             .unwrap_or_default();
         // Only a complete, lossless chat body can supply forwarded ids or media.
         let parsed_body =
-            parsed_body.filter(|_| !routing_only && estimate.is_none() && path == CHAT_PATH);
+            parsed_body.filter(|_| !routing_only && lengths.is_none() && path == CHAT_PATH);
         let forwarding = forwarding_scope
             .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
         let output_tokens = fields.requested_max_output_tokens();
@@ -415,11 +465,11 @@ impl Preprocessor {
             path,
             model,
             streaming,
-            output_tokens,
-            input_token_count: input_tokens,
-            sequence_token_count: input_tokens,
+            output_tokens: output_tokens.map(|n| n.saturating_mul(prompts).saturating_mul(samples)),
+            input_token_count: input_tokens.saturating_mul(samples as usize),
+            sequence_token_count: sequence_tokens,
             expected_peak_sequence_tokens: output_tokens
-                .map(|output| (input_tokens as u64).saturating_add(output)),
+                .map(|output| (sequence_tokens as u64).saturating_add(output)),
             body,
             tokens,
             cache_namespace,
@@ -2175,7 +2225,7 @@ mod tests {
     use crate::tokenizer::TokenizerRegistry;
     use std::sync::Arc;
 
-    fn prepare_bigint_chat(body: Bytes) -> PreparedRequest {
+    fn prepare_bigint_openai(path: &'static str, body: Bytes) -> PreparedRequest {
         let ctx = tokenizer_ctx();
         ctx.tokenizers.attach_chat_template_for_test("stub-model", &json!({
             "chat_template": "[gMASK]<sop>Reasoning Effort: max{# <tool_call><arg_key><arg_value> #}\
@@ -2189,7 +2239,7 @@ mod tests {
             .openai(
                 Some(&OpenAiSettings::default()),
                 false,
-                CHAT_PATH,
+                path,
                 ModelId("stub-model".into()),
                 parse_routing_fields(&body).unwrap(),
                 &HeaderMap::new(),
@@ -2241,7 +2291,7 @@ mod tests {
                 "extra":{{"id":18446744073709551617,"trace":"{}"}}}}"#,
             "x".repeat(5000)
         );
-        let request = prepare_bigint_chat(body.into());
+        let request = prepare_bigint_openai(CHAT_PATH, body.into());
         assert_eq!(selected_context(&request, &[1024]), Some(1024));
         assert!(request.tokens.unwrap().rendered_from_chat);
         assert!(request.parsed_body.is_none());
@@ -2259,7 +2309,7 @@ mod tests {
                 "function":{"name":"f","arguments":arguments}}]},
             {"role":"tool","tool_call_id":"a","content":"ok"}
         ]});
-        let request = prepare_bigint_chat(body.to_string().into());
+        let request = prepare_bigint_openai(CHAT_PATH, body.to_string().into());
         assert_eq!(selected_context(&request, &[1024, 8192]), Some(8192));
         assert!(request.tokens.is_none());
         assert!(request.parsed_body.is_none());
@@ -2271,10 +2321,64 @@ mod tests {
         let body = Bytes::from(format!(
             r#"{{"input_ids":{ids:?},"chat_template_kwargs":{{"id":18446744073709551617}},"cache_salt":"a"}}"#
         ));
-        let request = prepare_bigint_chat(body);
+        let request = prepare_bigint_openai(CHAT_PATH, body);
         assert_eq!(request.input_token_count, ids.len());
         assert_eq!(request.cache_namespace.cache_salt.as_deref(), Some("a"));
         assert!(request.parsed_body.is_none());
+    }
+
+    #[test]
+    fn bigint_completions_use_the_longest_prompt_for_admission() {
+        for (prompt, n, longest, input, output, bucket) in [
+            (json!(vec![1; 1500]), 1, 1500, 1500, 16, 4096),
+            (json!([vec![1; 700], vec![2; 800]]), 2, 800, 3000, 64, 1024),
+            (
+                json!(["x".repeat(700), "y".repeat(800)]),
+                1,
+                801,
+                1502,
+                32,
+                1024,
+            ),
+        ] {
+            let body = format!(
+                r#"{{"model":"stub-model","prompt":{prompt},"n":{n},"max_tokens":16,
+                    "custom_params":{{"id":18446744073709551617}}}}"#
+            );
+            let request = prepare_bigint_openai(COMPLETIONS_PATH, body.into());
+            assert_eq!(selected_context(&request, &[1024, 4096]), Some(bucket));
+            assert_eq!(request.sequence_token_count, longest);
+            assert_eq!(request.input_token_count, input);
+            assert_eq!(request.output_tokens, Some(output));
+            assert_eq!(
+                request.expected_peak_sequence_tokens,
+                Some(longest as u64 + 16)
+            );
+            assert_eq!(request.tokens.is_none(), request.fans_out);
+        }
+    }
+
+    #[test]
+    fn bigint_tool_history_counts_only_selected_schemas() {
+        let mut body = json!({"model":"stub-model","messages":[
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"a",
+                "function":{"name":"f","arguments":r#"{"id":18446744073709551617}"#}}]},
+            {"role":"tool","tool_call_id":"a","content":"ok"}
+        ],"tools":[
+            {"type":"function","function":{"name":"f"}},
+            {"type":"function","function":{"name":"g","description":"x".repeat(2000)}}
+        ]});
+        for (choice, bucket) in [
+            (json!("none"), 1024),
+            (json!({"type":"function","function":{"name":"f"}}), 1024),
+            (json!({"type":"function","function":{"name":"g"}}), 4096),
+        ] {
+            body["tool_choice"] = choice;
+            let request = prepare_bigint_openai(CHAT_PATH, body.to_string().into());
+            assert_eq!(selected_context(&request, &[1024, 4096]), Some(bucket));
+            assert!(request.tokens.is_none());
+        }
     }
 
     #[test]

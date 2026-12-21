@@ -41,7 +41,7 @@ pub(crate) use self::models::{
 };
 pub use self::reasoning::{requested_effort, requested_thinking};
 pub use self::selection::{ChatFormatterOptions, select_chat_formatter};
-pub use self::template::TemplateArgs;
+pub use self::template::{TemplateArgs, jinja_tools};
 use self::thinking::ThinkingPolicy;
 pub use self::thinking::ThinkingTemplates;
 

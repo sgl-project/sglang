@@ -15,8 +15,8 @@ pub struct RequestTokens {
 
 pub(crate) enum RoutingTokens {
     Ids(RequestTokens),
-    /// A length estimate must never seed prefix matching or replace engine tokenization.
-    Estimate(usize),
+    /// Batches and estimates have no single prefix to match or forward.
+    Lengths(Vec<usize>),
 }
 
 /// Whether the caller pre-tokenized the prompt (`input_ids` present and not
@@ -37,7 +37,7 @@ pub fn request_tokens_for(
 ) -> Option<RequestTokens> {
     match request_tokens_for_worker(tokenizers, model_id, value, false)? {
         RoutingTokens::Ids(tokens) => Some(tokens),
-        RoutingTokens::Estimate(_) => None,
+        RoutingTokens::Lengths(_) => None,
     }
 }
 
@@ -70,9 +70,13 @@ pub(crate) fn request_tokens_for_worker(
     }
     // shortcut: Estimate from full tool history until renderers can preserve oversized integers.
     if sglang_processor::openai::has_bigint_tool_arguments(value) {
-        let history = serde_json::to_string(&(&value["messages"], &value["tools"])).ok()?;
+        let history = match sglang_processor::jinja_tools(value) {
+            Some(tools) => serde_json::to_string(&(&value["messages"], tools)),
+            None => serde_json::to_string(&value["messages"]),
+        }
+        .ok()?;
         let ids = tokenize_text(tokenizers, model_id, &history)?;
-        return Some(RoutingTokens::Estimate(ids.len()));
+        return Some(RoutingTokens::Lengths(vec![ids.len()]));
     }
     let text = extract_prompt_text_from_value(value)?;
     let ids = tokenize_text(tokenizers, model_id, &text)?;
