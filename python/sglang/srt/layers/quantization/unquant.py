@@ -1098,9 +1098,7 @@ def _log_gfx115_padding(model: torch.nn.Module) -> None:
     log("gfx115x weight padding: padded %s; skipped %s", dict(padded), dict(skipped))
 
 
-class UnquantizedEmbeddingMethod(QuantizeMethodBase):
-    """Unquantized method for embeddings."""
-
+class _UnquantizedWeightMixin:
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -1111,7 +1109,6 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        """Create weights for embedding layer."""
         weight = Parameter(
             torch.empty(
                 sum(output_partition_sizes),
@@ -1123,6 +1120,10 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
         layer.register_parameter("weight", weight)
         set_weight_attrs(weight, extra_weight_attrs)
+
+
+class UnquantizedEmbeddingMethod(_UnquantizedWeightMixin, QuantizeMethodBase):
+    """Unquantized method for embeddings."""
 
     def apply(
         self,
@@ -1136,30 +1137,8 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return F.embedding(input_, layer.weight)
 
 
-class UnquantizedLinearMethod(LinearMethodBase):
+class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
     """Linear method without quantization."""
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: List[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        weight = Parameter(
-            torch.empty(
-                sum(output_partition_sizes),
-                input_size_per_partition,
-                dtype=params_dtype,
-            ),
-            requires_grad=False,
-        )
-        set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
-        layer.register_parameter("weight", weight)
-        set_weight_attrs(weight, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu and _is_cpu_amx_available:
@@ -2201,7 +2180,9 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 topk_weights = torch.ones_like(topk_weights)
             # after the reset to 1, so dropped slots still end at weight 0
             topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                moe_runner_config=moe_runner_config,
             )
             output = fused_experts(
                 x,

@@ -1,7 +1,14 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    DENOISING_LOOP_STATE,
+    set_forward_context,
+)
+from sglang.multimodal_gen.runtime.models.dits import zimage
 from sglang.multimodal_gen.runtime.models.dits.zimage import ZImageTransformer2DModel
 from sglang.multimodal_gen.runtime.platforms import current_platform
 
@@ -36,6 +43,54 @@ def _expected_cache(table):
     "the RoPE caches are CUDA-only",
 )
 class TestZImageRopeCache(unittest.TestCase):
+    @torch.inference_mode()
+    def test_refined_caption_follows_live_inputs_and_loop(self):
+        model = ZImageTransformer2DModel.__new__(ZImageTransformer2DModel)
+        torch.nn.Module.__init__(model)
+        model.eval()
+        model._unquantized = True
+        model._rope_caches = {}
+        model.context_refiner = [lambda x, *args, **kwargs: 2 * x]
+        model.cap_embedder = lambda x: (x, None)
+        caption = torch.ones(8, 4, device="cuda", dtype=torch.bfloat16)
+        model.cap_pad_token = caption.new_zeros(4)
+        freqs = _table(1, 8)
+        lengths = torch.tensor([5], device="cuda")
+        req = SimpleNamespace(extra={}, is_cfg_negative=False, runtime_lora_scale=1.0)
+
+        def refine(source=caption, lens=lengths, table=freqs, mask=None):
+            return model._refine_caption(
+                source, source.unsqueeze(0), lens, mask, [8], table
+            )
+
+        with (
+            patch.object(zimage, "get_world_size", return_value=1),
+            set_forward_context(0, None, req),
+        ):
+            first = refine()
+            self.assertIs(refine(), first)
+            self.assertEqual(first[0, 5:].count_nonzero().item(), 0)
+            req.is_cfg_negative = True
+            self.assertIsNot(refine(), first)
+            req.is_cfg_negative = False
+            self.assertIs(refine(), first)
+            req.runtime_lora_scale = 0.5
+            self.assertIsNot(refine(), first)
+            self.assertTrue(torch.equal(refine(source=-caption)[:, :5], -first[:, :5]))
+            self.assertTrue(torch.equal(refine(), first))
+            longer = refine(lens=lengths + 1)
+            self.assertTrue(torch.equal(longer[0, 5], 2 * caption[5]))
+            current = refine()
+            self.assertIsNot(refine(table=_table(2, 8)), current)
+            current = refine()
+            req.extra.pop(DENOISING_LOOP_STATE)
+            mask = torch.ones(1, 8, device="cuda", dtype=torch.bool)
+            self.assertTrue(torch.equal(refine(mask=mask)[0], 2 * caption))
+            with patch.object(zimage, "is_in_breakable_cuda_graph", return_value=True):
+                refine()
+            self.assertNotIn(DENOISING_LOOP_STATE, req.extra)
+            self.assertIsNot(refine(), current)
+
     def test_new_table_at_a_freed_address_is_not_served_stale(self):
         # the server warmup's table is freed and the next request of the same
         # length allocates its own at that address
