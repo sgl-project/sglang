@@ -924,6 +924,7 @@ async fn register_one(
         supports_inline_system: info.supports_inline_system,
         prefill_answers_alone: info.prefill_answers_alone,
         supports_pd_decode_image_sizes: info.supports_pd_decode_image_sizes,
+        mm_processor_fingerprint: info.mm_processor_fingerprint,
     };
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration

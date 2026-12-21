@@ -94,6 +94,7 @@ fn context(
             supports_inline_system: false,
             prefill_answers_alone: false,
             supports_pd_decode_image_sizes: false,
+            mm_processor_fingerprint: None,
         };
         registry.add_with_cb(spec, None, profile).unwrap();
     }

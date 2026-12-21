@@ -90,6 +90,9 @@ pub struct ServerInfo {
     /// Whether a PD decode engine accepts metadata-only `sglang-image-size://`
     /// URIs in place of full image payloads; `false` when absent.
     pub supports_pd_decode_image_sizes: bool,
+    /// Multimodal preprocessing fingerprint reported by `/server_info`, used to
+    /// verify P/D preprocess configuration parity before stripping decode images.
+    pub mm_processor_fingerprint: Option<String>,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -224,6 +227,7 @@ impl WorkerIntrospector {
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
             supports_pd_decode_image_sizes: parsed.supports_pd_decode_image_sizes,
+            mm_processor_fingerprint: parsed.mm_processor_fingerprint,
         }
     }
 
@@ -458,6 +462,9 @@ struct ServerInfoBody {
     /// Set by PD decode engines that accept `sglang-image-size://` URIs.
     #[serde(default)]
     supports_pd_decode_image_sizes: bool,
+    /// Multimodal preprocessing fingerprint from `TokenizerManager`.
+    #[serde(default)]
+    mm_processor_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -932,6 +939,19 @@ mod tests {
             let (url, _shutdown) = spawn_fake_worker(body).await;
             let info = fast_introspector().fetch(&url).await;
             assert_eq!(info.supports_pd_decode_image_sizes, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_mm_processor_fingerprint() {
+        for (body, want) in [
+            (json!({"mm_processor_fingerprint": "abc123"}), Some("abc123")),
+            (json!({"mm_processor_fingerprint": null}), None),
+            (json!({}), None),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.mm_processor_fingerprint.as_deref(), want);
         }
     }
 

@@ -17,6 +17,29 @@ use sha2::{Digest, Sha256};
 
 const IMAGE_SIZE_URI_SCHEME: &str = "sglang-image-size://";
 
+/// Cached per-request `sglang-image-size://` URIs so retries do not re-decode
+/// base64 payloads, re-parse image headers, or recompute SHA-256 digests.
+#[derive(Debug, Default)]
+pub(super) struct DecodeImageSizeCache {
+    /// `None` = not yet evaluated; `Some(None)` = ineligible; `Some(Some(uris))` = cached URIs.
+    uris: Option<Option<Vec<String>>>,
+}
+
+/// Returns `true` only when the PD decode worker opts into `sglang-image-size://`
+/// AND both Prefill and Decode report the exact same `mm_processor_fingerprint`.
+/// Heterogeneous P/D preprocess configs (e.g. different `max_image_tokens` or
+/// `transformers` versions) would otherwise expand images to different token
+/// counts and corrupt KV transfer.
+pub(super) fn can_use_pd_decode_image_sizes(
+    prefill: &crate::workers::Worker,
+    decode: &crate::workers::Worker,
+) -> bool {
+    decode.supports_pd_decode_image_sizes()
+        && prefill
+            .mm_processor_fingerprint()
+            .is_some_and(|fp| Some(fp) == decode.mm_processor_fingerprint())
+}
+
 /// Rewrite inline `data:` `image_url` entries in `body` to lightweight
 /// `sglang-image-size://<w>x<h>#sha256=<hex>` URIs for a PD decode worker.
 ///
@@ -24,20 +47,83 @@ const IMAGE_SIZE_URI_SCHEME: &str = "sglang-image-size://";
 /// images, contains non-image media (`video_url` / `audio_url` / `input_audio`),
 /// contains any non-`data:` `image_url` (e.g. un-prefetched HTTP URL), or any
 /// image header cannot be parsed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn rewrite_decode_body_image_sizes(body: &Bytes) -> Option<Bytes> {
-    if !contains_subslice(body, b"image_url") || !contains_subslice(body, b"data:") {
-        return None;
-    }
-    crate::off_worker::run_for_body(body.len(), || rewrite_decode_body_inner(body))
+    let mut cache = DecodeImageSizeCache::default();
+    rewrite_decode_body_image_sizes_cached(body, &mut cache)
 }
 
-fn rewrite_decode_body_inner(body: &[u8]) -> Option<Bytes> {
+/// Same as [`rewrite_decode_body_image_sizes`], caching parsed URIs in `cache`
+/// so retries reuse dimensions and SHA-256 digests without re-decoding base64.
+pub(super) fn rewrite_decode_body_image_sizes_cached(
+    body: &Bytes,
+    cache: &mut DecodeImageSizeCache,
+) -> Option<Bytes> {
+    match &cache.uris {
+        Some(None) => return None,
+        Some(Some(cached_uris)) => {
+            return crate::off_worker::run_for_body(body.len(), || {
+                apply_cached_image_size_uris(body, cached_uris)
+            });
+        }
+        None => {}
+    }
+    if !contains_subslice(body, b"image_url") || !contains_subslice(body, b"data:") {
+        cache.uris = Some(None);
+        return None;
+    }
+    let result = crate::off_worker::run_for_body(body.len(), || rewrite_decode_body_inner(body));
+    match result {
+        Some((rewritten, uris)) => {
+            cache.uris = Some(Some(uris));
+            Some(rewritten)
+        }
+        None => {
+            cache.uris = Some(None);
+            None
+        }
+    }
+}
+
+fn apply_cached_image_size_uris(body: &[u8], cached_uris: &[String]) -> Option<Bytes> {
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    let messages = value.get_mut("messages")?.as_array_mut()?;
+    let mut idx = 0usize;
+    for message in messages.iter_mut() {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts.iter_mut() {
+            if part.get("type").and_then(Value::as_str) != Some("image_url") {
+                continue;
+            }
+            let uri = cached_uris.get(idx)?;
+            let image_url = part.get_mut("image_url")?;
+            let url_slot = match image_url {
+                Value::String(s) => s,
+                Value::Object(map) => match map.get_mut("url")? {
+                    Value::String(s) => s,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            *url_slot = uri.clone();
+            idx += 1;
+        }
+    }
+    if idx != cached_uris.len() {
+        return None;
+    }
+    serde_json::to_vec(&value).ok().map(Bytes::from)
+}
+
+fn rewrite_decode_body_inner(body: &[u8]) -> Option<(Bytes, Vec<String>)> {
     let mut value: Value = serde_json::from_slice(body).ok()?;
     if !is_request_eligible(&value) {
         return None;
     }
     let messages = value.get_mut("messages")?.as_array_mut()?;
-    let mut rewritten = 0usize;
+    let mut uris = Vec::new();
 
     for message in messages.iter_mut() {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
@@ -59,15 +145,17 @@ fn rewrite_decode_body_inner(body: &[u8]) -> Option<Bytes> {
                 _ => return None,
             };
             let uri = data_url_to_image_size_uri(url_slot)?;
+            uris.push(uri.clone());
             *url_slot = uri;
-            rewritten += 1;
         }
     }
 
-    if rewritten == 0 {
+    if uris.is_empty() {
         return None;
     }
-    serde_json::to_vec(&value).ok().map(Bytes::from)
+    serde_json::to_vec(&value)
+        .ok()
+        .map(|bytes| (Bytes::from(bytes), uris))
 }
 
 fn is_request_eligible(value: &Value) -> bool {
@@ -701,5 +789,92 @@ mod tests {
             .unwrap(),
         );
         assert!(rewrite_decode_body_image_sizes(&with_video).is_none());
+    }
+
+    #[test]
+    fn cached_rewrite_reuses_uris_across_retry_bodies() {
+        let png = make_png_header(120, 80);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let body1 = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "m",
+                "rid": "attempt-1",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}
+                    ]
+                }]
+            }))
+            .unwrap(),
+        );
+        let mut cache = DecodeImageSizeCache::default();
+        let out1 = rewrite_decode_body_image_sizes_cached(&body1, &mut cache).unwrap();
+        let v1: Value = serde_json::from_slice(&out1).unwrap();
+        let uri1 = v1["messages"][0]["content"][0]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(uri1.starts_with("sglang-image-size://120x80#sha256="));
+
+        // Retry body with different rid and even a dummy placeholder payload
+        // proves the cached URI is applied without re-decoding base64.
+        let body2 = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "m",
+                "rid": "attempt-2",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,NOT_REDECODED"}}
+                    ]
+                }]
+            }))
+            .unwrap(),
+        );
+        let out2 = rewrite_decode_body_image_sizes_cached(&body2, &mut cache).unwrap();
+        let v2: Value = serde_json::from_slice(&out2).unwrap();
+        assert_eq!(v2["rid"], "attempt-2");
+        assert_eq!(
+            v2["messages"][0]["content"][0]["image_url"]["url"],
+            uri1
+        );
+    }
+
+    #[test]
+    fn pd_decode_image_sizes_requires_matching_mm_processor_fingerprint() {
+        use crate::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
+        use crate::workers::{EngineProfile, WireProtocol, Worker};
+
+        let make_worker = |id: &str, mode: WorkerMode, supports: bool, fp: Option<&str>| {
+            let spec = WorkerSpec {
+                id: WorkerId(id.into()),
+                url: format!("http://{id}:30000"),
+                mode,
+                model_ids: vec![ModelId("m".into())],
+                bootstrap_port: (mode == WorkerMode::Prefill).then_some(8998),
+                ..Default::default()
+            };
+            let profile = EngineProfile {
+                supports_pd_decode_image_sizes: supports,
+                mm_processor_fingerprint: fp.map(str::to_string),
+                ..WireProtocol::default().into()
+            };
+            Worker::with_cb_config(spec, None, profile)
+        };
+
+        let p_a = make_worker("p-a", WorkerMode::Prefill, false, Some("fp-a"));
+        let p_none = make_worker("p-none", WorkerMode::Prefill, false, None);
+        let d_a = make_worker("d-a", WorkerMode::Decode, true, Some("fp-a"));
+        let d_b = make_worker("d-b", WorkerMode::Decode, true, Some("fp-b"));
+        let d_none = make_worker("d-none", WorkerMode::Decode, true, None);
+        let d_off = make_worker("d-off", WorkerMode::Decode, false, Some("fp-a"));
+
+        assert!(can_use_pd_decode_image_sizes(&p_a, &d_a));
+        assert!(!can_use_pd_decode_image_sizes(&p_a, &d_b));
+        assert!(!can_use_pd_decode_image_sizes(&p_a, &d_none));
+        assert!(!can_use_pd_decode_image_sizes(&p_none, &d_a));
+        assert!(!can_use_pd_decode_image_sizes(&p_none, &d_none));
+        assert!(!can_use_pd_decode_image_sizes(&p_a, &d_off));
     }
 }

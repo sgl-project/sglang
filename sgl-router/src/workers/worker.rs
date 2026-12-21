@@ -57,6 +57,8 @@ pub struct EngineProfile {
     pub prefill_answers_alone: bool,
     /// A PD decode engine accepts metadata-only `sglang-image-size://` URIs.
     pub supports_pd_decode_image_sizes: bool,
+    /// Multimodal preprocessing fingerprint reported by `/server_info`.
+    pub mm_processor_fingerprint: Option<String>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -69,6 +71,7 @@ impl From<WireProtocol> for EngineProfile {
             supports_inline_system: false,
             prefill_answers_alone: false,
             supports_pd_decode_image_sizes: false,
+            mm_processor_fingerprint: None,
         }
     }
 }
@@ -272,6 +275,7 @@ pub struct Worker {
     supports_inline_system: bool,
     prefill_answers_alone: bool,
     supports_pd_decode_image_sizes: bool,
+    mm_processor_fingerprint: Option<String>,
 }
 
 impl Worker {
@@ -295,6 +299,7 @@ impl Worker {
             supports_inline_system,
             prefill_answers_alone,
             supports_pd_decode_image_sizes,
+            mm_processor_fingerprint,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -328,6 +333,7 @@ impl Worker {
             supports_inline_system,
             prefill_answers_alone,
             supports_pd_decode_image_sizes,
+            mm_processor_fingerprint,
         }
     }
 
@@ -357,6 +363,12 @@ impl Worker {
     /// URIs instead of full image payloads, as reported by its `/server_info`.
     pub fn supports_pd_decode_image_sizes(&self) -> bool {
         self.supports_pd_decode_image_sizes
+    }
+
+    /// Multimodal preprocessing fingerprint reported by `/server_info`, used to
+    /// verify P/D preprocess configuration parity.
+    pub fn mm_processor_fingerprint(&self) -> Option<&str> {
+        self.mm_processor_fingerprint.as_deref()
     }
 
     pub fn services(&self) -> BTreeSet<String> {

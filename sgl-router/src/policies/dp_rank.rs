@@ -155,6 +155,7 @@ mod tests {
             supports_inline_system: false,
             prefill_answers_alone: false,
             supports_pd_decode_image_sizes: false,
+            mm_processor_fingerprint: None,
         };
         Worker::with_cb_config(spec, None, profile)
     }
