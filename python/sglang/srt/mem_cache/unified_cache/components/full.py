@@ -263,15 +263,33 @@ class FullComponent(TreeComponent):
                 _, x = heapq.heappop(heap)
                 if x not in self.tree_core.evictable_host_leaves:
                     continue
-                self.tree_core._evict_host_leaf(
-                    x, tracker, device_frees, host_frees, cache_actions=cache_actions
-                )
+                remaining = num_tokens - tracker[ct]
+                keep_len = self.tree_core._host_leaf_tail_trim_keep_len(x, remaining)
+                if keep_len is not None:
+                    self.tree_core._trim_host_leaf_tail(
+                        x, keep_len, tracker, host_frees
+                    )
+                    heapq.heappush(
+                        heap,
+                        (self.session_ref_eviction_strategy(x), x),
+                    )
+                else:
+                    self.tree_core._evict_host_leaf(
+                        x,
+                        tracker,
+                        device_frees,
+                        host_frees,
+                        cache_actions=cache_actions,
+                    )
         finally:
             if not (
                 self.is_evict_device_ongoing
                 and not self.tree_core.enable_session_radix_cache
             ):
                 self._host_eviction_heap = None
+
+    def supports_host_tail_trim(self) -> bool:
+        return type(self) is FullComponent
 
     def acquire_component_lock(
         self,

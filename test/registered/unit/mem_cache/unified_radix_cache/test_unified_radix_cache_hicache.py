@@ -1,7 +1,12 @@
+import shutil
+import tempfile
+import time
 import unittest
 from array import array
 from dataclasses import replace
 from unittest import mock
+
+import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -659,6 +664,106 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
 
         self.assertFalse(cache.tree_core.is_host_evictable_leaf(node))
         self.assertEqual(len(node_children(cache, cache.root_node_handle())), 0)
+        cache.sanity_check()
+
+    @requires(
+        lambda cfg: cfg.components == (ComponentType.FULL,),
+        "Host leaf tail trimming applies only to pure Full-KV trees",
+    )
+    def test_hicache_host_leaf_tail_trim_preserves_prefix_and_loads_back_exact_kv(self):
+        cache, allocator, req_to_token_pool = self._build_hicache_fixture()
+        ps = self.cfg.page_size
+        seq = self._make_seq(1, 4)
+        self._insert(cache, allocator, req_to_token_pool, seq)
+
+        m = match_prefix(cache, seq)
+        node = m.last_device_node
+        dev_indices = node_device_value(cache, node, ComponentType.FULL)
+        for page_idx in range(4):
+            page_slice = dev_indices[page_idx * ps : (page_idx + 1) * ps]
+            self._fill_full_kv(allocator, page_slice, marker=float(10 + page_idx * 4))
+        expected_k, expected_v = self._snapshot_full_kv(
+            allocator, dev_indices[: 2 * ps]
+        )
+
+        self._backup_node(cache, node)
+        cache.evict(EvictParams(num_tokens=len(seq)))
+
+        host_pool = cache.full_kv_pool_host
+        avail_before = host_pool.available_size()
+        # Sub-page shortfall (when ps > 1) rounds up to 2 pages; ps == 1 trims 2 pages directly.
+        shortfall = ps + 1 if ps > 1 else 2
+        evicted = cache.evict_host(shortfall)
+        self.assertEqual(evicted, 2 * ps)
+        self.assertEqual(host_pool.available_size() - avail_before, 2 * ps)
+
+        # Retained 2-page prefix stays on the same H-leaf, matches, and loads back exact KV.
+        self.assertTrue(cache.tree_core.is_host_evictable_leaf(node))
+        self.assertEqual(node_token_ids(cache, node), seq[: 2 * ps])
+
+        followup_seq = seq + self._make_seq(9000, 1)
+        m_after = match_prefix(cache, followup_seq)
+        self.assertEqual(m_after.best_match_node, node)
+        self.assertEqual(m_after.host_hit_length, 2 * ps)
+
+        loaded_indices = self._load_back_node(cache, node)
+        actual_k, actual_v = self._snapshot_full_kv(allocator, loaded_indices)
+        self.assertTrue(torch.equal(actual_k, expected_k))
+        self.assertTrue(torch.equal(actual_v, expected_v))
+
+        # Re-extending under the trimmed prefix (e.g. 2 pages -> 3 pages) stays valid.
+        self._insert(cache, allocator, req_to_token_pool, followup_seq)
+        cache.sanity_check()
+
+    @requires(
+        lambda cfg: cfg.components == (ComponentType.FULL,),
+        "L3 storage guard check on pure Full-KV trees",
+    )
+    def test_hicache_storage_enabled_host_leaf_eviction_does_not_trim_in_place(self):
+        storage_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, storage_dir, True)
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache, storage_backend="file", storage_dir=storage_dir)
+        seq = self._make_seq(1, 4)
+        self._insert(cache, allocator, req_to_token_pool, seq)
+        node = match_prefix(cache, seq).last_device_node
+        self._backup_node(cache, node)
+
+        deadline = time.time() + 10.0
+        while cache.ongoing_backup and time.time() < deadline:
+            cache.drain_storage_control_queues()
+            if cache.ongoing_backup:
+                time.sleep(0.01)
+        cache.drain_storage_control_queues()
+        self.assertFalse(cache.ongoing_backup)
+
+        cache.evict(EvictParams(num_tokens=len(seq)))
+        self.assertTrue(cache.tree_core.is_host_evictable_leaf(node))
+
+        evicted = cache.evict_host(self.cfg.page_size)
+        self.assertEqual(evicted, len(seq))
+        self.assertFalse(cache.tree_core.contains_node(node))
+        cache.sanity_check()
+
+    @requires(
+        lambda cfg: cfg.components != (ComponentType.FULL,),
+        "Hybrid trees keep whole-leaf host eviction",
+    )
+    def test_hicache_hybrid_host_leaf_eviction_does_not_trim_in_place(self):
+        cache, allocator, req_to_token_pool = self._build_hicache_fixture()
+        seq = self._make_seq(1, 4)
+        self._insert(cache, allocator, req_to_token_pool, seq)
+        node = match_prefix(cache, seq).last_device_node
+        leaf_len = node_key_length(cache, node)
+        if not self.cfg.has_swa or self.cfg.sliding_window_size > self.cfg.page_size:
+            self.assertGreater(leaf_len, self.cfg.page_size)
+        self._backup_node(cache, node)
+        cache.evict(EvictParams(num_tokens=len(seq)))
+        self.assertTrue(cache.tree_core.is_host_evictable_leaf(node))
+
+        evicted = cache.evict_host(1)
+        self.assertEqual(evicted, leaf_len)
+        self.assertFalse(cache.tree_core.contains_node(node))
         cache.sanity_check()
 
     @requires_hicache

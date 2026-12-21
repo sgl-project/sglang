@@ -3552,3 +3552,287 @@ fn load_back_commit_without_device_indices_leaves_the_node_evicted() {
     assert!(tc.arena.node(c).evicted());
     assert_eq!(tc.full_evictable_size(), 0);
 }
+
+fn paged_hicache_core(page_size: usize) -> UnifiedTreeCore<Vec<i64>> {
+    let mut tc = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    tc.set_hicache_enabled();
+    tc
+}
+
+#[test]
+fn host_drive_trims_leaf_tail_to_page_aligned_shortfall_and_preserves_recency() {
+    let mut tc = paged_hicache_core(4);
+    let root = tc.arena.root();
+    let victim = tc
+        .arena
+        .alloc_child(
+            root,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            0,
+            None,
+        )
+        .unwrap();
+    let younger = tc
+        .arena
+        .alloc_child(root, vec![91, 92, 93, 94], 0, None)
+        .unwrap();
+    tc.arena.set_host_value(
+        victim,
+        FULL,
+        Tensor::from_slice(&[
+            101i64, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116,
+        ]),
+    );
+    tc.arena
+        .set_host_value(younger, FULL, Tensor::from_slice(&[201i64, 202, 203, 204]));
+    tc.arena.node_mut(victim).last_access_counter = 10;
+    tc.arena.node_mut(younger).last_access_counter = 20;
+    tc.evictable_host_leaves.add(victim);
+    tc.evictable_host_leaves.add(younger);
+    let victim_handle = tc.arena.node(victim).id;
+
+    // 5-token shortfall rounds up to 2 pages (8 tokens), keeping the first 8 tokens in place.
+    let step = tc.drive_host_eviction(FULL, /* num_tokens = */ 5);
+    assert_eq!(step.tracker[&FULL], 8);
+    assert!(step.device_frees.is_empty());
+    assert_eq!(step.host_frees[&FULL].len(), 1);
+    assert!(step.host_frees[&FULL][0].equal(&Tensor::from_slice(&[
+        109i64, 110, 111, 112, 113, 114, 115, 116
+    ])));
+
+    let node = tc.arena.node(victim);
+    assert_eq!(node.id, victim_handle);
+    assert_eq!(node.key, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(node.last_access_counter, 10);
+    assert!(
+        node.try_host_value(FULL)
+            .unwrap()
+            .equal(&Tensor::from_slice(&[
+                101i64, 102, 103, 104, 105, 106, 107, 108
+            ]))
+    );
+    assert!(tc.evictable_host_leaves.contains(victim));
+    assert!(tc.evictable_host_leaves.contains(younger));
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn host_drive_reuses_persistent_heap_across_repeated_trims_during_device_walk() {
+    let mut tc = paged_hicache_core(2);
+    let root = tc.arena.root();
+    let victim = tc
+        .arena
+        .alloc_child(root, vec![1, 2, 3, 4, 5, 6], 0, None)
+        .unwrap();
+    let younger = tc.arena.alloc_child(root, vec![9, 10], 0, None).unwrap();
+    tc.arena.set_host_value(
+        victim,
+        FULL,
+        Tensor::from_slice(&[10i64, 11, 12, 13, 14, 15]),
+    );
+    tc.arena
+        .set_host_value(younger, FULL, Tensor::from_slice(&[90i64, 91]));
+    tc.arena.node_mut(victim).last_access_counter = 1;
+    tc.arena.node_mut(younger).last_access_counter = 50;
+    tc.evictable_host_leaves.add(victim);
+    tc.evictable_host_leaves.add(younger);
+
+    // Keep `full_evict_host_heap` persistent across calls as an active device walk does.
+    tc.evict_device_start(FULL, /* request_cnt = */ 100);
+
+    let step1 = tc.drive_host_eviction(FULL, 2);
+    assert_eq!(step1.tracker[&FULL], 2);
+    assert!(step1.host_frees[&FULL][0].equal(&Tensor::from_slice(&[14i64, 15])));
+    assert_eq!(tc.arena.node(victim).key, vec![1, 2, 3, 4]);
+
+    let step2 = tc.drive_host_eviction(FULL, 2);
+    assert_eq!(step2.tracker[&FULL], 2);
+    assert!(step2.host_frees[&FULL][0].equal(&Tensor::from_slice(&[12i64, 13])));
+    assert_eq!(tc.arena.node(victim).key, vec![1, 2]);
+
+    // Final 2-token budget matches remaining node length -> whole leaf evicted, younger still spared.
+    let step3 = tc.drive_host_eviction(FULL, 2);
+    assert_eq!(step3.tracker[&FULL], 2);
+    assert!(step3.host_frees[&FULL][0].equal(&Tensor::from_slice(&[10i64, 11])));
+    assert!(!tc.evictable_host_leaves.contains(victim));
+    assert!(tc.evictable_host_leaves.contains(younger));
+
+    tc.evict_device_end(FULL);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn host_drive_evicts_leaf_then_trims_exposed_parent_tail() {
+    let mut tc = paged_hicache_core(2);
+    let root = tc.arena.root();
+    let parent = tc
+        .arena
+        .alloc_child(root, vec![1, 2, 3, 4, 5, 6, 7, 8], 0, None)
+        .unwrap();
+    let child = tc
+        .arena
+        .alloc_child(parent, vec![9, 10, 11, 12], 0, None)
+        .unwrap();
+    tc.arena.set_host_value(
+        parent,
+        FULL,
+        Tensor::from_slice(&[101i64, 102, 103, 104, 105, 106, 107, 108]),
+    );
+    tc.arena
+        .set_host_value(child, FULL, Tensor::from_slice(&[201i64, 202, 203, 204]));
+    tc.arena.node_mut(parent).last_access_counter = 5;
+    tc.arena.node_mut(child).last_access_counter = 6;
+    tc.evictable_host_leaves.add(child);
+
+    // Budget 6: child (4) is evicted whole, exposing parent (8), which trims only its tail 2.
+    let step = tc.drive_host_eviction(FULL, /* num_tokens = */ 6);
+    assert_eq!(step.tracker[&FULL], 6);
+    assert_eq!(step.host_frees[&FULL].len(), 2);
+    assert!(step.host_frees[&FULL][0].equal(&Tensor::from_slice(&[201i64, 202, 203, 204])));
+    assert!(step.host_frees[&FULL][1].equal(&Tensor::from_slice(&[107i64, 108])));
+    assert_eq!(tc.arena.node(parent).key, vec![1, 2, 3, 4, 5, 6]);
+    assert!(tc.evictable_host_leaves.contains(parent));
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn host_drive_tail_trim_emits_only_removed_tail_events_and_updates_tlru() {
+    let mut tc = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size: 2,
+            enable_kv_cache_events: true,
+            eviction_policy: "tlru".to_string(),
+            tlru_tail_budget: 4,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    tc.set_hicache_enabled();
+    let ns = crate::node::KeyNamespaceRef::new(Some("lora-a"), Some("salt-1"));
+    tc.insert(&crate::unified_tree_core::InsertParams {
+        rotation_base: None,
+        key: &vec![1, 2, 3, 4, 5, 6],
+        namespace: ns,
+        value: Tensor::from_slice(&[10i64, 11, 12, 13, 14, 15]),
+        mamba_value: None,
+        mamba_host_value: None,
+        allow_missing_mamba: false,
+        prev_prefix_len: 0,
+        swa_evicted_seqlen: 0,
+        swa_branching_seqlen: None,
+        inserted_len: 0,
+        priority: 0,
+        session_id: None,
+        track_adopted_ranges: false,
+    });
+    let leaf_handle = tc
+        .match_prefix(&MatchPrefixParams {
+            key: &vec![1, 2, 3, 4, 5, 6],
+            namespace: ns,
+        })
+        .best_match_node_id;
+    tc.commit_backup(
+        leaf_handle,
+        Tensor::from_slice(&[20i64, 21, 22, 23, 24, 25]),
+        HashMap::new(),
+    )
+    .unwrap();
+    tc.mark_write_through_pending(vec![leaf_handle], leaf_handle)
+        .unwrap();
+    tc.finish_write_through(vec![leaf_handle], leaf_handle)
+        .unwrap();
+    let cpu_stored_hashes = tc
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            KvCacheEvent::BlockStored {
+                block_hashes,
+                medium: StorageMedium::Cpu,
+                ..
+            } => Some(block_hashes),
+            _ => None,
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    assert_eq!(cpu_stored_hashes.len(), 3);
+
+    tc.demote(leaf_handle).unwrap();
+    tc.take_events(); // Clear GPU BlockRemoved.
+
+    let leaf_idx = tc.arena.resolve(leaf_handle).unwrap();
+    assert_eq!(tc.arena.node(leaf_idx).tlru_cached_prefix_len, 6);
+    assert_eq!(tc.arena.node(leaf_idx).tlru_history_len, 6);
+
+    // Trim last 1 page (2 tokens): only page index 2's hash is removed; history stays at 6.
+    let step = tc.drive_host_eviction(FULL, 2);
+    assert_eq!(step.tracker[&FULL], 2);
+    assert_eq!(tc.arena.node(leaf_idx).tlru_cached_prefix_len, 4);
+    assert_eq!(tc.arena.node(leaf_idx).tlru_history_len, 6);
+    let events = tc.take_events();
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        KvCacheEvent::BlockRemoved {
+            block_hashes,
+            medium: StorageMedium::Cpu,
+            extra_key,
+        } => {
+            assert_eq!(block_hashes, &vec![cpu_stored_hashes[2]]);
+            assert_eq!(extra_key.as_deref(), Some("lora-a"));
+        }
+        other => panic!("expected CPU BlockRemoved, got {other:?}"),
+    }
+    tc.sanity_check(&[], &[]);
+
+    // Evicting the remaining 4 tokens emits the first 2 page hashes.
+    let step2 = tc.drive_host_eviction(FULL, usize::MAX);
+    assert_eq!(step2.tracker[&FULL], 4);
+    let events2 = tc.take_events();
+    assert_eq!(events2.len(), 1);
+    match &events2[0] {
+        KvCacheEvent::BlockRemoved {
+            block_hashes,
+            medium: StorageMedium::Cpu,
+            ..
+        } => {
+            assert_eq!(block_hashes, &cpu_stored_hashes[..2].to_vec());
+        }
+        other => panic!("expected CPU BlockRemoved, got {other:?}"),
+    }
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn host_drive_tail_trim_respects_storage_linker_and_dma_guards() {
+    for mode in ["storage", "linker", "buffer_only", "pending_write"] {
+        let mut tc = paged_hicache_core(2);
+        let root = tc.arena.root();
+        let leaf = tc
+            .arena
+            .alloc_child(root, vec![1, 2, 3, 4], 0, None)
+            .unwrap();
+        tc.arena
+            .set_host_value(leaf, FULL, Tensor::from_slice(&[10i64, 11, 12, 13]));
+        tc.evictable_host_leaves.add(leaf);
+
+        match mode {
+            "storage" => tc.set_enable_storage(true),
+            "linker" => tc.set_enable_external_cache_linker(true).unwrap(),
+            "buffer_only" => tc.set_host_memory_buffer_only(),
+            "pending_write" => {
+                tc.arena.node_mut(leaf).write_through_pending_id = Some(999);
+            }
+            _ => unreachable!(),
+        }
+
+        let step = tc.drive_host_eviction(FULL, 2);
+        // Whole-leaf fallback frees all 4 tokens rather than trimming in place.
+        assert_eq!(step.tracker[&FULL], 4, "mode={mode}");
+        assert!(!tc.evictable_host_leaves.contains(leaf), "mode={mode}");
+    }
+}

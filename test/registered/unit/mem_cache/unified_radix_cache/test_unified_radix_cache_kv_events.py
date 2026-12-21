@@ -554,6 +554,37 @@ class TestUnifiedRadixCacheKVEvents(UnifiedRadixCacheKVEventsFixtures, CustomTes
         self.assertCountEqual(self._event_hashes(restored_gpu), stored_hashes)
         self.assertEqual(restored_gpu[0].session_id, "session-a")
 
+    def test_hicache_host_tail_trim_emits_only_removed_tail_blocks(self):
+        cache, allocator, _ = build_fixture(self.cfg, enable_kv_cache_events=True)
+        self._init_hicache(cache)
+        cache.take_events()
+
+        seq = [1, 2, 3, 4, 5, 6]
+        self._insert(cache, allocator, seq)
+        node = self._leaf_for(cache, seq)
+        self._backup_node(cache, node)
+        stored_cpu = self._stored_events(cache, StorageMedium.CPU)
+        cpu_hashes = self._event_hashes(stored_cpu)
+        self.assertEqual(len(cpu_hashes), 3)
+
+        cache.evict(EvictParams(num_tokens=len(seq)))
+        cache.take_events()  # Clear GPU BlockRemoved.
+
+        # Trim 1 page (2 tokens) from the 3-page host leaf.
+        evicted = cache.evict_host(2)
+        self.assertEqual(evicted, 2)
+        removed_tail = self._removed_events(cache, StorageMedium.CPU)
+        self.assertEqual(len(removed_tail), 1)
+        self.assertEqual(removed_tail[0].block_hashes, [cpu_hashes[2]])
+
+        # Evicting the remaining 2 pages emits the surviving prefix block hashes.
+        evicted_rest = cache.evict_host(4)
+        self.assertEqual(evicted_rest, 4)
+        removed_head = self._removed_events(cache, StorageMedium.CPU)
+        self.assertEqual(len(removed_head), 1)
+        self.assertEqual(removed_head[0].block_hashes, cpu_hashes[:2])
+        cache.sanity_check()
+
 
 if __name__ == "__main__":
     unittest.main()

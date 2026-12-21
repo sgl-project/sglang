@@ -1076,6 +1076,17 @@ pub trait ChildKeyType:
         let (head, tail) = self.as_ref().split_at(split_idx);
         (head.to_vec().into(), tail.to_vec().into())
     }
+
+    /// Truncate in place to the first `keep_len` atoms; panics if `keep_len` is
+    /// out of `(0, atom_len)`.
+    fn truncate_prefix(&mut self, keep_len: usize) {
+        let atom_len = self.atom_len();
+        assert!(
+            0 < keep_len && keep_len < atom_len,
+            "truncate_prefix: keep_len {keep_len} out of range (0, {atom_len})"
+        );
+        *self = self.as_ref()[..keep_len].to_vec().into();
+    }
 }
 
 /// a read-only query that can borrow raw inputs without expanding every media token

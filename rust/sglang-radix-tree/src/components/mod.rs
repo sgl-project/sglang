@@ -503,6 +503,12 @@ pub trait TreeComponent<K: ChildKeyType> {
         _cache_actions: &mut CacheActions,
     ) {
     }
+
+    /// Whether a host-only leaf owned solely by this component can release a
+    /// page-aligned tail slice in place instead of evicting the whole leaf.
+    fn supports_host_tail_trim(&self) -> bool {
+        false
+    }
 }
 
 // Tree component types.

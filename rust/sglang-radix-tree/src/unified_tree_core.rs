@@ -3506,6 +3506,104 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
     }
 
+    /// Whether `node_id` can release a page-aligned host tail slice in place:
+    /// host-L2-only tree (no L3 storage, linker, or buffer-only mode), sole
+    /// native Full component, unlocked H-leaf with settled host KV and no
+    /// in-flight copies.
+    pub(crate) fn can_trim_host_leaf_tail_(&self, node_id: NodeIdx_) -> bool {
+        if !self.enable_hicache
+            || self.is_host_memory_buffer_only
+            || self.enable_storage
+            || self.enable_external_cache_linker
+            || self.ongoing_backup_leaf == Some(node_id)
+            || self.components.len() != 1
+            || !self.components[0].supports_host_tail_trim()
+        {
+            return false;
+        }
+        let node = self.arena.node(node_id);
+        if !self.is_evictable_host_leaf_(node)
+            || node.write_through_pending_id.is_some()
+            || node.write_back_queued
+            || node.external_cache_stored
+        {
+            return false;
+        }
+        let node_len = node.key.atom_len();
+        node_len > self.page_size
+            && node_len.is_multiple_of(self.page_size)
+            && node.host_value_len(FULL) == node_len
+    }
+
+    /// Compute the non-empty page-aligned prefix length to retain when trimming
+    /// `node_id` to satisfy `remaining_tokens`, or `None` when whole-leaf
+    /// eviction should run instead.
+    pub(crate) fn host_leaf_tail_trim_keep_len_(
+        &self,
+        node_id: NodeIdx_,
+        remaining_tokens: usize,
+    ) -> Option<usize> {
+        if remaining_tokens == 0 || !self.can_trim_host_leaf_tail_(node_id) {
+            return None;
+        }
+        let node_len = self.arena.node(node_id).key.atom_len();
+        if remaining_tokens >= node_len {
+            return None;
+        }
+        let trim_len = remaining_tokens.div_ceil(self.page_size) * self.page_size;
+        (trim_len < node_len).then_some(node_len - trim_len)
+    }
+
+    /// Release the trailing `node_len - keep_len` host slots of a pure Full KV
+    /// host leaf in place while preserving its prefix, node handle, and recency.
+    pub(crate) fn trim_host_leaf_tail_(
+        &mut self,
+        node_id: NodeIdx_,
+        keep_len: usize,
+        tracker: &mut HashMap<ComponentType, usize>,
+        host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+    ) {
+        assert!(
+            self.can_trim_host_leaf_tail_(node_id),
+            "node {node_id} is not eligible for host tail trimming"
+        );
+        let node_len = self.arena.node(node_id).key.atom_len();
+        assert!(
+            keep_len > 0 && keep_len < node_len && keep_len.is_multiple_of(self.page_size),
+            "trim_host_leaf_tail_: invalid keep_len {keep_len} for node_len {node_len} (page_size={})",
+            self.page_size
+        );
+        let trim_len = node_len - keep_len;
+        let keep_pages = keep_len / self.page_size;
+
+        self.record_remove_event_from_page_(node_id, keep_pages, StorageMedium::Cpu);
+
+        let node_handle = self.arena.node(node_id).id;
+        if let Some(hashes) = self.namespaced_event_hashes.get_mut(&node_handle) {
+            hashes.truncate(keep_pages);
+            hashes.shrink_to_fit();
+        }
+
+        let page_size = self.page_size;
+        let tlru_bookkeeping = self.tlru_bookkeeping;
+        let node = self.arena.node_mut(node_id);
+        let value = node.take_host_value(FULL);
+        let head = value.narrow(0, 0, keep_len as i64).copy();
+        let tail = value.narrow(0, keep_len as i64, trim_len as i64).copy();
+
+        node.key.truncate_prefix(keep_len);
+        let (head_hash, _) =
+            crate::node::split_node_hash_value(node.hash_value.take(), keep_len, page_size);
+        node.hash_value = head_hash;
+        if tlru_bookkeeping {
+            node.tlru_cached_prefix_len -= trim_len;
+        }
+        node.set_host_value(FULL, head);
+
+        host_frees.entry(FULL).or_default().push(tail);
+        *tracker.entry(FULL).or_insert(0) += trim_len;
+    }
+
     /// Release a node's device KV once its host copy exists; the node stays in the
     /// tree, now host-only.
     pub fn demote(&mut self, node_id: NodeId) -> Result<EvictionStepResult, TreeCoreRuntimeError> {
@@ -4237,6 +4335,17 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Queue one BlockRemoved carrying all the node's page hashes; hashes lazily if needed.
     fn record_remove_event_(&mut self, node_id: NodeIdx_, medium: StorageMedium) {
+        self.record_remove_event_from_page_(node_id, 0, medium);
+    }
+
+    /// Queue one BlockRemoved carrying the node's page hashes from `start_page`
+    /// onward; hashes lazily if needed.
+    fn record_remove_event_from_page_(
+        &mut self,
+        node_id: NodeIdx_,
+        start_page: usize,
+        medium: StorageMedium,
+    ) {
         if !self.enable_kv_cache_events {
             return;
         }
@@ -4250,13 +4359,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
         let node = self.arena.node(node_id);
         let num_pages = node.key.atom_len().div_ceil(self.page_size);
+        if start_page >= num_pages {
+            return;
+        }
         let block_hashes: Vec<i64> = if namespaced {
-            self.namespaced_event_hashes[&node.id][..num_pages]
+            self.namespaced_event_hashes[&node.id][start_page..num_pages]
                 .iter()
                 .map(crate::node::hash_digest_to_int64)
                 .collect()
         } else {
-            node.hash_value.as_ref().expect("hashed above")[..num_pages]
+            node.hash_value.as_ref().expect("hashed above")[start_page..num_pages]
                 .iter()
                 .map(|hash| crate::node::hash_str_to_int64(hash))
                 .collect()
