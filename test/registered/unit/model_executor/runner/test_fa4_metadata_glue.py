@@ -29,8 +29,25 @@ from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+class _StubFlashAttentionBackend(FlashAttentionBackend):
+    def __init__(self, fields):
+        for name, value in fields.items():
+            setattr(self, name, value)
+
+
+class _StubDecodeCudaGraphRunner(DecodeCudaGraphRunner):
+    def __init__(self):
+        pass
+
+
+class _StubHybridLinearAttnBackend(HybridLinearAttnBackend):
+    def __init__(self, full_backend, linear_backend):
+        self.full_attn_backend = full_backend
+        self.linear_attn_backend = linear_backend
+        self.attn_backend_list = [full_backend, linear_backend]
+
+
 def _make_fa_backend(**overrides) -> FlashAttentionBackend:
-    backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
     full_to_swa = torch.tensor([0, 10, 20, 30, 40, -1], dtype=torch.int64)
     pool = SimpleNamespace(
         full_to_swa_index_mapping=full_to_swa,
@@ -55,9 +72,7 @@ def _make_fa_backend(**overrides) -> FlashAttentionBackend:
         cuda_graph_swa_out_cache_loc=torch.zeros(12, dtype=torch.int64),
     )
     fields.update(overrides)
-    for name, value in fields.items():
-        setattr(backend, name, value)
-    return backend
+    return _StubFlashAttentionBackend(fields)
 
 
 class TestFlashAttentionDraftMetadataGlueGating(CustomTestCase):
@@ -192,7 +207,7 @@ class TestFlashAttentionGluedSwaRefillParity(CustomTestCase):
 
 class TestGluedDraftReplaySkipsView(CustomTestCase):
     def test_captured_glue_replay_skips_view(self):
-        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner = _StubDecodeCudaGraphRunner()
         runner.capture_forward_mode = ForwardMode.TARGET_VERIFY
         runner.attention_graph_variants = None
         runner.capture_bs = [1, 2, 4]
@@ -228,11 +243,7 @@ class TestGluedDraftReplaySkipsView(CustomTestCase):
 class TestHybridDraftMetadataGlueForwarding(CustomTestCase):
     @staticmethod
     def _make_hybrid(full_backend, linear_backend):
-        hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
-        hybrid.full_attn_backend = full_backend
-        hybrid.linear_attn_backend = linear_backend
-        hybrid.attn_backend_list = [full_backend, linear_backend]
-        return hybrid
+        return _StubHybridLinearAttnBackend(full_backend, linear_backend)
 
     def test_hybrid_accepts_when_both_children_accept(self):
         fa = _make_fa_backend()
