@@ -3,21 +3,22 @@
 Rank r owns rows [r * S, (r + 1) * S) of the step's Tpad = W * S rows (T padded up to a multiple of W). Between
 the collectives each rank keeps a window of S + HALO rows: HALO rows before its block (rank 0: after it), so the
 causal short convolution of its block sees three rows of history. The attention and MoE outputs are reduced with
-a row-block reduce-scatter (QuickReduce INT4) into the window instead of an all-reduce; the attention input is
+a row-block reduce-scatter (QuickReduce at the ROCM_QUICK_REDUCE_QUANTIZATION level: INT4 / INT6 / INT8; exact for NONE or unset) into the window instead of an all-reduce; the attention input is
 computed on the block and all-gathered in FP8 (per-128-channel scales), the MoE input is routed and MX-quantized on the block and its
 packed rows are all-gathered exactly. Conv states are updated by the rank owning each sequence's last row and
 synchronized across ranks once at the end of the forward (decode runs replicated).
 
 It applies on gfx950 with the experts of every layer on AITER's fused MoE, EP over the attention TP ranks (TP > 1),
-to plain extend steps of MIN_TOKENS up to the chunked-prefill size (``wanted`` and ``applies``). It changes the
-numerics: one INT4 quantization per sum instead of two per all-reduce, and the attention input passes
-through FP8.
+to plain extend steps of MIN_TOKENS up to the chunked-prefill size (``wanted`` and ``applies``). At a quantized level it changes the
+numerics: one quantization per sum instead of two per all-reduce, and the attention input passes through FP8;
+with ROCM_QUICK_REDUCE_QUANTIZATION unset or NONE the reduce-scatter and the gather are exact.
 
 The layers' reduce-scatters and gathers run on AITER's FlyDSL row-block collectives (FlyDSLQuickRsAg) where AITER
 has them and they serve the group, else on QuickRsAg (``_Comms``).
 """
 
 import logging
+import os
 from contextlib import contextmanager
 
 import msgspec
@@ -49,6 +50,18 @@ _GATHER_ROW_BYTES = 3 * 2
 _AITER_LEVELS = {FP: "FP", INT8: "INT8", INT6: "INT6", INT4: "INT4", RAW: "RAW"}
 
 
+_QUICK_REDUCE_LEVELS = {"INT4": INT4, "INT6": INT6, "INT8": INT8}
+
+
+def quick_reduce_level() -> int:
+    """The reduce-scatter level SP runs at, from ROCM_QUICK_REDUCE_QUANTIZATION like the quick all-reduce: INT4 /
+    INT6 / INT8 as set, anything else (unset or NONE included) exact (FP), so a server that asked for no
+    quantized quick reduce keeps exact reduces."""
+    return _QUICK_REDUCE_LEVELS.get(
+        os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE"), FP
+    )
+
+
 class _Comms:
     """The layers' collectives (per layer AG RS AG RS) run on AITER's FlyDSLQuickRsAg where ``_aiter_layers``
     finds it, else on one QuickRsAg, whose calls must alternate. The gathers of the final hidden and of any
@@ -60,9 +73,10 @@ class _Comms:
         # PyNccl: exact collectives that CUDA graphs can capture (a torch.distributed collective inside a captured
         # prefill graph trips the NCCL watchdog's event queries: hipErrorCapturedEvent).
         self.pynccl = group.require_pynccl_comm("Inkling2 prefill SP")
+        self.level = quick_reduce_level()
         max_bytes = max_tokens * hidden * _GATHER_ROW_BYTES
-        layers = _aiter_layers(group.cpu_group, self.world, max_bytes)
-        self.layers = layers or QuickRsAg(group.cpu_group, max_bytes, INT4)
+        layers = _aiter_layers(group.cpu_group, self.world, max_bytes, self.level)
+        self.layers = layers or QuickRsAg(group.cpu_group, max_bytes, self.level)
         self.max_tokens = max_tokens
 
 
@@ -84,10 +98,10 @@ class _AiterRsAg:
         return self.engine.all_gather_parts(*parts)
 
 
-def _aiter_layers(group, world: int, max_bytes: int) -> _AiterRsAg | None:
-    """AITER's FlyDSLQuickRsAg at INT4 if this AITER has it and it serves ``world`` ranks here (FlyDSL, gfx950,
-    xGMI, 2, 4 or 8 ranks), else None. Every rank decides the same: ``supported`` reads the node, and the
-    constructor raises on every rank if any rank cannot build, so all ranks fall back together."""
+def _aiter_layers(group, world: int, max_bytes: int, level: int) -> _AiterRsAg | None:
+    """AITER's FlyDSLQuickRsAg at reduce-scatter ``level`` if this AITER has it and it serves ``world`` ranks here
+    (FlyDSL, gfx950, xGMI, 2, 4 or 8 ranks), else None. Every rank decides the same: ``supported`` reads the node,
+    and the constructor raises on every rank if any rank cannot build, so all ranks fall back together."""
     try:
         from aiter.dist.device_communicators.flydsl_backends import FlyDSLQuickRsAg
     except ImportError:
@@ -95,7 +109,7 @@ def _aiter_layers(group, world: int, max_bytes: int) -> _AiterRsAg | None:
     if not FlyDSLQuickRsAg.supported(world):
         return None
     try:
-        engine = FlyDSLQuickRsAg(group, level=_AITER_LEVELS[INT4], max_bytes=max_bytes)
+        engine = FlyDSLQuickRsAg(group, level=_AITER_LEVELS[level], max_bytes=max_bytes)
     except Exception:
         logger.warning(
             "Inkling2 prefill SP: AITER's FlyDSLQuickRsAg failed to build; using QuickRsAg",
@@ -103,7 +117,8 @@ def _aiter_layers(group, world: int, max_bytes: int) -> _AiterRsAg | None:
         )
         return None
     logger.info(
-        "Inkling2 prefill SP: reduce-scatters and gathers on AITER's FlyDSLQuickRsAg (INT4, %.1f MiB inbox)",
+        "Inkling2 prefill SP: reduce-scatters and gathers on AITER's FlyDSLQuickRsAg (%s, %.1f MiB inbox)",
+        _AITER_LEVELS[level],
         engine.inbox_bytes / 2**20,
     )
     return _AiterRsAg(engine)
@@ -210,9 +225,14 @@ class SpStep(msgspec.Struct):
     def gather_attention_input(self, block: torch.Tensor) -> torch.Tensor:
         """gather() of the attention input through FP8 e4m3 rows with per-128-channel scales where the packed format
         takes it (bf16, hidden a multiple of 512): quantized here, the packed bytes all-gathered exactly, the step's
-        rows dequantized to bf16 (n, T, H) / (T, H)."""
+        rows dequantized to bf16 (n, T, H) / (T, H). Exact bf16 when the quick reduce level is FP (see
+        ``quick_reduce_level``)."""
         hidden = block.shape[-1]
-        if block.dtype != torch.bfloat16 or not inkling2_fp8_rows.fits(hidden):
+        if (
+            self.comms.level == FP
+            or block.dtype != torch.bfloat16
+            or not inkling2_fp8_rows.fits(hidden)
+        ):
             return self.gather(block)
         packed = self.comms.layers.all_gather(
             inkling2_fp8_rows.quantize_rows(block.contiguous()), level=RAW
@@ -226,7 +246,7 @@ class SpStep(msgspec.Struct):
         return tuple(f[: self.tokens] for f in full)
 
     def reduce_scatter(self, partial_sums: torch.Tensor) -> torch.Tensor:
-        """(T, H) per-rank partial sums -> this rank's window of the sum (INT4: one quantization per sum)."""
+        """(T, H) per-rank partial sums -> this rank's window of the sum (quantized levels: one quantization per sum)."""
         if partial_sums.dtype != torch.bfloat16:
             partial_sums = partial_sums.to(torch.bfloat16)
         if partial_sums.shape[0] != self.padded:
