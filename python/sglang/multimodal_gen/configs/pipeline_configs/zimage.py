@@ -1,7 +1,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 import math
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, ClassVar
 
 import torch
 import torch.distributed as dist
@@ -23,7 +23,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
 from sglang.multimodal_gen.configs.post_training.pipeline_configs import (
     ZImageRolloutPipelineMixin,
 )
-from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.configs.task_type import ModelTaskType, get_request_task_type
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
     CFGPolicy,
     _apply_cfg_postprocess,
@@ -84,6 +84,10 @@ class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
     cfg_policy: CFGPolicy = field(default_factory=ZImageCFGPolicy)
     should_use_guidance: bool = False
     task_type: ModelTaskType = ModelTaskType.T2I
+    supported_task_types: ClassVar[tuple[ModelTaskType, ...]] = (
+        ModelTaskType.T2I,
+        ModelTaskType.I2I,
+    )
     dit_config: DiTConfig = field(default_factory=ZImageDitConfig)
     vae_config: VAEConfig = field(default_factory=FluxVAEConfig)
     enable_autocast: bool = False
@@ -104,6 +108,20 @@ class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
     PATCH_SIZE: int = 2
     F_PATCH_SIZE: int = 1
     _allow_unpadded_sp: bool = field(default=False, init=False, repr=False)
+
+    def supports_dynamic_batching(self):
+        return True
+
+    def supports_dynamic_batching_for_request(self, batch) -> bool:
+        return get_request_task_type(batch, self) == ModelTaskType.T2I
+
+    def calculate_condition_image_size(self, image, width, height):
+        # Resize once, to the final output size, during img2img latent preparation.
+        return None
+
+    def prepare_calculated_size(self, image):
+        multiple = self.vae_config.get_vae_scale_factor() * self.PATCH_SIZE
+        return max(multiple, image.width), max(multiple, image.height)
 
     def validate_server_args(self, server_args) -> None:
         super().validate_server_args(server_args)

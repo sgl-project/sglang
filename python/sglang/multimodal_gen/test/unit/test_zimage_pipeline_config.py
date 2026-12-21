@@ -1,8 +1,10 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
+from fastapi import HTTPException
+from PIL import Image
 
 from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
     DiffusersGenericPipelineConfig,
@@ -13,13 +15,26 @@ from sglang.multimodal_gen.configs.sample.zimage import (
     ZImageSamplingParams,
     ZImageTurboSamplingParams,
 )
-from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
 from sglang.multimodal_gen.runtime.models.dits.zimage import (
     ZImageRMSNorm,
     ZImageTransformer2DModel,
 )
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
+    FlowMatchEulerDiscreteScheduler,
+)
+from sglang.multimodal_gen.runtime.models.vaes.common import (
+    DiagonalGaussianDistribution,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.input_validation import (
+    InputValidationStage,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.zimage import (
+    ZImageImg2ImgPreparationStage,
+)
 from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 
 
@@ -149,6 +164,172 @@ class TestZImagePipelineConfig(unittest.TestCase):
             with self.subTest(fields=fields):
                 sampling = _build_sampling(server_args, ZImageSamplingParams(), fields)
                 self.assertEqual((sampling.width, sampling.height), expected)
+
+    def test_img2img_request_admission(self) -> None:
+        server_args = _zimage_server_args()
+        config = server_args.pipeline_config
+        t2i = _build_sampling(server_args, ZImageTurboSamplingParams(), {})
+        self.assertEqual(t2i.task_type, ModelTaskType.T2I)
+        self.assertEqual(t2i.num_inference_steps, 9)
+        self.assertTrue(config.supports_dynamic_batching())
+        self.assertTrue(config.supports_dynamic_batching_for_request(t2i))
+
+        form_kwargs = openai_utils.form_model_kwargs(
+            {"strength": "0.4"}, ZImageTurboSamplingParams, "image"
+        )
+        i2i = _build_sampling(
+            server_args,
+            ZImageTurboSamplingParams(),
+            {"image_path": ["input.png"], **form_kwargs},
+        )
+        self.assertEqual(i2i.task_type, ModelTaskType.I2I)
+        self.assertEqual(i2i.strength, 0.4)
+        self.assertFalse(config.supports_dynamic_batching_for_request(i2i))
+
+        for strength in (0, -0.1, 1.1, float("nan"), "invalid"):
+            with (
+                self.subTest(strength=strength),
+                self.assertRaisesRegex(HTTPException, "strength"),
+            ):
+                _build_sampling(
+                    server_args,
+                    ZImageTurboSamplingParams(),
+                    {"image_path": "input.png", "strength": strength},
+                )
+        with self.assertRaisesRegex(HTTPException, "exactly one input image"):
+            _build_sampling(
+                server_args,
+                ZImageTurboSamplingParams(),
+                {"image_path": ["a.png", "b.png"]},
+            )
+        with self.assertRaisesRegex(HTTPException, "progressive_mode"):
+            _build_sampling(
+                server_args,
+                ZImageTurboSamplingParams(),
+                {"image_path": "input.png", "progressive_mode": "dct"},
+            )
+
+    def test_img2img_resolution_uses_input_unless_explicit(self) -> None:
+        server_args = _zimage_server_args()
+        for fields, expected in (
+            ({}, (640, 480)),
+            ({"size": "512x768"}, (512, 768)),
+        ):
+            sampling = _build_sampling(
+                server_args,
+                ZImageTurboSamplingParams(),
+                {"image_path": "input.png", **fields},
+            )
+            batch = Req(sampling_params=sampling)
+            sampling.apply_request_extra(batch)
+            batch.condition_image = Image.new("RGB", (647, 483))
+            with patch.object(PipelineStage, "__init__", return_value=None):
+                stage = InputValidationStage()
+            stage.preprocess_condition_image(batch, server_args, 647, 483)
+            self.assertEqual((batch.width, batch.height), expected)
+
+    def test_img2img_initial_latent_and_schedule(self) -> None:
+        server_args = _zimage_server_args()
+        server_args.component_precisions = {}
+        server_args.disable_autocast = True
+        config = server_args.pipeline_config
+        config.vae_config.arch_config.scaling_factor = 0.5
+        config.vae_config.arch_config.shift_factor = 0.25
+
+        shape = (1, 16, 2, 2)
+        vae = torch.nn.Module()
+        vae.encode = Mock()
+        vae.enable_tiling = Mock()
+        module = ZImageImg2ImgPreparationStage.__module__
+        with patch.object(PipelineStage, "__init__", return_value=None):
+            stage = ZImageImg2ImgPreparationStage(vae)
+        stage.server_args = server_args
+        for strength, start, dtype in (
+            (0.6, 3, torch.bfloat16),
+            (1.0, 0, torch.float32),
+            (0.01, 8, torch.float32),
+        ):
+            with self.subTest(strength=strength):
+                config.vae_precision = "bf16" if dtype == torch.bfloat16 else "fp32"
+                posterior = DiagonalGaussianDistribution(
+                    torch.cat(
+                        [
+                            torch.ones(shape, dtype=dtype),
+                            torch.zeros(shape, dtype=dtype),
+                        ],
+                        dim=1,
+                    )
+                )
+                vae.encode.return_value = SimpleNamespace(latent_dist=posterior)
+                scheduler = FlowMatchEulerDiscreteScheduler(shift=3.0)
+                sigmas = config.prepare_sigmas(None, 9)
+                scheduler.set_timesteps(sigmas=sigmas, device="cpu")
+                full_timesteps = scheduler.timesteps.clone()
+                full_sigmas = scheduler.sigmas.clone()
+                batch = Req(
+                    sampling_params=ZImageTurboSamplingParams(
+                        task_type=ModelTaskType.I2I,
+                        prompt="a cat",
+                        width=16,
+                        height=16,
+                        image_path="input.png",
+                        strength=strength,
+                        num_outputs_per_prompt=2,
+                    ),
+                    condition_image=[Image.new("RGB", (16, 16), "white")],
+                    generator=[
+                        torch.Generator().manual_seed(seed) for seed in (42, 43)
+                    ],
+                    prompt_embeds=[torch.zeros(4, 8, dtype=dtype)],
+                    scheduler=scheduler,
+                    timesteps=scheduler.timesteps,
+                    sigmas=sigmas,
+                )
+                reference_generators = [
+                    torch.Generator().manual_seed(seed) for seed in (42, 43)
+                ]
+                image_latents = (posterior.sample(reference_generators[0]) - 0.25) * 0.5
+                noise = torch.cat(
+                    [
+                        torch.randn(shape, generator=generator, dtype=dtype)
+                        for generator in reference_generators
+                    ]
+                ).unsqueeze(2)
+                sigma = full_sigmas[start].to(dtype=dtype)
+                expected = (
+                    sigma * noise + (1 - sigma) * image_latents.unsqueeze(2)
+                ).float()
+                with patch(
+                    f"{module}.get_local_torch_device", return_value=torch.device("cpu")
+                ):
+                    stage.forward(batch, server_args)
+                torch.testing.assert_close(batch.latents, expected)
+                torch.testing.assert_close(batch.timesteps, full_timesteps[start:])
+                torch.testing.assert_close(scheduler.sigmas, full_sigmas)
+                torch.testing.assert_close(batch.scheduler.sigmas, full_sigmas[start:])
+                self.assertEqual(batch.num_inference_steps, 9 - start)
+                self.assertIsNone(batch.image_latent)
+                torch.testing.assert_close(
+                    vae.encode.call_args.args[0], torch.ones(1, 3, 16, 16, dtype=dtype)
+                )
+                # The common denoiser resets the begin index. Its first step
+                # must still use the retained sigma and the following sigma.
+                batch.scheduler.set_begin_index(0)
+                result = batch.scheduler.step(
+                    torch.ones_like(expected), batch.timesteps[0], batch.latents
+                ).prev_sample
+                torch.testing.assert_close(
+                    result, expected + full_sigmas[start + 1] - full_sigmas[start]
+                )
+                rebuilt = FlowMatchEulerDiscreteScheduler(shift=3.0)
+                rebuilt.set_timesteps(sigmas=batch.sigmas, device="cpu")
+                torch.testing.assert_close(rebuilt.sigmas, full_sigmas[start:])
+
+        vae.encode.reset_mock()
+        t2i = Req(sampling_params=ZImageTurboSamplingParams())
+        self.assertIs(stage.forward(t2i, server_args), t2i)
+        self.assertIsNone(t2i.latents)
+        vae.encode.assert_not_called()
 
     def test_diffusers_backend_keeps_requested_size(self) -> None:
         server_args = _zimage_server_args()

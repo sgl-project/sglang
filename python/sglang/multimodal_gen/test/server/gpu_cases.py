@@ -42,6 +42,7 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     SANA_WM_TI2V_CI_sampling_params,
     T2I_sampling_params,
     T2V_sampling_params,
+    TI2I_sampling_params,
     WAN_2_2_ANIMATE_2_14B_DISTILLED_sampling_params,
     WAN_2_2_ANIMATE_2_14B_sampling_params,
     _make_modelopt_ci_case,
@@ -219,6 +220,22 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
         run_component_accuracy_check=False,
     ),
     # === Text and Image to Image (TI2I) ===
+    DiffusionTestCase(
+        "zimage_image_i2i",
+        DiffusionServerArgs(
+            model_path=DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
+            extras=["--backend", "sglang"],
+        ),
+        replace(
+            TI2I_sampling_params,
+            output_size="512x768",
+            num_outputs_per_prompt=2,
+            extras={"num_inference_steps": 9, "strength": 0.6, "seed": 0},
+        ),
+        run_perf_check=False,
+        run_consistency_check=False,
+        run_component_accuracy_check=False,
+    ),
     DiffusionTestCase(
         "qwen_image_edit_ti2i",
         DiffusionServerArgs(model_path=DEFAULT_QWEN_IMAGE_EDIT_MODEL_NAME_FOR_TEST),

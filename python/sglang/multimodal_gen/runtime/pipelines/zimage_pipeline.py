@@ -10,6 +10,12 @@ from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import 
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     calculate_linear_shift,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.input_validation import (
+    InputValidationStage,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.zimage import (
+    ZImageImg2ImgPreparationStage,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.zimage import (
     ZImageProgressiveDenoisingStage,
 )
@@ -43,10 +49,13 @@ class ZImagePipeline(LoRAPipeline, ComposedPipelineBase):
     ]
 
     def create_pipeline_stages(self, server_args: ServerArgs):
-        self.add_standard_t2i_stages(
-            prepare_extra_timestep_kwargs=[prepare_mu],
-            progressive_denoising_stage_cls=ZImageProgressiveDenoisingStage,
-        )
+        self.add_stage(InputValidationStage())
+        self.add_standard_text_encoding_stage()
+        self.add_standard_timestep_preparation_stage(prepare_extra_kwargs=[prepare_mu])
+        self.add_stage(ZImageImg2ImgPreparationStage(vae=self.get_module("vae")))
+        self.add_standard_latent_preparation_stage()
+        self.add_progressive_denoising_stage(ZImageProgressiveDenoisingStage)
+        self.add_standard_decoding_stage()
 
 
 EntryClass = ZImagePipeline
