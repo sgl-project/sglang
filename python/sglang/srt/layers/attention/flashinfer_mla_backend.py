@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.runtime_context import (
     get_buffer,
     get_disagg,
@@ -236,6 +238,22 @@ class FlashInferMLAAttnBackend(AttentionBackend):
     # Set by the trtllm/flashmla/cutedsl multi-step drafts; this class's own one
     # leaves it None, since it passes each step lengths that hold its drafts.
     speculative_step_id: Optional[int] = None
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        if sub_pool != IdSpaceKind.FULL:
+            return None
+        meta = self.forward_metadata
+        if isinstance(meta, PrefillMetadata) and meta.use_ragged:
+            # Eager ragged MLA is only used for an empty prefix. The updater
+            # filled zero offsets but did not plan the paged wrapper.
+            ptr = self.kv_indptr[: batch.batch_size + 1]
+            return PhysicalRows.packed(ptr[:0], ptr)
+        wrapper = (
+            meta.decode_wrapper
+            if isinstance(meta, DecodeMetadata)
+            else meta.prefill_wrapper
+        )
+        return PhysicalRows.packed(wrapper._kv_indices_buf, wrapper._kv_indptr_buf)
 
     def __init__(
         self,

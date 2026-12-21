@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kernels.kv_canary._constants import ANY_LABEL_ROWS
 from sglang.test.kernels.kv_canary._differential import _run_both_plan
 from sglang.test.kernels.kv_canary._fixtures import (
     allocate_plan_pair,
@@ -43,6 +44,7 @@ class PlanFuzzInputs:
     write_req_capacity: int
     req_to_verify_expected_tokens: Optional[torch.Tensor]
     kv_token_id_vs_position_offset: int
+    num_label_rows: int
 
 
 def _draw_random_plan_inputs(rng: random.Random) -> PlanFuzzInputs:
@@ -119,6 +121,9 @@ def _draw_random_plan_inputs(rng: random.Random) -> PlanFuzzInputs:
     else:
         full_to_swa = None
 
+    # Rows past the band's label rows resolve to none, like unmapped ids.
+    num_label_rows = rng.choice([ANY_LABEL_ROWS, pool_size // 2, pool_size + 1])
+
     expected_pool_present = rng.random() < 0.5
     kv_token_id_vs_position_offset = rng.choice([0, 1])
     expected_pool: Optional[torch.Tensor]
@@ -151,6 +156,7 @@ def _draw_random_plan_inputs(rng: random.Random) -> PlanFuzzInputs:
         write_req_capacity=write_req_capacity,
         req_to_verify_expected_tokens=expected_pool,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,
+        num_label_rows=num_label_rows,
     )
 
 
@@ -178,6 +184,7 @@ def _run_one(inputs: PlanFuzzInputs) -> tuple:
         full_to_swa_index_mapping=inputs.full_to_swa_index_mapping,
         req_to_verify_expected_tokens=inputs.req_to_verify_expected_tokens,
         kv_token_id_vs_position_offset=inputs.kv_token_id_vs_position_offset,
+        num_label_rows=inputs.num_label_rows,
     )
     PlanInvariants.assert_all(
         verify_plan=triton_v,

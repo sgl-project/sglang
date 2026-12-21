@@ -65,6 +65,9 @@ def _draw_random_verify_inputs(rng: random.Random) -> VerifyFuzzInputs:
     src_count = rng.choice([1, 2, 4])
     page_size = rng.choice([1, 16])
     bytes_per = rng.choice([16, 64, 128])
+    # Some sources keep a slot's bytes in segments, as an HND page keeps one per head.
+    num_segments = rng.choice([1, 1, 2, 3])
+    segment_gap = rng.choice([0, 16])
     kernel_kind = rng.choice(list(CanaryLaunchTag))
     plan_size = rng.randint(0, 32)
     num_slots = max(plan_size + 8, 16)
@@ -72,11 +75,14 @@ def _draw_random_verify_inputs(rng: random.Random) -> VerifyFuzzInputs:
 
     sources_cuda = make_real_kv_sources(
         count=src_count,
-        num_bytes_per_token=bytes_per,
+        token_stride_bytes=bytes_per,
         page_size=page_size,
         num_slots=num_slots,
         device=_DEVICE,
         rng=rng,
+        fill_strategy="random_bytes",
+        num_segments=num_segments,
+        segment_gap=segment_gap,
     )
     sources_ref = clone_real_kv_sources(sources_cuda)
 
@@ -108,7 +114,7 @@ def _draw_random_verify_inputs(rng: random.Random) -> VerifyFuzzInputs:
 
     # Inject prev_slot == TOKEN_TO_KV_SLOT_PADDING into ~15% of entries so the differential
     # harness exercises the chain-check-skip branch (added for SWA-evicted ancestor handling).
-    # Done AFTER stamp_clean_chain so the stored prev_hash on those slots is still chain-clean;
+    # Done AFTER stamp_clean_chain so the stored prefix_hash on those slots is still chain-clean;
     # the kernel must rely on prev_slot==padding (not on stored hash) to decide whether to skip.
     for i in range(plan_size):
         if rng.random() < 0.15:
@@ -192,6 +198,7 @@ def _summarize(inputs: VerifyFuzzInputs) -> str:
         f"plan_size={n_active} kind={inputs.kernel_kind.name} "
         f"hash_mode={inputs.real_kv_hash_mode.name} "
         f"sources={len(inputs.real_kv_sources_cuda)} "
+        f"segments={inputs.real_kv_sources_cuda[0].num_segments} "
         f"ring={inputs.ring_capacity} "
         f"check_token={inputs.check_verify_expected_token}"
     )

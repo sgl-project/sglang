@@ -48,6 +48,7 @@ from sglang.kernels.ops.attention.utils import (
     mla_quantize_and_rope_for_fp8,
     mla_quantize_without_rope_for_fp8,
 )
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
@@ -63,6 +64,7 @@ from sglang.srt.layers.attention.kv_shard_hooks import (
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.dcp.layout import get_dcp_lens, is_mla_dcp_lse_base_on_e
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_row_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -220,6 +222,18 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
     def update_verify_buffers_to_fill_after_draft(self, spec_info, cuda_graph_bs):
         pass
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        fm = batch.forward_mode
+        if sub_pool != IdSpaceKind.FULL:
+            return None
+        if fm.is_decode_or_idle() or fm.is_target_verify() or fm.is_draft_extend_v2():
+            return PhysicalRows.table(
+                self._decode_metadata(batch).block_kv_indices, self.page_size
+            )
+        if self.forward_prefill_metadata.fallback_to_flashinfer_impl:
+            return super().physical_rows(batch)
+        return None
 
     def __init__(
         self,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
@@ -360,6 +362,38 @@ class FlashInferAttnBackend(AttentionBackend):
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+
+    draft_sink_tokens: int = 0
+    draft_suffix_tokens: int = 0
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        if sub_pool not in (IdSpaceKind.FULL, IdSpaceKind.SLIDING_WINDOW):
+            return None
+        window = sub_pool == IdSpaceKind.SLIDING_WINDOW
+        meta = self.forward_metadata
+        wrappers = (
+            meta.decode_wrappers
+            if isinstance(meta, DecodeMetadata)
+            else meta.prefill_wrappers
+        )
+        if not wrappers or (window and len(wrappers) < 2):
+            return None
+        # The wrapper may have copied the input into graph-owned storage.
+        wrapper = wrappers[0 if window else -1]
+        # Crop starts are temporary. The wrapper's live indptr survives replay.
+        # A ragged prefill handles the queries outside its paged prefix.
+        origin = None
+        if window:
+            prefix_only = not isinstance(meta, DecodeMetadata) and meta.use_ragged
+            origin = "prefix_end" if prefix_only else "query_end"
+        return PhysicalRows.packed(
+            wrapper._paged_kv_indices_buf,
+            wrapper._paged_kv_indptr_buf,
+            stores=meta.swa_out_cache_loc if window else None,
+            origin=origin,
+            sink_tokens=0 if window else self.draft_sink_tokens,
+            suffix_tokens=0 if window else self.draft_suffix_tokens,
+        )
 
     def __init__(
         self,
@@ -935,7 +969,10 @@ class FlashInferAttnBackend(AttentionBackend):
                 "disable SGLANG_RAGGED_VERIFY_MODE for this configuration."
             )
 
-        if in_capture:
+        # Full prefill runs eager consumers around the captured body. Rebind
+        # its wrappers even after an intervening eager launch changed metadata.
+        bind_metadata = in_capture or forward_mode.is_extend_or_draft_extend_or_mixed()
+        if bind_metadata:
             num_tokens = forward_batch.positions.numel()
             self._prepare_cuda_graph_metadata(bs, num_tokens, forward_mode, spec_info)
 
@@ -1094,7 +1131,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 swa_out_cache_loc[:n].copy_(
                     self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
                 )
-            if in_capture:
+            if bind_metadata:
                 self.forward_metadata.swa_out_cache_loc = swa_out_cache_loc[:n]
 
     def _prepare_dequant_workspace_metadata_for_extend(
@@ -2809,6 +2846,10 @@ class FlashInferMultiStepDraftBackend:
         self.draft_window_size, self.draft_sink_size = resolve_draft_decode_window(
             model_runner
         )
+        if self.draft_window_size:
+            for step, backend in enumerate(self.attn_backends):
+                backend.draft_sink_tokens = self.draft_sink_size
+                backend.draft_suffix_tokens = self.draft_window_size + step
         self.runner_ids = model_runner.runner_ids
 
     def _step_writes(self, forward_batch, step: int):

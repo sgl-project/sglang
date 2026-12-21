@@ -16,6 +16,7 @@ from typing import (
 
 import torch
 
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.configs.model_config import (
     dsa_draft_shards_under_dcp,
     dsa_shared_kv_providers,
@@ -883,6 +884,14 @@ class DeepseekSparseAttnBackend(
         from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
 
         return get_mla_metadata(**kwargs)
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        if sub_pool != IdSpaceKind.FULL or self.dsa_index_kpool != 1:
+            return None
+        meta = self.forward_metadata
+        if meta.page_table_1 is not None:
+            return PhysicalRows.table(meta.page_table_1, 1)
+        return PhysicalRows.table(meta.real_page_table, self.real_page_span)
 
     def __init__(
         self,

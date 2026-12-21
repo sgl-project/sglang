@@ -7,7 +7,12 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.pp_fixture import CanaryPPFixture
 
 register_cuda_ci(est_time=219, stage="extra-a", runner_config="2-gpu-large")
-register_amd_ci(est_time=320, stage="extra-a", runner_config="2-gpu-large-amd")
+register_amd_ci(
+    est_time=320,
+    stage="extra-a",
+    runner_config="2-gpu-large-amd",
+    disabled="Static KV canary excludes ROCm in the first release (#57766)",
+)
 
 
 class TestPPBaselineSwa(CanaryPPFixture):
