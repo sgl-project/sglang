@@ -91,6 +91,8 @@ class _StreamedReq(FakeReq):
             skip_special_tokens=True,
             spaces_between_special_tokens=True,
             no_stop_trim=False,
+            stop_strs=[],
+            stop_regex_strs=[],
         )
         self.output_ids = self.output_ids_through_stop = array("q", output_ids)
         self.send_token_offset = 0

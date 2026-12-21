@@ -1,6 +1,10 @@
+import random
 import unittest
 from array import array
 from unittest import mock
+
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from transformers import PreTrainedTokenizerFast
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -9,6 +13,10 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs
 from sglang.srt.managers import multi_tokenizer_mixin
+from sglang.srt.managers.detokenize_byte_tables import (
+    _bytes_to_unicode,
+    build_byte_tables,
+)
 from sglang.srt.managers.detokenizer_manager import DetokenizerManager
 from sglang.srt.managers.incremental_detokenize import (
     DetokenizeHeader,
@@ -43,13 +51,16 @@ class _Tokenizer:
         return [self.decode(ids, **kwargs) for ids in ids_list]
 
 
-def _header(prompt_tail_ids, *, skip_special_tokens=True, ipc="worker-a"):
+def _header(
+    prompt_tail_ids, *, skip_special_tokens=True, ipc="worker-a", has_stop_strs=False
+):
     return DetokenizeHeader(
         prompt_tail_ids=array("q", prompt_tail_ids),
         skip_special_tokens=skip_special_tokens,
         spaces_between_special_tokens=True,
         no_stop_trim=False,
         http_worker_ipc=ipc,
+        has_stop_strs=has_stop_strs,
     )
 
 
@@ -342,6 +353,269 @@ class TestDetokenizeState(CustomTestCase):
         ):
             out = detok.handle_batch_token_id_out(evicted_finish)
         self.assertEqual(out.finished_reasons[0], {"type": "stop", "matched": "E[0-9]"})
+
+
+class _RewritingTokenizer(PreTrainedTokenizerFast):
+    """A remote-code style tokenizer whose decode rewrites its text."""
+
+    rewrite = staticmethod(lambda text, skip_special_tokens: text)
+
+    def decode(self, token_ids, skip_special_tokens=False, **kwargs):
+        text = super().decode(
+            token_ids, skip_special_tokens=skip_special_tokens, **kwargs
+        )
+        if isinstance(text, list):  # batch_decode passes the whole batch
+            return [self.rewrite(t, skip_special_tokens) for t in text]
+        return self.rewrite(text, skip_special_tokens)
+
+
+class _BatchRewritingTokenizer(PreTrainedTokenizerFast):
+    """A tokenizer whose batched decode alone renders an added token apart."""
+
+    def batch_decode(self, sequences, **kwargs):
+        texts = super().batch_decode(sequences, **kwargs)
+        return [text.replace("<tool>", "[tool]") for text in texts]
+
+
+def _byte_level_tokenizer(
+    *, decoder=None, clean_up_spaces=False, cls=PreTrainedTokenizerFast, rewrite=None
+):
+    """A small byte-level BPE tokenizer, with a special and an added token."""
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoder or decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=320,
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        special_tokens=["<|eot|>"],
+        show_progress=False,
+    )
+    corpus = ["hello world, it's 中文测试 🎉🎉 שלום עולם ကမ္ဘာပေါ် ab STOP"] * 4
+    tok.train_from_iterator(corpus, trainer)
+    tok.add_tokens(["<tool>"])
+    tokenizer = cls(
+        tokenizer_object=tok,
+        eos_token="<|eot|>",
+        clean_up_tokenization_spaces=clean_up_spaces,
+        # transformers skips the cleanup for BPE unless forced.
+        clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output=clean_up_spaces,
+    )
+    if rewrite is not None:
+        tokenizer.rewrite = rewrite
+    return tokenizer
+
+
+def _byte_id(tokenizer, byte: int) -> int:
+    return tokenizer.convert_tokens_to_ids(_bytes_to_unicode()[byte])
+
+
+def _stream(
+    detok,
+    rows,
+    *,
+    skip_special_tokens=True,
+    finished_reason=None,
+    prompt_tail_ids=(),
+    has_stop_strs=False,
+):
+    """Send rows as one request's outputs; the last row finishes it."""
+    sent, texts = {}, []
+    for i, ids in enumerate(rows):
+        header = (
+            _header(
+                list(prompt_tail_ids),
+                skip_special_tokens=skip_special_tokens,
+                has_stop_strs=has_stop_strs,
+            )
+            if i == 0
+            else None
+        )
+        last = i == len(rows) - 1
+        obj = _output(sent, [("r", ids, header, last)])
+        if last and finished_reason is not None:
+            obj.finished_reasons = [dict(finished_reason)]
+        texts += detok.handle_batch_token_id_out(obj).output_strs
+    return texts
+
+
+class TestByteTables(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.tokenizer = _byte_level_tokenizer()
+        cls.tables, cls.summary = build_byte_tables(cls.tokenizer)
+
+    def setUp(self) -> None:
+        self.enterContext(get_context().override_server_args(kv_canary="none"))
+        self.assertIsNotNone(self.tables, self.summary)
+
+    def _detok(self, tokenizer=None):
+        detok = _detokenizer()
+        detok.tokenizer = tokenizer or self.tokenizer
+        detok.byte_tables = self.tables
+        return detok
+
+    def test_byte_level_streams_equal_a_one_shot_decode(self):
+        """Rows of any size, cut anywhere inside a character, with special and
+        added tokens and invalid bytes, stream the one-shot decode."""
+        tok = self.tokenizer
+        n = len(tok)
+        weighted = [_byte_id(tok, b) for b in range(256)]
+        weighted += tok.convert_tokens_to_ids(["<|eot|>", "<tool>"])
+        rng = random.Random(0)
+        for case in range(200):
+            ids = [
+                rng.choice(weighted) if rng.random() < 0.4 else rng.randrange(n)
+                for _ in range(rng.randint(1, 60))
+            ]
+            rows, rest = [], ids
+            while rest:
+                width = rng.randint(1, 9)
+                rows.append(rest[:width])
+                rest = rest[width:]
+            for skip in (True, False):
+                with self.subTest(case=case, skip_special_tokens=skip):
+                    texts = _stream(self._detok(), rows, skip_special_tokens=skip)
+                    self.assertEqual(
+                        "".join(texts), tok.decode(ids, skip_special_tokens=skip)
+                    )
+
+    def test_text_that_never_completes_decodes_only_each_rows_ids(self):
+        """A long run of skipped special tokens or stray bytes never sends a
+        row's window back to the tokenizer, so no row costs the run's length."""
+        tok = self.tokenizer
+        eot = tok.convert_tokens_to_ids("<|eot|>")
+        stray = _byte_id(tok, 0x80)
+        rows = [[eot] * 16] * 100 + [[stray] * 16] * 100
+        with (
+            mock.patch.object(
+                tok, "decode", side_effect=AssertionError("decoded a window")
+            ),
+            mock.patch.object(
+                tok, "batch_decode", side_effect=AssertionError("decoded a window")
+            ),
+        ):
+            texts = _stream(self._detok(), rows)
+        self.assertEqual("".join(texts), "\ufffd" * 1600)
+
+    def test_a_row_ending_inside_a_character_waits_for_its_stop_string(self):
+        """The text of a row cut inside a character waits, since it may begin a
+        stop string; the finished row trims the whole stop string."""
+        tok = self.tokenizer
+        head = tok.encode("ab ST", add_special_tokens=False)
+        tail = tok.encode("OP", add_special_tokens=False)
+        rows = [head + [_byte_id(tok, 0xC3)], [_byte_id(tok, 0xA9)] + tail]
+        texts = _stream(
+            self._detok(),
+            rows,
+            finished_reason={"type": "stop", "matched": "ST\u00e9OP"},
+            has_stop_strs=True,
+        )
+        self.assertEqual(texts, ["", "ab "])
+
+    def test_a_row_ending_in_an_invalid_byte_waits_for_a_stop_regex(self):
+        """A stop regex can match U+FFFD, and the scheduler checks no regex
+        prefix, so text ending in one waits; the finished row trims it."""
+        tok = self.tokenizer
+        rows = [
+            tok.encode("ab ST", add_special_tokens=False) + [_byte_id(tok, 0x80)],
+            [tok.convert_tokens_to_ids("<|eot|>")],
+            tok.encode("OP", add_special_tokens=False),
+        ]
+        texts = _stream(
+            self._detok(),
+            rows,
+            finished_reason={
+                "type": "stop",
+                "matched": "ST.OP",
+                "_trim_str": "ST\ufffdOP",
+            },
+            has_stop_strs=True,
+        )
+        self.assertEqual(texts, ["", "", "ab "])
+
+    def test_without_stop_strings_a_cut_row_sends_its_whole_characters(self):
+        tok = self.tokenizer
+        rows = [
+            tok.encode("ab ", add_special_tokens=False) + [_byte_id(tok, 0xC3)],
+            [_byte_id(tok, 0xA9)] + tok.encode(" x", add_special_tokens=False),
+        ]
+        self.assertEqual(_stream(self._detok(), rows), ["ab ", "\u00e9 x"])
+
+    def test_a_held_run_of_cut_characters_streams_a_one_shot_decode(self):
+        tok = self.tokenizer
+        rows = [[_byte_id(tok, 0xC3)]] * 300 + [[_byte_id(tok, 0xA9)]]
+        texts = _stream(self._detok(), rows, has_stop_strs=True)
+        self.assertEqual(texts[:-1], [""] * 300)
+        self.assertEqual(texts[-1], tok.decode(sum(rows, [])))
+
+    def test_the_prompt_tail_is_context_not_text(self):
+        """Output text starts after the context; a character the context cut
+        belongs to the context, as in the window path."""
+        tok = self.tokenizer
+        hi = tok.encode("hi ", add_special_tokens=False)
+        ab = tok.encode("ab", add_special_tokens=False)
+        zhong = [_byte_id(tok, b) for b in "\u4e2d".encode()]
+        cases = [
+            (hi, [ab], "ab"),
+            (hi + zhong[:2], [[zhong[2]] + ab], "ab"),
+            (hi + zhong[:1], [[zhong[1]], [zhong[2]] + ab], "ab"),
+            # A surrogate prefix: one cut, two replacement characters.
+            (hi + [_byte_id(tok, 0xED), _byte_id(tok, 0xA0)], [ab], "ab"),
+            (hi + [_byte_id(tok, 0xED)], [[_byte_id(tok, 0xA0)] + ab], "\ufffdab"),
+        ]
+        for prompt_tail_ids, rows, want in cases:
+            with self.subTest(prompt_tail_ids=prompt_tail_ids):
+                texts = _stream(self._detok(), rows, prompt_tail_ids=prompt_tail_ids)
+                self.assertEqual("".join(texts), want)
+
+    def test_a_matched_stop_token_is_trimmed_with_special_tokens_kept(self):
+        tok = self.tokenizer
+        eot = tok.convert_tokens_to_ids("<|eot|>")
+        rows = [tok.encode("hello", add_special_tokens=False), [eot]]
+        texts = _stream(
+            self._detok(),
+            rows,
+            skip_special_tokens=False,
+            finished_reason={"type": "stop", "matched": eot},
+        )
+        self.assertEqual(texts, ["hello", ""])
+
+    def test_tokenizers_the_tables_cannot_cover_get_none(self):
+        cases = {
+            "not ByteLevel": _byte_level_tokenizer(decoder=decoders.Metaspace()),
+            "space cleanup": _byte_level_tokenizer(clean_up_spaces=True),
+            "not fast": _Tokenizer(),
+            "decode differs": _byte_level_tokenizer(
+                cls=_RewritingTokenizer,
+                rewrite=lambda text, skip: text.replace("<tool>", "[tool]"),
+            ),
+            "a lone id decodes differently": _byte_level_tokenizer(
+                cls=_RewritingTokenizer,
+                rewrite=lambda text, skip: (
+                    "[tool]" if not skip and text == "<tool>" else text
+                ),
+            ),
+            "batched decode differs": _byte_level_tokenizer(
+                cls=_BatchRewritingTokenizer
+            ),
+            "added ids decode together": _byte_level_tokenizer(
+                cls=_RewritingTokenizer,
+                rewrite=lambda text, skip: text.replace(
+                    "<tool><|eot|>", "<tool> <|eot|>"
+                ),
+            ),
+        }
+        for name, tok in cases.items():
+            with self.subTest(name):
+                tables, summary = build_byte_tables(tok)
+                self.assertIsNone(tables, summary)
+
+    def test_the_switch_off_keeps_the_window(self):
+        detok = self._detok()
+        with envs.SGLANG_DETOKENIZER_BYTE_TABLES.override(False):
+            self.assertIsNone(detok._init_byte_tables())
+        self.assertIsNotNone(detok._init_byte_tables())
 
 
 if __name__ == "__main__":

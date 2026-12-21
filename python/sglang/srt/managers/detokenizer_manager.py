@@ -15,6 +15,7 @@
 
 import logging
 import signal
+import time
 import traceback
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple, Union
@@ -34,6 +35,7 @@ from sglang.srt.hf_transformers import get_tokenizer
 from sglang.srt.kv_canary.perturb.detokenizer import (
     maybe_perturb_batch_token_id_out,
 )
+from sglang.srt.managers.detokenize_byte_tables import ByteTables, build_byte_tables
 from sglang.srt.managers.incremental_detokenize import (
     DETOKENIZER_MAX_STATES,
     DetokenizeHeader,
@@ -79,6 +81,9 @@ logger = logging.getLogger(__name__)
 
 class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
     """DetokenizerManager is a process that detokenizes the token ids."""
+
+    # None: rows re-decode a window of ids (DetokenizeState.step).
+    byte_tables: Optional[ByteTables] = None
 
     def __init__(
         self,
@@ -126,6 +131,25 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 self.vocab_size = len(self.tokenizer)
             except TypeError:
                 self.vocab_size = getattr(self.tokenizer, "vocab_size", None)
+            self.byte_tables = self._init_byte_tables()
+
+    def _init_byte_tables(self) -> Optional[ByteTables]:
+        if not envs.SGLANG_DETOKENIZER_BYTE_TABLES.get():
+            logger.info(
+                "Detokenizer: rows re-decode windows "
+                "(SGLANG_DETOKENIZER_BYTE_TABLES is off)"
+            )
+            return None
+        start = time.perf_counter()
+        tables, summary = build_byte_tables(self.tokenizer)
+        if tables is None:
+            logger.info(f"Detokenizer: rows re-decode windows ({summary})")
+        else:
+            logger.info(
+                f"Detokenizer: rows decode their own ids ({summary}, "
+                f"{time.perf_counter() - start:.1f} s)"
+            )
+        return tables
 
     def init_running_status(self, server_args: ServerArgs):
         self.detokenize_state_table = DetokenizeStateTable(
@@ -325,6 +349,8 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
     def _decode_batch_token_id_output(
         self, recv_obj: BatchTokenIDOutput, states: List[Optional[DetokenizeState]]
     ):
+        if self.byte_tables is not None:
+            return self._decode_rows_from_bytes(recv_obj, states)
         bs = len(recv_obj.rids)
 
         read_ids, surr_ids, skip_list, space_list = [], [], [], []
@@ -389,6 +415,29 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 finished_reason.pop("_trim_str", None)
                 finished_reason.pop("_trim_suffix_len", None)
 
+        return output_strs
+
+    def _decode_rows_from_bytes(
+        self, recv_obj: BatchTokenIDOutput, states: List[Optional[DetokenizeState]]
+    ) -> List[str]:
+        output_strs = []
+        for i, s in enumerate(states):
+            finished_reason = recv_obj.finished_reasons[i]
+            if s is None:
+                output_strs.append("")
+            else:
+                if finished_reason is not None:
+                    self.detokenize_state_table.release(recv_obj.rids[i])
+                output_strs.append(
+                    s.step_bytes(
+                        byte_tables=self.byte_tables,
+                        finished_reason=finished_reason,
+                        trim_matched_stop=self.trim_matched_stop,
+                    )
+                )
+            if isinstance(finished_reason, dict):
+                finished_reason.pop("_trim_str", None)
+                finished_reason.pop("_trim_suffix_len", None)
         return output_strs
 
     @staticmethod
