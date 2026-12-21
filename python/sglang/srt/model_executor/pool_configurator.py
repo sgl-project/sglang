@@ -83,8 +83,8 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_schedule,
     get_spec,
+    is_config_caller_supplied,
     max_speculative_num_draft_tokens,
-    swa_full_tokens_ratio_caller_supplied,
 )
 from sglang.srt.utils.common import ceil_align, ceil_div
 from sglang.srt.utils.device import is_float4_e2m1fn_x2, is_hip, is_npu
@@ -1037,7 +1037,6 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
         self._attn_dp_size = getattr(kvc, "attn_dp_size", 1) or 1
-        self._last_profiled_swa_cap: Optional[int] = None
         model_config = kvc.model_config
         kv_cache_dtype = kvc.kv_cache_dtype
         kv_size = torch._utils._element_size(kv_cache_dtype)
@@ -1282,12 +1281,16 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             )
 
     def _should_apply_swa_concurrency_floor(self) -> bool:
+        # Skip when --context-length is explicit so full-KV scheduling headroom
+        # stays untouched and swa_tokens remains a pure function of full_tokens
+        # across PP stages and post-capture resizing.
         return (
             self._full_layers_num > 0
             and not self._enable_unified_memory
             and self._sliding_window_size is not None
             and self._sliding_window_size > 0
-            and not swa_full_tokens_ratio_caller_supplied()
+            and get_model().context_length is None
+            and not is_config_caller_supplied("swa_full_tokens_ratio")
         )
 
     def _swa_concurrency_floor_tokens(self, full_tokens: int, page_size: int) -> int:
@@ -1421,8 +1424,6 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         # (raised to the concurrency floor when ratio was not caller-supplied).
         full_tokens = align_page_size(max_total_num_tokens)
         swa_tokens = self._swa_tokens_for_full(full_tokens, page_size)
-        if self._last_profiled_swa_cap is not None:
-            swa_tokens = min(swa_tokens, self._last_profiled_swa_cap)
 
         return self._finalize_hybrid_swa_sizes(full_tokens, swa_tokens)
 
@@ -1474,7 +1475,6 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
-        self._last_profiled_swa_cap = None
         available_bytes = self._budget_after_request_slots(available_bytes)
         if self._enable_unified_memory and self._full_layers_num > 0:
             max_total_num_tokens = self._max_unified_full_tokens(
@@ -1503,7 +1503,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             st = self._swa_tokens_for_full(ft, page_size)
             return ft * full_row_bytes + st * swa_row_bytes
 
-        max_pages = int(available_bytes // full_row_bytes) // page_size
+        # Cap at base_full so both full_tokens and swa_tokens stay monotonically
+        # non-decreasing in available_bytes across the fast-path crossover.
+        max_pages = base_full // page_size
         full_pages = (
             bisect_right(range(max_pages + 1), available_bytes, key=allocation_bytes)
             - 1
@@ -1511,24 +1513,6 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         full_tokens = max(full_pages, 0) * page_size
         swa_tokens = self._swa_tokens_for_full(full_tokens, page_size)
 
-        explicit_ctx_len = get_model().context_length
-        if explicit_ctx_len is not None and explicit_ctx_len > 0:
-            min_full = min(
-                base_full, ceil_align(explicit_ctx_len, page_size) + page_size
-            )
-            if full_tokens < min_full:
-                full_tokens = min_full
-                rem_bytes = max(int(available_bytes - full_tokens * full_row_bytes), 0)
-                swa_tokens = min(
-                    full_tokens,
-                    max(
-                        (int(full_tokens * self._swa_full_tokens_ratio) // page_size)
-                        * page_size,
-                        (rem_bytes // swa_row_bytes // page_size) * page_size,
-                    ),
-                )
-
-        self._last_profiled_swa_cap = swa_tokens
         recomputed_base_swa = (
             int(full_tokens * self._swa_full_tokens_ratio) // page_size
         ) * page_size

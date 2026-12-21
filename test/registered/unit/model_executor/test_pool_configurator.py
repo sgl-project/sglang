@@ -1597,6 +1597,8 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         context_length=None,
         chunked_prefill_size=4096,
         kv_cache_dtype="auto",
+        full_layers=8,
+        swa_layers=40,
     ):
         from sglang.srt.arg_groups.overrides import declare_resolution
         from sglang.srt.runtime_context import (
@@ -1611,10 +1613,10 @@ class TestHybridSWADefaultFloor(CustomTestCase):
             num_kv_heads=8,
             head_dim=128,
             v_head_dim=128,
-            num_layers=48,
+            num_layers=full_layers + swa_layers,
             is_hybrid_swa=True,
-            full_attention_layer_ids=list(range(8)),
-            swa_attention_layer_ids=list(range(8, 48)),
+            full_attention_layer_ids=list(range(full_layers)),
+            swa_attention_layer_ids=list(range(full_layers, full_layers + swa_layers)),
             swa_num_kv_heads=8,
             swa_head_dim=128,
             swa_v_head_dim=128,
@@ -1642,7 +1644,27 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         mr.server_args = sa
         return mr
 
+    @staticmethod
+    def _make_swa_prefill_budget(config, *, page_size=128, sliding_window_size=1023):
+        from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
+
+        allocator = SimpleNamespace(
+            page_size=page_size,
+            state=None,
+            size_swa=config.swa_max_total_num_tokens,
+            full_available_size=lambda: config.full_max_total_num_tokens,
+            swa_available_size=lambda: config.swa_max_total_num_tokens,
+        )
+        tree_cache = SimpleNamespace(
+            sliding_window_size=sliding_window_size,
+            full_evictable_size=lambda: 0,
+            window_evictable_size=lambda _name: 0,
+        )
+        return SWAPrefillBudget(allocator, tree_cache)
+
     def test_small_budget_raises_swa_pool_within_budget_bf16_and_mxfp8(self):
+        import torch
+
         from sglang.srt.runtime_context import override_platform
 
         mr = self._make_inkling_runner()
@@ -1652,10 +1674,9 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         used = _actual_memory_used(mr, config)
         self.assertLessEqual(used, self.BUDGET_5090)
         self.assertGreater(used, self.BUDGET_5090 * 0.995)
-        self.assertEqual(config.full_max_total_num_tokens, 77_056)
-        self.assertEqual(config.swa_max_total_num_tokens, 19_328)
-
-        import torch
+        # Fits 8 concurrent 8K+1K requests in Full and their active SWA windows.
+        self.assertGreaterEqual(config.full_max_total_num_tokens, 8 * 9216)
+        self.assertGreaterEqual(config.swa_max_total_num_tokens, 8 * 2304)
 
         mr_mxfp8 = self._make_inkling_runner(kv_cache_dtype="mxfp8")
         with (
@@ -1675,30 +1696,63 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         self.assertLessEqual(used_mxfp8, self.BUDGET_5090)
         self.assertGreater(used_mxfp8, self.BUDGET_5090 * 0.995)
         self.assertGreater(config_mxfp8.full_max_total_num_tokens, 131_072)
-        self.assertEqual(config_mxfp8.swa_max_total_num_tokens, 32_256)
+        self.assertGreaterEqual(config_mxfp8.swa_max_total_num_tokens, 12 * 2304)
 
-    def test_explicit_ratio_never_overridden(self):
+    def test_explicit_ratio_and_equal_valued_overrides_never_trigger_floor(self):
+        from sglang.srt.runtime_context import (
+            get_context,
+            is_config_caller_supplied,
+        )
+
         for ratio, expected_full, expected_swa in (
             (0.1, 115_840, 11_520),
             (0.3, 69_504, 20_736),
         ):
             with self.subTest(ratio=ratio):
                 mr = self._make_inkling_runner(explicit_ratio=ratio)
+                self.assertTrue(is_config_caller_supplied("swa_full_tokens_ratio"))
                 with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
                     cfg = _make_configurator(mr)
                     config = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
                 self.assertEqual(config.full_max_total_num_tokens, expected_full)
                 self.assertEqual(config.swa_max_total_num_tokens, expected_swa)
 
+        # Scoped overrides equal to the model default (0.1) and different (0.3)
+        # must both suppress the floor, then restore floor eligibility on exit.
         mr_default = self._make_inkling_runner(explicit_ratio=None)
-        with (
-            mock_cpu_env(kv_size=2, swa_eviction_interval=128),
-            get_schedule().override(swa_full_tokens_ratio=0.3),
+        self.assertFalse(is_config_caller_supplied("swa_full_tokens_ratio"))
+        for override_ratio, expected_full, expected_swa in (
+            (0.1, 115_840, 11_520),
+            (0.3, 69_504, 20_736),
         ):
-            cfg = _make_configurator(mr_default)
-            config = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
-        self.assertEqual(config.full_max_total_num_tokens, 69_504)
-        self.assertEqual(config.swa_max_total_num_tokens, 20_736)
+            with (
+                self.subTest(scoped_override=override_ratio),
+                mock_cpu_env(kv_size=2, swa_eviction_interval=128),
+                get_schedule().override(swa_full_tokens_ratio=override_ratio),
+            ):
+                self.assertTrue(is_config_caller_supplied("swa_full_tokens_ratio"))
+                cfg = _make_configurator(mr_default)
+                config = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+                self.assertEqual(config.full_max_total_num_tokens, expected_full)
+                self.assertEqual(config.swa_max_total_num_tokens, expected_swa)
+
+        # Exiting the scoped override restores unset provenance.
+        self.assertFalse(is_config_caller_supplied("swa_full_tokens_ratio"))
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            restored = _make_configurator(mr_default).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertGreater(restored.swa_max_total_num_tokens, 11_520)
+
+        # Permanent RuntimeContext.override with the default value also counts.
+        get_context().override("test", swa_full_tokens_ratio=0.1)
+        self.assertTrue(is_config_caller_supplied("swa_full_tokens_ratio"))
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            perm = _make_configurator(mr_default).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertEqual(perm.full_max_total_num_tokens, 115_840)
+        self.assertEqual(perm.swa_max_total_num_tokens, 11_520)
 
     def test_large_gpu_budget_keeps_asymptotic_ratio(self):
         for budget, expected_full, expected_swa in (
@@ -1713,29 +1767,168 @@ class TestHybridSWADefaultFloor(CustomTestCase):
                 self.assertEqual(config.full_max_total_num_tokens, expected_full)
                 self.assertEqual(config.swa_max_total_num_tokens, expected_swa)
 
-    def test_radix_disabled_and_explicit_caps(self):
+    def test_radix_disabled_and_max_running_requests_caps(self):
+        mr_radix = self._make_inkling_runner(disable_radix_cache=False)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            with_radix = _make_configurator(mr_radix).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+
         mr_no_radix = self._make_inkling_runner(disable_radix_cache=True)
         with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
-            cfg = _make_configurator(mr_no_radix)
-            no_radix = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
-        self.assertEqual(no_radix.full_max_total_num_tokens, 97_536)
-        self.assertEqual(no_radix.swa_max_total_num_tokens, 15_232)
-        self.assertLessEqual(_actual_memory_used(mr_no_radix, no_radix), self.BUDGET_5090)
+            no_radix = _make_configurator(mr_no_radix).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertLess(
+            no_radix.swa_max_total_num_tokens,
+            with_radix.swa_max_total_num_tokens,
+        )
+        self.assertGreater(
+            no_radix.full_max_total_num_tokens,
+            with_radix.full_max_total_num_tokens,
+        )
+        self.assertLessEqual(
+            _actual_memory_used(mr_no_radix, no_radix), self.BUDGET_5090
+        )
 
         mr_low_reqs = self._make_inkling_runner(max_running_requests=4)
         with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
-            cfg = _make_configurator(mr_low_reqs)
-            low_reqs = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+            low_reqs = _make_configurator(mr_low_reqs).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
         self.assertEqual(low_reqs.full_max_total_num_tokens, 115_840)
         self.assertEqual(low_reqs.swa_max_total_num_tokens, 11_520)
 
+    def test_explicit_context_length_preserves_long_request_admission(self):
+        from sglang.srt.mem_cache.prefill_budget import DecodeProjection
+
         mr_ctx = self._make_inkling_runner(context_length=98_304)
         with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
-            cfg = _make_configurator(mr_ctx)
-            ctx_cfg = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
-        self.assertGreaterEqual(ctx_cfg.full_max_total_num_tokens, 98_432)
-        self.assertGreater(ctx_cfg.swa_max_total_num_tokens, 11_520)
-        self.assertLessEqual(_actual_memory_used(mr_ctx, ctx_cfg), self.BUDGET_5090)
+            ctx_cfg = _make_configurator(mr_ctx).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertEqual(ctx_cfg.full_max_total_num_tokens, 115_840)
+        self.assertEqual(ctx_cfg.swa_max_total_num_tokens, 11_520)
+
+        # A 97,281-token prompt requesting 1,000 output tokens (ignore_eos)
+        # must still admit with full headroom for page alignment + reserve.
+        budget = self._make_swa_prefill_budget(ctx_cfg)
+        prompt_len = 97_281
+        max_new_tokens = 1_000
+        paged_input = budget.ceil_paged_tokens(prompt_len)
+        projection = DecodeProjection.at_once(
+            max_new_tokens, paged_input=paged_input, reserve_tokens=128
+        )
+        admitted, limit = budget.check_prefill(
+            extend_input_len=prompt_len,
+            total_tokens=paged_input + max_new_tokens + 128,
+            max_new_tokens=max_new_tokens,
+            input_tokens=prompt_len,
+            chunk_limit=4096,
+            decode_projection=projection,
+        )
+        self.assertTrue(admitted)
+        self.assertEqual(limit, 4096)
+
+    def test_pp_stages_derive_identical_swa_capacity_and_chunks(self):
+        # Simulate a 24-layer hybrid model split 11 / 13 across two PP stages
+        # with distinct budgets: syncing only full_tokens must yield identical
+        # SWA capacities and identical prefill chunk limits on both stages.
+        for context_length in (None, 8_192):
+            with self.subTest(context_length=context_length):
+                stage0_budget = 640 * (1 << 20)
+                stage1_budget = 600 * (1 << 20)
+                mr0 = self._make_inkling_runner(
+                    full_layers=3,
+                    swa_layers=8,
+                    chunked_prefill_size=8192,
+                    context_length=context_length,
+                )
+                mr1 = self._make_inkling_runner(
+                    full_layers=5,
+                    swa_layers=8,
+                    chunked_prefill_size=8192,
+                    context_length=context_length,
+                )
+                with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                    cfg0 = _make_configurator(mr0)
+                    cfg1 = _make_configurator(mr1)
+                    s0 = cfg0.calculate_pool_sizes(stage0_budget, 128)
+                    s1 = cfg1.calculate_pool_sizes(stage1_budget, 128)
+                    synced_full = min(s0.max_total_num_tokens, s1.max_total_num_tokens)
+                    if s0.max_total_num_tokens != synced_full:
+                        s0 = cfg0.calculate_pool_sizes_from_max_tokens(synced_full, 128)
+                    if s1.max_total_num_tokens != synced_full:
+                        s1 = cfg1.calculate_pool_sizes_from_max_tokens(synced_full, 128)
+
+                self.assertEqual(
+                    s0.full_max_total_num_tokens, s1.full_max_total_num_tokens
+                )
+                self.assertEqual(
+                    s0.swa_max_total_num_tokens, s1.swa_max_total_num_tokens
+                )
+                self.assertLessEqual(_actual_memory_used(mr0, s0), stage0_budget)
+                self.assertLessEqual(_actual_memory_used(mr1, s1), stage1_budget)
+
+                b0 = self._make_swa_prefill_budget(s0)
+                b1 = self._make_swa_prefill_budget(s1)
+                prompt_len = min(7_168, synced_full - 256)
+                res0 = b0.check_prefill(
+                    extend_input_len=prompt_len,
+                    total_tokens=prompt_len + 128,
+                    max_new_tokens=128,
+                    input_tokens=prompt_len,
+                    chunk_limit=8192,
+                )
+                res1 = b1.check_prefill(
+                    extend_input_len=prompt_len,
+                    total_tokens=prompt_len + 128,
+                    max_new_tokens=128,
+                    input_tokens=prompt_len,
+                    chunk_limit=8192,
+                )
+                self.assertEqual(res0, res1)
+
+    def test_post_capture_budget_shrink_never_grows_swa_pool(self):
+        # Post-capture resizing builds a fresh configurator with a smaller byte
+        # budget; KvVmmBufferOwner.finalize() requires final <= reserved for
+        # both pools.
+        cases = (
+            (
+                98_304,
+                [4_614 * (1 << 20), 4_613 * (1 << 20), 4_600 * (1 << 20)],
+            ),
+            (
+                None,
+                [
+                    30 * (1 << 30),
+                    28_130 * (1 << 20),
+                    28_120 * (1 << 20),
+                    28_110 * (1 << 20),
+                    self.BUDGET_5090,
+                    self.BUDGET_5090 - (1 << 20),
+                    self.BUDGET_5090 - 8 * (1 << 20),
+                ],
+            ),
+        )
+        for context_length, budgets in cases:
+            with self.subTest(context_length=context_length):
+                mr = self._make_inkling_runner(context_length=context_length)
+                prev = None
+                for budget in budgets:
+                    with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                        cur = _make_configurator(mr).calculate_pool_sizes(budget, 128)
+                    self.assertLessEqual(_actual_memory_used(mr, cur), budget)
+                    if prev is not None:
+                        self.assertLessEqual(
+                            cur.full_max_total_num_tokens,
+                            prev.full_max_total_num_tokens,
+                        )
+                        self.assertLessEqual(
+                            cur.swa_max_total_num_tokens,
+                            prev.swa_max_total_num_tokens,
+                        )
+                    prev = cur
 
     def test_max_total_tokens_cap_never_exceeds_budget(self):
         for context_length in (None, 98_304):

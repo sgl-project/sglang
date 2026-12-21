@@ -878,6 +878,7 @@ class _ConfigBag:
         object.__setattr__(self, "_path", path)
         object.__setattr__(self, "_fields", {})  # {leaf: value}
         object.__setattr__(self, "_subs", {})  # {subname: _ConfigBag}
+        object.__setattr__(self, "_scoped_overrides", [])  # [{leaf: value}, ...]
 
     def __getattr__(self, name: str) -> Any:
         # Fallback only: real leaves/sub-bags resolve via __dict__ before this
@@ -923,11 +924,14 @@ class _ConfigBag:
             path = object.__getattribute__(self, "_path")
             raise ValueError(f"unknown config leaf for {path!r}: {sorted(unknown)}")
         saved = {name: fields[name] for name in kwargs}
+        scoped = object.__getattribute__(self, "_scoped_overrides")
+        scoped.append(dict(kwargs))
         for name, value in kwargs.items():
             self._set(name, value)
         try:
             yield self
         finally:
+            scoped.pop()
             for name, value in saved.items():
                 self._set(name, value)
 
@@ -2190,37 +2194,43 @@ def published_quantization() -> Optional[str]:
     return resolution_result(get_server_args(), "quantization")
 
 
-def swa_full_tokens_ratio_caller_supplied() -> bool:
-    """Whether the caller supplied ``swa_full_tokens_ratio`` (via CLI,
-    ``ServerArgs``, or a runtime/test override), as opposed to a model-family
-    default or the declared field fallback."""
-    from sglang.srt.arg_groups.overrides import resolution_result
+def is_config_caller_supplied(field: str) -> bool:
+    """Whether ``field`` was supplied by the caller (CLI / ``ServerArgs`` /
+    permanent or scoped override), as opposed to a model default or fallback."""
+    from sglang.srt.arg_groups.arg_utils import namespace_of
+    from sglang.srt.arg_groups.overrides import caller_supplied
 
     server_args = _CONTEXT._server_args
     if server_args is None:
         return False
-    raw = getattr(server_args, "_raw_input", None)
-    raw_val = (
-        raw.get("swa_full_tokens_ratio")
-        if raw is not None
-        else getattr(server_args, "swa_full_tokens_ratio", None)
-    )
-    if raw_val is not None:
-        return True
+    bags = _CONTEXT._config_bags
+    if bags:
+        path = namespace_of(type(server_args)).get(field)
+        if path is not None:
+            parts = path.split(".")
+            bag = bags.get(parts[0])
+            for seg in parts[1:]:
+                if bag is None:
+                    break
+                bag = object.__getattribute__(bag, "_subs").get(seg)
+            if bag is not None:
+                for frame in reversed(
+                    object.__getattribute__(bag, "_scoped_overrides")
+                ):
+                    if field in frame:
+                        return frame[field] is not None
+    for _source, fields in reversed(_CONTEXT._overrides_log):
+        if field in fields:
+            return fields[field] is not None
     for source, declared in reversed(
         getattr(server_args, "_resolved_overrides", None) or ()
     ):
-        if source == "override_server_args" and "swa_full_tokens_ratio" in declared:
-            return declared["swa_full_tokens_ratio"] is not None
-    for _source, fields in reversed(_CONTEXT._overrides_log):
-        if "swa_full_tokens_ratio" in fields:
-            return fields["swa_full_tokens_ratio"] is not None
-    if _CONTEXT.is_config_namespace_published("schedule"):
-        if get_schedule().swa_full_tokens_ratio != resolution_result(
-            server_args, "swa_full_tokens_ratio"
-        ):
-            return True
-    return False
+        if source == "override_server_args" and field in declared:
+            return declared[field] is not None
+    raw = getattr(server_args, "_raw_input", None)
+    if raw is not None and field in raw:
+        return caller_supplied(server_args, field)
+    return getattr(server_args, field, None) is not None
 
 
 def reports_expert_balancedness() -> bool:
