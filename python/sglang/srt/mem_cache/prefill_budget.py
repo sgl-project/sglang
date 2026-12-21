@@ -282,8 +282,10 @@ class PrefillBudget:
 
     def state_slots_with_load_back(self, req) -> int:
         """Price a fresh match. After restore only request_state_slots remain."""
+        if not self.has_state_slots:
+            return 0
         slots = self.request_state_slots(req)
-        if not self.has_state_slots or req.mamba_host_hit_length <= 0:
+        if req.mamba_host_hit_length <= 0:
             return slots
         cache = self._unified_cache
         linker = cache.linker if cache is not None else None
@@ -315,6 +317,10 @@ class PrefillBudget:
 
     def prepare_block(self, req) -> None:
         """Apply any pre-allocation retirement before pricing a staged block."""
+
+    def can_fit_block(self, need: int) -> bool:
+        """Check an indivisible fresh block against fixed-pool capacity."""
+        return self.remaining_current >= need
 
     def available_block_tokens(self) -> int:
         """Fixed-pool rows available to write a block in this pass."""
@@ -501,6 +507,9 @@ class SWAPrefillBudget(PrefillBudget):
         # pool here, but a pure-SWA pool's total is its window.
         self.projects_decodes = not all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
+
+    def can_fit_block(self, need: int) -> bool:
+        return super().can_fit_block(need) and self.remaining_window_tokens >= need
 
     def available_block_tokens(self) -> int:
         return min(super().available_block_tokens(), int(self.remaining_window_tokens))
@@ -934,19 +943,18 @@ class ChainPrefillBudget(PrefillBudget):
             retire_window(req, req.prefix_len, self.tree_cache)
 
     def request_state_slots(self, req) -> int:
-        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-
         if not self.has_state_slots:
             return 0
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
         # A chain is unified memory: its storage is the pool's own.
         return kv_storage_of(None, self.allocator).pending_state_slots(req)
 
     def request_held_state_slots(self, req) -> int:
-        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-
         if not self.has_state_slots:
             return 0
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+
         return kv_storage_of(None, self.allocator).held_state_slots(req)
 
     def request_rows(self, req) -> int:

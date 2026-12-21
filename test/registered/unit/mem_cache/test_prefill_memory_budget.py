@@ -246,6 +246,15 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
             chunk_limit=16,
         )
 
+    def test_stateless_admission_skips_request_pricing(self):
+        budget = self.budget
+        self.assertFalse(budget.has_state_slots)
+        self.assertEqual(budget.request_held_state_slots(None), 0)
+        self.assertEqual(budget.request_state_slots(None), 0)
+        with patch.object(budget, "request_state_slots") as price:
+            self.assertEqual(budget.state_slots_with_load_back(None), 0)
+            price.assert_not_called()
+
     def test_pending_batch_cannot_spend_shared_bytes_twice(self):
         """A request priced beside a pending one is refused when only their
         combined reservation overruns the shared bytes, and pricing allocates
@@ -918,6 +927,16 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         allocator.full_available_size = lambda: 128
         allocator.swa_available_size = lambda: 64
         return allocator
+
+    def test_fresh_block_checks_full_capacity_before_window_capacity(self):
+        allocator = self._allocator()
+        budget = create_prefill_budget(allocator, _cache())
+        with patch.object(allocator, "swa_available_size", return_value=64) as window:
+            self.assertFalse(budget.can_fit_block(132))
+            window.assert_not_called()
+            self.assertFalse(budget.can_fit_block(68))
+            self.assertTrue(budget.can_fit_block(64))
+            self.assertEqual(budget.available_block_tokens(), 64)
 
     def test_ring_slot_is_reserved_once_per_request(self):
         """A chunked continuation takes no second ring slot, and the last

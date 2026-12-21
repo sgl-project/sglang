@@ -737,7 +737,7 @@ class PrefillAdder:
                 return 0
             if not reuses_kv:
                 need = self.ceil_paged_tokens(self.dllm_block_size)
-                if self.memory_budget.available_block_tokens() < need:
+                if not self.memory_budget.can_fit_block(need):
                     return 0
             return self.dllm_block_size
         _rem_tokens = min(self.rem_dllm_tokens, int(self.rem_total_tokens))
