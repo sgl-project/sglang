@@ -438,9 +438,12 @@ def _rel_verify_split(
             )
 
     if T2:
-        base = _t2_part(
-            b, kvh, split, tl.num_programs(0), tl.num_programs(1), SPLITS, S_BASE
-        ) * BM
+        base = (
+            _t2_part(
+                b, kvh, split, tl.num_programs(0), tl.num_programs(1), SPLITS, S_BASE
+            )
+            * BM
+        )
     else:
         base = ((b * tl.num_programs(1) + kvh) * SPLITS + split).to(tl.int64) * BM
     l_safe = tl.where(l_i == 0.0, 1.0, l_i)
@@ -518,7 +521,9 @@ def _rel_verify_combine(
             lv = (t0 + sc) * chunk < prefix
             rows = _t2_part(b, kvh, t0 + sc, nb, nkv, SPLITS, S_BASE) * BM + r
             w = tl.exp2(tl.load(Mid_L + rows, lv, other=float("-inf")) - m)
-            part = tl.load(Mid_O + rows[:, None] * D + d[None, :], lv[:, None], other=0.0)
+            part = tl.load(
+                Mid_O + rows[:, None] * D + d[None, :], lv[:, None], other=0.0
+            )
             o += tl.sum(part * w[:, None], 0)
             wsum += tl.sum(w, 0)
         o = o / wsum
