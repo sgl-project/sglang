@@ -450,6 +450,54 @@ class TestMooncakeReshard(unittest.TestCase):
         self.assertEqual(writer.upload(*args, backup_id=0), [0])
         raw.batch_piece_put.assert_called_once()
 
+    def test_hard_failure_does_not_stop_polling_other_pages(self):
+        manager, host, raw = self.adapter()
+        writer = manager.components[0].writer
+        keys = ["late", "hit", "failed", "exists", "busy"]
+        raw.batch_piece_put.return_value = [0, -600, -705, -1010]
+        raw.batch_is_exist.side_effect = [
+            [0, 1, 0, 0, 0],  # Pre-existing hit skips PiecePut.
+            [0, 0, 0, 0],  # Nothing else has been published yet.
+            [1, 1, 0],
+            [1],
+        ]
+        with patch("time.sleep"):
+            result = writer.upload(
+                keys,
+                [[host.k_buffer.data_ptr()]] * len(keys),
+                [[writer.size]] * len(keys),
+                backup_id=0,
+            )
+        self.assertEqual(result, [0, 0, -600, 0, 0])
+        self.assertEqual(
+            [call.args[0] for call in raw.batch_is_exist.call_args_list],
+            [
+                keys,
+                ["late", "failed", "exists", "busy"],
+                ["late", "exists", "busy"],
+                ["busy"],
+            ],
+        )
+
+    def test_only_unpublished_pages_fail_at_deadline(self):
+        manager, host, raw = self.adapter()
+        writer = manager.components[0].writer
+        keys = ["failed", "late", "missing", "busy"]
+        raw.batch_piece_put.return_value = [-600, 0, 0, -1010]
+        raw.batch_is_exist.side_effect = [[0] * 4, [0] * 4, [1, 0, 0]]
+        with patch(
+            "sglang.srt.mem_cache.storage.mooncake_store.piece_writer.time"
+        ) as clock:
+            clock.monotonic.side_effect = [0, 1, 11]
+            result = writer.upload(
+                keys,
+                [[host.k_buffer.data_ptr()]] * len(keys),
+                [[writer.size]] * len(keys),
+                backup_id=0,
+            )
+        self.assertEqual(result, [-600, 0, -1, -1010])
+        clock.sleep.assert_called_once()
+
     def test_unpublished_piece_times_out_and_retry_uses_new_write_id(self):
         manager, host, raw = self.adapter()
         writer = manager.components[0].writer

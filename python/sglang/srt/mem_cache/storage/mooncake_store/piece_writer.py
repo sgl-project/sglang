@@ -65,17 +65,21 @@ class PieceWriter:
         # A successful piece is not an acknowledgement for the whole page.
         # A concurrent writer may also win between the probe and this put.
         codes = self.store.batch_piece_put(items)
-        failures = dict(zip(pending, codes, strict=True))
+        codes_by_index = dict(zip(pending, codes, strict=True))
         deadline = time.monotonic() + 10
         delay = 0.001
-        while pending := self._missing(keys, pending):
-            # OBJECT_ALREADY_EXISTS and UNAVAILABLE_IN_CURRENT_STATUS can
-            # resolve to a readable page from another writer.
-            if time.monotonic() >= deadline or any(
-                failures[i] not in (0, -705, -1010) for i in pending
-            ):
-                for i in pending:
-                    result[i] = failures[i] or -1
+        while missing := self._missing(keys, pending):
+            expired = time.monotonic() >= deadline
+            pending = []
+            for i in missing:
+                code = codes_by_index[i]
+                # Successful pieces may still need peers. OBJECT_ALREADY_EXISTS
+                # and UNAVAILABLE_IN_CURRENT_STATUS can race another publisher.
+                if not expired and code in (0, -705, -1010):
+                    pending.append(i)
+                else:
+                    result[i] = code or -1
+            if not pending:
                 break
             time.sleep(delay)
             delay = min(delay * 2, 0.02)
