@@ -592,6 +592,12 @@ void rotary_embedding_cpu(
     bool is_neox);
 void apply_rotary_pos_emb_cpu(
     at::Tensor& query, at::Tensor& key, at::Tensor& cos, at::Tensor& sin, int64_t unsqueeze_dim);
+void apply_rotary_emb_cpu(
+    at::Tensor& query,
+    std::optional<at::Tensor> key,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    const bool inverse);
 
 // multidimensional rope
 void apply_multidimensional_rope_cpu(at::Tensor& query, at::Tensor& key, at::Tensor& cos, at::Tensor& sin);
@@ -1133,6 +1139,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "apply_rotary_pos_emb_cpu(Tensor(a!) query, Tensor(b!) key, Tensor cos, Tensor sin, int unsqueeze_dim=1) -> ()");
   m.impl("apply_rotary_pos_emb_cpu", torch::kCPU, &apply_rotary_pos_emb_cpu);
+  m.def(
+      "apply_rotary_emb_cpu(Tensor(a!) query, Tensor(b!)? key, Tensor freqs_cis, Tensor positions, bool inverse=False) "
+      "-> ()");
+  m.impl("apply_rotary_emb_cpu", torch::kCPU, &apply_rotary_emb_cpu);
 
   // multidimensional rope
   m.def("apply_multidimensional_rope_cpu(Tensor(a!) query, Tensor(b!) key, Tensor cos, Tensor sin) -> ()");
