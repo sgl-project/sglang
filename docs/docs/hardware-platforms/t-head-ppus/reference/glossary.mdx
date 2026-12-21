@@ -56,8 +56,8 @@ to install it.
 | **W4A8**    | 4-bit weights, 8-bit activations                                                            |
 | **W4A16**   | 4-bit weights, 16-bit activations                                                           |
 | **BF16**    | Brain Floating Point 16 — 16-bit format optimized for ML workloads                          |
-| **FP8**     | 8-bit Floating Point — not supported on the ZhenWu 810E (on T-Head, FP8-class quantization goes through MXFP8 below) |
-| **MXFP8**   | Microscaling FP8 (OCP MX block-scaled format) — requires ZhenWu M890                |
+| **FP8**     | 8-bit floating point. See [Supported Models](./support_models) for the quantization formats documented for each model and device. |
+| **MXFP8**   | Microscaling FP8 (OCP MX block-scaled format). [DeepGEMM-for-SAIL](https://github.com/t-head/DeepGEMM-for-sail/blob/main/README.md#core-features-and-optimizations) documents MXFP8 output for standalone activation kernels on ZhenWu M890. |
 | **MXFP4**   | Microscaling FP4 (OCP MX block-scaled format) — requires ZhenWu M890                |
 | **INT8**    | 8-bit Integer quantization                                                                  |
 

@@ -335,7 +335,7 @@ Speculative decoding reduces per-token latency by generating draft tokens that a
     <tr>
       <td>`--quantization w8a8_int8`</td>
       <td>Uses the T-Head QLean-for-SAIL offline quantization tool to convert models to INT8/W8A8 (or other supported formats), then loads the pre-quantized weights. This reduces model weight footprint by approximately 50% (for w8) or 75% (for w4) compared to BF16, allowing larger models to fit in PPU memory with minimal accuracy degradation. When the converted checkpoint writes its quantization config to `config.json`, the quantization method is auto-detected; otherwise pass the matching `--quantization` flag.</td>
-      <td>`w8a8_int8`, `mxfp8`, `mxfp_w4a8`, `mxfp4`</td>
+      <td>`w8a8_int8`, `mxfp_w4a8`, `mxfp4`. See [Supported Models](../reference/support_models) for model and device combinations.</td>
     </tr>
   </tbody>
 </table>

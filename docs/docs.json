@@ -1379,14 +1379,7 @@
                     "pages": [
                       "docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning",
                       "docs/hardware-platforms/t-head-ppus/optimization/profiling",
-                      "docs/hardware-platforms/t-head-ppus/optimization/quantization",
-                      "docs/hardware-platforms/t-head-ppus/optimization/ring_sp_performance"
-                    ]
-                  },
-                  {
-                    "group": "Diffusion",
-                    "pages": [
-                      "docs/hardware-platforms/t-head-ppus/diffusion/disaggregation"
+                      "docs/hardware-platforms/t-head-ppus/optimization/quantization"
                     ]
                   },
                   {
