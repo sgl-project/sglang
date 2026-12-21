@@ -260,7 +260,7 @@ def triton_expand_qsa_block_indices(
     return output
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["table_stride", "total_blocks"])
 def _gather_qsa_compressed_keys_kernel(
     compressed,
     output,
