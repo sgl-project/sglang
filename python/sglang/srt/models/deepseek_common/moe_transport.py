@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 
 import torch
 
+from sglang.srt.distributed.parallel_state import get_dp_lane_group
 from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
@@ -14,6 +15,7 @@ from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_gather_replicate_zero_pad,
     dp_reduce_scatterv_async,
+    get_dp_tbo_comm_stream,
     get_global_dp_buffer,
     get_global_dp_buffer_len,
     get_is_extend_in_batch,
@@ -178,6 +180,28 @@ class MoeRowTransport(ComputeTransport):
                     "('deepep', 'megamoe', 'mori', 'ascend_ops'), "
                     f"got {moe_a2a_backend.value!r}."
                 )
+        elif (
+            do_shared_local
+            and get_dp_lane_group() is not None
+            and not _is_hip
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and 0 < hidden_states.shape[0] <= 64
+            and forward_batch.dp_padding_mode is not None
+            and forward_batch.dp_padding_mode.is_max_len()
+            and forward_batch.forward_mode.is_decode()
+            and get_parallel().attn_tp_size > 1
+        ):
+            gathered = get_global_dp_buffer(get_parallel().tp_group)
+            comm = get_dp_tbo_comm_stream()
+            compute = torch.cuda.current_stream()
+            comm.wait_stream(compute)
+            with torch.cuda.stream(comm):
+                # The fallback gather can zero nonleader inputs.
+                dp_gather_replicate(gathered, hidden_states.clone(), forward_batch)
+            _shared_local = moe._forward_shared_experts(hidden_states)
+            compute.wait_stream(comm)
+            hidden_states = gathered
         elif _use_tp_moe_gather:
             if do_shared_local and hidden_states.shape[0] > 0:
                 _shared_local = moe._forward_shared_experts(hidden_states)
