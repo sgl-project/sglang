@@ -71,5 +71,25 @@ def test_fused_hc_falls_back_past_max_rows():
     assert torch.equal(m, m_ref) and torch.equal(out, out_ref)
 
 
+def test_fused_hc_on_by_default(monkeypatch):
+    """Without an env override, Qwen4-Exp HC sites take the fused path on gfx950."""
+    if torch.cuda.get_device_properties().gcnArchName.split(":")[0] != "gfx950":
+        pytest.skip("Requires gfx950")
+    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+
+    monkeypatch.delenv("SGLANG_ROCM_OPT_QWEN4_FUSED_HC", raising=False)
+    assert not envs.SGLANG_ROCM_OPT_QWEN4_FUSED_HC.is_set()
+    cfg = HyperConnectionConfig(
+        hidden_size=2560, hc_lowrank=320, hc_per_branch_norm=True
+    )
+    layer = GatedResidual(cfg).cuda().bfloat16()
+    assert layer._fused_hc_ok
+    h = torch.randn(24, 10240, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        _, res = layer.mix(h)
+    # Only the fused mix returns the inject logits.
+    assert res[2] is not None
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
