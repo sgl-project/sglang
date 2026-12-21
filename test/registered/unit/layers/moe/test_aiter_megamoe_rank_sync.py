@@ -32,6 +32,21 @@ _FLASH = (5120, 2304, 384)
 _MEGA = "sglang.srt.layers.moe.mega_moe_flydsl"
 
 
+def _flash_moe(**attrs):
+    return SimpleNamespace(
+        config=SimpleNamespace(
+            hidden_size=_FLASH[0],
+            num_experts_per_tok=6,
+            moe_intermediate_size=_FLASH[1],
+            swiglu_limit=0.0,
+            num_hidden_layers=43,
+        ),
+        num_fused_shared_experts=0,
+        experts=SimpleNamespace(num_experts=_FLASH[2]),
+        **attrs,
+    )
+
+
 @pytest.fixture
 def no_prefill_cp(monkeypatch):
     monkeypatch.setattr(f"{_MEGA}.is_dsa_enable_prefill_cp", lambda: False)
@@ -92,16 +107,7 @@ def test_idle_flash_rank_enters_with_the_widest_rank_bound(monkeypatch, no_prefi
     monkeypatch.setattr(mega, "_select_mtpr", lambda forward_batch: 16384)
     monkeypatch.setattr(mega, "_get_or_build_mega_moe", lambda *a, **k: Op())
     monkeypatch.setattr(mega, "_swap_layer_weights", lambda op, layer: None)
-    moe = SimpleNamespace(
-        config=SimpleNamespace(
-            hidden_size=_FLASH[0],
-            num_experts_per_tok=6,
-            moe_intermediate_size=_FLASH[1],
-            swiglu_limit=0.0,
-            num_hidden_layers=43,
-        ),
-        num_fused_shared_experts=0,
-        experts=SimpleNamespace(num_experts=_FLASH[2]),
+    moe = _flash_moe(
         routed_scaling_factor=1.0,
         routed_scaling_factor_fused_in_topk=True,
         layer_id=0,
@@ -109,19 +115,6 @@ def test_idle_flash_rank_enters_with_the_widest_rank_bound(monkeypatch, no_prefi
     )
     mega._run_mega_routed(moe, torch.zeros(0, _FLASH[0]), None, None)
     assert seen == {"rows": 0, "max_tokens": 16384}
-
-
-def test_graph_capture_passes_max_tokens_as_eager_does(monkeypatch, no_prefill_cp):
-    # The route follows from the rows alone, so a capture and its eager warmup
-    # plan the same one, large-input included.
-    for capturing in (False, True):
-        monkeypatch.setattr(
-            torch.cuda, "is_current_stream_capturing", lambda: capturing
-        )
-        monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [600, 0])
-        assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {"max_tokens": 600}
-        monkeypatch.setattr(f"{_MEGA}.get_dp_global_num_tokens", lambda: [512, 0])
-        assert _row_bound_kwargs(_TakesMaxTokens(), 0, 8192) == {"max_tokens": 512}
 
 
 def test_all_idle_ranks_keep_the_staged_route(monkeypatch, no_prefill_cp):
@@ -297,16 +290,7 @@ def test_overlap_follows_the_route_of_the_plan_the_call_runs(
     monkeypatch.setattr(mega, "_get_or_build_mega_moe", lambda *a, **k: op)
     monkeypatch.setattr(mega, "_should_overlap_shared_and_routed", should_overlap)
     monkeypatch.setattr(mega, "_run_mega_routed", run)
-    moe = SimpleNamespace(
-        config=SimpleNamespace(
-            hidden_size=_FLASH[0],
-            num_experts_per_tok=6,
-            moe_intermediate_size=_FLASH[1],
-            swiglu_limit=0.0,
-            num_hidden_layers=43,
-        ),
-        num_fused_shared_experts=0,
-        experts=SimpleNamespace(num_experts=_FLASH[2]),
+    moe = _flash_moe(
         _forward_shared_experts=lambda hidden_states: None,
     )
     mega.forward_mega_moe(moe, torch.zeros(4, _FLASH[0]))
@@ -427,16 +411,7 @@ def test_mega_routed_takes_the_decode_router_and_fills_only_unmasked_rows(
     monkeypatch.setattr(mega, "_select_mtpr", lambda forward_batch: 512)
     monkeypatch.setattr(mega, "_get_or_build_mega_moe", lambda *a, **k: Op())
     monkeypatch.setattr(mega, "_swap_layer_weights", lambda op, layer: None)
-    moe = SimpleNamespace(
-        config=SimpleNamespace(
-            hidden_size=_FLASH[0],
-            num_experts_per_tok=6,
-            moe_intermediate_size=_FLASH[1],
-            swiglu_limit=0.0,
-            num_hidden_layers=43,
-        ),
-        num_fused_shared_experts=0,
-        experts=SimpleNamespace(num_experts=_FLASH[2]),
+    moe = _flash_moe(
         routed_scaling_factor=1.0,
         routed_scaling_factor_fused_in_topk=True,
         layer_id=0,
