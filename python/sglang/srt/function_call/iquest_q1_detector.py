@@ -6,7 +6,7 @@ from sglang.srt.function_call.glm47_moe_detector import (
 )
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.utils import get_json_schema_constraint
-from sglang.srt.utils.json_response import loads_strict_json
+from sglang.srt.utils.json_response import loads_json
 
 
 class IQuestQ1Detector(Glm47MoeDetector):
@@ -142,7 +142,7 @@ class IQuestQ1JsonToolParser(JsonArrayParser):
         return True
 
     def detect_and_parse(self, text, tools):
-        value = loads_strict_json(text)
+        value = loads_json(text)
         if self.tool_name is not None:
             if not isinstance(value, dict):
                 raise ValueError("Named tool arguments must be a JSON object.")

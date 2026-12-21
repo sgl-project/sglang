@@ -17,9 +17,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::super::auth::DeclaredRoute;
-use super::chat::{BIGINT_ERROR, ChatBody, ChatRequest, has_bigint};
+use super::chat::{ChatBody, ChatRequest};
 use super::template::{RenderedChat, render_chat};
-use super::{AppState, LoggedJson, contains_media, lowered};
+use super::{AppState, contains_media, lowered};
 use crate::api_server::core::CoreError;
 use crate::message::types::{OneOrMany, TokenIds};
 
@@ -101,7 +101,7 @@ fn core_error(error: CoreError, operation: &str) -> Response {
 
 async fn tokenize(
     State(state): State<Arc<AppState>>,
-    LoggedJson { body, raw }: LoggedJson<Value>,
+    body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     let body = match body {
         Ok(Json(body)) => body,
@@ -123,9 +123,6 @@ async fn tokenize(
         (Some(prompt), None) => (prompt, body.add_special_tokens),
         // Encoded as on the chat path (Python's `add_special_tokens=False`).
         (None, Some(messages)) => {
-            if raw.as_deref().is_some_and(has_bigint) {
-                return bad_request(BIGINT_ERROR);
-            }
             let chat = chat_body(messages, body.rest);
             // The ids chat would send, from the lowered path where chat takes it.
             let bytes = serde_json::to_vec(&chat).expect("JSON values serialize");

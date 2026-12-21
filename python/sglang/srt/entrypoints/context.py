@@ -4,8 +4,6 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any, Union
 
-logger = logging.getLogger(__name__)
-
 try:
     from mcp import ClientSession
 except ImportError:
@@ -19,7 +17,9 @@ from sglang.srt.entrypoints.harmony_utils import (
     render_for_completion,
 )
 from sglang.srt.entrypoints.tool import Tool
-from sglang.srt.utils.json_response import loads_strict_json
+from sglang.srt.utils.json_response import loads_json
+
+logger = logging.getLogger(__name__)
 
 
 def _builtin_tool_for(recipient: str | None) -> str | None:
@@ -231,7 +231,7 @@ class HarmonyContext(ConversationContext):
         if isinstance(tool_session, Tool):
             return await tool_session.get_result(self)
         tool_name = last_msg.recipient.split(".")[1]
-        args = loads_strict_json(last_msg.content[0].text)
+        args = loads_json(last_msg.content[0].text)
         result = await tool_session.call_tool(tool_name, args)
         result_str = result.content[0].text
         content = TextContent(text=result_str)

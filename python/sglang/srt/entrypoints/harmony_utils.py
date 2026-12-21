@@ -48,7 +48,7 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     encode_custom_tool_input,
 )
 from sglang.srt.utils import random_uuid
-from sglang.srt.utils.json_response import dumps_json, loads_strict_json
+from sglang.srt.utils.json_response import dumps_json, loads_json
 
 logger = logging.getLogger(__name__)
 
@@ -264,7 +264,7 @@ def parse_output_message(message: Message):
         if len(message.content) != 1:
             raise ValueError("Invalid number of contents in browser message")
         content = message.content[0]
-        browser_call = loads_strict_json(content.text)
+        browser_call = loads_json(content.text)
         # TODO: translate to url properly!
         if recipient == "browser.search":
             action = ActionSearch(

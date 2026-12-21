@@ -439,24 +439,8 @@ pub fn lower_chat(
     render: impl FnOnce(&Value) -> Option<Vec<u32>>,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
 ) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
-    if std::str::from_utf8(body).is_ok_and(crate::has_bigint_literal) {
-        return Err(Unsupported("integer_beyond_64_bits"));
-    }
     let original: Value =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
-    lower_chat_value(original, headers, settings, model, render, tokenizer)
-}
-
-/// Lower a parsed request after the caller has checked integer precision.
-/// Standalone servers can ignore metadata that never reaches the prompt or engine.
-pub fn lower_chat_value(
-    original: Value,
-    headers: &OpenAiHeaders<'_>,
-    settings: &OpenAiSettings,
-    model: &ChatModel,
-    render: impl FnOnce(&Value) -> Option<Vec<u32>>,
-    tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
-) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
     let Value::Object(mut raw) = original.clone() else {
         return Err(Unsupported("unparsed_request"));
     };
@@ -2175,20 +2159,6 @@ mod tests {
             .filter_map(|event| serde_json::from_str::<Value>(event.strip_prefix("data: ")?).ok())
             .find_map(|chunk| chunk.get("usage").filter(|u| !u.is_null()).cloned())
             .expect("usage chunk")
-    }
-
-    #[test]
-    fn lower_chat_declines_integer_beyond_64_bits() {
-        let body = br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"extra":{"id":18446744073709551616}}"#;
-        let result = lower_chat(
-            body,
-            &OpenAiHeaders::default(),
-            &OpenAiSettings::default(),
-            &ChatModel::default(),
-            |_: &Value| Some(vec![1]),
-            None,
-        );
-        assert!(matches!(result, Err(Unsupported("integer_beyond_64_bits"))));
     }
 
     #[test]

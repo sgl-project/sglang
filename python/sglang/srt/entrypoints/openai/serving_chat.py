@@ -196,7 +196,7 @@ from sglang.srt.sampling.sampling_params import (
 from sglang.srt.utils.json_response import (
     ORJSONResponse,
     dumps_json,
-    loads_strict_json,
+    loads_json,
     model_json_response,
 )
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
@@ -345,7 +345,7 @@ def normalize_tool_content(role: str, content):
 def parse_tool_call_arguments(arguments: str) -> dict[str, Any]:
     """Parse OpenAI tool call arguments for chat templates."""
     try:
-        parsed_arguments = loads_strict_json(arguments)
+        parsed_arguments = loads_json(arguments)
     except json.JSONDecodeError as exc:
         raise ValueError(
             "Assistant tool call function.arguments must be valid JSON."
@@ -5105,7 +5105,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 finish_reason["type"] = "tool_calls"
                 finish_reason["matched"] = None
             try:
-                tool_call_data = loads_strict_json(text)
+                tool_call_data = loads_json(text)
                 if isinstance(tool_call_data, dict):
                     tool_call_data = [tool_call_data]
                 if not isinstance(tool_call_data, list):

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 from sglang.srt.entrypoints.search.backend import create_web_search_backend
 from sglang.srt.entrypoints.search.base import SearchClient
 from sglang.srt.utils import print_info_once, print_warning_once
-from sglang.srt.utils.json_response import loads_strict_json
+from sglang.srt.utils.json_response import loads_json
 
 if TYPE_CHECKING:
     # Avoid circular import.
@@ -43,7 +43,7 @@ class HarmonyBrowserTool(Tool):
             raise ValueError("No browser tool call found")
 
         try:
-            args = loads_strict_json(last_msg.content[0].text)
+            args = loads_json(last_msg.content[0].text)
             result_text = await self._dispatch_browser_call(context, recipient, args)
         except Exception as exc:
             logger.exception("Browser tool call failed")

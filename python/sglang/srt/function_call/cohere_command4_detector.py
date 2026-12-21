@@ -13,7 +13,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import _partial_json_loads
-from sglang.srt.utils.json_response import loads_strict_json
+from sglang.srt.utils.json_response import loads_json
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +69,8 @@ class CohereCommand4Detector(BaseFormatDetector):
         # truncated before ``<|END_ACTION|>``.
         arr = None
         try:
-            arr = loads_strict_json(body)
-        except (json.JSONDecodeError, TypeError, ValueError):
+            arr = loads_json(body)
+        except json.JSONDecodeError:
             try:
                 arr, _ = _partial_json_loads(body, Allow.ALL)
             except (MalformedJSON, json.JSONDecodeError, ValueError) as e:

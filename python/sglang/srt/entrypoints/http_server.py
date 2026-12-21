@@ -240,7 +240,7 @@ from sglang.srt.utils.json_response import (
     ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
-    loads_fast_json,
+    loads_json,
     model_json_response,
     orjson_response,
 )
@@ -516,15 +516,11 @@ async def lifespan(fast_api_app: FastAPI):
 
 # Fast API
 class ORJSONRequest(Request):
-    """Request whose ``json()`` uses meteorjson on the fast path for large
-    multimodal bodies, falling back to strict stdlib json when a payload may
-    contain integers past 64 bits so they decode as exact ``int`` values
-    rather than floats. Bare NaN/Infinity and non-finite floats still 400.
-    """
+    """Decode requests without rounding large JSON integers to floats."""
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = loads_fast_json(await self.body())
+            self._json = loads_json(await self.body())
         return self._json
 
 
@@ -2508,7 +2504,7 @@ async def vertex_generate(
     )
     ret = await generate_request(req, raw_request)
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
-        return ORJSONResponse({"predictions": loads_fast_json(ret.body)})
+        return ORJSONResponse({"predictions": loads_json(ret.body)})
     return ret
 
 

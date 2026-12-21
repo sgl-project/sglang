@@ -17,7 +17,7 @@ from sglang.srt.observability.req_time_stats import monotonic_time
 from sglang.srt.runtime_context import get_observability, get_serving, get_spec
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dfly_validation import resolve_hy4_dfly_sampling_defaults
-from sglang.srt.utils.json_response import ORJSONResponse, loads_strict_json
+from sglang.srt.utils.json_response import ORJSONResponse, loads_json
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -284,7 +284,7 @@ class OpenAIServingBase(ABC):
         header = get_observability().tokenizer_metrics_custom_labels_header
         try:
             raw_labels = (
-                loads_strict_json(raw_request.headers.get(header))
+                loads_json(raw_request.headers.get(header))
                 if raw_request and raw_request.headers.get(header)
                 else None
             )
