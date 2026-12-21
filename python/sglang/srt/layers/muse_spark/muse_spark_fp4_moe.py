@@ -14,7 +14,7 @@ as the no-post-norm fallback and reference.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Mapping, Optional
 
 import torch
 from torch import nn
@@ -199,6 +199,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         self.use_fused_w4a16 = self.fused_w4a16_blocker is None
         self.dynamic_guest_setup = self.dynamic_guests = None
+        self._megamoe_weights_built = False
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.
@@ -304,6 +305,12 @@ class MuseSpark1xFp4Experts(nn.Module):
                 self._post_expert_norm_weight_f32,
                 self._post_expert_norm_weight.float(),
             )
+
+    def relocate_local_experts(self, stacks: Mapping[str, torch.Tensor]) -> None:
+        """Move named expert tensors (weights or ``*_weight_scale``) onto the
+        leading ``num_local_experts`` rows of caller-owned stacks, keeping values.
+        Call before CUDA graph capture: captured graphs keep the old addresses."""
+        relocate_local_expert_parameters(self, stacks)
 
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
         weight = pre_expert_norm._get_effective_weight()
@@ -930,6 +937,46 @@ class MuseSpark1xFp4Experts(nn.Module):
             out_dtype=hidden_states.dtype,
             ar_workspace=ar_workspace,
         )
+
+
+@torch.no_grad()
+def relocate_local_expert_parameters(
+    experts: nn.Module, stacks: Mapping[str, torch.Tensor]
+) -> None:
+    # Captured graphs keep reading the old storage.
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Relocate Muse experts before CUDA graph capture.")
+    local = experts.num_local_experts
+    tensors = dict(experts.named_parameters(recurse=False))
+    tensors.update(experts.named_buffers(recurse=False))
+    # Validate every stack first so a bad request leaves the module unchanged.
+    for name, stack in stacks.items():
+        tensor = tensors.get(name)
+        if tensor is None:
+            raise KeyError(f"{type(experts).__name__} has no expert tensor {name!r}")
+        if (
+            tensor.shape[0] != local
+            or stack.shape[0] < local
+            or stack.shape[1:] != tensor.shape[1:]
+            or stack.dtype != tensor.dtype
+            or stack.device != tensor.device
+            or not stack.is_contiguous()
+        ):
+            raise ValueError(
+                f"Cannot relocate {name} {tuple(tensor.shape)} {tensor.dtype} onto "
+                f"a {tuple(stack.shape)} {stack.dtype} stack on {stack.device}: "
+                f"it needs a contiguous stack of at least {local} matching rows."
+            )
+    for name, stack in stacks.items():
+        tensor = tensors[name]
+        stack[:local].copy_(tensor.data)
+        tensor.data = stack[:local]
+
+    from sglang.srt.layers.muse_spark.muse_spark_megamoe import (
+        rebind_megamoe_shared_weights,
+    )
+
+    rebind_megamoe_shared_weights(experts)
 
 
 def finalize_expert_tp(
