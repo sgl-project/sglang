@@ -24,13 +24,21 @@ mode="eager"
 output_dir="all_reduce_rocprof"
 run_timeout=900
 forward=()
+need_arg() {
+    (($# >= 2)) || { echo "$1 requires a value" >&2; exit 2; }
+}
 while (($#)); do
     case "$1" in
-    --gpus) gpus="$2"; shift 2 ;;
-    --reduce-backend) backend="$2"; shift 2 ;;
-    --mode) mode="$2"; shift 2 ;;
-    --output-dir) output_dir="$2"; shift 2 ;;
-    --run-timeout) run_timeout="$2"; shift 2 ;;
+    --gpus) need_arg "$@"; gpus="$2"; shift 2 ;;
+    --gpus=*) gpus="${1#*=}"; shift ;;
+    --reduce-backend) need_arg "$@"; backend="$2"; shift 2 ;;
+    --reduce-backend=*) backend="${1#*=}"; shift ;;
+    --mode) need_arg "$@"; mode="$2"; shift 2 ;;
+    --mode=*) mode="${1#*=}"; shift ;;
+    --output-dir) need_arg "$@"; output_dir="$2"; shift 2 ;;
+    --output-dir=*) output_dir="${1#*=}"; shift ;;
+    --run-timeout) need_arg "$@"; run_timeout="$2"; shift 2 ;;
+    --run-timeout=*) run_timeout="${1#*=}"; shift ;;
     --) shift; forward+=("$@"); break ;;
     *) forward+=("$1"); shift ;;
     esac
@@ -46,7 +54,13 @@ mkdir -p "$(dirname "${sweep}")"
 mkdir "${sweep}"
 # The worker's own output lands in the same parent, unless the caller already said where it goes. Its stacks follow,
 # because the worker puts them under the raw results by default.
-if [[ ! " ${forward[*]-} " =~ " --raw-results-dir " ]]; then
+has_raw_dir=0
+for arg in "${forward[@]-}"; do
+    case "$arg" in
+    --raw-results-dir|--raw-results-dir=*) has_raw_dir=1; break ;;
+    esac
+done
+if (( ! has_raw_dir )); then
     forward+=(--raw-results-dir "${sweep}/raw_results")
 fi
 

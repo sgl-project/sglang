@@ -67,7 +67,7 @@ example:
         default="all_reduce_tune",
         help="The directory of this sweep, with the time it started added to the name. Everything the sweep writes "
         "goes inside it: the raw results of every run under --raw-results-dir, their stacks and bug reports, and "
-        "summary_<mode>.csv and champions_<mode>.csv at the end, so --raw-results-dir and --stack-dir name places "
+        "summary_<mode>.csv and summary_<mode>.json at the end, so --raw-results-dir and --stack-dir name places "
         "inside it and cannot be absolute. Default all_reduce_tune.",
     )
     parser.add_argument(

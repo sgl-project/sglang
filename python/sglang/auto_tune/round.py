@@ -242,7 +242,7 @@ def read_meta(csv_path: Path) -> Dict[str, str]:
 
 
 def collect_meta(args: argparse.Namespace, world_size: int) -> Dict[str, str]:
-    """The setup of this process, ``META_KEYS``: tp size, GPU architecture and partition, AITER pin, scan and timing options.
+    """The setup of this process, ``META_KEYS``: tp size, GPU arch/partition, pins, scan and timing options.
 
     A champion is only the right choice on the machine and configuration it was measured on, so the server can refuse a
     table that does not match the setup it runs in. The timing options are recorded so that runs timed differently are
@@ -492,8 +492,10 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
             "aiter.ops.flydsl.quick_allreduce_int4.QuickAllReduceInt4, or "
             "the class name alone. Use it when a class is obsolete on this "
             "AITER pin, or when its accuracy is not acceptable. Repeat the "
-            "flag, or pass several names after one --skip. It is the only "
-            "thing that leaves a class out: no class is skipped by default."
+            "flag, or pass several names after one --skip. Apart from "
+            "non-competitor classes in scan_comms._SKIP_CLASSES "
+            "(FlyDSLQuickAllReduce, DeviceCommunicatorBase), no class is "
+            "skipped by default."
         ),
     )
     parser.add_argument(

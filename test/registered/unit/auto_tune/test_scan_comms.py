@@ -184,7 +184,10 @@ class TwoRegimeTest(CustomTestCase):
 
     def test_the_class_name_both_are_built_from_stays_the_scanned_one(self):
         plan, _, _, _ = self.plan_at("INT4")
-        self.assertEqual({spec["params"]["qualname"] for spec in plan.values()}, {"sglang.srt.distributed.device_communicators.qr.QuickAllReduce"})  # fmt: skip
+        self.assertEqual(
+            {spec["params"]["qualname"] for spec in plan.values()},
+            {"sglang.srt.distributed.device_communicators.qr.QuickAllReduce"},
+        )
 
     def test_a_lossless_sweep_times_it_once_under_its_plain_name(self):
         plan, _, _, _ = self.plan_at("FP")
@@ -215,7 +218,7 @@ class ConstructorRegimeTest(CustomTestCase):
     to, so that is the regime it competes at, and it is lossy."""
 
     SOURCE = (
-        "class FlyDSLQuickAllReduce:\n"
+        "class FlyQuickAllReduce:\n"
         "    def __init__(self, group, device, *, quantization: str | None = 'INT4'):\n"
         "        self.disabled = True\n"
         "    def should_fly_ar(self, inp) -> bool:\n"
@@ -242,7 +245,7 @@ class ConstructorRegimeTest(CustomTestCase):
 
     def test_the_constructor_default_is_the_regime_it_runs(self):
         plan, _, _, left_out = self.plan_at("INT4")
-        (name,) = [key for key in plan if key.endswith("FlyDSLQuickAllReduce")]
+        (name,) = [key for key in plan if key.endswith("FlyQuickAllReduce")]
         self.assertEqual(plan[name]["params"]["quant"], "INT4")
         self.assertEqual(plan[name]["params"]["methods"], ("fly_ar",))
         self.assertEqual(left_out, ())
@@ -250,7 +253,29 @@ class ConstructorRegimeTest(CustomTestCase):
     def test_a_lossless_sweep_leaves_it_out_and_keeps_the_plain_class(self):
         plan, _, _, left_out = self.plan_at("FP")
         self.assertEqual([key.split(".")[-1] for key in plan], ["PlainCommunicator"])
-        self.assertIn("FlyDSLQuickAllReduce", left_out[0])
+        self.assertIn("FlyQuickAllReduce", left_out[0])
+
+    def test_custom_all_reduce_takes_precedence_over_plain_all_reduce(self):
+        source = (
+            "class CustomAllreduce:\n"
+            "    def all_reduce(self, inp): return inp\n"
+            "    def custom_all_reduce(self, inp): return inp\n"
+            "    def lamport_all_reduce(self, inp): return inp\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            comms = Path(tmp) / SGLANG_COMMS
+            comms.mkdir(parents=True)
+            (comms / "ca.py").write_text(source)
+            sglang = scan_sglang(tmp)
+        plan, _, _, _ = backend_plan(AiterScan(None, (), (), (), ()), sglang, "FP")
+        base = "sglang.srt.distributed.device_communicators.ca.CustomAllreduce"
+        self.assertEqual(sorted(plan), [base, f"{base}@lamport"])
+        self.assertEqual(plan[base]["params"]["kind"], "custom")
+        self.assertEqual(plan[base]["params"]["methods"], ("custom_all_reduce",))
+        self.assertEqual(plan[f"{base}@lamport"]["params"]["kind"], "lamport")
+        self.assertEqual(
+            plan[f"{base}@lamport"]["params"]["methods"], ("lamport_all_reduce",)
+        )
 
     def test_a_quantization_that_defaults_to_none_declares_no_regime(self):
         plan, _, _, _ = self.plan_at("FP")
