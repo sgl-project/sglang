@@ -138,6 +138,7 @@ def create_dsv41_candidate_graph_variants(
     import torch
 
     from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.runtime_context import get_parallel
     from sglang.srt.utils import is_gfx95_supported, is_hip
 
     text_config = model_runner.model_config.hf_text_config
@@ -162,6 +163,17 @@ def create_dsv41_candidate_graph_variants(
     span = text_config.candidate_topk_blocks * text_config.candidate_block_size
     if span <= 0:
         return None
+    verify_extra_tokens = captured_req_width if dspark_target_verify else 0
+    if get_parallel().attn_dp_enabled:
+        logger.info(
+            "Candidate indexer graph variants: attention DP captures the fallback "
+            "filtered graph only so every rank replays the same variant."
+        )
+        return Dsv41CandidateGraphVariants(
+            graph_limits=(),
+            capture_labels=(DSV41_CANDIDATE_FILTERED,),
+            verify_extra_tokens=verify_extra_tokens,
+        )
     ratios = set(text_config.compress_ratios) & {1, 2}
     topk = text_config.index_topk
     variants = []
@@ -185,5 +197,5 @@ def create_dsv41_candidate_graph_variants(
         graph_limits=tuple(graph_limits),
         capture_labels=tuple(v for v, _ in graph_limits) + (DSV41_CANDIDATE_FILTERED,),
         # The verify backend adds this width to committed CPU lengths.
-        verify_extra_tokens=captured_req_width if dspark_target_verify else 0,
+        verify_extra_tokens=verify_extra_tokens,
     )

@@ -2,10 +2,16 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention.graph_variants import (
+    DSV41_CANDIDATE_FILTERED,
+    create_dsv41_candidate_graph_variants,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -32,6 +38,55 @@ class TestVerifyCandidateGraph(CustomTestCase):
             )
         batch.seq_lens_cpu = None
         self.assertFalse(low_ratio_decode_rows_fit_candidate_span(backend, batch))
+
+    def test_attention_dp_captures_one_variant_for_every_rank(self):
+        """Attention-DP ranks must not pick different candidate graphs from local lengths."""
+
+        def runner(*, dspark: bool):
+            text_config = SimpleNamespace(
+                model_type="deepseek_v41",
+                candidate_source_layer_id=0,
+                candidate_topk_blocks=8,
+                candidate_block_size=16,
+                compress_ratios=[1, 2],
+                index_topk=128,
+            )
+            return SimpleNamespace(
+                model_config=SimpleNamespace(hf_text_config=text_config),
+                spec_algorithm=SimpleNamespace(is_dspark=lambda: dspark),
+                is_draft_worker=False,
+                device="cuda",
+                gpu_id=0,
+            )
+
+        with patch("torch.cuda.get_device_capability", return_value=(10, 0)):
+            with get_parallel().override(attn_dp_enabled=False):
+                per_rank = create_dsv41_candidate_graph_variants(
+                    runner(dspark=False), ForwardMode.DECODE
+                )
+            self.assertGreater(len(per_rank.capture_labels), 1)
+
+            for dspark, mode, width in (
+                (False, ForwardMode.DECODE, 0),
+                (True, ForwardMode.TARGET_VERIFY, 6),
+            ):
+                with self.subTest(dspark=dspark):
+                    with get_parallel().override(attn_dp_enabled=True):
+                        variants = create_dsv41_candidate_graph_variants(
+                            runner(dspark=dspark), mode, width
+                        )
+                    self.assertEqual(
+                        variants.capture_labels,
+                        (DSV41_CANDIDATE_FILTERED,),
+                    )
+                    for length in (16, 4096):
+                        batch = SimpleNamespace(
+                            seq_lens_cpu=torch.tensor([length]),
+                            spec_info=None,
+                        )
+                        self.assertEqual(
+                            variants.select(batch), DSV41_CANDIDATE_FILTERED
+                        )
 
 
 if __name__ == "__main__":
