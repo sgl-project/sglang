@@ -92,9 +92,12 @@ def handle_mlu_backends(server_args: Any):
             raise NotImplementedError(
                 "MLU DSA disaggregated serving is not supported yet."
             )
+        from sglang.srt.configs.dots3 import Dots3Config
         from sglang.srt.configs.model_config import get_dsa_config
 
         dsa_config = get_dsa_config(model_config_of(server_args).hf_config)
+        if isinstance(dsa_config, Dots3Config):
+            raise NotImplementedError("MLU does not support Dots3 with DSA and SWA.")
     graph_config = cfg.cuda_graph_config
     if (
         graph_config.decode.backend != Backend.DISABLED
