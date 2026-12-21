@@ -151,6 +151,7 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         )
         self.fd = _shared_backing.fd
         self.lock = _shared_backing.lock
+        self._destroying = False
         self._destroyed = False
         _shared_backing.retain(pool_label)
 
@@ -294,9 +295,15 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
 
     def destroy(self) -> None:
         with self.lock:
-            if self._destroyed:
+            # release() drops the lock while draining leases. Only its caller
+            # may clear the views, and a duplicate caller may itself hold a lease.
+            if self._destroyed or self._destroying:
                 return
-            self._shared_backing.release(self.pool_label)
+            self._destroying = True
+            try:
+                self._shared_backing.release(self.pool_label)
+            finally:
+                self._destroying = False
             self.kv_buffer = None
             self._host_page_buffer_view = None
             self._destroyed = True

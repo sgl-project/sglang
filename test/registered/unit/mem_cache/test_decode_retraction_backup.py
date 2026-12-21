@@ -2,6 +2,7 @@ import ctypes
 import threading
 import unittest
 from array import array
+from functools import partial
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -118,112 +119,103 @@ class TestDecodeRetractionBackup(CustomTestCase):
     dtype = torch.bfloat16
     device = "cuda"
 
-    def test_retry_reset_returns_each_restored_slot_once(self):
-        """A retried restore drain must not return completed slots or transfers twice."""
-        slots = LogicalHostPool(size=2, page_size=1)
-        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-        cache._backup_release_progress = {}
-        released_transfers = Mock()
-        cache.host_pool_group = SimpleNamespace(
-            free=slots.free, release_transfers=released_transfers
-        )
-        first, second = Mock(), Mock()
-        second.synchronize.side_effect = [RuntimeError("restore fence"), None]
-        cache._pending_restore_backups = [
-            (
-                event,
-                RetractionBackup(host_indices=slots.alloc(1), pool_transfers=[name]),
+    @staticmethod
+    def _cache_for_backup_release(count=1):
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=True,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=None,
+                page_size=1,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+                tree_core_backend="python",
             )
-            for event, name in ((first, "first"), (second, "second"))
-        ]
-        with self.assertRaisesRegex(RuntimeError, "restore fence"):
-            cache._discard_restore_backups()
-        self.assertEqual(slots.available_size(), 1)
-        cache._discard_restore_backups()
-        self.assertEqual(slots.available_size(), slots.size)
-        self.assertEqual(torch.unique(slots.alloc(slots.size)).numel(), slots.size)
-        self.assertEqual(
-            [c.args[0] for c in released_transfers.call_args_list],
-            [["first"], ["second"]],
         )
-        first.synchronize.assert_called_once()
-        self.assertEqual(second.synchronize.call_count, 2)
-        self.assertEqual(cache._pending_restore_backups, [])
-
-    def _partially_released_backup(self):
         pools = {
             name: LogicalHostPool(size=2, page_size=1)
             for name in (PoolName.KV, PoolName.SWA, PoolName.INDEXER)
         }
-        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         cache.host_pool_group = HostPoolGroup(
             [
                 PoolEntry(name, pool, None, lambda layer: layer)
                 for name, pool in pools.items()
             ]
         )
-        cache._backup_release_progress = {}
-        backup = RetractionBackup(
-            host_indices=pools[PoolName.KV].alloc(1),
-            pool_transfers=[
-                PoolTransfer(name=name, host_indices=pools[name].alloc(1))
-                for name in (PoolName.SWA, PoolName.INDEXER)
-            ],
-        )
-        event = Mock()
-        cache._pending_restore_backups = [(event, backup)]
-        return cache, pools, event
+        for _ in range(count):
+            backup = RetractionBackup(
+                host_indices=pools[PoolName.KV].alloc(1),
+                pool_transfers=[
+                    PoolTransfer(name=name, host_indices=pools[name].alloc(1))
+                    for name in (PoolName.SWA, PoolName.INDEXER)
+                ],
+            )
+            cache._pending_restore_backups.append((Mock(), backup))
+        return cache, pools
+
+    def _assert_reclaimed(self, cache, pools):
+        self.assertEqual(cache._pending_restore_backups, [])
+        self.assertEqual(cache._backup_release_progress, {})
+        for pool in pools.values():
+            self.assertEqual(pool.available_size(), pool.size)
+            self.assertEqual(torch.unique(pool.alloc(pool.size)).numel(), pool.size)
+
+    def test_retry_reset_returns_each_restored_slot_once(self):
+        """A retried restore drain must not return completed slots or transfers twice."""
+        cache, pools = self._cache_for_backup_release(count=2)
+        (first, _), (second, _) = cache._pending_restore_backups
+        second.synchronize.side_effect = [RuntimeError("restore fence"), None]
+        with self.assertRaisesRegex(RuntimeError, "restore fence"):
+            cache._discard_restore_backups()
+        for pool in pools.values():
+            self.assertEqual(pool.available_size(), 1)
+        cache._discard_restore_backups()
+        first.synchronize.assert_called_once()
+        self.assertEqual(second.synchronize.call_count, 2)
+        self._assert_reclaimed(cache, pools)
 
     def test_partial_release_retry_preserves_slots_and_restore_event(self):
-        """Each cleanup owner must resume after the last successful side-pool free."""
-        for mode in ("reset", "finish", "direct"):
+        """Retry from the failed copy fence or side free, including unqueued discards."""
+        for mode in ("reset", "finish", "direct", "copy"):
             with self.subTest(mode=mode):
-                cache, pools, event = self._partially_released_backup()
+                cache, pools = self._cache_for_backup_release()
+                event, backup = cache._pending_restore_backups[0]
                 kv = SimpleNamespace(restore_done_event=event)
-                release = (
-                    (lambda: cache._finish_restore(kv))
-                    if mode == "finish"
-                    else cache._discard_restore_backups
-                )
-                if mode == "direct":
-                    _, backup = cache._pending_restore_backups.pop()
-                    release = lambda: cache.discard_kv_cache_backup(backup)
-                side = pools[PoolName.INDEXER]
-                free = side.free
-                attempts = 0
-
-                def fail_once(indices):
-                    nonlocal attempts
-                    attempts += 1
-                    if attempts == 1:
-                        raise RuntimeError("side release")
-                    return free(indices)
-
-                with patch.object(side, "free", side_effect=fail_once):
-                    with self.assertRaisesRegex(RuntimeError, "side release"):
-                        release()
-                    self.assertEqual(pools[PoolName.KV].available_size(), 2)
-                    self.assertEqual(pools[PoolName.SWA].available_size(), 2)
-                    self.assertEqual(side.available_size(), 1)
-                    self.assertEqual(
-                        len(cache._pending_restore_backups),
-                        0 if mode == "direct" else 1,
-                    )
-                    if mode == "finish":
-                        self.assertIs(kv.restore_done_event, event)
-                    if mode == "direct":
-                        cache._discard_restore_backups()
-                    else:
-                        release()
+                release = cache._discard_restore_backups
                 if mode == "finish":
-                    self.assertIsNone(kv.restore_done_event)
-                self.assertEqual(cache._pending_restore_backups, [])
-                self.assertEqual(cache._backup_release_progress, {})
-                for pool in pools.values():
-                    self.assertEqual(pool.available_size(), pool.size)
+                    release = partial(cache._finish_restore, kv)
+                elif mode in ("direct", "copy"):
+                    cache._pending_restore_backups.clear()
+                    if mode == "copy":
+                        backup = backup._replace(copy_events=(event,))
+                        event.synchronize.side_effect = [
+                            RuntimeError("copy fence"),
+                            None,
+                        ]
+                    release = partial(cache.discard_kv_cache_backup, backup)
+
+                side = pools[PoolName.INDEXER]
+                error = "copy fence" if mode == "copy" else "side release"
+                with patch.object(
+                    side, "free", side_effect=RuntimeError("side release")
+                ):
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        release()
+                self.assertEqual(side.available_size(), 1)
+                for name in (PoolName.KV, PoolName.SWA):
                     self.assertEqual(
-                        torch.unique(pool.alloc(pool.size)).numel(), pool.size
+                        pools[name].available_size(), 1 if mode == "copy" else 2
                     )
+                queued = 1 if mode in ("reset", "finish") else 0
+                self.assertEqual(len(cache._pending_restore_backups), queued)
+                if mode == "finish":
+                    self.assertIs(kv.restore_done_event, event)
+                    cache._finish_restore(kv)
+                    self.assertIsNone(kv.restore_done_event)
+                else:
+                    cache._discard_restore_backups()
+                if mode == "copy":
+                    self.assertEqual(event.synchronize.call_count, 2)
+                self._assert_reclaimed(cache, pools)
 
     def test_host_receive_dense_subclass_checks_actual_buffer_geometry(self):
         class DensePool(MHATokenToKVPool):
