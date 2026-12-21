@@ -1582,5 +1582,181 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             self.assertEqual(planner._get_c2_state_fixed_bytes(2), 64 * 2 * 512 * 4)
 
 
+class TestHybridSWADefaultFloor(CustomTestCase):
+    """Default (unset) swa_full_tokens_ratio raises small-GPU SWA pools to cover
+    active windows, radix-locked prompt tails, and in-flight prefill chunks."""
+
+    BUDGET_5090 = 5_693_882_368  # 5.30 GiB free KV budget on 1x RTX 5090
+
+    def _make_inkling_runner(
+        self,
+        *,
+        explicit_ratio=None,
+        disable_radix_cache=False,
+        max_running_requests=None,
+        context_length=None,
+        chunked_prefill_size=4096,
+        kv_cache_dtype="auto",
+    ):
+        from sglang.srt.arg_groups.overrides import declare_resolution
+        from sglang.srt.runtime_context import (
+            get_context,
+            restore_context,
+            snapshot_context,
+        )
+        from sglang.srt.server_args import ServerArgs
+
+        mr = _make_model_runner(
+            self,
+            num_kv_heads=8,
+            head_dim=128,
+            v_head_dim=128,
+            num_layers=48,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=list(range(8)),
+            swa_attention_layer_ids=list(range(8, 48)),
+            swa_num_kv_heads=8,
+            swa_head_dim=128,
+            swa_v_head_dim=128,
+            sliding_window_size=1023,
+            page_size=128,
+        )
+        mr.kv_cache_dtype_str = kv_cache_dtype
+
+        saved = snapshot_context()
+        self.addCleanup(restore_context, saved)
+        sa = ServerArgs(
+            model_path="dummy",
+            swa_full_tokens_ratio=explicit_ratio,
+            page_size=128,
+            disable_radix_cache=disable_radix_cache,
+            chunked_prefill_size=chunked_prefill_size,
+            max_running_requests=max_running_requests,
+            context_length=context_length,
+            kv_cache_dtype=kv_cache_dtype,
+        )
+        sa.resolve_once()
+        if explicit_ratio is None:
+            declare_resolution(sa, "inkling_overrides", swa_full_tokens_ratio=0.1)
+        get_context().set_server_args(sa)
+        mr.server_args = sa
+        return mr
+
+    def test_small_budget_raises_swa_pool_within_budget_bf16_and_mxfp8(self):
+        from sglang.srt.runtime_context import override_platform
+
+        mr = self._make_inkling_runner()
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            cfg = _make_configurator(mr)
+            config = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+        used = _actual_memory_used(mr, config)
+        self.assertLessEqual(used, self.BUDGET_5090)
+        self.assertGreater(used, self.BUDGET_5090 * 0.995)
+        self.assertEqual(config.full_max_total_num_tokens, 77_056)
+        self.assertEqual(config.swa_max_total_num_tokens, 19_328)
+
+        import torch
+
+        mr_mxfp8 = self._make_inkling_runner(kv_cache_dtype="mxfp8")
+        with (
+            mock_cpu_env(kv_size=1, swa_eviction_interval=128),
+            patch(
+                "torch._utils._element_size",
+                side_effect=lambda dt: 2 if dt == torch.bfloat16 else 1,
+            ),
+            override_platform(is_sm120=True, is_sm90=False, is_sm100=False),
+        ):
+            cfg_mxfp8 = _make_configurator(mr_mxfp8)
+            config_mxfp8 = cfg_mxfp8.calculate_pool_sizes(self.BUDGET_5090, 128)
+        used_mxfp8 = (
+            config_mxfp8.full_max_total_num_tokens * cfg_mxfp8._full_row_bytes()
+            + config_mxfp8.swa_max_total_num_tokens * cfg_mxfp8._swa_cell_bytes()
+        )
+        self.assertLessEqual(used_mxfp8, self.BUDGET_5090)
+        self.assertGreater(used_mxfp8, self.BUDGET_5090 * 0.995)
+        self.assertGreater(config_mxfp8.full_max_total_num_tokens, 131_072)
+        self.assertEqual(config_mxfp8.swa_max_total_num_tokens, 32_256)
+
+    def test_explicit_ratio_never_overridden(self):
+        for ratio, expected_full, expected_swa in (
+            (0.1, 115_840, 11_520),
+            (0.3, 69_504, 20_736),
+        ):
+            with self.subTest(ratio=ratio):
+                mr = self._make_inkling_runner(explicit_ratio=ratio)
+                with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                    cfg = _make_configurator(mr)
+                    config = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+                self.assertEqual(config.full_max_total_num_tokens, expected_full)
+                self.assertEqual(config.swa_max_total_num_tokens, expected_swa)
+
+        mr_default = self._make_inkling_runner(explicit_ratio=None)
+        with (
+            mock_cpu_env(kv_size=2, swa_eviction_interval=128),
+            get_schedule().override(swa_full_tokens_ratio=0.3),
+        ):
+            cfg = _make_configurator(mr_default)
+            config = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+        self.assertEqual(config.full_max_total_num_tokens, 69_504)
+        self.assertEqual(config.swa_max_total_num_tokens, 20_736)
+
+    def test_large_gpu_budget_keeps_asymptotic_ratio(self):
+        for budget, expected_full, expected_swa in (
+            (60 * (1 << 30), 1_310_720, 131_072),
+            (100 * (1 << 30), 2_184_448, 218_368),
+        ):
+            with self.subTest(budget_gib=budget >> 30):
+                mr = self._make_inkling_runner(chunked_prefill_size=8192)
+                with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                    cfg = _make_configurator(mr)
+                    config = cfg.calculate_pool_sizes(budget, 128)
+                self.assertEqual(config.full_max_total_num_tokens, expected_full)
+                self.assertEqual(config.swa_max_total_num_tokens, expected_swa)
+
+    def test_radix_disabled_and_explicit_caps(self):
+        mr_no_radix = self._make_inkling_runner(disable_radix_cache=True)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            cfg = _make_configurator(mr_no_radix)
+            no_radix = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+        self.assertEqual(no_radix.full_max_total_num_tokens, 97_536)
+        self.assertEqual(no_radix.swa_max_total_num_tokens, 15_232)
+        self.assertLessEqual(_actual_memory_used(mr_no_radix, no_radix), self.BUDGET_5090)
+
+        mr_low_reqs = self._make_inkling_runner(max_running_requests=4)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            cfg = _make_configurator(mr_low_reqs)
+            low_reqs = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+        self.assertEqual(low_reqs.full_max_total_num_tokens, 115_840)
+        self.assertEqual(low_reqs.swa_max_total_num_tokens, 11_520)
+
+        mr_ctx = self._make_inkling_runner(context_length=98_304)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            cfg = _make_configurator(mr_ctx)
+            ctx_cfg = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+        self.assertGreaterEqual(ctx_cfg.full_max_total_num_tokens, 98_432)
+        self.assertGreater(ctx_cfg.swa_max_total_num_tokens, 11_520)
+        self.assertLessEqual(_actual_memory_used(mr_ctx, ctx_cfg), self.BUDGET_5090)
+
+    def test_max_total_tokens_cap_never_exceeds_budget(self):
+        for context_length in (None, 98_304):
+            mr = self._make_inkling_runner(context_length=context_length)
+            with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                cfg = _make_configurator(mr)
+                base = cfg.calculate_pool_sizes(self.BUDGET_5090, 128)
+                for numerator in (999, 900, 750, 500, 200):
+                    capped_tokens = (
+                        base.max_total_num_tokens * numerator // 1000 // 128 * 128
+                    )
+                    capped = cfg.calculate_pool_sizes_from_max_tokens(
+                        capped_tokens, 128
+                    )
+                    with self.subTest(
+                        context_length=context_length, numerator=numerator
+                    ):
+                        self.assertLessEqual(
+                            _actual_memory_used(mr, capped), self.BUDGET_5090
+                        )
+
+
 if __name__ == "__main__":
     unittest.main()

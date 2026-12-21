@@ -2190,6 +2190,39 @@ def published_quantization() -> Optional[str]:
     return resolution_result(get_server_args(), "quantization")
 
 
+def swa_full_tokens_ratio_caller_supplied() -> bool:
+    """Whether the caller supplied ``swa_full_tokens_ratio`` (via CLI,
+    ``ServerArgs``, or a runtime/test override), as opposed to a model-family
+    default or the declared field fallback."""
+    from sglang.srt.arg_groups.overrides import resolution_result
+
+    server_args = _CONTEXT._server_args
+    if server_args is None:
+        return False
+    raw = getattr(server_args, "_raw_input", None)
+    raw_val = (
+        raw.get("swa_full_tokens_ratio")
+        if raw is not None
+        else getattr(server_args, "swa_full_tokens_ratio", None)
+    )
+    if raw_val is not None:
+        return True
+    for source, declared in reversed(
+        getattr(server_args, "_resolved_overrides", None) or ()
+    ):
+        if source == "override_server_args" and "swa_full_tokens_ratio" in declared:
+            return declared["swa_full_tokens_ratio"] is not None
+    for _source, fields in reversed(_CONTEXT._overrides_log):
+        if "swa_full_tokens_ratio" in fields:
+            return fields["swa_full_tokens_ratio"] is not None
+    if _CONTEXT.is_config_namespace_published("schedule"):
+        if get_schedule().swa_full_tokens_ratio != resolution_result(
+            server_args, "swa_full_tokens_ratio"
+        ):
+            return True
+    return False
+
+
 def reports_expert_balancedness() -> bool:
     """Whether the expert-balancedness report is on at all.
 
