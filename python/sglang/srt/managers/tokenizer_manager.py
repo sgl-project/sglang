@@ -1928,17 +1928,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         proc = getattr(self, "mm_processor", None)
         if proc is None:
             return None
-        fp = getattr(proc, "processor_fingerprint", None)
-        if fp is not None:
-            return fp
         hf_config = getattr(proc, "hf_config", None)
         if hf_config is None:
             return None
+        import hashlib
         from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
 
-        fp = build_processor_fingerprint(proc, hf_config)
-        proc.processor_fingerprint = fp
-        return fp
+        extra = {}
+        tokenizer = getattr(self, "tokenizer", None)
+        chat_template = getattr(tokenizer, "chat_template", None)
+        if isinstance(chat_template, str) and chat_template:
+            extra["chat_template_sha256"] = hashlib.sha256(
+                chat_template.encode("utf-8")
+            ).hexdigest()
+        return build_processor_fingerprint(proc, hf_config, extra=extra or None)
 
     def _can_use_decode_image_sizes(
         self,

@@ -551,6 +551,8 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         ip = getattr(self._processor, "image_processor", None)
         if ip is None:
             return False
+        if cfg.get("do_resize", getattr(ip, "do_resize", True)) is False:
+            return False
         if cfg.get("max_image_tokens") or getattr(ip, "max_image_tokens", None):
             return True
         size = cfg.get("size", getattr(ip, "size", None))
