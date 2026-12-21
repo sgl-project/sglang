@@ -22,6 +22,32 @@ class TestDpLane(unittest.TestCase):
                 for offset, lane in enumerate(lanes):
                     self.assertEqual(lane, [i * width + offset for i in range(dp)])
 
+    def test_replication_is_established_by_the_producer(self):
+        from sglang.srt.layers.layer_boundary import ops
+        from sglang.srt.layers.layer_boundary.layout import Layout, TokenAxis
+
+        batch, local = object(), object()
+        target = Layout(frozenset())
+        for includes_tp in (False, True):
+            with self.subTest(includes_tp=includes_tp):
+                axes = {TokenAxis.ATTN_DP}
+                if includes_tp:
+                    axes.add(TokenAxis.ATTN_TP)
+                with (
+                    patch.object(ops, "attn_tp_gather") as gather_tp,
+                    patch.object(ops, "dp_gather") as gather_dp,
+                ):
+                    ops.move_rows(local, Layout(frozenset(axes)), target, batch)
+                    if includes_tp:
+                        gather_tp.assert_called_once_with(local)
+                    else:
+                        gather_tp.assert_not_called()
+                    gather_dp.assert_called_once_with(
+                        gather_tp.return_value if includes_tp else local,
+                        batch,
+                        attn_tp_replicated=includes_tp,
+                    )
+
     def test_replicated_and_partial(self):
         local = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)
         output = torch.empty((4, 4), dtype=local.dtype)
@@ -40,7 +66,9 @@ class TestDpLane(unittest.TestCase):
             patch.object(dp_attention, "world_dp_gather_enabled", return_value=False),
             patch.object(dp_attention, "attn_tp_reduce_scatter_tensor") as scatter,
         ):
-            dp_attention._dp_gather_via_all_gather(output, local, None, False)
+            dp_attention._dp_gather_via_all_gather(
+                output, local, None, False, attn_tp_replicated=True
+            )
             lane.all_gather_into_tensor.assert_called_once_with(output, local)
             scatter.assert_not_called()
             dp_attention._dp_gather_via_all_gather(output, local, None, True)

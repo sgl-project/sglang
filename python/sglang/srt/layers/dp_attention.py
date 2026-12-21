@@ -783,6 +783,8 @@ def _dp_gather_via_all_gather(
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     is_partial: bool,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     from sglang.srt.distributed.parallel_state import get_dp_lane_group
 
@@ -792,6 +794,7 @@ def _dp_gather_via_all_gather(
     # The partial, CP, elastic and variable-length paths are unchanged.
     if (
         lane is not None
+        and attn_tp_replicated
         and not is_partial
         and not use_world
         and get_flags().dp.scoped_gather_slot is None
@@ -1147,6 +1150,8 @@ def _dp_gather(
     forward_batch: ForwardBatch,
     is_partial: bool,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     """Gather each DP group's rows into its slot of the global buffer.
 
@@ -1188,7 +1193,8 @@ def _dp_gather(
         and forward_batch.dp_padding_mode.is_max_len()
     ):
         _dp_gather_via_all_gather(
-            global_tokens, local_tokens, forward_batch, is_partial
+            global_tokens, local_tokens, forward_batch, is_partial,
+            attn_tp_replicated=attn_tp_replicated,
         )
     else:
         _dp_gather_via_all_reduce(
@@ -1275,6 +1281,8 @@ def dp_gather_replicate(
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    attn_tp_replicated: bool = False,
 ):
     _dp_gather(
         global_tokens,
@@ -1282,6 +1290,7 @@ def dp_gather_replicate(
         forward_batch,
         is_partial=False,
         cp_shard_counts=cp_shard_counts,
+        attn_tp_replicated=attn_tp_replicated,
     )
 
 
