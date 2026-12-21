@@ -452,6 +452,8 @@ def apply_mhc_post_pre_boundary(
 
     if not _is_fused_mhc_post_pre_enabled():
         return None
+    if _is_cpu and not (hc_mult == 4 and residual.is_cpu):
+        return None
 
     from sglang.srt.models.deepseek_v4 import get_mhc_ops
 

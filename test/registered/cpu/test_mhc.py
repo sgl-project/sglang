@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 import sgl_kernel  # noqa: F401
 import torch
@@ -547,3 +549,192 @@ class TestMHC:
         torch.testing.assert_close(
             y, y_ref, atol=precision[dtype], rtol=precision[dtype]
         )
+
+    def test_mhc_non_4_mult_fallback_cpu(self):
+        from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
+            apply_mhc_post_pre_boundary,
+        )
+
+        torch.manual_seed(88)
+        num_tokens, hc_mult, hidden_size = 6, 2, 64
+        hc_mult3 = hc_mult * (2 + hc_mult)
+        dtype = torch.bfloat16
+
+        x_flat = torch.randn(num_tokens, hc_mult * hidden_size, dtype=dtype) * 0.5
+        residual = x_flat.view(num_tokens, hc_mult, hidden_size)
+        fn = torch.randn(hc_mult3, hc_mult * hidden_size, dtype=torch.float32) * 0.02
+        hc_scale = torch.tensor([0.5, 0.25, 0.25], dtype=torch.float32)
+        hc_base = torch.randn(hc_mult3, dtype=torch.float32) * 0.1
+        norm_weight = torch.randn(hidden_size, dtype=dtype) * 0.5 + 1.0
+
+        layer_input, h_res, h_post, norm_fused = hc_pre(
+            x=x_flat,
+            hc_fn=fn,
+            hc_scale=hc_scale,
+            hc_base=hc_base,
+            hc_mult=hc_mult,
+            rms_eps=1e-6,
+            hc_eps=1e-6,
+            sinkhorn_iters=20,
+            post_mult_value=2.0,
+            out_norm_weight=norm_weight,
+            out_norm_eps=1e-6,
+        )
+        assert norm_fused is False
+        post_ref, comb_ref, layer_ref = _mhc_pre_torch(
+            residual=residual,
+            fn=fn,
+            hc_scale=hc_scale,
+            hc_base=hc_base,
+            rms_eps=1e-6,
+            hc_pre_eps=1e-6,
+            hc_sinkhorn_eps=1e-6,
+            hc_post_mult_value=2.0,
+            sinkhorn_repeat=20,
+        )
+        torch.testing.assert_close(layer_input, layer_ref)
+        torch.testing.assert_close(
+            h_res, comb_ref.reshape(num_tokens, hc_mult * hc_mult)
+        )
+        torch.testing.assert_close(h_post, post_ref.reshape(num_tokens, hc_mult))
+
+        y = torch.randn(num_tokens, hidden_size, dtype=dtype) * 0.5
+        out = hc_post(x=y, residual=x_flat, h_post=h_post, h_res=h_res, hc_mult=hc_mult)
+        out_ref = _mhc_post_torch(y, residual, post_ref, comb_ref).reshape(
+            num_tokens, hc_mult * hidden_size
+        )
+        torch.testing.assert_close(out, out_ref)
+
+        fused = apply_mhc_post_pre_boundary(
+            layer_input=y,
+            residual=residual,
+            post=h_post,
+            comb=comb_ref,
+            hc_fn=fn,
+            hc_scale=hc_scale,
+            hc_base=hc_base,
+            hc_mult=hc_mult,
+            rms_eps=1e-6,
+            hc_eps=1e-6,
+            hc_post_mult=2.0,
+            sinkhorn_iters=20,
+            norm_weight=norm_weight,
+            norm_eps=1e-6,
+            fn_transpose=True,
+        )
+        assert fused is None
+
+    def test_mhc_cpu_compile_fake_ops(self):
+        from sglang.srt.model_executor.cpu_graph_runner import register_fake_ops
+
+        register_fake_ops(tp_size=1)
+        torch.manual_seed(99)
+        num_tokens, hc_mult, hidden_size = 8, 4, 128
+        hc_mult3 = hc_mult * (2 + hc_mult)
+        dtype = torch.bfloat16
+
+        x = torch.randn(num_tokens, hidden_size, dtype=dtype) * 0.5
+        residual = torch.randn(num_tokens, hc_mult, hidden_size, dtype=dtype) * 0.5
+        x_flat = residual.reshape(num_tokens, hc_mult * hidden_size)
+        fn = torch.randn(hc_mult3, hc_mult * hidden_size, dtype=torch.float32) * 0.02
+        hc_scale = torch.tensor([0.5, 0.25, 0.25], dtype=torch.float32)
+        hc_base = torch.randn(hc_mult3, dtype=torch.float32) * 0.1
+        norm_weight = torch.randn(hidden_size, dtype=dtype) * 0.5 + 1.0
+        post_prev = torch.rand(num_tokens, hc_mult, 1, dtype=torch.float32) * 2.0
+        comb_prev = torch.rand(num_tokens, hc_mult, hc_mult, dtype=torch.float32) * 0.25
+        mixes = torch.randn(num_tokens, 1, hc_mult3, dtype=torch.float32) * 0.5
+
+        def run_all(
+            x,
+            residual,
+            x_flat,
+            fn,
+            hc_scale,
+            hc_base,
+            norm_weight,
+            post_prev,
+            comb_prev,
+            mixes,
+        ):
+            post1, comb1, layer1 = kernel.mhc_pre_cpu(
+                residual,
+                fn,
+                hc_scale,
+                hc_base,
+                1e-6,
+                1e-6,
+                1e-6,
+                2.0,
+                20,
+                norm_weight,
+                1e-6,
+                False,
+            )
+            res2 = kernel.mhc_post_cpu(x, residual, post1, comb1)
+            cur_res, post3, comb3, layer3 = kernel.mhc_fused_post_pre_cpu(
+                x,
+                residual,
+                post_prev,
+                comb_prev,
+                fn,
+                hc_scale,
+                hc_base,
+                1e-6,
+                1e-6,
+                1e-6,
+                2.0,
+                20,
+                norm_weight,
+                1e-6,
+                False,
+            )
+            pre_s, post_s, comb_s = kernel.hc_split_sinkhorn_cpu(
+                mixes, hc_scale, hc_base, 20, 1e-6
+            )
+            pre_m, post_m, comb_m = kernel.hc_mix_stats_sinkhorn_cpu(
+                x_flat, fn, hc_scale, hc_base, 20, 1e-6, 1e-6
+            )
+            combined = kernel.hc_combine_cpu(x_flat, pre_m)
+            return (
+                post1,
+                comb1,
+                layer1,
+                res2,
+                cur_res,
+                post3,
+                comb3,
+                layer3,
+                pre_s,
+                post_s,
+                comb_s,
+                pre_m,
+                post_m,
+                comb_m,
+                combined,
+            )
+
+        inputs = (
+            x,
+            residual,
+            x_flat,
+            fn,
+            hc_scale,
+            hc_base,
+            norm_weight,
+            post_prev,
+            comb_prev,
+            mixes,
+        )
+        eager_outs = run_all(*inputs)
+        compiled_fn = torch.compile(run_all, fullgraph=True)
+        compiled_outs = compiled_fn(*inputs)
+
+        assert len(compiled_outs) == len(eager_outs)
+        for compiled_out, eager_out in zip(compiled_outs, eager_outs):
+            assert compiled_out.shape == eager_out.shape
+            assert compiled_out.dtype == eager_out.dtype
+            torch.testing.assert_close(compiled_out, eager_out)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

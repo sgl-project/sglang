@@ -2003,7 +2003,12 @@ def _mhc_pre_dispatch(
             post_mix, comb_mix, layer_input = result
             return post_mix, comb_mix, layer_input, norm_weight is not None
 
-    if not _is_cpu and not _use_tilelang_mhc_pre():
+    use_kernel = (
+        (residual.is_cpu and residual.shape[1] == 4)
+        if _is_cpu
+        else _use_tilelang_mhc_pre()
+    )
+    if not use_kernel:
         post_mix, comb_mix, layer_input = _mhc_pre_torch(
             residual=residual,
             fn=fn,
@@ -2057,7 +2062,12 @@ def _mhc_post_dispatch(
         from sgl_kernel_npu.operators.hyper_conn import mhc_post as npu_mhc_post
 
         return npu_mhc_post(residual, comb_res_mix, x, post_layer_mix.squeeze(-1))
-    if not _is_cpu and not _use_tilelang_mhc_post():
+    use_kernel = (
+        (residual.is_cpu and residual.shape[1] == 4)
+        if _is_cpu
+        else _use_tilelang_mhc_post()
+    )
+    if not use_kernel:
         return _mhc_post_torch(x, residual, post_layer_mix, comb_res_mix)
     return mhc_post(x, residual, post_layer_mix, comb_res_mix)
 
