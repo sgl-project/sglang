@@ -347,27 +347,44 @@ def test_mega_nvfp4_padding_matches_padded_checkpoint():
     assert not again[2].any()
 
 
+class _StubMegaDispatchExperts(moe.Inkling2Experts):
+    def __init__(self, *, min_tokens=16, min_batch_size=2, max_tokens=4096):
+        nn.Module.__init__(self)
+        self.hip = False
+        self.quantize_w13 = True
+        self.quantize_w2 = True
+        self.native_sm120 = False
+        self._marlin = {}
+        self._lacks_routed_kernels = False
+        self._routed_kernels = torch.uint8
+        self.ep_size = 4
+        self.ep_rank = 0
+        self.top_k = 8
+        self.max_routed_ids = 4096
+        self.mega = SimpleNamespace(
+            min_tokens=min_tokens,
+            min_batch_size=min_batch_size,
+            max_tokens=max_tokens,
+            local_input=True,
+        )
+
+
+class _StubInkling2MoE(moe.Inkling2MoE):
+    def __init__(self, experts):
+        nn.Module.__init__(self)
+        self.experts = experts
+        self.gate = lambda x: (
+            torch.ones(x.shape[0], 8, dtype=torch.float32),
+            torch.zeros(x.shape[0], 8, dtype=torch.int32),
+        )
+
+
 def _make_mega_dispatch_experts(*, min_tokens=16, min_batch_size=2, max_tokens=4096):
-    experts = moe.Inkling2Experts.__new__(moe.Inkling2Experts)
-    nn.Module.__init__(experts)
-    experts.hip = False
-    experts.quantize_w13 = True
-    experts.quantize_w2 = True
-    experts.native_sm120 = False
-    experts._marlin = {}
-    experts._lacks_routed_kernels = False
-    experts._routed_kernels = torch.uint8
-    experts.ep_size = 4
-    experts.ep_rank = 0
-    experts.top_k = 8
-    experts.max_routed_ids = 4096
-    experts.mega = SimpleNamespace(
+    return _StubMegaDispatchExperts(
         min_tokens=min_tokens,
         min_batch_size=min_batch_size,
         max_tokens=max_tokens,
-        local_input=True,
     )
-    return experts
 
 
 @pytest.mark.parametrize(
@@ -440,13 +457,7 @@ def test_inkling2_moe_threads_forward_batch_and_local_input_rows(monkeypatch):
         dispatched.append(("routed", combine)) or x
     )
 
-    layer_moe = moe.Inkling2MoE.__new__(moe.Inkling2MoE)
-    nn.Module.__init__(layer_moe)
-    layer_moe.experts = experts
-    layer_moe.gate = lambda x: (
-        torch.ones(x.shape[0], 8, dtype=torch.float32),
-        torch.zeros(x.shape[0], 8, dtype=torch.int32),
-    )
+    layer_moe = _StubInkling2MoE(experts)
 
     x = torch.zeros(16, 16, dtype=torch.bfloat16)
     bs1_verify = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, batch_size=1)
@@ -480,9 +491,14 @@ def test_inkling2_moe_threads_forward_batch_and_local_input_rows(monkeypatch):
 def test_extra_decode_cuda_graph_bs_preserves_routed_bucket_below_min_batch_size():
     from sglang.srt.models.inkling2 import Inkling2ForConditionalGeneration
 
-    model = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
-    nn.Module.__init__(model)
-    model.experts = _make_mega_dispatch_experts(min_tokens=16, min_batch_size=2)
+    class _StubInkling2Model(Inkling2ForConditionalGeneration):
+        def __init__(self, experts):
+            nn.Module.__init__(self)
+            self.experts = experts
+
+    model = _StubInkling2Model(
+        _make_mega_dispatch_experts(min_tokens=16, min_batch_size=2)
+    )
 
     # Smallest configured bucket (bs=2, 2*8=16 >= min_tokens) would capture MegaMoE:
     # keep bs=1 so a single live request replays a routed CUDA graph.
