@@ -80,7 +80,9 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cance
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
-from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+    request_gc,
+)
 from sglang.multimodal_gen.runtime.observability.logging import configure_logger
 from sglang.multimodal_gen.runtime.observability.metrics import (
     DiffusionMetrics,
