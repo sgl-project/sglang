@@ -13,11 +13,12 @@ device.
 The code is split at the kernel/runtime boundary.
 
 ```
-kernels/plugin_kernels/      # what a plugin implements; imports nothing from srt
-  <hardware>/spec.py         #   registration, API version, requirements,
-                             #   capabilities and widths, build/forward contract
+kernels/plugin_kernels/      # provider contracts and registration
+  megakernel/spec.py         #   shared megakernel contract and target-aware registry
+  amd/spec.py                #   AMD monokernel contract and registry
   <hardware>/<model>/        #   thin wrappers around the library's kernels
 srt/kernel_plugins/          # SGLang's integration
+  nvidia/settings.py         #   NVIDIA provider launch settings
   <hardware>/binding.py      #   startup checks, weight observation, TP agreement,
                              #   CUDA graph coverage, forward dispatch and fallback,
                              #   and the runtime state handed to the plugin
@@ -27,6 +28,7 @@ srt/kernel_plugins/          # SGLang's integration
 | --- | --- | --- |
 | `nvidia/` | `--enable-nvidia-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
 | `amd/` | `--enable-amd-monokernel` | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
+| `xpu/` | `--enable-xpu-monokernel` | [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) |
 | `npu/` | `--enable-npu-megakernel` | [sgl-npu-mega](https://github.com/sgl-project/sgl-npu-mega) |
 
 ## How a plugin runs
@@ -40,10 +42,24 @@ With its server flag set, `srt/kernel_plugins/<hardware>/binding.py`:
 - replaces that model's forward for the steps the spec covers; every other step
   runs the model's own forward.
 
-The kernels stay in their libraries, which import the contract from
-`sglang.kernels.plugin_kernels.<hardware>` and, in their tests, the integration
-from `sglang.srt.kernel_plugins.<hardware>`. Unit tests are in
+The kernels stay in their libraries. Megakernel providers import the shared
+contract from `sglang.kernels.plugin_kernels.megakernel.spec`. AMD monokernel providers import `sglang.kernels.plugin_kernels.amd.spec`. The
+runtime integrations live in `sglang.srt.kernel_plugins.<hardware>`. Unit tests are in
 `test/registered/unit/kernel_plugins/<hardware>/`.
+
+## Launch compatibility
+
+The launcher checks the resolved server arguments before loading weights. The
+binding supplies conservative defaults for launch options such as pipeline
+parallelism and speculative decoding. A provider can override a default by
+listing the argument in `Requirements.server_args`. An empty set admits any
+resolved value for that key. Use `config_disable_reasons` for constraints
+involving multiple settings and `model_disable_reasons` for loaded-model
+checks.
+
+API v5 uses `Requirements.device_targets` for device targeting and replaces
+`MegakernelSpec.features` with these argument-level requirements. Use `Requirements.ragged_verify_modes` to declare supported
+speculative verify modes.
 
 ## Operators
 

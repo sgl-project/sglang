@@ -284,6 +284,10 @@ class ExecKernel(msgspec.Struct):
         bool,
         "Enable the AMD monokernels from the sgl-amd-mono package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
     ] = False
+    enable_xpu_monokernel: A[
+        bool,
+        "Enable the Intel XPU monokernels from the sgl-kernel-xpu package. Supported decode and verify steps use persistent kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.",
+    ] = False
     enable_npu_megakernel: A[
         bool,
         "Enable an installed Ascend NPU whole-model megakernel provider for supported target and draft batches.",
@@ -822,7 +826,7 @@ class ExecGraph(msgspec.Struct):
     cuda_graph_persistence: A[
         Optional[Literal["save", "load"]],
         Arg(
-            help="Persist the CUDA graphs across restarts with Foundry (optional dependency sglang[foundry]). 'save' captures as usual and writes the graphs and the memory layout they reference to an archive; 'load' rebuilds the graphs from that archive instead of capturing. SAVE and LOAD must use the same model, flags and GPUs. Decode graphs use the full backend; prefill graphs are 'full' or 'disabled' (default disabled).",
+            help="Persist the CUDA graphs across restarts with Foundry (optional dependency sglang[foundry]). 'save' captures as usual and writes the graphs and the memory layout they reference to an archive; 'load' rebuilds the graphs from that archive instead of capturing. SAVE and LOAD must use the same model, flags and GPUs. Decode graphs use the full backend; prefill graphs are 'full', 'breakable' or 'disabled' (default disabled).",
             choices=["save", "load"],
         ),
     ] = None
@@ -1040,9 +1044,10 @@ class ExecMoe(msgspec.Struct):
     ] = None
     enable_w4a4_mxfp4_megamoe: A[
         bool,
-        "Enable the W4A4 MXFP4 MegaMoE path with DeepGEMM's "
-        "mxf4xmxf4 MMA type. Use with "
-        "--moe-a2a-backend megamoe.",
+        "Enable the W4A4 MXFP4 MegaMoE path: DeepGEMM's mxf4xmxf4 MMA type "
+        "with --moe-a2a-backend megamoe, or FlashInfer's SM107 MXFP4 x MXFP4 "
+        "MegaMoE for FP4-expert checkpoints with --moe-a2a-backend "
+        "flashinfer_megamoe.",
     ] = False
     deepep_v2_mode: A[
         Literal["direct", "hybrid"],
