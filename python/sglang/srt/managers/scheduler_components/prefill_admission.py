@@ -1116,6 +1116,17 @@ class PrefillAdder:
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
+        if truncation_align_size and new_len < min(limit, cand_extend_input_len):
+            # A chunk cut short of its limit ends on the truncation grid, where
+            # the next chunk must start; memory short of the next point waits.
+            end = (
+                (req.prefix_len + new_len)
+                // truncation_align_size
+                * truncation_align_size
+            )
+            if end <= req.prefix_len:
+                return None
+            new_len = end - req.prefix_len
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return None
