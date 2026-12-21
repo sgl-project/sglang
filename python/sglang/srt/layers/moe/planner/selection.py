@@ -345,6 +345,65 @@ def _validate_backend_constraints(
             errors.append(
                 "moe_a2a_backend='deepep_v2' is incompatible with TBO/SBO overlap."
             )
+    if launch.a2a_backend == "symm_ep":
+        if platform_facts.device_type != "cuda":
+            errors.append("moe_a2a_backend='symm_ep' requires a CUDA platform.")
+        elif (
+            platform_facts.sm_version is not None and platform_facts.sm_version < 90
+        ):
+            errors.append(
+                "moe_a2a_backend='symm_ep' requires SM >= 90, "
+                f"got SM{platform_facts.sm_version}."
+            )
+        elif not platform_facts.has_symm_mem:
+            errors.append(
+                "moe_a2a_backend='symm_ep' requires PyTorch symmetric memory support."
+            )
+        if base_runner not in ("triton", "triton_splitk_fp8", "deep_gemm"):
+            errors.append(
+                "moe_a2a_backend='symm_ep' supports only runner in "
+                f"('triton', 'triton_splitk_fp8', 'deep_gemm'), got {base_runner!r}."
+            )
+        if not (2 <= launch.ep_size <= 32):
+            errors.append(
+                "moe_a2a_backend='symm_ep' requires 2 <= ep_size <= 32, "
+                f"got ep_size={launch.ep_size}."
+            )
+        if launch.moe_tp_size != 1:
+            errors.append(
+                "moe_a2a_backend='symm_ep' requires moe_tp_size == 1, "
+                f"got moe_tp_size={launch.moe_tp_size}."
+            )
+        if launch.enable_tbo or launch.enable_sbo:
+            errors.append(
+                "moe_a2a_backend='symm_ep' is incompatible with TBO/SBO overlap."
+            )
+        if model_facts.num_redundant_experts > 0:
+            errors.append(
+                "moe_a2a_backend='symm_ep' does not support redundant experts / EPLB "
+                f"(num_redundant_experts={model_facts.num_redundant_experts})."
+            )
+        if model_facts.hidden_size <= 0 or model_facts.hidden_size % 128 != 0:
+            errors.append(
+                "moe_a2a_backend='symm_ep' requires hidden_size divisible by 128, "
+                f"got hidden_size={model_facts.hidden_size}."
+            )
+        if not (1 <= model_facts.top_k <= 32):
+            errors.append(
+                "moe_a2a_backend='symm_ep' requires 1 <= top_k <= 32, "
+                f"got top_k={model_facts.top_k}."
+            )
+        if model_facts.dtype is not None:
+            if model_facts.dtype not in ("bfloat16", "bf16"):
+                errors.append(
+                    "moe_a2a_backend='symm_ep' requires BF16 activations (no FP16 fallback), "
+                    f"got dtype={model_facts.dtype!r}."
+                )
+        elif model_facts.dtype_bytes != 2:
+            errors.append(
+                "moe_a2a_backend='symm_ep' requires BF16 activations (2 bytes), "
+                f"got dtype_bytes={model_facts.dtype_bytes}."
+            )
     if (
         launch.enable_sbo
         and platform_facts.device_type == "cuda"

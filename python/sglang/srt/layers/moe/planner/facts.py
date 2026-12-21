@@ -231,6 +231,16 @@ def _extract_quant(model_config: Any, hf_text: Any) -> Optional[str]:
     return method if isinstance(method, str) and method else None
 
 
+def _extract_dtype_name(model_config: Any) -> Optional[str]:
+    dtype = getattr(model_config, "dtype", None)
+    if dtype is None:
+        return None
+    s = str(dtype).lower()
+    if s.startswith("torch."):
+        s = s[len("torch.") :]
+    return s or None
+
+
 def _dtype_bytes(model_config: Any) -> int:
     dtype = getattr(model_config, "dtype", None)
     if dtype is None:
@@ -272,6 +282,7 @@ class MoeModelFacts(msgspec.Struct, frozen=True, kw_only=True):
     is_draft: bool = False
     num_redundant_experts: int = 0
     dtype_bytes: int = 2
+    dtype: Optional[str] = None
 
     @classmethod
     def from_model_config(
@@ -374,6 +385,7 @@ class MoeModelFacts(msgspec.Struct, frozen=True, kw_only=True):
             is_draft=is_draft,
             num_redundant_experts=resolved_redundant,
             dtype_bytes=_dtype_bytes(model_config),
+            dtype=_extract_dtype_name(model_config),
         )
 
     @classmethod

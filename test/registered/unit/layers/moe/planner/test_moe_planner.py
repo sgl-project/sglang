@@ -1738,6 +1738,139 @@ class TestModelExecutionShadowIntegration(CustomTestCase):
         with self.assertRaises(LookupError):
             partial_plan.resolve(MoeForwardPhase.PREFILL, 16)
 
+    def test_symm_ep_constraint_validation_matches_runtime(self):
+        sm90 = _sm90_platform(has_symm_mem=True)
+        valid_model = _dsv3_fp8_model()
+        valid_launch = MoeLaunch(
+            runner_backend="triton",
+            a2a_backend="symm_ep",
+            tp_size=4,
+            ep_size=4,
+            moe_tp_size=1,
+            attn_dp_enabled=True,
+            attn_dp_size=4,
+            cuda_graph_max_bs=512,
+            configured_max_dispatch_tokens_per_rank=256,
+        )
+        ok_plan = select_moe_execution_plan(valid_launch, valid_model, sm90)
+        self.assertTrue(ok_plan.is_valid, ok_plan.diagnostics)
+        # Transparent decode chunking emits warning, not hard error.
+        self.assertTrue(any("2 static epochs" in d for d in ok_plan.diagnostics))
+
+        bad_cases = (
+            (
+                "unsupported_runner",
+                MoeLaunch(
+                    runner_backend="cutlass",
+                    a2a_backend="symm_ep",
+                    tp_size=4,
+                    ep_size=4,
+                    moe_tp_size=1,
+                ),
+                valid_model,
+                sm90,
+                "supports only runner",
+            ),
+            (
+                "ep_size_1",
+                MoeLaunch(
+                    runner_backend="triton",
+                    a2a_backend="symm_ep",
+                    tp_size=1,
+                    ep_size=1,
+                    moe_tp_size=1,
+                ),
+                valid_model,
+                sm90,
+                "2 <= ep_size <= 32",
+            ),
+            (
+                "moe_tp_gt_1",
+                MoeLaunch(
+                    runner_backend="triton",
+                    a2a_backend="symm_ep",
+                    tp_size=4,
+                    ep_size=2,
+                    moe_tp_size=2,
+                ),
+                valid_model,
+                sm90,
+                "moe_tp_size == 1",
+            ),
+            (
+                "hidden_not_mod_128",
+                valid_launch,
+                MoeModelFacts(
+                    architecture="Qwen3MoeForCausalLM",
+                    num_experts=64,
+                    top_k=8,
+                    hidden_size=4160,
+                    moe_intermediate_size=1536,
+                    quantization=None,
+                ),
+                sm90,
+                "divisible by 128",
+            ),
+            (
+                "fp16_rejected",
+                valid_launch,
+                MoeModelFacts(
+                    architecture="Qwen3MoeForCausalLM",
+                    num_experts=64,
+                    top_k=8,
+                    hidden_size=4096,
+                    moe_intermediate_size=1536,
+                    quantization=None,
+                    dtype="float16",
+                ),
+                sm90,
+                "BF16 activations",
+            ),
+            (
+                "tbo_rejected",
+                MoeLaunch(
+                    runner_backend="triton",
+                    a2a_backend="symm_ep",
+                    tp_size=4,
+                    ep_size=4,
+                    moe_tp_size=1,
+                    enable_tbo=True,
+                ),
+                valid_model,
+                sm90,
+                "TBO/SBO",
+            ),
+            (
+                "redundant_experts_rejected",
+                valid_launch,
+                MoeModelFacts(
+                    architecture="DeepseekV3ForCausalLM",
+                    num_experts=64,
+                    top_k=8,
+                    hidden_size=4096,
+                    moe_intermediate_size=1536,
+                    num_redundant_experts=4,
+                ),
+                sm90,
+                "redundant experts",
+            ),
+            (
+                "no_symm_mem",
+                valid_launch,
+                valid_model,
+                _sm90_platform(has_symm_mem=False),
+                "symmetric memory",
+            ),
+        )
+        for name, launch, model, platform, expected_substr in bad_cases:
+            with self.subTest(case=name):
+                plan = select_moe_execution_plan(launch, model, platform)
+                self.assertFalse(plan.is_valid, f"expected invalid for {name}")
+                self.assertTrue(
+                    any(expected_substr in d for d in plan.diagnostics),
+                    f"{name}: {plan.diagnostics}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
