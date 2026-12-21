@@ -27,6 +27,7 @@ from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_kv_triton import (
 from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_triton import (
     qknorm_complex_rope,
 )
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
     get_current_replay_token,
@@ -43,6 +44,7 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_part
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_parallel_rank,
+    get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention, USPAttention
 from sglang.multimodal_gen.runtime.layers.linear import (
@@ -55,9 +57,11 @@ from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitche
     ConvRotInt8ComfyKitchenLinearMethod,
     comfy_kitchen_swiglu_mlp,
 )
+from sglang.multimodal_gen.runtime.layers.rotary_embedding.utils import rope_positions
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     get_forward_context_or_none,
+    request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
@@ -74,6 +78,14 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 
 _is_cuda = current_platform.is_cuda()
+_is_xpu = current_platform.is_xpu()
+
+fused_inplace_qknorm_rope = None
+if _is_xpu:
+    try:
+        from sgl_kernel import fused_inplace_qknorm_rope
+    except ImportError:  # an sgl-kernel-xpu wheel without the op keeps the eager chain
+        pass
 
 logger = init_logger(__name__)
 _ROPE_FUSION = BitExactFusionGate("Qwen-Image 2.1 complex RoPE")
@@ -192,6 +204,54 @@ def apply_qk_norm_rope(x, norm, rope):
             logger=logger,
         )
     return apply_rope(norm(x), rope)
+
+
+def apply_qk_norm_rope_xpu(q, k, norm_q, norm_k, rope):
+    """Q/K RMSNorm + complex RoPE in one sgl-kernel-xpu launch, in place on ``q``/``k``.
+
+    The kernel rounds once in fp32 where the eager chain rounds after every op, so only
+    requests at the ``lossless`` quality level or above take it. Returns ``(q, k)``, or
+    ``None`` (inputs untouched) when the installed wheel has no such op, the operands are
+    not ones the kernel takes, or the request asks for the eager numerics.
+    """
+    if not (
+        fused_inplace_qknorm_rope is not None
+        and q.device.type == "xpu"
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and k.dtype == q.dtype
+        and q.dim() == 4
+        and k.dim() == 4
+        and q.shape[:2] == k.shape[:2]
+        and q.shape[-1] == k.shape[-1]
+        and q.shape[-1] in (64, 128, 256)
+        and q.is_contiguous()
+        and k.is_contiguous()
+        and rope.dtype == torch.complex64
+        and rope.shape == (q.shape[1], q.shape[-1] // 2)
+        and norm_q.variance_epsilon == norm_k.variance_epsilon
+        and norm_q.weight.dtype == q.dtype
+        and norm_k.weight.dtype == q.dtype
+        and request_allows_lossless()
+        and not torch.compiler.is_compiling()
+    ):
+        return None
+    logger.info_once("Qwen-Image 2.1 XPU Q/K RMSNorm + RoPE fusion active")
+    batch, seq_len, _, head_dim = q.shape
+    # the complex table [S, D/2] as the kernel's [cos | sin] fp32 cache
+    cos_sin_cache = torch.view_as_real(rope).transpose(1, 2).reshape(seq_len, head_dim)
+    fused_inplace_qknorm_rope(
+        q=q,
+        k=k,
+        q_weight=norm_q.weight,
+        k_weight=norm_k.weight,
+        cos_sin_cache=cos_sin_cache,
+        positions=rope_positions(0, seq_len, batch, q.device),
+        is_neox=False,
+        eps=norm_q.variance_epsilon,
+        head_dim=head_dim,
+        rope_dim=head_dim,
+    )
+    return q, k
 
 
 def can_project_into(layer, x):
@@ -625,6 +685,9 @@ class QwenImage21Attention(nn.Module):
 
     def qkv(self, x, rope):
         q, k, v = self.project_qkv(x)
+        fused = apply_qk_norm_rope_xpu(q, k, self.norm_q, self.norm_k, rope)
+        if fused is not None:
+            return *fused, v
         return (
             apply_qk_norm_rope(q, self.norm_q, rope),
             apply_qk_norm_rope(k, self.norm_k, rope),
@@ -829,7 +892,13 @@ class QwenImage21Attention(nn.Module):
                     rows = kp.shape[1]
                     cache.update(qkv=qkv, key=k_out[:, :rows], value=v_out[:, :rows])
                 return self.attend_target(*cuda_packed, prefix_pad), prefix_output
-        q = apply_qk_norm_rope(q, self.norm_q, rope)
+        # The XPU helper only takes XPU tensors and mutates q and k in place; the CUDA K
+        # fusion below only takes CUDA tensors, so at most one of them applies to k.
+        xpu_qk = apply_qk_norm_rope_xpu(q, k, self.norm_q, self.norm_k, rope)
+        if xpu_qk is None:
+            q = apply_qk_norm_rope(q, self.norm_q, rope)
+        else:
+            q, k = xpu_qk
         packed = None
         if (
             get_sp_world_size() == 1
@@ -856,7 +925,8 @@ class QwenImage21Attention(nn.Module):
         if packed is not None:
             out = self.attend_target(q, *packed, prefix_pad)
         else:
-            k = apply_qk_norm_rope(k, self.norm_k, rope)
+            if xpu_qk is None:
+                k = apply_qk_norm_rope(k, self.norm_k, rope)
             if prefix_pad is None:
                 out = self.target_attn.forward_with_replicated_kv_prefix(
                     q, kp, vp, k, v
@@ -867,9 +937,66 @@ class QwenImage21Attention(nn.Module):
                 )
         return out, prefix_output
 
+    def _can_overlap_target_projections(self, x):
+        if (
+            not _is_cuda
+            or get_sp_world_size() != 2
+            or torch.compiler.is_compiling()
+            or torch.is_grad_enabled()
+            or get_ulysses_parallel_world_size() != 2
+            or get_tp_world_size() != 1
+        ):
+            return False
+
+        # Leave the head-group pipeline and peer transports in control when enabled.
+        if (
+            envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS != 0
+            or envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+            or envs.SGLANG_DIFFUSION_IPC_A2A
+            or envs.SGLANG_DIFFUSION_IPC_A2A_MULTI is not False
+        ):
+            return False
+
+        return (
+            not self.target_attn.skip_sequence_parallel
+            and self.target_attn.sp_attention_mode == "ulysses"
+            and self.heads % 2 == 0
+            and x.is_cuda
+            and torch.cuda.get_device_capability(x.device) == (12, 0)
+            and all(
+                can_project_into(layer, x)
+                for layer in (self.to_q, self.to_k, self.to_v)
+            )
+        )
+
     def forward(
         self, x, ropes, prefixes, layouts, caches, prefix_pad, project_out=True
     ):
+        if (
+            x.shape[0] == 1
+            and len(layouts) == 1
+            and prefix_pad is None
+            and caches[0]
+            and self._can_overlap_target_projections(x)
+        ):
+            cache = caches[0]
+            shape = (self.heads, self.head_dim)
+            q = self.to_q(x)[0].unflatten(-1, shape)
+
+            def project_k():
+                k = self.to_k(x)[0].unflatten(-1, shape)
+                return apply_qk_norm_rope(k, self.norm_k, ropes[0])
+
+            out = self.target_attn.forward_ulysses_kv_prefix(
+                apply_qk_norm_rope(q, self.norm_q, ropes[0]),
+                cache["key"],
+                cache["value"],
+                project_k,
+                lambda: self.to_v(x)[0].unflatten(-1, shape),
+                get_forward_context().attn_metadata,
+            ).flatten(2)
+            return (self.to_out[0](out)[0] if project_out else out), [None]
+
         # batch target projections while retaining each sample's unpadded prefix
         packed = self._project_qkv_packed(x, layouts, caches)
         qkv = None
