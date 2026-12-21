@@ -81,12 +81,10 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
         if model_config.nvfp4_moe_meta is not None:
             # trtllm-gen ships SM100-family cubins only. NVFP4 CUTLASS needs Blackwell.
             platform = get_platform()
-            if platform.is_sm100:
-                runner = "flashinfer_trtllm_routed"
-            elif platform.is_sm110 or platform.is_sm120:
+            if platform.is_sm110 or platform.is_sm120:
                 runner = "flashinfer_cutlass"
             else:
-                return overrides
+                runner = "flashinfer_trtllm_routed"
             overrides["moe_runner_backend"] = runner
             logger.info(
                 "Use %s as MoE runner backend for %s hybrid FP8+NVFP4 checkpoint.",

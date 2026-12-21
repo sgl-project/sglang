@@ -1297,12 +1297,27 @@ class TestPrepareServerArgs(CustomTestCase):
             handle_moe_kernel_config(args)
 
         meta = {"group_size": 16}
-        with override_platform(is_sm120=True):
+        with override_platform(is_sm110=True, is_sm120=False):
+            resolve("fp8", meta)
+        with override_platform(is_sm110=False, is_sm120=True):
             resolve("fp8", meta)
             with self.assertRaisesRegex(AssertionError, "Invalid quantization 'fp8'"):
                 resolve("fp8", None)
             with self.assertRaisesRegex(AssertionError, "Invalid quantization 'awq'"):
                 resolve("awq", meta)
+
+        for arch in ("sm90", "sm100"):
+            with (
+                self.subTest(arch=arch),
+                override_platform(
+                    is_sm90=arch == "sm90",
+                    is_sm100=arch == "sm100",
+                    is_sm110=False,
+                    is_sm120=False,
+                ),
+                self.assertRaisesRegex(AssertionError, "Invalid quantization 'fp8'"),
+            ):
+                resolve("fp8", meta)
 
     def test_draft_moe_runner_backend_explicitness(self):
         # The draft's NVFP4 MoE layers take their own answer from the draft's
