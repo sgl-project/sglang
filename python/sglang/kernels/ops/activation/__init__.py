@@ -255,3 +255,5 @@ register_op(
     target="sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120:"
     "nvfp4_swiglu_quant_bf16_lowm",
 )
+
+register_op("activation.int_exact_silu_and_mul", KernelBackend.TRITON, spec.CUDA_OR_HIP)

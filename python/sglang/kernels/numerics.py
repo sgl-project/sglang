@@ -127,6 +127,64 @@ def silu_f32(x):
     return tl.div_rn(x, 1.0 + cuda_expf(-x))
 
 
+# Integer-exact inference (quantization="int_exact"): portable elementary functions
+# built from IEEE add / mul / div / bit operations only, so every device rounds
+# them the same way. Callers launch with enable_fp_fusion=False.
+
+
+@triton.jit
+def tree_sum(x, P: tl.constexpr, LOG2: tl.constexpr):
+    """Sum of a [P] vector (P = 2^LOG2) by a fixed pairwise tree: i with i + P / 2, then halves again."""
+    for i in tl.static_range(LOG2):
+        x = tl.sum(tl.reshape(x, [2, P >> (i + 1)]), 0)
+    return tl.sum(x, 0)
+
+
+@triton.jit
+def rsqrt_portable(v):
+    """1 / sqrt(v) for positive normal v: the bit-level initial guess and three Newton steps."""
+    i = v.to(tl.int32, bitcast=True)
+    y = (0x5F3759DF - (i >> 1)).to(tl.float32, bitcast=True)
+    for _ in tl.static_range(3):
+        y = y * (1.5 - ((0.5 * v) * y) * y)
+    return y
+
+
+@triton.jit
+def exp_portable(v):
+    """exp(v) = 2^n * p(f), n = round(v log2 e), f the remainder, p a fixed degree-7 polynomial.
+    Callers clamp v to the range their result needs."""
+    t = v * 1.4426950408889634
+    n = (t + 12582912.0) - 12582912.0
+    f = t - n
+    p = f * 0.0 + 1.525273380405984e-05
+    p = p * f + 0.00015403530393381606
+    p = p * f + 0.0013333558146428443
+    p = p * f + 0.009618129107628477
+    p = p * f + 0.05550410866482158
+    p = p * f + 0.2402265069591007
+    p = p * f + 0.6931471805599453
+    p = p * f + 1.0
+    return p * ((n.to(tl.int32) + 127) << 23).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def int8_row_scale(x):
+    """The int8 scale of a row [P] (fp32): amax / 127 by true division; subnormals count as zero
+    (some devices flush them) and an all-zero row gets scale 1."""
+    x = tl.where(tl.abs(x) < 1.1754943508222875e-38, 0.0, x)
+    amax = tl.max(tl.abs(x), 0)
+    return tl.maximum(tl.where(amax > 0, amax / 127.0, 1.0), 1.1754943508222875e-38)
+
+
+@triton.jit
+def int8_codes(x, s):
+    """round(x / s) half to even, clamped to [-127, 127], as int8 (x fp32, s broadcastable)."""
+    x = tl.where(tl.abs(x) < 1.1754943508222875e-38, 0.0, x)
+    q = tl.minimum(tl.maximum((x / s + 12582912.0) - 12582912.0, -127.0), 127.0)
+    return q.to(tl.int8)
+
+
 __all__ = [
     "cuda_expf",
     "cuda_rsqrtf",
@@ -136,4 +194,9 @@ __all__ = [
     "rsqrt_approx_f32",
     "silu_approx_f32",
     "silu_f32",
+    "tree_sum",
+    "rsqrt_portable",
+    "exp_portable",
+    "int8_row_scale",
+    "int8_codes",
 ]

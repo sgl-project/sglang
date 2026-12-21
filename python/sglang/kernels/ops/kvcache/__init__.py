@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+from sglang.kernels import spec
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import KernelBackend
@@ -73,4 +74,11 @@ register_op(
     "kvcache.store_fp4_index_k_cache",
     KernelBackend.TRITON,
     module="dsv4_fp4_index_k_cache",
+)
+
+register_op(
+    "kvcache.int_exact_store_kv",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    module="int_exact_store",
 )

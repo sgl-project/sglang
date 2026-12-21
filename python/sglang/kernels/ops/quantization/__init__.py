@@ -166,3 +166,10 @@ for _fn in ("quantize_records", "dequantize_records"):
         target=f"sglang.kernels.ops.quantization.ulysses_fp8:{_fn}",
     )
 del _fn
+
+register_op(
+    "quantization.int_exact_quant8",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    module="int_exact_quant",
+)
