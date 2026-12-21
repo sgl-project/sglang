@@ -1093,7 +1093,7 @@ class DefaultModelLoader(BaseModelLoader):
         try:
             hf_config = AutoConfig.from_pretrained(
                 model_config.model_path,
-                trust_remote_code=True,
+                trust_remote_code=model_config.trust_remote_code,
                 local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
             )
         except (KeyError, ValueError):
@@ -1101,12 +1101,14 @@ class DefaultModelLoader(BaseModelLoader):
 
             hf_config = get_config(
                 model_config.model_path,
-                trust_remote_code=True,
+                trust_remote_code=model_config.trust_remote_code,
             )
         with init_empty_weights():
             torch_dtype = getattr(hf_config, "torch_dtype", torch.float16)
             model = AutoModelForCausalLM.from_config(
-                hf_config, torch_dtype=torch_dtype, trust_remote_code=True
+                hf_config,
+                torch_dtype=torch_dtype,
+                trust_remote_code=model_config.trust_remote_code,
             )
         max_memory = get_max_memory()
         inferred_device_map = infer_auto_device_map(model, max_memory=max_memory)
@@ -1134,7 +1136,7 @@ class DefaultModelLoader(BaseModelLoader):
             config=hf_config,
             device_map=device_map,
             **model_kwargs,
-            trust_remote_code=True,
+            trust_remote_code=model_config.trust_remote_code,
             local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
         )
         # Handle both legacy modelopt_quant and unified quantization flags

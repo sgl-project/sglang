@@ -606,6 +606,7 @@ class TargetVerifyExecutor:
                 commit_lens=commit_lens,
                 bs=bs,
                 iteration_ids=verify_window.iteration_ids,
+                draft_ring_locs=getattr(verify_window, "draft_ring_locs", None),
             )
             return
         hidden = logits_output.hidden_states
@@ -622,7 +623,9 @@ class TargetVerifyExecutor:
             state_slot = (
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
-        cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+        cache_loc = getattr(verify_window, "draft_ring_locs", None)
+        if cache_loc is None:
+            cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
         extra = {}
         pending, self._pending_commit_kv = self._pending_commit_kv, None
         if pending is not None:
@@ -1063,9 +1066,15 @@ class DsparkVerifyEpilogue:
                     stride=self.stride,
                     valid=gated_commit_lens > 0,
                 )
-        cache_loc = forward_batch.out_cache_loc
+        draft_kv_ring = getattr(self.commit_ctx.kv_injector, "draft_kv_ring", None)
+        if draft_kv_ring is not None:
+            cache_loc = draft_kv_ring.block_locs(
+                forward_batch.req_pool_indices, forward_batch.positions, self.stride
+            )
+        else:
+            cache_loc = forward_batch.out_cache_loc
         state_slot = None
-        if self.commit_ctx.kv_injector.swa_ring_size is not None:
+        if getattr(self.commit_ctx.kv_injector, "swa_ring_size", None) is not None:
             state_slot = (
                 forward_batch.req_pool_indices.view(-1, 1)
                 .expand(bs, self.stride)
@@ -1300,7 +1309,13 @@ class DsparkVerifyEpilogue:
     def folds_static_commit(self) -> bool:
         if self._folds_static_commit_cache is None:
             self._folds_static_commit_cache = (
-                self.folds_commit or self._draft_folds_static_commit
+                self.folds_commit
+                or self._draft_folds_static_commit
+                or (
+                    self.commit_ctx is not None
+                    and getattr(self.commit_ctx.kv_injector, "draft_kv_ring", None)
+                    is not None
+                )
             )
         return self._folds_static_commit_cache
 
