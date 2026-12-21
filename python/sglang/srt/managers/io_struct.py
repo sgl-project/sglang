@@ -253,6 +253,8 @@ class GenerateReqInput:
     text: Optional[Union[List[str], str]] = None
     # The token ids for text.
     # Use C-loop validator to replace Pydantic per-element type check for efficiency.
+    # With SGLANG_FAST_INPUT_IDS the HTTP route fills this with array('q') (a list
+    # of them for a batch) instead of lists; len/indexing/slicing behave the same.
     input_ids: Annotated[
         Optional[Union[List[List[int]], List[int]]],
         PlainValidator(validate_optional_list_i64_1d_2d),
@@ -779,8 +781,10 @@ class GenerateReqInput:
                 raise ValueError("Text should be a list for batch processing.")
             self.text = self.text * self.parallel_sample_num
         elif self.input_ids is not None:
+            # array('q') rows: SGLANG_FAST_INPUT_IDS reads a batch's prompts
+            # straight into arrays.
             if not isinstance(self.input_ids, list) or not isinstance(
-                self.input_ids[0], list
+                self.input_ids[0], (list, array)
             ):
                 raise ValueError(
                     "input_ids should be a list of lists for batch processing."

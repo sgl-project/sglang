@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from array import array
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
 
 from sglang.srt.constants import ROUTING_KEY_HEADER
@@ -213,14 +214,17 @@ class RequestLogger:
             and obj.input_ids is not None
             and tokenizer is not None
         ):
-            if obj.input_ids and isinstance(obj.input_ids[0], list):
+            # array('q') ids: SGLANG_FAST_INPUT_IDS reads /generate ids into arrays.
+            if obj.input_ids and isinstance(obj.input_ids[0], (list, array)):
                 # Prefill node warmup while PD disaggregated.
                 decoded = [
-                    tokenizer.decode(_input_ids, skip_special_tokens=False)
+                    tokenizer.decode(_as_list(_input_ids), skip_special_tokens=False)
                     for _input_ids in obj.input_ids
                 ]
             else:
-                decoded = tokenizer.decode(obj.input_ids, skip_special_tokens=False)
+                decoded = tokenizer.decode(
+                    _as_list(obj.input_ids), skip_special_tokens=False
+                )
             obj.text = decoded
 
     def log_openai_received_request(
@@ -403,12 +407,21 @@ def _redact_field(name: str, value: Any) -> Any:
     return value
 
 
+def _as_list(ids: Any) -> Any:
+    return ids.tolist() if isinstance(ids, array) else ids
+
+
 # TODO unify this w/ `_transform_data_for_logging` if we find performance enough
 def _dataclass_to_string_truncated(
     data: Any, max_length: int = 2048, skip_names: Optional[Set[str]] = None
 ) -> str:
     if skip_names is None:
         skip_names = set()
+    if isinstance(data, array):
+        # SGLANG_FAST_INPUT_IDS ids: truncate and render like a list.
+        data = data.tolist()
+    elif isinstance(data, list) and data and isinstance(data[0], array):
+        data = [_as_list(row) for row in data]  # a batch of fast ids
     if isinstance(data, str):
         if len(data) > max_length:
             half_length = max_length // 2
@@ -452,6 +465,9 @@ def _transform_data_for_logging(
 ) -> Any:
     if skip_names is None:
         skip_names = set()
+    if isinstance(data, array):
+        # SGLANG_FAST_INPUT_IDS ids: truncate and render like a list.
+        data = data.tolist()
     if isinstance(data, str):
         if len(data) > max_length:
             half_length = max_length // 2
