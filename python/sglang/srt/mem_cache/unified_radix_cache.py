@@ -196,7 +196,7 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 logger = logging.getLogger(__name__)
 
-_M31_V17_SSD_ASYNC_FENCE = os.getenv("M31_V17_SSD_ASYNC_FENCE", "0") != "0"
+_M31_V17_SSD_ASYNC_FENCE = os.getenv("M31_V17_SSD_ASYNC_FENCE", "1") != "0"
 _M31_V17_SSD_MAX_BACKUP_QUEUE = max(0, int(os.getenv("M31_V17_SSD_MAX_BACKUP_QUEUE", "0")))
 device_module = get_device_module()
 

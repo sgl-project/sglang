@@ -75,8 +75,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_M31_V17_SSD_PARALLEL_WRITES = os.getenv("M31_V17_SSD_PARALLEL_WRITES", "0") != "0"
-_M31_V17_SSD_WRITE_WORKERS = max(1, int(os.getenv("M31_V17_SSD_WRITE_WORKERS", "4")))
+_M31_V17_SSD_PARALLEL_WRITES = os.getenv("M31_V17_SSD_PARALLEL_WRITES", "1") != "0"
+_M31_V17_SSD_WRITE_WORKERS = max(1, int(os.getenv("M31_V17_SSD_WRITE_WORKERS", "8")))
 
 _DEFAULT_STORAGE_DIR = "/tmp/hicache"
 _DEFAULT_READ_WORKERS = 1
