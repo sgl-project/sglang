@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
@@ -255,7 +255,7 @@ def _mlp_projection_names(model_config: Any) -> Iterator[str]:
                 yield f"{base}.{expert}.{proj}"
 
 
-def _preload_tensor_names(path: str):
+def _preload_tensor_names(path: str) -> Collection[str] | None:
     from huggingface_hub import (
         hf_hub_download,
         parse_safetensors_file_metadata,
@@ -278,10 +278,12 @@ def _preload_tensor_names(path: str):
             return inspect_safetensors_tensor_names(
                 os.path.dirname(cached), local_files_only=True
             )
-        try:
-            return parse_safetensors_file_metadata(path, filename).tensors
-        except EntryNotFoundError:
-            binary_path = hf_hub_download(path, binary)
+        binary_path = try_to_load_from_cache(path, binary)
+        if not isinstance(binary_path, str):
+            try:
+                return parse_safetensors_file_metadata(path, filename).tensors.keys()
+            except EntryNotFoundError:
+                binary_path = hf_hub_download(path, binary)
 
     import torch
 

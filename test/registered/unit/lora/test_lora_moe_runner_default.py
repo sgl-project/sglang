@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from transformers import PretrainedConfig
 
@@ -252,6 +253,30 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
                             hf_text_config=config,
                             lora_paths=paths,
                         )
+
+    def test_cached_binary_shared_adapter_keeps_native_runner_offline(self):
+        """A missing Hub connection must not force shared-only FP8 adapters onto Marlin."""
+        import torch
+
+        adapter = Path(self.moe_adapter)
+        name = "model.layers.0.mlp.shared_experts.down_proj.lora_A.weight"
+        torch.save({name: torch.ones(2, 4)}, adapter / "adapter_model.bin")
+
+        def cached(repo_id, filename):
+            path = adapter / filename
+            return str(path) if path.is_file() else None
+
+        with (
+            patch(
+                "sglang.srt.lora.lora_config.snapshot_download", return_value=adapter
+            ),
+            patch("huggingface_hub.try_to_load_from_cache", side_effect=cached),
+            patch(
+                "huggingface_hub.parse_safetensors_file_metadata",
+                side_effect=ConnectionError,
+            ),
+        ):
+            self.assert_runner(None, quantization="fp8", lora_paths=["org/shared"])
 
     def test_minimax_m3_null_moe_layer_freq(self):
         config = PretrainedConfig(
