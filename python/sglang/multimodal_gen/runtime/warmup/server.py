@@ -25,7 +25,7 @@ from sglang.multimodal_gen.runtime.server_args.auto_tune import (
 )
 from sglang.multimodal_gen.runtime.utils.image_io import save_base64_image_to_path
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.warmup_request_builder import (
+from sglang.multimodal_gen.runtime.warmup.request_builder import (
     build_warmup_reqs,
     lighten_warmup_req,
     should_include_warmup_audio,
