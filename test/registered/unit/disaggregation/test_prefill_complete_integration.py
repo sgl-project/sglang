@@ -3,14 +3,19 @@
 import threading
 import time
 import unittest
+from array import array
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from copy import copy
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
 import torch
 
+from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
+from sglang.srt.constrained.outlines_backend import OutlinesGrammar
+from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
@@ -51,7 +56,6 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
 )
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import (
-    CacheRequestHandle,
     CacheRequestOutcome,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -372,7 +376,7 @@ class TestAllocationIntegration(CustomTestCase):
         queue.token_to_kv_pool_allocator = SimpleNamespace(
             pools_share_memory=False, window_pool_names=lambda: ()
         )
-        queue._allocatable_token_budgets = Mock(return_value=100000)
+        queue._admission_budget = Mock()
         queue._hicache_pending_restore_tokens = Mock(return_value=0)
         queue.scheduler = SimpleNamespace(
             running_batch=SimpleNamespace(reqs=[]),
@@ -406,33 +410,10 @@ class TestAllocationIntegration(CustomTestCase):
         queue.req_to_token_pool.available_size.assert_called_once()
         self.assertEqual(list(queue.queue.items()), [entry])
 
-    def test_exhausted_optimistic_attempt_follows_allocation_policy(self):
-        override = get_context().override_server_args(
-            optimistic_prefill_attempts=1,
-            disaggregation_decode_allocation_policy="prefill_complete",
-        )
-        override.install()
-        self.addCleanup(override.restore)
-        req = FakeReq(
-            rid="retry",
-            cache_request_handle=CacheRequestHandle(rid="retry", attempt_id=0),
-            prefill_attempt_count=1,
-            output_ids=[42],
-            grammar=None,
-            return_logprob=False,
-            return_sampling_mask=False,
-            skip_radix_cache_insert=False,
-            kv=SimpleNamespace(cache_protected_len=16),
-            full_untruncated_fill_ids=list(range(32)),
-            _compute_max_prefix_len=Mock(return_value=31),
-            storage_prefetch_retry_attempts=3,
-            storage_prefetch_last_match_len=8,
-            metadata_buffer_index=0,
-            reset_for_retract=Mock(),
-            advance_cache_request_handle=Mock(),
-            time_stats=MagicMock(),
-        )
-        scheduler = SimpleNamespace(
+    def _retry_scheduler(self):
+        return SimpleNamespace(
+            request_retirer=leaving_retirer(),
+            release_prefill_sender=Mock(),
             tree_cache=Mock(supports_mamba=Mock(return_value=False)),
             prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
             waiting_queue=IndexedReqList(ListKind.WAITING),
@@ -443,86 +424,8 @@ class TestAllocationIntegration(CustomTestCase):
             processed_tokens_counter=0,
             req_to_metadata_buffer_idx_allocator=Mock(),
         )
-        launched = scheduler.prefill_launched_reqs
-        with (
-            patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
-            patch("sglang.srt.disaggregation.prefill.release_kv_cache"),
-        ):
-            move([req], launched)
-            SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue(
-                scheduler, req
-            )
-            self.assertEqual(list(scheduler.waiting_queue), [req])
-            self.assertEqual(list(launched), [])
-            self.assertEqual(list(scheduler.disagg_prefill_bootstrap_queue.queue), [])
-            self.assertEqual(req.prefill_attempt_count, 2)
-            self.assertEqual(list(req.output_ids), [])
-            self.assertTrue(req.pending_bootstrap)
-            self.assertEqual(req.storage_prefetch_retry_attempts, 0)
-            self.assertEqual(req.storage_prefetch_last_match_len, 16)
-            scheduler.req_to_metadata_buffer_idx_allocator.free.assert_not_called()
 
-            with get_context().override_server_args(
-                disaggregation_decode_allocation_policy="early"
-            ):
-                move([req], launched)
-                SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue(
-                    scheduler, req
-                )
-            self.assertEqual(list(scheduler.waiting_queue), [])
-            self.assertEqual(list(launched), [])
-            self.assertEqual(
-                list(scheduler.disagg_prefill_bootstrap_queue.queue), [req]
-            )
-            self.assertEqual(req.metadata_buffer_index, -1)
-            scheduler.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(
-                0
-            )
-
-    def test_requeued_optimistic_request_keeps_multimodal_inputs(self):
-        """A yielded optimistic prefill is retried, so it must keep its media.
-
-        The requeue used to go through the scheduler's abort release, which
-        also drops the request's multimodal inputs. The retry then prefilled
-        image placeholder ids with no image features to embed and crashed in
-        the embedding lookup. The requeue must still finish the cache attempt.
-        """
-        override = get_context().override_server_args(optimistic_prefill_attempts=3)
-        override.install()
-        self.addCleanup(override.restore)
-
-        class _Req:
-            owner_list = None
-            release_mm_inputs_on_abort = Req.release_mm_inputs_on_abort
-            kv_sent_on_transfer_info = False
-
-        req = _Req()
-        req.rid = "retry-mm"
-        req.cache_request_handle = CacheRequestHandle(rid="retry-mm", attempt_id=0)
-        req.session = None
-        req.multimodal_inputs = Mock()
-        req.prefill_attempt_count = 0
-        req.output_ids = [42]
-        req.grammar = None
-        req.return_logprob = False
-        req.return_sampling_mask = False
-        req.skip_radix_cache_insert = False
-        req.kv = SimpleNamespace(cache_protected_len=16)
-        req.full_untruncated_fill_ids = list(range(32))
-        req._compute_max_prefix_len = Mock(return_value=31)
-        req.storage_prefetch_retry_attempts = 0
-        req.storage_prefetch_last_match_len = None
-        req.reset_for_retract = Mock()
-        req.advance_cache_request_handle = Mock()
-        req.time_stats = MagicMock()
-        scheduler = SimpleNamespace(
-            tree_cache=Mock(supports_mamba=Mock(return_value=False)),
-            prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
-            waiting_queue=IndexedReqList(ListKind.WAITING),
-            disagg_prefill_bootstrap_queue=SimpleNamespace(queue=[]),
-            metrics_reporter=SimpleNamespace(enable_metrics=False),
-            processed_tokens_counter=0,
-        )
+    def _retry(self, *, scheduler, req):
         move([req], scheduler.prefill_launched_reqs)
         with (
             patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"),
@@ -532,11 +435,146 @@ class TestAllocationIntegration(CustomTestCase):
                 scheduler, req
             )
 
+    def test_optimistic_retry_rolls_back_grammar_without_independent_copy(self):
+        class StatefulGrammar(BaseGrammarObject):
+            def __init__(self):
+                super().__init__()
+                self.accepted = []
+
+            def accept_token(self, token):
+                self.current_token = token
+                self.accepted.append(token)
+
+            def rollback(self, k):
+                if k > len(self.accepted):
+                    raise ValueError("cannot roll back reasoning tokens")
+                del self.accepted[-k:]
+
+        class ShallowGrammar(StatefulGrammar):
+            def copy(self):
+                return copy(self)
+
+        class RebindingGrammar(ShallowGrammar):
+            def rollback(self, k):
+                self.accepted = self.accepted[:-k]
+
+        for backend, wrapped, prefix in (
+            (StatefulGrammar, False, ()),
+            (ShallowGrammar, False, ()),
+            (RebindingGrammar, False, ()),
+            (StatefulGrammar, True, ()),
+            (ShallowGrammar, True, (7, 99)),
+            (RebindingGrammar, True, (7, 99)),
+        ):
+            with self.subTest(backend=backend.__name__, wrapped=wrapped, prefix=prefix):
+                scheduler = self._retry_scheduler()
+                req = Req("retry", "", array("q", [1]), SamplingParams())
+                req.pending_bootstrap = True
+                inner = backend()
+                req.grammar = inner
+                if wrapped:
+                    req.grammar = ReasonerGrammarObject(
+                        grammar=inner, think_end_ids=[99]
+                    )
+                    req.grammar.maybe_init_reasoning(bool(prefix))
+                for token in (42, 43):
+                    req.init_next_round_input()
+                    for sampled in (*prefix, token):
+                        req.grammar.accept_token(sampled)
+                        req.output_ids.append(sampled)
+                    self.assertEqual(inner.accepted, [token])
+                    req.grammar.finished = True
+                    self._retry(scheduler=scheduler, req=req)
+                    self.assertEqual(list(scheduler.waiting_queue), [req])
+                    self.assertFalse(req.output_ids)
+                    restored = req.grammar.grammar if wrapped else req.grammar
+                    self.assertEqual(restored.accepted, [])
+                    self.assertIsNone(restored.current_token)
+                    self.assertFalse(req.grammar.finished)
+                    self.assertIsNone(req.grammar.current_token)
+
+    def test_optimistic_retry_aborts_if_grammar_cannot_roll_back(self):
+        req = Req("retry", "", array("q", [1]), SamplingParams())
+        req.pending_bootstrap = True
+        req.grammar = BaseGrammarObject()
+        req.init_next_round_input()
+        req.output_ids.append(42)
+        scheduler = self._retry_scheduler()
+        self._retry(scheduler=scheduler, req=req)
+        scheduler.release_prefill_sender.assert_called_once_with(req, abort_sender=True)
+        scheduler.request_retirer.abort.assert_called_once()
+        self.assertFalse(list(scheduler.prefill_launched_reqs))
+        self.assertFalse(list(scheduler.waiting_queue))
+
+    def test_exhausted_optimistic_attempt_follows_allocation_policy(self):
+        override = get_context().override_server_args(
+            optimistic_prefill_attempts=1,
+            disaggregation_decode_allocation_policy="prefill_complete",
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        req = Req(
+            "retry", "", array("q", range(32)), SamplingParams(), return_logprob=True
+        )
+        req.prefill_attempt_count = 1
+        req.pending_bootstrap = True
+        # Outlines can start a fresh matcher but cannot roll back a token.
+        req.grammar = OutlinesGrammar(Mock(get_next_state=Mock(return_value=1)))
+        req.init_next_round_input()
+        req.grammar.accept_token(42)
+        req.output_ids.append(42)
+        req.logprob.output_token_logprobs_idx.append(42)
+        req.kv.cache_protected_len = 16
+        req.logprob_start_len = -1
+        req.storage_prefetch_retry_attempts = 3
+        req.storage_prefetch_last_match_len = 8
+        req.metadata_buffer_index = 0
+        scheduler = self._retry_scheduler()
+        launched = scheduler.prefill_launched_reqs
+        self._retry(scheduler=scheduler, req=req)
+        self.assertEqual(list(scheduler.waiting_queue), [req])
+        self.assertEqual(list(launched), [])
+        self.assertEqual(list(scheduler.disagg_prefill_bootstrap_queue.queue), [])
+        self.assertEqual(req.prefill_attempt_count, 2)
+        self.assertEqual(list(req.output_ids), [])
+        self.assertEqual(req.logprob.output_token_logprobs_idx, [])
+        self.assertEqual(req.cache_request_handle.attempt_id, 1)
+        self.assertEqual(req.grammar.state, 0)
+        self.assertTrue(req.pending_bootstrap)
+        self.assertEqual(req.storage_prefetch_retry_attempts, 0)
+        self.assertEqual(req.storage_prefetch_last_match_len, 16)
+        scheduler.req_to_metadata_buffer_idx_allocator.free.assert_not_called()
+
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early"
+        ):
+            self._retry(scheduler=scheduler, req=req)
+        self.assertEqual(list(scheduler.waiting_queue), [])
+        self.assertEqual(list(launched), [])
+        self.assertEqual(list(scheduler.disagg_prefill_bootstrap_queue.queue), [req])
+        self.assertEqual(req.metadata_buffer_index, -1)
+        scheduler.req_to_metadata_buffer_idx_allocator.free.assert_called_once_with(0)
+
+    def test_requeued_optimistic_request_keeps_multimodal_inputs(self):
+        """A retry needs the image features even after the old cache attempt ends."""
+        override = get_context().override_server_args(optimistic_prefill_attempts=3)
+        override.install()
+        self.addCleanup(override.restore)
+
+        req = Req("retry-mm", "", list(range(32)), SamplingParams())
+        req.multimodal_inputs = Mock()
+        req.output_ids.append(42)
+        req.kv.cache_protected_len = 16
+        req.full_untruncated_fill_ids = list(range(32))
+        old_handle = req.cache_request_handle
+        scheduler = self._retry_scheduler()
+        self._retry(scheduler=scheduler, req=req)
+
         self.assertEqual(list(scheduler.waiting_queue), [req])
         self.assertIsNotNone(req.multimodal_inputs)
         req.multimodal_inputs.release_features.assert_not_called()
         scheduler.tree_cache.finish.assert_called_once_with(
-            req.cache_request_handle, CacheRequestOutcome.ABORT
+            old_handle, CacheRequestOutcome.ABORT
         )
 
     def test_chunked_prefill_does_not_yield_for_decode_admission(self):
@@ -596,6 +634,7 @@ class TestAllocationIntegration(CustomTestCase):
 
     def inflight_scheduler(self, reqs):
         scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler._pp_pd_local_result_on = False
         scheduler.disaggregation_mode = DisaggregationMode.PREFILL
         scheduler.transfer_backend = TransferBackend.MOONCAKE
         scheduler.tree_cache = Mock()
