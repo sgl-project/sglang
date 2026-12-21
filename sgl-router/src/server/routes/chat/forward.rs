@@ -69,27 +69,16 @@ pub(super) async fn forward_request(
     request_started_at: Instant,
     duration: &Arc<RequestDurationGuard>,
 ) -> Result<HttpDispatched, ApiError> {
-    let start = request_started_at;
-    let dispatched = match lowered_rpc(request) {
-        Some(rpc) => {
-            let streaming = request.streaming;
-            let dispatched = dispatch(rpc, ctx, request, workers, headers, start, duration);
-            let dispatched = dispatched.await?;
-            let result = match dispatched.result {
-                Ok(reply) => {
-                    Ok(super::openai::respond_grpc(&mut request.responder, reply, streaming).await)
-                }
-                Err(error) => Err(error),
-            };
-            Dispatched {
-                result,
-                log_context: dispatched.log_context,
-                decode_url_header: dispatched.decode_url_header,
-                retry_excluding: dispatched.retry_excluding,
-            }
-        }
-        None => dispatch(Http, ctx, request, workers, headers, start, duration).await?,
-    };
+    let dispatched = dispatch(
+        Http,
+        ctx,
+        request,
+        workers,
+        headers,
+        request_started_at,
+        duration,
+    )
+    .await?;
     let mut response = match dispatched.result {
         Ok(mut response) => {
             if let Some(hint) = dispatched.decode_url_header {
@@ -104,13 +93,6 @@ pub(super) async fn forward_request(
         response,
         retry_excluding: dispatched.retry_excluding,
     })
-}
-
-/// The request the router lowered, as the engines' gRPC `Generate`, under
-/// `--lower-openai-over-grpc`. What a leg adds to the HTTP body,
-/// [`Additions`] add to the call.
-fn lowered_rpc(request: &PreparedRequest) -> Option<Grpc> {
-    request.lowered.as_ref().map(|rpc| Grpc(Arc::clone(rpc)))
 }
 
 /// [`forward_request`] for a gRPC client: the engines are called with `rpc`.
@@ -313,15 +295,11 @@ async fn dispatch_once<T: Transport>(
     };
     let decode_worker = pd.as_ref().map(|(decode, _)| decode.as_ref());
     request.keep_prefetch_for(std::iter::once(prefill.as_ref()).chain(decode_worker));
-    let body = if T::SENDS_BODY {
-        request.outgoing_body(
-            &ctx.metrics,
-            pd.as_ref().map(|(_, bootstrap)| bootstrap),
-            engine_rid.as_deref(),
-        )?
-    } else {
-        Bytes::new()
-    };
+    let body = request.outgoing_body(
+        &ctx.metrics,
+        pd.as_ref().map(|(_, bootstrap)| bootstrap),
+        engine_rid.as_deref(),
+    )?;
     let prefill_leg = Leg::new(
         dp_aware,
         headers.clone(),
@@ -535,8 +513,6 @@ fn release_on_first_byte(
 /// How the selected workers are reached: HTTP clients over HTTP, gRPC clients over gRPC.
 trait Transport: Clone + Send + Sync + 'static {
     type Response: Send + 'static;
-    /// Whether a leg is sent as its HTTP body; otherwise the body is not built.
-    const SENDS_BODY: bool;
 
     fn status(response: &Self::Response) -> u16;
     /// The client's response; `prefill_body` is a PD prefill's, when it completed first.
@@ -628,7 +604,6 @@ struct Http;
 
 impl Transport for Http {
     type Response = Response<Body>;
-    const SENDS_BODY: bool = true;
     async fn respond(
         request: &mut PreparedRequest,
         response: Self::Response,
@@ -754,7 +729,6 @@ struct Grpc(Arc<GenerateRequest>);
 
 impl Transport for Grpc {
     type Response = GrpcResponse;
-    const SENDS_BODY: bool = false;
     async fn respond(
         _request: &mut PreparedRequest,
         response: Self::Response,

@@ -1037,7 +1037,7 @@ async fn a_lowered_request_is_the_same_over_grpc_and_http() {
     for body in [
         json!({"model": MODEL, "prompt": "hi", "max_tokens": 7, "temperature": 0.3, "stop": ["a", "b"],
                "seed": 42, "n": 2, "logit_bias": {"5": 1.5}, "regex": "a+", "stream": true}),
-        json!({"model": MODEL, "prompt": ["hi", "yo"], "stop": "x"}),
+        json!({"model": MODEL, "prompt": "hi", "stop": "x"}),
         json!({"model": MODEL, "prompt": [1, 2, 3], "max_tokens": 1}),
         json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "tools": [tool]}),
     ] {
@@ -1149,8 +1149,8 @@ async fn a_rejected_lowered_completion_is_retried_on_another_worker() {
     }
 }
 
-/// The engine replies as each choice or prompt finishes; a buffered response
-/// lists them by index, as the engine's HTTP list does.
+/// The engine replies as each choice finishes; a buffered response lists
+/// them by index, as the engine's HTTP list does.
 #[tokio::test]
 async fn a_lowered_completion_orders_its_choices_by_index() {
     let choice = |index, text: &str| {
@@ -1161,18 +1161,49 @@ async fn a_lowered_completion_orders_its_choices_by_index() {
         frame.index = Some(index);
         item
     };
-    for request in [
-        json!({"model": MODEL, "prompt": "hi", "n": 2}),
-        json!({"model": MODEL, "prompt": ["first", "second"]}),
-    ] {
-        let replies = vec![choice(1, "second"), choice(0, "first")];
+    let request = json!({"model": MODEL, "prompt": "hi", "n": 2});
+    let replies = vec![choice(1, "second"), choice(0, "first")];
 
-        let (status, body, _) = lowered_completion(Default::default(), replies, request).await;
+    let (status, body, _) = lowered_completion(Default::default(), replies, request).await;
+
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["choices"][0]["text"], "first");
+    assert_eq!(response["choices"][1]["text"], "second");
+}
+
+/// The typed request takes one prompt. A batch of one is that prompt; a
+/// larger batch is a request the router does not lower.
+#[tokio::test]
+async fn a_lowered_completion_takes_one_prompt() {
+    for prompt in [json!(["hi"]), json!([[1, 2, 3]])] {
+        let request = json!({"model": MODEL, "prompt": prompt});
+
+        let (status, body, _) =
+            lowered_completion(Default::default(), vec![frame("ok", true)], request).await;
 
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         let response: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(response["choices"][0]["text"], "first");
-        assert_eq!(response["choices"][1]["text"], "second");
+        assert_eq!(response["choices"][0]["text"], "ok");
+    }
+    for prompt in [json!(["first", "second"]), json!([[1, 2], [3]])] {
+        let workers = [(WorkerMode::Plain, "http://127.0.0.1:1", Some(1))];
+        let proxy = Proxy::new(Duration::from_secs(5)).unwrap();
+        let mut ctx = router_ctx_for(&workers, false, proxy, Some(Default::default()));
+        let config = &mut Arc::get_mut(&mut ctx).unwrap().config;
+        config.server.strict_openai_lowering = true;
+        let body = json!({"model": MODEL, "prompt": prompt}).to_string();
+        let request = HttpRequest::post("/v1/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+
+        let response = build_router(ctx).oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), 400);
+        let body = collect_body(response.into_body()).await;
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("openai_lowering_failed"), "{body}");
     }
 }
 
@@ -1277,4 +1308,48 @@ async fn a_lowered_completion_needs_the_workers_grpc_port() {
     let (status, _) = complete(&workers, Default::default(), request).await;
 
     assert!(status.is_server_error(), "{status}");
+}
+
+/// `/v1/messages` and `/v1/responses` convert to chat, so they go over gRPC too.
+#[tokio::test]
+async fn messages_and_responses_go_over_grpc_as_lowered_chats() {
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    for (uri, body, answer) in [
+        (
+            "/v1/messages",
+            json!({"model": MODEL, "max_tokens": 8, "messages": messages}),
+            "/content/0/text",
+        ),
+        (
+            "/v1/responses",
+            json!({"model": MODEL, "input": "hi"}),
+            "/output/0/content/0/text",
+        ),
+    ] {
+        let seen = Seen::new();
+        let engine = MockEngine::default()
+            .stream("Generate", generate_rpc(&seen, vec![frame("ok", true)]))
+            .start()
+            .await;
+        let workers = [(WorkerMode::Plain, "http://127.0.0.1:1", Some(engine))];
+        // `/v1/messages` checks `max_tokens` against the context length.
+        let settings = OpenAiSettings {
+            context_length: Some(1 << 18),
+            ..Default::default()
+        };
+        let proxy = Proxy::new(Duration::from_secs(5)).unwrap();
+        let app = build_router(router_ctx_for(&workers, false, proxy, Some(settings)));
+        let request = HttpRequest::post(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), 200, "{uri}");
+        let body = collect_body(response.into_body()).await;
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response.pointer(answer), Some(&json!("ok")), "{response}");
+        assert!(seen.last().await.input_ids.is_some());
+    }
 }

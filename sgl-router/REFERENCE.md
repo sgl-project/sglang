@@ -738,8 +738,9 @@ the workers have no common OpenAI settings. This also applies to
 Use `--lower-openai-over-grpc` to send the requests the router lowers to a
 worker's gRPC `Generate` in place of its HTTP `/generate`. Every worker needs
 `--grpc-port`; a request for one without it fails with `worker_misconfigured`.
-A request the router does not lower still goes to the worker's OpenAI route
-over HTTP, unless `--strict-openai-lowering` rejects it.
+The call takes one prompt, so a completion with several prompts is not
+lowered. A request the router does not lower still goes to the worker's OpenAI
+route over HTTP, unless `--strict-openai-lowering` rejects it.
 
 ## Embeddings
 

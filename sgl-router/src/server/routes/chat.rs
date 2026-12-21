@@ -28,6 +28,7 @@ use crate::workers::Worker;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, Response};
+use axum::response::IntoResponse;
 use bytes::Bytes;
 use forward::{forward_request, forward_request_grpc, RequestDurationGuard, SelectedWorkers};
 use preparation::{
@@ -194,9 +195,37 @@ pub(super) async fn serve_http(
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
-    let (mut request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    let (mut request, routing, lowered) = prepare(&ctx, endpoint, &headers, body).await?;
+    if let Some(rpc) = lowered {
+        return serve_lowered(rpc, &ctx, request, &routing, headers, start).await;
+    }
     request.prefetch_media(&ctx).await?;
     routing.dispatch(&ctx, request, headers, start).await
+}
+
+/// A request the router lowered, sent over the engines' gRPC `Generate` under
+/// `--lower-openai-over-grpc` and answered in OpenAI's shape.
+async fn serve_lowered(
+    rpc: GenerateRequest,
+    ctx: &AppContext,
+    mut request: PreparedRequest,
+    routing: &ModelRouting<'_>,
+    headers: HeaderMap,
+    start: Instant,
+) -> Result<Response<Body>, ApiError> {
+    let streaming = request.streaming;
+    let responder = request.responder.take().expect("OpenAI responder");
+    let (reply, log_context) =
+        forward_request_grpc(rpc, ctx, &mut request, routing, headers, start).await;
+    let mut response = match (reply, &log_context) {
+        (Ok(reply), _) => openai::respond_grpc(responder, reply, streaming).await,
+        (Err(error), None) => return Err(error),
+        (Err(error), Some(_)) => error.into_response(),
+    };
+    if let Some(log_context) = log_context {
+        response.extensions_mut().insert(log_context);
+    }
+    Ok(response)
 }
 
 /// Route one native Generate request without converting it through JSON.
@@ -259,21 +288,25 @@ async fn prepare<'a>(
     endpoint: Endpoint,
     headers: &HeaderMap,
     body: Bytes,
-) -> Result<(PreparedRequest, ModelRouting<'a>), ApiError> {
+) -> Result<Prepared<'a>, ApiError> {
     off_worker::run_for_body(body.len(), || prepare_now(ctx, endpoint, headers, body))
 }
+
+/// A request, its routing, and under `--lower-openai-over-grpc` the typed
+/// request the router lowered it to.
+type Prepared<'a> = (PreparedRequest, ModelRouting<'a>, Option<GenerateRequest>);
 
 fn prepare_now<'a>(
     ctx: &'a AppContext,
     endpoint: Endpoint,
     headers: &HeaderMap,
     body: Bytes,
-) -> Result<(PreparedRequest, ModelRouting<'a>), ApiError> {
+) -> Result<Prepared<'a>, ApiError> {
     // One model is served, so any `model` name routes to it; the engine still
     // reads the name the body carries, with any `:adapter` suffix.
     let model = ModelId(ctx.config.model.id.clone());
     let routing = ModelRouting::lookup(ctx, &model)?;
-    let request = match endpoint {
+    let (request, lowered) = match endpoint {
         Endpoint::Chat | Endpoint::Completions => {
             let mut fields = parse_routing_fields(&body)?;
             let sent = fields.model.take();
@@ -301,21 +334,21 @@ fn prepare_now<'a>(
                 ctx.config.server.lower_openai_over_grpc,
             )?
         }
-        Endpoint::Generate => ctx.preprocessor.generate(model, body)?,
+        Endpoint::Generate => (ctx.preprocessor.generate(model, body)?, None),
         Endpoint::Embeddings | Endpoint::Classify => {
             let path = endpoint.path();
             let (sent, mut value) = parse_embedding_request(&body)?;
             let (sent, body) = canonicalize_model_alias(ctx, sent, body)?;
             value["model"] = sent.0.into();
             require_plain_workers(ctx, &model, path)?;
-            ctx.preprocessor.embeddings(path, model, body, value)?
+            (ctx.preprocessor.embeddings(path, model, body, value)?, None)
         }
         Endpoint::Rerank => {
             require_plain_workers(ctx, &model, RERANK_PATH)?;
-            PreparedRequest::rerank(model, body)?
+            (PreparedRequest::rerank(model, body)?, None)
         }
     };
-    Ok((request, routing))
+    Ok((request, routing, lowered))
 }
 
 /// Resolve aliases before either lowering or forwarding. The engine only knows
@@ -1012,7 +1045,7 @@ mod tests {
         let (took, ticked_after) = time_beside_a_timer(move || async move {
             let tokens = prepare(&ctx, Endpoint::Chat, &HeaderMap::new(), body)
                 .await
-                .map(|(request, _)| request.tokens.is_some())
+                .map(|(request, ..)| request.tokens.is_some())
                 .map_err(|e| format!("{e:?}"));
             tx.send(tokens).unwrap();
         })

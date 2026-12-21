@@ -25,7 +25,7 @@ use bytes::Bytes;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Number, Value};
-use sglang_api_types::api::v1::{token_ids_or_list, TokenIds, TokenIdsList, TokenIdsOrList};
+use sglang_api_types::api::v1::{string_or_list, token_ids_or_list, TokenIds, TokenIdsOrList};
 use sglang_processor::openai::{
     has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
     OpenAiSettings, Responder, ROUTING_KEY_HEADER,
@@ -303,9 +303,6 @@ pub(super) struct PreparedRequest {
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
-    /// The typed request `responder` answers, as `body` carries it, under
-    /// `--lower-openai-over-grpc`.
-    pub(super) lowered: Option<Arc<GenerateRequest>>,
     pub(super) prefill_metadata: PrefillMetadata,
 }
 
@@ -330,7 +327,7 @@ impl Preprocessor {
         needs_request_tokens: bool,
         strict_lowering: bool,
         over_grpc: bool,
-    ) -> Result<PreparedRequest, ApiError> {
+    ) -> Result<(PreparedRequest, Option<GenerateRequest>), ApiError> {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
         if path == CHAT_PATH && self.tokenizers.is_minimax_m31(&model.0) {
@@ -350,9 +347,17 @@ impl Preprocessor {
         let with_defaults = append_fields(&body, &defaults).unwrap_or_else(|| body.clone());
         let lowered = self
             .lower_openai(openai_settings, path, &model, headers, &with_defaults)
-            .and_then(|(lowered, responder)| {
-                let generate =
-                    serde_json::to_value(&lowered).map_err(|_| "generate_serialization")?;
+            .and_then(|(mut lowered, responder)| {
+                // Over gRPC the typed request is sent as is, and takes one prompt.
+                let generate = if over_grpc {
+                    unbatch_single_prompt(&mut lowered);
+                    if RoutingView::try_from(&lowered).is_err() {
+                        return Err("prompt_batch_over_grpc");
+                    }
+                    None
+                } else {
+                    Some(serde_json::to_value(&lowered).map_err(|_| "generate_serialization")?)
+                };
                 Ok((generate, lowered, responder))
             });
         self.metrics
@@ -360,32 +365,25 @@ impl Preprocessor {
         if let (true, Err(reason)) = (strict_lowering, &lowered) {
             return Err(ApiError::OpenAiLowering(reason));
         }
-        if let Ok((mut generate, mut lowered, responder)) = lowered {
+        if let Ok((generate, lowered, responder)) = lowered {
+            if path == CHAT_PATH {
+                self.metrics
+                    .record_input_ids_forwarding(&model.0, InputIdsForwarding::Forwarded);
+            }
+            let Some(mut generate) = generate else {
+                return self.typed_lowered(model, lowered, responder);
+            };
             // Null fields are `GenerateReqInput`'s defaults; dropping them keeps the
             // router's own `routed_dp_rank` and bootstrap fields from duplicating keys.
             if let Value::Object(fields) = &mut generate {
                 fields.retain(|_, value| !value.is_null());
             }
-            if path == CHAT_PATH {
-                self.metrics
-                    .record_input_ids_forwarding(&model.0, InputIdsForwarding::Forwarded);
-            }
-            let prepared = self.generate_value(model, generate, None)?;
-            // Kept only to be sent over gRPC, with the token ids the body got
-            // in place of its text.
-            let lowered = over_grpc.then(|| {
-                let ids = prepared.parsed_body.as_ref().map(|body| &body["input_ids"]);
-                if let (Some(_), Some(ids)) = (&lowered.text, ids.and_then(typed_input_ids)) {
-                    (lowered.text, lowered.input_ids) = (None, Some(ids));
-                }
-                Arc::new(lowered)
-            });
-            return Ok(PreparedRequest {
+            let prepared = PreparedRequest {
                 responder: Some(responder),
-                lowered,
                 media: fields.media,
-                ..prepared
-            });
+                ..self.generate_value(model, generate, None)?
+            };
+            return Ok((prepared, None));
         }
         // Router-rendered `input_ids` go only into chat; completions are forwarded as sent.
         let forwarding_scope = (path == CHAT_PATH).then(|| self.forwarding_scope(&model));
@@ -413,7 +411,7 @@ impl Preprocessor {
             && !fields.routed_experts_start_unusable
             && !streaming
             && !fans_out;
-        Ok(PreparedRequest {
+        let prepared = PreparedRequest {
             path,
             model,
             streaming,
@@ -437,7 +435,6 @@ impl Preprocessor {
             parsed_body,
             sampling_defaults,
             responder: None,
-            lowered: None,
             prefill_metadata: PrefillMetadata {
                 routed_experts_start: merges_routed_experts
                     .then(|| fields.routed_experts_start_len.unwrap_or(0)),
@@ -448,7 +445,37 @@ impl Preprocessor {
                 },
                 ..PrefillMetadata::default()
             },
-        })
+        };
+        Ok((prepared, None))
+    }
+
+    /// A lowered request for the engines' gRPC `Generate`, prepared as a
+    /// native one is. Its sampling contract was applied before lowering, and
+    /// its text goes as the router's token ids, as in the HTTP body.
+    fn typed_lowered(
+        &self,
+        model: ModelId,
+        mut lowered: GenerateRequest,
+        responder: Responder,
+    ) -> Result<(PreparedRequest, Option<GenerateRequest>), ApiError> {
+        let prepared = self.typed_with(model, &RoutingView::try_from(&lowered)?, true)?;
+        let ids = prepared.tokens.as_ref().map(|tokens| &tokens.ids);
+        if let (Some(ids), true) = (
+            ids,
+            lowered.text.is_some() && !self.disable_input_ids_forwarding,
+        ) {
+            lowered.input_ids = Some(TokenIdsOrList {
+                value: Some(token_ids_or_list::Value::One(TokenIds {
+                    ids: ids.iter().copied().map(i64::from).collect(),
+                })),
+            });
+            lowered.text = None;
+        }
+        let prepared = PreparedRequest {
+            responder: Some(responder),
+            ..prepared
+        };
+        Ok((prepared, Some(lowered)))
     }
 
     /// The engine's `GenerateReqInput`. With a tokenizer loaded, `text` becomes
@@ -555,7 +582,6 @@ impl Preprocessor {
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
-            lowered: None,
             prefill_metadata: PrefillMetadata::default(),
         })
     }
@@ -636,6 +662,17 @@ impl Preprocessor {
         model: ModelId,
         view: &RoutingView,
     ) -> Result<PreparedRequest, ApiError> {
+        self.typed_with(model, view, false)
+    }
+
+    /// [`Self::typed`]; `contract_applied` when the request already carries
+    /// the sampling contract's defaults.
+    fn typed_with(
+        &self,
+        model: ModelId,
+        view: &RoutingView,
+        contract_applied: bool,
+    ) -> Result<PreparedRequest, ApiError> {
         let tokens = match (view.input_ids, view.text) {
             (Some(ids), _) => Some(
                 ids.iter()
@@ -658,8 +695,10 @@ impl Preprocessor {
         });
         let caller_set_rid = view.rid.is_some();
         let fields = RoutingFields::typed(view);
-        let sampling_defaults =
-            resolve_sampling_defaults(&self.sampling_overrides, &fields, &self.metrics)?;
+        let sampling_defaults = match contract_applied {
+            true => Vec::new(),
+            false => resolve_sampling_defaults(&self.sampling_overrides, &fields, &self.metrics)?,
+        };
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults);
         let samples = sample_count(&fields, &sampling_defaults);
         let output = view
@@ -684,7 +723,6 @@ impl Preprocessor {
             forwarding_booked: false,
             engine_body: None,
             responder: None,
-            lowered: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
             cache_namespace: CacheNamespace::default(),
@@ -743,7 +781,6 @@ impl PreparedRequest {
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
-            lowered: None,
             prefill_metadata: PrefillMetadata::default(),
         }
     }
@@ -857,24 +894,34 @@ impl PreparedRequest {
     }
 }
 
-/// A `/generate` body's `input_ids`, one prompt's or a batch's, as the typed request's.
-fn typed_input_ids(ids: &Value) -> Option<TokenIdsOrList> {
-    let row = |row: &Value| {
-        let ids = row
-            .as_array()?
-            .iter()
-            .map(Value::as_i64)
-            .collect::<Option<_>>()?;
-        Some(TokenIds { ids })
+/// A batch of one prompt as the single prompt it is.
+fn unbatch_single_prompt(request: &mut GenerateRequest) {
+    for field in [&mut request.text, &mut request.rid] {
+        let Some(value) = field.as_mut().and_then(|field| field.value.as_mut()) else {
+            continue;
+        };
+        let one = match value {
+            string_or_list::Value::Many(batch) if batch.items.len() == 1 => batch.items.pop(),
+            _ => None,
+        };
+        if let Some(one) = one {
+            *value = string_or_list::Value::One(one);
+        }
+    }
+    let Some(value) = request
+        .input_ids
+        .as_mut()
+        .and_then(|ids| ids.value.as_mut())
+    else {
+        return;
     };
-    let rows = ids.as_array()?;
-    let value = if rows.first().is_some_and(Value::is_array) {
-        let items = rows.iter().map(row).collect::<Option<_>>()?;
-        token_ids_or_list::Value::Many(TokenIdsList { items })
-    } else {
-        token_ids_or_list::Value::One(row(ids)?)
+    let one = match value {
+        token_ids_or_list::Value::Many(batch) if batch.items.len() == 1 => batch.items.pop(),
+        _ => None,
     };
-    Some(TokenIdsOrList { value: Some(value) })
+    if let Some(one) = one {
+        *value = token_ids_or_list::Value::One(one);
+    }
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

@@ -94,7 +94,7 @@ pub(super) async fn respond(
 
 /// [`respond`] for an engine reached over gRPC `Generate`.
 pub(super) async fn respond_grpc(
-    responder: &mut Option<Responder>,
+    mut responder: Responder,
     reply: GrpcResponse,
     streaming: bool,
 ) -> Response<Body> {
@@ -115,11 +115,9 @@ pub(super) async fn respond_grpc(
             Ok(frame) => frame.index,
             Err(error) => error.index,
         });
-        // Keep the responder for a retry when the engine rejects this attempt.
         let reply = if status != StatusCode::OK {
             output.into_iter().find_map(Responder::rejection)
         } else {
-            let responder = responder.take().expect("OpenAI responder");
             responder.unary(output)
         };
         return match reply {
@@ -129,7 +127,6 @@ pub(super) async fn respond_grpc(
         };
     }
 
-    let mut responder = responder.take().expect("OpenAI responder");
     // As over HTTP, the status is decided by the first OpenAI chunk.
     let mut first = Vec::new();
     let mut ended = false;
