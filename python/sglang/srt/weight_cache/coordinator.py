@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
@@ -47,6 +48,20 @@ def _resolve_load_timeout() -> timedelta:
     return timedelta(seconds=timeout_s)
 
 
+def _is_barrier_timeout(
+    exc: BaseException,
+    *,
+    elapsed_s: float,
+    timeout_s: float,
+) -> bool:
+    if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+        return True
+    # ProcessGroupGloo(wait_all_ranks=True) raises the same RuntimeError for
+    # both immediate peer disconnects and deadline expirations; only an actual
+    # timeout waits until the configured deadline.
+    return timeout_s > 0 and elapsed_s >= timeout_s - min(1.0, timeout_s * 0.05)
+
+
 class RankMessage(msgspec.Struct, frozen=True, kw_only=True):
     """One rank's input to a collective sync step."""
 
@@ -86,21 +101,35 @@ def sync_ranks(
             group.barrier()  # Mooncake has no monitored barrier.
         else:
             effective_timeout = _resolve_load_timeout() if timeout is None else timeout
+            started_at = time.monotonic()
             try:
                 dist.monitored_barrier(
                     group=group.cpu_group,
                     timeout=effective_timeout,
                     wait_all_ranks=True,
                 )
-            except RuntimeError:
+            except (RuntimeError, TimeoutError) as exc:
                 if timeout is None:
-                    logger.error(
-                        "Post-load barrier timed out after %ss waiting for peer "
-                        "ranks. Consider increasing "
-                        "SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S, or "
-                        "--dist-timeout if the environment variable is unset.",
-                        int(effective_timeout.total_seconds()),
-                    )
+                    elapsed_s = time.monotonic() - started_at
+                    timeout_s = effective_timeout.total_seconds()
+                    if _is_barrier_timeout(
+                        exc, elapsed_s=elapsed_s, timeout_s=timeout_s
+                    ):
+                        logger.error(
+                            "Post-load barrier failed after %.1fs (configured "
+                            "timeout: %ss). Consider increasing "
+                            "SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S, or "
+                            "--dist-timeout if the environment variable is unset.",
+                            elapsed_s,
+                            int(timeout_s),
+                        )
+                    else:
+                        logger.error(
+                            "Post-load barrier failed after %.1fs (configured "
+                            "timeout: %ss).",
+                            elapsed_s,
+                            int(timeout_s),
+                        )
                 raise
         messages = group.all_gather_object(message)
 

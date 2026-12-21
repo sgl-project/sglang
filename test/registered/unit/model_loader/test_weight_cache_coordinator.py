@@ -213,20 +213,54 @@ class TestWeightCacheCoordinator(CustomTestCase):
                 ):
                     self._run_barrier_sync()
 
-    def test_timeout_error_logs_effective_timeout_and_preserves_error(self):
-        error = RuntimeError("Rank 1 failed to pass monitoredBarrier")
+    def test_immediate_barrier_failure_omits_timeout_tuning_hint(self):
+        error = RuntimeError("Connection closed by peer")
         with (
             envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override(2400),
+            patch.object(coordinator.time, "monotonic", side_effect=[100.0, 100.2]),
             self.assertLogs(coordinator.logger, level="ERROR") as logs,
             self.assertRaises(RuntimeError) as raised,
         ):
             self._run_barrier_sync(side_effect=error)
 
         self.assertIs(raised.exception, error)
+        output = "\n".join(logs.output)
         self.assertRegex(
-            "\n".join(logs.output),
-            r"2400s.*SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.*if the environment variable is unset",
+            output,
+            r"Post-load barrier failed after 0\.2s \(configured timeout: 2400s\)",
         )
+        self.assertNotIn("timed out", output.lower())
+        self.assertNotIn("SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S", output)
+
+    def test_timeout_error_logs_tuning_hint_and_preserves_error(self):
+        cases = (
+            (
+                "elapsed_deadline",
+                RuntimeError("Rank 1 failed to pass monitoredBarrier"),
+                [100.0, 2500.1],
+            ),
+            (
+                "timeout_message",
+                RuntimeError("Timed out waiting for rank 0"),
+                [100.0, 100.1],
+            ),
+        )
+        for name, error, ticks in cases:
+            with (
+                self.subTest(case=name),
+                envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override(2400),
+                patch.object(coordinator.time, "monotonic", side_effect=ticks),
+                self.assertLogs(coordinator.logger, level="ERROR") as logs,
+                self.assertRaises(RuntimeError) as raised,
+            ):
+                self._run_barrier_sync(side_effect=error)
+
+            self.assertIs(raised.exception, error)
+            self.assertRegex(
+                "\n".join(logs.output),
+                r"Post-load barrier failed.*configured timeout: 2400s.*"
+                r"SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.*if the environment variable is unset",
+            )
 
 
 if __name__ == "__main__":
