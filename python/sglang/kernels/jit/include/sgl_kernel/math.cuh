@@ -139,6 +139,17 @@ SGL_DEVICE float2 add_f32x2(float2 a, float2 b) {
 }
 
 /**
+ * \brief Maps a float onto an unsigned key whose integer order matches the float order.
+ *
+ * A negative value has every bit flipped, any other only its sign bit, so -0.0 keys just
+ * below +0.0 and a NaN keys beyond the infinity of its sign.
+ */
+SGL_DEVICE uint32_t to_ordered(float val) {
+  const auto bits = __float_as_uint(val);
+  return bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | 0x80000000u);
+}
+
+/**
  * \brief Fast uint32 division and modulo by a compile-time constant divisor.
  *
  * This struct is only exact when the divisor is less than `2^31`. Larger dividends
@@ -179,6 +190,22 @@ struct fast_mod_div_u32_t {
   uint32_t m_magic;
   uint32_t m_shift;
 };
+
+/// \brief Branchless 1-step Newton-Raphson refinement of `rcp.approx.ftz.f32`.
+///
+/// 0-ULP bit-identical to `__frcp_rn(x)` across all finite positive E4M3 scales
+/// and normal-range FP32 scale products; returns `0.0f` for non-positive / NaN inputs.
+SGL_DEVICE float rcp_nr_ftz(float x) {
+#ifdef USE_ROCM
+  return x > 0.0f ? __frcp_rn(x) : 0.0f;
+#else
+  const float sx = x > 0.0f ? x : 1.0f;
+  float r;
+  asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(sx));
+  r = __fmaf_rn(__fmaf_rn(-sx, r, 1.0f), r, r);
+  return x > 0.0f ? r : 0.0f;
+#endif
+}
 
 template <typename T>
 SGL_DEVICE uint2 div(T n, const fast_mod_div_u32_t& d) {

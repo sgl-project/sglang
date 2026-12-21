@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Type, Union
 
 import torch
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.runtime_context import get_spec as get_spec_config
+from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
 from sglang.srt.speculative.spec_registry import (
     _RESERVED_ALIASES,
     CustomSpecAlgo,
@@ -28,6 +29,20 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.ngram_worker import NGRAMWorker
 
 
+def eagle_family_draft_moe_backends(algorithm) -> tuple[bool, bool]:
+    """The draft MoE build policy of EAGLE-style workers: EAGLE, frozen-KV MTP
+    and STANDALONE drafts take their own runner and all-to-all backend,
+    multi-layer EAGLE drafts their own runner only, and every other draft the
+    target's."""
+    from sglang.srt.runtime_context import get_spec
+
+    if algorithm.is_frozen_kv_mtp() or algorithm.is_standalone():
+        return True, True
+    if algorithm.is_eagle():
+        return True, not get_spec().enable_multi_layer_eagle
+    return False, False
+
+
 class SpeculativeAlgorithm(Enum):
     """Builtin speculative decoding algorithms. Plugin-registered ones are
     ``CustomSpecAlgo`` instances; ``from_string`` returns either type, and
@@ -38,6 +53,7 @@ class SpeculativeAlgorithm(Enum):
     DFLASH = auto()
     UNO = auto()
     DSPARK = auto()
+    DFLY = auto()
     EAGLE = auto()
     EAGLE3 = auto()
     FROZEN_KV_MTP = auto()
@@ -52,6 +68,8 @@ class SpeculativeAlgorithm(Enum):
         if name is None:
             return cls.NONE
         upper = name.upper()
+        if upper == "DSPINE":
+            return cls.DFLASH
         try:
             return cls[upper]
         except KeyError:
@@ -125,6 +143,12 @@ class SpeculativeAlgorithm(Enum):
     def is_dflash_family(self) -> bool:
         return self.is_dflash() or self.is_dspark()
 
+    def is_dfly(self) -> bool:
+        return self == SpeculativeAlgorithm.DFLY
+
+    def uses_block_verify(self) -> bool:
+        return self.is_dflash_family() or self.is_dfly()
+
     def is_standalone(self) -> bool:
         return self == SpeculativeAlgorithm.STANDALONE
 
@@ -156,30 +180,61 @@ class SpeculativeAlgorithm(Enum):
             SpeculativeAlgorithm.DSPARK,
         )
 
+    def supports_decode_radix_cache(self) -> bool:
+        """Whether a PD decode server may run this algorithm with
+        --disaggregation-decode-enable-radix-cache: its draft keeps no KV the
+        decode prefix tree does not account for."""
+        return self in (
+            SpeculativeAlgorithm.DFLASH,
+            SpeculativeAlgorithm.DSPARK,
+            SpeculativeAlgorithm.EAGLE,
+            SpeculativeAlgorithm.EAGLE3,
+        )
+
     def supports_ragged_verify(self) -> bool:
         """Whether this algorithm's verify step may carry a RaggedVerifyLayout
         (per-request verify lengths); gates the token-bucket-keyed verify
         graphs in the decode cuda graph runner."""
         return self.is_dflash_family()
 
-    def supports_grammar_overlap(self) -> bool:
-        # Whether the worker advances the grammar FSM inside verify() (via the
-        # scheduler's grammar barrier), letting spec + grammar decode overlap.
-        # Needs a GPU draft phase to hide the grammar CPU work under: NGRAM drafts
-        # from a host corpus lookup, so it stays synchronous by design.
+    def supports_watermark_block_verify(self) -> bool:
+        """Whether this algorithm supports both Gumbel and SynthID block verification."""
+        return self.is_dflash()
+
+    def supports_sampling_barrier(self) -> bool:
+        # Whether verify() calls the sampling barrier. Needs a GPU draft phase to
+        # hide its CPU work under: NGRAM drafts on the host, so it stays sync.
         # STANDALONE inherits the EAGLE V2 worker's verify path, barrier included.
-        return self.is_eagle() or self.is_standalone() or self.is_dflash_family()
+        return (
+            self.is_eagle()
+            or self.is_standalone()
+            or self.is_dflash_family()
+            or self.is_dfly()
+        )
 
     def has_draft_kv(self) -> bool:
         """Whether the draft phase writes KV chains. NGRAM does not (its tree
         lives only in the verify mask), so per-decode KV sizing needs no
-        per-topk page rounding; see get_alloc_len_per_decode."""
+        per-topk page rounding; see get_decode_ahead."""
         return not self.is_ngram()
 
     def carries_draft_hidden_states(self) -> bool:
         """Whether the disagg prefill->decode transfer carries draft hidden
         states (EAGLE-family only; STANDALONE's vanilla draft ignores them)."""
         return self.is_eagle()
+
+    def has_draft_model(self) -> bool:
+        """Whether the worker builds a draft model runner. NGRAM, UNO and DFLY
+        propose without a draft model of their own."""
+        return not (
+            self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly()
+        )
+
+    def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
+        """(own runner, own all-to-all): whether the worker builds its draft
+        with the draft's own MoE runner and all-to-all backend
+        (``--speculative-moe-*``) instead of the target's."""
+        return eagle_family_draft_moe_backends(self)
 
     def create_future_map(
         self,
@@ -226,6 +281,12 @@ class SpeculativeAlgorithm(Enum):
             return build_dflash_disagg_draft_input(
                 batch, last_tokens_tensor, future_map
             )
+        if self.is_ngram():
+            from sglang.srt.speculative.ngram_disaggregation import (
+                build_ngram_disagg_draft_input,
+            )
+
+            return build_ngram_disagg_draft_input(batch, last_tokens_tensor, future_map)
         return None
 
     def need_topk(self) -> bool:
@@ -238,6 +299,7 @@ class SpeculativeAlgorithm(Enum):
         """
         from sglang.srt.arg_groups.speculative_hook import (
             _handle_dflash,
+            _handle_dfly,
             _handle_dspark,
             _handle_eagle_family,
             _handle_frozen_kv_mtp,
@@ -253,6 +315,8 @@ class SpeculativeAlgorithm(Enum):
 
         if self.is_dflash():
             _handle_dflash(server_args)
+        elif self.is_dfly():
+            _handle_dfly(server_args)
         elif self.is_uno():
             _handle_uno(server_args)
         elif self.is_dspark():
@@ -310,7 +374,6 @@ class SpeculativeAlgorithm(Enum):
     def create_worker(
         self, server_args: ServerArgs
     ) -> Optional[Union[Type[BaseSpecWorker], Type[TpModelWorker], Type[NGRAMWorker]]]:
-
         cfg = resolving_view(server_args)
         assert not self.is_none(), (
             "Cannot create worker for NONE speculative algorithm."
@@ -323,9 +386,32 @@ class SpeculativeAlgorithm(Enum):
         if self.is_dflash():
             # V2 worker drives both overlap and non-overlap (scheduler runs it
             # synchronously when overlap is disabled), same as EAGLE.
+            from sglang.srt.hf_transformers import get_config
+            from sglang.srt.speculative.dflash_utils import is_dmtp_draft_config
             from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 
+            draft_hf_config = get_config(
+                cfg.speculative_draft_model_path,
+                trust_remote_code=cfg.trust_remote_code,
+                revision=cfg.speculative_draft_model_revision,
+            )
+            if is_dmtp_draft_config(draft_hf_config):
+                from sglang.srt.speculative.dmtp_worker import DMTPWorkerV2
+
+                return DMTPWorkerV2
             return DFlashWorkerV2
+
+        if self.is_dfly():
+            from sglang.srt.speculative.dfly_worker_v2 import (
+                DFlyWorkerV2,
+                HY4DFlyWorkerV2,
+            )
+
+            if dfly_targets_hy4_flash(
+                model_config_of(server_args).hf_config.architectures
+            ):
+                return DFlyWorkerV2
+            return HY4DFlyWorkerV2
 
         if self.is_uno():
             from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
@@ -333,10 +419,10 @@ class SpeculativeAlgorithm(Enum):
             return UnoWorkerV2
 
         if self.is_dspark():
-            from sglang.srt.arg_groups.model_override_base import model_config_of
+            from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 
-            if model_config_of(server_args).hf_config.architectures == [
-                "Inkling2ForConditionalGeneration"
+            if model_config_of(server_args).hf_config.architectures in [
+                [a] for a in INKLING2_ARCHS
             ]:
                 from sglang.srt.speculative.inkling2_mtp_worker import Inkling2MTPWorker
 
@@ -516,7 +602,7 @@ def create_dummy_verify_input(
                 seq_lens_sum=None,
                 seq_lens_cpu=None,
             )
-    elif spec_algorithm.is_dflash_family():
+    elif spec_algorithm.uses_block_verify():
         from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 
         # Dummy warmup only needs shape metadata; avoid forcing custom-mask mode.

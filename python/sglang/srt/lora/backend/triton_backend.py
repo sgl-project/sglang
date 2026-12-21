@@ -211,11 +211,11 @@ class TritonLoRABackend(BaseLoRABackend):
 
     def __init__(
         self,
-        max_loras_per_batch: int,
+        max_device_loras: int,
         device: torch.device,
         **kwargs,
     ):
-        super().__init__(max_loras_per_batch, device)
+        super().__init__(max_device_loras, device)
         # Merged-segment variant of batch_info; set alongside it in
         # prepare_lora_batch and cleared together in reset_batch_state.
         self.sgemm_batch_info: Optional[LoRABatchInfo] = None
@@ -363,7 +363,7 @@ class TritonLoRABackend(BaseLoRABackend):
         return lora_output
 
     def _allocate_cuda_graph_sgemm_batch_info(self, max_tokens: int) -> LoRABatchInfo:
-        mlpb = self.max_loras_per_batch
+        mlpb = self.max_device_loras
         return LoRABatchInfo(
             bs=mlpb,
             use_cuda_graph=True,
@@ -383,7 +383,7 @@ class TritonLoRABackend(BaseLoRABackend):
         num_tokens_per_req: int,
     ):
         max_tokens = max_bs_in_cuda_graph * num_tokens_per_req
-        mlpb = self.max_loras_per_batch
+        mlpb = self.max_device_loras
         with torch.device(self.device):
             self.cuda_graph_batch_info = LoRABatchInfo(
                 bs=max_bs_in_cuda_graph,
@@ -431,7 +431,7 @@ class TritonLoRABackend(BaseLoRABackend):
         self, max_num_tokens: int, max_num_requests: Optional[int] = None
     ):
         num_slots = max_num_tokens if max_num_requests is None else max_num_requests
-        mlpb = self.max_loras_per_batch
+        mlpb = self.max_device_loras
         with torch.device(self.device):
             # bs pinned at num_slots so the captured grids cover any replay
             # batch; slots past the live batch keep seg_lens == 0 and no-op.
@@ -473,7 +473,7 @@ class TritonLoRABackend(BaseLoRABackend):
     ) -> LoRABatchInfo:
         """Sort tokens by adapter and build merged segments for sgemm LoRA."""
         bs = batch_info.bs
-        mlpb = self.max_loras_per_batch
+        mlpb = self.max_device_loras
         wi = batch_info.weight_indices[:bs]
 
         perm = torch.argsort(wi, stable=True).to(torch.int32)
@@ -592,21 +592,20 @@ class TritonLoRABackend(BaseLoRABackend):
                     (bs,), dtype=torch.int32, device=self.device
                 ),
                 lora_ranks=torch.empty(
-                    (self.max_loras_per_batch,), dtype=torch.int64, device=self.device
+                    (self.max_device_loras,), dtype=torch.int64, device=self.device
                 ),
                 scalings=torch.empty(
-                    (self.max_loras_per_batch,), dtype=torch.float, device=self.device
+                    (self.max_device_loras,), dtype=torch.float, device=self.device
                 ),
                 permutation=None,
             )
 
         batch_info.expected_tokens = expected_tokens
 
-        # Copy to device asynchronously
-        batch_info.lora_ranks[: self.max_loras_per_batch].copy_(
+        batch_info.lora_ranks[: self.max_device_loras].copy_(
             lora_ranks_tensor, non_blocking=True
         )
-        batch_info.scalings[: self.max_loras_per_batch].copy_(
+        batch_info.scalings[: self.max_device_loras].copy_(
             scalings_tensor, non_blocking=True
         )
         batch_info.weight_indices[:bs].copy_(weight_indices_tensor, non_blocking=True)

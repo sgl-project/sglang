@@ -15,7 +15,6 @@
 """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
 
 import logging
-from functools import lru_cache
 from typing import Iterable, Optional, Set, Tuple, Union
 
 import torch
@@ -48,7 +47,7 @@ from sglang.srt.distributed import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
-from sglang.srt.hf_transformers import get_processor, get_rope_config
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_loader
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
@@ -88,13 +87,21 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import (
+    get_num_fused_shared_experts,
     is_shared_experts_fusion_disabled,
 )
 from sglang.srt.layers.parameter import (
     BlockQuantScaleParameter,
     PerTensorScaleParameter,
 )
+from sglang.srt.layers.qk_norm import (
+    fused_qk_gemma_rmsnorm,
+    fused_qk_gemma_rmsnorm_with_gate,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    maybe_enable_silu_fp4_quant_fusion,
+)
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     bf16_gemm_dispatch,
@@ -114,27 +121,23 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
+    resolve_expert_param_name,
     sharded_weight_loader,
 )
 from sglang.srt.models.qwen2_moe import (
     Qwen2MoeMLP,
     Qwen2MoeSparseMoeBlock,
     can_fuse_shared_expert,
+    num_fusable_qwen_shared_experts,
 )
 
 # Models
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.models.utils import (
-    WeightsMapper,
-    fused_qk_gemma_rmsnorm,
-    fused_qk_gemma_rmsnorm_with_gate,
-    maybe_enable_silu_fp4_quant_fusion,
-)
 from sglang.srt.runtime_context import (
-    get_exec,
     get_forward,
     get_lora,
     get_model,
@@ -156,6 +159,7 @@ from sglang.srt.utils import (
     is_xpu,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
@@ -164,13 +168,20 @@ _is_cpu = is_cpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
 _QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
-# qwen4_exp shares these classes, but the ROCm packed path is Qwen3.5-only.
+# qwen4_exp shares these classes; on ROCm the FP8 allowlist also covers BF16 in_proj packing.
 _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
+_QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES = _QWEN3_5_ROCM_PACKED_MODEL_TYPES + (
+    "qwen4_exp_text",
+)
 _is_xpu = is_xpu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 if _use_aiter:
     from aiter.tuned_gemm import tgemm
 
+    from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+        rowmajor_gemm,
+        rowmajor_gemm_applies,
+    )
     from sglang.kernels.ops.gemm.smallm_fp8_gfx950 import (
         smallm_fp8_gemm_config,
         smallm_fp8_gemm_enabled,
@@ -209,16 +220,9 @@ _GDN_FUSED_QKVZBA_RATIOS = (
     else (1, 2, 4)
 )
 
-cached_get_processor = lru_cache(get_processor)
-
 
 def _disable_shared_experts_fusion() -> bool:
-    # Resolved lazily: the flag is written by the owning model's gate before
-    # its layers build (per runner); models without a gate see the config
-    # intent through the accessor's fallback.
-    # The deferred-finalize ABI needs the shared expert as a separate, gated
-    # local contribution; it cannot consume a shared slot fused into routed MoE.
-    return bool(uses_cutedsl_ar_fusion() or is_shared_experts_fusion_disabled())
+    return is_shared_experts_fusion_disabled()
 
 
 def _use_mnnvl_cutedsl_fusion(config: Qwen3_5TextConfig, is_nextn: bool) -> bool:
@@ -241,7 +245,15 @@ def _layer_fusions(config: Qwen3_5TextConfig, is_nextn: bool):
 def _qwen3_5_is_moe(config: Qwen3_5TextConfig) -> bool:
     """Whether the model's layers run sparse MoE blocks rather than dense MLPs:
     every layer of either kind alike."""
+    if config.model_type == "qwen4_exp_text":
+        return config.num_experts is not None
     return config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+
+
+def _qwen3_5_is_dense(config: Qwen3_5TextConfig) -> bool:
+    if config.model_type == "qwen4_exp_text":
+        return config.num_experts is None
+    return config.model_type == "qwen3_5_text"
 
 
 def _qwen3_5_stage_facts(
@@ -259,10 +271,25 @@ def _qwen3_5_stage_facts(
     )
 
 
+# Single-launch fused QK-GemmaRMSNorm + partial-RoPE + gate-deinterleave kernel,
+# the same Triton kernel the CUDA path uses. It replaces the aiter/HIP 2-kernel
+# prepare (fused_qk_gemma_rmsnorm_with_gate + rotary_emb). Enabled on gfx950 only,
+# where it was measured; elsewhere the name stays None and _prepare_qkv_gate keeps
+# the 2-kernel path, as it does when a ROCm Triton cannot import the kernel.
+# (aiter's fused_qk_norm_rope_gate_fp8_quant is NOT a fit: it takes
+# 1-D positions only -> no mrope, and always emits an FP8 prefill suffix.)
+fused_qk_gemma_rmsnorm_rope_gate = None
 if _is_cuda:
     from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
         fused_qk_gemma_rmsnorm_rope_gate,
     )
+elif _use_aiter and _is_gfx95:
+    try:
+        from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
+            fused_qk_gemma_rmsnorm_rope_gate,
+        )
+    except Exception:
+        pass
 
 if _is_cpu:
     _fused_sigmoid_mul_cpu = torch.ops.sgl_kernel.fused_sigmoid_mul_cpu
@@ -512,7 +539,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             prefix=add_prefix("out_proj", prefix),
         )
 
-        if _gdn_online_mxfp4 and config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
+        # A BF16 checkpoint keeps BF16 projections: RL weight sync reloads them
+        # and compares log-probs with a BF16 trainer.
+        if (
+            _gdn_online_mxfp4
+            and quant_config is not None
+            and config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
+        ):
             from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
                 AiterMxfp4OnlineLinearMethod,
             )
@@ -733,7 +766,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return
         if (
             _use_aiter
-            and self.config.model_type not in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
+            and self.config.model_type not in _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES
         ):
             return
         if get_lora().enable_lora or get_lora().lora_paths:
@@ -778,7 +811,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             type(getattr(proj, "scheme", None)) is QuarkW8A8Fp8
             and proj.scheme.weight_qscheme == "per_channel"
             and proj.scheme.per_token
-            and proj.input_scale is None
+            and getattr(proj, "input_scale", None) is None
             and proj.bias is None
             and proj.weight.dtype == torch.float8_e4m3fn
             and proj.weight.is_cuda
@@ -875,9 +908,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                             fused_out[:, split : split + self._fused_in_proj_ba_width],
                         )
                 else:
-                    fused_out = tgemm.mm(
-                        x, self._fused_in_proj_weight, None, otype=x.dtype
-                    )
+                    if _is_gfx95 and rowmajor_gemm_applies(
+                        x, self._fused_in_proj_weight
+                    ):
+                        fused_out = rowmajor_gemm(x, self._fused_in_proj_weight)
+                    else:
+                        fused_out = tgemm.mm(
+                            x, self._fused_in_proj_weight, None, otype=x.dtype
+                        )
                     return (
                         fused_out[:, : self._fused_in_proj_qkvz_width],
                         fused_out[:, self._fused_in_proj_qkvz_width :],
@@ -1000,7 +1038,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             packed_verify = getattr(backend, "supports_packed_verify", False)
         use_fused_proj_conv = (
             _gdn_decode_fused_proj_conv
-            and not (_is_xpu and get_exec().mamba.linear_attn_backend == "intel_xpu")
             and (forward_batch.forward_mode.is_decode() or packed_verify)
             and isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)
@@ -1145,17 +1182,17 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 ),
                 prefix=add_prefix("mlp", prefix.replace(".linear_attn", "")),
                 is_nextn=is_nextn,
-                support_shared_expert_fusion=not _disable_shared_experts_fusion(),
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
-        elif config.model_type == "qwen3_5_text":
+        elif _qwen3_5_is_dense(config):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".linear_attn", "")),
+                allow_mixed_precision=True,
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
@@ -1363,13 +1400,14 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             quant_config.init_kv_cache(self.attn, prefix, qkv_proj=self.qkv_proj)
 
         # Dense MLP for non-MoE variant
-        if config.model_type == "qwen3_5_text":
+        if _qwen3_5_is_dense(config):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".self_attn", "")),
+                allow_mixed_precision=True,
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
@@ -1385,7 +1423,6 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 ),
                 prefix=add_prefix("mlp", prefix.replace(".self_attn", "")),
                 is_nextn=is_nextn,
-                support_shared_expert_fusion=not _disable_shared_experts_fusion(),
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
@@ -1457,6 +1494,15 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
     def forward_prepare_cuda_fused(self, positions, hidden_states):
         """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
+        # The aiter fused AR+RMSNorm(+quant) path hands down a (bf16, fp8, scale)
+        # tuple; unpack it to the side qkv_proj consumes, exactly as
+        # forward_prepare_native / forward_prepare_fused_gate do. No-op on CUDA
+        # (where _use_aiter is False), required on HIP where this path is now
+        # reached with fused AR enabled.
+        if _use_aiter and isinstance(hidden_states, tuple):
+            hidden_states = _select_fused_ar_input_for_linear(
+                hidden_states, self.qkv_proj
+            )
         qkv, _ = self.qkv_proj(hidden_states)
         if self.attn_output_gate:
             q_gate, k, v = qkv.split(
@@ -1479,7 +1525,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             has_gate=self.attn_output_gate,
             mrope_axis_map=(self.rotary_emb.axis_map if positions.dim() == 2 else None),
         )
-        seq_len = hidden_states.shape[0]
+        # hidden_states may be an (fp8, scale) tuple on the fused AR quant path.
+        seq_len = q_out.shape[0]
         q = q_out.view(seq_len, -1)
         k = k_out.view(seq_len, -1)
         gate = gate_out.view(seq_len, -1) if gate_out is not None else None
@@ -1594,6 +1641,20 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 positions=positions,
                 hidden_states=hidden_states,
             )
+        if (
+            _use_aiter
+            and self.attn_output_gate
+            and fused_qk_gemma_rmsnorm_rope_gate is not None
+            # RL on-policy forces the native RoPE to match the trainer bitwise.
+            and not self.rotary_emb._force_native
+        ):
+            # One fused Triton kernel (norm + partial RoPE + gate) in place of
+            # fused_qk_gemma_rmsnorm_with_gate + rotary_emb. gfx950 only; the
+            # import leaves the name None on other HIP GPUs.
+            return self.forward_prepare_cuda_fused(
+                positions=positions,
+                hidden_states=hidden_states,
+            )
         if (_is_hip or _is_xpu or _is_cpu) and self.attn_output_gate:
             return self.forward_prepare_fused_gate(
                 positions=positions,
@@ -1697,8 +1758,72 @@ QWEN3_5_KV_SCALE_MAPPER = WeightsMapper(
 )
 
 
+_STACKED_PARAMS_MAPPING = (
+    # (param_name, shard_name, shard_id)
+    ("qkv_proj", "q_proj", "q"),
+    ("qkv_proj", "k_proj", "k"),
+    ("qkv_proj", "v_proj", "v"),
+    ("gate_up_proj", "gate_proj", 0),
+    ("gate_up_proj", "up_proj", 1),
+    # GDN fused projections
+    ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
+    ("in_proj_qkvz.", "in_proj_z.", 3),
+    ("in_proj_ba.", "in_proj_b.", 0),
+    ("in_proj_ba.", "in_proj_a.", 1),
+)
+
+
+def _make_expert_mappings(model, num_experts: int):
+    # Ordinary checkpoints use one key per expert, including any fused shared slot.
+    expert_params_mapping = FusedMoE.make_expert_params_mapping(
+        ckpt_gate_proj_name="gate_proj",
+        ckpt_down_proj_name="down_proj",
+        ckpt_up_proj_name="up_proj",
+        num_experts=(
+            num_experts
+            if not model.enable_shared_expert_fusion
+            else num_experts + model.num_fused_shared_experts
+        ),
+    )
+    fused_expert_params_mapping = [
+        ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
+        ("experts.w2_weight", "experts.down_proj", 0, "w2"),
+    ]
+    if model.enable_shared_expert_fusion:
+        # The shared slot follows all routed experts. Its gate and up projections
+        # can arrive as a single weight or as two separate weights.
+        fused_expert_params_mapping += [
+            ("experts.w13_", f"experts.{num_experts}.gate_up_proj.", num_experts, "w1"),
+            ("experts.w2_", f"experts.{num_experts}.down_proj.", num_experts, "w2"),
+            ("experts.w13_", f"experts.{num_experts}.gate_proj.", num_experts, "w1"),
+            ("experts.w13_", f"experts.{num_experts}.up_proj.", num_experts, "w3"),
+        ]
+    return expert_params_mapping, fused_expert_params_mapping
+
+
+def _load_fused_expert_weights(
+    name: str,
+    params_dict: dict,
+    loaded_weight: torch.Tensor,
+    shard_id: str,
+):
+    if name not in params_dict:
+        return False
+    FusedMoE.load_stacked_expert_weights(
+        param=params_dict[name],
+        loaded_weight=loaded_weight,
+        weight_name=name,
+        shard_id=shard_id,
+    )
+    return True
+
+
 class Qwen3_5ForCausalLM(nn.Module):
     """Qwen3.5 Model with support for dense variant."""
+
+    @staticmethod
+    def is_unused_checkpoint_weight(name: str) -> bool:
+        return "rotary_emb.inv_freq" in name or "mtp" in name
 
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
 
@@ -1742,14 +1867,14 @@ class Qwen3_5ForCausalLM(nn.Module):
         elif module_name == "gate_up_proj":
             # MoE: shared expert uses shared_expert_intermediate_size
             # Dense: regular MLP uses intermediate_size
-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+            is_moe = _qwen3_5_is_moe(config)
             if is_moe:
                 inter = config.shared_expert_intermediate_size
             else:
                 inter = config.intermediate_size
             return config.hidden_size, inter * 2
         elif module_name == "down_proj":
-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+            is_moe = _qwen3_5_is_moe(config)
             if is_moe:
                 inter = config.shared_expert_intermediate_size
             else:
@@ -1871,7 +1996,10 @@ class Qwen3_5ForCausalLM(nn.Module):
         return self.embed_tokens
 
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
-        if _use_aiter and self.config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
+        if (
+            _use_aiter
+            and self.config.model_type in _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES
+        ):
             packed = 0
             mxfp4 = 0
             for module in self.modules():
@@ -1990,26 +2118,11 @@ class Qwen3_5ForCausalLM(nn.Module):
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-            # GDN
-            ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
-            ("in_proj_qkvz.", "in_proj_z.", 3),
-            ("in_proj_ba.", "in_proj_b.", 0),
-            ("in_proj_ba.", "in_proj_a.", 1),
-        ]
 
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "visual" in name:
                 continue
@@ -2029,11 +2142,14 @@ class Qwen3_5ForCausalLM(nn.Module):
             ):
                 continue
 
-            for param_name, weight_name, shard_id in stacked_params_mapping:
+            for param_name, weight_name, shard_id in _STACKED_PARAMS_MAPPING:
                 if weight_name not in name:
                     continue
 
                 if "mlp.experts" in name:
+                    continue
+                # Mixed-precision dense MLPs keep separate checkpoint parameters.
+                if weight_name in ("gate_proj", "up_proj") and name in params_dict:
                     continue
 
                 name = name.replace(weight_name, param_name)
@@ -2086,49 +2202,16 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
         # extra fused MoE slot (index == num_experts). load_weights must then remap
         # the checkpoint's mlp.shared_expert.* onto that slot; otherwise the shared
         # expert weights are silently dropped and accuracy collapses.
-        self.num_fused_shared_experts = 0
-        if _use_aiter and not _disable_shared_experts_fusion():
-            self.num_fused_shared_experts = self._get_num_fused_shared_experts()
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.enable_shared_expert_fusion = self.num_fused_shared_experts > 0
-
-    def _get_num_fused_shared_experts(self) -> int:
-        # This is a backbone-style module (holds self.layers directly), and under
-        # PP the non-local slots are PPMissingLayer (no .mlp), so scan for the
-        # first real MoE layer instead of assuming layers[0].
-        for layer in self.layers:
-            if hasattr(layer, "mlp") and hasattr(layer.mlp, "num_fused_shared_experts"):
-                return layer.mlp.num_fused_shared_experts
-        return 0
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-            # GDN
-            ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
-            ("in_proj_qkvz.", "in_proj_z.", 3),
-            ("in_proj_ba.", "in_proj_b.", 0),
-            ("in_proj_ba.", "in_proj_a.", 1),
-        ]
 
         num_experts = self.config.num_experts
 
-        # Params for weights, fp8 weight scales, fp8 activation scales
-        # (param_name, weight_name, expert_id, shard_id)
-        expert_params_mapping = FusedMoE.make_expert_params_mapping(
-            ckpt_gate_proj_name="gate_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="up_proj",
-            num_experts=(
-                num_experts
-                if not self.enable_shared_expert_fusion
-                else num_experts + self.num_fused_shared_experts
-            ),
+        expert_params_mapping, fused_expert_params_mapping = _make_expert_mappings(
+            self, num_experts
         )
 
         # Skip loading extra parameters for GPTQ/modelopt models.
@@ -2146,73 +2229,11 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
         )
 
         is_fused_expert = False
-        fused_expert_params_mapping = [
-            ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
-            ("experts.w2_weight", "experts.down_proj", 0, "w2"),
-        ]
-
-        if self.enable_shared_expert_fusion:
-            # When shared experts are fused, map them to the extra routed slot:
-            #   mlp.shared_expert.gate_up_proj -> experts.{num_experts}.gate_up_proj -> w13, expert_id=num_experts
-            #   mlp.shared_expert.down_proj    -> experts.{num_experts}.down_proj    -> w2,  expert_id=num_experts
-            fused_expert_params_mapping += [
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.gate_up_proj.",
-                    num_experts,
-                    "w1",
-                ),
-                (
-                    "experts.w2_",
-                    f"experts.{num_experts}.down_proj.",
-                    num_experts,
-                    "w2",
-                ),
-                ## shared experts may contain gate_proj and up_proj instead of gate_up_proj
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.gate_proj.",
-                    num_experts,
-                    "w1",
-                ),
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.up_proj.",
-                    num_experts,
-                    "w3",
-                ),
-            ]
-
-        def load_fused_expert_weights(
-            name: str,
-            params_dict: dict,
-            loaded_weight: torch.Tensor,
-            shard_id: str,
-            num_experts: int,
-        ):
-            if name not in params_dict:
-                return False
-            param = params_dict[name]
-            weight_loader = param.weight_loader
-            # let ep moe layer to gracefully handle expert_ids that do not belong to local moe rank
-            for expert_id in range(num_experts):
-                curr_expert_weight = loaded_weight[expert_id]
-                weight_loader(
-                    param,
-                    curr_expert_weight,
-                    name,
-                    shard_id,
-                    expert_id,
-                )
-            return True
-
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
 
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "visual" in name:
                 continue
@@ -2240,7 +2261,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                     f"mlp.experts.{num_experts}.",
                 )
 
-            for param_name, weight_name, shard_id in stacked_params_mapping:
+            for param_name, weight_name, shard_id in _STACKED_PARAMS_MAPPING:
                 if "experts.gate_up_proj" in name or "experts.down_proj" in name:
                     is_fused_expert = True
                     expert_params_mapping = fused_expert_params_mapping
@@ -2282,33 +2303,33 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                     # attempted to load as other weights later
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
+                    resolved = resolve_expert_param_name(name_mapped, params_dict)
+                    if resolved is not None:
+                        name_mapped = resolved
                     if is_fused_expert:
                         # is_fused_expert is True, the checkpoint contains gate_up_proj and down_proj for each expert
                         if "experts.gate_up_proj" in name:
                             # experts.gate_up_proj contains all routed experts, excluding shared experts
                             loaded_weight = loaded_weight.chunk(2, dim=-2)
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         elif "experts.down_proj" in name:
                             # experts.down_proj contains all routed experts, excluding shared experts
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                         elif self.enable_shared_expert_fusion:
                             # shared experts should be loaded to experts.w13_weight and experts.w2_weight
@@ -2390,6 +2411,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
 
 
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
+    is_unused_checkpoint_weight = staticmethod(
+        Qwen3_5ForCausalLM.is_unused_checkpoint_weight
+    )
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
@@ -2465,27 +2489,14 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-            # GDN fused projections
-            ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
-            ("in_proj_qkvz.", "in_proj_z.", 3),
-            ("in_proj_ba.", "in_proj_b.", 0),
-            ("in_proj_ba.", "in_proj_a.", 1),
-        ]
 
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         bare_backbone = False
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
-            if "mtp" in name:
+            if "visual" in name and self.visual is None:
                 continue
             if name.startswith("language_model."):
                 # A bare Qwen3_5Model save, which has no LM head of its own.
@@ -2518,11 +2529,14 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ):
                 continue
 
-            for param_name, weight_name, shard_id in stacked_params_mapping:
+            for param_name, weight_name, shard_id in _STACKED_PARAMS_MAPPING:
                 if weight_name not in name:
                     continue
 
                 if "visual" in name or "mlp.experts" in name:
+                    continue
+                # Keep weight/scale loader routing local to each unfused projection.
+                if weight_name in ("gate_proj", "up_proj") and name in params_dict:
                     continue
 
                 name = name.replace(weight_name, param_name)
@@ -2610,6 +2624,9 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
     """Qwen3.5 MoE Vision-Language Model."""
 
+    is_unused_checkpoint_weight = staticmethod(
+        Qwen3_5ForCausalLM.is_unused_checkpoint_weight
+    )
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
@@ -2634,10 +2651,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
 
-        self.num_fused_shared_experts = 0
-        if _use_aiter and not _disable_shared_experts_fusion():
-            self.num_fused_shared_experts = self._get_num_fused_shared_experts()
-
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.enable_shared_expert_fusion = self.num_fused_shared_experts > 0
 
     def get_hidden_dim(self, module_name: str, layer_idx: int):
@@ -2651,15 +2665,6 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
     def should_apply_lora(self, module_name: str) -> bool:
         # Accept all language model layer modules (attention, linear_attn, mlp).
         return module_name.startswith("model.layers.")
-
-    def _get_num_fused_shared_experts(self):
-        if not hasattr(self.model, "layers"):
-            return 0
-        for layer_id in range(self.model.start_layer, self.model.end_layer):
-            mlp = getattr(self.model.layers[layer_id], "mlp", None)
-            if hasattr(mlp, "num_fused_shared_experts"):
-                return mlp.num_fused_shared_experts
-        return 0
 
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
@@ -2682,33 +2687,11 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         weights = QWEN3_5_KV_SCALE_MAPPER.apply(weights)
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-            # GDN fused projections
-            ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
-            ("in_proj_qkvz.", "in_proj_z.", 3),
-            ("in_proj_ba.", "in_proj_b.", 0),
-            ("in_proj_ba.", "in_proj_a.", 1),
-        ]
 
         num_experts = self.config.num_experts
 
-        # Params for weights, fp8 weight scales, fp8 activation scales
-        # (param_name, weight_name, expert_id, shard_id)
-        expert_params_mapping = FusedMoE.make_expert_params_mapping(
-            ckpt_gate_proj_name="gate_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="up_proj",
-            num_experts=(
-                num_experts
-                if not self.enable_shared_expert_fusion
-                else num_experts + self.num_fused_shared_experts
-            ),
+        expert_params_mapping, fused_expert_params_mapping = _make_expert_mappings(
+            self, num_experts
         )
 
         # Skip loading extra parameters for GPTQ/modelopt models.
@@ -2724,76 +2707,13 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
 
         is_fused_expert = False
-        fused_expert_params_mapping = [
-            ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
-            ("experts.w2_weight", "experts.down_proj", 0, "w2"),
-        ]
-
-        if self.enable_shared_expert_fusion:
-            """
-            When shared experts are fused, we need to map the shared experts to routed experts.
-
-            mlp.share_expert.gate_up_proj.weight  --> experts.512.gate_up_proj.weight -> experts.w13_weight, expert_id = 512
-            mlp.share_expert.down_proj.weight  --> experts.512.down_proj.weight -> experts.w2_weight, expert_id = 512
-            """
-            fused_expert_params_mapping += [
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.gate_up_proj.",
-                    num_experts,
-                    "w1",
-                ),
-                (
-                    "experts.w2_",
-                    f"experts.{num_experts}.down_proj.",
-                    num_experts,
-                    "w2",
-                ),
-                ## shared experts may contain gate_proj and up_proj instead of gate_up_proj
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.gate_proj.",
-                    num_experts,
-                    "w1",
-                ),
-                (
-                    "experts.w13_",
-                    f"experts.{num_experts}.up_proj.",
-                    num_experts,
-                    "w3",
-                ),
-            ]
-
-        def load_fused_expert_weights(
-            name: str,
-            params_dict: dict,
-            loaded_weight: torch.Tensor,
-            shard_id: str,
-            num_experts: int,
-        ):
-            if name not in params_dict:
-                return False
-            param = params_dict[name]
-            weight_loader = param.weight_loader
-            # let ep moe layer to gracefully handle expert_ids that do not belong to local moe rank
-            for expert_id in range(num_experts):
-                curr_expert_weight = loaded_weight[expert_id]
-                weight_loader(
-                    param,
-                    curr_expert_weight,
-                    name,
-                    shard_id,
-                    expert_id,
-                )
-            return True
-
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
 
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
-            if "mtp" in name:
+            if "visual" in name and self.visual is None:
                 continue
             if "language_model" in name:
                 name = name.replace(r"model.language_model.", r"model.")
@@ -2831,10 +2751,10 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         f"mlp.experts.{num_experts}.",
                     )
 
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if name.endswith("experts.gate_up_proj") or name.endswith(
-                    "experts.down_proj"
-                ):
+            for param_name, weight_name, shard_id in _STACKED_PARAMS_MAPPING:
+                # Substring match: fused expert scales carry a suffix
+                # (e.g. `experts.gate_up_proj_scale_inv`).
+                if "experts.gate_up_proj" in name or "experts.down_proj" in name:
                     is_fused_expert = True
                     expert_params_mapping = fused_expert_params_mapping
 
@@ -2879,34 +2799,34 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     # attempted to load as other weights later
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
+                    resolved = resolve_expert_param_name(name_mapped, params_dict)
+                    if resolved is not None:
+                        name_mapped = resolved
                     if is_fused_expert:
                         # is_fused_expert is True, the checkpoint contains gate_up_proj and down_proj for each expert
                         if "experts.gate_up_proj" in name:
                             # experts.gate_up_proj contains all 512 routed experts, excluding shared experts
                             # split into w1 and w3
                             loaded_weight = loaded_weight.chunk(2, dim=-2)
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         elif "experts.down_proj" in name:
                             # experts.down_proj contains all 512 routed experts, excluding shared experts
-                            load_fused_expert_weights(
+                            _load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                         elif self.enable_shared_expert_fusion:
                             # shared experts should be loaded to experts.w13_weight and experts.w2_weight
@@ -3015,24 +2935,29 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 
 def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
-    """Why this Qwen3.5 checkpoint cannot fuse its shared expert, or None.
-
-    ROCm-only: an MXFP4 checkpoint cannot fuse, and the model still wants the
-    #25885 multi-streaming path. Asked by the loader before any layer is built,
-    so it resolves the text config itself -- the loader hands over whichever
-    config the entry class takes.
-    """
-    if not _is_hip:
+    """ROCm MXFP4 and CuTe DSL all-reduce fusion need a standalone shared expert.
+    Accepts either the entry config or its text config."""
+    text_config = getattr(hf_config, "text_config", hf_config)
+    if not _qwen3_5_is_moe(text_config):
         return None
+    if _is_hip and not can_fuse_shared_expert(text_config, quant_config):
+        return (
+            "Qwen3.5: shared-expert fusion not supported for this checkpoint "
+            "(multi-streaming #25885 still applies)."
+        )
+    if uses_cutedsl_ar_fusion():
+        return (
+            "Qwen3.5: the CuTe DSL all-reduce fusion keeps the shared expert separate."
+        )
+    return None
+
+
+def _qwen3_5_num_fusable_shared_experts(hf_config) -> int:
+    """Shared experts a Qwen3.5 MoE block fuses: ROCm with aiter only."""
     text_config = getattr(hf_config, "text_config", hf_config)
     if text_config.model_type not in _QWEN3_5_MOE_TEXT_MODEL_TYPES:
-        return None
-    if can_fuse_shared_expert(text_config, quant_config):
-        return None
-    return (
-        "Qwen3.5: shared-expert fusion not supported for this checkpoint "
-        "(multi-streaming #25885 still applies)."
-    )
+        return 0
+    return num_fusable_qwen_shared_experts(text_config, fuses_on_cuda=False)
 
 
 # Every class the loader may instantiate for a Qwen3.5 checkpoint answers the
@@ -3046,6 +2971,11 @@ for _entry_class in (
     _entry_class.shared_experts_fusion_disable_reason = staticmethod(
         _qwen3_5_shared_experts_fusion_disable_reason
     )
+    _entry_class.num_fusable_shared_experts = staticmethod(
+        _qwen3_5_num_fusable_shared_experts
+    )
+    # Qwen2MoeSparseMoeBlock appends the fused shared expert after routing.
+    _entry_class.shared_experts_appended_by_layer = True
 
 
 EntryClass = [Qwen3_5MoeForConditionalGeneration, Qwen3_5ForConditionalGeneration]

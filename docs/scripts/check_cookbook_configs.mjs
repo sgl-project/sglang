@@ -105,14 +105,28 @@ const selectionSpace = (config) => {
     ...(config.matchDims || []),
     ...(config.overlayDims || []),
   ];
-  let space = [{ ...(config.commandBuilder?.defaultSelection || {}) }];
+  let space = [{ ...(config.commandBuilder?.defaultSelection || config.defaultSelection || {}) }];
   for (const d of dims) {
+    if (d.kind === "text") {
+      space = space.map((partial) => ({ ...partial, [d.id]: partial[d.id] ?? d.default ?? "" }));
+      continue;
+    }
     const next = [];
-    const options = d.kind === "number"
-      ? [...new Set([d.default, d.min, d.max])].map((id) => ({ id }))
-      : (d.options || []);
     for (const partial of space) {
-      for (const opt of options) next.push({ ...partial, [d.id]: opt.id });
+      const rawOpts = d.kind === "number"
+        ? [...new Set([d.default, d.min, d.max])].map((id) => ({ id }))
+        : (typeof d.options === "function" ? d.options(partial) : (d.options || []));
+      if (d.kind === "multi") {
+        const req = rawOpts.filter((o) => o.required).map((o) => o.id);
+        const defs = rawOpts.filter((o) => o.default || o.required).map((o) => o.id);
+        const all = rawOpts.map((o) => o.id);
+        const samples = [defs, req, all].filter((a, idx, arr) =>
+          arr.findIndex((b) => b.join(",") === a.join(",")) === idx);
+        for (const s of samples) next.push({ ...partial, [d.id]: s });
+      } else {
+        for (const opt of rawOpts) next.push({ ...partial, [d.id]: opt.id });
+      }
+      if (next.length >= 20000) break;
     }
     space = next.length ? next : space;
     if (space.length > 20000) return space.slice(0, 20000); // cheap blow-up guard
@@ -139,10 +153,11 @@ for (const path of walk(CONFIGS)) {
   if (!config) { fail(where, "no `export const config`"); continue; }
 
   const custom = Array.isArray(config.matchDims);
+  const dynamic = typeof config.resolveCommand === "function";
 
   // A config either declares its own dims or carries the full legacy set —
   // half of each means the engine silently renders a dimension nobody authored.
-  if (!custom) {
+  if (!custom && !dynamic) {
     for (const k of LEGACY_DIMS) {
       if (!Array.isArray(config[k])) fail(where, `legacy config is missing \`${k}\``);
     }
@@ -262,14 +277,16 @@ for (const path of walk(CONFIGS)) {
     validateResolved(selectionOf(), "commandBuilder default");
     const recipeIds = new Set();
     const recipeSignatures = new Set();
+    const baseDims = (config.overlayDims || []).filter((dim) => dim.scope === "base");
     for (const [index, recipe] of (builder.resource?.verifiedRecipes || []).entries()) {
       if (!recipe.id || recipeIds.has(recipe.id)) fail(where, `verifiedRecipes[${index}] has a duplicate/missing id`);
       recipeIds.add(recipe.id);
+      const selection = selectionOf({ ...recipe, topology_mode: "auto" });
       const signature = [recipe.hw, recipe.nodes, recipe.gpus_per_node, recipe.placement,
-        recipe.tp_size, recipe.ulysses_degree, recipe.ring_degree].join("|");
+        recipe.tp_size, recipe.ulysses_degree, recipe.ring_degree,
+        ...baseDims.map((dim) => selection[dim.id])].join("|");
       if (recipeSignatures.has(signature)) fail(where, `verifiedRecipes[${index}] duplicates ${signature}`);
       recipeSignatures.add(signature);
-      const selection = selectionOf({ ...recipe, topology_mode: "auto" });
       const topology = builder.resource.autoTopology(selection);
       const errors = builder.resource.validateTopology(selection, topology);
       if (!Array.isArray(errors) || errors.length) {
@@ -378,6 +395,13 @@ for (const path of walk(CONFIGS)) {
   for (const dim of [...(config.matchDims || []), ...(config.overlayDims || [])]) {
     if (typeof dim.showWhen === "function") probe(dim.showWhen, `${dim.id}.showWhen`);
     if (typeof dim.verifiedWhen === "function") probe(dim.verifiedWhen, `${dim.id}.verifiedWhen`);
+    if (typeof dim.options === "function") {
+      probe((sel) => {
+        const out = dim.options(sel);
+        if (!Array.isArray(out)) throw new Error(`options returned ${typeof out}, expected an array`);
+      }, `${dim.id}.options`);
+      continue;
+    }
     for (const opt of (dim.options || [])) {
       const tag = `${dim.id}.${opt.id}`;
       if (typeof opt.showWhen === "function") probe(opt.showWhen, `${tag}.showWhen`);
@@ -396,6 +420,20 @@ for (const path of walk(CONFIGS)) {
         }, `${tag}.${key}`);
       }
     }
+  }
+  if (dynamic) {
+    probe((sel) => {
+      const normalized = typeof config.normalizeSelection === "function"
+        ? config.normalizeSelection(sel, null, null, sel)
+        : sel;
+      const out = config.resolveCommand(normalized);
+      if (typeof out !== "string" || !out.trim()) {
+        throw new Error(`resolveCommand returned empty/non-string (${typeof out})`);
+      }
+      if (/\bundefined\b|\bNaN\b/.test(out)) {
+        throw new Error(`resolveCommand produced invalid token in: ${out.slice(0, 120)}`);
+      }
+    }, "resolveCommand");
   }
   if (typeof config.curl === "function") {
     probe((sel) => {
@@ -518,51 +556,41 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
   const where = relative(join(SNIPPETS, "..", ".."), path);
   const src = readFileSync(path, "utf8");
   const quickStart = /^## 1\. Quick start\s*$/m.exec(src);
-  const legacyIntroduction = /^## 1\. Model Introduction\s*$/m.exec(src);
-  const sectionOne = quickStart || legacyIntroduction;
-  if (!sectionOne) {
-    fail(where, "missing `## 1. Quick start` or legacy `## 1. Model Introduction` heading");
+  // The last legacy policy page is being migrated separately in #55666.
+  if (!quickStart && path === join(DIFFUSION_COOKBOOK, "LingBot-VLA", "LingBot-VLA-2.0.mdx")) continue;
+  if (!quickStart) {
+    fail(where, "missing `## 1. Quick start` heading");
     continue;
   }
 
-  const capabilityHeading = quickStart
-    ? /^## 2\. Model capabilities\s*$/m.exec(src)
-    : legacyIntroduction;
+  const capabilityHeading = /^## 2\. Model capabilities\s*$/m.exec(src);
   if (!capabilityHeading) {
     fail(where, "Quick start pages need an exact `## 2. Model capabilities` heading");
     continue;
   }
 
-  const importPattern = /import\s+\{\s*DiffusionModelTags\s*\}\s+from\s+['"]\/src\/snippets\/diffusion\/model-tags\.jsx['"]/;
-  if (!importPattern.test(src.slice(0, sectionOne.index))) {
-    fail(where, "missing the shared DiffusionModelTags import before section 1");
+  if (!src.slice(0, quickStart.index).includes('className="not-prose sgc-recipe-tags"')) {
+    fail(where, "missing recipe tags before section 1; run node docs/scripts/gen_cookbook_model_index.mjs");
   }
 
-  const tagMatch = /<DiffusionModelTags\s+tags=\{\[([^\]]+)]}\s*\/>/.exec(src.slice(0, sectionOne.index));
-  if (!tagMatch) {
-    fail(where, "missing `<DiffusionModelTags tags={[...]} />` before section 1");
-  } else {
-    const tags = [...tagMatch[1].matchAll(/["']([^"']+)["']/g)].map((m) => m[1].trim());
-    if (tags.length < 4 || tags.length > 6) {
-      fail(where, `tag widget has ${tags.length} tags; expected 4–6`);
-    }
-    if (tags.some((tag) => !tag)) fail(where, "tag widget contains an empty tag");
+  const quickStartBody = src.slice(quickStart.index + quickStart[0].length, capabilityHeading.index);
+  if (!quickStartBody.includes("<Deployment config={config} />")) {
+    fail(where, "Quick start must render the command builder before model capabilities");
   }
-
-  if (quickStart) {
-    const quickStartBody = src.slice(quickStart.index + quickStart[0].length, capabilityHeading.index);
-    if (!quickStartBody.includes("<Deployment config={config} />")) {
-      fail(where, "Quick start must render the command builder before model capabilities");
-    }
-    if (!quickStartBody.includes("(/docs/sglang-diffusion/installation)")) {
-      fail(where, "Quick start must link to the diffusion installation guide");
-    }
+  if (!quickStartBody.includes("(/docs/sglang-diffusion/installation)")) {
+    fail(where, "Quick start must link to the diffusion installation guide");
   }
 
   const introStart = capabilityHeading.index + capabilityHeading[0].length;
   const rest = src.slice(introStart);
-  const boundaries = ["\n|", "\n<Warning", "\n<Note", quickStart ? "\n## 3" : "\n## 2"]
-    .map((marker) => rest.indexOf(marker))
+  const boundaries = [
+    /\n[ \t]*\|/,
+    /\n[ \t]*<table\b/i,
+    /\n[ \t]*<Warning\b/,
+    /\n[ \t]*<Note\b/,
+    /\n[ \t]*## 3\b/,
+  ]
+    .map((pattern) => rest.search(pattern))
     .filter((i) => i >= 0);
   const lead = rest.slice(0, boundaries.length ? Math.min(...boundaries) : rest.length).trim();
   const paragraphs = lead.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);

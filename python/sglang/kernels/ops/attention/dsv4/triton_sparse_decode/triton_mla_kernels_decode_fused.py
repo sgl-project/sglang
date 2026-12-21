@@ -113,7 +113,7 @@ def _decide_splitk_dual_scope(total_tokens: int, h_q: int, total_topk: int) -> i
     elif use_splitk_for_h64_large_topk:
         return 2
     else:
-        return _select_split_k(total_topk, h_q, total_tokens)
+        return _select_split_k(total_topk)
 
 
 # ============================================================================
@@ -329,7 +329,6 @@ def _fused_gather_attn_dsv4_kernel(
     """Fused gather+dequant+attention kernel for DSV4."""
     LOG2E: tl.constexpr = 1.4426950408889634
     D_NOPE: tl.constexpr = 448
-    D_ROPE: tl.constexpr = 64
     TILE_SIZE: tl.constexpr = 64
     BYTES_PER_TOKEN_DATA: tl.constexpr = 576
     BYTES_PER_TOKEN_SCALE: tl.constexpr = 8
@@ -626,7 +625,7 @@ def fused_gather_attn_decode_dsv4(
 
     # Use Split-K for large topk
     if topk >= SPLITK_TOPK_THRESHOLD:
-        split_k = _select_split_k(topk, h_q, total_tokens)
+        split_k = _select_split_k(topk)
         topk_per_split = (topk + split_k - 1) // split_k
 
         partial_output = torch.empty(
@@ -910,7 +909,6 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
     """
     LOG2E: tl.constexpr = 1.4426950408889634
     D_NOPE: tl.constexpr = 448
-    D_ROPE: tl.constexpr = 64
     TILE_SIZE: tl.constexpr = 64
     BYTES_PER_TOKEN_DATA: tl.constexpr = 576
     BYTES_PER_TOKEN_SCALE: tl.constexpr = 8
@@ -2555,8 +2553,8 @@ def _combine_splitk_kernel_2(
     tl.store(lse_ptrs, combined_lse, mask=mask_h)
 
 
-def _select_split_k(topk: int, h_q: int, total_tokens: int = 64) -> int:
-    """Select optimal split_k based on topk, h_q, and total_tokens.
+def _select_split_k(topk: int) -> int:
+    """Select optimal split_k based on topk.
 
     The split_k parameter controls how many parallel splits are used to process
     the topk dimension. Larger split_k increases parallelism but also increases

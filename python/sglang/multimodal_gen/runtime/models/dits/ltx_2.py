@@ -877,6 +877,7 @@ class LTX2Attention(nn.Module):
         else:
             self.attn = USPAttention(
                 num_heads=self.local_heads,
+                global_num_heads=self.heads,
                 head_size=self.dim_head,
                 num_kv_heads=self.local_heads,
                 dropout_rate=0,
@@ -1512,58 +1513,34 @@ class LTX2TransformerBlock(nn.Module):
                 context_kv=None if prompt_kv is None else prompt_kv.audio,
             )
             audio_hidden_states = audio_hidden_states + attn_audio_hidden_states
-        # 3. Audio-to-Video and Video-to-Audio Cross-Attention
-        norm_hidden_states = self.rms_norm(hidden_states, self.norm_eps)
-        norm_audio_hidden_states = self.rms_norm(audio_hidden_states, self.norm_eps)
-
-        # Compute combined ada params
-        (
-            video_a2v_ca_scale,
-            video_a2v_ca_shift,
-            video_v2a_ca_scale,
-            video_v2a_ca_shift,
-        ) = self.get_ada_values(
-            self.video_a2v_cross_attn_scale_shift_table[:4],
-            batch_size,
-            temb_ca_scale_shift,
-            slice(None),
-        )
-        (a2v_gate,) = self.get_ada_values(
-            self.video_a2v_cross_attn_scale_shift_table[4:],
-            batch_size,
-            temb_ca_gate,
-            slice(None),
-        )
-        (
-            audio_a2v_ca_scale,
-            audio_a2v_ca_shift,
-            audio_v2a_ca_scale,
-            audio_v2a_ca_shift,
-        ) = self.get_ada_values(
-            self.audio_a2v_cross_attn_scale_shift_table[:4],
-            batch_size,
-            temb_ca_audio_scale_shift,
-            slice(None),
-        )
-        (v2a_gate,) = self.get_ada_values(
-            self.audio_a2v_cross_attn_scale_shift_table[4:],
-            batch_size,
-            temb_ca_audio_gate,
-            slice(None),
-        )
-
-        # A2V
-        mod_norm_hidden_states = _ltx2_modulate(
-            norm_hidden_states, video_a2v_ca_scale, video_a2v_ca_shift
-        )
-        mod_norm_audio_hidden_states = _ltx2_modulate(
-            norm_audio_hidden_states, audio_a2v_ca_scale, audio_a2v_ca_shift
-        )
+        # 3. Both directions read the pre-attention states. Modality guidance
+        # skips both, so it needs neither the norms nor their AdaLN parameters.
+        if not skip_a2v_cross_attn or not skip_v2a_cross_attn:
+            norm_hidden_states = self.rms_norm(hidden_states, self.norm_eps)
+            norm_audio_hidden_states = self.rms_norm(audio_hidden_states, self.norm_eps)
+            video_ca = self.get_ada_values(
+                self.video_a2v_cross_attn_scale_shift_table[:4],
+                batch_size,
+                temb_ca_scale_shift,
+                slice(None),
+            )
+            audio_ca = self.get_ada_values(
+                self.audio_a2v_cross_attn_scale_shift_table[:4],
+                batch_size,
+                temb_ca_audio_scale_shift,
+                slice(None),
+            )
 
         if not skip_a2v_cross_attn:
+            (a2v_gate,) = self.get_ada_values(
+                self.video_a2v_cross_attn_scale_shift_table[4:],
+                batch_size,
+                temb_ca_gate,
+                slice(None),
+            )
             a2v_attn_hidden_states = self.audio_to_video_attn(
-                mod_norm_hidden_states,
-                context=mod_norm_audio_hidden_states,
+                _ltx2_modulate(norm_hidden_states, *video_ca[:2]),
+                context=_ltx2_modulate(norm_audio_hidden_states, *audio_ca[:2]),
                 pe=ca_video_rotary_emb,
                 k_pe=ca_audio_rotary_emb,
                 mask=a2v_cross_attention_mask,
@@ -1577,18 +1554,16 @@ class LTX2TransformerBlock(nn.Module):
                 hidden_states, a2v_attn_hidden_states, a2v_gate
             )
 
-        # V2A
-        mod_norm_hidden_states = _ltx2_modulate(
-            norm_hidden_states, video_v2a_ca_scale, video_v2a_ca_shift
-        )
-        mod_norm_audio_hidden_states = _ltx2_modulate(
-            norm_audio_hidden_states, audio_v2a_ca_scale, audio_v2a_ca_shift
-        )
-
         if not skip_v2a_cross_attn:
+            (v2a_gate,) = self.get_ada_values(
+                self.audio_a2v_cross_attn_scale_shift_table[4:],
+                batch_size,
+                temb_ca_audio_gate,
+                slice(None),
+            )
             v2a_attn_hidden_states = self.video_to_audio_attn(
-                mod_norm_audio_hidden_states,
-                context=mod_norm_hidden_states,
+                _ltx2_modulate(norm_audio_hidden_states, *audio_ca[2:]),
+                context=_ltx2_modulate(norm_hidden_states, *video_ca[2:]),
                 pe=ca_audio_rotary_emb,
                 k_pe=ca_video_rotary_emb,
                 mask=v2a_cross_attention_mask,
