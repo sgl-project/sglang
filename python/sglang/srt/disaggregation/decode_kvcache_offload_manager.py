@@ -4,14 +4,21 @@ import json
 import logging
 import threading
 import time
-from typing import TYPE_CHECKING
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Dict, Optional
 from weakref import WeakKeyDictionary as WeakKeyDict
 
+import msgspec
 import torch
 
-from sglang.srt.disaggregation.kv_events import OffloadedState
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import HiCacheController
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    ReqList,
+    move,
+)
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -38,12 +45,21 @@ from sglang.srt.runtime_context import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
 
 logger = logging.getLogger(__name__)
+
+
+class OffloadedState(msgspec.Struct):
+    """Decode-side offload progress for one request, keyed by Req in the manager."""
+
+    # Decode-incremental length already submitted for D2H offload.
+    inc_len: int = 0
+    # Tail of the page hash chain, extended as each offloaded chunk is backed up.
+    last_hash: Optional[str] = None
 
 
 class DecodeKVCacheOffloadManager:
@@ -61,6 +77,7 @@ class DecodeKVCacheOffloadManager:
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.page_size = get_schedule().page_size
         self.request_counter = 0
+        self._deferred_offloads: Optional[list[tuple[Req, int]]] = None
         self.tree_cache = tree_cache
         self.request_retirer = request_retirer
         env_stride = envs.SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE.get()
@@ -135,7 +152,12 @@ class DecodeKVCacheOffloadManager:
         # in flight); weak keys so a dropped Req is never pinned here.
         self.offloaded_state: WeakKeyDict[Req, OffloadedState] = WeakKeyDict()
         self.offload_inflight: WeakKeyDict[Req, int] = WeakKeyDict()
+        # Finished requests whose release waits for their offloads in flight.
+        self.offloading_reqs = IndexedReqList(ListKind.PD_OFFLOADING)
         logger.info("Enable offload kv cache for decode side")
+
+    def request_lists(self) -> Dict[ListKind, ReqList]:
+        return {ListKind.PD_OFFLOADING: self.offloading_reqs}
 
     def release_host_resources(self) -> None:
         self.decode_host_mem_pool.destroy()
@@ -156,10 +178,6 @@ class DecodeKVCacheOffloadManager:
     def _prefill_offloaded_len(self, req: Req) -> int:
         # Page-aligned prompt length; the prefill instance offloaded this part.
         return len(req.origin_input_ids) // self.page_size * self.page_size
-
-    def has_inflight_device_transfer(self) -> bool:
-        """Whether a device-to-host copy may still read unified KV pages."""
-        return bool(self.ongoing_offload)
 
     def _resolve_offload_transfers(
         self, virtual_indices: torch.Tensor
@@ -184,6 +202,27 @@ class DecodeKVCacheOffloadManager:
                 hit_policy=PoolHitPolicy.TRAILING_PAGES,
             )
         ]
+
+    def offload_incremental(self, req: Req) -> None:
+        if self._deferred_offloads is None:
+            self.offload_kv_cache(req)
+        else:
+            self._deferred_offloads.append((req, len(req.output_ids)))
+
+    @contextmanager
+    def defer_incremental_offloads(self, running_reqs: ReqList):
+        """Defer incremental writes until retraction has selected survivors."""
+        assert self._deferred_offloads is None
+        self._deferred_offloads = pending = []
+        try:
+            yield
+        finally:
+            self._deferred_offloads = None
+
+        for req, output_len in pending:
+            if req in running_reqs:
+                assert len(req.output_ids) == output_len
+                self.offload_kv_cache(req)
 
     def offload_kv_cache(self, req) -> bool:
         """Offload incremental KV cache for decode side."""
@@ -281,6 +320,10 @@ class DecodeKVCacheOffloadManager:
     def drain_before_retraction(self):
         """Drain offloads, then refuse retraction on every rank if any rank still tracks a D2H copy."""
         self.check_offload_progress()
+        self.require_no_pending_offload()
+
+    def require_no_pending_offload(self):
+        """Refuse retraction on every rank if any device copy is pending."""
         cc = self.cache_controller
         # Retraction frees the device KV these copies read. Storage backups read only
         # host memory, so they do not count.
@@ -331,17 +374,11 @@ class DecodeKVCacheOffloadManager:
                 if req in self.offloaded_state:
                     self.offloaded_state[req].last_hash = last_hash
 
-                if req.finished() and not self._has_inflight_offload(req):
+                if req in self.offloading_reqs and not self._has_inflight_offload(req):
                     self._release_finished_req(req)
             finish_count -= 1
 
     def _release_finished_req(self, req: Req):
-        # Defensive guard: ReqToTokenPool.free sets req_pool_idx to None,
-        # so a previously-released request must be skipped here to avoid
-        # non-idempotent side effects (double free, double unlock).
-        if req.kv.req_pool_idx is None or req.kv.req_pool_idx == -1:
-            return
-
         # Only at finish: a mid-decode free races with admission over live slots.
         # No checkpoint: the offloaded host copy keeps this KV, not the tree.
         self.request_retirer.release(req, checkpoint=False)
@@ -406,7 +443,7 @@ class DecodeKVCacheOffloadManager:
         return page_hashes
 
     def finalize_release_on_finish(self, req: Req):
-        """Free any remaining tail KV that was not offloaded due to non-aligned length."""
         if self._has_inflight_offload(req):
+            move([req], self.offloading_reqs)
             return
         self._release_finished_req(req)

@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import functools
 import logging
+from types import SimpleNamespace
 from typing import Optional
 
 import torch
 
 from sglang.srt.configs.load_config import LoadFormat
-from sglang.srt.layers.moe.paged_experts import expert_cache
+from sglang.srt.layers.moe.paged_experts import expert_cache, precopy
+from sglang.srt.layers.moe.paged_experts.disk_tier import (
+    TieredExpertStore,
+    fill_file,
+    host_rows,
+    tier_cache,
+)
 from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor, EagerExecutor
 from sglang.srt.layers.moe.paged_experts.expert_cache import ExpertCache, fill_store
 from sglang.srt.layers.moe.paged_experts.formats import (
@@ -21,11 +28,12 @@ from sglang.srt.layers.moe.paged_experts.formats import (
 )
 from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency, LRUPolicy
 from sglang.srt.layers.moe.paged_experts.runners import (
+    check_runs_its_runner,
     contract_for,
     runner_config,
     runner_of,
 )
-from sglang.srt.layers.moe.paged_experts.store import ExpertLoads
+from sglang.srt.layers.moe.paged_experts.store import ExpertLoads, accelerator_type
 from sglang.srt.layers.moe.topk import TopKOutputChecker
 from sglang.srt.layers.parameter import BasevLLMParameter
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
@@ -49,6 +57,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     process_model_config,
 )
+from sglang.srt.utils.log_utils import print_info_once
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +81,9 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         self.format = expert_format
         self.num_experts = num_experts
         self.num_resident = num_resident
+        self.host_rows = (
+            num_experts  # experts in pinned host rows: fewer on the disk tier
+        )
         # --paged-experts-num-resident auto: built with K = top_k; the model runner sizes K once
         # the KV cache is allocated (sizing.ExpertSlotSizing).
         self.auto_size = auto_size
@@ -99,6 +111,10 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         # The GPU table has K rows. The loader below sends all E experts to the host store,
         # so the native expert-id remap never sees ids >= K.
         self._set_num_slots(layer, self.num_resident)
+        # What a step's working memory follows from (``RunnerContract.prefill_bytes``).
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size_per_partition
+        self.params_dtype = params_dtype
         self.native_loader = extra.get("weight_loader")
         self.base_method.create_weights(
             layer=layer,
@@ -146,7 +162,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             if expert_id is None:
                 # A stacked checkpoint tensor (e.g. gpt-oss) holds every expert at once: the
                 # call goes as made to the layer's native loader, on a table of every expert.
-                stacked = torch.nn.Parameter(loads.table[name], requires_grad=False)
+                stacked = torch.nn.Parameter(self._table(name), requires_grad=False)
                 stacked.__dict__.update(param.__dict__)
                 self.native_loader(
                     stacked, loaded_weight, weight_name, shard_id, *rest, **kwargs
@@ -159,14 +175,34 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
                 int(expert_id), name, write, loaded_weight
             ):
                 return
-            write(loads.table[name][expert_id : expert_id + 1])
+            write(self._table(name)[expert_id : expert_id + 1])
 
         return weight_loader
 
+    def _table(self, name):
+        if self.tiered:
+            _cannot_tier(
+                "a load cannot wait as a view of the mapped checkpoint (a stacked tensor, a "
+                "tensor torch allocated or a streamed buffer)"
+            )
+        return self.loads.table[name]
+
     def create_moe_runner(self, layer, moe_runner_config):
         self.moe_runner_config = moe_runner_config  # rebuilt with the final K
+        # The base method picks the runner backend while building it, and the contract
+        # follows from the backend: built with the shared config, and once more only if the
+        # contract needs its own (e.g. a combining runner that rejects ``no_combine``).
+        self.contract = None
         self._create_runner(layer)
         self.contract = contract_for(self.runner)
+        self.contract.check_layer(layer, self.format)
+        check_runs_its_runner(self.base_method)
+        self.contract.validate(get_exec())
+        if (
+            self.contract.runner_config(moe_runner_config, self.num_resident)
+            is not None
+        ):
+            self._create_runner(layer)
         self.routed_scaling_factor = moe_runner_config.routed_scaling_factor or 1.0
         # Loads wait as views of the mapped checkpoint: the post-load step replays them K
         # experts at a time.
@@ -177,6 +213,35 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             self.num_resident,
             wait=_loads_mapped_files(),
         )
+        self.host_rows = _host_rows(
+            self.loads.rows_like,
+            self.num_experts,
+            self.num_resident,
+            getattr(layer, "layer_id", None),
+        )
+        if self.tiered and accelerator_type() != "cuda":
+            raise RuntimeError(
+                "Paged experts: the disk tier registers its host rows with CUDA, not "
+                f"available on {accelerator_type()}; raise --paged-experts-host-memory-gb "
+                "so that every expert fits in host memory"
+            )
+        if self.tiered and not self.loads.waiting:
+            _cannot_tier("the checkpoint is not loaded as mapped safetensors files")
+
+    @property
+    def tiered(self) -> bool:
+        """Whether the layer is on the disk tier."""
+        return self.host_rows < self.num_experts
+
+    @property
+    def max_resident(self) -> int:
+        """At most this many slots: every expert untiered, ``disk_tier.max_slots`` on the
+        disk tier."""
+        if self.tiered:
+            from sglang.srt.layers.moe.paged_experts import disk_tier
+
+            return disk_tier.max_slots(self.host_rows)
+        return self.host_rows
 
     def _expert_cache(self, layer) -> Optional[ExpertCache]:
         """The layer's expert cache entry, once its checkpoint files are loaded: for a layer
@@ -205,9 +270,21 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             self.contract.repacks,
             self.format.unpaged,
         )
-        width = _router_top_k(layer)
-        self.store = fill_store(step, self._expert_cache(layer), width)
-        step.finish(self.store)
+        cache = self._expert_cache(layer)
+        if self.tiered:
+            # Every expert in the cache file, R of them in host rows.
+            cache = tier_cache(
+                cache, self.loads.rows_like, self.num_experts, self.host_rows
+            )
+            views = fill_file(step, cache, _router_top_k(layer))
+            step.finish(SimpleNamespace(host=views))
+            self.store = TieredExpertStore(
+                step.rows_like, self.num_experts, self.host_rows, cache
+            )
+        else:
+            width = _router_top_k(layer)
+            self.store = fill_store(step, cache, width)
+            step.finish(self.store)
         self.loads.drop()  # the checkpoint views the loads held
         self.loads = None
         if not self.auto_size:
@@ -235,6 +312,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         offset = self._place(layer, num_resident, slab, offset)
         self.num_resident = num_resident
         self._set_num_slots(layer, num_resident)
+        self.contract.resize(layer, num_resident)
         self._create_runner(layer)
         self._build(layer)
         return offset
@@ -244,10 +322,15 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         layer._num_local_routed = layer._num_global_routed = num_slots
 
     def _create_runner(self, layer) -> None:
-        self.base_method.create_moe_runner(
-            layer=layer,
-            moe_runner_config=runner_config(self.moe_runner_config, self.num_resident),
-        )
+        """The base runner for the current K, configured by the contract once it is known."""
+        config = None
+        if self.contract is not None:
+            config = self.contract.runner_config(
+                self.moe_runner_config, self.num_resident
+            )
+        if config is None:
+            config = runner_config(self.moe_runner_config, self.num_resident)
+        self.base_method.create_moe_runner(layer=layer, moe_runner_config=config)
         self.runner = runner_of(self.base_method, layer)
 
     def _place(self, layer, num_resident: int, slab, offset: int) -> int:
@@ -258,21 +341,36 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             nbytes = num_resident * _row_bytes(host)
             table = slab[offset : offset + nbytes].view(host.dtype)
             param.data = table.view(num_resident, *host.shape[1:])
-            param.data.copy_(host[:num_resident])
+            if not self.tiered:
+                param.data.copy_(host[:num_resident])
             offset += -(-nbytes // _ALIGN) * _ALIGN
+        if self.tiered:  # the host rows hold other experts: read 0..K-1 from the file
+            self.store.fill_slots(layer, num_resident)
         return offset
 
     def _build(self, layer):
-        """The executors and, with CUDA graphs, the device residency, for the final K."""
+        """The executors and the device residency, for the final K."""
         self.policy = LRUPolicy(self.num_resident)
-        residency = None
-        if self.graphs:
-            residency = DeviceResidency(
-                num_experts=self.num_experts,
-                num_slots=self.num_resident,
-                device=getattr(layer, next(iter(self.store.host))).device,
+        residency = DeviceResidency(
+            num_experts=self.num_experts,
+            num_slots=self.num_resident,
+            device=getattr(layer, next(iter(self.store.host))).device,
+        )
+        try:
+            self._fuse_host_copy(layer=layer, residency=residency)
+            fused_host_copy = True
+        except _FusedHostCopyUnsupported as unsupported:
+            fused_host_copy = False
+            print_info_once(
+                f"Paged experts: fused host copy is not supported for {unsupported}, "
+                "falling back to the separate copy kernel"
             )
-            self.store.bind_device_gather(layer)
+        # Steps are decided on the device with CUDA graphs, and without CUDA graphs only when
+        # the MoE kernels copy the missing experts themselves.
+        if not (self.graphs or fused_host_copy):
+            residency = None
+        self.store.bind(layer, device_planned=residency is not None)
+        if residency is not None:
             self.device_executor = DeviceExecutor(
                 base_method=self.format.runner_method(self.base_method),
                 store=self.store,
@@ -280,6 +378,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
                 contract=self.contract,
                 routed_scaling_factor=self.routed_scaling_factor,
             )
+            self.device_executor.fused_host_copy = fused_host_copy
         self.executor = EagerExecutor(
             base_method=self.format.runner_method(self.base_method),
             store=self.store,
@@ -289,6 +388,137 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             routed_scaling_factor=self.routed_scaling_factor,
             device_residency=residency,
         )
+        self.executor.fused_host_copy = fused_host_copy
+
+    def _fuse_host_copy(self, layer, residency) -> None:
+        """Put the extra arguments of the layer's MoE kernel launches on its runner config, so that
+        the kernels page experts in themselves in this layer's device-planned steps."""
+        from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
+            MOE_ALIGN_MAX_BUCKETS,
+        )
+        from sglang.srt.layers.moe.paged_experts.runners import MARLIN, TRITON
+        from sglang.srt.utils import is_cuda
+
+        # The decide kernel and the MoE align kernel for more than 1024 ids are CUDA only.
+        if not is_cuda():
+            raise _FusedHostCopyUnsupported("devices other than CUDA")
+        if self.tiered:
+            raise _FusedHostCopyUnsupported(
+                "the disk tier (--paged-experts-enable-disk)"
+            )
+        if self.contract not in (TRITON, MARLIN):
+            raise _FusedHostCopyUnsupported("MoE runners other than triton and Marlin")
+        # The MoE align kernel needs a bucket per slot id, per host id (K + expert) and a sentinel.
+        if self.num_resident + self.num_experts + 1 > MOE_ALIGN_MAX_BUCKETS:
+            raise _FusedHostCopyUnsupported(
+                f"{self.num_experts} experts with {self.num_resident} slots (the MoE align "
+                f"kernel sorts at most {MOE_ALIGN_MAX_BUCKETS} ids)"
+            )
+        if get_exec().graph.enable_torch_compile:
+            raise _FusedHostCopyUnsupported("--enable-torch-compile")
+        if self.contract is TRITON:
+            w13, w2 = self._fuse_host_copy_triton(layer=layer, residency=residency)
+        else:
+            w13, w2 = self._fuse_host_copy_marlin(layer=layer, residency=residency)
+        # Information of host expert locations and expert slots is stored as a Python attribute,
+        # which may be incompatible with torch.compile.
+        paged_expert_info = torch.empty(0, device=residency.expert_slot.device)
+        paged_expert_info.info = (w13, w2)
+        self.runner.config.paged_expert_info = paged_expert_info
+        runner = "triton" if self.contract is TRITON else "Marlin"
+        print_info_once(
+            f"Paged experts: fused host copy on the {runner} MoE runner - decode steps copy "
+            "their missing experts inside the MoE kernels"
+        )
+
+    def _fuse_host_copy_triton(self, layer, residency) -> tuple:
+        """For w13 and for w2, the launch arguments of ``invoke_fused_moe_kernel``."""
+        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+            tuned_moe_configs_use_tma,
+        )
+
+        weights = ("w13_weight", "w2_weight")
+        supported = (torch.bfloat16, torch.float16)
+        biases = _expert_biases(self.store.host)
+        for name, host in self.store.host.items():
+            gpu = getattr(layer, name).data
+            if host[0].numel() == 0 or name in biases:
+                continue
+            if name not in weights or gpu.dim() != 3 or gpu.dtype not in supported:
+                raise _FusedHostCopyUnsupported(
+                    f"{name} ({gpu.dtype}, {gpu.dim()} dimensions) on the triton MoE runner"
+                )
+        _reject_expert_biases(biases)
+        # The MoE kernel reads a host expert through pointers,
+        # which are not supported when using TMA.
+        if tuned_moe_configs_use_tma(layer.w2_weight.data):
+            raise _FusedHostCopyUnsupported("tuned triton MoE configs that use TMA")
+        return tuple(
+            dict(
+                host_table=self.store.host[name],
+                expert_slot=residency.expert_slot,
+                missing_expert_count=residency.count,
+            )
+            for name in weights
+        )
+
+    def _fuse_host_copy_marlin(self, layer, residency) -> tuple:
+        """For w13 and for w2, the launch arguments of ``moe_wna16_marlin_gemm``."""
+        from sglang.kernels.ops.moe.paged_experts import (
+            paged_experts_host_device_pointer,
+        )
+
+        host = self.store.host
+        weights = ("w13_weight", "w2_weight")
+        tables = {w: (f"{w}_scale", f"{w}_scale_2") for w in weights}
+        known = {n for w, (s, g) in tables.items() for n in (w, s, g)}
+        # The dtype of the block scales tells the two supported formats apart.
+        scale_dtypes = {torch.float8_e4m3fn: "NVFP4", torch.float8_e8m0fnu: "MXFP4"}
+        biases = _expert_biases(host)
+        if (
+            not set(host) - set(biases) <= known
+            or not all(w in host and tables[w][0] in host for w in weights)
+            or host[tables[weights[0]][0]].dtype not in scale_dtypes
+        ):
+            supported = " and ".join(
+                f"{fmt} experts (scales of {dtype})"
+                for dtype, fmt in scale_dtypes.items()
+            )
+            paged = ", ".join(f"{name} ({host[name].dtype})" for name in sorted(host))
+            raise _FusedHostCopyUnsupported(
+                f"experts other than {supported} on the Marlin MoE runner (this layer pages "
+                f"{paged})"
+            )
+        _reject_expert_biases(biases)
+
+        def address(name: str, gpu: torch.Tensor) -> int:
+            # The kernel reaches a host table as an offset from the slot table, in 16-byte units.
+            pointer = paged_experts_host_device_pointer(host[name])
+            if (pointer - gpu.data_ptr()) % 16 or not gpu.is_contiguous():
+                raise _FusedHostCopyUnsupported(
+                    f"{name}, whose host and slot tables are not contiguous and a multiple of "
+                    "16 bytes apart"
+                )
+            return pointer
+
+        return tuple(
+            dict(
+                host_weight_address=address(
+                    name=weight, gpu=getattr(layer, weight).data
+                ),
+                host_scales_address=address(
+                    name=scales, gpu=getattr(layer, scales).data
+                ),
+                host_global_scale_address=(
+                    paged_experts_host_device_pointer(host[global_scale])
+                    if global_scale in host
+                    else 0
+                ),
+                expert_slot=residency.expert_slot,
+                missing_expert_count=residency.count,
+            )
+            for weight, (scales, global_scale) in tables.items()
+        )
 
     def apply(self, layer, dispatch_output):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
@@ -297,7 +527,14 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         topk_output = dispatch_output.topk_output
         if (
             self.device_executor is not None
+            and self.device_executor.precopy_next is not None
+        ):
+            precopy.maybe_log()  # the pre-copy counters, from eager steps
+        if (
+            self.device_executor is not None
             and topk_output.topk_ids.numel() <= self.num_resident
+            # A breakable graph cannot replay for a disk read: those steps run as a break.
+            and not (self.tiered and is_in_breakable_cuda_graph())
         ):
             return self.device_executor.run(
                 layer=layer, dispatch_output=dispatch_output
@@ -349,6 +586,20 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
     _run_eager_into = eager_on_graph(True)(_run_eager_into_impl)
 
 
+def _expert_biases(host) -> list:
+    """The names of the per-expert bias tensors among the paged tensors ``host``."""
+    return sorted(n for n, t in host.items() if n.endswith("_bias") and t[0].numel())
+
+
+class _FusedHostCopyUnsupported(Exception):
+    """Why a layer's MoE kernels cannot read its missing experts from host memory."""
+
+
+def _reject_expert_biases(biases) -> None:
+    if biases:
+        raise _FusedHostCopyUnsupported(f"expert biases ({', '.join(biases)})")
+
+
 # The slot tables of all layers share one allocation under auto; each starts at this alignment.
 _ALIGN = 256
 
@@ -384,8 +635,20 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
     num_resident = min(
         requested if requested is not None else _router_top_k(layer), num_experts
     )
-    if requested is not None:  # auto caps once K is sized
-        _cap_decode_capture_batch_sizes(num_resident // _router_top_k(layer))
+    if requested is not None and check_cuda_graph_backend(Phase.DECODE, Backend.FULL):
+        # NEXTN target verify and draft extend capture a full chain per request.
+        # The decision to use the device executor is based on routed entries,
+        # even when multiple entries would ultimately select the same expert.
+        spec = get_spec()
+        width = spec.speculative_num_draft_tokens if spec.speculative_algorithm else 1
+        entries = _router_top_k(layer) * width
+        if num_resident < entries:
+            raise RuntimeError(
+                f"Paged experts: a full decode graph needs at least {entries} expert "
+                f"slots for one request, but this layer has {num_resident}. Reduce "
+                "the draft width or disable decode CUDA graphs."
+            )
+        _cap_decode_capture_batch_sizes(num_resident // entries)
     return PagedExpertsMoEMethod(
         base_method=base_method,
         expert_format=expert_format,
@@ -418,7 +681,7 @@ def _cap_decode_capture_batch_sizes(max_bs: int) -> None:
     capture_bs = sorted({bs for bs in decode.bs if bs <= cap} | {cap})
     if capture_bs != list(decode.bs):
         logger.info(
-            "Paged experts: decode CUDA graphs captured at batch sizes %s (at most K // top_k)",
+            "Paged experts: decode CUDA graphs captured at batch sizes %s (bounded by resident slots)",
             capture_bs,
         )
     decode.bs = capture_bs
@@ -429,15 +692,42 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     """Raise if the server or layer configuration is outside what paged experts supports;
     ``expert_format`` is None when no format handles the layer's quantization method."""
 
+    from sglang.srt.configs.model_config import is_qwen4_exp
+
     problems = []
+    num_resident = _requested_num_resident()
     parallel = get_parallel()
     for name in ("tp_size", "ep_size", "pp_size", "dp_size"):
         if getattr(parallel, name) > 1:
             problems.append(f"--{name.replace('_', '-')} must be 1 (single GPU only)")
     if get_exec().moe.enable_eplb:
         problems.append("--enable-eplb is not supported")
-    if get_spec().speculative_algorithm:
-        problems.append("speculative decoding is not supported")
+    spec = get_spec()
+    if spec.speculative_algorithm:
+        # NEXTN is normalized to EAGLE before either model is constructed.
+        if not (
+            is_qwen4_exp(process_model_config().hf_config)
+            and spec.speculative_algorithm == "EAGLE"
+            and spec.speculative_eagle_topk == 1
+            and not spec.speculative_adaptive
+            and not spec.enable_multi_layer_eagle
+            and (spec.speculative_num_draft_tokens or 0) > 0
+            and num_resident is not None
+        ):
+            problems.append(
+                "speculative decoding requires built-in Qwen4 NEXTN with top-k 1, "
+                "one draft layer, a fixed draft width and an explicit resident expert count"
+            )
+        model = get_model()
+        # An explicit draft path can resolve to "main" while the target keeps None.
+        draft_revision = spec.speculative_draft_model_revision or "main"
+        if spec.speculative_draft_model_path != model.model_path or draft_revision != (
+            model.revision or "main"
+        ):
+            problems.append(
+                "speculative decoding requires the same checkpoint path and revision "
+                "for the target and draft"
+            )
     # Host-planned waves run as eager breaks in a breakable prefill graph; a full graph only
     # captures steps that fit one wave, which decode can be limited to and prefill cannot.
     if not (
@@ -457,7 +747,6 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         problems.append(
             f"--load-format {load_format} is not supported: {_refusal(load_format)}"
         )
-    num_resident = _requested_num_resident()
     top_k = _router_top_k(layer)
     if num_resident is not None and num_resident < top_k:
         problems.append(
@@ -542,6 +831,37 @@ def _refusal(load_format: str) -> str:
 def _load_format() -> str:
     load_format = get_model().load_format
     return getattr(load_format, "value", load_format)
+
+
+def _host_rows(rows_like, num_experts: int, num_resident: int, layer_id) -> int:
+    """Experts the layer keeps in pinned host rows. Without --paged-experts-enable-disk and
+    --paged-experts-host-memory-gb every expert, as without the disk tier: no budget is
+    measured."""
+    moe = get_exec().moe
+    if not (
+        moe.paged_experts_enable_disk or moe.paged_experts_host_memory_gb is not None
+    ):
+        return num_experts
+    # NEXTN keeps a host backing copy even when every expert fits in GPU slots.
+    if num_experts <= num_resident and not get_spec().speculative_algorithm:
+        return num_experts
+    return host_rows(
+        rows_like,
+        num_experts,
+        num_resident,
+        enabled=moe.paged_experts_enable_disk,
+        layer_id=layer_id,
+    )
+
+
+def _cannot_tier(why: str):
+    raise RuntimeError(
+        "Paged experts: the disk tier builds each layer's file from a safetensors checkpoint "
+        f"with a tensor per expert, read through mmap, but {why}; use --load-format auto, "
+        "safetensors or mistral without --weight-loader-disable-mmap (a checkpoint that stacks "
+        "all experts in one tensor, e.g. gpt-oss, cannot use the tier), or raise "
+        "--paged-experts-host-memory-gb so that every expert fits"
+    )
 
 
 def _loads_mapped_files() -> bool:

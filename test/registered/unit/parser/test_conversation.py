@@ -32,22 +32,32 @@ from sglang.srt.parser.conversation import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
-register_cpu_ci(est_time=8, suite="stage-b-test-cpu-intel")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="extra-test-cpu-intel")
+
+
+def _prompt(style, roles, turns, *, name="test", system_message="", **options):
+    """Alternate the two roles. None marks an unfinished turn."""
+    return Conversation(
+        name=name,
+        system_message=system_message,
+        roles=roles,
+        messages=[[roles[i % 2], text] for i, text in enumerate(turns)],
+        sep_style=style,
+        **options,
+    ).get_prompt()
 
 
 class TestConversationGetPrompt(CustomTestCase):
     def test_add_colon_single(self):
         """Test prompt generation with ADD_COLON_SINGLE style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.ADD_COLON_SINGLE,
+            ("User", "Assistant"),
+            ["Hello", "Hi", None],
             system_message="System msg",
-            roles=("User", "Assistant"),
-            messages=[["User", "Hello"], ["Assistant", "Hi"], ["User", None]],
-            sep_style=SeparatorStyle.ADD_COLON_SINGLE,
             sep="\n",
         )
-        prompt = conv.get_prompt()
         self.assertIn("System msg\n", prompt)
         self.assertIn("User: Hello\n", prompt)
         self.assertIn("Assistant: Hi\n", prompt)
@@ -55,48 +65,39 @@ class TestConversationGetPrompt(CustomTestCase):
 
     def test_add_colon_two(self):
         """Test prompt generation with ADD_COLON_TWO style (alternating separators)."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.ADD_COLON_TWO,
+            ("User", "Assistant"),
+            ["Q", "A", None],
             system_message="Sys",
-            roles=("User", "Assistant"),
-            messages=[["User", "Q"], ["Assistant", "A"], ["User", None]],
-            sep_style=SeparatorStyle.ADD_COLON_TWO,
             sep="<s1>",
             sep2="<s2>",
         )
-        prompt = conv.get_prompt()
         self.assertIn("User: Q<s1>", prompt)
         self.assertIn("Assistant: A<s2>", prompt)
         self.assertTrue(prompt.endswith("User:"))
 
     def test_chatml(self):
         """Test prompt generation with CHATML style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.CHATML,
+            ("<|im_start|>user", "<|im_start|>assistant"),
+            ["Hello", None],
             system_message="<|im_start|>system\nYou are helpful",
-            roles=("<|im_start|>user", "<|im_start|>assistant"),
-            messages=[
-                ["<|im_start|>user", "Hello"],
-                ["<|im_start|>assistant", None],
-            ],
-            sep_style=SeparatorStyle.CHATML,
             sep="<|im_end|>",
         )
-        prompt = conv.get_prompt()
         self.assertIn("You are helpful<|im_end|>", prompt)
         self.assertIn("<|im_start|>user\nHello<|im_end|>", prompt)
         self.assertTrue(prompt.endswith("<|im_start|>assistant\n"))
 
     def test_llama3(self):
         """Test prompt generation with LLAMA3 style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.LLAMA3,
+            ("user", "assistant"),
+            ["Hi", None],
             system_message="<|start_header_id|>system<|end_header_id|>\n\nBe helpful<|eot_id|>",
-            roles=("user", "assistant"),
-            messages=[["user", "Hi"], ["assistant", None]],
-            sep_style=SeparatorStyle.LLAMA3,
         )
-        prompt = conv.get_prompt()
         self.assertIn("Be helpful<|eot_id|>", prompt)
         self.assertIn(
             "<|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|>", prompt
@@ -107,107 +108,80 @@ class TestConversationGetPrompt(CustomTestCase):
 
     def test_no_colon_single(self):
         """Test prompt generation with NO_COLON_SINGLE style."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("[USER]", "[ASST]"),
-            messages=[["[USER]", "Hello"], ["[ASST]", None]],
-            sep_style=SeparatorStyle.NO_COLON_SINGLE,
+        prompt = _prompt(
+            SeparatorStyle.NO_COLON_SINGLE,
+            ("[USER]", "[ASST]"),
+            ["Hello", None],
             sep="\n",
         )
-        prompt = conv.get_prompt()
         self.assertIn("[USER]Hello\n", prompt)
         self.assertTrue(prompt.endswith("[ASST]"))
 
     def test_empty_system_message(self):
         """Test that empty system message produces empty prefix for LLAMA3."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("User", "Assistant"),
-            messages=[["User", "Hello"], ["Assistant", None]],
-            sep_style=SeparatorStyle.LLAMA3,
-        )
-        prompt = conv.get_prompt()
+        prompt = _prompt(SeparatorStyle.LLAMA3, ("User", "Assistant"), ["Hello", None])
         self.assertNotIn("system", prompt.lower())
 
     def test_add_colon_space_single(self):
         """Test prompt generation with ADD_COLON_SPACE_SINGLE style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.ADD_COLON_SPACE_SINGLE,
+            ("User", "Bot"),
+            ["Hi", None],
             system_message="Sys",
-            roles=("User", "Bot"),
-            messages=[["User", "Hi"], ["Bot", None]],
-            sep_style=SeparatorStyle.ADD_COLON_SPACE_SINGLE,
             sep="\n",
         )
-        prompt = conv.get_prompt()
         self.assertIn("User: Hi\n", prompt)
         # None message should end with ": " (space after colon)
         self.assertTrue(prompt.endswith("Bot: "))
 
     def test_add_new_line_single(self):
         """Test prompt generation with ADD_NEW_LINE_SINGLE style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.ADD_NEW_LINE_SINGLE,
+            ("User", "Bot"),
+            ["Hi", None],
             system_message="Sys",
-            roles=("User", "Bot"),
-            messages=[["User", "Hi"], ["Bot", None]],
-            sep_style=SeparatorStyle.ADD_NEW_LINE_SINGLE,
             sep="\n",
         )
-        prompt = conv.get_prompt()
         self.assertIn("User\nHi\n", prompt)
         self.assertTrue(prompt.endswith("Bot\n"))
 
     def test_no_colon_two(self):
         """Test prompt generation with NO_COLON_TWO style (alternating separators)."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("[U]", "[A]"),
-            messages=[["[U]", "Q"], ["[A]", "A"], ["[U]", None]],
-            sep_style=SeparatorStyle.NO_COLON_TWO,
+        prompt = _prompt(
+            SeparatorStyle.NO_COLON_TWO,
+            ("[U]", "[A]"),
+            ["Q", "A", None],
             sep="<s1>",
             sep2="<s2>",
         )
-        prompt = conv.get_prompt()
         self.assertIn("[U]Q<s1>", prompt)
         self.assertIn("[A]A<s2>", prompt)
         self.assertTrue(prompt.endswith("[U]"))
 
     def test_llama2_without_system(self):
         """Test LLAMA2 without system message falls back to '[INST] ' prefix."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("[INST]", "[/INST]"),
-            messages=[["[INST]", "Hi"], ["[/INST]", None]],
-            sep_style=SeparatorStyle.LLAMA2,
+        prompt = _prompt(
+            SeparatorStyle.LLAMA2,
+            ("[INST]", "[/INST]"),
+            ["Hi", None],
             sep=" ",
             sep2=" </s><s>",
         )
-        prompt = conv.get_prompt()
         self.assertTrue(prompt.startswith("[INST] Hi"))
 
     def test_llama2_multi_turn(self):
         """Test LLAMA2 with multi-turn (i>0 uses tag+sep pattern)."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.LLAMA2,
+            ("[INST]", "[/INST]"),
+            ["Q1", "A1", "Q2", None],
             system_message="<<SYS>>\nSys\n<</SYS>>\n\n",
             system_template="[INST] {system_message}",
-            roles=("[INST]", "[/INST]"),
-            messages=[
-                ["[INST]", "Q1"],
-                ["[/INST]", "A1"],
-                ["[INST]", "Q2"],
-                ["[/INST]", None],
-            ],
-            sep_style=SeparatorStyle.LLAMA2,
             sep=" ",
             sep2=" </s><s>",
         )
-        prompt = conv.get_prompt()
         # i=0: message + " " (no tag prefix)
         self.assertIn("Q1 ", prompt)
         # i=1: tag + " " + message + sep2
@@ -215,204 +189,160 @@ class TestConversationGetPrompt(CustomTestCase):
 
     def test_llama4(self):
         """Test prompt generation with LLAMA4 style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.LLAMA4,
+            ("user", "assistant"),
+            ["Hello", None],
             system_message="Be helpful",
             system_template="{system_message}",
-            roles=("user", "assistant"),
-            messages=[["user", "Hello"], ["assistant", None]],
-            sep_style=SeparatorStyle.LLAMA4,
         )
-        prompt = conv.get_prompt()
         self.assertIn("Be helpful", prompt)
         self.assertIn("<|header_start|>user<|header_end|>", prompt)
         self.assertIn("Hello<|eot|>", prompt)
 
     def test_llama4_empty_system(self):
         """Test LLAMA4 with empty system message omits system prefix."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("user", "assistant"),
-            messages=[["user", "Hello"], ["assistant", None]],
-            sep_style=SeparatorStyle.LLAMA4,
-        )
-        prompt = conv.get_prompt()
+        prompt = _prompt(SeparatorStyle.LLAMA4, ("user", "assistant"), ["Hello", None])
         self.assertTrue(prompt.startswith("<|header_start|>user"))
 
     def test_chatglm3(self):
         """Test prompt generation with CHATGLM3 style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.CHATGLM3,
+            ("<|user|>", "<|assistant|>"),
+            ["Hi", None],
             system_message="<|system|>\nBe helpful",
-            roles=("<|user|>", "<|assistant|>"),
-            messages=[["<|user|>", "Hi"], ["<|assistant|>", None]],
-            sep_style=SeparatorStyle.CHATGLM3,
         )
-        prompt = conv.get_prompt()
         self.assertIn("Be helpful", prompt)
         self.assertIn("<|user|>\nHi", prompt)
         self.assertTrue(prompt.endswith("<|assistant|>"))
 
     def test_deepseek_chat(self):
         """Test prompt generation with DEEPSEEK_CHAT style."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("User", "Assistant"),
-            messages=[["User", "Q"], ["Assistant", "A"], ["User", None]],
-            sep_style=SeparatorStyle.DEEPSEEK_CHAT,
+        prompt = _prompt(
+            SeparatorStyle.DEEPSEEK_CHAT,
+            ("User", "Assistant"),
+            ["Q", "A", None],
             sep="\n\n",
             sep2="<end>",
         )
-        prompt = conv.get_prompt()
         self.assertIn("User: Q\n\n", prompt)
         self.assertIn("Assistant: A<end>", prompt)
         self.assertTrue(prompt.endswith("User:"))
 
     def test_robin(self):
         """Test prompt generation with ROBIN style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.ROBIN,
+            ("###Human", "###Assistant"),
+            ["Hi", None],
             system_message="Sys",
-            roles=("###Human", "###Assistant"),
-            messages=[["###Human", "Hi"], ["###Assistant", None]],
-            sep_style=SeparatorStyle.ROBIN,
             sep="\n",
         )
-        prompt = conv.get_prompt()
         self.assertIn("###Human:\nHi\n", prompt)
         self.assertTrue(prompt.endswith("###Assistant:\n"))
 
     def test_falcon_chat(self):
         """Test prompt generation with FALCON_CHAT style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.FALCON_CHAT,
+            ("User", "Falcon"),
+            ["Hi", None],
             system_message="System prompt.",
-            roles=("User", "Falcon"),
-            messages=[["User", "Hi"], ["Falcon", None]],
-            sep_style=SeparatorStyle.FALCON_CHAT,
             sep="\n",
         )
-        prompt = conv.get_prompt()
         self.assertIn("System prompt.\n", prompt)
         self.assertIn("User: Hi\n", prompt)
         self.assertTrue(prompt.endswith("Falcon:"))
 
     def test_metamath(self):
         """Test prompt generation with METAMATH style."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("Query", "Response"),
-            messages=[["Query", "2+2?"], ["Response", None]],
-            sep_style=SeparatorStyle.METAMATH,
+        prompt = _prompt(
+            SeparatorStyle.METAMATH,
+            ("Query", "Response"),
+            ["2+2?", None],
             sep="\n",
             sep2="Let's think step by step.\n",
         )
-        prompt = conv.get_prompt()
         self.assertIn("Query:\n2+2?\n", prompt)
         self.assertIn("Response: Let's think step by step.\n", prompt)
 
     def test_mpt(self):
         """Test prompt generation with MPT style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.MPT,
+            ("<|user|>", "<|assistant|>"),
+            ["Hi", None],
             system_message="<|system|>",
-            roles=("<|user|>", "<|assistant|>"),
-            messages=[["<|user|>", "Hi"], ["<|assistant|>", None]],
-            sep_style=SeparatorStyle.MPT,
             sep="\n",
         )
-        prompt = conv.get_prompt()
         self.assertIn("<|user|>Hi\n", prompt)
         self.assertTrue(prompt.endswith("<|assistant|>"))
 
     def test_chatintern(self):
         """Test prompt generation with CHATINTERN style."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("HUMAN", "BOT"),
-            messages=[["HUMAN", "Hi"], ["BOT", "Hello"], ["HUMAN", None]],
-            sep_style=SeparatorStyle.CHATINTERN,
+        prompt = _prompt(
+            SeparatorStyle.CHATINTERN,
+            ("HUMAN", "BOT"),
+            ["Hi", "Hello", None],
             sep="\n",
             sep2="</s>",
         )
-        prompt = conv.get_prompt()
         self.assertIn("<s>HUMAN:Hi\n", prompt)
         self.assertIn("BOT:Hello</s>", prompt)
 
     def test_dolly(self):
         """Test prompt generation with DOLLY style."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("Instruction", "Response"),
-            messages=[["Instruction", "Q"], ["Response", "A"], ["Instruction", None]],
-            sep_style=SeparatorStyle.DOLLY,
+        prompt = _prompt(
+            SeparatorStyle.DOLLY,
+            ("Instruction", "Response"),
+            ["Q", "A", None],
             sep="\n\n",
             sep2="</s>",
         )
-        prompt = conv.get_prompt()
         self.assertIn("Instruction:\nQ\n\n", prompt)
         self.assertIn("Response:\nA</s>", prompt)
         self.assertTrue(prompt.endswith("Instruction:\n"))
 
     def test_phoenix(self):
         """Test prompt generation with PHOENIX style."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("Human", "Phoenix"),
-            messages=[["Human", "Hi"], ["Phoenix", None]],
-            sep_style=SeparatorStyle.PHOENIX,
-        )
-        prompt = conv.get_prompt()
+        prompt = _prompt(SeparatorStyle.PHOENIX, ("Human", "Phoenix"), ["Hi", None])
         self.assertIn("Human: <s>Hi</s>", prompt)
         self.assertTrue(prompt.endswith("Phoenix: <s>"))
 
     def test_deepseek_vl2(self):
         """Test prompt generation with DeepSeekVL2 style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.DeepSeekVL2,
+            ("User", "Assistant"),
+            ["Q", None],
             system_message="Sys",
-            roles=("User", "Assistant"),
-            messages=[["User", "Q"], ["Assistant", None]],
-            sep_style=SeparatorStyle.DeepSeekVL2,
             sep="\n",
             sep2="<end>",
         )
-        prompt = conv.get_prompt()
         self.assertIn("Sys\n", prompt)
         self.assertIn("User: Q\n", prompt)
         self.assertTrue(prompt.endswith("Assistant:"))
 
     def test_deepseek_vl2_empty_system(self):
         """Test DeepSeekVL2 with empty system message omits system prefix."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("User", "Assistant"),
-            messages=[["User", "Q"], ["Assistant", None]],
-            sep_style=SeparatorStyle.DeepSeekVL2,
+        prompt = _prompt(
+            SeparatorStyle.DeepSeekVL2,
+            ("User", "Assistant"),
+            ["Q", None],
             sep="\n",
             sep2="<end>",
         )
-        prompt = conv.get_prompt()
         self.assertTrue(prompt.startswith("User: Q"))
 
     def test_gemma3(self):
         """Test prompt generation with GEMMA3 style (first message special)."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("<start>", "<model>"),
-            messages=[["<start>", "Hello"], ["<model>", "Hi"], ["<start>", None]],
-            sep_style=SeparatorStyle.GEMMA3,
+        prompt = _prompt(
+            SeparatorStyle.GEMMA3,
+            ("<start>", "<model>"),
+            ["Hello", "Hi", None],
             sep="<end>",
         )
-        prompt = conv.get_prompt()
         # First message: no role prefix, just message + sep
         self.assertTrue(prompt.startswith("Hello<end>"))
         # Subsequent: role + message + sep
@@ -420,43 +350,34 @@ class TestConversationGetPrompt(CustomTestCase):
 
     def test_rwkv(self):
         """Test prompt generation with RWKV style (newline replacement)."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("Bob", "Alice"),
-            messages=[["Bob", "Hello\n\nWorld"], ["Alice", None]],
-            sep_style=SeparatorStyle.RWKV,
+        prompt = _prompt(
+            SeparatorStyle.RWKV, ("Bob", "Alice"), ["Hello\n\nWorld", None]
         )
-        prompt = conv.get_prompt()
         # RWKV replaces \n\n with \n in message
         self.assertIn("Bob: Hello\nWorld\n\n", prompt)
 
     def test_qwen2_vl_embed(self):
         """Test prompt generation with QWEN2_VL_EMBED style."""
-        conv = Conversation(
-            name="test",
+        prompt = _prompt(
+            SeparatorStyle.QWEN2_VL_EMBED,
+            ("user", "assistant"),
+            ["Hi", None],
             system_message="Sys",
-            roles=("user", "assistant"),
-            messages=[["user", "Hi"], ["assistant", None]],
-            sep_style=SeparatorStyle.QWEN2_VL_EMBED,
             sep="\n",
             stop_str="<|endoftext|>",
         )
-        prompt = conv.get_prompt()
         self.assertIn("user\nHi\n", prompt)
         self.assertTrue(prompt.endswith("<|endoftext|>"))
 
     def test_chatglm(self):
         """Test prompt generation with CHATGLM style (round numbering)."""
-        conv = Conversation(
+        prompt = _prompt(
+            SeparatorStyle.CHATGLM,
+            ("问", "答"),
+            ["Hello", "Hi", None],
             name="chatglm",
-            system_message="",
-            roles=("问", "答"),
-            messages=[["问", "Hello"], ["答", "Hi"], ["问", None]],
-            sep_style=SeparatorStyle.CHATGLM,
             sep="\n",
         )
-        prompt = conv.get_prompt()
         self.assertIn("[Round 0]\n", prompt)
         self.assertIn("问：Hello\n", prompt)
         self.assertIn("答：Hi\n", prompt)
@@ -464,45 +385,36 @@ class TestConversationGetPrompt(CustomTestCase):
 
     def test_chatglm2_round_offset(self):
         """Test CHATGLM style with chatglm2 name (round starts at 1 instead of 0)."""
-        conv = Conversation(
+        prompt = _prompt(
+            SeparatorStyle.CHATGLM,
+            ("问", "答"),
+            ["Hello", None],
             name="chatglm2",
-            system_message="",
-            roles=("问", "答"),
-            messages=[["问", "Hello"], ["答", None]],
-            sep_style=SeparatorStyle.CHATGLM,
             sep="\n",
         )
-        prompt = conv.get_prompt()
         self.assertIn("[Round 1]\n", prompt)
 
     def test_chatglm_with_system(self):
         """Test CHATGLM with non-empty system message."""
-        conv = Conversation(
+        prompt = _prompt(
+            SeparatorStyle.CHATGLM,
+            ("问", "答"),
+            ["Hi", None],
             name="chatglm",
             system_message="You are helpful",
-            roles=("问", "答"),
-            messages=[["问", "Hi"], ["答", None]],
-            sep_style=SeparatorStyle.CHATGLM,
             sep="\n",
         )
-        prompt = conv.get_prompt()
         self.assertTrue(prompt.startswith("You are helpful\n"))
 
     def test_qwen2_audio(self):
         """Test QWEN2_AUDIO style with audio token counter replacement."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("user", "assistant"),
-            messages=[
-                ["user", "Listen: <audio>{idx}</audio> and <audio>{idx}</audio>"],
-                ["assistant", None],
-            ],
-            sep_style=SeparatorStyle.QWEN2_AUDIO,
+        prompt = _prompt(
+            SeparatorStyle.QWEN2_AUDIO,
+            ("user", "assistant"),
+            ["Listen: <audio>{idx}</audio> and <audio>{idx}</audio>", None],
             sep="\n",
             audio_token="<audio>{idx}</audio>",
         )
-        prompt = conv.get_prompt()
         # Audio tokens should be replaced with counter: idx=1, idx=2
         self.assertIn("<audio>1</audio>", prompt)
         self.assertIn("<audio>2</audio>", prompt)
@@ -510,33 +422,24 @@ class TestConversationGetPrompt(CustomTestCase):
 
     def test_paddle_ocr(self):
         """Test prompt generation with PADDLE_OCR style."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("USER", "ASSISTANT"),
-            messages=[["USER", "Describe image"], ["ASSISTANT", None]],
-            sep_style=SeparatorStyle.PADDLE_OCR,
+        prompt = _prompt(
+            SeparatorStyle.PADDLE_OCR,
+            ("USER", "ASSISTANT"),
+            ["Describe image", None],
             sep="<eos>",
         )
-        prompt = conv.get_prompt()
         self.assertIn("USER: Describe image", prompt)
         self.assertTrue(prompt.endswith("ASSISTANT: "))
 
     def test_paddle_ocr_with_image_token(self):
         """Test PADDLE_OCR strips newline after image token for USER role."""
-        conv = Conversation(
-            name="test",
-            system_message="",
-            roles=("USER", "ASSISTANT"),
-            messages=[
-                ["USER", "<image>\nDescribe this"],
-                ["ASSISTANT", "It shows a cat"],
-            ],
-            sep_style=SeparatorStyle.PADDLE_OCR,
+        prompt = _prompt(
+            SeparatorStyle.PADDLE_OCR,
+            ("USER", "ASSISTANT"),
+            ["<image>\nDescribe this", "It shows a cat"],
             sep="<eos>",
             image_token="<image>",
         )
-        prompt = conv.get_prompt()
         # image_token + "\n" should be replaced with just image_token
         self.assertIn("USER: <image>Describe this\n", prompt)
         self.assertIn("ASSISTANT: It shows a cat<eos>", prompt)
@@ -654,6 +557,48 @@ class TestTemplateRegistry(CustomTestCase):
         result = get_conv_template_by_model_path("openbmb/MiniCPM-V-2_6")
         self.assertEqual(result, "minicpmv")
 
+    def test_get_conv_template_by_model_path_minicpm_v_4_5(self):
+        """Test that MiniCPM-V 4.5 matches minicpmv-4.5 by path and config.json."""
+        self.assertEqual(
+            get_conv_template_by_model_path("openbmb/MiniCPM-V-4_5"), "minicpmv-4.5"
+        )
+        self.assertEqual(
+            get_conv_template_by_model_path("openbmb/MiniCPM-V-4.5"), "minicpmv-4.5"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"model_type": "minicpmv", "version": 4.5}, f)
+            self.assertEqual(get_conv_template_by_model_path(tmpdir), "minicpmv-4.5")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"model_type": "minicpmv", "version": 2.6}, f)
+            self.assertEqual(get_conv_template_by_model_path(tmpdir), "minicpmv")
+
+    def test_minicpm_v_4_5_template_prompt_format(self):
+        """Test minicpmv-4.5 omits default system prompt and trailing period."""
+        conv = chat_templates["minicpmv-4.5"].copy()
+        conv.append_message(conv.roles[0], "(<image>./</image>)\nDescribe this.")
+        conv.append_message(conv.roles[1], None)
+        self.assertEqual(
+            conv.get_prompt(),
+            "<|im_start|>user\n(<image>./</image>)\nDescribe this.<|im_end|>\n<|im_start|>assistant\n",
+        )
+
+        self.assertEqual(
+            conv.enable_thinking_suffix,
+            {True: "<think>\n", False: "<think>\n\n</think>\n\n"},
+        )
+        self.assertIsNone(chat_templates["minicpmv"].enable_thinking_suffix)
+
+        conv_sys = chat_templates["minicpmv-4.5"].copy()
+        conv_sys.system_message = "Be concise"
+        conv_sys.append_message(conv_sys.roles[0], "Hi")
+        conv_sys.append_message(conv_sys.roles[1], None)
+        self.assertEqual(
+            conv_sys.get_prompt(),
+            "<|im_start|>system\nBe concise<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n",
+        )
+
     def test_get_conv_template_by_model_path_minicpm_o(self):
         """Test that minicpm-o model path returns minicpmo."""
         result = get_conv_template_by_model_path("openbmb/MiniCPM-o-2_6")
@@ -729,6 +674,20 @@ class TestGetFullMultimodalTextPrompt(CustomTestCase):
         self.assertEqual(lines[3], "text")
 
 
+def _user(content):
+    return ChatCompletionMessageUserParam(role="user", content=content)
+
+
+def _text(text):
+    return ChatCompletionMessageContentTextPart(type="text", text=text)
+
+
+def _image(url):
+    return ChatCompletionMessageContentImagePart(
+        type="image_url", image_url=ChatCompletionMessageContentImageURL(url=url)
+    )
+
+
 class TestGenerateChatConv(CustomTestCase):
     """Test generate_chat_conv with real Pydantic message objects."""
 
@@ -736,12 +695,13 @@ class TestGenerateChatConv(CustomTestCase):
         """Create a real ChatCompletionRequest with given messages."""
         return ChatCompletionRequest(messages=messages, model="test")
 
+    def _chatml(self, messages):
+        request = self._make_request(messages)
+        return generate_chat_conv(request, "chatml")
+
     def test_simple_user_message(self):
         """Test basic user string message."""
-        request = self._make_request(
-            [ChatCompletionMessageUserParam(role="user", content="Hello")]
-        )
-        conv = generate_chat_conv(request, "chatml")
+        conv = self._chatml([_user("Hello")])
         # user message + blank assistant placeholder
         self.assertEqual(len(conv.messages), 2)
         self.assertIn("Hello", conv.messages[0][1])
@@ -749,32 +709,25 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_system_then_user(self):
         """Test system message followed by user message."""
-        request = self._make_request(
+        conv = self._chatml(
             [
                 ChatCompletionMessageGenericParam(role="system", content="Be helpful"),
-                ChatCompletionMessageUserParam(role="user", content="Hi"),
+                _user("Hi"),
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(conv.system_message, "Be helpful")
         self.assertIn("Hi", conv.messages[0][1])
 
     def test_system_message_as_list(self):
         """Test system message given as a single-element list of text parts."""
-        request = self._make_request(
+        conv = self._chatml(
             [
                 ChatCompletionMessageGenericParam(
-                    role="system",
-                    content=[
-                        ChatCompletionMessageContentTextPart(
-                            type="text", text="System text"
-                        )
-                    ],
+                    role="system", content=[_text("System text")]
                 ),
-                ChatCompletionMessageUserParam(role="user", content="Hi"),
+                _user("Hi"),
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(conv.system_message, "System text")
 
     def test_system_message_invalid_list_raises(self):
@@ -782,17 +735,9 @@ class TestGenerateChatConv(CustomTestCase):
         request = self._make_request(
             [
                 ChatCompletionMessageGenericParam(
-                    role="system",
-                    content=[
-                        ChatCompletionMessageContentImagePart(
-                            type="image_url",
-                            image_url=ChatCompletionMessageContentImageURL(
-                                url="http://example.com/img.jpg"
-                            ),
-                        )
-                    ],
+                    role="system", content=[_image("http://example.com/img.jpg")]
                 ),
-                ChatCompletionMessageUserParam(role="user", content="Hi"),
+                _user("Hi"),
             ]
         )
         with self.assertRaises(ValueError):
@@ -800,14 +745,13 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_multi_turn_conversation(self):
         """Test multi-turn user/assistant conversation."""
-        request = self._make_request(
+        conv = self._chatml(
             [
-                ChatCompletionMessageUserParam(role="user", content="What is 2+2?"),
+                _user("What is 2+2?"),
                 ChatCompletionMessageGenericParam(role="assistant", content="4"),
-                ChatCompletionMessageUserParam(role="user", content="And 3+3?"),
+                _user("And 3+3?"),
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         # 3 explicit messages + 1 blank assistant placeholder
         self.assertEqual(len(conv.messages), 4)
         self.assertEqual(conv.messages[1][1], "4")
@@ -815,36 +759,24 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_assistant_message_as_list(self):
         """Test assistant message given as a single-element list of text parts."""
-        request = self._make_request(
+        conv = self._chatml(
             [
-                ChatCompletionMessageUserParam(role="user", content="Hi"),
+                _user("Hi"),
                 ChatCompletionMessageGenericParam(
-                    role="assistant",
-                    content=[
-                        ChatCompletionMessageContentTextPart(type="text", text="Hello!")
-                    ],
+                    role="assistant", content=[_text("Hello!")]
                 ),
-                ChatCompletionMessageUserParam(role="user", content="How are you?"),
+                _user("How are you?"),
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(conv.messages[1][1], "Hello!")
 
     def test_assistant_invalid_list_raises(self):
         """Test that assistant message with non-text content raises ValueError."""
         request = self._make_request(
             [
-                ChatCompletionMessageUserParam(role="user", content="Hi"),
+                _user("Hi"),
                 ChatCompletionMessageGenericParam(
-                    role="assistant",
-                    content=[
-                        ChatCompletionMessageContentImagePart(
-                            type="image_url",
-                            image_url=ChatCompletionMessageContentImageURL(
-                                url="http://example.com/img.jpg"
-                            ),
-                        )
-                    ],
+                    role="assistant", content=[_image("http://example.com/img.jpg")]
                 ),
             ]
         )
@@ -853,25 +785,16 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_user_message_with_image(self):
         """Test user message with image content part."""
-        request = self._make_request(
+        conv = self._chatml(
             [
-                ChatCompletionMessageUserParam(
-                    role="user",
-                    content=[
-                        ChatCompletionMessageContentTextPart(
-                            type="text", text="What's in this image?"
-                        ),
-                        ChatCompletionMessageContentImagePart(
-                            type="image_url",
-                            image_url=ChatCompletionMessageContentImageURL(
-                                url="http://example.com/cat.jpg"
-                            ),
-                        ),
-                    ],
+                _user(
+                    [
+                        _text("What's in this image?"),
+                        _image("http://example.com/cat.jpg"),
+                    ]
                 )
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(len(conv.image_data), 1)
         self.assertEqual(conv.image_data[0].url, "http://example.com/cat.jpg")
         msg = conv.messages[0][1]
@@ -879,49 +802,41 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_user_message_with_video(self):
         """Test user message with video content part."""
-        request = self._make_request(
+        conv = self._chatml(
             [
-                ChatCompletionMessageUserParam(
-                    role="user",
-                    content=[
-                        ChatCompletionMessageContentTextPart(
-                            type="text", text="Describe this video"
-                        ),
+                _user(
+                    [
+                        _text("Describe this video"),
                         ChatCompletionMessageContentVideoPart(
                             type="video_url",
                             video_url=ChatCompletionMessageContentVideoURL(
                                 url="http://example.com/vid.mp4"
                             ),
                         ),
-                    ],
+                    ]
                 )
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(len(conv.video_data), 1)
         self.assertEqual(conv.video_data[0], "http://example.com/vid.mp4")
 
     def test_user_message_with_audio(self):
         """Test user message with audio content part."""
-        request = self._make_request(
+        conv = self._chatml(
             [
-                ChatCompletionMessageUserParam(
-                    role="user",
-                    content=[
-                        ChatCompletionMessageContentTextPart(
-                            type="text", text="Transcribe this"
-                        ),
+                _user(
+                    [
+                        _text("Transcribe this"),
                         ChatCompletionMessageContentAudioURLPart(
                             type="audio_url",
                             audio_url=ChatCompletionMessageContentAudioURL(
                                 url="http://example.com/audio.wav"
                             ),
                         ),
-                    ],
+                    ]
                 )
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(len(conv.audio_data), 1)
         self.assertEqual(conv.audio_data[0], "http://example.com/audio.wav")
 
@@ -932,7 +847,7 @@ class TestGenerateChatConv(CustomTestCase):
         a request body does, which is where the conversion happens; the parser
         itself only knows about `audio_url`.
         """
-        request = self._make_request(
+        conv = self._chatml(
             [
                 {
                     "role": "user",
@@ -946,7 +861,6 @@ class TestGenerateChatConv(CustomTestCase):
                 }
             ]
         )
-        conv = generate_chat_conv(request, "chatml")
         self.assertEqual(len(conv.audio_data), 1)
         self.assertEqual(conv.audio_data[0], "data:audio/wav;base64,QUJD")
 
@@ -966,22 +880,7 @@ class TestGenerateChatConv(CustomTestCase):
         )
         try:
             request = self._make_request(
-                [
-                    ChatCompletionMessageUserParam(
-                        role="user",
-                        content=[
-                            ChatCompletionMessageContentTextPart(
-                                type="text", text="Describe"
-                            ),
-                            ChatCompletionMessageContentImagePart(
-                                type="image_url",
-                                image_url=ChatCompletionMessageContentImageURL(
-                                    url="http://example.com/img.jpg"
-                                ),
-                            ),
-                        ],
-                    )
-                ]
+                [_user([_text("Describe"), _image("http://example.com/img.jpg")])]
             )
             conv = generate_chat_conv(request, tmp_name)
             msg = conv.messages[0][1]
@@ -996,25 +895,12 @@ class TestGenerateChatConv(CustomTestCase):
         """Test deepseek-vl2 modality supplement (add_token_as_needed path)."""
         request = self._make_request(
             [
-                ChatCompletionMessageUserParam(
-                    role="user",
-                    content=[
-                        ChatCompletionMessageContentTextPart(
-                            type="text", text="Describe both"
-                        ),
-                        ChatCompletionMessageContentImagePart(
-                            type="image_url",
-                            image_url=ChatCompletionMessageContentImageURL(
-                                url="http://example.com/img1.jpg"
-                            ),
-                        ),
-                        ChatCompletionMessageContentImagePart(
-                            type="image_url",
-                            image_url=ChatCompletionMessageContentImageURL(
-                                url="http://example.com/img2.jpg"
-                            ),
-                        ),
-                    ],
+                _user(
+                    [
+                        _text("Describe both"),
+                        _image("http://example.com/img1.jpg"),
+                        _image("http://example.com/img2.jpg"),
+                    ]
                 )
             ]
         )
@@ -1026,9 +912,7 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_unknown_role_raises(self):
         """Test that an unknown message role raises ValueError."""
-        request = self._make_request(
-            [ChatCompletionMessageUserParam(role="user", content="Hi")]
-        )
+        request = self._make_request([_user("Hi")])
         # Manually inject a message with unknown role
         from types import SimpleNamespace
 
@@ -1038,22 +922,9 @@ class TestGenerateChatConv(CustomTestCase):
 
     def test_user_message_many_images_adds_newline(self):
         """Test that >16 images triggers newline before text content."""
-        image_parts = [
-            ChatCompletionMessageContentImagePart(
-                type="image_url",
-                image_url=ChatCompletionMessageContentImageURL(
-                    url=f"http://example.com/img{i}.jpg"
-                ),
-            )
-            for i in range(17)
-        ]
-        content = [
-            ChatCompletionMessageContentTextPart(type="text", text="Describe all")
-        ] + image_parts
-        request = self._make_request(
-            [ChatCompletionMessageUserParam(role="user", content=content)]
-        )
-        conv = generate_chat_conv(request, "chatml")
+        image_parts = [_image(f"http://example.com/img{i}.jpg") for i in range(17)]
+        content = [_text("Describe all")] + image_parts
+        conv = self._chatml([_user(content)])
         self.assertEqual(len(conv.image_data), 17)
         # With >16 images, text content is prefixed with "\n"
         self.assertIn("\nDescribe all", conv.messages[0][1])

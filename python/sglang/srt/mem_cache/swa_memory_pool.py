@@ -75,11 +75,15 @@ class SWAKVPool(BaseSWAKVPool):
         full_kv_pool_kwargs: Optional[dict] = None,
         swa_kv_pool_kwargs: Optional[dict] = None,
         enable_memory_saver: bool = False,
+        swa_dtype: Optional[torch.dtype] = None,
         **kwargs,
     ):
         self.size = size
         self.size_swa = size_swa
+        # ``dtype`` is the full-attention sub-pool's; ``swa_dtype`` overrides it
+        # for the sliding-window sub-pool (--kv-cache-dtype-skip-layers).
         self.dtype = dtype
+        self.swa_dtype = swa_dtype if swa_dtype is not None else dtype
         self.head_num = head_num
         self.head_dim = head_dim
         self.device = device
@@ -136,7 +140,7 @@ class SWAKVPool(BaseSWAKVPool):
         )
         self.swa_kv_pool = swa_kv_pool_class(
             size=size_swa,
-            dtype=dtype,
+            dtype=swa_dtype if swa_dtype is not None else dtype,
             layer_num=self.swa_layer_nums,
             **swa_kv_pool_kwargs,
         )
@@ -182,6 +186,10 @@ class SWAKVPool(BaseSWAKVPool):
             self.full_kv_pool.post_capture_backed_bytes
             + self.swa_kv_pool.post_capture_backed_bytes
         )
+
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        self.full_kv_pool.ensure_backed_tokens(num_tokens)
+        self.swa_kv_pool.ensure_backed_tokens(num_tokens)
 
     def finalize_backing(self, config) -> None:
         """Back both sub-pools to their post-capture final sizes and record them."""
@@ -244,9 +252,6 @@ class SWAKVPool(BaseSWAKVPool):
     def get_kv_scale_buf_infos(self):
         return self.full_kv_pool.get_kv_scale_buf_infos()
 
-    def get_swa_kv_scale_buf_infos(self):
-        return self.swa_kv_pool.get_kv_scale_buf_infos()
-
     def get_state_buf_infos(self):
         swa_kv_data_ptrs, swa_kv_data_lens, swa_kv_item_lens = (
             self.swa_kv_pool.get_contiguous_buf_infos()
@@ -301,6 +306,13 @@ class SWAKVPool(BaseSWAKVPool):
         # -1 in kv_indices maps to -1 via the sentinel appended to the mapping.
         return self.full_to_swa_index_mapping[kv_indices]
 
+    def _window_loc(self, window_locs):
+        assert window_locs is not None and self.WINDOW_SUB_POOL in window_locs, (
+            f"a sliding-window layer's write loc carries no ids for "
+            f"{self.WINDOW_SUB_POOL!r} (it carries {sorted(window_locs or ())})"
+        )
+        return window_locs[self.WINDOW_SUB_POOL]
+
     def set_kv_buffer(
         self,
         layer: RadixAttention,
@@ -310,16 +322,16 @@ class SWAKVPool(BaseSWAKVPool):
         k_scale: float = 1.0,
         v_scale: float = 1.0,
     ):
-        # loc_info bundles the full loc and the pre-translated SWA loc.
-        loc, swa_loc, _ = unwrap_write_loc(loc_info)
+        # loc_info bundles the full loc and the pre-translated window locs.
+        loc, window_locs, _ = unwrap_write_loc(loc_info)
         layer_id = layer.layer_id
         layer_id_pool, is_swa_layer = self.layers_mapping[layer_id]
         pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
         if is_swa_layer:
-            # swa_loc is the full->SWA translation, computed once per forward by
-            # the attention backend; set_kv_buffer never translates internally.
-            assert swa_loc is not None
-            loc = swa_loc
+            # The window's write ids are the full->SWA translation, computed
+            # once per forward by the attention backend; set_kv_buffer never
+            # translates internally.
+            loc = self._window_loc(window_locs)
         if isinstance(pool, MLATokenToKVPool):
             pool.set_kv_buffer(
                 None,
@@ -346,12 +358,11 @@ class SWAKVPool(BaseSWAKVPool):
         cache_k_nope: torch.Tensor,
         cache_k_rope: torch.Tensor,
     ):
-        loc, swa_loc, _ = unwrap_write_loc(loc_info)
+        loc, window_locs, _ = unwrap_write_loc(loc_info)
         layer_id_pool, is_swa_layer = self.layers_mapping[layer.layer_id]
         pool = self.swa_kv_pool if is_swa_layer else self.full_kv_pool
         if is_swa_layer:
-            assert swa_loc is not None
-            loc = swa_loc
+            loc = self._window_loc(window_locs)
         if not isinstance(pool, MLATokenToKVPool):
             raise TypeError(f"Layer {layer.layer_id} is not backed by an MLA KV pool")
         pool.set_mla_kv_buffer(

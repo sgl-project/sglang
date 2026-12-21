@@ -16,10 +16,8 @@
 from __future__ import annotations
 
 import functools
-import importlib
 import inspect
 import logging
-from functools import lru_cache
 
 import triton
 
@@ -32,7 +30,6 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "support_triton",
     "next_power_of_2",
-    "is_triton_kernels_available",
     "CachedKernel",
     "cached_triton_kernel",
 ]
@@ -49,12 +46,10 @@ def next_power_of_2(n: int):
     return 1 << (n - 1).bit_length() if n > 0 else 1
 
 
-setattr(triton, "next_power_of_2", next_power_of_2)
-
-
-@lru_cache(maxsize=1)
-def is_triton_kernels_available() -> bool:
-    return importlib.util.find_spec("triton_kernels") is not None
+if hasattr(triton, "constexpr_function"):
+    setattr(triton, "next_power_of_2", triton.constexpr_function(next_power_of_2))
+else:
+    setattr(triton, "next_power_of_2", next_power_of_2)
 
 
 class CachedKernel:

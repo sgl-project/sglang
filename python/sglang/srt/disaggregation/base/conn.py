@@ -18,8 +18,9 @@ class StateType(str, enum.Enum):
     MAMBA = "mamba"
     QSA_PENDING = "qsa_pending"
     QSA_COMPRESSED = "qsa_compressed"
+    # A window sub-pool's trailing pages; a unified pool registers one entry
+    # per window, told apart by its sub-pool.
     SWA = "swa"
-    AUXILIARY_SWA = "auxiliary_swa"
     DSA = "dsa"
     # DSA kpool-compress tail: one per-request ring row. The indices encode
     # only the live subrange of that row for the current open pool.
@@ -29,10 +30,17 @@ class StateType(str, enum.Enum):
     # DeepSeek-V4 unified_kv SWA ring: addressed per-row by ring slot
     # (req_pool_idx * ring_stride + pos % ring_stride), needs its own component.
     SWA_RING = "swa_ring"
+    # DFLASH draft KV ring: one item per ring row, the last window in position
+    # order; row 0 marks a position a rank does not own under DCP.
+    DRAFT_RING = "draft_ring"
+    CORRECTOR_RING = "corrector_ring"
     # DeepSeek-V4 request-scoped compression state; preserve the legacy wire value.
     DSV4_REQUEST_STATE = "c128_state"
+    # DeepSeek-V4 compressed KV pages on NPU.
+    DSV4_C128 = "dsv4_c128"
     # One item per request row (req_pool_idx), sent row to row: the DeepSeek-V4
-    # DSpark draft's SWA valid-from.
+    # DSpark draft's SWA valid-from, and the DFLASH draft KV ring's and
+    # corrector window's floors.
     REQUEST_ROW = "request_row"
     # A block-scaled KV dtype keeps its per-block scales in buffers parallel to
     # K/V, one component per sub-pool so each carries the index payload of the
@@ -64,6 +72,9 @@ class KVArgs:
     kv_cache_dtype_str: str
     # KV byte layout both PD roles must share; None for pools with only one.
     kv_layout: Optional[str] = None
+    # Target DSA latent row encoding, independent of padding between host pages.
+    dsa_kv_format: Optional[str] = None
+    watermark_policy: Optional[str] = None
     host_kv_data_ptrs: Optional[List[int]] = None
     host_kv_data_lens: Optional[List[int]] = None
     host_kv_item_lens: Optional[List[int]] = None
@@ -74,6 +85,15 @@ class KVArgs:
     aux_data_lens: List[int]
     aux_item_lens: List[int]
     state_types: List[StateType]
+    # The sub-pool each state entry carries, parallel to state_types: entries
+    # of one state type (every window travels as SWA) are told apart by it.
+    state_sub_pools: List[Optional[str]]
+    # The key PD peers tell entries of one state type apart by, parallel to
+    # state_types (a sub-pool's declared wire key; None for static pools).
+    state_wire_keys: List[Optional[str]]
+    # The tail a window entry carries (its window widened by readers reaching
+    # further back), parallel to state_types; None for other entries.
+    state_window_tails: List[Optional[int]]
     state_data_ptrs: List[List[int]]
     state_data_lens: List[List[int]]
     state_item_lens: List[List[int]]
@@ -90,21 +110,47 @@ class KVArgs:
     # Physical layout of the SWA sub-pool ("nhd", "hnd" or "vectorized_5d");
     # None when the SWA state is not held in an MHA sub-pool.
     swa_kv_cache_layout: Optional[str]
+    # NIXL KV packing: an SWA hybrid of NHD MHA pools (see setup_state_kv_args).
+    kv_packable: bool = False
+    # PD sends a full copy of this Index-K state to each Decode DCP rank.
+    dsa_index_k_replicated_on_decode: bool = False
     dsa_index_k_token_bytes: Optional[Tuple[int, int]] = None
     ib_device: str
     gpu_id: int
     kv_head_num: int
     total_kv_head_num: int
+    # Main KV is the MSA-v1 NVFP4 page-row layout: [K, K scale, V, V scale] per page,
+    # each component head-major.
+    main_kv_page_row: bool = False
+    main_kv_head_dim: int = 0
+    # Per-rank KV heads of the draft entries appended after the target entries.
+    draft_kv_head_num: int = 0
+    # Trailing pages of draft KV that decode reads when every draft layer is
+    # sliding-window; 0 sends all pages.
+    draft_window_pages: int = 0
     page_size: int
     draft_rows_dcp_collapsed: bool = False
+    draft_kv_ring_paged: bool = False
+    # Per-rank KV heads of a paged draft KV ring; 0 without one.
+    draft_kv_ring_head_num: int = 0
     # for system dp
     system_dp_rank: int
     # Local Rust /route registry port; None on scheduler ranks without a listener.
     rust_http_port: Optional[int]
     # for pp prefill
     pp_rank: int
+    # This stage's first entry in a peer's KV list: its first layer, or where the
+    # KV list holds full-attention layers only, the count of those before it.
     prefill_start_layer: int
-    # Absolute end layer (exclusive) for this prefill PP stage. Needed to
+    # This stage's first entry in a peer's sliding-window state list, which an
+    # SWA hybrid keeps apart from its full-attention KV list.
+    prefill_swa_start_layer: int
+    # An SWA hybrid's full-attention and sliding-window layers across every PP
+    # stage: the length of the K block in each of those two lists.
+    hidden_full_kv_layers: Optional[int] = None
+    hidden_swa_kv_layers: Optional[int] = None
+    # Absolute end layer (exclusive) for this prefill PP stage, a model layer id
+    # also where prefill_start_layer is an entry offset. Needed to
     # reconstruct PP sub-ranges when kv_data_ptrs does not use a flat
     # layer-indexed layout (e.g. DeepSeek V4's buffer-type-organized flat
     # list).
@@ -116,7 +162,7 @@ class KVArgs:
     mla_compression_ratios: Optional[List[int]]
     # Only used of npu, for kv buf groups
     kv_buf_groups: int
-    # Only used of npu, for decode total kv layers
+    # Target layers of the whole model, across every PP stage
     hidden_kv_layers: int
     # Only used of npu, for decode total kv layers
     draft_kv_layers: int
@@ -143,6 +189,11 @@ class BaseKVManager(ABC):
         whose digest covers a different byte range, e.g. a TP width mismatch where
         each decode rank receives only a slice of what the sender digested."""
         return True
+
+    def has_parallel_info(self, bootstrap_addr: str) -> bool:
+        """Whether a lookup that try_ensure_parallel_info left running has landed,
+        so the next call answers at once. A backend whose call waits has none."""
+        return False
 
     @abstractmethod
     def __init__(
@@ -208,12 +259,16 @@ class BaseKVSender(ABC):
     def pop_decode_prefix_len(self) -> int:
         return 0
 
-    def get_max_transfer_tokens(self) -> Optional[int]:
-        """Optional page-aligned limit for one scheduler KV send."""
-        return None
+    def prefetch_send_indices(self, seq_len: int) -> None:
+        """The scheduler is queuing the host copies of the indices this
+        request's last send takes, before the forward that computes its KV up
+        to ``seq_len`` launches. A sender that copies indices of its own at
+        send time may queue those copies here, on the same stream; the event
+        recorded after this call covers them."""
 
-    def should_send_kv_chunk(self, num_pages: int, last_chunk: bool) -> bool:
-        return num_pages > 0
+    def drop_prefetched_send_indices(self) -> None:
+        """The request's rows may have changed since prefetch_send_indices:
+        the send copies its indices again."""
 
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
@@ -233,6 +288,11 @@ class BaseKVSender(ABC):
         Raise an exception if the kv cache transfer fails.
         """
         ...
+
+    def failed_by_requested_abort(self) -> bool:
+        """Whether this rank's failure is an abort the client or decode asked
+        for; read-only, unlike failure_exception, which consumes the failure."""
+        return False
 
     def clear(self):
         """

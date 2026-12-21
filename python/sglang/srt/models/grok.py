@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.kernels.ops.activation.gelu_and_mul_triton import gelu_and_mul_triton
 from sglang.kernels.ops.layernorm.fused_rmsnorm import (
@@ -43,12 +44,11 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.layers.rotary_embedding import (
-    RotaryEmbedding,
-    _yarn_find_correction_range,
-    _yarn_get_mscale,
-    get_rope,
+from sglang.srt.layers.radix_attention import RadixAttention, init_tp_attention_heads
+from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
+from sglang.srt.layers.rotary_embedding.yarn import (
+    yarn_find_correction_range,
+    yarn_get_mscale_simple,
 )
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -257,7 +257,7 @@ class ScalingRotaryEmbedding(RotaryEmbedding):
         if _is_npu:
             dtype = torch.float32
         # Get n-d magnitude scaling corrected for interpolation
-        self.mscale = float(_yarn_get_mscale(self.scaling_factor) * attn_factor)
+        self.mscale = float(yarn_get_mscale_simple(self.scaling_factor) * attn_factor)
         super().__init__(
             head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype
         )
@@ -269,7 +269,7 @@ class ScalingRotaryEmbedding(RotaryEmbedding):
         inv_freq_extrapolation = 1.0 / pos_freqs
         inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
 
-        low, high = _yarn_find_correction_range(
+        low, high = yarn_find_correction_range(
             self.beta_fast,
             self.beta_slow,
             self.rotary_dim,
@@ -344,19 +344,7 @@ class Grok1Attention(nn.Module):
         self.layer_id = layer_id
         self.hidden_size = hidden_size
         tp_size = get_parallel().tp_size
-        self.total_num_heads = num_heads
-        assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
-        self.total_num_kv_heads = num_kv_heads
-        if self.total_num_kv_heads >= tp_size:
-            # Number of KV heads is greater than TP size, so we partition
-            # the KV heads across multiple tensor parallel GPUs.
-            assert self.total_num_kv_heads % tp_size == 0
-        else:
-            # Number of KV heads is less than TP size, so we replicate
-            # the KV heads across multiple tensor parallel GPUs.
-            assert tp_size % self.total_num_kv_heads == 0
-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
+        init_tp_attention_heads(self, num_heads, num_kv_heads, tp_size)
         self.head_dim = getattr(config, "head_dim", 128)
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
@@ -566,9 +554,6 @@ class Grok1DecoderLayer(nn.Module):
         residual: Optional[torch.Tensor] = None,
         deferred_norm: Optional[RMSNorm] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, RMSNorm]:
-
-        hidden_states_original = hidden_states
-        residual_original = residual
 
         # Self Attention
         if deferred_norm is not None:
@@ -895,57 +880,6 @@ class Grok1ForCausalLM(nn.Module):
 
         return hit_names
 
-    def get_num_params_analytical(self):
-        cfg = self.config
-        moe_intermediate_size = getattr(
-            cfg,
-            "moe_intermediate_size",
-            getattr(cfg, "intermediate_size", None),
-        )
-        residual_moe = getattr(cfg, "residual_moe", False)
-        if cfg.num_local_experts > 0:
-            num_experts = cfg.num_local_experts + (1 if residual_moe else 0)
-        else:
-            num_experts = 1
-
-        wq = (
-            cfg.num_hidden_layers
-            * cfg.hidden_size
-            * cfg.num_attention_heads
-            * cfg.head_dim
-        )
-        wkv = (
-            cfg.num_hidden_layers
-            * cfg.hidden_size
-            * cfg.num_key_value_heads
-            * cfg.head_dim
-            * 2
-        )
-        out = (
-            cfg.num_hidden_layers
-            * cfg.hidden_size
-            * cfg.num_attention_heads
-            * cfg.head_dim
-        )
-        ffn1 = (
-            cfg.num_hidden_layers
-            * num_experts
-            * cfg.hidden_size
-            * moe_intermediate_size
-            * 2
-        )
-        ffn2 = (
-            cfg.num_hidden_layers
-            * num_experts
-            * cfg.hidden_size
-            * moe_intermediate_size
-        )
-        embed = cfg.hidden_size * cfg.vocab_size * 2
-        return wq + wkv + out + ffn1 + ffn2 + embed
-
-    def get_num_params_torch(self):
-        return sum(p.numel() for p in self.parameters()) * get_parallel().tp_size
-
 
 old_prepare_weights = getattr(DefaultModelLoader, "_prepare_weights")
 
@@ -956,6 +890,9 @@ def _prepare_presharded_weights(
     revision: Optional[str],
     fall_back_to_pt: bool,
     allow_patterns_overrides: Optional[list[str]] = None,
+    safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+    *,
+    verify_checksum: bool = True,
 ) -> Tuple[str, list[str], bool]:
     import glob
     import os
@@ -967,6 +904,8 @@ def _prepare_presharded_weights(
             revision,
             fall_back_to_pt,
             allow_patterns_overrides,
+            safetensors_index_file,
+            verify_checksum=verify_checksum,
         )
 
     if not os.path.isdir(model_name_or_path):
@@ -1002,6 +941,8 @@ def _prepare_presharded_weights(
             revision,
             fall_back_to_pt,
             allow_patterns_overrides,
+            safetensors_index_file,
+            verify_checksum=verify_checksum,
         )
 
     if hf_weights_files[0].endswith("safetensors"):

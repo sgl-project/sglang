@@ -1,21 +1,20 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 import logging
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
-    EngramPlacement,
+    EngramPoolConfig,
     EngramReplication,
     cols_per_rank,
 )
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
-    context_parallel_attn_dp_size,
     model_config_of,
+    reject_dp_size_under_context_parallel,
     resolved_view,
     resolving_view,
 )
@@ -69,31 +68,6 @@ def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
     return "flashmla_mega"
 
 
-_DEPRECATED_ENGRAM_ENVS = (
-    "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE",
-    "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT",
-    "SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS",
-)
-
-
-def _engram_config_from_env(cfg) -> EngramConfig:
-    if (
-        envs.SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS.get()
-        and cfg.tp_size > 1
-        and get_platform().is_cuda
-    ):
-        return EngramConfig(lookup=EngramLookup.PEER_READ)
-    if envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get():
-        shared = envs.SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT.get() == "shared"
-        return EngramConfig(
-            placement=EngramPlacement.CPU,
-            replication=EngramReplication.PER_NODE
-            if shared
-            else EngramReplication.NONE,
-        )
-    return EngramConfig()
-
-
 def _resolve_engram_config(server_args: ServerArgs) -> None:
     """Validate --engram-config and declare it. A `lookup` of `auto` stays as is:
     the layers resolve it at model construction (`resolve_engram_config`), once the
@@ -104,19 +78,16 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         if raw is not None:
             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
         return
-    legacy = [n for n in _DEPRECATED_ENGRAM_ENVS if getattr(envs, n).is_set()]
-    if raw is None:
-        config = _engram_config_from_env(cfg)
-        if legacy:
-            logger.warning(
-                "%s deprecated; use --engram-config '%s' instead.",
-                ", ".join(legacy),
-                json.dumps(dataclasses.asdict(config)),
-            )
-    else:
-        if legacy:
-            logger.warning("--engram-config is set; ignoring %s.", ", ".join(legacy))
-        config = EngramConfig.from_dict(raw)
+    config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
+    if config.host_uva and (
+        cfg.load_format == "remote_instance"
+        or cfg.remote_instance_weight_loader_start_seed_via_transfer_engine
+    ):
+        raise ValueError("Engram host_uva cannot use --load-format remote_instance.")
+    if config.pool is not None and not is_npu():
+        raise ValueError("--engram-config: pool requires an NPU server")
+    if config.replication == EngramReplication.PER_NODE and is_npu():
+        config = dataclasses.replace(config, pool=config.pool or EngramPoolConfig())
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
@@ -133,11 +104,27 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
                 f"--engram-config: lookup 'all_to_all' needs the {columns} hash "
                 f"columns to divide over --tp-size {cfg.tp_size}."
             )
-    # One mapping per TP group, which its ranks open through /proc.
-    if config.replication == EngramReplication.PER_NODE and cfg.nnodes > 1:
+    # CUDA host tables open one mapping through /proc within a TP group.
+    # NPU pools instead derive node-local members from the distributed TP ranks.
+    if (
+        config.replication == EngramReplication.PER_NODE
+        and cfg.nnodes > 1
+        and not is_npu()
+    ):
         raise ValueError(
             "--engram-config: replication 'per_node' needs the TP group on one node."
         )
+    if config.replication == EngramReplication.GROUP_SHARDS:
+        if config.group_size < cfg.tp_size:
+            raise ValueError(
+                "--engram-config: replication 'group_shards' needs 'group_size' of "
+                "at least --tp-size."
+            )
+        if cfg.pp_size > 1:
+            raise ValueError(
+                "--engram-config: replication 'group_shards' does not support "
+                "pipeline parallelism."
+            )
     declare_resolution(server_args, "_resolve_engram_config", engram_config=config)
     logger.info("DeepSeek-V4.1 Engram tables: %s", config)
 
@@ -165,11 +152,35 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     run_post_process_pass(server_args, _deepseek_v4_kv_cache_dtype)
     _resolve_engram_config(server_args)
 
+    # Resolve before constructing the layers: fusion hides wq_a and wkv from
+    # LoRA's later module scan, and Mega packs the attention projections.
+    attention_lora = False
+    hf_config = model_config_of(server_args).hf_config
+    if hf_config.model_type == "deepseek_v41" and (
+        cfg.enable_lora or (cfg.enable_lora is None and cfg.lora_paths)
+    ):
+        from sglang.srt.arg_groups.lora_hook import resolve_lora_targets
+        from sglang.srt.lora.lora_config import DSV41_ATTN_LORA_NAMES
+
+        targets = resolve_lora_targets(cfg, hf_config)
+        attention_lora = "all" in targets or not targets.isdisjoint(
+            DSV41_ATTN_LORA_NAMES
+        )
+        declare_resolution(
+            server_args,
+            "apply_deepseek_v4_defaults",
+            dsv41_lora_can_fuse_wqa_wkv=targets.isdisjoint(
+                {"all", "self_attn.wq_a", "self_attn.wkv"}
+            ),
+        )
+
     if cfg.dsv4_attn_backend == "auto":
         declare_resolution(
             server_args,
             "apply_deepseek_v4_defaults",
-            dsv4_attn_backend=_default_dsv4_attention_backend(server_args),
+            dsv4_attn_backend="flashmla"
+            if attention_lora
+            else _default_dsv4_attention_backend(server_args),
         )
 
     if cfg.dsv4_attn_backend == "flashmla_mega":
@@ -285,25 +296,15 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
                     f"DeepSeekV4 prefill CP on HIP does not support {feature} yet."
                 )
 
-    attn_dp_size = context_parallel_attn_dp_size(cfg, "DeepSeek-V4 context parallelism")
-    declare_resolution(
-        server_args,
-        "validate_deepseek_v4_cp",
-        attn_dp_size=attn_dp_size,
-        dp_size=1,
-    )
+    reject_dp_size_under_context_parallel(cfg, "DeepSeek-V4 context parallelism")
     declare_resolution(
         server_args,
         "validate_deepseek_v4_cp",
         moe_dense_tp_size=1,
-    )
-    declare_resolution(
-        server_args,
-        "validate_deepseek_v4_cp",
-        attn_cp_size=cfg.tp_size // attn_dp_size,
+        attn_cp_size=cfg.tp_size // cfg.attn_dp_size,
     )
     if not is_npu():
-        assert attn_dp_size == 1, (
+        assert cfg.attn_dp_size == 1, (
             "For round-robin split mode, dp attention is not supported."
         )
         assert cfg.tp_size <= 8, (
@@ -325,7 +326,7 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
     logger.warning(
         f"Enable Context Parallel for DeepSeekV4, "
         f"strategy={cfg.cp_strategy}, "
-        f"attn_dp_size={attn_dp_size}, moe_dense_tp_size={cfg.moe_dense_tp_size}, "
+        f"attn_dp_size={cfg.attn_dp_size}, moe_dense_tp_size={cfg.moe_dense_tp_size}, "
         f"attn_cp_size={cfg.attn_cp_size}, ep_size={cfg.ep_size}, tp_size={cfg.tp_size}"
     )
 
@@ -371,6 +372,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
             "disabled or breakable"
         )
+    # This hook runs before check_lora_server_args enables LoRA for --lora-paths.
+    lora = cfg.enable_lora or (cfg.enable_lora is None and bool(cfg.lora_paths))
     if cfg.enable_encoder_swa_bounded_replay:
         incompatible = (
             (
@@ -404,7 +407,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.disaggregation_mode == "prefill" and get_platform().is_hip,
             ),
             ("mixed prefill/decode", cfg.enable_mixed_chunk),
-            ("LoRA", cfg.enable_lora),
+            ("LoRA", lora),
             ("radix sessions", cfg.enable_session_radix_cache),
         )
         for feature, enabled in incompatible:
@@ -449,7 +452,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         )
         if (
             read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
-            or cfg.disaggregation_transfer_backend not in ("mooncake", "nixl", "mori")
+            or cfg.disaggregation_transfer_backend
+            not in ("mooncake", "nixl", "mori", "ascend")
             or (
                 (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
                 and not supported_prefill_cp
@@ -458,13 +462,27 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         ):
             raise ValueError(
                 "DeepSeek-V4.1 DSpark PD requires static verify, Mooncake, NIXL, "
-                "or MoRI, DCP=1, and CP=1 on decode. Prefill CP requires "
+                "MoRI, or Ascend, DCP=1, and CP=1 "
+                "on decode. Prefill CP requires "
                 "--enable-prefill-cp with the interleave strategy. "
                 "DP attention is supported when "
                 "both servers use the same block size and target/draft KV layout."
             )
 
     incompatible = (
+        (
+            "LoRA without --lora-backend triton_v2",
+            lora and cfg.lora_backend != "triton_v2",
+        ),
+        (
+            "LoRA with prefill CP",
+            lora and (cfg.enable_prefill_cp or cfg.attn_cp_size != 1),
+        ),
+        (
+            "prefill CP with the prefill CUDA graph",
+            (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
+            and cfg.cuda_graph_config.prefill.backend != Backend.DISABLED,
+        ),
         (
             "the prefill CUDA graph",
             cfg.cuda_graph_config.prefill.backend
@@ -480,7 +498,9 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                     (get_platform().is_hip and cfg.moe_a2a_backend == "none")
                     or (
                         get_platform().is_cuda
-                        and cfg.moe_a2a_backend in ("none", "megamoe")
+                        # Both MegaMoE backends route each rank's own tail rows.
+                        and cfg.moe_a2a_backend
+                        in ("none", "megamoe", "flashinfer_megamoe")
                     )
                 )
             ),
@@ -500,8 +520,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
 
     enabled = (
         (get_platform().is_cuda or get_platform().is_hip)
-        # Both PD roles run it on CUDA; PD on ROCm has not been run with it.
-        and (cfg.disaggregation_mode == "null" or get_platform().is_cuda)
+        # Both PD roles run it on CUDA; ROCm PD decode has not been validated with it.
+        and (cfg.disaggregation_mode != "decode" or get_platform().is_cuda)
         and not (cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1)
         # Returning every hidden state runs every prompt row: nothing to trim.
         and not cfg.enable_return_hidden_states
