@@ -272,9 +272,8 @@ class ExpertLocationMetadata:
                 if ranks_tensor is None:
                     ranks_tensor = ElasticEPStateManager.healthy_rank_state()
                 num_gpus = common["ep_size"]
-                if ranks_tensor is not None:
-                    if len(ranks_tensor) >= num_gpus:
-                        ranks_tensor = ranks_tensor[:num_gpus]
+                if ranks_tensor is not None and len(ranks_tensor) >= num_gpus:
+                    ranks_tensor = ranks_tensor[:num_gpus]
                     active_ranks = [
                         bool(x)
                         for x in (

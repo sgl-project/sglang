@@ -738,18 +738,28 @@ class TestEPLBLocalityMatcherAndHysteresis(CustomTestCase):
     def test_sync_selected_layer_ids_uses_store_under_elastic_ep_and_tp_group_under_pp(
         self,
     ):
-        # 1. Elastic EP shrunk to 2 live ranks (WORLD still 4): MUST use TCPStore
+        # 1. Elastic EP shrunk to 2 live ranks (WORLD still 4): MUST use a
+        # dedicated TCPStore inbox key (distinct from _EXPERT_MAP_INBOX_KEY)
         # over live_cohort_ranks() and NEVER call dist.broadcast on WORLD.
         fake_state = SimpleNamespace(
             active_ranks_cpu=torch.tensor([1, 1, 0, 0], dtype=torch.int32)
         )
-        store_calls = []
         vote_calls = []
 
-        def _fake_share(tensor, *, is_src, cohort_ranks, group_rank):
-            store_calls.append((is_src, list(cohort_ranks), group_rank))
-            tensor.copy_(torch.tensor([1, 0, 1], dtype=torch.int8))
-            return True
+        class _FakeStore:
+            def __init__(self):
+                self.data = {"sglang_elastic_ep_expert_map_1": b"unread_expert_map"}
+
+            def set(self, key, val):
+                self.data[key] = val
+
+            def get(self, key):
+                return self.data[key]
+
+            def delete_key(self, key):
+                self.data.pop(key, None)
+
+        fake_store = _FakeStore()
 
         with (
             mock.patch(
@@ -761,8 +771,8 @@ class TestEPLBLocalityMatcherAndHysteresis(CustomTestCase):
                 return_value=[0, 1],
             ),
             mock.patch(
-                "sglang.srt.elastic_ep.elastic_ep.share_expert_map_via_store",
-                side_effect=_fake_share,
+                "sglang.srt.elastic_ep.elastic_ep._store_or_none",
+                return_value=fake_store,
             ),
             mock.patch(
                 "sglang.srt.elastic_ep.elastic_ep.cohort_vote_via_store",
@@ -773,18 +783,40 @@ class TestEPLBLocalityMatcherAndHysteresis(CustomTestCase):
             mock.patch("torch.distributed.is_available", return_value=True),
             mock.patch("torch.distributed.is_initialized", return_value=True),
             mock.patch("torch.distributed.get_world_size", return_value=4),
-            mock.patch("torch.distributed.get_rank", return_value=1),
             mock.patch(
                 "torch.distributed.broadcast",
                 side_effect=AssertionError("must not broadcast on WORLD after shrink"),
             ),
         ):
-            synced = EPLBManager._sync_selected_layer_ids(
-                [], [0, 1, 2], device=torch.device("cpu")
+            # Source rank 0 publishes the layer mask to rank 1's dedicated key.
+            with mock.patch("torch.distributed.get_rank", return_value=0):
+                src_synced = EPLBManager._sync_selected_layer_ids(
+                    [0, 2], [0, 1, 2], device=torch.device("cpu")
+                )
+            self.assertEqual(src_synced, [0, 2])
+            self.assertIn("sglang_eplb_layer_mask_1", fake_store.data)
+            # Expert-map inbox key must remain completely untouched.
+            self.assertEqual(
+                fake_store.data["sglang_elastic_ep_expert_map_1"], b"unread_expert_map"
             )
-        self.assertEqual(synced, [0, 2])
-        self.assertEqual(store_calls, [(False, [0, 1], 1)])
-        self.assertEqual(vote_calls, [(True, 2, "eplb_layer_mask_sync")])
+
+            # Peer rank 1 reads and deletes its dedicated layer-mask inbox key.
+            with mock.patch("torch.distributed.get_rank", return_value=1):
+                dst_synced = EPLBManager._sync_selected_layer_ids(
+                    [], [0, 1, 2], device=torch.device("cpu")
+                )
+        self.assertEqual(dst_synced, [0, 2])
+        self.assertNotIn("sglang_eplb_layer_mask_1", fake_store.data)
+        self.assertEqual(
+            fake_store.data["sglang_elastic_ep_expert_map_1"], b"unread_expert_map"
+        )
+        self.assertEqual(
+            vote_calls,
+            [
+                (True, 2, "eplb_layer_mask_sync"),
+                (True, 2, "eplb_layer_mask_sync"),
+            ],
+        )
 
         # 2. Elastic EP shrunk to single survivor (WORLD still 4): short-circuits safely.
         with (
@@ -919,6 +951,16 @@ class TestEPLBLocalityMatcherAndHysteresis(CustomTestCase):
                     EplbAlgorithm.elasticity_aware, num_gpus=4
                 )
             )
+
+        # 2b. Short active_ranks_cpu (len < num_gpus) must return None instead
+        # of propagating a malformed mask into select_layers_for_rebalance.
+        with mock.patch(
+            "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
+            return_value=SimpleNamespace(
+                active_ranks_cpu=torch.tensor([1, 1, 1, 1], dtype=torch.int32)
+            ),
+        ):
+            self.assertIsNone(EPLBManager._read_active_ranks_from_state(num_gpus=8))
 
         # 3. Malformed active_ranks length or indivisible num_physical rejected.
         with self.assertRaises(ValueError):

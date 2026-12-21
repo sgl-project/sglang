@@ -438,7 +438,14 @@ class EPLBManager:
             ranks_tensor = ElasticEPStateManager.healthy_rank_state()
         if ranks_tensor is None:
             return None
-        if num_gpus is not None and len(ranks_tensor) >= num_gpus:
+        if num_gpus is not None:
+            if len(ranks_tensor) < num_gpus:
+                logger.warning(
+                    "[EPLBManager] ignoring short active_ranks state (len=%d < num_gpus=%d)",
+                    len(ranks_tensor),
+                    num_gpus,
+                )
+                return None
             ranks_tensor = ranks_tensor[:num_gpus]
         return [
             bool(x)
@@ -638,26 +645,37 @@ class EPLBManager:
         )
 
         # Elastic EP path: WORLD still counts exited retirees after shrink, so
-        # coordinate exclusively across live_cohort_ranks() via TCPStore.
+        # coordinate exclusively across live_cohort_ranks() via TCPStore using
+        # a dedicated inbox prefix (distinct from _EXPERT_MAP_INBOX_KEY so a
+        # fast rank 0 cannot overwrite an unread expert-map inbox).
         if ElasticEPStateManager.instance() is not None:
             from sglang.srt.elastic_ep.elastic_ep import (
+                _store_or_none,
                 cohort_vote_via_store,
                 live_cohort_ranks,
-                share_expert_map_via_store,
             )
 
             cohort_ranks = list(live_cohort_ranks())
             if len(cohort_ranks) <= 1:
                 return selected_layer_ids
-            group_rank = dist.get_rank()
-            src_rank = min(cohort_ranks)
-            mask_cpu = mask.cpu()
-            if share_expert_map_via_store(
-                mask_cpu,
-                is_src=(group_rank == src_rank),
-                cohort_ranks=cohort_ranks,
-                group_rank=group_rank,
-            ):
+            store = _store_or_none("[EPLBManager][layer mask]")
+            if store is not None:
+                group_rank = dist.get_rank()
+                src_rank = min(cohort_ranks)
+                mask_cpu = mask.cpu()
+                key_fmt = "sglang_eplb_layer_mask_{}"
+                if group_rank == src_rank:
+                    blob = mask_cpu.numpy().tobytes()
+                    for peer in cohort_ranks:
+                        if peer != group_rank:
+                            store.set(key_fmt.format(peer), blob)
+                else:
+                    key = key_fmt.format(group_rank)
+                    staged = torch.frombuffer(
+                        bytearray(store.get(key)), dtype=mask_cpu.dtype
+                    )
+                    store.delete_key(key)
+                    mask_cpu.copy_(staged.view(mask_cpu.shape))
                 # Rendezvous so rank 0 cannot overwrite peer inboxes before they read.
                 try:
                     cohort_vote_via_store(
