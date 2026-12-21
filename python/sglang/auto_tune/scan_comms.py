@@ -435,16 +435,12 @@ def backend_plan(
         lift_cap = (
             ignore_acr_max_size if item.qualname in aiter_names else ignore_scr_max_size
         )
-        primary_methods = tuple(
-            m for m in item.methods if m != "lamport_all_reduce"
-        )
+        primary_methods = tuple(m for m in item.methods if m != "lamport_all_reduce")
         primary_kind = resolve_kind(primary_methods, item.quant)
         for regime in running:
             if primary_kind:
                 name = (
-                    item.qualname
-                    if len(running) == 1
-                    else f"{item.qualname}@{regime}"
+                    item.qualname if len(running) == 1 else f"{item.qualname}@{regime}"
                 )
                 plan[name] = {
                     "opener": "scanned",
@@ -461,9 +457,7 @@ def backend_plan(
                     },
                 }
         if "lamport_all_reduce" in item.methods:
-            lamport_name = (
-                f"{item.qualname}@lamport" if primary_kind else item.qualname
-            )
+            lamport_name = f"{item.qualname}@lamport" if primary_kind else item.qualname
             plan[lamport_name] = {
                 "opener": "scanned",
                 "params": {
