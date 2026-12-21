@@ -23,7 +23,9 @@ in the 289-expert layout:
 
 Token counts that are not a multiple of the TP size are rounded up for both arms (the kernel
 takes a multiple of tp rows). Each iteration is timed with device events after a barrier, so
-all ranks start together. The reported time is the slowest rank's median.
+all ranks start together. The reported time is the slowest rank's median. Every rank's
+MegaMoE-TP watchdog is read after the correctness call and after the timed loop; if any
+rank's is set, all ranks abort before that size's row.
 """
 
 import argparse
@@ -32,6 +34,8 @@ import statistics
 
 import torch
 import torch.distributed as dist
+
+from sglang.srt.layers.moe.aiter_mega_moe_tp import raise_if_any_rank_timed_out
 
 HIDDEN = 4096
 MOE_INTER = 2048  # global; each rank holds MOE_INTER // tp
@@ -217,11 +221,13 @@ def main():
 
         reference = stock(x, ids, weights)
         fused()
+        raise_if_any_rank_timed_out(kernel.error_flag(), cpu_group)
         error = float(
             (out.float() - reference.float()).norm() / reference.float().norm()
         )
         stock_us = median_us(lambda: stock(x, ids, weights), args.warmup, args.iters)
         fused_us = median_us(fused, args.warmup, args.iters)
+        raise_if_any_rank_timed_out(kernel.error_flag(), cpu_group)
         if rank == 0:
             print(
                 f"| {tokens} | {stock_us:.0f} | {fused_us:.0f} | "
