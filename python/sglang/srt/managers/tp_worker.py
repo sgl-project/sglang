@@ -478,15 +478,14 @@ class TpModelWorker(BaseTpWorker):
 
     def needs_decode_cuda_graph_capture(self) -> bool:
         from sglang.srt.model_executor.cuda_graph_config import (
-            decode_graph_backend_for_role_switch,
+            should_capture_decode_graphs_on_role_switch,
         )
 
         return (
             not self.model_runner.decode_cuda_graph_captured
-            and decode_graph_backend_for_role_switch(
+            and should_capture_decode_graphs_on_role_switch(
                 self.server_args, get_exec().graph.cuda_graph_config
             )
-            is not None
         )
 
     def compute_decode_cuda_graph_capture_bs(

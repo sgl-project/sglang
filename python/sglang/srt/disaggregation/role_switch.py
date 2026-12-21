@@ -143,11 +143,11 @@ def handle_pd_role_switch(
             success=True, message="ok", old_role=old_role, new_role=new_role
         )
     except Exception as e:
-        scheduler._pd_role_switch_unhealthy = True
         if ep_group is not None:
             # A peer may be blocked inside rebuild or graph capture. Let the
             # scheduler's fatal handler stop the instance rather than voting here.
             raise
+        scheduler._pd_role_switch_unhealthy = True
         logger.exception("PD role switch failed")
         return _fail(f"role switch failed; instance unhealthy, restart required: {e}")
     finally:
@@ -162,20 +162,20 @@ def _check_before_role_switch(
     a2a_backend: str,
 ) -> tuple[tuple[str, bool] | None, tuple[int, ...] | None]:
     """Check this rank, then combine the results across the expert ranks."""
+    if ep_group is None:
+        return _check_rank_can_switch(scheduler, req, new_role, None)
+
+    # EP rank: check only this rank, then gather results from all ranks.
     try:
         rejection, capture_bs = _check_rank_can_switch(
-            scheduler,
-            req,
-            new_role,
-            a2a_backend if ep_group is not None else None,
+            scheduler, req, new_role, a2a_backend
         )
     except Exception as e:
         # Even a rank that fails its check must join the gather.
         logger.exception("PD role switch check failed")
         rejection, capture_bs = (f"role switch check failed: {e}", True), None
-    if ep_group is not None:
-        rank_state = (scheduler.disaggregation_mode.value, capture_bs)
-        rejection = _merge_ep_rank_results(ep_group, rejection, rank_state)
+    rank_state = (scheduler.disaggregation_mode.value, capture_bs)
+    rejection = _merge_ep_rank_results(ep_group, rejection, rank_state)
     return rejection, capture_bs if rejection is None else None
 
 
@@ -186,16 +186,17 @@ def _merge_ep_rank_results(
 ) -> tuple[str, bool] | None:
     """Reject if any rank failed or if current roles or capture sizes differ."""
     records = ep_group.all_gather_object((rejection, rank_state))
+    same_role = all(role == rank_state[0] for _, (role, _) in records)
     failures = [
         (rank, error) for rank, (error, _) in enumerate(records) if error is not None
     ]
     if failures:
         return (
             "; ".join(f"EP rank {rank}: {error[0]}" for rank, error in failures),
-            all(error[1] for _, error in failures),
+            same_role and all(error[1] for _, error in failures),
         )
     if any(peer_state != rank_state for _, peer_state in records):
-        return "inconsistent role-switch or CUDA graph state across EP ranks", False
+        return "inconsistent role-switch or CUDA graph state across EP ranks", same_role
     return None
 
 

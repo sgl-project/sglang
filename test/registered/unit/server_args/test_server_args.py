@@ -34,8 +34,10 @@ from sglang.srt.arg_groups.choices import (
 )
 from sglang.srt.arg_groups.cuda_graph_hook import (
     apply_cuda_graph_compatibility,
+    apply_cuda_graph_disaggregation_roles,
     finalize_cuda_graph_prefill_max_context,
     handle_cuda_graph_config,
+    parse_cuda_graph_config,
 )
 from sglang.srt.arg_groups.field_order import POSITIONAL_FIELD_ORDER
 from sglang.srt.arg_groups.hicache_hook import (
@@ -6337,6 +6339,8 @@ class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
         )
         fields.update(kwargs)
         server_args = ServerArgs(**fields)
+        parse_cuda_graph_config(server_args)
+        apply_cuda_graph_disaggregation_roles(server_args)
         parallel_hook.handle_data_parallelism(server_args)
         return server_args
 
@@ -6435,14 +6439,16 @@ class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
         for disabled in (False, True):
             with self.subTest(disabled=disabled), patch.dict(os.environ):
                 os.environ.pop("NCCL_GRAPH_REGISTER", None)
-                self._resolve(
+                args = self._resolve(
                     disaggregation_mode="prefill",
                     enable_pd_role_switch=True,
                     disable_decode_cuda_graph=disabled,
-                    cuda_graph_config=CudaGraphConfig(
-                        decode=PhaseConfig(backend=Backend.DISABLED),
-                        prefill=PhaseConfig(backend=Backend.DISABLED),
-                    ),
+                    disable_prefill_cuda_graph=True,
+                    cuda_graph_config=None,
+                )
+                self.assertEqual(
+                    (Phase.DECODE, "backend") in args._cuda_graph_config_locked,
+                    disabled,
                 )
                 self.assertEqual(
                     os.environ.get("NCCL_GRAPH_REGISTER"), None if disabled else "0"

@@ -118,7 +118,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
                     worker.ensure_decode_cuda_graphs.call_count, int(not kwargs)
                 )
 
-    def test_ep_capture_error_is_raised_and_marks_instance_unhealthy(self):
+    def test_ep_capture_error_is_fatal(self):
         s = self._scheduler(DisaggregationMode.PREFILL)
         s.device = "cuda"
         s.tp_worker.needs_decode_cuda_graph_capture.return_value = True
@@ -153,9 +153,16 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
                     decode_cuda_graph_memory_gb=1.0,
                 ),
             )
-        self.assertTrue(s._pd_role_switch_unhealthy)
+        self.assertFalse(s._pd_role_switch_unhealthy)
         self.assertFalse(s._event_loop_should_restart)
         self.assertFalse(s._pd_role_switch_in_progress)
+
+    def test_non_ep_preflight_exception_propagates(self):
+        s = self._scheduler(DisaggregationMode.PREFILL)
+        s.is_fully_idle.side_effect = RuntimeError("idle check failed")
+        with self.assertRaisesRegex(RuntimeError, "idle check failed"):
+            Scheduler.handle_pd_role_switch(s, PdRoleSwitchReqInput(new_role="decode"))
+        s.teardown_disaggregation.assert_not_called()
 
     def test_decode_graph_plan_must_fit_ep_capacity(self):
         from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
@@ -393,11 +400,23 @@ class TestPdRoleSwitchAcrossEpRanks(unittest.TestCase):
 
                         scheduler.is_fully_idle.return_value = True
                         out = role_switch.handle_pd_role_switch(scheduler, req)
+                        assert not out.success and out.safe_to_restore, (backend, out)
+                        assert "inconsistent" in out.message
+
+                        if rank == 1:
+                            scheduler.disaggregation_mode = DisaggregationMode.DECODE
+                        out = role_switch.handle_pd_role_switch(scheduler, req)
                         assert not out.success and not out.safe_to_restore, (
                             backend,
                             out,
                         )
                         assert "inconsistent" in out.message
+                        scheduler.is_fully_idle.return_value = False
+                        out = role_switch.handle_pd_role_switch(scheduler, req)
+                        assert not out.success and not out.safe_to_restore, out
+                        assert "EP rank 0: instance is not idle" in out.message
+                        scheduler.is_fully_idle.return_value = True
+                        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
 
                         worker.compute_decode_cuda_graph_capture_bs.return_value = [
                             1,
@@ -770,7 +789,13 @@ class TestStartupDecodeGraphReuse(unittest.TestCase):
             with self.subTest(captured_at_startup=graph is not None):
                 rc.reset_context()
                 try:
-                    rc.get_context().set_server_args(ServerArgs(model_path="dummy"))
+                    from sglang.srt.arg_groups.cuda_graph_hook import (
+                        parse_cuda_graph_config,
+                    )
+
+                    args = ServerArgs(model_path="dummy", enable_pd_role_switch=True)
+                    parse_cuda_graph_config(args)
+                    rc.get_context().set_server_args(args)
                     runner = mr.ModelRunner.__new__(mr.ModelRunner)
                     runner.model = MagicMock()
                     runner.server_args = rc.get_server_args()
