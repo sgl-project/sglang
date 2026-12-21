@@ -32,6 +32,9 @@ class TestIntExactInference(TestDeterministicBase, GSM8KMixin):
             # Small chunks: the prefix test then also covers chunked prefill.
             "--chunked-prefill-size",
             "128",
+            # The exact log-softmax of input logprobs needs a few MB of float64 temporaries.
+            "--mem-fraction-static",
+            "0.85",
         ]
 
     @classmethod
