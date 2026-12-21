@@ -233,7 +233,28 @@ async fn dispatch_once<T: Transport>(
         decode,
         track_dispatch_timestamps,
     } = workers;
-    let decode = decode.filter(|_| !prefill_answers_alone(ctx, request, &prefill));
+    let mut decode = decode.filter(|_| !prefill_answers_alone(ctx, request, &prefill));
+    // In a mixed PD pool, if the chosen decode worker's mm_processor_fingerprint
+    // conflicts with prefill on an image request, re-select a compatible decode
+    // worker before returning 503.
+    if request.media.images > 0 {
+        if let Some(chosen) = decode.as_ref() {
+            if super::decode_image_sizes::pd_mm_fingerprints_conflict(&prefill, chosen) {
+                let replacement = ctx
+                    .registry
+                    .workers_for(&request.model)
+                    .into_iter()
+                    .filter(|w| {
+                        w.mode() == WorkerMode::Decode
+                            && !super::decode_image_sizes::pd_mm_fingerprints_conflict(&prefill, w)
+                    })
+                    .min_by_key(|w| w.router_inflight_load());
+                if let Some(compat) = replacement {
+                    decode = Some(compat);
+                }
+            }
+        }
+    }
     let decode_url_header = decode
         .as_ref()
         .and_then(|worker| parse_decode_url_header(&worker.url));

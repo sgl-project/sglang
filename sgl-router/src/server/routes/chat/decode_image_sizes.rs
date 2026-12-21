@@ -17,12 +17,14 @@ use sha2::{Digest, Sha256};
 
 const IMAGE_SIZE_URI_SCHEME: &str = "sglang-image-size://";
 
-/// Cached per-request `sglang-image-size://` URIs so retries do not re-decode
-/// base64 payloads, re-parse image headers, or recompute SHA-256 digests.
+/// Cached per-request `sglang-image-size://` URIs keyed by their source URL
+/// strings so retries reuse dimensions and SHA-256 digests without re-decoding
+/// base64, while automatically invalidating if prefetch is revoked or any URL
+/// changes between attempts.
 #[derive(Debug, Default)]
 pub(super) struct DecodeImageSizeCache {
-    /// `None` = not yet evaluated; `Some(None)` = ineligible; `Some(Some(uris))` = cached URIs.
-    uris: Option<Option<Vec<String>>>,
+    /// `None` = not yet evaluated; `Some((source_urls, uris))` = cached pairs.
+    entries: Option<(Vec<String>, Vec<String>)>,
 }
 
 /// Returns `true` only when the PD decode worker opts into `sglang-image-size://`
@@ -75,34 +77,41 @@ pub(super) fn rewrite_decode_body_image_sizes_cached(
     body: &Bytes,
     cache: &mut DecodeImageSizeCache,
 ) -> Option<Bytes> {
-    match &cache.uris {
-        Some(None) => return None,
-        Some(Some(cached_uris)) => {
-            return crate::off_worker::run_for_body(body.len(), || {
-                apply_cached_image_size_uris(body, cached_uris)
-            });
-        }
-        None => {}
-    }
     if !contains_subslice(body, b"image_url") || !contains_subslice(body, b"data:") {
-        cache.uris = Some(None);
+        cache.entries = None;
         return None;
+    }
+    if let Some((source_urls, cached_uris)) = &cache.entries {
+        if let Some(rewritten) = crate::off_worker::run_for_body(body.len(), || {
+            apply_cached_image_size_uris(body, source_urls, cached_uris)
+        }) {
+            return Some(rewritten);
+        }
+        // Source URLs changed (e.g. prefetch was revoked); recompute cleanly.
+        cache.entries = None;
     }
     let result = crate::off_worker::run_for_body(body.len(), || rewrite_decode_body_inner(body));
     match result {
-        Some((rewritten, uris)) => {
-            cache.uris = Some(Some(uris));
+        Some((rewritten, source_urls, uris)) => {
+            cache.entries = Some((source_urls, uris));
             Some(rewritten)
         }
         None => {
-            cache.uris = Some(None);
+            cache.entries = None;
             None
         }
     }
 }
 
-fn apply_cached_image_size_uris(body: &[u8], cached_uris: &[String]) -> Option<Bytes> {
+fn apply_cached_image_size_uris(
+    body: &[u8],
+    source_urls: &[String],
+    cached_uris: &[String],
+) -> Option<Bytes> {
     let mut value: Value = serde_json::from_slice(body).ok()?;
+    if !is_request_eligible(&value) {
+        return None;
+    }
     let messages = value.get_mut("messages")?.as_array_mut()?;
     let mut idx = 0usize;
     for message in messages.iter_mut() {
@@ -110,9 +119,12 @@ fn apply_cached_image_size_uris(body: &[u8], cached_uris: &[String]) -> Option<B
             continue;
         };
         for part in parts.iter_mut() {
-            if part.get("type").and_then(Value::as_str) != Some("image_url") {
-                continue;
+            match part.get("type").and_then(Value::as_str) {
+                Some("video_url" | "audio_url" | "input_audio") => return None,
+                Some("image_url") => {}
+                _ => continue,
             }
+            let expected_src = source_urls.get(idx)?;
             let uri = cached_uris.get(idx)?;
             let image_url = part.get_mut("image_url")?;
             let url_slot = match image_url {
@@ -123,6 +135,9 @@ fn apply_cached_image_size_uris(body: &[u8], cached_uris: &[String]) -> Option<B
                 },
                 _ => return None,
             };
+            if url_slot != expected_src {
+                return None;
+            }
             *url_slot = uri.clone();
             idx += 1;
         }
@@ -133,12 +148,13 @@ fn apply_cached_image_size_uris(body: &[u8], cached_uris: &[String]) -> Option<B
     serde_json::to_vec(&value).ok().map(Bytes::from)
 }
 
-fn rewrite_decode_body_inner(body: &[u8]) -> Option<(Bytes, Vec<String>)> {
+fn rewrite_decode_body_inner(body: &[u8]) -> Option<(Bytes, Vec<String>, Vec<String>)> {
     let mut value: Value = serde_json::from_slice(body).ok()?;
     if !is_request_eligible(&value) {
         return None;
     }
     let messages = value.get_mut("messages")?.as_array_mut()?;
+    let mut source_urls = Vec::new();
     let mut uris = Vec::new();
 
     for message in messages.iter_mut() {
@@ -161,6 +177,7 @@ fn rewrite_decode_body_inner(body: &[u8]) -> Option<(Bytes, Vec<String>)> {
                 _ => return None,
             };
             let uri = data_url_to_image_size_uri(url_slot)?;
+            source_urls.push(url_slot.clone());
             uris.push(uri.clone());
             *url_slot = uri;
         }
@@ -171,7 +188,7 @@ fn rewrite_decode_body_inner(body: &[u8]) -> Option<(Bytes, Vec<String>)> {
     }
     serde_json::to_vec(&value)
         .ok()
-        .map(|bytes| (Bytes::from(bytes), uris))
+        .map(|bytes| (Bytes::from(bytes), source_urls, uris))
 }
 
 fn is_request_eligible(value: &Value) -> bool {
@@ -833,8 +850,7 @@ mod tests {
             .to_string();
         assert!(uri1.starts_with("sglang-image-size://120x80#sha256="));
 
-        // Retry body with different rid and even a dummy placeholder payload
-        // proves the cached URI is applied without re-decoding base64.
+        // Retry body with different rid and identical source URL reuses the cached URI.
         let body2 = Bytes::from(
             serde_json::to_vec(&json!({
                 "model": "m",
@@ -842,7 +858,7 @@ mod tests {
                 "messages": [{
                     "role": "user",
                     "content": [
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,NOT_REDECODED"}}
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}}
                     ]
                 }]
             }))
@@ -852,6 +868,31 @@ mod tests {
         let v2: Value = serde_json::from_slice(&out2).unwrap();
         assert_eq!(v2["rid"], "attempt-2");
         assert_eq!(v2["messages"][0]["content"][0]["image_url"]["url"], uri1);
+
+        // If prefetch is revoked and the image URL changes to a different image,
+        // the cache must invalidate and recompute instead of reusing stale dimensions.
+        let png2 = make_png_header(64, 32);
+        let b64_2 = base64::engine::general_purpose::STANDARD.encode(&png2);
+        let body3 = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "m",
+                "rid": "attempt-3",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64_2}")}}
+                    ]
+                }]
+            }))
+            .unwrap(),
+        );
+        let out3 = rewrite_decode_body_image_sizes_cached(&body3, &mut cache).unwrap();
+        let v3: Value = serde_json::from_slice(&out3).unwrap();
+        let uri3 = v3["messages"][0]["content"][0]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        assert!(uri3.starts_with("sglang-image-size://64x32#sha256="));
+        assert_ne!(uri3, uri1);
     }
 
     #[test]
