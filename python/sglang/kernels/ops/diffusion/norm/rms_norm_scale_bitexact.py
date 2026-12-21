@@ -16,6 +16,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import cuda_rsqrtf, mul_rn_f32
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 from sglang.srt.utils.custom_op import register_custom_op
 
 _DIM = 4096
@@ -107,6 +108,7 @@ def can_use_rms_norm_scale(x, scale, residual=None) -> bool:
 
 
 @register_custom_op(op_name="rms_norm_scale_bitexact", out_shape="x")
+@replay_launches
 def rms_norm_scale_bitexact(
     x: torch.Tensor, scale: torch.Tensor, residual: torch.Tensor | None = None
 ) -> torch.Tensor:

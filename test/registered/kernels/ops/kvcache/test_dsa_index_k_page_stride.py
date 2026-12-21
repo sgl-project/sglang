@@ -334,10 +334,7 @@ def _paged_logits_case(num_pages: int, batch: int, seed: int):
     return table, lens, max_len, visible
 
 
-def test_deep_gemm_fp8_paged_mqa_logits_reads_strided_view():
-    """DeepGEMM receives the same (pages, 64, 1, 132) view the indexer builds;
-    its scores over a strided cache must equal those over a packed one."""
-    deep_gemm = _deep_gemm_or_skip(9)
+def _check_fp8_paged_logits(deep_gemm, *, seed, cute_runner=None):
     num_pages, batch, heads = 8, 2, 64
     keys = torch.randn(num_pages * PAGE_SIZE, HEAD_DIM, device="cuda")
     packed = torch.empty(num_pages, FP8_PAGE_BYTES, dtype=torch.uint8, device="cuda")
@@ -345,10 +342,10 @@ def test_deep_gemm_fp8_paged_mqa_logits_reads_strided_view():
     fused_store_index_k_cache(keys.bfloat16(), packed, slots, PAGE_SIZE)
     offset = LARGE_PAGE_STRIDE - 4 * FP8_PAGE_BYTES
     _, entries, strided = _pages(
-        num_pages, FP8_PAGE_BYTES, LARGE_PAGE_STRIDE, offset, 12
+        num_pages, FP8_PAGE_BYTES, LARGE_PAGE_STRIDE, offset, seed
     )
     strided.copy_(packed)
-    table, lens, max_len, visible = _paged_logits_case(num_pages, batch, 13)
+    table, lens, max_len, visible = _paged_logits_case(num_pages, batch, seed + 1)
     q = torch.randn(batch, 1, heads, HEAD_DIM, device="cuda").to(torch.float8_e4m3fn)
     weights = torch.randn(batch, heads, device="cuda")
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count
@@ -357,15 +354,27 @@ def test_deep_gemm_fp8_paged_mqa_logits_reads_strided_view():
     logits = []
     for buf in (packed, strided):
         kv = buf.view(num_pages, PAGE_SIZE, 1, HEAD_DIM + 4)
-        assert kv.stride()[1:] == (HEAD_DIM + 4, HEAD_DIM + 4, 1)
-        out = deep_gemm.fp8_paged_mqa_logits(
-            q, kv, weights, lens, table, schedule, max_len, clean_logits=False
-        )
+        if cute_runner is None:
+            assert kv.stride()[1:] == (HEAD_DIM + 4, HEAD_DIM + 4, 1)
+            out = deep_gemm.fp8_paged_mqa_logits(
+                q, kv, weights, lens, table, schedule, max_len, clean_logits=False
+            )
+        else:
+            out = cute_runner.forward(
+                q, kv, weights, lens.view(-1), table, schedule, max_len
+            )
         logits.append(torch.where(visible, out, 0))
     torch.cuda.synchronize()
 
     assert torch.equal(logits[1], logits[0])
     _assert_outside_untouched(entries, offset, FP8_PAGE_BYTES)
+
+
+def test_deep_gemm_fp8_paged_mqa_logits_reads_strided_view():
+    """DeepGEMM receives the same (pages, 64, 1, 132) view the indexer builds;
+    its scores over a strided cache must equal those over a packed one."""
+    deep_gemm = _deep_gemm_or_skip(9)
+    _check_fp8_paged_logits(deep_gemm, seed=12)
 
 
 def test_deep_gemm_fp8_fp4_paged_mqa_logits_reads_strided_view():
@@ -425,38 +434,7 @@ def test_cutedsl_paged_mqa_logits_reads_strided_view():
         CuteDSLPagedMQALogitsRunner,
     )
 
-    num_pages, batch, heads = 8, 2, 64
-    keys = torch.randn(num_pages * PAGE_SIZE, HEAD_DIM, device="cuda")
-    packed = torch.empty(num_pages, FP8_PAGE_BYTES, dtype=torch.uint8, device="cuda")
-    slots = torch.arange(num_pages * PAGE_SIZE, device="cuda")
-    fused_store_index_k_cache(keys.bfloat16(), packed, slots, PAGE_SIZE)
-    offset = LARGE_PAGE_STRIDE - 4 * FP8_PAGE_BYTES
-    _, entries, strided = _pages(
-        num_pages, FP8_PAGE_BYTES, LARGE_PAGE_STRIDE, offset, 16
-    )
-    strided.copy_(packed)
-    table, lens, max_len, visible = _paged_logits_case(num_pages, batch, 17)
-    q = torch.randn(batch, 1, heads, HEAD_DIM, device="cuda").to(torch.float8_e4m3fn)
-    weights = torch.randn(batch, heads, device="cuda")
-    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
-    schedule = deep_gemm.get_paged_mqa_logits_metadata(lens, PAGE_SIZE, num_sms)
-
-    logits = []
-    for buf in (packed, strided):
-        out = CuteDSLPagedMQALogitsRunner.forward(
-            q,
-            buf.view(num_pages, PAGE_SIZE, 1, HEAD_DIM + 4),
-            weights,
-            lens.view(-1),
-            table,
-            schedule,
-            max_len,
-        )
-        logits.append(torch.where(visible, out, 0))
-    torch.cuda.synchronize()
-
-    assert torch.equal(logits[1], logits[0])
-    _assert_outside_untouched(entries, offset, FP8_PAGE_BYTES)
+    _check_fp8_paged_logits(deep_gemm, seed=16, cute_runner=CuteDSLPagedMQALogitsRunner)
 
 
 if __name__ == "__main__":
