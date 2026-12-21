@@ -56,6 +56,9 @@ class DFlashVerifyInput(SpecInput):
     # part of it this verify writes (`IterationIds.write_ids`).
     iteration_ids: Optional[IterationIds] = None
     iteration_cols: Optional[Cols] = None
+    # Exact per-row lengths including the query block, before graph padding.
+    # ForwardBatch.seq_lens_cpu can instead hold an allocation upper bound.
+    exact_kv_lens_cpu: Optional[torch.Tensor] = None
 
     def __post_init__(self):
         super().__init__(spec_input_type=SpecInputType.DFLASH_VERIFY)

@@ -13,10 +13,14 @@ sensitive to the metadata under test and the equivalence is not vacuous.
 """
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.attention import flashinfer_backend as fb
 from sglang.srt.layers.attention.flashinfer_backend import fast_prefill_plan
+from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -168,6 +172,88 @@ class TestFastPrefillPlan(CustomTestCase):
         out_upstream = self._out_upstream()
         out_fast = self._out_fast()
         torch.testing.assert_close(out_fast, out_upstream, rtol=0, atol=0)
+
+    def test_dflash_window_and_full_plans(self):
+        """Plan both wrappers with changing prefix lengths and the same cached modules."""
+        width, window = 4, 12
+        wrappers = [self._new_wrapper(), self._new_wrapper()]
+
+        # Only the token IDs are synthetic. Use the real DFlash CSR builder,
+        # window dispatch and FA2 planners for both calls.
+        def pack_read_stream(plan, *, out, **kwargs):
+            out.copy_(self.kv_indices[: out.numel()])
+
+        backend = SimpleNamespace(
+            dispatch_reason=fb.WrapperDispatch.SLIDING_WINDOW,
+            runner_ids=SimpleNamespace(
+                reads_are_translated=False, pack_read_stream=pack_read_stream
+            ),
+            prefill_cuda_graph_metadata={},
+            _swa_kv_pool=None,
+            _swa_space=None,
+            prefill_wrappers_ragged=[None, None],
+            qo_indptr=[None, None],
+            kv_indptr=[None, None],
+            kv_last_page_len=self.last_page_len,
+            flashinfer_kv_cache_dtype=DTYPE,
+        )
+        runner = SimpleNamespace(
+            sliding_window_size=window,
+            dtype=DTYPE,
+            model_config=SimpleNamespace(
+                head_dim=HEAD_DIM,
+                get_max_num_attention_heads=lambda: NUM_QO_HEADS,
+                get_num_kv_heads=lambda tp, dcp: NUM_KV_HEADS,
+            ),
+        )
+        parallel = SimpleNamespace(attn_tp_size=1, attn_dcp_size=1)
+        with patch.object(fb, "get_parallel", return_value=parallel):
+            updater = fb.FlashInferIndicesUpdaterPrefill(runner, backend)
+        spec = DFlashVerifyInput(
+            draft_token=None, positions=None, draft_token_num=width
+        )
+        rows = torch.arange(self.bs, device=self.device)
+        q = self.q[: self.bs * width]
+
+        def run(prefix, exact):
+            spec.exact_kv_lens_cpu = exact
+            updater.update(
+                req_pool_indices=rows,
+                seq_lens=prefix.cuda(),
+                seq_lens_cpu=prefix + width,
+                seq_lens_sum=int(prefix.sum()) + self.bs * width,
+                prefix_lens=None,
+                prefill_wrappers=wrappers,
+                use_ragged=False,
+                encoder_lens=None,
+                spec_info=spec,
+                plan=None,
+            )
+            return [
+                (w._plan_info, w.run(q, (self.k_cache, self.v_cache))) for w in wrappers
+            ]
+
+        with patch.object(fb, "fast_prefill_plan", wraps=fast_prefill_plan) as fast:
+            prefix = torch.tensor([11, 12, 13])
+            run(prefix, None)  # capture
+            for prefix in (torch.tensor([1, 39, 5]), prefix):
+                fast.reset_mock()
+                expected = run(prefix, None)  # upper bound only
+                run(prefix, prefix[:-1] + width)  # padded graph
+                fast.assert_not_called()
+                actual = run(prefix, prefix + width)
+                self.assertEqual(fast.call_count, 2)
+                for i, lengths in enumerate((prefix.clamp(max=window), prefix)):
+                    kwargs = fast.call_args_list[i].kwargs
+                    host_lens = kwargs["kv_lens_host"]
+                    self.assertEqual(host_lens.tolist(), (lengths + width).tolist())
+                    self.assertEqual(
+                        kwargs.get("window_left", -1), window if i == 0 else -1
+                    )
+                    self.assertEqual(actual[i][0], expected[i][0])
+                    torch.testing.assert_close(
+                        actual[i][1], expected[i][1], rtol=0, atol=0
+                    )
 
     def test_mutation_changes_output(self):
         """Guards against a vacuous test: the kv_indices fast_prefill_plan installs

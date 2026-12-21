@@ -3923,11 +3923,22 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_sampler.prepare_step(bs=bs, sampling_info=batch.sampling_info)
 
         self._join_aux()
+        # Without future indices the overlap resolver can leave a stale CPU
+        # mirror. A compact draft may carry only an upper bound even after it.
+        resolved = (
+            draft_input.future_indices is not None and batch.seq_lens_cpu is not None
+        )
         with (
             torch.inference_mode(),
             draft_tp_context(self.draft_parallel_layout),
         ):
-            draft_out = self.draft_model_runner.forward(forward_batch)
+            if resolved and not self.use_compact_draft_cache:
+                self._draft_block_spec_info.exact_kv_lens_cpu = seq_lens_cpu
+            try:
+                draft_out = self.draft_model_runner.forward(forward_batch)
+            finally:
+                # The draft spec is reused across steps.
+                self._draft_block_spec_info.exact_kv_lens_cpu = None
         draft_logits_output = draft_out.logits_output
 
         if (
@@ -4157,6 +4168,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             if seq_lens_cpu_backup is not None:
                 # Verify host bound = committed prefix + one verify block (matches draft).
                 verify_host_seq_lens = seq_lens_cpu_backup + block_size
+                if resolved:
+                    verify_input.exact_kv_lens_cpu = verify_host_seq_lens
                 batch.seq_lens_cpu = verify_host_seq_lens
                 batch.seq_lens_sum = int(verify_host_seq_lens.sum())
             elif draft_input.nxt_kv_lens_cpu is not None:
