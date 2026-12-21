@@ -297,7 +297,15 @@ class DeviceMixin:
         capture (with ``stage`` populated during staged captures). Subclasses
         should keep this method side-effect-free and raise ``ValueError`` on
         invalid configuration.
+
+        The base implementation rejects non-empty ``profiler_kwargs`` with
+        ``ValueError`` so platforms that do not override this method do not
+        silently ignore caller-supplied options.
         """
+        if profiler_kwargs:
+            raise ValueError(
+                f"profiler_kwargs is not supported by platform {self.device_name!r}."
+            )
         return None
 
     # ------------------------------------------------------------------

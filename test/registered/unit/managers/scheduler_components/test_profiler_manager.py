@@ -51,6 +51,8 @@ class _FakeOOTPlatform(_DefaultOOTPlatform):
     ):
         if profiler_kwargs and profiler_kwargs.get("bad_option"):
             raise ValueError("invalid experimental option: bad_option")
+        if profiler_kwargs and "type_error_option" in profiler_kwargs:
+            int(profiler_kwargs["type_error_option"])
         if (
             stage is not None
             and profiler_kwargs
@@ -90,9 +92,7 @@ class TestProfilerKwargs(CustomTestCase):
             tempfile.TemporaryDirectory() as tmpdir,
             envs.SGLANG_PROFILE_V2.override(False),
             patch.object(pm_mod, "get_device", return_value=dev),
-            patch.object(
-                pm_mod, "current_platform", platform or _FakeOOTPlatform()
-            ),
+            patch.object(pm_mod, "current_platform", platform or _FakeOOTPlatform()),
             patch.object(
                 torch.profiler.ProfilerActivity,
                 "OOT",
@@ -169,15 +169,51 @@ class TestProfilerKwargs(CustomTestCase):
                 },
             )
 
-            # An OOT platform that inherits DeviceMixin's default returns None.
+            # Verify a plugin that pops keys during _init_profile cannot corrupt _start_profile.
+            mock_profile.reset_mock()
+
+            class _MutatingOOTPlatform(_FakeOOTPlatform):
+                def get_torch_profiler_experimental_config(
+                    self, *, profiler_kwargs=None, **kwargs
+                ):
+                    level = profiler_kwargs.pop("level") if profiler_kwargs else None
+                    return {"level": level}
+
+            with patch.object(pm_mod, "current_platform", _MutatingOOTPlatform()):
+                mgr_mut = self._make_manager()
+                res_mut = mgr_mut._profile(
+                    ProfileReq(
+                        output_dir=tmpdir,
+                        activities=["OOT"],
+                        profiler_kwargs={"level": 7},
+                    )
+                )
+            self.assertTrue(res_mut.success, res_mut.message)
+            self.assertEqual(
+                mock_profile.call_args.kwargs["experimental_config"], {"level": 7}
+            )
+
+            # An OOT platform inheriting DeviceMixin's default rejects non-empty
+            # profiler_kwargs and returns None for empty/omitted kwargs.
             mock_profile.reset_mock()
             with patch.object(pm_mod, "current_platform", _DefaultOOTPlatform()):
                 mgr_default = self._make_manager()
-                res_default = mgr_default._profile(
+                rejected_default = mgr_default._profile(
                     ProfileReq(
                         output_dir=tmpdir,
                         activities=["OOT"],
                         profiler_kwargs={"level": 1},
+                    )
+                )
+                self.assertFalse(rejected_default.success)
+                self.assertIn("not supported", rejected_default.message)
+                mock_profile.assert_not_called()
+
+                res_default = mgr_default._profile(
+                    ProfileReq(
+                        output_dir=tmpdir,
+                        activities=["OOT"],
+                        profiler_kwargs={},
                     )
                 )
             self.assertTrue(res_default.success, res_default.message)
@@ -200,6 +236,32 @@ class TestProfilerKwargs(CustomTestCase):
             self.assertFalse(bad_type.success)
             self.assertIn("must be a dict", bad_type.message)
             self.assertFalse(mgr.profile_in_progress)
+
+            # TypeError from plugin validation is caught cleanly in _init_profile.
+            type_err = mgr._profile(
+                ProfileReq(
+                    output_dir=tmpdir,
+                    num_steps=1,
+                    activities=["OOT"],
+                    profiler_kwargs={"type_error_option": None},
+                )
+            )
+            self.assertFalse(type_err.success)
+            self.assertFalse(mgr.profile_in_progress)
+
+            # Non-torch.profiler activities (e.g. MEM-only or empty) reject non-empty kwargs.
+            for non_torch_activities in (["MEM"], []):
+                with self.subTest(activities=non_torch_activities):
+                    res_non_torch = mgr._profile(
+                        ProfileReq(
+                            output_dir=tmpdir,
+                            num_steps=1,
+                            activities=non_torch_activities,
+                            profiler_kwargs={"level": 1},
+                        )
+                    )
+                    self.assertFalse(res_non_torch.success)
+                    self.assertIn("torch.profiler", res_non_torch.message)
 
             # Immediate, deferred start_step, and profile_by_stage all fail upfront.
             for extra in (
@@ -289,6 +351,18 @@ class TestProfilerKwargs(CustomTestCase):
             )
             self.assertFalse(rejected.success)
             self.assertIn("SGLANG_PROFILE_V2", rejected.message)
+
+            rejected_falsy_type = mgr_v2._profile(
+                ProfileReq(
+                    output_dir=tmpdir,
+                    num_steps=1,
+                    profile_by_stage=True,
+                    activities=["CPU"],
+                    profiler_kwargs=[],  # type: ignore[arg-type]
+                )
+            )
+            self.assertFalse(rejected_falsy_type.success)
+            self.assertIn("must be a dict", rejected_falsy_type.message)
 
             accepted = mgr_v2._profile(
                 ProfileReq(
