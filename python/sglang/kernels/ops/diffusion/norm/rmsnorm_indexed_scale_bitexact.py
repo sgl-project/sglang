@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import mul_rn_f32
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 from sglang.kernels.ops.diffusion.norm.rmsnorm_cast_before_weight_bitexact import (
     _ordered_rstd,
 )
@@ -78,6 +79,7 @@ def can_use_rmsnorm_indexed_scale(x, scale, selector=None, residual=None):
 
 
 @register_custom_op(op_name="rmsnorm_indexed_scale_bitexact", out_shape="x")
+@replay_launches
 def rmsnorm_indexed_scale_bitexact(
     x: torch.Tensor,
     scale: torch.Tensor,
