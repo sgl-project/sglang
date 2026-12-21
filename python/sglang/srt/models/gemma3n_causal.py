@@ -9,10 +9,10 @@ from sglang.srt.layers.activation import GeluAndMul
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
-    MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    init_gated_mlp_projections,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -75,19 +75,8 @@ class Gemma3nTextMLP(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        self.gate_up_proj = MergedColumnParallelLinear(
-            hidden_size,
-            [intermediate_size] * 2,
-            bias=False,
-            quant_config=quant_config,
-            prefix=add_prefix("gate_up_proj", prefix),
-        )
-        self.down_proj = RowParallelLinear(
-            intermediate_size,
-            hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=add_prefix("down_proj", prefix),
+        init_gated_mlp_projections(
+            self, hidden_size, intermediate_size, quant_config, prefix
         )
         if hidden_activation != "gelu_pytorch_tanh":
             raise ValueError(
@@ -604,7 +593,7 @@ class Gemma3nDecoderLayer(nn.Module):
             first_prediction = self.altup.scale_corrected_output(first_prediction)
 
         # per_layer_input_gate
-        first_prediction = first_prediction.to(self.per_layer_input_gate.weight.dtype)
+        first_prediction = first_prediction.to(self.per_layer_input_gate.params_dtype)
         first_prediction, _ = self.per_layer_input_gate(first_prediction)
         first_prediction = F.gelu(first_prediction, approximate="tanh")
         first_prediction = torch.multiply(first_prediction, per_layer_input)

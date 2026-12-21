@@ -14,6 +14,7 @@ import numpy
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+from sglang.srt.layers.utils.common import set_weight_attrs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -67,6 +68,19 @@ _FALLBACK_FUSED_SHARDS: Mapping[str, List[str]] = {
     "gate_up_proj": ["gate_proj", "up_proj"],
 }
 
+
+def reads_scoped_fused_shards(quant_config: Optional[QuantizationConfig]) -> bool:
+    # Configs whose fused-layer lookup honors dotted packed_modules_mapping
+    # keys (AWQ's is_layer_skipped_awq, AutoRound's first-match fusion loop).
+    from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
+    from sglang.srt.layers.quantization.awq import AWQConfig, AWQMarlinConfig
+    from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Config
+
+    if isinstance(quant_config, MoeWNA16Config):
+        return quant_config.linear_quant_method == "awq"
+    return isinstance(quant_config, (AWQConfig, AWQMarlinConfig, AutoRoundConfig))
+
+
 # GPTQ dynamic negative rules reference checkpoint-side shard names, including
 # split GDN projections (`in_proj_qkv`/`in_proj_z` and `in_proj_b`/`in_proj_a`)
 # that are fused into `in_proj_qkvz` and `in_proj_ba` in SGLang.
@@ -108,6 +122,10 @@ def is_layer_skipped(
         fused_mapping if proj_name in fused_mapping else _FALLBACK_FUSED_SHARDS
     )
     if proj_name in effective_fused:
+        # Some configs list the fused layer itself (Step-3.5-Flash-FP8 writes
+        # model.layers.0.self_attn.qkv_proj), which covers every shard.
+        if any(_module_path_match(ignored, prefix) for ignored in ignored_layers):
+            return True
         shard_prefixes = [
             prefix.replace(proj_name, shard_proj_name)
             for shard_proj_name in effective_fused[proj_name]
@@ -190,6 +208,10 @@ def requantize_with_max_scale(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     # Max scale to be used for requanitzation.
     max_w_scale = weight_scale.max()
+
+    # If all scales are the same or only 1 scale, no need to requantize.
+    if weight_scale.numel() == 1 or torch.all(weight_scale == max_w_scale):
+        return max_w_scale, weight
 
     # QKV / MLP is fused in the on disk checkpoint if any of the
     # weight scales are still set to the default since we initialize
@@ -936,3 +958,65 @@ def prepare_static_weights_for_trtllm_fp4_moe(
         gemm2_weights_fp4_shuffled,
         gemm2_scales_fp4_shuffled,
     )
+
+
+def register_w8a8_moe_weights(
+    layer: torch.nn.Module,
+    num_experts: int,
+    hidden_size: int,
+    intermediate_size_per_partition: int,
+    weight_dtype: torch.dtype,
+    extra_weight_attrs: dict,
+) -> None:
+    """Register channelwise expert scales and dynamic input slots for W8A8."""
+    from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
+
+    w13_weight = torch.nn.Parameter(
+        torch.empty(
+            num_experts,
+            2 * intermediate_size_per_partition,
+            hidden_size,
+            dtype=weight_dtype,
+        ),
+        requires_grad=False,
+    )
+    layer.register_parameter("w13_weight", w13_weight)
+    set_weight_attrs(w13_weight, extra_weight_attrs)
+
+    w2_weight = torch.nn.Parameter(
+        torch.empty(
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            dtype=weight_dtype,
+        ),
+        requires_grad=False,
+    )
+    layer.register_parameter("w2_weight", w2_weight)
+    set_weight_attrs(w2_weight, extra_weight_attrs)
+
+    w13_weight_scale = torch.nn.Parameter(
+        torch.ones(
+            num_experts, 2 * intermediate_size_per_partition, 1, dtype=torch.float32
+        ),
+        requires_grad=False,
+    )
+    w2_weight_scale = torch.nn.Parameter(
+        torch.ones(num_experts, hidden_size, 1, dtype=torch.float32),
+        requires_grad=False,
+    )
+    layer.register_parameter("w13_weight_scale", w13_weight_scale)
+    layer.register_parameter("w2_weight_scale", w2_weight_scale)
+
+    extra_weight_attrs.update(
+        {"quant_method": FusedMoeWeightScaleSupported.CHANNEL.value}
+    )
+
+    set_weight_attrs(w13_weight_scale, extra_weight_attrs)
+    set_weight_attrs(w2_weight_scale, extra_weight_attrs)
+
+    w13_input_scale = None
+    layer.register_parameter("w13_input_scale", w13_input_scale)
+
+    w2_input_scale = None
+    layer.register_parameter("w2_input_scale", w2_input_scale)

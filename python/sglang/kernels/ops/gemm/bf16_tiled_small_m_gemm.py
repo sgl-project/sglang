@@ -60,7 +60,10 @@ ROW_MAJOR = {
     (2048, 8192, 32): (64, 128, 8, 4, 3),
     (2048, 8192, 64): (32, 256, 4, 4, 3),
     (2048, 8192, 128): (64, 128, 8, 4, 3),
-    # QKV [2560, 8192] (12.6 vs 14.6 at 32, 15.4 vs 15.8 at 64, 20.1 vs 21.1 at 128),
+    # QKV [2560, 8192] (12.6 vs 14.6 at 32, 15.4 vs 15.8 at 64, 20.1 vs 21.1 at 128); at 1 and 9..16 rows the
+    # alternative is aiter's tuned FlyDSL split-K kernel, whose bf16 atomic adds make the draft run-to-run
+    # nondeterministic (FP32 partials summed in order here),
+    (2560, 8192, 16): (128, 128, 8, 8, 3),
     (2560, 8192, 32): (128, 128, 8, 8, 3),
     (2560, 8192, 64): (128, 128, 8, 8, 3),
     (2560, 8192, 128): (64, 128, 4, 4, 3),
@@ -74,6 +77,24 @@ ROW_MAJOR = {
     # hipBLASLt is faster).
     (14336, 8192, 16): (64, 256, 1, 4, 3),
     (14336, 8192, 32): (64, 256, 1, 8, 3),
+    # Qwen4-35B-A3B TP1 (tune_rowmajor.py, 12-01, 12 rotating weight copies, vs the aiter
+    # Triton a16w16 / tgemm pick): the packed GDN in_proj_qkvz + in_proj_ba [12352, 2048]
+    # (10.4 vs 13.2 + 4.4 separate at 8, 11.5 vs 13.6 + 4.7 at 32, 13.3 vs 16.7 + 5.7 at 64),
+    (12352, 2048, 16): (64, 256, 1, 4, 3),
+    (12352, 2048, 32): (64, 128, 1, 8, 3),
+    (12352, 2048, 64): (64, 128, 1, 4, 3),
+    # in_proj_qkvz alone [12288, 2048] (9.9 vs 13.2 at 8, 11.2 vs 13.6 at 32, 13.2 vs 16.7 at 64),
+    (12288, 2048, 16): (64, 256, 1, 4, 3),
+    (12288, 2048, 32): (64, 128, 1, 4, 3),
+    (12288, 2048, 64): (64, 128, 1, 8, 3),
+    # attention QKV [9216, 2048] (8.8 vs 11.5 at 4, 10.3 vs 12.7 at 32, 12.1 vs 16.0 at 64),
+    (9216, 2048, 16): (64, 256, 1, 4, 3),
+    (9216, 2048, 32): (64, 128, 1, 8, 3),
+    (9216, 2048, 64): (64, 128, 1, 8, 3),
+    # MoE router [256, 2048] (2.9 vs 4.4 at 8, 3.3 vs 4.9 at 32, 4.2 vs 5.8 at 64).
+    (256, 2048, 16): (16, 256, 1, 2, 3),
+    (256, 2048, 32): (16, 256, 1, 2, 3),
+    (256, 2048, 64): (16, 256, 1, 4, 3),
 }
 # (N, K, BM) -> per-N-block K-start rotation stride (coprime to the per-split K-tile count, 16 or 32 here) of the
 # long-K launches, so concurrent workgroups stream different K tiles; 0 or absent: the canonical in-order K loop.
@@ -389,9 +410,17 @@ def flydsl_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return gemm_a16w16(x, weight, dtype=out_dtype, **launch)
 
 
+def rowmajor_gemm_split_k(x: torch.Tensor, weight: torch.Tensor) -> int:
+    """K partitions of the row-major kernel ``rowmajor_gemm(x, weight)`` runs (more than one: FP32 partials, then
+    the sum kernel), or 0 when it runs the FlyDSL GEMM instead. For operands ``rowmajor_gemm_applies`` covers."""
+    if flydsl_gemm_applies(x, weight, torch.bfloat16):
+        return 0
+    return rowmajor_gemm_partials_split(x.shape[0], *weight.shape)
+
+
 def rowmajor_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``x @ W.T`` (BF16 out) reading the stored row-major ``W [n, k]``."""
-    if flydsl_gemm_applies(x, weight, torch.bfloat16):
+    if rowmajor_gemm_split_k(x, weight) == 0:
         return flydsl_gemm(x, weight)
     p = rowmajor_gemm_partials(x, weight)
     if p.dtype == torch.bfloat16:

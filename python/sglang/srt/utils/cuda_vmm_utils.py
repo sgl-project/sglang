@@ -15,6 +15,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils.device import tensor_from_pointer as tensor_from_pointer
 
 logger = logging.getLogger(__name__)
 
@@ -67,22 +68,6 @@ def check_drv(result_tuple, label):
     if err != drv.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"{label}: {err}")
     return result_tuple[1] if len(result_tuple) > 1 else None
-
-
-def tensor_from_pointer(
-    pointer: int,
-    nbytes: int,
-    *,
-    shape=None,
-    dtype: torch.dtype = torch.uint8,
-    device_id: int,
-) -> torch.Tensor:
-    """Use non-owning storage; the caller controls the underlying pages' lifetime."""
-    device = torch.device("cuda", device_id)
-    storage = torch._C._construct_storage_from_data_pointer(pointer, device, nbytes)
-    if shape is None:
-        shape = (nbytes,)
-    return torch.empty(0, dtype=dtype, device=device).set_(storage, 0, shape)
 
 
 def is_vmm_pointer(ptr: int) -> bool:
@@ -175,16 +160,108 @@ def make_rw_access_desc(device_id: int):
     return desc
 
 
+def _cuda_visible_device_entry(logical_index: int) -> Optional[str]:
+    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if not cuda_visible_devices:
+        return None
+    entries = [e.strip() for e in cuda_visible_devices.split(",") if e.strip()]
+    return entries[logical_index]
+
+
+def _resolve_nvml_handle_by_uuid(uuid_str: str, logical_index: int):
+    try:
+        handle = pynvml.nvmlDeviceGetHandleByUUID(uuid_str)
+        if uuid_str.startswith("MIG-") and hasattr(
+            pynvml, "nvmlDeviceGetDeviceHandleFromMigDeviceHandle"
+        ):
+            handle = pynvml.nvmlDeviceGetDeviceHandleFromMigDeviceHandle(handle)
+        return handle
+    except Exception:
+        pass
+
+    # Abbreviated UUID prefixes (e.g. "GPU-1234") are accepted by CUDA but not NVML.
+    if torch.cuda.is_available():
+        try:
+            props = torch.cuda.get_device_properties(logical_index)
+            props_uuid = getattr(props, "uuid", None)
+            if props_uuid is not None:
+                full_uuid = str(props_uuid)
+                if not full_uuid.startswith(("GPU-", "MIG-")):
+                    full_uuid = f"GPU-{full_uuid}"
+                handle = pynvml.nvmlDeviceGetHandleByUUID(full_uuid)
+                if full_uuid.startswith("MIG-") and hasattr(
+                    pynvml, "nvmlDeviceGetDeviceHandleFromMigDeviceHandle"
+                ):
+                    handle = pynvml.nvmlDeviceGetDeviceHandleFromMigDeviceHandle(handle)
+                return handle
+        except Exception:
+            pass
+
+    matches = []
+    for idx in range(pynvml.nvmlDeviceGetCount()):
+        handle = pynvml.nvmlDeviceGetHandleByIndex(idx)
+        dev_uuid = pynvml.nvmlDeviceGetUUID(handle)
+        if isinstance(dev_uuid, bytes):
+            dev_uuid = dev_uuid.decode("ascii")
+        if dev_uuid.startswith(uuid_str):
+            matches.append(handle)
+    if len(matches) == 1:
+        return matches[0]
+    raise ValueError(
+        f"Cannot resolve CUDA_VISIBLE_DEVICES entry {uuid_str!r} "
+        f"(logical_index={logical_index}) to a unique NVML device"
+    )
+
+
+def _logical_device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return device.index
+    return torch.cuda.current_device() if torch.cuda.is_available() else 0
+
+
+def _nvml_handle_for_device(device: torch.device):
+    logical_index = _logical_device_index(device)
+    entry = _cuda_visible_device_entry(logical_index)
+    if entry is None:
+        return pynvml.nvmlDeviceGetHandleByIndex(logical_index)
+    try:
+        return pynvml.nvmlDeviceGetHandleByIndex(int(entry))
+    except ValueError:
+        return _resolve_nvml_handle_by_uuid(entry, logical_index)
+
+
+def resolve_physical_device_index(device: torch.device) -> int:
+    """Resolve a logical CUDA device to its physical GPU index, handling integer
+    indices and GPU-/MIG- UUIDs in CUDA_VISIBLE_DEVICES."""
+    logical_index = _logical_device_index(device)
+    entry = _cuda_visible_device_entry(logical_index)
+    if entry is None:
+        return logical_index
+    try:
+        return int(entry)
+    except ValueError:
+        pass
+    if pynvml is not None:
+        pynvml.nvmlInit()
+        try:
+            handle = _resolve_nvml_handle_by_uuid(entry, logical_index)
+            return int(pynvml.nvmlDeviceGetIndex(handle))
+        finally:
+            pynvml.nvmlShutdown()
+    getter = getattr(torch.cuda, "_get_nvml_device_index", None)
+    if getter is not None:
+        return int(getter(logical_index))
+    raise ValueError(
+        f"Cannot resolve non-integer CUDA_VISIBLE_DEVICES entry {entry!r} "
+        "without pynvml"
+    )
+
+
 def _gpu_fabric_clique(device: torch.device):
     """Return this GPU's NVLink fabric clique, or ``None`` if not joined."""
     if pynvml is None:
         return None
-    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", None)
-    if cuda_visible_devices:
-        device_ids = list(map(int, cuda_visible_devices.split(",")))
-    else:
-        device_ids = list(range(torch.cuda.device_count()))
-    handle = pynvml.nvmlDeviceGetHandleByIndex(device_ids[device.index])
+    handle = _nvml_handle_for_device(device)
     if (
         _NVML_GPU_FABRIC_INFO_V3_TYPE is not None
         and _NVML_GPU_FABRIC_INFO_V3_VERSION is not None
@@ -657,6 +734,34 @@ class VmmReservation:
             raise
 
         self._mappings.append((address, size, None))
+
+    def unmap_range(self, offset: int, size: int) -> None:
+        """Unmap and release every mapping contained in ``[offset, offset + size)``."""
+        if self._closed:
+            raise RuntimeError("VmmReservation.unmap_range after close")
+        offset, size = int(offset), int(size)
+        if offset < 0 or size <= 0 or offset + size > self.size:
+            raise ValueError(
+                f"unmap range [{offset}, {offset + size}) is outside reservation "
+                f"[0, {self.size})"
+            )
+        start, end = self.base + offset, self.base + offset + size
+        drv = _get_cuda_driver()
+        kept = []
+        for address, map_size, handle in self._mappings:
+            map_end = address + map_size
+            if map_end <= start or address >= end:
+                kept.append((address, map_size, handle))
+                continue
+            if address < start or map_end > end:
+                raise ValueError(
+                    f"mapping [{address - self.base}, {map_end - self.base}) "
+                    f"partially overlaps unmap range [{offset}, {offset + size})"
+                )
+            check_drv(drv.cuMemUnmap(address, map_size), "cuMemUnmap(range)")
+            if handle is not None:
+                check_drv(drv.cuMemRelease(handle), "cuMemRelease(range)")
+        self._mappings = kept
 
     def close(self, *, release_handles: bool = True) -> None:
         """Unmap allocations, optionally release retained handles, and free VA."""

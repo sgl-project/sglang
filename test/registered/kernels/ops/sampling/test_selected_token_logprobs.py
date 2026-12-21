@@ -38,13 +38,28 @@ def _case(bs, width, vocab, greedy, seed, dtype=torch.float32):
 
 
 @pytest.mark.parametrize(
-    "bs,width,vocab", [(8, 6, 129_280), (64, 6, 157_184), (3, 5, 2_049)]
+    "bs,width,vocab",
+    [(1, 6, 129_280), (8, 6, 129_280), (64, 6, 157_184), (3, 5, 2_049)],
 )
 @pytest.mark.parametrize("greedy", [False, True])
 def test_selected_token_logprobs_matches_log_softmax(bs, width, vocab, greedy):
     logits, ids, temperatures = _case(bs, width, vocab, greedy, seed=bs * 7 + width)
     got = selected_token_logprobs(logits, ids, temperatures, width)
     want = _reference(logits, ids, temperatures, width)
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+
+
+def test_temperature_scaling_avoids_a_vocab_sized_buffer():
+    """A separate temperature division would allocate another full logits table."""
+    logits, ids, temperatures = _case(64, 6, 129_280, greedy=False, seed=42)
+    selected_token_logprobs(logits, ids, temperatures, 6)  # Warm up Triton.
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    got = selected_token_logprobs(logits, ids, temperatures, 6)
+    peak = torch.cuda.max_memory_allocated() - before
+    assert peak < logits.nbytes
+    want = _reference(logits, ids, temperatures, 6)
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
 
 

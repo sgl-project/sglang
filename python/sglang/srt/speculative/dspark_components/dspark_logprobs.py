@@ -1,4 +1,4 @@
-"""Dispatch selected-token logprobs after DSpark chain verification."""
+"""Dispatch selected-token logprobs after DSpark block verification."""
 
 from typing import Optional
 
@@ -20,8 +20,7 @@ def dspark_selected_logprobs(
     """Return ``[bs, width]`` logprobs, or ``None`` to use the shared path."""
     bs, width = accept_tokens.shape
 
-    # DFlash shares the chain branch. The switch and deterministic mode
-    # keep the original computation.
+    # DFlash and DFly also use BlockAccept.
     if (
         batch.spec_algorithm != SpeculativeAlgorithm.DSPARK
         or not envs.SGLANG_ENABLE_FAST_SPEC_LOGPROBS.get()
@@ -41,7 +40,7 @@ def dspark_selected_logprobs(
         return None
 
     # The kernel needs contiguous FP32 logits on NVIDIA CUDA and one row
-    # per chain position. Tensor.is_cuda alone also admits ROCm.
+    # per block position. Tensor.is_cuda alone also admits ROCm.
     if not (
         is_cuda()
         and logits.ndim == 2
@@ -53,10 +52,11 @@ def dspark_selected_logprobs(
         return None
 
     # Greedy / original-logprob requests skip scaling. Each request otherwise
-    # uses the same temperature for all its chain rows.
+    # uses the same temperature for all its verify rows.
     temperatures = None
     if not (
-        batch.sampling_info.is_all_greedy or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
+        batch.sampling_info.facts.all_greedy
+        or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
     ):
         temperatures = batch.sampling_info.temperatures
         if (
