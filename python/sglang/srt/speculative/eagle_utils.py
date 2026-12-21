@@ -723,7 +723,7 @@ def _sparse_rejection_target_probs(
         return x.repeat_interleave(rows_per_request, dim=0).view(rows, 1)
 
     # ties with the k-th logit stay in, as in top_k_renorm_prob; the width is fixed
-    # so that a row's result does not depend on the rest of the batch
+    # so that a row's result does not depend on the other rows of a compact batch
     width = min(vocab_size, _SPARSE_TOP_K_LIMIT + 32)
     logits, token_ids = torch.topk(next_token_logits, width, dim=-1)
     temperatures = per_row(sampling_info.temperatures)

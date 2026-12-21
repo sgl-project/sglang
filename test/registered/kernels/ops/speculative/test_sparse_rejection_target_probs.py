@@ -1,5 +1,6 @@
 import sys
 import types
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -9,10 +10,14 @@ from sglang.kernels.ops.sampling.renorm_triton import (
     top_k_renorm_probs_triton,
     top_p_renorm_probs_triton,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.eagle_utils import (
     _can_use_sparse_rejection_target_probs,
     _sparse_rejection_target_probs,
+    compact_verify_max_top_k,
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
@@ -90,6 +95,47 @@ def test_a_request_gets_the_same_probs_alone_and_in_a_batch():
     dense = _dense_target_probs(logits[:ROWS_PER_REQUEST], alone_info)
     assert torch.equal(dense > 0, alone > 0)
     assert (alone > 0).sum(-1).eq(64).all()
+
+
+def _verify_target_probs(logits, top_ks):
+    """Dispatch as _tree_accept does: the batch gate, then the sparse or dense path."""
+    reqs = [
+        types.SimpleNamespace(sampling_params=types.SimpleNamespace(top_k=k))
+        for k in top_ks
+    ]
+    batch = types.SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, reqs=reqs)
+    info = _sampling_info(top_ks, [1.0] * len(top_ks), [1.0] * len(top_ks))
+    spec = types.SimpleNamespace(speculative_use_rejection_sampling=True)
+    with (
+        patch.object(eagle_utils, "get_spec", return_value=spec),
+        patch.object(eagle_utils, "_use_aiter", True),
+        patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING", False),
+        patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING_SET", False),
+    ):
+        max_top_k = compact_verify_max_top_k(batch)
+    if _can_use_sparse_rejection_target_probs(max_top_k, info):
+        return _sparse_rejection_target_probs(logits, info, ROWS_PER_REQUEST)
+    return _dense_target_probs(logits, info)
+
+
+def test_a_tie_wider_than_the_window_depends_on_whether_the_batch_is_compact():
+    """A tie group at the k-th value wider than the 160-logit window is cut to the
+    window on the compact path and kept whole on the dense path, so a peer that sends
+    the batch dense (top_k above 128, or the whole vocabulary) changes the row."""
+    torch.manual_seed(0)
+    vocab_size = 151936
+    logits = (torch.randn(2 * ROWS_PER_REQUEST, vocab_size, device="cuda") * 4).float()
+    logits[:ROWS_PER_REQUEST] = float("-inf")
+    logits[:ROWS_PER_REQUEST, :256] = 0.0
+    row = slice(0, ROWS_PER_REQUEST)
+
+    alone = _verify_target_probs(logits[row], [20])
+    compact_peer = _verify_target_probs(logits, [20, 64])[row]
+    dense_peer = _verify_target_probs(logits, [20, TOP_K_ALL])[row]
+
+    assert torch.equal(alone, compact_peer)
+    assert (alone > 0).sum(-1).eq(160).all()
+    assert (dense_peer > 0).sum(-1).eq(256).all()
 
 
 @pytest.mark.parametrize(
