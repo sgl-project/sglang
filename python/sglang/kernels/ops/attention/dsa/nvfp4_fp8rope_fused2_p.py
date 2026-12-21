@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -24,15 +29,30 @@ def _module(use_pdl: bool, heads_per_warp: int) -> Module:
     return load_jit(
         f"nvfp4_fp8rope_fused2_p_sm10x_h{heads_per_warp}",
         *args,
-        cuda_files=["dsa/nvfp4_fp8rope_core.cuh", "dsa/nvfp4_fp8rope_fused2_p_writer.cuh"],
+        cuda_files=[
+            "dsa/nvfp4_fp8rope_core.cuh",
+            "dsa/nvfp4_fp8rope_fused2_p_writer.cuh",
+        ],
         cuda_wrappers=[("write", f"nvfp4_fp8rope_fused_p::WriterKernel<{args}>::run")],
         extra_cuda_cflags=["-O3", "-DNDEBUG"],
     )
 
 
 def rope_quantize_write_record(
-    q_nope, q_pe, k_nope, k_pe, cos_sin_cache, positions, loc, q_out, kv_rows, kv_quant_scale,
-    quant_scale_q: float = 1.0, reserved_skip_index: int = 0, page_size: int = 1, page_stride_bytes: int | None = None,
+    q_nope,
+    q_pe,
+    k_nope,
+    k_pe,
+    cos_sin_cache,
+    positions,
+    loc,
+    q_out,
+    kv_rows,
+    kv_quant_scale,
+    quant_scale_q: float = 1.0,
+    reserved_skip_index: int = 0,
+    page_size: int = 1,
+    page_stride_bytes: int | None = None,
     heads_per_warp: int = HEADS_PER_WARP,
 ) -> None:
     n = loc.shape[0]
@@ -40,6 +60,18 @@ def rope_quantize_write_record(
     if page_stride_bytes is None:
         page_stride_bytes = page_size * rows.stride(0)
     _module(is_arch_support_pdl(), heads_per_warp).write(
-        q_nope, q_pe, k_nope.view(n, -1), k_pe.view(n, -1), cos_sin_cache, positions, loc, q_out, rows,
-        kv_quant_scale, quant_scale_q, reserved_skip_index, page_size, page_stride_bytes,
+        q_nope,
+        q_pe,
+        k_nope.view(n, -1),
+        k_pe.view(n, -1),
+        cos_sin_cache,
+        positions,
+        loc,
+        q_out,
+        rows,
+        kv_quant_scale,
+        quant_scale_q,
+        reserved_skip_index,
+        page_size,
+        page_stride_bytes,
     )

@@ -152,7 +152,9 @@ class DeferredBootstrap:
                 verdict, notification = "rebind_reject_mismatch", (new_endpoint, True)
             else:
                 # endpoint None: this PP stage has not seen the old BOOTSTRAP yet.
-                verdict = "rebind_ok" if state.endpoint is not None else "rebind_ok_early"
+                verdict = (
+                    "rebind_ok" if state.endpoint is not None else "rebind_ok_early"
+                )
                 state.stale_endpoints.add(old_endpoint)
                 state.endpoint = new_endpoint
                 # The old endpoint may have had readiness; the new one has not.

@@ -22,7 +22,6 @@ Imports only stdlib, msgspec (optional fallback), pyzmq, numpy and nixl (the las
 import ctypes
 import functools
 import glob
-from hashlib import blake2b as _blake2b
 import inspect
 import itertools
 import json
@@ -35,10 +34,12 @@ import threading
 import time
 import uuid
 import zlib
+from hashlib import blake2b as _blake2b
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     import msgspec
+
     _HAS_MSGSPEC_STRUCT = hasattr(msgspec, "Struct") and hasattr(msgspec, "convert")
     _HAS_MSGSPEC_MSGPACK = (
         hasattr(msgspec, "msgpack")
@@ -64,7 +65,9 @@ ERR_RPC = -5  # the service did not answer
 ERR_SPACE = -6  # put: no slot
 ERR_LEASE = -7  # put: written, but the reservation had expired
 ERR_BUSY = -8  # put: another writer had the key reserved and has not stored it
-ERR_VERIFY = -9  # get: the bytes read differ from the CRC32 recorded when the object was written
+ERR_VERIFY = (
+    -9
+)  # get: the bytes read differ from the CRC32 recorded when the object was written
 
 EXTRA_PREFIX = "nixl_dram_"
 
@@ -105,7 +108,6 @@ if _HAS_MSGSPEC_STRUCT:
     _ConfigBase = msgspec.Struct
     _config_kw = dict(frozen=True, kw_only=True)
 else:
-    from dataclasses import dataclass, fields as _dc_fields
 
     class _FallbackStruct:
         pass
@@ -130,7 +132,9 @@ class NixlDramConfig(_ConfigBase, **_config_kw):  # type: ignore[misc]
     # v2 fast control plane
     rpc_codec: str = "auto"  # auto (negotiate msgpack + JSON fallback) | msgpack | json
     compact_keys: bool = True  # use 16B blake2b wire keys when server advertises --compact-keys + msgpack
-    reuse_lookup_lease: bool = False  # pin slots on read exists so batch_get_into skips lookup RPC
+    reuse_lookup_lease: bool = (
+        False  # pin slots on read exists so batch_get_into skips lookup RPC
+    )
     lookup_lease_s: float = 15.0  # short lease for pinned-on-exists keys
     touch_prefix: bool = True  # participate in eviction-gated prefix-head refresh when server enables --touch-prefix
     num_workers: int = 2
@@ -143,10 +147,14 @@ class NixlDramConfig(_ConfigBase, **_config_kw):  # type: ignore[misc]
     verify: bool = False
 
     if not _HAS_MSGSPEC_STRUCT:
+
         def __init__(self, **kwargs):
             defaults = {
-                k: v for k, v in NixlDramConfig.__dict__.items()
-                if not k.startswith("_") and not callable(v) and not isinstance(v, (classmethod, staticmethod))
+                k: v
+                for k, v in NixlDramConfig.__dict__.items()
+                if not k.startswith("_")
+                and not callable(v)
+                and not isinstance(v, (classmethod, staticmethod))
             }
             for k, v in defaults.items():
                 object.__setattr__(self, k, kwargs.get(k, v))
@@ -156,8 +164,11 @@ class NixlDramConfig(_ConfigBase, **_config_kw):  # type: ignore[misc]
         if _HAS_MSGSPEC_STRUCT:
             return set(cls.__struct_fields__)
         return {
-            k for k, v in cls.__dict__.items()
-            if not k.startswith("_") and not callable(v) and not isinstance(v, (classmethod, staticmethod))
+            k
+            for k, v in cls.__dict__.items()
+            if not k.startswith("_")
+            and not callable(v)
+            and not isinstance(v, (classmethod, staticmethod))
         }
 
     @classmethod
@@ -168,15 +179,31 @@ class NixlDramConfig(_ConfigBase, **_config_kw):  # type: ignore[misc]
             if k.startswith(EXTRA_PREFIX)
         }
         # Environment overrides (applied only when not explicitly set in extra_config)
-        if "nvlink_copy_streams" not in values and "SGLANG_HICACHE_NVL3_COPY_STREAMS" in os.environ:
-            values["nvlink_copy_streams"] = _env_int("SGLANG_HICACHE_NVL3_COPY_STREAMS", 8)
+        if (
+            "nvlink_copy_streams" not in values
+            and "SGLANG_HICACHE_NVL3_COPY_STREAMS" in os.environ
+        ):
+            values["nvlink_copy_streams"] = _env_int(
+                "SGLANG_HICACHE_NVL3_COPY_STREAMS", 8
+            )
         if "rpc_codec" not in values and "SGLANG_HICACHE_NVL3_RPC_CODEC" in os.environ:
             values["rpc_codec"] = os.environ["SGLANG_HICACHE_NVL3_RPC_CODEC"].strip()
-        if "compact_keys" not in values and "SGLANG_HICACHE_NVL3_COMPACT_KEYS" in os.environ:
+        if (
+            "compact_keys" not in values
+            and "SGLANG_HICACHE_NVL3_COMPACT_KEYS" in os.environ
+        ):
             values["compact_keys"] = _env_bool("SGLANG_HICACHE_NVL3_COMPACT_KEYS", True)
-        if "reuse_lookup_lease" not in values and "SGLANG_HICACHE_NVL3_REUSE_LOOKUP_LEASE" in os.environ:
-            values["reuse_lookup_lease"] = _env_bool("SGLANG_HICACHE_NVL3_REUSE_LOOKUP_LEASE", False)
-        if "touch_prefix" not in values and "SGLANG_HICACHE_NVL3_TOUCH_PREFIX" in os.environ:
+        if (
+            "reuse_lookup_lease" not in values
+            and "SGLANG_HICACHE_NVL3_REUSE_LOOKUP_LEASE" in os.environ
+        ):
+            values["reuse_lookup_lease"] = _env_bool(
+                "SGLANG_HICACHE_NVL3_REUSE_LOOKUP_LEASE", False
+            )
+        if (
+            "touch_prefix" not in values
+            and "SGLANG_HICACHE_NVL3_TOUCH_PREFIX" in os.environ
+        ):
             values["touch_prefix"] = _env_bool("SGLANG_HICACHE_NVL3_TOUCH_PREFIX", True)
 
         unknown = set(values) - cls._field_names()
@@ -215,7 +242,15 @@ class NixlDramConfig(_ConfigBase, **_config_kw):  # type: ignore[misc]
             raise ValueError(
                 f"nixl_dram_reg_chunk_mib must be 0 (one region) or positive, not {self.reg_chunk_mib}"
             )
-        if min(self.rpc_timeout_s, self.xfer_timeout_s, self.lease_s, self.lookup_lease_s) <= 0:
+        if (
+            min(
+                self.rpc_timeout_s,
+                self.xfer_timeout_s,
+                self.lease_s,
+                self.lookup_lease_s,
+            )
+            <= 0
+        ):
             raise ValueError("nixl_dram timeouts and lease must be positive")
         if self.lease_s <= self.xfer_timeout_s:
             raise ValueError(
@@ -286,7 +321,9 @@ def discover_services(
 class _Rpc:
     """One REQ socket per (thread, service); supports per-service negotiated msgspec.msgpack with JSON fallback."""
 
-    def __init__(self, endpoints: Sequence[str], timeout_s: float, allow_msgpack: bool = True):
+    def __init__(
+        self, endpoints: Sequence[str], timeout_s: float, allow_msgpack: bool = True
+    ):
         import zmq
 
         self.zmq = zmq
@@ -300,7 +337,9 @@ class _Rpc:
         self.all_socks = []
 
     def set_codec(self, i: int, codec: str):
-        self.codecs[i] = "msgpack" if (codec == "msgpack" and self.allow_msgpack) else "json"
+        self.codecs[i] = (
+            "msgpack" if (codec == "msgpack" and self.allow_msgpack) else "json"
+        )
 
     def _mp_pair(self):
         if not self.allow_msgpack:
@@ -334,7 +373,9 @@ class _Rpc:
             s.close(0)
 
     def call_many(
-        self, requests: Dict[int, Tuple[dict, Optional[bytes]]], force_json: bool = False
+        self,
+        requests: Dict[int, Tuple[dict, Optional[bytes]]],
+        force_json: bool = False,
     ) -> Tuple[Dict[int, Tuple[dict, Optional[bytes]]], Dict[int, str]]:
         """({service: (reply, payload)}, {service: error}) for {service: (request, payload)}."""
         replies, errors, sent = {}, {}, []
@@ -366,7 +407,9 @@ class _Rpc:
             elif dec is not None:
                 reply = dec.decode(raw)
             else:
-                errors[i] = f"{self.endpoints[i]}: non-JSON reply received without msgspec"
+                errors[i] = (
+                    f"{self.endpoints[i]}: non-JSON reply received without msgspec"
+                )
                 continue
             if not reply.get("ok"):
                 errors[i] = f"{self.endpoints[i]}: {reply.get('error')}"
@@ -392,7 +435,10 @@ class NixlTransport:
         from nixl._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
 
         conf = nixl_agent_config(
-            enable_prog_thread=os.environ.get("SGLANG_HICACHE_NIXL_DRAM_PROG_THREAD", "1") != "0",
+            enable_prog_thread=os.environ.get(
+                "SGLANG_HICACHE_NIXL_DRAM_PROG_THREAD", "1"
+            )
+            != "0",
             enable_listen_thread=False,
             backends=[],
             sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_RW,
@@ -427,7 +473,9 @@ class NixlTransport:
             self.remotes.remove(name)
         self.agent.remove_remote_agent(name)
 
-    def post(self, op: str, remote, local, remote_descs, shard_idx: Optional[int] = None):
+    def post(
+        self, op: str, remote, local, remote_descs, shard_idx: Optional[int] = None
+    ):
         import numpy as np
 
         agent = self.agent
@@ -453,7 +501,9 @@ class NixlTransport:
                 state = agent.check_xfer_state(handle)
             return "DONE" if state == "DONE" else "ERR"
         except Exception as e:
-            logger.error("HiCache NIXL DRAM L3: transfer status to %s: %r", posted[2], e)
+            logger.error(
+                "HiCache NIXL DRAM L3: transfer status to %s: %r", posted[2], e
+            )
             return "ERR"
         finally:
             try:
@@ -516,7 +566,9 @@ class ShmTransport:
             self.maps.remove(remote)
             self.libc.munmap(remote[2], remote[1])
 
-    def post(self, op: str, remote, local, remote_descs, shard_idx: Optional[int] = None):
+    def post(
+        self, op: str, remote, local, remote_descs, shard_idx: Optional[int] = None
+    ):
         base, size, mapped = remote
         for (la, n, _), (ra, rn, _) in zip(local, remote_descs):
             if n != rn or not any(s <= la and la + n <= e for s, e in self.local):
@@ -558,7 +610,9 @@ class NvlinkTransport:
             import torch
 
             device = torch.cuda.current_device()
-        copy_streams = nvlink_vmm.resolve_copy_streams(getattr(cfg, "nvlink_copy_streams", None))
+        copy_streams = nvlink_vmm.resolve_copy_streams(
+            getattr(cfg, "nvlink_copy_streams", None)
+        )
         self.importer = nvlink_vmm.Importer(
             device=device,
             create_context=cfg.nvlink_create_context,
@@ -592,7 +646,10 @@ class NvlinkTransport:
     def _check_placement(self, ptr: int, size: int):
         nodes = [x for x in self.vmm.page_nodes(ptr=ptr, size=size) if x >= 0]
         if not nodes or self.device_numa is None:
-            logger.info("HiCache NIXL DRAM L3 (nvlink): placement of host buffer 0x%x not checked (no answer)", ptr)
+            logger.info(
+                "HiCache NIXL DRAM L3 (nvlink): placement of host buffer 0x%x not checked (no answer)",
+                ptr,
+            )
             return
         share = sum(x == self.device_numa for x in nodes) / len(nodes)
         logger.info(
@@ -636,7 +693,14 @@ class NvlinkTransport:
         with self.lock:
             r_idx = self._next_remote_idx
             self._next_remote_idx += 1
-        remote = (hello["pool_base"], hello["pool_bytes"], mapping, chunk_start, chunk_end, r_idx)
+        remote = (
+            hello["pool_base"],
+            hello["pool_bytes"],
+            mapping,
+            chunk_start,
+            chunk_end,
+            r_idx,
+        )
         self.maps.append(remote)
         return remote
 
@@ -645,7 +709,9 @@ class NvlinkTransport:
             self.maps.remove(remote)
             self.importer.unmap(remote[2])
 
-    def post(self, op: str, remote, local, remote_descs, shard_idx: Optional[int] = None):
+    def post(
+        self, op: str, remote, local, remote_descs, shard_idx: Optional[int] = None
+    ):
         np = self.np
         base, size, mapping, chunk_start, chunk_end = remote[:5]
         r_idx = remote[5] if len(remote) > 5 else 0
@@ -656,10 +722,16 @@ class NvlinkTransport:
         if la.shape != ra.shape or not np.array_equal(n, ra[:, 1]):
             raise NixlDramError("local and remote descriptors differ in count or size")
         i = np.searchsorted(self.local_start, addr, side="right").astype(np.int64) - 1
-        if len(self.local_start) == 0 or bool((i < 0).any()) or bool((addr + n > self.local_end[i]).any()):
+        if (
+            len(self.local_start) == 0
+            or bool((i < 0).any())
+            or bool((addr + n > self.local_end[i]).any())
+        ):
             raise NixlDramError(f"a local range of {len(n)} is not registered")
         off = ra[:, 0] - np.uint64(base)
-        if bool((ra[:, 0] < np.uint64(base)).any()) or bool((off + n > np.uint64(size)).any()):
+        if bool((ra[:, 0] < np.uint64(base)).any()) or bool(
+            (off + n > np.uint64(size)).any()
+        ):
             raise NixlDramError(f"a remote range of {len(n)} is outside the pool")
         c = np.searchsorted(chunk_start, off, side="right").astype(np.int64) - 1
         if bool((off + n > chunk_end[c]).any()):
@@ -673,7 +745,9 @@ class NvlinkTransport:
     def wait(self, posted, deadline: float) -> str:
         return self.importer.wait(stream=posted[0], deadline=deadline)
 
-    def wait_many(self, posted_by_svc: Dict[int, Any], deadline: float) -> Dict[int, str]:
+    def wait_many(
+        self, posted_by_svc: Dict[int, Any], deadline: float
+    ) -> Dict[int, str]:
         """Single batch sync across all posted shard streams (keeps posted numpy arrays alive until completion)."""
         streams = {s: p[0] for s, p in posted_by_svc.items()}
         return self.importer.wait_many(streams, deadline=deadline)
@@ -718,9 +792,13 @@ def _build_weighted_route_lut(
     using largest-remainder (Hamilton) apportionment. Uniform 1/n when all pools have equal size."""
     n = len(pool_bytes)
     if n == 0:
-        raise NixlDramError("no NIXL DRAM L3 service configured for weighted route table")
+        raise NixlDramError(
+            "no NIXL DRAM L3 service configured for weighted route table"
+        )
     if table_size <= 0 or (table_size & (table_size - 1)) != 0:
-        raise ValueError(f"route table size must be a positive power of two, not {table_size}")
+        raise ValueError(
+            f"route table size must be a positive power of two, not {table_size}"
+        )
     weights = [int(w) for w in pool_bytes]
     total = sum(weights)
     if total <= 0 or all(w == weights[0] for w in weights):
@@ -759,11 +837,17 @@ class NixlDramClient:
         if not self.services:
             raise NixlDramError("no NIXL DRAM L3 service configured")
         allow_mp = (cfg.rpc_codec != "json") and _HAS_MSGSPEC_MSGPACK
-        self.rpc = _Rpc([s["endpoint"] for s in self.services], cfg.rpc_timeout_s, allow_msgpack=allow_mp)
+        self.rpc = _Rpc(
+            [s["endpoint"] for s in self.services],
+            cfg.rpc_timeout_s,
+            allow_msgpack=allow_mp,
+        )
         if transport is None:
-            transport = {"nixl": NixlTransport, "shm": ShmTransport, "nvlink": NvlinkTransport}[
-                cfg.transport
-            ](self.name, cfg)
+            transport = {
+                "nixl": NixlTransport,
+                "shm": ShmTransport,
+                "nvlink": NvlinkTransport,
+            }[cfg.transport](self.name, cfg)
         self.transport = transport
         self._post_takes_shard_idx = _accepts_shard_idx(self.transport.post)
         self._has_wait_many = callable(getattr(self.transport, "wait_many", None))
@@ -772,7 +856,15 @@ class NixlDramClient:
         hello_codecs = ["msgpack", "json"] if allow_mp else ["json"]
         replies, errors = self.rpc.call_many(
             {
-                i: ({"op": "hello", "proto": PROTO, "client": self.name, "codecs": hello_codecs}, None)
+                i: (
+                    {
+                        "op": "hello",
+                        "proto": PROTO,
+                        "client": self.name,
+                        "codecs": hello_codecs,
+                    },
+                    None,
+                )
                 for i in range(len(self.services))
             },
             force_json=True,
@@ -877,7 +969,9 @@ class NixlDramClient:
             getattr(self.transport, "copy_streams", 1),
         )
         self._staging = None
-        self._init_staging(int(os.environ.get("SGLANG_HICACHE_NIXL_DRAM_STAGING_MIB", "0") or 0))
+        self._init_staging(
+            int(os.environ.get("SGLANG_HICACHE_NIXL_DRAM_STAGING_MIB", "0") or 0)
+        )
 
     def _apply_hello_caps(self, i: int, hello: dict):
         codec = hello.get("codec", "json")
@@ -919,7 +1013,10 @@ class NixlDramClient:
         self._staging_lock = threading.Lock()
         self._host_views = []
         self._row_views = {}
-        logger.info("HiCache NIXL DRAM L3: staging region %d MiB registered; host pool is not registered", staging_mib)
+        logger.info(
+            "HiCache NIXL DRAM L3: staging region %d MiB registered; host pool is not registered",
+            staging_mib,
+        )
 
     # -- helpers
     def _token(self) -> str:
@@ -951,7 +1048,9 @@ class NixlDramClient:
             if epoch in conn.past_epochs:
                 self._count(stale_replies=1)
                 del replies[s]
-                errors[s] = f"stale reply from {self.rpc.endpoints[s]}: for pool {epoch}, its pool is {conn.epoch}"
+                errors[s] = (
+                    f"stale reply from {self.rpc.endpoints[s]}: for pool {epoch}, its pool is {conn.epoch}"
+                )
                 continue
             self._count(stale_pool=1)
             logger.warning(
@@ -965,9 +1064,14 @@ class NixlDramClient:
             self._reconnect(s, "its pool was replaced")
             if epoch != conn.epoch:
                 del replies[s]
-                errors[s] = f"stale reply from {self.rpc.endpoints[s]}: for pool {epoch}, its pool is {conn.epoch}"
+                errors[s] = (
+                    f"stale reply from {self.rpc.endpoints[s]}: for pool {epoch}, its pool is {conn.epoch}"
+                )
         for s, e in list(errors.items()):
-            if e.startswith(("send to ", "no reply from ")) and self._conn[s].epoch != sent[s]:
+            if (
+                e.startswith(("send to ", "no reply from "))
+                and self._conn[s].epoch != sent[s]
+            ):
                 errors[s] = f"stale failure ({e}): sent before the service was replaced"
         return replies, errors
 
@@ -1024,7 +1128,11 @@ class NixlDramClient:
             while k < len(items):
                 n = totals[k]
                 if n > cap:
-                    logger.error("HiCache NIXL DRAM L3: object of %d bytes exceeds the %d byte staging region", n, cap)
+                    logger.error(
+                        "HiCache NIXL DRAM L3: object of %d bytes exceeds the %d byte staging region",
+                        n,
+                        cap,
+                    )
                     state[items[k][0]] = "ERR"
                     k += 1
                     continue
@@ -1045,16 +1153,26 @@ class NixlDramClient:
                     size.append(int(n))
                     raddr.append(addr + off)
                     off += int(n)
-            svc, ptr, size, raddr = (np.asarray(x, dtype=np.int64) for x in (svc, ptr, size, raddr))
+            svc, ptr, size, raddr = (
+                np.asarray(x, dtype=np.int64) for x in (svc, ptr, size, raddr)
+            )
             dst = self._stage_layout(ptr, size)
             if op == "WRITE":
                 self._stage_copy(True, ptr, size, dst)
             descs = {}
             for s in np.unique(svc):
                 m = svc == s
-                local = np.stack([base + dst[m], size[m], np.zeros(int(m.sum()), np.int64)], axis=1).astype(np.uint64)
-                remote = np.stack([raddr[m], size[m], np.zeros(int(m.sum()), np.int64)], axis=1).astype(np.uint64)
-                descs[int(s)] = (local, remote, sum(1 for c in chunk if items[c][0] == s))
+                local = np.stack(
+                    [base + dst[m], size[m], np.zeros(int(m.sum()), np.int64)], axis=1
+                ).astype(np.uint64)
+                remote = np.stack(
+                    [raddr[m], size[m], np.zeros(int(m.sum()), np.int64)], axis=1
+                ).astype(np.uint64)
+                descs[int(s)] = (
+                    local,
+                    remote,
+                    sum(1 for c in chunk if items[c][0] == s),
+                )
             st = self._post_wait(op, descs)
             if op == "READ":
                 done = np.isin(svc, [s for s, v in st.items() if v == "DONE"])
@@ -1111,14 +1229,20 @@ class NixlDramClient:
                         rows = ht[: (hs // int(n)) * int(n)].view(-1, int(n))
                         self._row_views[(int(b), int(n))] = rows
                     idx = torch.from_numpy((ptr[m] - hb) // n)
-                    stage = self._stage_t[int(dst[m[0]]) : int(dst[m[0]]) + len(m) * int(n)].view(len(m), int(n))
+                    stage = self._stage_t[
+                        int(dst[m[0]]) : int(dst[m[0]]) + len(m) * int(n)
+                    ].view(len(m), int(n))
                     if to_stage:
                         torch.index_select(rows, 0, idx, out=stage)
                     else:
                         rows.index_copy_(0, idx, stage)
                     slow[m] = False
         for j in np.nonzero(slow)[0]:
-            a, b = (base + int(dst[j]), int(ptr[j])) if to_stage else (int(ptr[j]), base + int(dst[j]))
+            a, b = (
+                (base + int(dst[j]), int(ptr[j]))
+                if to_stage
+                else (int(ptr[j]), base + int(dst[j]))
+            )
             ctypes.memmove(a, b, int(size[j]))
 
     def _post_wait(self, op: str, descs: Dict[int, tuple]) -> Dict[int, str]:
@@ -1130,7 +1254,13 @@ class NixlDramClient:
             for s in replaced:
                 self._reconnect(s, "a transfer timeout to a replaced process")
             if again:
-                self._count(**{"retried_reads" if op == "READ" else "retried_writes": len(again)})
+                self._count(
+                    **{
+                        "retried_reads" if op == "READ" else "retried_writes": len(
+                            again
+                        )
+                    }
+                )
                 state.update(self._post_wait_once(op, again))
             self._log_reconnects()
         return state
@@ -1139,7 +1269,9 @@ class NixlDramClient:
         if not self.cfg.registry_dir:
             return False
         try:
-            with open(os.path.join(self.cfg.registry_dir, f"{self.service_names[s]}.json")) as f:
+            with open(
+                os.path.join(self.cfg.registry_dir, f"{self.service_names[s]}.json")
+            ) as f:
                 pid = json.load(f).get("pid")
         except (OSError, ValueError):
             return False
@@ -1167,7 +1299,9 @@ class NixlDramClient:
                 conn.inflight += 1
             try:
                 if self._post_takes_shard_idx:
-                    posted[s] = self.transport.post(op, self.remotes[s], local, remote, shard_idx=s)
+                    posted[s] = self.transport.post(
+                        op, self.remotes[s], local, remote, shard_idx=s
+                    )
                 else:
                     posted[s] = self.transport.post(op, self.remotes[s], local, remote)
             except Exception as e:
@@ -1244,14 +1378,18 @@ class NixlDramClient:
                 conn.reconnecting = True
                 conn.next_try = now + conn.backoff
                 conn.backoff = min(2 * conn.backoff, RECONNECT_MAX_S)
-                drained = conn.cv.wait_for(lambda: conn.inflight == 0, timeout=RECONNECT_DRAIN_S)
+                drained = conn.cv.wait_for(
+                    lambda: conn.inflight == 0, timeout=RECONNECT_DRAIN_S
+                )
         if skip:
             self._count(reconnect_skipped=1)
             return False
         t0, err, pid = time.monotonic(), None, None
         try:
             if not drained:
-                raise NixlDramError(f"{conn.inflight} transfer(s) still in flight on the old agent")
+                raise NixlDramError(
+                    f"{conn.inflight} transfer(s) still in flight on the old agent"
+                )
             pid = self._readd(s)
         except Exception as e:
             err = e
@@ -1270,7 +1408,9 @@ class NixlDramClient:
                 time.monotonic() - t0,
                 old_pid,
                 pid,
-                ", same process: its data is kept" if pid == old_pid else ", a new process: its data is gone",
+                ", same process: its data is kept"
+                if pid == old_pid
+                else ", a new process: its data is gone",
                 conn.next_try - time.monotonic(),
             )
         else:
@@ -1300,12 +1440,32 @@ class NixlDramClient:
         call_many = self.rpc.call_many
         try:
             replies, errors = call_many(
-                {s: ({"op": "hello", "proto": PROTO, "client": self.name, "codecs": hello_codecs}, None)},
+                {
+                    s: (
+                        {
+                            "op": "hello",
+                            "proto": PROTO,
+                            "client": self.name,
+                            "codecs": hello_codecs,
+                        },
+                        None,
+                    )
+                },
                 force_json=True,
             )
         except TypeError:
             replies, errors = call_many(
-                {s: ({"op": "hello", "proto": PROTO, "client": self.name, "codecs": hello_codecs}, None)}
+                {
+                    s: (
+                        {
+                            "op": "hello",
+                            "proto": PROTO,
+                            "client": self.name,
+                            "codecs": hello_codecs,
+                        },
+                        None,
+                    )
+                }
             )
         if errors:
             self._drop_mapping(s)
@@ -1317,7 +1477,11 @@ class NixlDramClient:
             try:
                 self.transport.remove_remote(self.remotes[s])
             except Exception as e:
-                logger.warning("HiCache NIXL DRAM L3: remove of %s's agent: %r", self.service_names[s], e)
+                logger.warning(
+                    "HiCache NIXL DRAM L3: remove of %s's agent: %r",
+                    self.service_names[s],
+                    e,
+                )
             self.remotes[s] = None
         self.remotes[s] = self.transport.add_remote(hello, payload)
         if hasattr(self.rpc, "set_codec") and hasattr(self, "_service_compact_keys"):
@@ -1356,7 +1520,11 @@ class NixlDramClient:
         try:
             self.transport.remove_remote(self.remotes[s])
         except Exception as e:
-            logger.warning("HiCache NIXL DRAM L3: drop of %s's mapping: %r", self.service_names[s], e)
+            logger.warning(
+                "HiCache NIXL DRAM L3: drop of %s's mapping: %r",
+                self.service_names[s],
+                e,
+            )
         self.remotes[s] = None
         self._conn[s].suspect = True
         self._count(dropped_mappings=1)
@@ -1489,7 +1657,11 @@ class NixlDramClient:
                     s, addr, size, crc = rec
                     ep = b["epochs"].get(s)
                     # Only reuse if the shard's pool epoch still matches
-                    if ep is None or self._conn[s].epoch is None or ep == self._conn[s].epoch:
+                    if (
+                        ep is None
+                        or self._conn[s].epoch is None
+                        or ep == self._conn[s].epoch
+                    ):
                         cached[i] = (s, addr, size, crc, ep)
                         hit_any = True
             if hit_any:
@@ -1513,13 +1685,23 @@ class NixlDramClient:
             view = (ctypes.c_uint8 * size).from_address(ptr)
             import torch
 
-            self._host_views.append((ptr, size, torch.frombuffer(view, dtype=torch.uint8)))
+            self._host_views.append(
+                (ptr, size, torch.frombuffer(view, dtype=torch.uint8))
+            )
             self._host_views.sort(key=lambda v: v[0])
             self._row_views.clear()
-            logger.info("HiCache NIXL DRAM L3: host buffer 0x%x (%.2f GiB) not registered (staging mode)", ptr, size / (1 << 30))
+            logger.info(
+                "HiCache NIXL DRAM L3: host buffer 0x%x (%.2f GiB) not registered (staging mode)",
+                ptr,
+                size / (1 << 30),
+            )
             return 0
         if os.environ.get("SGLANG_HICACHE_NIXL_DRAM_SKIP_HOST_REGISTER") == "1":
-            logger.info("HiCache NIXL DRAM L3: host buffer 0x%x (%.2f GiB) NOT registered (SKIP_HOST_REGISTER)", ptr, size / (1 << 30))
+            logger.info(
+                "HiCache NIXL DRAM L3: host buffer 0x%x (%.2f GiB) NOT registered (SKIP_HOST_REGISTER)",
+                ptr,
+                size / (1 << 30),
+            )
             return 0
         ranges = registration_ranges(
             ptr, size, self.page_units.get(ptr, 0), self.cfg.reg_chunk_mib << 20
@@ -1558,11 +1740,21 @@ class NixlDramClient:
         reqs: Dict[int, Tuple[dict, Optional[bytes]]] = {}
         for s, idx in groups.items():
             wkeys = self._wire_keys(s, [keys[i] for i in idx])
-            if want_pin and s < len(self._service_pin_on_lookup) and self._service_pin_on_lookup[s]:
+            if (
+                want_pin
+                and s < len(self._service_pin_on_lookup)
+                and self._service_pin_on_lookup[s]
+            ):
                 tok = self._token()
                 tokens[s] = tok
                 reqs[s] = (
-                    {"op": "exists", "keys": wkeys, "pin": True, "token": tok, "lease_s": lease_s},
+                    {
+                        "op": "exists",
+                        "keys": wkeys,
+                        "pin": True,
+                        "token": tok,
+                        "lease_s": lease_s,
+                    },
                     None,
                 )
             else:
@@ -1655,11 +1847,11 @@ class NixlDramClient:
             }
         epochs = {s: reply.get("epoch") for s, (reply, _) in replies.items()}
         state = self._transfer("WRITE", plans, ptr_parts, size_parts, epochs)
-        put, put_bytes = self._commit(
-            plans, state, keys, tokens, totals, results, crcs
-        )
+        put, put_bytes = self._commit(plans, state, keys, tokens, totals, results, crcs)
         if busy:
-            present = self.batch_is_exist([keys[i] for i in busy], for_write=True, pin_for_read=False)
+            present = self.batch_is_exist(
+                [keys[i] for i in busy], for_write=True, pin_for_read=False
+            )
             for i, p in zip(busy, present):
                 results[i] = 0 if p else ERR_BUSY
             skipped += sum(present)
@@ -1710,7 +1902,11 @@ class NixlDramClient:
                     "token": tokens[s],
                     "keys": self._wire_keys(s, [keys[i] for i, _ in items]),
                     "ok": [state.get(s) == "DONE"] * len(items),
-                    **({"crcs": [crcs[i] for i, _ in items]} if crcs is not None else {}),
+                    **(
+                        {"crcs": [crcs[i] for i, _ in items]}
+                        if crcs is not None
+                        else {}
+                    ),
                 },
                 None,
             )
@@ -1754,9 +1950,16 @@ class NixlDramClient:
         sent_n = 0
         skipped_n = 0
         for s, idx in groups.items():
-            if s < len(self._shard_evicting) and self._service_touch_prefix[s] and self._shard_evicting[s]:
+            if (
+                s < len(self._shard_evicting)
+                and self._service_touch_prefix[s]
+                and self._shard_evicting[s]
+            ):
                 reqs[s] = (
-                    {"op": "touch_prefix", "keys": self._wire_keys(s, [prefix_keys[i] for i in idx])},
+                    {
+                        "op": "touch_prefix",
+                        "keys": self._wire_keys(s, [prefix_keys[i] for i in idx]),
+                    },
                     None,
                 )
                 sent_n += len(idx)
@@ -1822,7 +2025,8 @@ class NixlDramClient:
             sub_groups_rel = self._route(sub_keys)
             # Map back to original key indices
             sub_groups = {
-                s: [uncovered_indices[j] for j in rel] for s, rel in sub_groups_rel.items()
+                s: [uncovered_indices[j] for j in rel]
+                for s, rel in sub_groups_rel.items()
             }
             lookup_tokens = {s: self._token() for s in sub_groups}
             lookup_replies = self._request_all(
@@ -1831,7 +2035,9 @@ class NixlDramClient:
             for s, (reply, _) in lookup_replies.items():
                 epochs[s] = reply.get("epoch")
                 crcs = reply.get("crcs") or [None] * len(sub_groups[s])
-                for i, addr, size, crc in zip(sub_groups[s], reply["addrs"], reply["sizes"], crcs):
+                for i, addr, size, crc in zip(
+                    sub_groups[s], reply["addrs"], reply["sizes"], crcs
+                ):
                     key_crcs[i] = crc
                     if addr < 0:
                         results[i] = ERR_MISSING
@@ -1870,7 +2076,11 @@ class NixlDramClient:
                 seen_tok.add((s, tok))
                 release_pairs.append((s, tok))
         for s, (reply, _) in lookup_replies.items():
-            if reply["addrs"] and max(reply["addrs"]) >= 0 and state.get(s) != "TIMEOUT":
+            if (
+                reply["addrs"]
+                and max(reply["addrs"]) >= 0
+                and state.get(s) != "TIMEOUT"
+            ):
                 tok = lookup_tokens[s]
                 if (s, tok) not in seen_tok:
                     seen_tok.add((s, tok))
@@ -1888,8 +2098,14 @@ class NixlDramClient:
                 pgroups = self._route(prefix_keys)
                 sent_n = skipped_n = 0
                 for s, pidx in pgroups.items():
-                    if s < len(self._shard_evicting) and self._service_touch_prefix[s] and self._shard_evicting[s]:
-                        touch_by_shard[s] = self._wire_keys(s, [prefix_keys[i] for i in pidx])
+                    if (
+                        s < len(self._shard_evicting)
+                        and self._service_touch_prefix[s]
+                        and self._shard_evicting[s]
+                    ):
+                        touch_by_shard[s] = self._wire_keys(
+                            s, [prefix_keys[i] for i in pidx]
+                        )
                         sent_n += len(pidx)
                     else:
                         skipped_n += len(pidx)
@@ -1925,7 +2141,16 @@ class NixlDramClient:
 
         if self.cfg.verify:
             got, got_bytes = self._verify_reads(
-                plans, state, keys, ptr_parts, size_parts, totals, results, key_crcs, got, got_bytes
+                plans,
+                state,
+                keys,
+                ptr_parts,
+                size_parts,
+                totals,
+                results,
+                key_crcs,
+                got,
+                got_bytes,
             )
         self._count(
             gets=got,
@@ -1943,7 +2168,17 @@ class NixlDramClient:
         return results
 
     def _verify_reads(
-        self, plans, state, keys, ptr_parts, size_parts, totals, results, key_crcs, got, got_bytes
+        self,
+        plans,
+        state,
+        keys,
+        ptr_parts,
+        size_parts,
+        totals,
+        results,
+        key_crcs,
+        got,
+        got_bytes,
     ):
         ok = bad = unknown = 0
         first_bad = None
@@ -1990,7 +2225,9 @@ class NixlDramClient:
     def batch_put_from_multi_buffers(self, keys, ptrs, sizes) -> List[int]:
         return self.batch_put_from(keys, ptrs, sizes)
 
-    def batch_get_into_multi_buffers(self, keys, ptrs, sizes, *, prefix_keys=None) -> List[int]:
+    def batch_get_into_multi_buffers(
+        self, keys, ptrs, sizes, *, prefix_keys=None
+    ) -> List[int]:
         return self.batch_get_into(keys, ptrs, sizes, prefix_keys=prefix_keys)
 
     def remove_all(self) -> int:

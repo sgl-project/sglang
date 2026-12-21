@@ -204,7 +204,9 @@ def maybe_build(layer: Module) -> None:
         "FlashInfer TRT-LLM FP8 MoE",
         ENV,
         mode,
-        "E4M3 + fp32 scale per 128x128" if mode == "block" else "MXFP8 E4M3 + UE8M0 per 32",
+        "E4M3 + fp32 scale per 128x128"
+        if mode == "block"
+        else "MXFP8 E4M3 + UE8M0 per 32",
         layer.num_local_experts,
         mib,
     )

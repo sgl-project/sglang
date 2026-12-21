@@ -158,9 +158,18 @@ class _BundleProbe:
 
     def __init__(self):
         self.buf, self.meta, self.rows, self.dropped, self.flushes = None, [], 0, 0, 0
-        self.first_layer, self.fwd, self.t_mem, self.t_flush = None, 0, 0.0, _time_probe.monotonic()
+        self.first_layer, self.fwd, self.t_mem, self.t_flush = (
+            None,
+            0,
+            0.0,
+            _time_probe.monotonic(),
+        )
         self.gpu, self.pid = torch.cuda.current_device(), _os_probe.getpid()
-        self.path = _os_probe.path.join(_PROBE_HIST_DIR, f"expert_hist.g{self.gpu}.p{self.pid}") if _PROBE_HIST_DIR else ""
+        self.path = (
+            _os_probe.path.join(_PROBE_HIST_DIR, f"expert_hist.g{self.gpu}.p{self.pid}")
+            if _PROBE_HIST_DIR
+            else ""
+        )
 
     def __call__(self, layer_id, topk_ids):
         if torch.cuda.is_current_stream_capturing():
@@ -170,7 +179,11 @@ class _BundleProbe:
             self.first_layer = lid
         if lid == self.first_layer:
             self.fwd += 1
-            if _PROBE_MAXMEM and (self.fwd == 1 or self.fwd % 4 == 0 or _time_probe.monotonic() - self.t_mem > 30):
+            if _PROBE_MAXMEM and (
+                self.fwd == 1
+                or self.fwd % 4 == 0
+                or _time_probe.monotonic() - self.t_mem > 30
+            ):
                 self.log_mem("boot" if self.fwd == 1 else "run")
         if _PROBE_HIST_DIR:
             self.record(lid, topk_ids)
@@ -196,10 +209,20 @@ class _BundleProbe:
         ids = topk_ids.reshape(-1).to(torch.int64)
         if self.buf is None:
             _os_probe.makedirs(_PROBE_HIST_DIR, exist_ok=True)
-            self.buf = torch.zeros((self.CAP, self.BINS + 1), dtype=torch.int32, device=ids.device)
+            self.buf = torch.zeros(
+                (self.CAP, self.BINS + 1), dtype=torch.int32, device=ids.device
+            )
         ids = torch.where((ids >= 0) & (ids < self.BINS), ids, self.BINS)
-        self.buf[len(self.meta)].scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
-        self.meta.append((lid, int(topk_ids.shape[0]), int(topk_ids.shape[-1]) if topk_ids.dim() > 1 else 1))
+        self.buf[len(self.meta)].scatter_add_(
+            0, ids, torch.ones_like(ids, dtype=torch.int32)
+        )
+        self.meta.append(
+            (
+                lid,
+                int(topk_ids.shape[0]),
+                int(topk_ids.shape[-1]) if topk_ids.dim() > 1 else 1,
+            )
+        )
         if len(self.meta) == self.CAP or _time_probe.monotonic() - self.t_flush > 30:
             self.flush()
 
@@ -208,7 +231,9 @@ class _BundleProbe:
         self.t_flush = _time_probe.monotonic()
         if n == 0 or not self.path:
             return
-        rows = torch.cat([torch.tensor(self.meta, dtype=torch.int32), self.buf[:n].cpu()], dim=1)
+        rows = torch.cat(
+            [torch.tensor(self.meta, dtype=torch.int32), self.buf[:n].cpu()], dim=1
+        )
         self.buf[:n].zero_()
         with open(self.path + ".bin", "ab") as f:
             f.write(rows.numpy().tobytes())
@@ -217,8 +242,17 @@ class _BundleProbe:
             f.write(
                 '{"bins": %d, "row_len": %d, "fields": ["layer_id", "num_tokens", "top_k", "counts[bins]", "out_of_range"], '
                 '"rows": %d, "dropped": %d, "flushes": %d, "gpu": %d, "pid": %d, "first_layer": %d, "forwards": %d}\n'
-                % (self.BINS, self.BINS + 4, self.rows, self.dropped, self.flushes, self.gpu, self.pid,
-                   -1 if self.first_layer is None else self.first_layer, self.fwd)
+                % (
+                    self.BINS,
+                    self.BINS + 4,
+                    self.rows,
+                    self.dropped,
+                    self.flushes,
+                    self.gpu,
+                    self.pid,
+                    -1 if self.first_layer is None else self.first_layer,
+                    self.fwd,
+                )
             )
         _os_probe.replace(self.path + ".json.tmp", self.path + ".json")
 
@@ -235,6 +269,8 @@ def _bundle_probe_call(layer_id, topk_ids):
 
             atexit.register(_bundle_probe.flush)
     _bundle_probe(layer_id, topk_ids)
+
+
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()

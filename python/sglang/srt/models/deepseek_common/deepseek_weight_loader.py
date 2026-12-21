@@ -90,20 +90,33 @@ def _mla_latent_scale(self_attn) -> float:
         except ImportError:  # trees without the D576 record pool
             d576_enabled = lambda: False  # noqa: E731
         target = 1.0
-        scaled = getattr(self_attn, "use_dsa", False) and ("fp4" in kv_dtype or d576_enabled())
+        scaled = getattr(self_attn, "use_dsa", False) and (
+            "fp4" in kv_dtype or d576_enabled()
+        )
     else:
         try:
             target = float(mode)
         except ValueError:
             target = math.nan
         if not (target > 0 and math.isfinite(target)):
-            raise ValueError(f"SGLANG_MLA_LATENT_SCALE must be 'auto', 'off' or a positive number, got {mode!r}")
+            raise ValueError(
+                f"SGLANG_MLA_LATENT_SCALE must be 'auto', 'off' or a positive number, got {mode!r}"
+            )
         scaled = kv_dtype not in ("auto", "bfloat16", "float16", "float32")
-    norm, proj = getattr(self_attn, "kv_a_layernorm", None), getattr(self_attn.kv_b_proj, "weight", None)
-    if not scaled or norm is None or proj is None or proj.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+    norm, proj = (
+        getattr(self_attn, "kv_a_layernorm", None),
+        getattr(self_attn.kv_b_proj, "weight", None),
+    )
+    if (
+        not scaled
+        or norm is None
+        or proj is None
+        or proj.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
         return 1.0
     rms = norm.weight.float().pow(2).mean().sqrt().item()
     return 2.0 ** round(math.log2(target / rms)) if rms > 0 else 1.0
+
 
 _EXPERT_INPUT_SCALE_RE = re.compile(r"(?:^|\.)experts\.\d+\.w[123]\.input_scale$")
 

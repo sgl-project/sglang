@@ -77,7 +77,9 @@ class TestAirTopPDispatch(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
         self.fi = mock.patch.object(
-            sampling_renorm._flashinfer_sampling, "top_p_renorm_probs", return_value="fi"
+            sampling_renorm._flashinfer_sampling,
+            "top_p_renorm_probs",
+            return_value="fi",
         ).start()
         self.par = mock.patch.object(
             sampling_renorm, "air_top_p_renorm_parallel", return_value="parallel"
@@ -97,11 +99,15 @@ class TestAirTopPDispatch(CustomTestCase):
                 self.assertTrue(sampling_renorm.renorm_deterministic())
                 # top_p_renorm_prob is this function wherever the platform has a fast kernel
                 # (CUDA); on a CPU-only host it is None, so call the dispatch directly.
-                return sampling_renorm._top_p_renorm_prob(probs, top_p, parallel=parallel)
+                return sampling_renorm._top_p_renorm_prob(
+                    probs, top_p, parallel=parallel
+                )
 
     @unittest.skipUnless(torch.cuda.is_available(), "public alias is None without CUDA")
     def test_public_alias_is_the_dispatch(self):
-        self.assertIs(sampling_renorm.top_p_renorm_prob, sampling_renorm._top_p_renorm_prob)
+        self.assertIs(
+            sampling_renorm.top_p_renorm_prob, sampling_renorm._top_p_renorm_prob
+        )
 
     def test_flag_off_keeps_flashinfer(self):
         probs, top_p = _CudaProbs(), torch.full((112,), 0.95)
@@ -128,10 +134,14 @@ class TestAirTopPDispatch(CustomTestCase):
 
     def test_verify_wrapper_opts_in(self):
         probs, top_p = _CudaProbs(), torch.full((112,), 0.95)
-        with mock.patch.object(eagle_utils, "top_p_renorm_prob", sampling_renorm._top_p_renorm_prob):
+        with mock.patch.object(
+            eagle_utils, "top_p_renorm_prob", sampling_renorm._top_p_renorm_prob
+        ):
             with envs.SGLANG_OPT_AIR_TOP_P_PARALLEL.override(True):
                 with get_context().override_server_args(**_FORMAL):
-                    self.assertEqual(eagle_utils._verify_top_p_renorm_prob(probs, top_p), "parallel")
+                    self.assertEqual(
+                        eagle_utils._verify_top_p_renorm_prob(probs, top_p), "parallel"
+                    )
         self.par.assert_called_once_with(probs, top_p)
 
     def test_flag_on_unsupported_inputs_keep_flashinfer(self):
@@ -185,7 +195,11 @@ class TestAirTopPWorkerRecord(CustomTestCase):
         self.enterContext(mock.patch.dict(air._loaded, clear=True))
         # The query must never load, build or allocate.
         self.enterContext(
-            mock.patch.object(air, "load_jit", side_effect=AssertionError("query loaded the JIT module"))
+            mock.patch.object(
+                air,
+                "load_jit",
+                side_effect=AssertionError("query loaded the JIT module"),
+            )
         )
 
     def _readback(self, flag=True):
@@ -195,7 +209,9 @@ class TestAirTopPWorkerRecord(CustomTestCase):
             for name in vars(SchedulerInternalStateController)
             if name.startswith("_add_") and name != "_add_air_top_p"
         }
-        controller = SchedulerInternalStateController(scheduler=SimpleNamespace(), record_step_time=False)
+        controller = SchedulerInternalStateController(
+            scheduler=SimpleNamespace(), record_step_time=False
+        )
         with mock.patch.multiple(SchedulerInternalStateController, **others):
             with envs.SGLANG_OPT_AIR_TOP_P_PARALLEL.override(flag):
                 output = controller.get_internal_state(GetInternalStateReq())
@@ -204,22 +220,40 @@ class TestAirTopPWorkerRecord(CustomTestCase):
 
     def _run_parallel(self, rows):
         real_zeros = torch.zeros
-        with mock.patch.object(air, "reserve_air_top_p_workspace", return_value=(None, 128)), mock.patch.object(
-            air, "_jit_module"
-        ), mock.patch.object(torch, "zeros", side_effect=lambda *a, device=None, **k: real_zeros(*a, **k)), mock.patch.object(
-            torch.cuda, "is_current_stream_capturing", return_value=False
+        with (
+            mock.patch.object(
+                air, "reserve_air_top_p_workspace", return_value=(None, 128)
+            ),
+            mock.patch.object(air, "_jit_module"),
+            mock.patch.object(
+                torch,
+                "zeros",
+                side_effect=lambda *a, device=None, **k: real_zeros(*a, **k),
+            ),
+            mock.patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=False
+            ),
         ):
             air.air_top_p_renorm_parallel(_CudaProbsOn1(rows=rows), 0.95, out=object())
 
     def test_required_target_checked_before_build(self):
         build = air._jit_module.__wrapped__
-        with mock.patch.object(air, "load_jit") as load, mock.patch.object(air, "_module_identity", return_value={}):
-            with mock.patch.object(air, "get_compile_arch", return_value=CompileArch(10, 7, "a")):
+        with (
+            mock.patch.object(air, "load_jit") as load,
+            mock.patch.object(air, "_module_identity", return_value={}),
+        ):
+            with mock.patch.object(
+                air, "get_compile_arch", return_value=CompileArch(10, 7, "a")
+            ):
                 with envs.SGLANG_AIR_TOP_P_REQUIRED_TARGET.override("10.0f"):
-                    with self.assertRaisesRegex(RuntimeError, "'10.7a' != required '10.0f'"):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "'10.7a' != required '10.0f'"
+                    ):
                         build(air.CUDA_FILE)
                 load.assert_not_called()
-            with mock.patch.object(air, "get_compile_arch", return_value=CompileArch(10, 0, "f")):
+            with mock.patch.object(
+                air, "get_compile_arch", return_value=CompileArch(10, 0, "f")
+            ):
                 with envs.SGLANG_AIR_TOP_P_REQUIRED_TARGET.override("10.0f"):
                     build(air.CUDA_FILE)
             load.assert_called_once()
@@ -229,13 +263,34 @@ class TestAirTopPWorkerRecord(CustomTestCase):
         self.assertEqual(record["status"], "OK")
         self.assertFalse(record["flag"])
         self.assertEqual(
-            {k: record[k] for k in ("pid", "device", "tp_rank", "attn_dp_rank", "attn_tp_rank", "pp_rank")},
-            {"pid": os.getpid(), "device": 1, "tp_rank": 5, "attn_dp_rank": 5, "attn_tp_rank": 0, "pp_rank": 0},
+            {
+                k: record[k]
+                for k in (
+                    "pid",
+                    "device",
+                    "tp_rank",
+                    "attn_dp_rank",
+                    "attn_tp_rank",
+                    "pp_rank",
+                )
+            },
+            {
+                "pid": os.getpid(),
+                "device": 1,
+                "tp_rank": 5,
+                "attn_dp_rank": 5,
+                "attn_tp_rank": 0,
+                "pp_rank": 0,
+            },
         )
         self.assertEqual(record["py_sha256"], _sha256(air.__file__))
         self.assertEqual(record["cuh_sha256"], _sha256(air._CUH_PATH))
-        self.assertTrue(record["cuh_path"].endswith("csrc/sampling/air_top_p_parallel.cuh"))
-        self.assertEqual((record["module_status"], record["module"]), ("NOT_LOADED", None))
+        self.assertTrue(
+            record["cuh_path"].endswith("csrc/sampling/air_top_p_parallel.cuh")
+        )
+        self.assertEqual(
+            (record["module_status"], record["module"]), ("NOT_LOADED", None)
+        )
         self.assertIsNone(record["counter_generation"])
         for key in ("calls", "total_rows", "kernel_fallback_rows", "engaged_rows"):
             self.assertEqual(record[key], 0)
@@ -243,18 +298,31 @@ class TestAirTopPWorkerRecord(CustomTestCase):
 
     def test_loaded_identity_and_counters(self):
         tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
-        leaf = tmp / "cuda_10.0f" / "sgl_kernel_jit_sampling_air_top_p_parallel" / "build-abc" / "deps-def"
+        leaf = (
+            tmp
+            / "cuda_10.0f"
+            / "sgl_kernel_jit_sampling_air_top_p_parallel"
+            / "build-abc"
+            / "deps-def"
+        )
         leaf.mkdir(parents=True)
         so = leaf / "sgl_kernel_jit_sampling_air_top_p_parallel.so"
         so.write_bytes(b"fake library")
         nvcc = tmp / "nvcc"
-        nvcc.write_text("#!/bin/sh\necho 'Cuda compilation tools, release 13.0, V13.0.88'\n")
+        nvcc.write_text(
+            "#!/bin/sh\necho 'Cuda compilation tools, release 13.0, V13.0.88'\n"
+        )
         nvcc.chmod(0o755)
         # The identity half of `_jit_module`, with the build stood in.
-        with mock.patch.object(air, "load_jit", return_value="module"), mock.patch.object(
-            air, "_mapped_library", return_value=str(so)
-        ), mock.patch.object(air.toolchain, "device_compiler_path", return_value=str(nvcc)), mock.patch.object(
-            air, "get_compile_arch", return_value=CompileArch(10, 0, "f")
+        with (
+            mock.patch.object(air, "load_jit", return_value="module"),
+            mock.patch.object(air, "_mapped_library", return_value=str(so)),
+            mock.patch.object(
+                air.toolchain, "device_compiler_path", return_value=str(nvcc)
+            ),
+            mock.patch.object(
+                air, "get_compile_arch", return_value=CompileArch(10, 0, "f")
+            ),
         ):
             self.assertEqual(air._jit_module.__wrapped__(air.CUDA_FILE), "module")
         self._run_parallel(112)
@@ -269,14 +337,30 @@ class TestAirTopPWorkerRecord(CustomTestCase):
         self.assertEqual(module["compile_target"], "10.0f")
         self.assertIn("-DSGL_CUDA_ARCH=1000", module["compile_cuda_flags"])
         self.assertIn("-use_fast_math", module["compile_cuda_flags"])
-        self.assertEqual((module["build_key_dir"], module["deps_key_dir"]), ("build-abc", "deps-def"))
-        self.assertEqual((module["so_path"], module["so_sha256"]), (str(so), _sha256(so)))
-        self.assertEqual(module["cuh_sha256_at_load"], first["cuh_sha256"])
-        self.assertEqual((module["nvcc_path"], module["nvcc_sha256"]), (str(nvcc), _sha256(nvcc)))
-        self.assertEqual(module["nvcc_version"], "Cuda compilation tools, release 13.0, V13.0.88")
         self.assertEqual(
-            {k: first[k] for k in ("calls", "total_rows", "kernel_fallback_rows", "engaged_rows")},
-            {"calls": 2, "total_rows": 208, "kernel_fallback_rows": 3, "engaged_rows": 205},
+            (module["build_key_dir"], module["deps_key_dir"]), ("build-abc", "deps-def")
+        )
+        self.assertEqual(
+            (module["so_path"], module["so_sha256"]), (str(so), _sha256(so))
+        )
+        self.assertEqual(module["cuh_sha256_at_load"], first["cuh_sha256"])
+        self.assertEqual(
+            (module["nvcc_path"], module["nvcc_sha256"]), (str(nvcc), _sha256(nvcc))
+        )
+        self.assertEqual(
+            module["nvcc_version"], "Cuda compilation tools, release 13.0, V13.0.88"
+        )
+        self.assertEqual(
+            {
+                k: first[k]
+                for k in ("calls", "total_rows", "kernel_fallback_rows", "engaged_rows")
+            },
+            {
+                "calls": 2,
+                "total_rows": 208,
+                "kernel_fallback_rows": 3,
+                "engaged_rows": 205,
+            },
         )
         self.assertEqual(first["bypass"], {"vocab": {"calls": 1, "rows": 8}})
         self.assertRegex(first["counter_generation"], "^[0-9a-f]{32}$")
@@ -285,9 +369,13 @@ class TestAirTopPWorkerRecord(CustomTestCase):
         self.assertLessEqual(first["wall_time"], second["wall_time"])
 
     def test_error_is_reported_not_zeroed(self):
-        with mock.patch.object(internal_state, "air_top_p_worker_record", side_effect=RuntimeError("boom")):
+        with mock.patch.object(
+            internal_state, "air_top_p_worker_record", side_effect=RuntimeError("boom")
+        ):
             record = self._readback()
-        self.assertEqual((record["status"], record["error"]), ("ERROR", "RuntimeError: boom"))
+        self.assertEqual(
+            (record["status"], record["error"]), ("ERROR", "RuntimeError: boom")
+        )
         self.assertEqual(record["pid"], os.getpid())
         self.assertNotIn("calls", record)
 
@@ -306,15 +394,18 @@ class TestAirTopPWorkerRecord(CustomTestCase):
             }
             with mock.patch.multiple(SchedulerInternalStateController, **others):
                 outputs.append(
-                    SchedulerInternalStateController(SimpleNamespace(), False).get_internal_state(
-                        GetInternalStateReq()
-                    )
+                    SchedulerInternalStateController(
+                        SimpleNamespace(), False
+                    ).get_internal_state(GetInternalStateReq())
                 )
 
         async def communicator(req):
             return outputs
 
-        tm = SimpleNamespace(auto_create_handle_loop=lambda: None, get_internal_state_communicator=communicator)
+        tm = SimpleNamespace(
+            auto_create_handle_loop=lambda: None,
+            get_internal_state_communicator=communicator,
+        )
         states = asyncio.run(TokenizerControlMixin.get_internal_state(tm))
         self.assertEqual([s["air_top_p"]["attn_dp_rank"] for s in states], [0, 1])
         self.assertEqual([s["air_top_p"]["device"] for s in states], [0, 1])

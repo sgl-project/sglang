@@ -130,9 +130,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
             page_indices = (
                 None
                 if self.dsa_drop_wide_page_table
-                else torch.empty(
-                    (bs, max_len), dtype=torch.int32, device=self.device
-                )
+                else torch.empty((bs, max_len), dtype=torch.int32, device=self.device)
             )
             dsa_cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
             dsa_cu_seqlens_k = torch.empty(

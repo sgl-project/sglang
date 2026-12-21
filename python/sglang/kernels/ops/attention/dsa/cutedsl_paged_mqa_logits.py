@@ -252,7 +252,8 @@ class CuteDSLPagedMQALogitsRunner:
         if block_table_strided:
             # Native verify de-expands [B*8, pages] with [::8], without a copy.
             bt_fake = cute.runtime.make_fake_tensor(
-                cutlass.Int32, (sym_B, max_blocks_per_seq),
+                cutlass.Int32,
+                (sym_B, max_blocks_per_seq),
                 stride=(cute.sym_int64(), 1),
             )
         else:

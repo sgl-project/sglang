@@ -66,11 +66,16 @@ def quantize_write(
     n = loc.shape[0]
     k_nope = k_nope.view(n, -1)
     if k_rope is None or k_rope.numel() == 0:
-        k_nope, k_rope = k_nope[:, : HEAD_DIM - RESIDUAL_DIM], k_nope[:, HEAD_DIM - RESIDUAL_DIM :]
+        k_nope, k_rope = (
+            k_nope[:, : HEAD_DIM - RESIDUAL_DIM],
+            k_nope[:, HEAD_DIM - RESIDUAL_DIM :],
+        )
     rows = _rows_2d(kv_rows)
     if page_stride_bytes is None:
         page_stride_bytes = page_size * rows.stride(0)
-    _module().write(rows, loc, k_nope, k_rope.view(n, -1), quant_scale, page_size, page_stride_bytes)
+    _module().write(
+        rows, loc, k_nope, k_rope.view(n, -1), quant_scale, page_size, page_stride_bytes
+    )
 
 
 def gather_dequant(
@@ -108,7 +113,9 @@ def pack_layers(
     at slots ``indices`` (pages * units, device)."""
     if page_stride_bytes is None:
         page_stride_bytes = page_size * row_stride
-    _module().pack(stage, layer_ptrs, indices, 0, row_stride, page_size, page_stride_bytes)
+    _module().pack(
+        stage, layer_ptrs, indices, 0, row_stride, page_size, page_stride_bytes
+    )
 
 
 def unpack_layers(
@@ -124,4 +131,12 @@ def unpack_layers(
     (residual data, residual scales and pad written as 0)."""
     if page_stride_bytes is None:
         page_stride_bytes = page_size * row_stride
-    _module().unpack(stage, layer_ptrs, indices, first_layer, row_stride, page_size, page_stride_bytes)
+    _module().unpack(
+        stage,
+        layer_ptrs,
+        indices,
+        first_layer,
+        row_stride,
+        page_size,
+        page_stride_bytes,
+    )

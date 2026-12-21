@@ -56,9 +56,8 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
-#include <cooperative_groups.h>
-
 #include <cmath>
+#include <cooperative_groups.h>
 #include <cstdint>
 
 namespace sglang {

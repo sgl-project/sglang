@@ -151,7 +151,9 @@ def _fc1kb_ready_mask(base: cute.Pointer) -> Int32:
     # Bit k: all FC1 tiles of K tile k have published. Relaxed loads; callers fence before relying on a set bit.
     mask = Int32(0)
     for k in cutlass.range_constexpr(_FC1KB_K_TILES):
-        if cute.arch.load(base + k, Int32, sem="relaxed", scope="gpu") >= Int32(_FC1KB_TILES_PER_K):
+        if cute.arch.load(base + k, Int32, sem="relaxed", scope="gpu") >= Int32(
+            _FC1KB_TILES_PER_K
+        ):
             mask = mask | Int32(1 << k)
     return mask
 
@@ -169,7 +171,9 @@ def _fc1kb_ld_acquire_v8(base, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
-    return tuple(Int32(llvm.extractvalue(T.i32(), result, [k])) for k in range(_FC1KB_K_TILES))
+    return tuple(
+        Int32(llvm.extractvalue(T.i32(), result, [k])) for k in range(_FC1KB_K_TILES)
+    )
 
 
 @cute.jit
@@ -183,9 +187,7 @@ def _fc1kb_ready_mask_acq(base: cute.Pointer) -> Int32:
     return mask
 
 
-_FC1KB_UNSUPPORTED = (
-    "per-K-tile FC1 readiness supports intermediate 2048 with 64-column FC1 tiles and 256-column FC2 K tiles"
-)
+_FC1KB_UNSUPPORTED = "per-K-tile FC1 readiness supports intermediate 2048 with 64-column FC1 tiles and 256-column FC2 K tiles"
 
 # (module, class, method, [(stock text, replacement), ...]); each stock text occurs exactly once in the method.
 _FC1KB_EDITS = (
@@ -193,7 +195,12 @@ _FC1KB_EDITS = (
         "block_scaled_swap_ab_mega_moe_kernel",
         "BlockScaledSwapAbMegaMoeKernel",
         "_build_device_workspace",
-        (("            (counter_slot_count,),\n", "            (counter_slot_count * _FC1KB_K_TILES,),\n"),),
+        (
+            (
+                "            (counter_slot_count,),\n",
+                "            (counter_slot_count * _FC1KB_K_TILES,),\n",
+            ),
+        ),
     ),
     (
         "block_scaled_swap_ab_fc12_extension",
@@ -255,7 +262,7 @@ _FC1KB_EDITS = (
         (
             (
                 "                counter_pointer = fc1_done_counter_pointer + counter_slot\n"
-                "                iket.range_push(\"tma_token_fc2_wait\")\n"
+                '                iket.range_push("tma_token_fc2_wait")\n'
                 "                spin_wait(\n"
                 "                    counter_pointer,\n"
                 "                    lambda value: value >= fc2_spin_threshold,\n"
@@ -264,7 +271,7 @@ _FC1KB_EDITS = (
                 "                )\n"
                 "                iket.range_pop()\n",
                 "                fc1kb_base = fc1_done_counter_pointer + counter_slot * Int32(_FC1KB_K_TILES)\n"
-                "                iket.range_push(\"tma_token_fc2_wait\")\n"
+                '                iket.range_push("tma_token_fc2_wait")\n'
                 "                # Read every K tile's counter once, unless the scheduler's peek already saw all ready.\n"
                 "                fc1kb_ready = Int32(_FC1KB_ALL)\n"
                 "                if not work_tile.peek_ready:\n"
@@ -310,10 +317,14 @@ def _fc1kb_edits(acquire_v8: bool):
         new_edits = []
         for stock, replacement in edits:
             fences += replacement.count(_FC1KB_FENCE_LINE)
-            replacement = replacement.replace(_FC1KB_FENCE_LINE, "").replace("_fc1kb_ready_mask(", "_fc1kb_ready_mask_acq(")
+            replacement = replacement.replace(_FC1KB_FENCE_LINE, "").replace(
+                "_fc1kb_ready_mask(", "_fc1kb_ready_mask_acq("
+            )
             new_edits.append((stock, replacement))
         if method == "_build_device_workspace":
-            new_edits.append(("            byte_alignment=16,\n", "            byte_alignment=32,\n"))
+            new_edits.append(
+                ("            byte_alignment=16,\n", "            byte_alignment=32,\n")
+            )
         out.append((module_name, class_name, method, tuple(new_edits)))
     assert fences == 2, fences
     return tuple(out)
@@ -322,7 +333,9 @@ def _fc1kb_edits(acquire_v8: bool):
 def _fc1kb_method_source(source: str, method: str) -> str:
     """One method of a module's class (decorators included), at class indentation."""
     lines = source.splitlines(keepends=True)
-    head = next(i for i, line in enumerate(lines) if line.startswith(f"    def {method}("))
+    head = next(
+        i for i, line in enumerate(lines) if line.startswith(f"    def {method}(")
+    )
     start = head
     while lines[start - 1].startswith("    @"):
         start -= 1
@@ -337,17 +350,26 @@ def _fc1kb_rebuild(module_name: str, class_name: str, method: str, edits) -> Non
     from cutlass.cutlass_dsl import Int64
     from sources.helpers.ptx_helpers import red_async_add_release_gpu_s32
 
-    module = importlib.import_module("sources.kernel_src.rubin.inference.mega." + module_name)
+    module = importlib.import_module(
+        "sources.kernel_src.rubin.inference.mega." + module_name
+    )
     with open(module.__file__) as f:
         text = _fc1kb_method_source(f.read(), method)
     for stock, replacement in edits:
         if text.count(stock) != 1:
-            raise RuntimeError(f"{module_name}.{method}: expected one {stock.strip()[:80]!r}, found {text.count(stock)}")
+            raise RuntimeError(
+                f"{module_name}.{method}: expected one {stock.strip()[:80]!r}, found {text.count(stock)}"
+            )
         text = text.replace(stock, replacement)
-    text = "".join(line[4:] if line.startswith("    ") else line for line in text.splitlines(keepends=True))
+    text = "".join(
+        line[4:] if line.startswith("    ") else line
+        for line in text.splitlines(keepends=True)
+    )
     # CuTe DSL reads a jit function's source when it traces it: the edited method lives in a real file.
     digest = hashlib.sha256(text.encode()).hexdigest()[:16]
-    path = os.path.join(tempfile.gettempdir(), f"sglang_sm107_fc1kb_{method}_{digest}.py")
+    path = os.path.join(
+        tempfile.gettempdir(), f"sglang_sm107_fc1kb_{method}_{digest}.py"
+    )
     if not os.path.exists(path):
         staging = f"{path}.{os.getpid()}"
         with open(staging, "w") as f:
@@ -385,7 +407,9 @@ def install_sm107_megamoe_fc1_kblock_wait(acquire_v8: bool = False) -> None:
     if _fc1_kblock_wait_installed == mode:
         return
     if _fc1_kblock_wait_installed is not None:
-        raise RuntimeError(f"per-K-tile FC1 readiness is installed as {_fc1_kblock_wait_installed}, not {mode}")
+        raise RuntimeError(
+            f"per-K-tile FC1 readiness is installed as {_fc1_kblock_wait_installed}, not {mode}"
+        )
     for module_name, class_name, method, edits in _fc1kb_edits(acquire_v8):
         _fc1kb_rebuild(module_name, class_name, method, edits)
     _fc1_kblock_wait_installed = mode

@@ -67,8 +67,8 @@ _COMPILED: dict = {}
 def probe_latency(b0, b1, ctas: int, hops: int, slot: int):
     """``(sm, cycles over die 0's buffer, cycles over die 1's)`` of each of ``ctas`` CTAs (``locality._chain`` buffers);
     synchronizes the device."""
-    import torch
     import cuda.bindings.driver as cuda
+    import torch
 
     dev = b0.device
     out = torch.full((ctas, 3), -1, dtype=torch.int64, device=dev)

@@ -46,6 +46,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
 )
+from sglang.srt.mem_cache import dsa_trtrow_d
 from sglang.srt.mem_cache.allocation_sizing import (
     get_mamba_tracking_slots,
     get_req_to_token_extra_context_len,
@@ -69,7 +70,6 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     select_dsv4_kv_layout,
 )
-from sglang.srt.mem_cache import dsa_trtrow_d
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (

@@ -27,9 +27,11 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence,
 import zmq
 
 if TYPE_CHECKING:
-    from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
+    from sglang.srt.disaggregation.decode import DecodeRequest
 
 logger = logging.getLogger(__name__)
+
+
 # Handoff target by each rank's binding resource, max(committed, kv usage x cap)
 # in request units, not committed alone (SGLANG_D_LATEBIND_DOMINANT=1).
 def _latebind_dominant_enabled() -> bool:
@@ -39,8 +41,10 @@ def _latebind_dominant_enabled() -> bool:
         "yes",
     )
 
+
 def _decide_sample_n() -> int:
     return int(os.environ.get("SGLANG_D_REQ_TIMELINE", "0") or "0")
+
 
 # Gathered row: (committed, kv_usage_permille, handoff_target_since_last_sync).
 NUM_LOAD_COLUMNS = 3
@@ -256,8 +260,8 @@ class DecodeLateBinding:
         # rid -> handoff, consumed by _create_receiver_and_enqueue on the target.
         self.incoming: Dict[str, LateBindingHandoff] = {}
         # Target fences: cancelled ids, and ids enqueued here (-> rid).
-        self.cancelled: "OrderedDict[str, float]" = OrderedDict()
-        self.enqueued: "OrderedDict[str, str]" = OrderedDict()
+        self.cancelled: OrderedDict[str, float] = OrderedDict()
+        self.enqueued: OrderedDict[str, str] = OrderedDict()
         # (AbortReq, time.time()) recently seen, for requests aborted in transit.
         self.recent_aborts: List[Tuple[Any, float]] = []
         # Source: terminal failure of a timed-out handoff (handoff, owner ctx).
@@ -305,7 +309,7 @@ class DecodeLateBinding:
         self.sent_to = -1
 
     # -- decision ------------------------------------------------------------
-    def decide(self, decode_req: "DecodeRequest") -> Optional[int]:
+    def decide(self, decode_req: DecodeRequest) -> Optional[int]:
         """Called when a prealloc request first becomes ready, before allocation."""
         if decode_req.late_binding_hops > 0:
             return None  # cap: one handoff per request
@@ -394,7 +398,9 @@ class DecodeLateBinding:
             time.sleep(0.01)
         missing = [r for r in others if r not in self.connected]
         if missing:
-            logger.warning("Late binding: DP%d not yet connected to %s", self.dp_rank, missing)
+            logger.warning(
+                "Late binding: DP%d not yet connected to %s", self.dp_rank, missing
+            )
 
     def _send_bytes(self, dp_rank: int, data: bytes) -> bool:
         """Never blocks: a full queue, an unconnected peer or any socket error
@@ -425,12 +431,19 @@ class DecodeLateBinding:
         self.pending_acks[handoff.handoff_id] = (handoff, time.monotonic(), owner)
         return True
 
-    def _enqueue_out(self, dp_rank: int, kind: str, handoff_id: str, obj, lifetime: float) -> None:
+    def _enqueue_out(
+        self, dp_rank: int, kind: str, handoff_id: str, obj, lifetime: float
+    ) -> None:
         box = self.outbox.setdefault(dp_rank, deque())
         if len(box) >= MAX_OUTBOX:
             _, old_kind, old_id, _ = box.popleft()
             self.stats[f"{old_kind}_send_fail"] += 1
-            logger.error("Late binding: outbox to DP%d full, dropped %s %s", dp_rank, old_kind, old_id)
+            logger.error(
+                "Late binding: outbox to DP%d full, dropped %s %s",
+                dp_rank,
+                old_kind,
+                old_id,
+            )
         data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
         box.append((time.monotonic() + lifetime, kind, handoff_id, data))
         self.flush_outbox()
@@ -511,9 +524,7 @@ class DecodeLateBinding:
             return
         if ack.ok:
             self.stats["handoff_acked"] += 1
-            self.stats["handoff_ack_us_sum"] += int(
-                (time.monotonic() - entry[1]) * 1e6
-            )
+            self.stats["handoff_ack_us_sum"] += int((time.monotonic() - entry[1]) * 1e6)
         else:
             self.stats["handoff_refused"] += 1
             logger.error(
@@ -564,7 +575,7 @@ class DecodeLateBinding:
                     del handed[room]
 
     # -- target fences -------------------------------------------------------
-    def _remember(self, table: "OrderedDict", key: str, value) -> None:
+    def _remember(self, table: OrderedDict, key: str, value) -> None:
         table[key] = value
         while len(table) > MAX_FENCED_IDS:
             table.popitem(last=False)

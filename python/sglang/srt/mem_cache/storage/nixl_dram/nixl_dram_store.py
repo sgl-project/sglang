@@ -10,9 +10,9 @@ The object layout, key names and batching remain 100% compatible with ``Mooncake
     (0% overhead when L3 shards are under capacity).
 """
 
+import dataclasses
 import logging
 import threading
-import dataclasses
 from typing import Any, List, Optional, Sequence
 
 try:
@@ -42,14 +42,18 @@ from sglang.srt.mem_cache.storage.nixl_dram.nixl_dram_client import (
 logger = logging.getLogger(__name__)
 
 
-def resolve_nvlink_device(config: NixlDramConfig, engine_gpu_id: Optional[int]) -> NixlDramConfig:
+def resolve_nvlink_device(
+    config: NixlDramConfig, engine_gpu_id: Optional[int]
+) -> NixlDramConfig:
     """The nvlink transport must import with the GPU this engine process runs on: return the settings with that
     device, and refuse settings that name another one (a stage importing with a neighbour's GPU would create a
     context there)."""
     if config.transport != "nvlink":
         return config
     if engine_gpu_id is None:
-        raise ValueError("nixl_dram_transport nvlink needs the engine's GPU (runtime context gpu_id is not set)")
+        raise ValueError(
+            "nixl_dram_transport nvlink needs the engine's GPU (runtime context gpu_id is not set)"
+        )
     if config.nvlink_device not in (-1, engine_gpu_id):
         raise ValueError(
             f"nixl_dram_nvlink_device {config.nvlink_device} is not this process's GPU {engine_gpu_id}"
@@ -72,7 +76,9 @@ class HiCacheNixlDram(MooncakeStore):
         if client is None and self.config.transport == "nvlink":
             from sglang.srt.runtime_context import get_device
 
-            self.config = resolve_nvlink_device(config=self.config, engine_gpu_id=get_device().gpu_id)
+            self.config = resolve_nvlink_device(
+                config=self.config, engine_gpu_id=get_device().gpu_id
+            )
         self.store = client if client is not None else NixlDramClient(self.config)
         self._op_tls = threading.local()
 
@@ -159,7 +165,10 @@ class HiCacheNixlDram(MooncakeStore):
         page_size = getattr(pool, "page_size", 0)
         if not self.config.reg_chunk_mib or not page_size:
             return
-        buffers = [getattr(pool, "kv_buffer", None), *self._iter_host_pool_buffers(pool)]
+        buffers = [
+            getattr(pool, "kv_buffer", None),
+            *self._iter_host_pool_buffers(pool),
+        ]
         self.store.set_page_units(
             {
                 b.data_ptr(): page_size * b.stride(0) * b.element_size()
@@ -254,7 +263,9 @@ class HiCacheNixlDram(MooncakeStore):
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> PoolTransferResult:
         # Release any stale unconsumed lookup leases from an earlier declined probe before probing anew
-        if self.config.reuse_lookup_lease and hasattr(self.store, "release_lookup_leases"):
+        if self.config.reuse_lookup_lease and hasattr(
+            self.store, "release_lookup_leases"
+        ):
             self.store.release_lookup_leases()
         prev = getattr(self._op_tls, "in_read_exists", False)
         self._op_tls.in_read_exists = True
@@ -272,7 +283,9 @@ class HiCacheNixlDram(MooncakeStore):
         host_indices,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> List[bool]:
-        raw_prefix = getattr(extra_info, "prefix_keys", None) if extra_info is not None else None
+        raw_prefix = (
+            getattr(extra_info, "prefix_keys", None) if extra_info is not None else None
+        )
         self._op_tls.pending_prefix_keys = self._format_prefix_keys(raw_prefix, None)
         try:
             return super().batch_get_v1(keys, host_indices, extra_info)
@@ -284,8 +297,12 @@ class HiCacheNixlDram(MooncakeStore):
         transfers: List[PoolTransfer],
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> dict:
-        raw_prefix = getattr(extra_info, "prefix_keys", None) if extra_info is not None else None
-        self._op_tls.pending_prefix_keys = self._format_prefix_keys(raw_prefix, transfers)
+        raw_prefix = (
+            getattr(extra_info, "prefix_keys", None) if extra_info is not None else None
+        )
+        self._op_tls.pending_prefix_keys = self._format_prefix_keys(
+            raw_prefix, transfers
+        )
         try:
             return super().batch_get_v2(transfers, extra_info)
         finally:

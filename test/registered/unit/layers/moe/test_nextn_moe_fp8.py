@@ -124,7 +124,7 @@ class TestRun(CustomTestCase):
         with mock.patch.object(m, "quant_info", return_value=info):
             out = m.run(object(), runner, self._dispatch(torch.tensor(3)))
         self.assertEqual(out, "out")
-        (dispatch, got), = runner.calls
+        ((dispatch, got),) = runner.calls
         self.assertIs(got, info)
         # the BF16 MoE ignores num_token_non_padded; the FP8 call must not materialize top-k
         self.assertIsNone(dispatch.topk_output.num_token_non_padded)

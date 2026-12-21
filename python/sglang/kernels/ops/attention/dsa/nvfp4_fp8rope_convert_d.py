@@ -45,4 +45,6 @@ def convert_trtrow_to_records(
     recip_scale: bool = True,
 ) -> None:
     m = _module()
-    (m.convert if recip_scale else m.convert_div)(src, dst, src_rows, dst_rows, global_dequant_scale)
+    (m.convert if recip_scale else m.convert_div)(
+        src, dst, src_rows, dst_rows, global_dequant_scale
+    )

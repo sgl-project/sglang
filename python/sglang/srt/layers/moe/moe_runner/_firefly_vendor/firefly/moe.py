@@ -86,12 +86,14 @@ from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any, NamedTuple
 
-import torch
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import torch
 from cutlass.cute.runtime import make_ptr
 
+from . import locality
+from . import schedule_sm107 as rubin
 from .activation import as_activation, is_gated
 from .direct import DirectGemm, make_direct_descriptors
 from .gemm import GroupedGemm, MaxnregPatchUnused
@@ -116,8 +118,6 @@ from .schedule import (
     weight_evict,
 )
 from .weights import check_weights, view_weights
-from . import locality
-from . import schedule_sm107 as rubin
 
 
 def _require(ok, message, exc=ValueError):

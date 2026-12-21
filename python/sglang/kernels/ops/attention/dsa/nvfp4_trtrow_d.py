@@ -33,7 +33,7 @@ def _module(use_pdl: bool) -> Module:
         raise RuntimeError("The NVFP4 TRT-row D kernels require SM10x")
     args = make_cpp_args(use_pdl)
     return load_jit(
-        "nvfp4_trtrow_d_ug_wgen_sm10x",   # union v3 + mode + W 6/7/8 fixed instances (new name: never load a stale build)
+        "nvfp4_trtrow_d_ug_wgen_sm10x",  # union v3 + mode + W 6/7/8 fixed instances (new name: never load a stale build)
         *args,
         cuda_files=[
             "dsa/nvfp4_trtrow_d_writer.cuh",
@@ -146,7 +146,10 @@ def dedup_gather(
         # req_pool_indices keeps the padded batch. Gather per row instead (no dedup): same picks, same FP8 rows.
         req_pool_indices = _rows_expand(req_pool_indices, rows_per_req, num_rows)
         if seq_lens.shape[0] != num_rows:
-            per_req = seq_lens.shape[0] * rows_per_req >= num_rows and seq_lens.shape[0] < num_rows
+            per_req = (
+                seq_lens.shape[0] * rows_per_req >= num_rows
+                and seq_lens.shape[0] < num_rows
+            )
             seq_lens = _rows_expand(seq_lens, rows_per_req if per_req else 1, num_rows)
         rows_per_req, mode, parity, stats = 1, 0, parity, None
     _module(is_arch_support_pdl()).dedup_gather(

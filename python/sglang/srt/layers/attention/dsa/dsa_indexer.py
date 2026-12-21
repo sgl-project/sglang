@@ -105,7 +105,9 @@ _is_hip = is_hip()
 # identical to one where it is on, and an A/B measures two identical arms.
 _FUSED_DECLINE_LOGGED: set = set()
 
-_SKIP_DEAD_CU = os.environ.get("SGLANG_DSA_SKIP_DEAD_CU", "0")  # 1: pass the destination slice into topk_transform (see dsa_indexer_metadata)
+_SKIP_DEAD_CU = os.environ.get(
+    "SGLANG_DSA_SKIP_DEAD_CU", "0"
+)  # 1: pass the destination slice into topk_transform (see dsa_indexer_metadata)
 
 
 def _decline_fused(reason: str) -> None:
@@ -309,7 +311,9 @@ def _mqa_logits_balanced(q, kv, w, ks, ke):
     if kv[1].dtype != torch.float32:  # MX / other scale layouts keep the stock call
         return deep_gemm.fp8_mqa_logits(q, kv, w, ks, ke, clean_logits=False)
     meta = deep_gemm.get_mqa_logits_metadata_legacy(ks, ke, kv[0].shape[0], q.shape[1])
-    return deep_gemm.fp8_fp4_mqa_logits_legacy(q, kv, w, ks, ke, False, 0, torch.float, meta)
+    return deep_gemm.fp8_fp4_mqa_logits_legacy(
+        q, kv, w, ks, ke, False, 0, torch.float, meta
+    )
 
 
 def warmup_mqa_logits_balanced(device, num_heads=32, head_dim=128):
@@ -406,7 +410,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.sm_count = resolve_num_sms()
             self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)
             if _MQA_LOGITS_BALANCED:
-                warmup_mqa_logits_balanced(torch.cuda.current_device(), self.n_heads, self.head_dim)
+                warmup_mqa_logits_balanced(
+                    torch.cuda.current_device(), self.n_heads, self.head_dim
+                )
             pp_size = get_parallel().pp_size
             self.logits_with_pp_recv = (
                 pp_size > 1 and not get_parallel().pp_group.is_last_rank
@@ -1636,9 +1642,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     attn_metadata, "cap8_paged_mqa_schedule_metadata", None
                 )
                 use_cap8 = get_platform().is_sm100 and can_use_cutedsl_cap8(
-                    q_fp8, kv_cache_fp8, weights, cap8_lengths, cap8_schedule,
-                    block_tables, max_seq_len, B=B, next_n=next_n,
-                    q_offset=q_offset, extend_lens=extend_lens,
+                    q_fp8,
+                    kv_cache_fp8,
+                    weights,
+                    cap8_lengths,
+                    cap8_schedule,
+                    block_tables,
+                    max_seq_len,
+                    B=B,
+                    next_n=next_n,
+                    q_offset=q_offset,
+                    extend_lens=extend_lens,
                     graph_query_group_size=getattr(
                         attn_metadata, "cap8_graph_query_group_size", None
                     ),
@@ -1648,8 +1662,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     self._cap8_logged = True
                     logger.info("DSA cap8 logits engaged: next_n=%d", next_n)
                 logits = cutedsl_paged_mqa_logits_cap8(
-                    q_fp8, kv_cache_fp8, weights, cap8_lengths, block_tables,
-                    cap8_schedule, max_seq_len, B=B, next_n=next_n,
+                    q_fp8,
+                    kv_cache_fp8,
+                    weights,
+                    cap8_lengths,
+                    block_tables,
+                    cap8_schedule,
+                    max_seq_len,
+                    B=B,
+                    next_n=next_n,
                 )
             else:
                 logits = deepgemm_paged_mqa_logits_native(

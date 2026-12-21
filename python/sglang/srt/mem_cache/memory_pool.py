@@ -5815,7 +5815,9 @@ class DSATRTRowNVFP4TokenToKVPool(DSATokenToKVPool):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
         rows = self.kv_buffer[layer_id - self.start_layer]
-        return rows.view(rows.shape[0], self.nvfp4_row_stride), self.kv_global_dequant_scale
+        return rows.view(
+            rows.shape[0], self.nvfp4_row_stride
+        ), self.kv_global_dequant_scale
 
 
 class DSAFp8RopeRecordTokenToKVPool(DSATRTRowNVFP4TokenToKVPool):
@@ -5834,7 +5836,9 @@ class DSAFp8RopeRecordTokenToKVPool(DSATRTRowNVFP4TokenToKVPool):
         DSATokenToKVPool._create_buffers(self)
         # Records carry no global scale; the writer takes this one and ignores it.
         self.kv_global_dequant_scale = None
-        self.kv_global_quant_scale = torch.ones(1, dtype=torch.float32, device=self.device)
+        self.kv_global_quant_scale = torch.ones(
+            1, dtype=torch.float32, device=self.device
+        )
         logger.info(
             f"DSA_D576_INPLACE pool rows={self.size + self.page_size} "
             f"bytes_per_row={FP8ROPE_RECORD_BYTES} layers={self.layer_num}"
@@ -6759,7 +6763,11 @@ class DSANVFP4TokenToKVPool(DSATokenToKVPool):
                 cache_k_rope,
                 self.kv_global_quant_scale,
             )
-        if _P_ROW_CHECK[0] > 0 and not self.p_records and not torch.cuda.is_current_stream_capturing():
+        if (
+            _P_ROW_CHECK[0] > 0
+            and not self.p_records
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             # Proof-only (SGLANG_DSA_P_ROW_CHECK=N): the fixed global scale clips 16-blocks whose amax exceeds 100.
             _P_ROW_CHECK[0] -= 1
             kn = cache_k_nope.reshape(cache_k_nope.shape[0], -1).float()
@@ -6768,7 +6776,11 @@ class DSANVFP4TokenToKVPool(DSATokenToKVPool):
             logger.info(
                 "DSA_P_ROW_CHECK layer=%s tokens=%d nope_amax_max=%.4g nope_block_amax_p50=%.4g blocks_over_100=%d "
                 "rope_amax_max=%.4g",
-                layer_id, kn.shape[0], amax.max().item(), amax.median().item(), int((amax > 100).sum()),
+                layer_id,
+                kn.shape[0],
+                amax.max().item(),
+                amax.median().item(),
+                int((amax > 100).sum()),
                 kr.abs().max().item(),
             )
 
@@ -6789,7 +6801,9 @@ class DSANVFP4TokenToKVPool(DSATokenToKVPool):
         P variant RoPEs q_pe and k_pe (GPT-J), writes FP8 q into ``q_out`` and the same record bytes as write_records."""
         assert self.p_records and not get_parallel().dcp_enabled
         loc, _, _ = unwrap_write_loc(loc_info)
-        self._check_physical_write_loc(loc_info, "set_mla_kv_buffer_fused_q (DSA-NVFP4)")
+        self._check_physical_write_loc(
+            loc_info, "set_mla_kv_buffer_fused_q (DSA-NVFP4)"
+        )
         maybe_detect_oob(
             loc, 0, self.size + self.page_size, "set_mla_kv_buffer_fused_q (DSA-NVFP4)"
         )
@@ -6805,13 +6819,24 @@ class DSANVFP4TokenToKVPool(DSATokenToKVPool):
             _P_RECORDS_FUSED_Q_LOGGED[0] = True
             logger.info(
                 "DSA_P_RECORDS_FUSED_Q engaged layer=%d tokens=%d heads_per_warp=%d",
-                layer_id, loc.shape[0], HEADS_PER_WARP,
+                layer_id,
+                loc.shape[0],
+                HEADS_PER_WARP,
             )
         # reserved_skip_index=-1 and page_size 1, as write_records is called above. The 1.0 scale is ignored by
         # the record path; passing it avoids the wrapper's per-call torch.ones launch.
         rope_quantize_write_record(
-            q_nope, q_pe, cache_k_nope, cache_k_pe, cos_sin_cache, positions, loc, q_out,
-            self.kv_buffer[self._local_layer_idx(layer_id)], self.kv_global_quant_scale, reserved_skip_index=-1,
+            q_nope,
+            q_pe,
+            cache_k_nope,
+            cache_k_pe,
+            cos_sin_cache,
+            positions,
+            loc,
+            q_out,
+            self.kv_buffer[self._local_layer_idx(layer_id)],
+            self.kv_global_quant_scale,
+            reserved_skip_index=-1,
         )
 
     def get_nvfp4_mla_buffers(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:

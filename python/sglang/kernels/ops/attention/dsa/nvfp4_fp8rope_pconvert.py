@@ -39,26 +39,57 @@ def _module() -> Module:
 
 def pointer_table(tensors: Sequence[torch.Tensor], device) -> torch.Tensor:
     """int64 device array of the tensors' data pointers (built once per pool; one H2D copy)."""
-    return torch.tensor([t.data_ptr() for t in tensors], dtype=torch.int64).to(device, non_blocking=False)
+    return torch.tensor([t.data_ptr() for t in tensors], dtype=torch.int64).to(
+        device, non_blocking=False
+    )
 
 
 def convert_pages_to_records(
-    src_bases, dst_bases, src_pages, dst_pages,
-    src_page_stride: int = 64 * 368, dst_page_stride: int = 64 * 352, rows_per_page: int = 64,
-    max_ctas: int = 0, global_dequant_scale: float = GLOBAL_DEQUANT_SCALE, recip_scale: bool = True,
+    src_bases,
+    dst_bases,
+    src_pages,
+    dst_pages,
+    src_page_stride: int = 64 * 368,
+    dst_page_stride: int = 64 * 352,
+    rows_per_page: int = 64,
+    max_ctas: int = 0,
+    global_dequant_scale: float = GLOBAL_DEQUANT_SCALE,
+    recip_scale: bool = True,
 ) -> None:
     m = _module()
     (m.convert if recip_scale else m.convert_div)(
-        src_bases, dst_bases, src_pages, dst_pages, src_page_stride, dst_page_stride, rows_per_page, max_ctas, global_dequant_scale
+        src_bases,
+        dst_bases,
+        src_pages,
+        dst_pages,
+        src_page_stride,
+        dst_page_stride,
+        rows_per_page,
+        max_ctas,
+        global_dequant_scale,
     )
 
 
 def convert_rows_to_records_bulk(
-    src_ptrs: torch.Tensor, dst: torch.Tensor, src_pages: torch.Tensor,
-    *, page_stride_bytes: int = 64 * 368, rows_per_page: int = 64,
-    global_dequant_scale: float = GLOBAL_DEQUANT_SCALE, max_ctas: int = 0, recip_scale: bool = True,
+    src_ptrs: torch.Tensor,
+    dst: torch.Tensor,
+    src_pages: torch.Tensor,
+    *,
+    page_stride_bytes: int = 64 * 368,
+    rows_per_page: int = 64,
+    global_dequant_scale: float = GLOBAL_DEQUANT_SCALE,
+    max_ctas: int = 0,
+    recip_scale: bool = True,
 ) -> None:
     """P send path. src_ptrs int64 [L] (device): per-layer pool base pointers (uint8 [slots, 368], 64-row pages); dst uint8 [L, n_pages, rows_per_page*352] contiguous staging;
     src_pages int64 [n_pages] (device). dst[l][i][r] = record(row r of page src_pages[i] in layer l). Launches on the current stream, no host sync. max_ctas 0 = auto (one persistent CTA per SM); source pools and pages 16-byte aligned (page stride 23552)."""
     m = _module()
-    (m.psend if recip_scale else m.psend_div)(src_ptrs, dst, src_pages, page_stride_bytes, rows_per_page, max_ctas, global_dequant_scale)
+    (m.psend if recip_scale else m.psend_div)(
+        src_ptrs,
+        dst,
+        src_pages,
+        page_stride_bytes,
+        rows_per_page,
+        max_ctas,
+        global_dequant_scale,
+    )

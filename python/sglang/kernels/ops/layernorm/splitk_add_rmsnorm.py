@@ -39,9 +39,7 @@ def _jit_module(hidden: int, split_k: int) -> Module:
         "splitk_add_rmsnorm",
         *args,
         cuda_files=["elementwise/splitk_add_rmsnorm.cuh"],
-        cuda_wrappers=[
-            ("splitk_add_rmsnorm", f"SplitKAddRMSNormKernel<{args}>::run")
-        ],
+        cuda_wrappers=[("splitk_add_rmsnorm", f"SplitKAddRMSNormKernel<{args}>::run")],
     )
 
 

@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit, make_cpp_args
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -55,4 +60,12 @@ def write_records(
     rows = kv_rows.view(kv_rows.shape[0], kv_rows.shape[-1])
     if page_stride_bytes is None:
         page_stride_bytes = page_size * rows.stride(0)
-    _module(is_arch_support_pdl()).write(rows, loc, k_nope, k_pe.view(n, -1), reserved_skip_index, page_size, page_stride_bytes)
+    _module(is_arch_support_pdl()).write(
+        rows,
+        loc,
+        k_nope,
+        k_pe.view(n, -1),
+        reserved_skip_index,
+        page_size,
+        page_stride_bytes,
+    )

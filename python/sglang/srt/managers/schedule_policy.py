@@ -311,9 +311,7 @@ class SchedulePolicy:
                     waiting_queue, temporary_deprioritized, processed_tokens
                 )
             elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
-                self._sort_by_shortest_prefill(
-                    waiting_queue, temporary_deprioritized
-                )
+                self._sort_by_shortest_prefill(waiting_queue, temporary_deprioritized)
                 self._shortest_prefill_calls += 1
                 if waiting_queue and self._shortest_prefill_calls % 128 == 1:
                     self._log_shortest_prefill(waiting_queue)

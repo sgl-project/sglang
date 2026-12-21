@@ -60,16 +60,16 @@ def _reset_env_cache_for_test() -> None:
 
 @triton.jit
 def _dep16_mla_qkv_a_rmsnorm_kvstore_kernel(
-    src_ptr,            # [M, 2624] bf16 (SPLIT_K==0) or [SPLIT_K, M, 2624] fp32 (SPLIT_K>0)
+    src_ptr,  # [M, 2624] bf16 (SPLIT_K==0) or [SPLIT_K, M, 2624] fp32 (SPLIT_K>0)
     latent_kv_out_ptr,  # [M, 576] bf16 (written only when SPLIT_K > 0)
-    q_out_ptr,          # [M, 2048] bf16
-    k_nope_out_ptr,     # [M, 512] bf16
-    kv_buf_ptr,         # [N_slots, 1, 576] float8_e4m3fn
-    loc_ptr,            # [M] int32/int64
-    pos_ptr,            # [M] int32/int64
-    cos_sin_ptr,        # [max_pos, 64] fp32 (cos=[0:32], sin=[32:64])
-    q_weight_ptr,       # [2048] bf16
-    kv_weight_ptr,      # [512] bf16
+    q_out_ptr,  # [M, 2048] bf16
+    k_nope_out_ptr,  # [M, 512] bf16
+    kv_buf_ptr,  # [N_slots, 1, 576] float8_e4m3fn
+    loc_ptr,  # [M] int32/int64
+    pos_ptr,  # [M] int32/int64
+    cos_sin_ptr,  # [max_pos, 64] fp32 (cos=[0:32], sin=[32:64])
+    q_weight_ptr,  # [2048] bf16
+    kv_weight_ptr,  # [512] bf16
     src_row_stride,
     src_split_stride,
     kv_buf_row_stride,
@@ -81,7 +81,9 @@ def _dep16_mla_qkv_a_rmsnorm_kvstore_kernel(
     USE_PDL: tl.constexpr,
 ):
     row = tl.program_id(0)
-    part = tl.program_id(1)  # 0 = Q (2048), 1 = KV (512) + KPE RoPE (64) + FP8 KV scatter
+    part = tl.program_id(
+        1
+    )  # 0 = Q (2048), 1 = KV (512) + KPE RoPE (64) + FP8 KV scatter
 
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -104,7 +106,9 @@ def _dep16_mla_qkv_a_rmsnorm_kvstore_kernel(
         q_rstd = tl.math.rsqrt(tl.sum(q_f32 * q_f32, axis=0) / 2048.0 + q_eps)
         q_w = tl.load(q_weight_ptr + q_offs).to(tl.float32)
         # Match stock mla_qkv_a_rmsnorm.py: (xf * w * rstd) rounds once.
-        tl.store(q_out_ptr + row * 2048 + q_offs, (q_f32 * q_w * q_rstd).to(tl.bfloat16))
+        tl.store(
+            q_out_ptr + row * 2048 + q_offs, (q_f32 * q_w * q_rstd).to(tl.bfloat16)
+        )
     else:
         kv_offs = tl.arange(0, 512)
         half = tl.arange(0, 32)

@@ -279,7 +279,11 @@ class L2TransferEngine:
             layer_id: [self._local_layer(t, primary, layer_id) for t in transfers]
             for layer_id in range(transfer_layer_id_max)
         }
-        active = [l for l in range(transfer_layer_id_max) if any(x is not None for x in local[l])]
+        active = [
+            l
+            for l in range(transfer_layer_id_max)
+            if any(x is not None for x in local[l])
+        ]
         groups = pagewise_groups()
         size = -(-len(active) // groups) if active else 0
         done = 0

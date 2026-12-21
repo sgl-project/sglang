@@ -7,11 +7,11 @@ from typing import Callable, List, Optional
 import torch
 
 from sglang.kernels.ops.speculative.topk1 import (
+    DraftTopk1Sink,
     draft_topk1_argmax_from_partials,
     draft_topk1_argmax_only,
     draft_topk1_postprocess,
     draft_topk1_postprocess_from_partials,
-    DraftTopk1Sink,
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.environ import envs
@@ -910,7 +910,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             or batch.hisparse_coordinator is not None
             or get_parallel().pp_size > 1
         ):
-            note_side_metadata_fallback("not_staged", "cpu seq_lens, hisparse or PP > 1")
+            note_side_metadata_fallback(
+                "not_staged", "cpu seq_lens, hisparse or PP > 1"
+            )
             return
         event = torch.cuda.Event()
         event.record()

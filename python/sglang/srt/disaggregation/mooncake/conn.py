@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
-import logging
 import json
+import logging
 import os
 import struct
 import threading
@@ -54,6 +54,7 @@ from sglang.srt.disaggregation.mooncake.utils import (
     _validate_efa_allocator_compatibility,
     check_mooncake_custom_mem_pool_enabled,
 )
+from sglang.srt.disaggregation.nvfp4_pd import FP8ROPE_CAPABILITY, FP8ROPE_PAGE_BYTES
 from sglang.srt.disaggregation.utils import (
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
@@ -64,7 +65,6 @@ from sglang.srt.disaggregation.utils import (
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
 )
-from sglang.srt.disaggregation.nvfp4_pd import FP8ROPE_CAPABILITY, FP8ROPE_PAGE_BYTES
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.observability.mooncake_trace import (
@@ -295,7 +295,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # Set before the base init: decode registrations may be checked from then on.
         self._dsa_d576_psend = envs.SGLANG_DSA_D576_PSEND.get()
         # SGLANG_DSA_P_RECORDS prefill (bind_source): record pages go out as plain bytes.
-        self._dsa_p_records = getattr(args, "kv_row_capability", None) == FP8ROPE_CAPABILITY
+        self._dsa_p_records = (
+            getattr(args, "kv_row_capability", None) == FP8ROPE_CAPABILITY
+        )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.init_engine()
         self.register_buffer_to_engine()
@@ -314,7 +316,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if envs.SGLANG_NVFP4_PD_WIRE_LOG.get() > 0:
             from sglang.srt.disaggregation.nvfp4_pd import WireLog
 
-            self._nvfp4_wire = WireLog(self.kv_args, envs.SGLANG_NVFP4_PD_WIRE_LOG.get())
+            self._nvfp4_wire = WireLog(
+                self.kv_args, envs.SGLANG_NVFP4_PD_WIRE_LOG.get()
+            )
         # Checked in every role, so a bad value fails startup rather than a
         # later decode -> prefill role switch.
         self.enable_failed_session_probe = envs.SGLANG_ENABLE_FAILED_SESSION_PROBE.get()
@@ -1031,13 +1035,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 try:
                     if info.requires_dcp_relayout:
                         raise ValueError("DSA_D576_PSEND does not support DCP relayout")
-                    if getattr(self.kv_args, "kv_row_capability", None) != TRTROW_CAPABILITY:
-                        raise ValueError("DSA_D576_PSEND requires a 368-byte TRT-row prefill pool")
+                    if (
+                        getattr(self.kv_args, "kv_row_capability", None)
+                        != TRTROW_CAPABILITY
+                    ):
+                        raise ValueError(
+                            "DSA_D576_PSEND requires a 368-byte TRT-row prefill pool"
+                        )
                     pairs = fp8rope_entry_pairs(
                         self, info.dst_kv_layer_ids, len(info.dst_kv_ptrs)
                     )
-                    validate_fp8rope_peer(self.kv_args.kv_item_lens, info.kv_row_capability,
-                                          info.dst_kv_item_lens, pairs)
+                    validate_fp8rope_peer(
+                        self.kv_args.kv_item_lens,
+                        info.kv_row_capability,
+                        info.dst_kv_item_lens,
+                        pairs,
+                    )
                     return None
                 except (ValueError, RuntimeError) as error:
                     return str(error)
@@ -1048,21 +1061,34 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 info.mooncake_session_id,
                 FP8ROPE_CAPABILITY,
             )
-        if getattr(self.kv_args, "nvfp4_pd_sources", None) is not None and info.nvfp4_pd is not None:
+        if (
+            getattr(self.kv_args, "nvfp4_pd_sources", None) is not None
+            and info.nvfp4_pd is not None
+        ):
             from sglang.srt.disaggregation.nvfp4_pd import validate_peer
+
             try:
                 if info.requires_dcp_relayout:
                     raise ValueError("H28 mixed PD does not support DCP relayout")
-                validate_peer(self.kv_args.nvfp4_pd_sources, self.kv_args.kv_item_lens,
-                              info.nvfp4_pd, info.dst_kv_ptrs, info.dst_kv_item_lens)
+                validate_peer(
+                    self.kv_args.nvfp4_pd_sources,
+                    self.kv_args.kv_item_lens,
+                    info.nvfp4_pd,
+                    info.dst_kv_ptrs,
+                    info.dst_kv_item_lens,
+                )
                 return None
             except ValueError as error:
                 return str(error)
         if getattr(self.kv_args, "kv_row_capability", None) is not None:
             from sglang.srt.disaggregation.nvfp4_pd import validate_trtrow_peer
+
             try:
-                validate_trtrow_peer(self.kv_args.kv_item_lens, info.kv_row_capability,
-                                     info.dst_kv_item_lens)
+                validate_trtrow_peer(
+                    self.kv_args.kv_item_lens,
+                    info.kv_row_capability,
+                    info.dst_kv_item_lens,
+                )
             except ValueError as error:
                 return str(error)
         if (
@@ -2984,14 +3010,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         elif self._dsa_p_records:
                             # Peer validated by fp8rope_native_peer_mismatch; plain MLA page copy.
                             if is_dcp_transfer:
-                                raise ValueError("SGLANG_DSA_P_RECORDS does not support DCP transfer")
-                            from sglang.srt.disaggregation.nvfp4_pd import xfer_check_records
+                                raise ValueError(
+                                    "SGLANG_DSA_P_RECORDS does not support DCP transfer"
+                                )
+                            from sglang.srt.disaggregation.nvfp4_pd import (
+                                xfer_check_records,
+                            )
 
                             xfer_check_records(
-                                self, kv_chunk.room, kv_chunk.prefill_kv_indices,
+                                self,
+                                kv_chunk.room,
+                                kv_chunk.prefill_kv_indices,
                                 chunked_dst_kv_indice,
                                 target_rank_registration_info.dst_kv_layer_ids,
-                                len(target_rank_registration_info.dst_kv_ptrs))
+                                len(target_rank_registration_info.dst_kv_ptrs),
+                            )
                             ret = self.send_kvcache(
                                 req.mooncake_session_id,
                                 kv_chunk.prefill_kv_indices,
@@ -3003,33 +3036,62 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
                                 dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                             )
-                        elif (self._dsa_d576_psend
-                              and target_rank_registration_info.kv_row_capability
-                              == FP8ROPE_CAPABILITY):
-                            if is_dcp_transfer or chunked_dst_device_kv_indice is not None:
-                                raise ValueError("DSA_D576_PSEND supports plain CP1/DCP1 device destinations only")
+                        elif (
+                            self._dsa_d576_psend
+                            and target_rank_registration_info.kv_row_capability
+                            == FP8ROPE_CAPABILITY
+                        ):
+                            if (
+                                is_dcp_transfer
+                                or chunked_dst_device_kv_indice is not None
+                            ):
+                                raise ValueError(
+                                    "DSA_D576_PSEND supports plain CP1/DCP1 device destinations only"
+                                )
                             if fp8rope_sender is None:
-                                from sglang.srt.disaggregation.nvfp4_pd import FP8RopeSender
+                                from sglang.srt.disaggregation.nvfp4_pd import (
+                                    FP8RopeSender,
+                                )
+
                                 fp8rope_sender = FP8RopeSender(self)
                                 self._fp8rope_senders[worker_index] = fp8rope_sender
                             ret = fp8rope_sender.send(
-                                req.mooncake_session_id, kv_chunk.prefill_kv_indices,
-                                target_rank_registration_info.dst_kv_ptrs, chunked_dst_kv_indice,
-                                target_rank_registration_info.dst_kv_layer_ids, executor,
-                                kv_chunk.room)
-                        elif (getattr(self.kv_args, "nvfp4_pd_sources", None) is not None
-                              and target_rank_registration_info.nvfp4_pd is not None):
-                            if is_dcp_transfer or chunked_dst_device_kv_indice is not None:
-                                raise ValueError("H28 mixed PD supports plain CP1/DCP1 device destinations only")
+                                req.mooncake_session_id,
+                                kv_chunk.prefill_kv_indices,
+                                target_rank_registration_info.dst_kv_ptrs,
+                                chunked_dst_kv_indice,
+                                target_rank_registration_info.dst_kv_layer_ids,
+                                executor,
+                                kv_chunk.room,
+                            )
+                        elif (
+                            getattr(self.kv_args, "nvfp4_pd_sources", None) is not None
+                            and target_rank_registration_info.nvfp4_pd is not None
+                        ):
+                            if (
+                                is_dcp_transfer
+                                or chunked_dst_device_kv_indice is not None
+                            ):
+                                raise ValueError(
+                                    "H28 mixed PD supports plain CP1/DCP1 device destinations only"
+                                )
                             if nvfp4_sender is None:
-                                from sglang.srt.disaggregation.nvfp4_pd import NVFP4PDSender
+                                from sglang.srt.disaggregation.nvfp4_pd import (
+                                    NVFP4PDSender,
+                                )
+
                                 nvfp4_sender = NVFP4PDSender(self)
                                 self._nvfp4_pd_senders[worker_index] = nvfp4_sender
                             ret = nvfp4_sender.send(
-                                req.mooncake_session_id, kv_chunk.prefill_kv_indices,
-                                target_rank_registration_info.dst_kv_ptrs, chunked_dst_kv_indice,
+                                req.mooncake_session_id,
+                                kv_chunk.prefill_kv_indices,
+                                target_rank_registration_info.dst_kv_ptrs,
+                                chunked_dst_kv_indice,
                                 target_rank_registration_info.dst_kv_item_lens,
-                                target_rank_registration_info.nvfp4_pd, executor, kv_chunk.room)
+                                target_rank_registration_info.nvfp4_pd,
+                                executor,
+                                kv_chunk.room,
+                            )
                         elif is_dcp_transfer:
                             dcp_token_item_lens = (
                                 target_rank_registration_info.dcp_token_item_lens
@@ -3147,14 +3209,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         ):
                             sent_pages += len(kv_chunk.prefill_kv_indices)
                             page_bytes = sum(self.kv_args.kv_item_lens)
-                            if (self._dsa_d576_psend
-                                    and target_rank_registration_info.kv_row_capability
-                                    == FP8ROPE_CAPABILITY):
-                                page_bytes = len(self.kv_args.kv_item_lens) * FP8ROPE_PAGE_BYTES
-                            elif (getattr(self.kv_args, "nvfp4_pd_sources", None) is not None
-                                    and target_rank_registration_info.nvfp4_pd is not None):
+                            if (
+                                self._dsa_d576_psend
+                                and target_rank_registration_info.kv_row_capability
+                                == FP8ROPE_CAPABILITY
+                            ):
+                                page_bytes = (
+                                    len(self.kv_args.kv_item_lens) * FP8ROPE_PAGE_BYTES
+                                )
+                            elif (
+                                getattr(self.kv_args, "nvfp4_pd_sources", None)
+                                is not None
+                                and target_rank_registration_info.nvfp4_pd is not None
+                            ):
                                 page_bytes = len(self.kv_args.kv_item_lens) * 64 * 576
-                            sent_kv_bytes += len(kv_chunk.prefill_kv_indices) * page_bytes
+                            sent_kv_bytes += (
+                                len(kv_chunk.prefill_kv_indices) * page_bytes
+                            )
                             sent_runs += concurrent_contiguous_runs(
                                 kv_chunk.prefill_kv_indices, chunked_dst_kv_indice
                             )[2].size
@@ -3736,7 +3807,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 f"{len(self.kv_args.kv_item_lens)}Q",
                 *self.kv_args.kv_item_lens,
             ),
-            json.dumps(getattr(self.kv_args, "nvfp4_pd_destination", None)).encode("utf-8"),
+            json.dumps(getattr(self.kv_args, "nvfp4_pd_destination", None)).encode(
+                "utf-8"
+            ),
             (getattr(self.kv_args, "kv_row_capability", None) or "").encode("ascii"),
         ]
 

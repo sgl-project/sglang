@@ -1115,10 +1115,10 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     (n, nseg, units, row_bytes), dtype=torch.uint8, device=d.device
                 )
                 copy_page_runs_to_stage(buf, pages, first, nseg, stage)
-                self._transfer_stage_device_rows(
-                    stage, d, first, nseg, is_load=True
-                )
-                del stage  # free before the next chunk's stage, so the peak stays one stage
+                self._transfer_stage_device_rows(stage, d, first, nseg, is_load=True)
+                del (
+                    stage
+                )  # free before the next chunk's stage, so the peak stays one stage
 
     def _backup_pagewise(self, host_indices, device_indices) -> None:
         """Page-wise D2H write-back: gather every layer into a GPU stage in one

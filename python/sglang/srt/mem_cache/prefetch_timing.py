@@ -39,8 +39,18 @@ class PrefetchTiming:
         lines = []
         while self._events:
             mono, wall, kind, rid, fields = self._events.popleft()
-            lines.append(json.dumps(dict(mono_ns=mono, wall_ns=wall, pp=self._pp_rank,
-                                         kind=kind, rid=rid, **fields)))
+            lines.append(
+                json.dumps(
+                    dict(
+                        mono_ns=mono,
+                        wall_ns=wall,
+                        pp=self._pp_rank,
+                        kind=kind,
+                        rid=rid,
+                        **fields,
+                    )
+                )
+            )
         if lines:
             with open(self._path, "a") as stream:
                 stream.write("\n".join(lines) + "\n")

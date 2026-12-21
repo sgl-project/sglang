@@ -68,7 +68,9 @@ def copy_layers_to_stage(
     bases) at slots ``indices`` (pages * units, device)."""
     if page_stride_bytes is None:
         page_stride_bytes = page_size * row_stride
-    _module_for(row_stride).to_stage(stage, layer_ptrs, indices, 0, row_stride, page_size, page_stride_bytes)
+    _module_for(row_stride).to_stage(
+        stage, layer_ptrs, indices, 0, row_stride, page_size, page_stride_bytes
+    )
 
 
 def copy_layers_from_stage(
@@ -83,4 +85,12 @@ def copy_layers_from_stage(
     """Whole device rows of layers first_layer.. at slots ``indices`` = the staged rows."""
     if page_stride_bytes is None:
         page_stride_bytes = page_size * row_stride
-    _module_for(row_stride).from_stage(stage, layer_ptrs, indices, first_layer, row_stride, page_size, page_stride_bytes)
+    _module_for(row_stride).from_stage(
+        stage,
+        layer_ptrs,
+        indices,
+        first_layer,
+        row_stride,
+        page_size,
+        page_stride_bytes,
+    )

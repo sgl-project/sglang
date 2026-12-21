@@ -81,8 +81,7 @@ def _pp_stream_roles(scheduler):
 
     runner_roles = {}
     workers = [
-        (name, getattr(scheduler, name, None))
-        for name in ("tp_worker", "draft_worker")
+        (name, getattr(scheduler, name, None)) for name in ("tp_worker", "draft_worker")
     ]
     # EAGLEWorkerV2 owns a plan stream itself. Its EagleDraftWorker, when
     # hosted on this rank, owns another plan stream and the draft runner.
@@ -90,7 +89,10 @@ def _pp_stream_roles(scheduler):
     draft = getattr(eagle, "_draft_worker", None)
     workers.append(("draft_worker._draft_worker", draft))
     workers.append(
-        ("draft_worker._draft_worker.draft_worker", getattr(draft, "draft_worker", None))
+        (
+            "draft_worker._draft_worker.draft_worker",
+            getattr(draft, "draft_worker", None),
+        )
     )
     for worker_name, worker in workers:
         if worker is None:
@@ -109,7 +111,9 @@ def _pp_stream_roles(scheduler):
             backend = getattr(runner, "attn_backend", None)
             add_attributes(backend, f"{prefix}.attn_backend")
             for child in ("prefill_candidates", "decode_candidates"):
-                add_attributes(getattr(backend, child, None), f"{prefix}.attn_backend.{child}")
+                add_attributes(
+                    getattr(backend, child, None), f"{prefix}.attn_backend.{child}"
+                )
             model = runner.model
             if model is not None:
                 for module_name, module in model.named_modules():
@@ -118,10 +122,12 @@ def _pp_stream_roles(scheduler):
                         module_path += f".{module_name}"
                     add_attributes(module, module_path)
             runner_roles[id(runner)] = [
-                (path[len(prefix):], roles[path]) for path in roles.keys() - previous
+                (path[len(prefix) :], roles[path]) for path in roles.keys() - previous
             ]
 
-    controller = getattr(getattr(scheduler, "tree_cache", None), "cache_controller", None)
+    controller = getattr(
+        getattr(scheduler, "tree_cache", None), "cache_controller", None
+    )
     add_attributes(controller, "cache_controller")
     engine = getattr(controller, "l2_transfer_engine", None)
     add_attributes(engine, "cache_controller.l2_transfer_engine")
@@ -130,6 +136,7 @@ def _pp_stream_roles(scheduler):
     dcp = sys.modules.get("sglang.srt.layers.attention.dsa.dsa_dcp_sharded")
     add_attributes(dcp, "dsa_dcp_sharded")
     return roles
+
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
@@ -514,7 +521,10 @@ class SchedulerPPMixin:
                     self.process_disagg_prefill_transfer_queue(next_release_rids)
                 if stream_early_finish:
                     self.stream_pp_transferred_finish()
-                if not self._pp_prefill_relay_before_d2h and not self.pp_group.is_last_rank:
+                if (
+                    not self._pp_prefill_relay_before_d2h
+                    and not self.pp_group.is_last_rank
+                ):
                     self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     send_transfer_work = self._pp_send_pyobj_to_next_stage(
                         transferred_rids, async_send=True
@@ -809,10 +819,16 @@ class SchedulerPPMixin:
             and torch.cuda.is_available()
             and str(self.device).startswith("cuda")
         ):
-            avoid_streams = (self.schedule_stream, self.forward_stream, self.copy_stream)
+            avoid_streams = (
+                self.schedule_stream,
+                self.forward_stream,
+                self.copy_stream,
+            )
             if envs.SGLANG_PP_COMM_STREAM_AVOID_SIDE_STREAMS.get():
                 avoid_streams += tuple(_pp_stream_roles(self).values())
-            self.pp_comm_stream = allocate_distinct_stream(self.device_module, avoid_streams)
+            self.pp_comm_stream = allocate_distinct_stream(
+                self.device_module, avoid_streams
+            )
             self.pp_comm_stream_ctx = self.device_module.stream(self.pp_comm_stream)
             logger.info(
                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
@@ -853,7 +869,9 @@ class SchedulerPPMixin:
                     name: stream.priority for name, stream in roles.items()
                 },
                 "shared_handles": {
-                    str(handle): names for handle, names in shared.items() if len(names) > 1
+                    str(handle): names
+                    for handle, names in shared.items()
+                    if len(names) > 1
                 },
                 "TORCH_NCCL_HIGH_PRIORITY": os.environ.get("TORCH_NCCL_HIGH_PRIORITY"),
                 "SGLANG_PLB_STREAM_PRIORITY": envs.SGLANG_PLB_STREAM_PRIORITY.get(),
@@ -889,27 +907,39 @@ class SchedulerPPMixin:
             envs.SGLANG_PP_PREFILL_RELAY_BEFORE_D2H.get()
         )
         if self._pp_prefill_relay_before_d2h and (
-            _is_npu or parallel.tp_size != 1 or parallel.pp_size < 2
-            or parallel.attn_dp_enabled or parallel.pp_async_batch_depth != 0
+            _is_npu
+            or parallel.tp_size != 1
+            or parallel.pp_size < 2
+            or parallel.attn_dp_enabled
+            or parallel.pp_async_batch_depth != 0
             or self._pp_spec_relay
             or envs.SGLANG_PP_HICACHE_COUNTS_PIGGYBACK.get()
         ):
-            raise ValueError("early prefill relay requires TP1 PP>1, async depth0, "
-                             "no attention DP, spec relay, or counts piggyback")
-        logger.info("PP prefill relay before old-result D2H: %s",
-                    self._pp_prefill_relay_before_d2h)
+            raise ValueError(
+                "early prefill relay requires TP1 PP>1, async depth0, "
+                "no attention DP, spec relay, or counts piggyback"
+            )
+        logger.info(
+            "PP prefill relay before old-result D2H: %s",
+            self._pp_prefill_relay_before_d2h,
+        )
         self._pp_prefill_host_output_copy = (
             envs.SGLANG_PP_PREFILL_HOST_OUTPUT_COPY.get()
         )
         if self._pp_prefill_host_output_copy and (
-            not str(self.device).startswith("cuda") or parallel.tp_size != 1
-            or parallel.pp_size < 2 or parallel.pp_async_batch_depth != 0
+            not str(self.device).startswith("cuda")
+            or parallel.tp_size != 1
+            or parallel.pp_size < 2
+            or parallel.pp_async_batch_depth != 0
             or self._pp_spec_relay
         ):
-            raise ValueError("prefill host output copy requires CUDA TP1 PP>1, "
-                             "async depth0, no spec relay")
-        logger.info("PP prefill old-result host copy: %s",
-                    self._pp_prefill_host_output_copy)
+            raise ValueError(
+                "prefill host output copy requires CUDA TP1 PP>1, "
+                "async depth0, no spec relay"
+            )
+        logger.info(
+            "PP prefill old-result host copy: %s", self._pp_prefill_host_output_copy
+        )
         tree_cache = self.tree_cache
         self._pp_hicache_piggyback = (
             envs.SGLANG_PP_HICACHE_COUNTS_PIGGYBACK.get()
@@ -934,19 +964,27 @@ class SchedulerPPMixin:
                     ("no attention DP", not parallel.attn_dp_enabled),
                     ("UnifiedRadixCache", isinstance(tree_cache, UnifiedRadixCache)),
                     ("no cache linker", getattr(tree_cache, "linker", None) is None),
-                    ("host cache mode", getattr(tree_cache, "host_memory_mode", None) != "buffer_only"),
+                    (
+                        "host cache mode",
+                        getattr(tree_cache, "host_memory_mode", None) != "buffer_only",
+                    ),
                 )
                 if not ok
             ]
             if unmet:
-                raise ValueError(f"SGLANG_HICACHE_PP_LAGGED_DRAIN={lag_mode} needs: {unmet}")
+                raise ValueError(
+                    f"SGLANG_HICACHE_PP_LAGGED_DRAIN={lag_mode} needs: {unmet}"
+                )
             from sglang.srt.mem_cache.unified_radix_cache import PP_LAG_RELEASE_KEY
 
             self._pp_lag_key = PP_LAG_RELEASE_KEY
-            tree_cache.enable_pp_lagged_drain("backup" if lag_mode == "backup" else "all")
+            tree_cache.enable_pp_lagged_drain(
+                "backup" if lag_mode == "backup" else "all"
+            )
             logger.info(
                 "HICACHE_PP_LAGGED_DRAIN enabled mode=%s pp_rank=%d (engages at the first storage drain)",
-                lag_mode, parallel.pp_rank,
+                lag_mode,
+                parallel.pp_rank,
             )
         self._pp_prefetch_verdict_relay = (
             envs.SGLANG_PREFETCH_VERDICT_RELAY.get()
@@ -1015,9 +1053,7 @@ class SchedulerPPMixin:
         with self.copy_stream_ctx:
             self.copy_stream.wait_stream(self.schedule_stream)
             self.copy_stream.wait_event(ready_event)
-            batch_result = self._pp_prep_batch_result(
-                batch, mb_metadata, local_outputs
-            )
+            batch_result = self._pp_prep_batch_result(batch, mb_metadata, local_outputs)
             d2h_event = self.device_module.Event()
             d2h_event.record(self.device_module.current_stream())
         return None, batch_result, d2h_event
@@ -1031,7 +1067,9 @@ class SchedulerPPMixin:
             elif isinstance(req, PPPrefetchVerdicts):
                 # The previous iteration's admission consumed all of its verdicts;
                 # a leftover would bind a stale verdict to another request.
-                assert not self.tree_cache.pp_verdicts_in, "unconsumed prefetch verdicts"
+                assert not self.tree_cache.pp_verdicts_in, (
+                    "unconsumed prefetch verdicts"
+                )
                 self.tree_cache.pp_verdicts_in.extend(req.verdicts)
             elif isinstance(req, PPScheduleClock):
                 self._pp_iter_now = req.now

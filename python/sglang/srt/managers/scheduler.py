@@ -104,8 +104,8 @@ from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
 )
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.late_binding import LateBindingHandoff
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
@@ -278,10 +278,6 @@ from sglang.srt.managers.scheduler_components.idle_sleeper import (
 from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
 )
-from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
-    ShortestPrefillTiers,
-    consensus_wall_time,
-)
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
     create_scheduler_watchdog,
@@ -330,6 +326,10 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.managers.scheduler_components.shortest_prefill_tiers import (
+    ShortestPrefillTiers,
+    consensus_wall_time,
+)
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
@@ -2390,7 +2390,9 @@ class Scheduler(
             received_reqs = take_relay_extras(received_reqs)
         if late_binding is not None and late_binding.arrivals:
             carried = {
-                r.recv_req.rid for r in received_reqs if isinstance(r, LateBindingHandoff)
+                r.recv_req.rid
+                for r in received_reqs
+                if isinstance(r, LateBindingHandoff)
             }
             late_binding.arrivals = [
                 r for r in late_binding.arrivals if r.recv_req.rid not in carried
@@ -2826,7 +2828,9 @@ class Scheduler(
         generate path; the receiver then sends REBIND (see _create_receiver_and_enqueue)."""
         queue = self.disagg_decode_prealloc_queue
         if queue is None or queue.late_binding is None:
-            logger.error("Late binding: handoff %s on a rank without it", handoff.handoff_id)
+            logger.error(
+                "Late binding: handoff %s on a rank without it", handoff.handoff_id
+            )
             return
         queue.late_binding.admit(
             handoff,
@@ -4739,7 +4743,9 @@ class Scheduler(
                 # Stock admits nothing behind a non-final chunk, which keeps the KV its
                 # first-chunk check promised; hold that tail so shorts cannot take it.
                 adder.memory_budget.total_offset += _chunk_tail_hold(
-                    self.chunked_req, adder.ceil_paged_tokens, self.chunked_req.extend_end
+                    self.chunked_req,
+                    adder.ceil_paged_tokens,
+                    self.chunked_req.extend_end,
                 )
 
         if self.enable_lora:
@@ -5104,9 +5110,16 @@ class Scheduler(
         logger.info(
             "PMICRO_HOSTSTAT iter=%d host_avail=%d d2h_subs=%d d2h_tokens=%d d2h_runs=%d rebacked=%d "
             "kv_events=%d kv_blocks=%d kv_bytes=%d stat_us=%d",
-            batch.forward_iter, self.tree_cache.cache_controller.mem_pool_host.available_size(),
-            s["d2h_subs"], s["d2h_tokens"], s["d2h_runs"], s["rebacked"],
-            s["kv_events"], s["kv_blocks"], s["kv_bytes"], s["stat_ns"] // 1000,
+            batch.forward_iter,
+            self.tree_cache.cache_controller.mem_pool_host.available_size(),
+            s["d2h_subs"],
+            s["d2h_tokens"],
+            s["d2h_runs"],
+            s["rebacked"],
+            s["kv_events"],
+            s["kv_blocks"],
+            s["kv_bytes"],
+            s["stat_ns"] // 1000,
         )
         for k in s:
             if k != "on":
