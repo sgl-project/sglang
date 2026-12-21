@@ -327,7 +327,7 @@ class TestForwardDecode(CustomTestCase):
         layer = _make_layer()
         layer_cache = _make_layer_cache()
         backend.state_layer_cache = MagicMock(return_value=layer_cache)
-        backend._track_mamba_state_decode = MagicMock()
+        backend.track_mamba_state_decode = MagicMock()
         backend.kernel_dispatcher.decode = MagicMock(return_value="core_out")
 
         with patch.object(
@@ -346,7 +346,7 @@ class TestForwardDecode(CustomTestCase):
         kwargs = backend.kernel_dispatcher.decode.call_args.kwargs
         self.assertEqual(kwargs["q"].shape, (1, 2, 2, 4))
         self.assertEqual(kwargs["v"].shape, (1, 2, 2, 4))
-        backend._track_mamba_state_decode.assert_called_once()
+        backend.track_mamba_state_decode.assert_called_once()
 
 
 class TestForwardExtend(CustomTestCase):

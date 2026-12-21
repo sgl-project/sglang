@@ -22,6 +22,8 @@ Everything else falls back to the unfused chain.
 
 from __future__ import annotations
 
+import json
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -39,17 +41,45 @@ if TYPE_CHECKING:
 
 SUPPORTED_HEADS = {3, 6, 8, 12, 16}
 _CONV_STATE_W = 3  # kernel width 4 -> 3 cached tokens
+_CONFIG_DIR = os.path.join(os.path.dirname(__file__), "configs", "kda_fused_decode")
+_tables: dict[str, Optional[dict]] = {}
+
+
+def _device_name(device) -> str:
+    return torch.cuda.get_device_name(device).replace(" ", "_").replace("/", "_")
+
+
+def _table(device_name: str) -> Optional[dict]:
+    path = os.path.join(_CONFIG_DIR, f"device_name={device_name}.json")
+    if path not in _tables:
+        table = None
+        if os.path.exists(path):
+            with open(path) as f:
+                table = json.load(f)["max_blocks"]
+        _tables[path] = table
+    return _tables[path]
+
+
+def max_fused_blocks(state_dtype: torch.dtype, device, default: float) -> float:
+    """(token, head) blocks from which the unfused chain is faster on this device,
+    as measured in configs/kda_fused_decode; ``default`` where unmeasured."""
+    table = _table(_device_name(device))
+    if table is None:
+        return default
+    return table.get(str(state_dtype).removeprefix("torch."), default)
 
 
 @cache_once
-def precompile_kda_fused_decode(num_heads: int, use_lower_bound: bool) -> Module:
-    """The module for one local head count and forget-gate form."""
+def precompile_kda_fused_decode(
+    num_heads: int, use_lower_bound: bool, state_bf16: bool
+) -> Module:
+    """The module for one local head count, forget-gate form and state dtype."""
     # Measured on H200 at 8/16 heads: evict-first state traffic is 1-9% faster up
     # to 1024 (token, head) blocks and 1-2% slower from 1600. Blackwell was not
     # measured with it, so it keeps the default policy.
     stream_state = num_heads in (8, 16) and current_arch().is_sm(9)
     args = make_cpp_args(
-        num_heads, use_lower_bound, stream_state, is_arch_support_pdl()
+        num_heads, use_lower_bound, stream_state, is_arch_support_pdl(), state_bf16
     )
     return load_jit(
         "kda_fused_decode",
@@ -70,12 +100,15 @@ def covered(
     onorm_g: torch.Tensor,
 ) -> bool:
     """The kernel is compiled for the K3 KDA decode regime: H heads of 128,
-    packed [T, 3*H*128] qkv rows, transposed [slots, 3, 3*H*128] conv pool, fp32
-    [slots, H, 128, 128] ssm pool (inner-contiguous, any 16B-aligned slot pitch — the
+    packed [T, 3*H*128] qkv rows, transposed [slots, 3, 3*H*128] conv pool, fp32 or
+    bf16 [slots, H, 128, 128] ssm pool (inner-contiguous, any 16B-aligned slot pitch — the
     kernel reads the real slot stride), one token per request."""
     # JIT-compiled CUDA kernel: reject anything the launch cannot run. The
     # shape/dtype/stride checks below say nothing about the device.
     if not mixed_qkv.is_cuda:
+        return False
+    # The mbarrier waits and TMA state staging need SM90+; the build fails below.
+    if not current_arch().is_sm_at_least(9):
         return False
     if ssm_states.ndim < 4:
         return False
@@ -102,7 +135,7 @@ def covered(
         and b.dtype == torch.bfloat16
         and onorm_g.dtype == torch.bfloat16
         and conv_states.dtype == torch.bfloat16
-        and ssm_states.dtype == torch.float32
+        and ssm_states.dtype in (torch.float32, torch.bfloat16)
         and cache_indices.dtype == torch.int32
         and mixed_qkv.stride(-1) == 1
         and a.stride(-1) == 1
@@ -120,7 +153,8 @@ def covered(
         and ssm_states.stride(-3) == V * K
         # The state is staged with 1D TMA, which needs every slot 16B-aligned
         # (the dense and the K3 envelope pitches both are).
-        and ssm_states.stride(0) % 4 == 0
+        and ssm_states.data_ptr() % 16 == 0
+        and ssm_states.stride(0) * ssm_states.element_size() % 16 == 0
         and cache_indices.is_contiguous()
     )
 
@@ -153,7 +187,10 @@ def kda_fused_decode(
     H = ssm_states.shape[-3]
     seg = H * 128
     out = torch.empty((B, seg), dtype=torch.bfloat16, device=mixed_qkv.device)
-    module = precompile_kda_fused_decode(H, lower_bound is not None)
+    # Positional, as in the prebuild: cache_once keys keyword and positional calls apart.
+    module = precompile_kda_fused_decode(
+        H, lower_bound is not None, ssm_states.dtype == torch.bfloat16
+    )
     module.run(
         mixed_qkv,
         a,
