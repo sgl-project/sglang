@@ -20,6 +20,8 @@ from sglang.kernels.ops.kv_canary.verify import (
 )
 from sglang.kernels.ops.kv_canary.write import launch_canary_write_kernel
 from sglang.srt.environ import envs
+from sglang.srt.kv_canary.api import install_canary
+from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
 from sglang.srt.kv_canary.storage.api import PoolKind
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
 from sglang.srt.mem_cache import memory_pool
@@ -68,6 +70,28 @@ class PoolPatcherHelper:
 
 
 class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
+    def test_install_rejects_storage_only_pools_before_attachment(self):
+        for name, pool in _served_pools(self.device):
+            if type(pool) not in (
+                MHATokenToKVPoolMXFP8,
+                MLATokenToKVPool,
+                DSATokenToKVPool,
+                HybridLinearKVPool,
+            ):
+                continue
+            runner = SimpleNamespace(token_to_kv_pool=pool)
+            with (
+                self.subTest(pool=name),
+                mock.patch.object(CanaryConfig, "from_env") as config,
+            ):
+                config.return_value = self.config
+                with self.assertRaisesRegex(NotImplementedError, type(pool).__name__):
+                    install_canary(model_runner=runner)
+                config.return_value = dataclasses.replace(
+                    self.config, mode=CanaryMode.NONE
+                )
+                self.assertIsNone(install_canary(model_runner=runner))
+
     def test_bands_follow_the_layer_router(self):
         """Labels count token slots even when the buffer's leading axis counts
         pages. Each source must alias the live pool, including DSA index keys."""
@@ -535,7 +559,7 @@ def _context(
 ) -> VerifyOrWriteContext:
     return VerifyOrWriteContext(
         canary_buf=band.labels,
-        kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+        kernel_kind=CanaryLaunchTag.HEAD_FULL,
         violation_ring=log.ring,
         violation_write_index=log.write_index,
         slot_run_counter=log.slot_run_counter,

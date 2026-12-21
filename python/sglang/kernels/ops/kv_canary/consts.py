@@ -44,6 +44,7 @@ class FailReason(IntFlag):
     WRITE_TOKEN_MISMATCH = 1 << 3
     WRITE_POSITION_MISMATCH = 1 << 4
     VERIFY_TOKEN_MISMATCH = 1 << 5
+    WRITE_ROW_UNBOUND = 1 << 6
 
 
 MAX_REAL_KV_SOURCES: Final[int] = 4

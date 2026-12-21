@@ -3554,6 +3554,46 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
         return False
 
+    def _stamp_canary_labels(
+        self, req: Req, *, first_output_id: int, committed_prefix: int
+    ) -> None:
+        """A fake transfer writes no KV and no canary labels; write the labels
+        a prefill forward writes, so the request's rows check clean. A draft's
+        row at a position holds the next token, the last one the first output.
+        Only the rows the handoff gave are stamped: none of the prefix
+        committed to it (``committed_prefix``), rows the decode already held
+        with their labels, and of a window only the tail it keeps (``req.kv``'s
+        cursor)."""
+        canary = self.scheduler.tp_worker.model_runner.canary_manager
+        if canary is None:
+            return
+        prompt_len = len(req.origin_input_ids)
+        slots = self.scheduler.req_to_token_pool.req_to_token[
+            req.kv.req_pool_idx, :prompt_len
+        ]
+        retained_from = req.kv.evicted_seqlens()
+        canary.stamp_prompt_rows(
+            input_ids=req.origin_input_ids,
+            slots=slots,
+            committed_prefix=committed_prefix,
+            retained_from=retained_from,
+        )
+        from sglang.srt.speculative.base_spec_worker import EagleDraftWorkerBase
+
+        spec_worker = self.scheduler.draft_worker
+        if spec_worker is None or not isinstance(
+            spec_worker.draft_worker, EagleDraftWorkerBase
+        ):
+            return
+        for runner in spec_worker.draft_worker.draft_runners:
+            if runner.canary_manager is not None:
+                runner.canary_manager.stamp_prompt_rows(
+                    input_ids=[*req.origin_input_ids[1:], first_output_id],
+                    slots=slots,
+                    committed_prefix=committed_prefix,
+                    retained_from=retained_from,
+                )
+
     def _commit_transfer_to_req(self, decode_req: DecodeRequest):
         # Keep the checksum before the metadata slot is freed; it is verified
         # when the request enters a batch.
@@ -3640,6 +3680,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             if _is_fake_transfer(decode_req.req):
                 committed_output_id = _generate_fake_prefill_handoff_output_id(
                     decode_req.req
+                )
+                self._stamp_canary_labels(
+                    decode_req.req,
+                    first_output_id=committed_output_id,
+                    # The prefix the bootstrap committed: rows the decode held.
+                    committed_prefix=(
+                        0
+                        if decode_req.prefix_match is None
+                        else decode_req.prefix_match.decode_prefix_len
+                    ),
                 )
             else:
                 committed_output_id = output_id[0].item()
