@@ -227,10 +227,16 @@ def has_routed_experts(model_config: Any) -> bool:
     for config in (text_config, model_config.hf_config):
         if getattr(config, "use_moe", None) is False:
             return False
-    # A single expert routes nothing, so the bar is "more than one" rather than
-    # "present": `models/hunyuan.py:60-67` already answers this question that
-    # way for both spellings, and a dense HunYuan config ships `num_experts: [1,
-    # 1]`.
+    # Whether a count of one still builds an FusedMoE is family-specific, so the
+    # bar moves rather than the rule. HunYuan is the family that treats one expert
+    # as dense: models/hunyuan.py:60-67 builds the MoE block only above one, for
+    # both the int and the per-tower list spelling, and the dense arch ships
+    # `num_experts: [1, 1]`. Everyone else builds the layer at one --
+    # models/qwen3_moe.py:243 only refuses when tp exceeds the count and :256
+    # passes it straight to FusedMoE, and models/ernie45_vl.py:714 feeds
+    # max(moe_num_experts) in -- so there a positive count is a routed model.
+    arch = (getattr(model_config.hf_config, "architectures", None) or [""])[0]
+    threshold = 1 if arch.startswith("HunYuan") else 0
     for config in (text_config, model_config.hf_config):
         for field in (
             "num_experts",
@@ -239,12 +245,12 @@ def has_routed_experts(model_config: Any) -> bool:
             "moe_num_experts",
         ):
             value = getattr(config, field, None)
-            if isinstance(value, int) and value > 1:
+            if isinstance(value, int) and value > threshold:
                 return True
             # ERNIE 4.5 VL carries a per-tower count, not one number, and builds
             # both halves from it (models/ernie45_vl.py takes max(), [0] and [1]).
             if isinstance(value, (list, tuple)):
-                if any(isinstance(v, int) and v > 1 for v in value):
+                if any(isinstance(v, int) and v > threshold for v in value):
                     return True
     return False
 

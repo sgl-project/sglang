@@ -2979,12 +2979,25 @@ class TestMxfp8TrtllmDeviceConstraint(CustomTestCase):
             # ERNIE 4.5 VL spells the same field as a per-tower list, so a probe
             # that only accepts an int reads it as a dense config.
             ("ernie45 vl list spelling", {"moe_num_experts": [64, 8]}, True),
+            # Round five: one expert is not automatically dense. Only HunYuan's own
+            # model code calls a count of one dense, so the bar moves by family --
+            # every other family still builds `FusedMoE` and must stay refused.
+            ("single expert still builds (qwen3 shape)", {"num_experts": 1}, True),
+            ("ernie45 vl [1, 1] still builds", {"moe_num_experts": [1, 1]}, True),
+            (
+                "dense hunyuan [1, 1]",
+                {
+                    "architectures": ["HunYuanDenseV1ForCausalLM"],
+                    "num_experts": [1, 1],
+                },
+                False,
+            ),
+            (
+                "moe hunyuan [4, 4]",
+                {"architectures": ["HunYuanMoEV1ForCausalLM"], "num_experts": [4, 4]},
+                True,
+            ),
             ("all-zero expert list", {"moe_num_experts": [0, 0]}, False),
-            # Round four: the threshold is "routes more than one expert", not
-            # "carries a number". A dense HunYuan ships [1, 1], and an ERNIE 4.5
-            # VL checkpoint can carry positive counts under `use_moe: false`.
-            ("single expert routes nothing", {"num_experts": 1}, False),
-            ("dense hunyuan per-tower ones", {"num_experts": [1, 1]}, False),
             (
                 "ernie45 vl with use_moe false",
                 {"moe_num_experts": [8, 2], "use_moe": False},
