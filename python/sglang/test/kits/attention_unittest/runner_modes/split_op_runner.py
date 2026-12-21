@@ -35,9 +35,7 @@ from ..attention_methods.dense_attention import (
     DenseAttentionCase,
     build_dense_attention_fixture,
     dense_attention_layers,
-    dense_fixture_inputs,
     expected_dense_output_from_inputs,
-    make_dense_token_padded_inputs,
     prepare_dense_runner_inputs,
     run_dense_fixture_eager,
     run_dense_forward,
@@ -65,6 +63,10 @@ from ..attention_methods.gdn_attention import (
     prepare_gdn_runner_inputs,
     run_gdn_fixture_eager,
     run_gdn_forward,
+)
+from ..attention_methods.hidden_inputs import (
+    hidden_fixture_inputs,
+    make_token_padded_hidden_inputs,
 )
 from ..attention_methods.kda_attention import DEFAULT_DEVICE as KDA_DEFAULT_DEVICE
 from ..attention_methods.kda_attention import DEFAULT_DTYPE as KDA_DEFAULT_DTYPE
@@ -157,9 +159,7 @@ from ..attention_methods.mla_attention import (
     MLAAttentionCase,
     build_mla_attention_fixture,
     expected_mla_output_from_inputs,
-    make_mla_token_padded_inputs,
     mla_attention_layers,
-    mla_fixture_inputs,
     prepare_mla_runner_inputs,
     run_mla_fixture_eager,
     run_mla_forward,
@@ -250,13 +250,13 @@ def _run_split_op_extend_case(
     case,
     *,
     adapter: SplitOpAdapter,
-    build_kwargs: dict[str, Any],
-    max_context_len: int,
-    dtype: torch.dtype,
-    device: str,
     breakable: bool,
     static_num_tokens: int | None,
+    **build_kwargs,
 ):
+    max_context_len = build_kwargs["max_context_len"]
+    dtype = build_kwargs["dtype"]
+    device = build_kwargs["device"]
     _check_extend_split_op_case(case)
 
     eager_fixture = adapter.build_fixture(testcase, case, **build_kwargs)
@@ -379,8 +379,8 @@ def run_dense_split_op_extend_case(
 ):
     adapter = SplitOpAdapter(
         build_fixture=build_dense_attention_fixture,
-        fixture_inputs=dense_fixture_inputs,
-        make_token_padded_inputs=make_dense_token_padded_inputs,
+        fixture_inputs=hidden_fixture_inputs,
+        make_token_padded_inputs=make_token_padded_hidden_inputs,
         prepare_inputs=prepare_dense_runner_inputs,
         run_eager=run_dense_fixture_eager,
         run_forward=run_dense_forward,
@@ -393,13 +393,8 @@ def run_dense_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            head_dim=head_dim,
-            hidden_size=hidden_size,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
+        head_dim=head_dim,
+        hidden_size=hidden_size,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
@@ -423,8 +418,8 @@ def run_mla_split_op_extend_case(
 ):
     adapter = SplitOpAdapter(
         build_fixture=build_mla_attention_fixture,
-        fixture_inputs=mla_fixture_inputs,
-        make_token_padded_inputs=make_mla_token_padded_inputs,
+        fixture_inputs=hidden_fixture_inputs,
+        make_token_padded_inputs=make_token_padded_hidden_inputs,
         prepare_inputs=prepare_mla_runner_inputs,
         run_eager=run_mla_fixture_eager,
         run_forward=run_mla_forward,
@@ -437,14 +432,9 @@ def run_mla_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            kv_lora_rank=kv_lora_rank,
-            qk_rope_head_dim=qk_rope_head_dim,
-            hidden_size=hidden_size,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        hidden_size=hidden_size,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
@@ -483,13 +473,8 @@ def run_gdn_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            head_k_dim=head_k_dim,
-            head_v_dim=head_v_dim,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
@@ -530,13 +515,8 @@ def run_kda_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            head_k_dim=head_k_dim,
-            head_v_dim=head_v_dim,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
@@ -575,12 +555,7 @@ def run_lightning_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            head_dim=head_dim,
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
+        head_dim=head_dim,
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,
@@ -621,11 +596,6 @@ def run_mamba2_split_op_extend_case(
         testcase,
         case,
         adapter=adapter,
-        build_kwargs=dict(
-            max_context_len=max_context_len,
-            dtype=dtype,
-            device=device,
-        ),
         max_context_len=max_context_len,
         dtype=dtype,
         device=device,

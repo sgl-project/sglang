@@ -58,6 +58,8 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.aux_hidden_states import pack_aux_hidden_states
 from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag,
+    gemm_ag_norm_fp4_quant,
+    gemm_ag_norm_fp4_quant_supported,
     gemm_local,
     muse_workspace,
     reserve_projection_workspace,
@@ -255,6 +257,26 @@ def _use_split_bf16_router(num_tokens: int) -> bool:
 @functools.cache
 def _hopper_kernels_enabled() -> bool:
     return glue.hopper_kernels_enabled()
+
+
+def _gathers_expert_projection(
+    comm,
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    tp_size: int,
+    sp_active: bool,
+) -> bool:
+    return (
+        tp_size in (4, 8)
+        and not sp_active
+        and (
+            glue.sliced_projection_gpu(hidden_states.device)
+            or torch.cuda.get_device_capability(hidden_states.device)
+            in ((10, 0), (10, 7))
+        )
+        and gemm_ag_supported(comm, hidden_states, weight, pooler=True)
+    )
 
 
 # Measured on H200 TP8: SP sizes for async-TP GEMMs / the o_proj all-to-all
@@ -840,7 +862,7 @@ class MuseSpark1xMoE(nn.Module):
             and torch.cuda.is_available()
             and (
                 glue.sliced_projection_gpu()
-                or (self.tp_size == 8 and torch.cuda.get_device_capability() == (10, 0))
+                or torch.cuda.get_device_capability() in ((10, 0), (10, 7))
             )
         ):
             reserve_projection_workspace(max(self.expert_hidden_size, self.hidden_size))
@@ -928,6 +950,17 @@ class MuseSpark1xMoE(nn.Module):
         if self.side_stream is None:
             self.side_stream = torch.cuda.Stream()
         return self.side_stream
+
+    def _fuse_ag_norm_quant(self, hidden_states: torch.Tensor) -> bool:
+        """The gathered rows feed the static-scale NVFP4 experts through the pre-expert norm."""
+        return (
+            self.nvfp4_checkpoint
+            and self.pre_expert_norm is not None
+            and not self.experts.use_marlin
+            and not self.experts.quant_config.use_per_token_activation
+            and self.experts._pre_norm_weight(self.pre_expert_norm) is not None
+            and gemm_ag_norm_fp4_quant_supported(self.pre_expert_proj.weight.shape[0])
+        )
 
     def _routing_op(self) -> FusedMuseSparkRouting:
         """The fused router: sigmoid, biased top-k, gather, renormalise, scale.
@@ -1108,8 +1141,32 @@ class MuseSpark1xMoE(nn.Module):
         )
         if use_side_stream:
             side_stream.wait_stream(main_stream)
-        expert_input = self.expert_input(hidden_states, sp_active=sp_active)
-        if prepare_early:
+        if (
+            not _is_cpu
+            and self.pre_expert_proj is not None
+            and _gathers_expert_projection(
+                muse_workspace(),
+                hidden_states,
+                self.pre_expert_proj.weight,
+                tp_size=self.tp_size,
+                sp_active=sp_active,
+            )
+            and self._fuse_ag_norm_quant(hidden_states)
+        ):
+            fp4, sf = gemm_ag_norm_fp4_quant(
+                muse_workspace(),
+                hidden_states,
+                self.pre_expert_proj.weight,
+                self.experts._pre_norm_weight(self.pre_expert_norm),
+                self.pre_expert_norm.eps,
+                self.experts.w13_input_scale_quant,
+            )
+            prepared_input = (fp4, sf, None)
+            # The experts read only its row count and dtype.
+            expert_input = hidden_states
+        else:
+            expert_input = self.expert_input(hidden_states, sp_active=sp_active)
+        if prepare_early and prepared_input is None:
             prepared_input = self.experts.prepare_input(
                 expert_input, self.pre_expert_norm
             )
@@ -1244,7 +1301,9 @@ class MuseSpark1xMoE(nn.Module):
     def expert_input(
         self, hidden_states: torch.Tensor, *, sp_active: bool
     ) -> torch.Tensor:
-        """Plugin hook point; keep the signature stable."""
+        """Plugin hook point; keep the signature stable.
+
+        Not called when the fused all-gather + norm + FP4 quant feeds the experts."""
         # nn.Linear bypasses the bf16 GEMM dispatcher.
         if self.pre_expert_proj is None:
             return hidden_states
@@ -1252,18 +1311,12 @@ class MuseSpark1xMoE(nn.Module):
             expert_input, _ = self.pre_expert_proj(hidden_states)
             return expert_input
         comm = muse_workspace()
-        if (
-            self.tp_size in (4, 8)
-            and not sp_active
-            and (
-                glue.sliced_projection_gpu(hidden_states.device)
-                or (
-                    self.tp_size == 8
-                    and torch.cuda.get_device_capability(hidden_states.device)
-                    == (10, 0)
-                )
-            )
-            and gemm_ag_supported(comm, hidden_states, self.pre_expert_proj.weight)
+        if _gathers_expert_projection(
+            comm,
+            hidden_states,
+            self.pre_expert_proj.weight,
+            tp_size=self.tp_size,
+            sp_active=sp_active,
         ):
             expert_input = gemm_ag(comm, hidden_states, self.pre_expert_proj.weight)
         else:
