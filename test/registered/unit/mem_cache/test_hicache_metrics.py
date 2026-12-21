@@ -139,6 +139,73 @@ def _run_backup_worker(controller, worker, operation):
         thread.join(timeout=5)
 
 
+class _ControllerStub:
+    """The controller state the backup path reads, carrying the methods under
+    test borrowed from the production class.
+
+    Deliberately not a controller instance: the real constructor needs device
+    pools and live worker threads, and a stand-in built from the production
+    class would inherit every later constructor field without setting it, so
+    what the test exercises would drift silently. Borrowing names instead
+    states the covered surface, and anything reached outside it raises.
+    """
+
+    # HiCacheController's own class default, which backup_skip reads.
+    storage_backend = None
+    storage_host_pool = None
+
+    def __init__(
+        self,
+        page_size,
+        page_set_func,
+        is_storage_writer=True,
+        enable_storage_metrics=True,
+    ):
+        self.page_size = page_size
+        self.page_set_func = page_set_func
+        self.kv_sharded_page_io = False
+        self.storage_config = SimpleNamespace(is_storage_writer=is_storage_writer)
+        self.storage_stop_event = threading.Event()
+        self.enable_storage_metrics = enable_storage_metrics
+
+
+class _BaseControllerStub(_ControllerStub):
+    backup_skip = HiCacheController.backup_skip
+    _owned_tail_pages = HiCacheController._owned_tail_pages
+    _generic_page_set = HiCacheController._generic_page_set
+    _page_set_zero_copy = HiCacheController._page_set_zero_copy
+    _page_backup = HiCacheController._page_backup
+    _page_backup_or_log = HiCacheController._page_backup_or_log
+
+
+class _HybridControllerStub(_ControllerStub):
+    backup_skip = HybridCacheController.backup_skip
+    _owned_tail_pages = HybridCacheController._owned_tail_pages
+    _page_backup_or_log = HybridCacheController._page_backup_or_log
+    _page_backup_kv_with_trace = HybridCacheController._page_backup_kv_with_trace
+    _page_backup_with_stable_layout = (
+        HybridCacheController._page_backup_with_stable_layout
+    )
+    _record_sidecar_unwritten = HybridCacheController._record_sidecar_unwritten
+    # A staticmethod called through self: unwrap-and-reassign would pass the
+    # stub as its first argument, so keep the descriptor.
+    _transfer_expected_pages = staticmethod(
+        HybridCacheController._transfer_expected_pages
+    )
+    _resolve_sidecar_kv_derived_pool_transfers = (
+        HybridCacheController._resolve_sidecar_kv_derived_pool_transfers
+    )
+    _resolve_sidecar_nonkv_derived_pool_transfers = (
+        HybridCacheController._resolve_sidecar_nonkv_derived_pool_transfers
+    )
+    should_backup = HybridCacheController.should_backup
+    _register_thread_trace_info = HybridCacheController._register_thread_trace_info
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.storage_backend_type = "file"
+
+
 class TestBackupOutcome(CustomTestCase):
     """The backup worker records what a failed operation left unwritten."""
 
@@ -147,14 +214,12 @@ class TestBackupOutcome(CustomTestCase):
     def _base_controller(
         self, page_set_func, is_storage_writer=True, enable_storage_metrics=True
     ):
-        controller = HiCacheController.__new__(HiCacheController)
-        controller.page_size = self.page_size
-        controller.page_set_func = page_set_func
-        controller.kv_sharded_page_io = False
-        controller.storage_config = SimpleNamespace(is_storage_writer=is_storage_writer)
-        controller.storage_stop_event = threading.Event()
-        controller.enable_storage_metrics = enable_storage_metrics
-        return controller
+        return _BaseControllerStub(
+            self.page_size,
+            page_set_func,
+            is_storage_writer=is_storage_writer,
+            enable_storage_metrics=enable_storage_metrics,
+        )
 
     def _hybrid_controller(
         self,
@@ -162,15 +227,12 @@ class TestBackupOutcome(CustomTestCase):
         is_storage_writer=True,
         enable_storage_metrics=True,
     ):
-        controller = HybridCacheController.__new__(HybridCacheController)
-        controller.page_size = self.page_size
-        controller.page_set_func = page_set_func
-        controller.kv_sharded_page_io = False
-        controller.storage_config = SimpleNamespace(is_storage_writer=is_storage_writer)
-        controller.storage_stop_event = threading.Event()
-        controller.storage_backend_type = "file"
-        controller.enable_storage_metrics = enable_storage_metrics
-        return controller
+        return _HybridControllerStub(
+            self.page_size,
+            page_set_func,
+            is_storage_writer=is_storage_writer,
+            enable_storage_metrics=enable_storage_metrics,
+        )
 
     def test_successful_backup_is_not_failed(self):
         # page_set_func returns the number of pages written.
@@ -287,8 +349,7 @@ class TestBackupOutcome(CustomTestCase):
         )
 
     def test_file_backend_counts_pages_before_the_failure(self):
-        backend = HiCacheFile.__new__(HiCacheFile)
-        backend.set = mock.Mock(side_effect=[True, False, True])
+        backend = SimpleNamespace(set=mock.Mock(side_effect=[True, False, True]))
 
         self.assertEqual(
             HiCacheFile.batch_set_counted(backend, ["a", "b", "c"], [1, 2, 3]), 1
@@ -468,9 +529,36 @@ class _AliveThread:
         return self.alive
 
 
+class _CacheStub:
+    """The tree-cache state the storage metrics read, carrying the methods
+    under test borrowed from the production class.
+
+    Not a UnifiedRadixCache: its constructor needs device memory pools, and a
+    stand-in built from the production class would inherit every later
+    constructor field without setting it. See _ControllerStub.
+    """
+
+    _update_hicache_gauges = UnifiedRadixCache._update_hicache_gauges
+    clear_hicache_gauges = UnifiedRadixCache.clear_hicache_gauges
+    _raise_if_storage_workers_died = UnifiedRadixCache._raise_if_storage_workers_died
+    write_backup_storage = UnifiedRadixCache.write_backup_storage
+    _backup_requested_tokens_of = UnifiedRadixCache._backup_requested_tokens_of
+    _backup_written_tokens = UnifiedRadixCache._backup_written_tokens
+    _finish_backup_ack = UnifiedRadixCache._finish_backup_ack
+    _drain_storage_control_queues_impl = (
+        UnifiedRadixCache._drain_storage_control_queues_impl
+    )
+
+    # Plain stand-ins for production properties: page_size reads tree_core,
+    # and the kv-event pair reads a launch-time reducer this test has none of.
+    page_size = 4
+    storage_kv_events_enabled = False
+    builds_storage_kv_event_metadata = False
+
+
 def _make_cache():
-    """A UnifiedRadixCache with just the state the storage metrics read."""
-    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    """A tree cache with just the state the storage metrics read."""
+    cache = _CacheStub()
     cache.tree_core = mock.Mock(page_size=4)
     cache.enable_storage = True
     cache.enable_storage_metrics = True

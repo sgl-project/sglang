@@ -4860,7 +4860,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 collector.log_storage_backup_failed_tokens(
                     requested_tokens - agreed_tokens
                 )
-            if getattr(operation, "failed", False):
+            if operation.failed:
                 collector.log_backup_failed_op(
                     page_size,
                     operation.unwritten_pages,
