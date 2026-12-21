@@ -6,9 +6,7 @@ from typing import TYPE_CHECKING, Literal, Optional
 
 import msgspec
 
-from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
-    SnapshotGrid,
-)
+from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import (

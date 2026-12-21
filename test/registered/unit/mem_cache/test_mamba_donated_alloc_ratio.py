@@ -1157,8 +1157,8 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         )
 
         # Prefill Mamba track end caps at bidir_prefix_len.
+        from sglang.srt.configs.mamba_utils import SnapshotGrid
         from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
-            SnapshotGrid,
             encode_track_seqlen,
         )
         from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint

@@ -15,24 +15,12 @@ from sglang.kernels.ops.mamba.sconv_tracking import exact_track_seqlen
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.mamba_utils import SnapshotGrid
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.prefill_checkpoint import (
         PrefillCheckpoint,
         PrefillCheckpoints,
     )
-
-
-class SnapshotGrid(msgspec.Struct, frozen=True):
-    """Prefix-relative state boundaries supplied by the model's prefill kernel."""
-
-    chunk_size: int
-
-    @classmethod
-    def for_model(cls, model_config) -> "SnapshotGrid":
-        return cls(getattr(model_config.hf_text_config, "mamba_chunk_size", 64))
-
-    def last_complete(self, prefix: int, end: int) -> int:
-        return prefix + (end - prefix) // self.chunk_size * self.chunk_size
 
 
 def encode_track_seqlen(

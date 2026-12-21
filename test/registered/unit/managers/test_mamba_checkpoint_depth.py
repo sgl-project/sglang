@@ -20,8 +20,8 @@ from sglang.kernels.ops.mamba.sconv_tracking import (
     exact_track_seqlen,
     track_window_ends,
 )
+from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
-    SnapshotGrid,
     build_prefill_track_plan,
     encode_track_seqlen,
 )

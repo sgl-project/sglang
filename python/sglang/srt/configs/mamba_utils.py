@@ -17,6 +17,7 @@ from abc import ABC
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+import msgspec
 import numpy as np
 import torch
 
@@ -24,6 +25,19 @@ from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
+
+
+class SnapshotGrid(msgspec.Struct, frozen=True):
+    """Prefix-relative state boundaries supplied by the model's prefill kernel."""
+
+    chunk_size: int
+
+    @classmethod
+    def for_model(cls, model_config) -> "SnapshotGrid":
+        return cls(getattr(model_config.hf_text_config, "mamba_chunk_size", 64))
+
+    def last_complete(self, prefix: int, end: int) -> int:
+        return prefix + (end - prefix) // self.chunk_size * self.chunk_size
 
 
 def extra_groups_for_head_shards(ngroups: int, tp_size: int):
