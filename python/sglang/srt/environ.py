@@ -130,6 +130,13 @@ class EnvField:
         os.environ[self.name] = str(value)
         _drop_frozen_reads()
 
+    def set_if_unset(self, value: Any) -> bool:
+        """Apply a launch default unless explicitly set. Return whether it was applied."""
+        if self.is_set():
+            return False
+        self.set(value)
+        return True
+
     @contextmanager
     def override(self, value: Any):
         backup_value = os.environ.get(self.name)

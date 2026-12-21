@@ -312,13 +312,13 @@ def _disable_sail_unsupported_mhc_paths() -> None:
     warning -- the DeepGEMM one defaults to on, and that default is not a
     choice anybody made.
     """
-    for name, var in (
-        ("SGLANG_OPT_DEEPGEMM_HC_PRENORM", envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM),
-        ("SGLANG_OPT_USE_FLASHINFER_MHC", envs.SGLANG_OPT_USE_FLASHINFER_MHC),
+    for var in (
+        envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM,
+        envs.SGLANG_OPT_USE_FLASHINFER_MHC,
     ):
         if var.get():
             if var.is_set():
-                logger.warning("%s is not supported on SAIL; disabling it.", name)
+                logger.warning("%s is not supported on SAIL; disabling it.", var.name)
             var.set(False)
 
 
@@ -329,10 +329,8 @@ def handle_sail_backends(server_args: Any):
 
     _disable_sail_unsupported_mhc_paths()
 
-    if not envs.SGLANG_SAIL_DEEPGEMM_DENSE.is_set():
-        envs.SGLANG_SAIL_DEEPGEMM_DENSE.set(True)
-    if not envs.SGLANG_SAIL_DEEPGEMM_MOE.is_set():
-        envs.SGLANG_SAIL_DEEPGEMM_MOE.set(True)
+    envs.SGLANG_SAIL_DEEPGEMM_DENSE.set_if_unset(True)
+    envs.SGLANG_SAIL_DEEPGEMM_MOE.set_if_unset(True)
 
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend == "megamoe":

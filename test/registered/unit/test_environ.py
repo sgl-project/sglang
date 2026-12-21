@@ -96,6 +96,20 @@ class TestEnvField(unittest.TestCase):
         self.assertFalse(envs.SGLANG_TEST_RETRACT.is_set())
         self.assertIs(envs.SGLANG_TEST_RETRACT.get(), False)
 
+    def test_launch_defaults_respect_explicit_values(self):
+        field = envs.SGLANG_TEST_RETRACT
+        with field.override(""):
+            self.assertTrue(field.set_if_unset(True))
+            self.assertIs(field.get(), True)
+        for value in (False, None):
+            with self.subTest(value=value), field.override(value):
+                self.assertFalse(field.set_if_unset(True))
+                self.assertIs(field.get(), value)
+        sync = envs.SGLANG_SPEC_TP_SYNC
+        with sync.override(""):
+            self.assertFalse(sync.set_if_unset("rng"))
+            self.assertEqual(sync.get(), "")
+
     def test_override_restores_previous_state(self):
         envs.SGLANG_TEST_RETRACT.set(True)
         with envs.SGLANG_TEST_RETRACT.override(None):
