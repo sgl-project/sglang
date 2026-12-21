@@ -1855,6 +1855,12 @@
             ]
           },
           {
+            "group": "Production Guides",
+            "pages": [
+              "cookbook/base/guides/hopper-sm120-agentic-guardrails"
+            ]
+          },
+          {
             "group": "Browse Models",
             "pages": [
               "cookbook/browse/by-modality",
