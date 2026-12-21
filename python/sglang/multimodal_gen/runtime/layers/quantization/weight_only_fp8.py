@@ -68,6 +68,7 @@ def _can_apply_rocm_rowwise_w8a8(x: torch.Tensor, weight: torch.Tensor) -> bool:
     hipBLASLt's epilogue; srt's ROCm path rescales in separate FP32 kernels."""
     return (
         USE_AITER_GFX95
+        and x.dtype == torch.bfloat16  # hipBLASLt rowwise output
         and x.dim() >= 2
         and x.numel() > 0
         and weight.shape[1] % 16 == 0

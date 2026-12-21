@@ -1902,6 +1902,20 @@ def test_decode_reuses_uploaded_latent_constants():
     assert stats[0] is stats[1]
 
 
+def test_w8a8_fp16_avoids_bf16_only_rowwise_gemm():
+    from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER_GFX95
+
+    if not USE_AITER_GFX95:
+        pytest.skip("requires gfx950 with aiter")
+
+    layer = WeightOnlyFP8Linear(256, 128, bias=False, enable_fused_w8a8=True).cuda()
+    layer.weight.data = torch.ones(128, 256, device="cuda").to(FP8_WEIGHT_DTYPE)
+    layer.weight_scale.fill_(0.5)
+    x = torch.ones(1, 37, 256, device="cuda", dtype=torch.float16)
+    expected = torch.full((1, 37, 128), 128.0, device="cuda", dtype=x.dtype)
+    torch.testing.assert_close(layer(x), expected)
+
+
 def test_w8a8_shared_projection_tracks_reloaded_weights():
     from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
         w8a8_shared_input_gemm,
