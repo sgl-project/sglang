@@ -62,6 +62,7 @@ from sglang.srt.layers.cp.utils import is_mla_cp_enabled
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     dp_capacity_for,
+    dp_decode_slot_start,
     require_attn_tp_gather,
     require_mlp_tp_gather,
     set_dp_buffer_len,
@@ -1250,6 +1251,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
         )
+        if (
+            self.require_mlp_tp_gather
+            and self.capture_forward_mode == ForwardMode.DECODE
+            and self.model_runner.spec_algorithm.is_none()
+            and not self.enable_two_batch_overlap
+            and self.pp_size == 1
+            and num_tokens == bs
+        ):
+            forward_batch.dp_decode_slot_start = dp_decode_slot_start(forward_batch)
         self.model_runner.runner_ids.bind_runner_slots(forward_batch)
 
         # Trip the coordinator so the hisparse code path is captured into the

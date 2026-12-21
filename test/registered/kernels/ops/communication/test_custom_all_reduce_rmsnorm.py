@@ -24,6 +24,7 @@ from sglang.kernels.ops.communication.all_reduce import (
     AllReduceAlgo,
     custom_all_reduce,
     custom_all_reduce_rmsnorm,
+    dp_decode_push,
 )
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
@@ -161,6 +162,48 @@ def test_fused_interleaves_with_plain_all_reduce():
             ref = torch.stack(_gather(x)).float().sum(0)
             torch.testing.assert_close(plain.float(), ref, rtol=1e-2, atol=1e-2)
             _check(*_fused(algo, x, residual, gamma), x, residual, gamma)
+
+
+@pytest.mark.parametrize("rows", [1, 8, 10, 32])
+def test_dp_decode_push(rows: int):
+    coord, comm = _init()
+    if coord.world_size != 8:
+        pytest.skip("DP4 x attention TP2 requires TP8")
+    x, residual, _ = _inputs(rows, rows)
+    y, _, _ = _inputs(4 * rows, rows + 1)
+    if not comm.uses_one_shot_push(y.nbytes):
+        pytest.skip("dense collective is not on the one-shot path")
+    slot = slice(coord.rank // 2 * rows, (coord.rank // 2 + 1) * rows)
+
+    def run():
+        # Odd number of push kernels exercises both epochs under replay.
+        return (
+            dp_decode_push(comm.obj, x, residual),
+            custom_all_reduce(comm.obj, y, ONE_SHOT),
+            dp_decode_push(comm.obj, y),
+        )
+
+    def check(dispatch, dense, combine):
+        packed = torch.zeros_like(y)
+        packed[slot] = x if coord.rank % 2 else x + residual
+        assert torch.equal(dispatch, custom_all_reduce(comm.obj, packed, ONE_SHOT))
+        assert torch.equal(combine, dense[slot])
+
+    check(*run())
+    graph = torch.cuda.CUDAGraph()
+    with comm.capture():
+        with torch.cuda.graph(graph):
+            result = run()
+    for step in range(4):
+        x.normal_()
+        y.normal_()
+        residual.normal_()
+        # Check that all-zero words cannot be mistaken for an empty mailbox.
+        x[::2].zero_()
+        residual[::2].zero_()
+        y[step::4].zero_()
+        graph.replay()
+        check(*result)
 
 
 @pytest.mark.parametrize("rows", [1, 8, 64])

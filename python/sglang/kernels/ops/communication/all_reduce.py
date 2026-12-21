@@ -271,6 +271,31 @@ def custom_all_reduce(
 
 
 @cache_once
+def get_dp_decode_push_module() -> Module:
+    args = make_cpp_args(torch.bfloat16)
+    return load_jit(
+        "dp_decode_push",
+        *args,
+        cuda_files=["distributed/dp_decode_push.cuh"],
+        cuda_wrappers=[("dp_decode_push", f"DpDecodePush<{args}>::run")],
+    )
+
+
+def dp_decode_push(
+    comm: Communicator, x: torch.Tensor, residual: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Dispatch local attention partials with one residual per pair, or
+    combine global expert partials directly into the owning pair's rows."""
+    dispatch = residual is not None
+    rows = x.shape[0] * 4 if dispatch else x.shape[0] // 4
+    out = x.new_empty(rows, x.shape[1])
+    get_dp_decode_push_module().dp_decode_push(
+        comm, x, residual if dispatch else x, out, dispatch
+    )
+    return out
+
+
+@cache_once
 def get_all_reduce_rmsnorm_module(dtype: torch.dtype, world_size: int) -> Module:
     args = make_cpp_args(dtype, world_size, is_arch_support_pdl())
     return load_jit(

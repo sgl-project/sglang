@@ -800,6 +800,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # this will be recomputed in LogitsMetadata.from_forward_batch
     dp_local_start_pos: Optional[torch.Tensor] = None  # cached info at runtime
     dp_local_num_tokens: Optional[torch.Tensor] = None  # cached info at runtime
+    # Set only by the decode graph runner for equally padded, fixed DP slots.
+    dp_decode_slot_start: Optional[int] = None
     global_dp_buffer_len: Optional[int] = None
     # global_num_tokens_cpu as published for the DP gather: attn-TP aligned and,
     # under MAX_LEN, padded to the max. None when the raw list already is.

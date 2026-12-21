@@ -33,6 +33,7 @@ from sglang.srt.layers.dp_attention import (
     dp_scatter,
     get_moe_cp_size,
     is_allocation_symmetric,
+    try_dp_decode_push,
 )
 from sglang.srt.layers.layer_boundary.adapters.attention import (
     AttentionInputs,
@@ -245,6 +246,17 @@ def _dp_gather_sum_read(
     the input from the sum. With ``places_cp_shards`` each CP rank puts its
     shard of the DP group's tokens beside the others' in the group's slot."""
     _no_quantized_read(quant_format, "_dp_gather_sum_read")
+    # A residual sliced over attention TP takes the ordinary path below.
+    if not (gathers_residual or places_cp_shards) and read is NORM_READOUT:
+        reduced = try_dp_decode_push(forward_batch, hidden_states, residual)
+        if reduced is not None:
+            # The push returns a new dense pre-norm tensor. Its owning pair
+            # keeps the local rows while the FFN reads all four slots.
+            local = reduced.narrow(
+                0, forward_batch.dp_decode_slot_start, forward_batch.batch_size
+            )
+            normed, _ = read.read(reduced, norm)
+            return normed, local
     if gathers_residual:
         residual = attn_tp_gather(residual)
     if get_parallel().attn_tp_rank == 0:
