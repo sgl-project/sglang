@@ -2406,6 +2406,8 @@ class Envs:
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
+    # Allow AITER's BF16 delayed Mega-mHC on eligible gfx1250 DSpark forwards.
+    SGLANG_OPT_DSV41_GFX1250_MEGA_MHC = EnvBool(True)
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)

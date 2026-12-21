@@ -54,6 +54,7 @@ from sglang.srt.model_executor.runner import compile_in_capture_mode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
+from sglang.srt.models.deepseek_common.amd import deepseek_v41_mega_mhc
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
@@ -147,6 +148,7 @@ class HcSubLayer(NamedTuple):
     tf32_parts: Optional[Any] = None
     bf16_parts: Optional[Any] = None
     sm103_packed: Optional[torch.Tensor] = None
+    gfx1250_mega_mhc: Optional[deepseek_v41_mega_mhc.PackedMegaMHC] = None
 
 
 # ---------------------------------------------------------------------------
@@ -845,18 +847,43 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     )
 
 
+def run_gfx1250_mega_mhc(
+    hc: HcSubLayer, residual, pre, output=None, post=None, comb=None
+) -> Optional[HcState]:
+    result = deepseek_v41_mega_mhc.run(
+        hc, residual, pre, output, post, comb, post_mult_value=MHC_POST_MULT_VALUE
+    )
+    if result is None:
+        return None
+    return HcState(result.residual, pre, HcNormed(result.normalized), result.stats)
+
+
+def seed_gfx1250_mega_mhc(hc: HcSubLayer, state: HcState) -> None:
+    # A previous collective may already own the post and the next norm.
+    if state.input is None and state.stats is None:
+        seeded = run_gfx1250_mega_mhc(hc, state.residual, state.pre)
+        if seeded is not None:
+            state.input, state.stats = seeded.input, seeded.stats
+
+
 def _post_fusion(
     hc: HcSubLayer,
     y: torch.Tensor,
     residual: torch.Tensor,
     coefficients: HcTriplet,
     next: Optional[HcNextBoundary],
+    *,
+    gfx1250_mega_mhc: bool = False,
 ) -> HcState:
     """Step 4 without a collective: the wide-tile kernel folds the next combine +
     norm in where it serves this seam, otherwise the pure post runs and the next
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    if gfx1250_mega_mhc and next is not None and next.hc is not None:
+        fused = run_gfx1250_mega_mhc(next.hc, residual, pre, y, post_mix, comb)
+        if fused is not None:
+            return fused
     if (
         next is not None
         and next.norm_fusable
@@ -966,6 +993,7 @@ def run_attn_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    gfx1250_mega_mhc: bool = False,
 ) -> HcState:
     """The attention post. An `AttnOutput` rides the collective kernel (which also
     folds ``next``'s norm); the attention may decline the handover even when asked,
@@ -985,7 +1013,9 @@ def run_attn_post(
         )
         return HcState(updated, pre, HcNormed(normalized))
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    return _post_fusion(
+        hc, out, residual, coefficients, next, gfx1250_mega_mhc=gfx1250_mega_mhc
+    )
 
 
 def run_moe_post(
@@ -997,6 +1027,7 @@ def run_moe_post(
     next: Optional[HcNextBoundary],
     world_size: int,
     precomputed: Optional[HcTriplet] = None,
+    gfx1250_mega_mhc: bool = False,
 ) -> HcState:
     """The MoE post. A deferred finalize the push plane can carry rides the
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
@@ -1059,4 +1090,6 @@ def run_moe_post(
         ):
             out += pieces.shared
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
-    return _post_fusion(hc, out, residual, coefficients, next)
+    return _post_fusion(
+        hc, out, residual, coefficients, next, gfx1250_mega_mhc=gfx1250_mega_mhc
+    )

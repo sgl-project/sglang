@@ -61,6 +61,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
+from sglang.srt.models.deepseek_common.amd import deepseek_v41_mega_mhc
 from sglang.srt.models.deepseek_common.utils import _is_cuda
 from sglang.srt.models.deepseek_v4 import (
     DEEPSEEK_V4_STACKED_PARAMS_MAPPING,
@@ -84,6 +85,7 @@ from sglang.srt.models.dspark import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_forward,
     get_parallel,
     get_platform,
 )
@@ -678,6 +680,7 @@ def _uses_stage_local_draft_weights() -> bool:
 
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
+    _gfx1250_mega_mhc = False
 
     precompile_kernels_after_loading = (
         DeepseekV4ForCausalLM.precompile_kernels_after_loading
@@ -993,6 +996,26 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             input_embeds = self.forward_embed(input_ids)
         elif input_embeds.dim() == 2:
             input_embeds = self._expand_hc(input_embeds)
+        if self._gfx1250_mega_mhc and deepseek_v41_mega_mhc.verify_batch_supported(
+            forward_batch, get_forward()
+        ):
+            # Proposal attention also uses TARGET_VERIFY for its causal block.
+            with get_global_expert_distribution_recorder().disable_this_region():
+                state = mhc.HcState(input_embeds)
+                for i, stage in enumerate(self.stages):
+                    next_attn_hc = (
+                        self.stages[i + 1].attn_hc if i + 1 < len(self.stages) else None
+                    )
+                    state = stage.forward_hc_state(
+                        positions,
+                        state,
+                        forward_batch,
+                        gfx1250_mega_mhc=True,
+                        next_attn_hc=next_attn_hc,
+                    )
+            # The last FFN finishes its post normally; the LM head is unchanged.
+            x = mhc.combine_premix(state.residual, state.pre)
+            return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
         x = input_embeds
         pre = None
         if _is_cuda:
@@ -1176,6 +1199,21 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if _is_gfx1250_supported and not getattr(
+            self, "_gfx1250_mega_mhc_configured", False
+        ):
+            if (
+                len(self.stages) > 0
+                and deepseek_v41_mega_mhc.model_supported(self.config)
+                and deepseek_v41_mega_mhc.verify_graph_supported()
+                and all(stage.moe_a2a_backend.is_none() for stage in self.stages)
+            ):
+                api = deepseek_v41_mega_mhc.load_aiter()
+                if api is not None:
+                    self._gfx1250_mega_mhc = True
+                    for stage in self.stages:
+                        stage._gfx1250_mega_mhc_api = api
+            self._gfx1250_mega_mhc_configured = True
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
 

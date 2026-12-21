@@ -189,6 +189,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
+from sglang.srt.models.deepseek_common.amd import deepseek_v41_mega_mhc
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     is_cross_layer_mhc_fusion_enabled,
 )
@@ -4040,6 +4041,8 @@ class DeepseekV4Model(nn.Module):
     decoder_replay_tail: Optional[DecoderReplayTail] = None
     lora_bounded_replay = False
     engram_kv_stream = None
+    _gfx1250_prefill_mega_mhc = False
+    _gfx1250_verify_mega_mhc = False
 
     def __init__(
         self,
@@ -4419,6 +4422,19 @@ class DeepseekV4Model(nn.Module):
         assert not get_forward().sp_active
         state = mhc.HcState(hidden_states)
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
+        mega_mhc_verify = (
+            self._gfx1250_verify_mega_mhc
+            and deepseek_v41_mega_mhc.verify_batch_supported(
+                forward_batch, get_forward()
+            )
+        )
+        mega_mhc_prefill = (
+            self._gfx1250_prefill_mega_mhc
+            and deepseek_v41_mega_mhc.prefill_batch_supported(
+                forward_batch, hidden_states.shape[0], get_forward()
+            )
+            and not torch.cuda.is_current_stream_capturing()
+        )
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
@@ -4624,6 +4640,11 @@ class DeepseekV4Model(nn.Module):
                         input_ids=input_ids,
                         forward_batch=forward_batch,
                         input_ids_global=input_ids_global,
+                        gfx1250_mega_mhc=mega_mhc_verify
+                        or (
+                            mega_mhc_prefill
+                            and i < deepseek_v41_mega_mhc.ENCODER_LAYERS
+                        ),
                     )
         if _is_cuda:
             state = residual_batch.read_output(
@@ -5562,6 +5583,28 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight_scale_inv.data = raw_scale.contiguous()
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
+    def _configure_gfx1250_mega_mhc(self):
+        model = self.model
+        if not deepseek_v41_mega_mhc.model_supported(self.config):
+            return
+        if not all(
+            isinstance(layer, DeepseekV4PlatformDecoderLayer)
+            and not layer.hc_boundary_fused
+            and layer.moe_a2a_backend.is_none()
+            for layer in model.layers
+        ):
+            return
+        prefill = deepseek_v41_mega_mhc.target_prefill_supported(self.config, model)
+        verify = deepseek_v41_mega_mhc.verify_graph_supported()
+        api = deepseek_v41_mega_mhc.load_aiter() if prefill or verify else None
+        if api is None:
+            return
+        model._gfx1250_prefill_mega_mhc = prefill
+        model._gfx1250_verify_mega_mhc = verify
+        limit = model.end_layer if verify else deepseek_v41_mega_mhc.ENCODER_LAYERS
+        for i in range(model.start_layer, limit):
+            model.layers[i]._gfx1250_mega_mhc_api = api
+
     def post_load_weights(self, is_nextn=False, weight_names=None):
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
@@ -5575,6 +5618,11 @@ class DeepseekV4ForCausalLM(
         load_gate_basis = getattr(self.quant_config, "load_engram_gate_basis", None)
         if load_gate_basis is not None:
             load_gate_basis(self.config, self.model)
+        if _is_gfx1250_supported and not getattr(
+            self, "_gfx1250_mega_mhc_configured", False
+        ):
+            self._configure_gfx1250_mega_mhc()
+            self._gfx1250_mega_mhc_configured = True
         for layer_id in range(self.model.start_layer, self.model.end_layer):
             layer = self.model.layers[layer_id]
             self_attn = layer.self_attn

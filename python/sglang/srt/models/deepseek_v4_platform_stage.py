@@ -15,6 +15,7 @@ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
 )
 from sglang.srt.models import deepseek_v4_mhc as mhc
+from sglang.srt.models.deepseek_common.amd import deepseek_v41_mega_mhc
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     _gfx95_dense_post_attention_norm,
     apply_attention_mhc,
@@ -106,6 +107,8 @@ class NonCudaDecoderMixin:
     ordering must be checked in both implementations.
     """
 
+    _gfx1250_mega_mhc_api: Optional[deepseek_v41_mega_mhc.MegaMHC] = None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.moe_a2a_backend = get_moe_a2a_backend()
@@ -127,7 +130,18 @@ class NonCudaDecoderMixin:
         object.__setattr__(self, "_next_layer", next_layer)
 
     def refresh_mhc_norm_weight_cache(self):
+        api = self._gfx1250_mega_mhc_api
+        if api is not None:
+            attn = getattr(self, "attn_hc", None)
+            ffn = getattr(self, "ffn_hc", None)
         super().refresh_mhc_norm_weight_cache()
+        if api is not None:
+            self.attn_hc = deepseek_v41_mega_mhc.pack(
+                self.attn_hc, api, attn.gfx1250_mega_mhc if attn is not None else None
+            )
+            self.ffn_hc = deepseek_v41_mega_mhc.pack(
+                self.ffn_hc, api, ffn.gfx1250_mega_mhc if ffn is not None else None
+            )
         self.local_boundary = None
         self.next_boundary = None
         self.__dict__.pop("_mega_closed_seam", None)
@@ -152,6 +166,8 @@ class NonCudaDecoderMixin:
         input_ids: torch.Tensor,
         forward_batch: ForwardBatch,
         input_ids_global: torch.Tensor,
+        *,
+        gfx1250_mega_mhc: bool = False,
     ) -> mhc.HcState:
         """The layer's two hyper-connections, each collapsing with the previous one's
         pre-mix."""
@@ -164,10 +180,21 @@ class NonCudaDecoderMixin:
         stats_stream = None
         if mhc.use_stats_stream(self.hc_cfg, forward_batch, state.residual):
             stats_stream = self.hc_stats_stream
+        # Prefill may not hand a fused norm or stats into the decoder/SWA tail.
+        mega_mhc_next = (
+            gfx1250_mega_mhc
+            and next_boundary is not None
+            and (
+                not local_boundary.extend
+                or self._next_layer.layer_id < deepseek_v41_mega_mhc.ENCODER_LAYERS
+            )
+        )
 
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
             assert self.attn_hc is not None
-            if self._mega_closed_seam:
+            if gfx1250_mega_mhc:
+                mhc.seed_gfx1250_mega_mhc(self.attn_hc, state)
+            elif self._mega_closed_seam:
                 state = mhc.mega_closed_seam(
                     hc=self.attn_hc, state=state, extend=local_boundary.extend
                 )
@@ -199,10 +226,13 @@ class NonCudaDecoderMixin:
                 next=local_boundary,
                 world_size=world_size,
                 precomputed=precomputed,
+                gfx1250_mega_mhc=gfx1250_mega_mhc,
             )
 
         def run_ffn_hc(state: mhc.HcState) -> mhc.HcState:
             assert self.ffn_hc is not None
+            if gfx1250_mega_mhc:
+                mhc.seed_gfx1250_mega_mhc(self.ffn_hc, state)
             residual = state.residual
             mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.ffn_hc, state)
@@ -228,6 +258,7 @@ class NonCudaDecoderMixin:
                 next=next_boundary,
                 world_size=self.mlp.tp_size,
                 precomputed=precomputed,
+                gfx1250_mega_mhc=mega_mhc_next,
             )
 
         return run_ffn_hc(run_attn_hc(state))
@@ -591,38 +622,58 @@ class NonCudaDSparkMixin(NonCudaDecoderMixin):
         forward_batch: ForwardBatch,
         prev_pre: Optional[torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        # The draft stages run the plain four steps: no fused post, no seams, so
-        # they need nothing from `bind_next` and never hand anything forward.
+        state = self.forward_hc_state(
+            positions, mhc.HcState(hidden_states, prev_pre), forward_batch
+        )
+        return state.residual, state.pre
+
+    def forward_hc_state(
+        self,
+        positions: torch.Tensor,
+        attn_state: mhc.HcState,
+        forward_batch: ForwardBatch,
+        *,
+        gfx1250_mega_mhc: bool = False,
+        next_attn_hc: Optional[mhc.HcSubLayer] = None,
+    ) -> mhc.HcState:
         assert self.attn_hc is not None and self.ffn_hc is not None
+        if gfx1250_mega_mhc:
+            mhc.seed_gfx1250_mega_mhc(self.attn_hc, attn_state)
         stats_stream = None
-        if mhc.use_stats_stream(self.hc_cfg, forward_batch, hidden_states):
+        if mhc.use_stats_stream(self.hc_cfg, forward_batch, attn_state.residual):
             stats_stream = self.hc_stats_stream
 
-        residual = hidden_states
+        def finish(hc, state, output, following):
+            residual = state.residual
+            needs_join = state.stats is None and stats_stream is not None
+            pre, post, comb = mhc.mix_stats_from_state(
+                hc, residual, state, stats_stream
+            )
+            state.release()
+            if needs_join:
+                torch.cuda.current_stream().wait_stream(stats_stream)
+            if following is not None:
+                fused = mhc.run_gfx1250_mega_mhc(
+                    following, residual, pre, output, post, comb
+                )
+                if fused is not None:
+                    return fused
+            return mhc.HcState(self.hc_post(output, residual, post, comb), pre)
+
         mhc.fork_stats_stream(stats_stream)
-        attn_state = mhc.HcState(hidden_states, prev_pre)
         x = mhc.combine(self.attn_hc, attn_state)
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
             x = self.self_attn(positions, x, forward_batch)
-        attn_pre, attn_post, attn_comb = mhc.mix_stats_from_state(
-            self.attn_hc, hidden_states, attn_state, stats_stream
+        ffn_state = finish(
+            self.attn_hc, attn_state, x, self.ffn_hc if gfx1250_mega_mhc else None
         )
-        if stats_stream is not None:
-            torch.cuda.current_stream().wait_stream(stats_stream)
-        hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
 
-        residual = hidden_states
+        if gfx1250_mega_mhc:
+            mhc.seed_gfx1250_mega_mhc(self.ffn_hc, ffn_state)
         mhc.fork_stats_stream(stats_stream)
-        ffn_state = mhc.HcState(hidden_states, attn_pre)
         x = mhc.combine(self.ffn_hc, ffn_state)
         x = self._run_ffn(x, forward_batch)
-        ffn_pre, ffn_post, ffn_comb = mhc.mix_stats_from_state(
-            self.ffn_hc, hidden_states, ffn_state, stats_stream
-        )
-        if stats_stream is not None:
-            torch.cuda.current_stream().wait_stream(stats_stream)
-        hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
-        return hidden_states, ffn_pre
+        return finish(self.ffn_hc, ffn_state, x, next_attn_hc)
 
     def _run_ffn(self, x: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
         shape = x.shape
