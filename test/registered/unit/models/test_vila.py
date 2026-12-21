@@ -15,6 +15,7 @@ from sglang.srt.models.vila import _convert_tinychat_awq_weights
 from sglang.srt.multimodal.processors.llava import LlavaImageProcessor
 from sglang.srt.multimodal.processors.vila import VILAImageProcessor
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -55,7 +56,7 @@ def _unpack_awq_codes(packed: torch.Tensor) -> torch.Tensor:
     return codes[..., reverse_order].reshape(packed.shape[0], -1)
 
 
-class TestVILATinyChatAWQ(unittest.TestCase):
+class TestVILATinyChatAWQ(CustomTestCase):
     def test_conversion_preserves_codes_zeros_and_trims_padded_groups(self):
         generator = torch.Generator().manual_seed(20261221)
         codes = torch.randint(0, 16, (8, 256), generator=generator, dtype=torch.int32)
