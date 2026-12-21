@@ -2986,7 +2986,12 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
         arch.latent_patch_size = 2
         arch.mrope_section = (2, 3, 3)
 
-        fake_tp_group = types.SimpleNamespace(world_size=1, rank_in_group=0)
+        fake_tp_group = types.SimpleNamespace(
+            world_size=1,
+            rank_in_group=0,
+            all_reduce=lambda x: x,
+            all_gather=lambda x, dim=-1: x,
+        )
         torch.manual_seed(7)
         with (
             mock.patch(
@@ -3010,7 +3015,11 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
                 return_value=fake_tp_group,
             ),
         ):
-            model = Cosmos3OmniTransformer(cfg, hf_config={}).eval()
+            model = Cosmos3OmniTransformer(cfg, hf_config={}).to(torch.float32).eval()
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if "norm" not in name and p.ndim >= 2:
+                    torch.nn.init.normal_(p, std=0.05)
         return model
 
     def test_ragged_batched_cfg_matches_serial_and_reuses_cond_cache(self):
