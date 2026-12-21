@@ -3,24 +3,32 @@
 Rank r owns rows [r * S, (r + 1) * S) of the step's Tpad = W * S rows (T padded up to a multiple of W). Between
 the collectives each rank keeps a window of S + HALO rows: HALO rows before its block (rank 0: after it), so the
 causal short convolution of its block sees three rows of history. The attention and MoE outputs are reduced with
-a row-block reduce-scatter (QuickReduce INT4) into the window instead of an all-reduce; the attention input is
+a row-block reduce-scatter (QuickReduce at the ROCM_QUICK_REDUCE_QUANTIZATION level: INT4 / INT6 / INT8; exact for NONE or unset) into the window instead of an all-reduce; the attention input is
 computed on the block and all-gathered in FP8 (per-128-channel scales), the MoE input is routed and MX-quantized on the block and its
 packed rows are all-gathered exactly. Conv states are updated by the rank owning each sequence's last row and
 synchronized across ranks once at the end of the forward (decode runs replicated).
 
 It applies on gfx950 with the experts of every layer on AITER's fused MoE, EP over the attention TP ranks (TP > 1),
-to plain extend steps of MIN_TOKENS up to the chunked-prefill size (``wanted`` and ``applies``). It changes the
-numerics: one INT4 quantization per sum instead of two per all-reduce, and the attention input passes
-through FP8.
+to plain extend steps of MIN_TOKENS up to the chunked-prefill size (``wanted`` and ``applies``). At a quantized level it changes the
+numerics: one quantization per sum instead of two per all-reduce, and the attention input passes through FP8;
+with ROCM_QUICK_REDUCE_QUANTIZATION unset or NONE the reduce-scatter and the gather are exact.
 """
 
+import os
 from contextlib import contextmanager
 
 import msgspec
 import torch
 
 from sglang.kernels.ops.communication import quick_rs_ag_hip
-from sglang.kernels.ops.communication.quick_rs_ag_hip import INT4, RAW, QuickRsAg
+from sglang.kernels.ops.communication.quick_rs_ag_hip import (
+    FP,
+    INT4,
+    INT6,
+    INT8,
+    RAW,
+    QuickRsAg,
+)
 from sglang.kernels.ops.quantization import inkling2_fp8_rows
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_schedule
@@ -34,6 +42,18 @@ MIN_TOKENS = 8192
 _GATHER_ROW_BYTES = 3 * 2
 
 
+_QUICK_REDUCE_LEVELS = {"INT4": INT4, "INT6": INT6, "INT8": INT8}
+
+
+def quick_reduce_level() -> int:
+    """The reduce-scatter level SP runs at, from ROCM_QUICK_REDUCE_QUANTIZATION like the quick all-reduce: INT4 /
+    INT6 / INT8 as set, anything else (unset or NONE included) exact (FP), so a server that asked for no
+    quantized quick reduce keeps exact reduces."""
+    return _QUICK_REDUCE_LEVELS.get(
+        os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE"), FP
+    )
+
+
 class _Comms:
     """The layers' collectives alternate AG RS AG RS on one QuickRsAg, as it requires; the gathers of the final
     hidden and of any captured hidden states (extra all-gathers per step) go through PyNccl, which has no
@@ -45,8 +65,9 @@ class _Comms:
         # PyNccl: exact collectives that CUDA graphs can capture (a torch.distributed collective inside a captured
         # prefill graph trips the NCCL watchdog's event queries: hipErrorCapturedEvent).
         self.pynccl = group.require_pynccl_comm("Inkling2 prefill SP")
+        self.level = quick_reduce_level()
         self.layers = QuickRsAg(
-            group.cpu_group, max_tokens * hidden * _GATHER_ROW_BYTES, INT4
+            group.cpu_group, max_tokens * hidden * _GATHER_ROW_BYTES, self.level
         )
         self.max_tokens = max_tokens
 
@@ -152,9 +173,14 @@ class SpStep(msgspec.Struct):
     def gather_attention_input(self, block: torch.Tensor) -> torch.Tensor:
         """gather() of the attention input through FP8 e4m3 rows with per-128-channel scales where the packed format
         takes it (bf16, hidden a multiple of 512): quantized here, the packed bytes all-gathered exactly, the step's
-        rows dequantized to bf16 (n, T, H) / (T, H)."""
+        rows dequantized to bf16 (n, T, H) / (T, H). Exact bf16 when the quick reduce level is FP (see
+        ``quick_reduce_level``)."""
         hidden = block.shape[-1]
-        if block.dtype != torch.bfloat16 or not inkling2_fp8_rows.fits(hidden):
+        if (
+            self.comms.level == FP
+            or block.dtype != torch.bfloat16
+            or not inkling2_fp8_rows.fits(hidden)
+        ):
             return self.gather(block)
         packed = self.comms.layers.all_gather(
             inkling2_fp8_rows.quantize_rows(block.contiguous()), level=RAW
@@ -168,7 +194,7 @@ class SpStep(msgspec.Struct):
         return tuple(f[: self.tokens] for f in full)
 
     def reduce_scatter(self, partial_sums: torch.Tensor) -> torch.Tensor:
-        """(T, H) per-rank partial sums -> this rank's window of the sum (INT4: one quantization per sum)."""
+        """(T, H) per-rank partial sums -> this rank's window of the sum (quantized levels: one quantization per sum)."""
         if partial_sums.dtype != torch.bfloat16:
             partial_sums = partial_sums.to(torch.bfloat16)
         if partial_sums.shape[0] != self.padded:
