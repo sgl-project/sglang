@@ -68,6 +68,8 @@ from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     LogprobStage,
+    compute_row_log_normalizer,
+    gather_token_id_logprobs,
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
 )
@@ -91,6 +93,7 @@ from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import (
     async_d2h,
+    async_h2d_tensor,
     is_cpu,
     is_gfx1250_supported,
     is_hip,
@@ -590,6 +593,32 @@ class LogitsMetadata:
             dtype=dtype,
             device=device,
         )
+
+
+def gathered_shards_to_float32(
+    logits: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    vocab_size: Optional[int] = None,
+) -> torch.Tensor:
+    """The permuted all-gather view [rows, num_shards, shard_width] of vocab
+    shards to float32 [rows, vocab], in one pass."""
+    rows, num_shards, shard_width = logits.shape
+    width = num_shards * shard_width if vocab_size is None else vocab_size
+    if out is None:
+        out = torch.empty((rows, width), dtype=torch.float32, device=logits.device)
+    else:
+        assert tuple(out.shape) == (rows, width), (
+            f"out shape {tuple(out.shape)} != ({rows}, {width})"
+        )
+        assert out.dtype == torch.float32, f"out dtype {out.dtype} != float32"
+    if rows == 0:
+        return out
+    gathered = logits.permute(1, 0, 2)
+    if logits.is_cuda and gathered.is_contiguous():
+        return gathered_softcap_logits(gathered, None, out)
+    flat = logits.reshape(rows, num_shards * shard_width)[:, :width].float()
+    return out.copy_(flat)
 
 
 @functools.cache
@@ -1946,9 +1975,9 @@ class LogitsProcessor(nn.Module):
                 dtype=logits.dtype,
             )
             attn_tp_all_gather_into_tensor(global_logits, logits)
-            global_logits = global_logits.permute(1, 0, 2).reshape(
-                logits.shape[0], self.vocab_size
-            )
+            global_logits = global_logits.permute(1, 0, 2)
+            if not self._casts_gathered_shards(global_logits):
+                global_logits = global_logits.reshape(logits.shape[0], self.vocab_size)
         else:
             global_logits = torch.empty(
                 (self.vocab_size, logits.shape[0]),
@@ -1961,6 +1990,17 @@ class LogitsProcessor(nn.Module):
                 logits,
             )
         return global_logits
+
+    def _casts_gathered_shards(self, logits: torch.Tensor) -> bool:
+        """Whether _copy_logits_to_buffer lays the gathered [rows, attn_tp, shard]
+        logits out as [rows, vocab] in its float32 cast, saving a copy."""
+        return (
+            not _is_npu
+            and logits.is_cuda
+            and logits.dtype in (torch.float16, torch.bfloat16)
+            and not self.final_logit_softcapping
+            and not self.do_tensor_parallel_all_gather_dp_attn
+        )
 
     def _can_use_tp_lm_head_all_to_all(
         self,
@@ -2036,6 +2076,19 @@ class LogitsProcessor(nn.Module):
         logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
         if logits is logits_buffer and softcap is None:
             return logits
+        if logits.dim() == 3:
+            assert softcap is None, "3D gathered shards do not support softcap here"
+            rows = logits.shape[0]
+            if logits_buffer is not None and tuple(logits_buffer.shape) != (
+                rows,
+                self.vocab_size,
+            ):
+                logits_buffer = None
+            if logits_buffer is not None:
+                assert logits_buffer.dtype == torch.float
+            return gathered_shards_to_float32(
+                logits, out=logits_buffer, vocab_size=self.vocab_size
+            )
         if logits.shape[-1] > self.vocab_size:
             logits = logits[:, : self.vocab_size]
         if softcap is not None:
@@ -2194,71 +2247,104 @@ class LogitsProcessor(nn.Module):
         each anchor's logprobs are P(next token | prefix up to and including the
         anchor), one row per anchor.
         """
-        device = input_ids.device
-        all_tensors = []
-        if logits_metadata.extend_seq_lens_cpu is not None:
-            offset = 0
-            for req_seq_len, indices_tensor in zip(
-                logits_metadata.extend_seq_lens_cpu, token_indices_to_pool
-            ):
-                if len(indices_tensor) > 0:
-                    all_tensors.append(indices_tensor + offset)
-                offset += req_seq_len
-        else:
-            all_tensors.append(token_indices_to_pool[0])
-        pooled_indices = torch.cat(all_tensors).to(device, non_blocking=True)
-
-        sliced_hidden = hidden_states[pooled_indices]
-        sliced_logits = self._get_logits(sliced_hidden, lm_head, logits_metadata)
-        sliced_logprobs = torch.nn.functional.log_softmax(sliced_logits, dim=-1)
-
-        input_token_ids_logprobs_val = []
-        input_token_ids_logprobs_idx = []
-        input_top_logprobs_val = None
-        input_top_logprobs_idx = None
-
-        if (
-            logits_metadata.token_ids_logprobs
-            or logits_metadata.extend_return_top_logprob
-        ):
-            logits_metadata.extend_logprob_pruned_lens_cpu = [
-                len(t) for t in token_indices_to_pool
+        # input_ids is None when the model ran on embeddings:
+        # general_mm_embed_routine calls the language model without them.
+        device = hidden_states.device
+        counts = [len(t) for t in token_indices_to_pool]
+        total = sum(counts)
+        top = logits_metadata.extend_return_top_logprob
+        token_ids = logits_metadata.extend_token_ids_logprob
+        top_vals = [[] for _ in counts] if top else None
+        top_idxs = [[] for _ in counts] if top else None
+        parts = [[] for _ in counts] if token_ids else []
+        idxs = []
+        if token_ids:
+            idxs = [
+                [ids] * count if ids is not None else []
+                for ids, count in zip(logits_metadata.token_ids_logprobs, counts)
             ]
 
-        if logits_metadata.extend_token_ids_logprob:
-            (
-                input_token_ids_logprobs_val,
-                input_token_ids_logprobs_idx,
-            ) = get_token_ids_logprobs_raw(
-                sliced_logprobs,
-                logits_metadata.token_ids_logprobs,
-                stage=LogprobStage.PREFILL,
-                extend_logprob_pruned_lens_cpu=logits_metadata.extend_logprob_pruned_lens_cpu,
-                no_copy_to_cpu=True,
+        # Empty extends need one empty entry per request, but no LM head.
+        if total:
+            offset = 0
+            pooled = []
+            for length, indices in zip(
+                logits_metadata.extend_seq_lens_cpu or [len(hidden_states)],
+                token_indices_to_pool,
+            ):
+                if len(indices):
+                    pooled.append(indices + offset)
+                offset += length
+            pooled_indices = async_h2d_tensor(torch.cat(pooled), device)
+            processor = self.input_logprob_processor
+            chunk_size = (
+                processor.logprobs_chunk_size
+                if processor.enable_logprobs_chunk
+                else total
             )
+            # LoRA prepares separate routing metadata for each LM head pass.
+            use_lora_pass = total > chunk_size and hasattr(lm_head, "set_lm_head_pass")
+            for pass_idx, start in enumerate(range(0, total, chunk_size)):
+                chunk = pooled_indices[start : start + chunk_size]
+                if use_lora_pass:
+                    lm_head.set_lm_head_pass(pass_idx)
+                try:
+                    logits = self._get_logits(
+                        hidden_states[chunk],
+                        lm_head,
+                        logits_metadata,
+                        use_logits_buffer=total <= chunk_size,
+                    )
+                finally:
+                    if use_lora_pass:
+                        lm_head.reset_lm_head_pass()
+                # Match ordinary input logprobs, including the exact
+                # log_softmax path for deterministic inference.
+                if processor.enable_fast_input_logprobs:
+                    normalizer = compute_row_log_normalizer(logits)
+                else:
+                    logits = torch.nn.functional.log_softmax(logits, dim=-1)
+                    normalizer = None
 
-        if logits_metadata.extend_return_top_logprob:
-            (
-                input_top_logprobs_val,
-                input_top_logprobs_idx,
-            ) = get_top_logprobs_raw(
-                sliced_logprobs,
-                logits_metadata.top_logprobs_nums,
-                stage=LogprobStage.PREFILL,
-                extend_logprob_pruned_lens_cpu=logits_metadata.extend_logprob_pruned_lens_cpu,
-            )
-
-        # Zeros to satisfy the shared logprob pipeline's non-None / length asserts;
-        # score_request() reads only input_token_ids_logprobs_val (see the MIS path).
-        input_token_logprobs = torch.zeros(pooled_indices.shape[0], device=device)
+                # A chunk boundary can split a request or skip empty ones.
+                lengths = []
+                offset = -start
+                for i, count in enumerate(counts):
+                    lo = max(offset, 0)
+                    offset += count
+                    hi = min(offset, len(chunk))
+                    lengths.append(max(hi - lo, 0))
+                    if token_ids and hi > lo:
+                        ids = logits_metadata.token_ids_logprobs[i]
+                        if ids is not None:
+                            parts[i].append(
+                                gather_token_id_logprobs(
+                                    logits, ids, lo, hi, normalizer
+                                )
+                            )
+                if top:
+                    vals, indices = get_top_logprobs_raw(
+                        logits,
+                        logits_metadata.top_logprobs_nums,
+                        stage=LogprobStage.PREFILL,
+                        extend_logprob_pruned_lens_cpu=lengths,
+                        log_normalizer=normalizer,
+                    )
+                    for i in range(len(counts)):
+                        top_vals[i].extend(vals[i])
+                        top_idxs[i].extend(indices[i])
+                del logits
 
         return LogitsProcessorOutput(
             next_token_logits=None,
-            input_token_logprobs=input_token_logprobs,
-            input_top_logprobs_val=input_top_logprobs_val,
-            input_top_logprobs_idx=input_top_logprobs_idx,
-            input_token_ids_logprobs_val=input_token_ids_logprobs_val,
-            input_token_ids_logprobs_idx=input_token_ids_logprobs_idx,
+            input_token_logprobs=torch.zeros(total, device=device),
+            input_top_logprobs_val=top_vals,
+            input_top_logprobs_idx=top_idxs,
+            input_token_ids_logprobs_val=[
+                torch.cat(rows) if len(rows) > 1 else rows[0] if rows else []
+                for rows in parts
+            ],
+            input_token_ids_logprobs_idx=idxs,
             mm_input_embeds=logits_metadata.mm_input_embeds,
         )
 
