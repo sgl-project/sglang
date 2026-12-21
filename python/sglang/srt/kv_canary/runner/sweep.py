@@ -4,11 +4,11 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Optional
 
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.endpoint import CanaryEndpoint
 from sglang.srt.kv_canary.runner.kernel_launcher import launch_endpoints_sweep
 from sglang.srt.kv_canary.state import CanaryDeviceState
+from sglang.srt.kv_canary.storage.api import CanaryBand
 from sglang.srt.kv_canary.sweep_plan_builder import build_verify_plan_radix_sweep
 
 if TYPE_CHECKING:
@@ -23,16 +23,14 @@ class SweepOrchestrator:
         *,
         config: CanaryConfig,
         device_state: CanaryDeviceState,
-        buffer_groups: tuple[CanaryBufferGroup, ...],
+        bands: tuple[CanaryBand, ...],
         endpoints: tuple[CanaryEndpoint, ...],
-        swa_window_size: int,
         outer_step_counter_getter: Callable[[], int],
     ) -> None:
         self._config = config
         self._device_state = device_state
-        self._buffer_groups = buffer_groups
+        self._bands = bands
         self._endpoints = endpoints
-        self._swa_window_size = swa_window_size
         self._outer_step_counter_getter = outer_step_counter_getter
         self._radix_cache: Optional[BasePrefixCache] = None
 
@@ -46,27 +44,30 @@ class SweepOrchestrator:
     def attach_radix_cache(self, radix_cache: BasePrefixCache) -> None:
         self._radix_cache = radix_cache
 
+    @property
+    def due(self) -> bool:
+        """Use the same decision for post-forward checks and the read barrier."""
+        interval = self._config.sweep_interval
+        return (
+            interval > 0
+            and self._radix_cache is not None
+            and (
+                self._last_sweep_step < 0
+                or self._outer_step_counter_getter() - self._last_sweep_step >= interval
+            )
+        )
+
     def maybe_run_sweep(self) -> None:
-        if self._config.sweep_interval == 0:
+        if not self.due:
             return
         outer_step_counter = self._outer_step_counter_getter()
-        if (
-            self._last_sweep_step >= 0
-            and outer_step_counter - self._last_sweep_step < self._config.sweep_interval
-        ):
-            return
         self._last_sweep_step = outer_step_counter
 
-        if self._radix_cache is None:
-            return
-
         violation_log = self._device_state.violation_log
-        for group in self._buffer_groups:
-            window = self._swa_window_size if group.kind is PoolKind.SWA else 0
+        for group in self._bands:
             verify_plan = build_verify_plan_radix_sweep(
                 radix_cache=self._radix_cache,
-                swa_window_size=window,
-                full_to_swa_index_mapping=group.swa_index_lut,
+                band=group,
             )
             launch_endpoints_sweep(
                 endpoints=self._endpoints,

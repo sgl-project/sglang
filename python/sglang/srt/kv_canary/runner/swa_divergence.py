@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
-from sglang.kernels.ops.kv_canary.verify import VerifyPlan
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
+from sglang.kernels.ops.kv_canary.verify import ForwardChecks
 from sglang.srt.kv_canary.runner.future_tensor import DelayedDeviceHostHandler
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -46,7 +46,7 @@ class SwaDivergenceReporter:
         self._handler = DelayedDeviceHostHandler(d2h_stream=d2h_stream)
 
     def observe_after_invoke_plan(
-        self, *, group: CanaryBufferGroup, verify_plan: VerifyPlan
+        self, *, group: CanaryBand, verify_plan: ForwardChecks
     ) -> None:
         idx = _FULL_IDX if group.kind is PoolKind.FULL else _SWA_IDX
         # verify_num_valid is shape [1]; slice to a length-1 view so the in-place add

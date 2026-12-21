@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.kernels.ops.kv_canary.scatter_req_token_ids import (
-    launch_scatter_req_token_ids_kernel,
-)
 from sglang.srt.utils.common import flatten_arrays_to_int64_tensor
 
 if TYPE_CHECKING:
@@ -36,49 +33,30 @@ def compute_req_all_ids_info(
     return req_all_ids_flat, req_all_ids_lens
 
 
-def populate_req_to_expected_token_ids(
-    *,
-    forward_batch: ForwardBatch,
-    req_to_verify_expected_tokens: Optional[torch.Tensor],
+def stage_history(
+    *, forward_batch: ForwardBatch, history: torch.Tensor, offsets: torch.Tensor
 ) -> None:
-    """Scatter the forward batch's per-req token-id snapshot into the device-side pool."""
-    req_all_ids_flat_cpu = forward_batch.req_all_ids_flat
-    req_all_ids_lens_cpu = forward_batch.req_all_ids_lens
-    if req_all_ids_flat_cpu is None or req_all_ids_lens_cpu is None:
-        return
-    if req_to_verify_expected_tokens is None:
-        return
+    """Refresh the captured buffers from this launch, in lane order.
 
-    bs = int(forward_batch.req_pool_indices.shape[0])
-    if bs == 0:
+    Empty lanes have an empty interval even when the previous batch was
+    larger. Only the active prefix of history needs to cross the bus.
+    """
+    flat = forward_batch.req_all_ids_flat
+    lengths = forward_batch.req_all_ids_lens
+    if flat is None and lengths is None:
+        offsets.zero_()
         return
-    if int(req_all_ids_lens_cpu.shape[0]) != bs:
-        raise RuntimeError(
-            f"kv-canary: req_all_ids_lens length {int(req_all_ids_lens_cpu.shape[0])} != "
-            f"batch_size {bs}; ForwardBatch snapshot diverged"
-        )
-
-    offsets_cpu = torch.zeros(bs + 1, dtype=torch.int64, pin_memory=True)
-    offsets_cpu[1:] = torch.cumsum(req_all_ids_lens_cpu, dim=0)
-    total_tokens = int(offsets_cpu[bs].item())
-    if total_tokens != int(req_all_ids_flat_cpu.shape[0]):
-        raise RuntimeError(
-            f"kv-canary: cumsum(req_all_ids_lens)={total_tokens} != "
-            f"req_all_ids_flat.numel()={int(req_all_ids_flat_cpu.shape[0])}; snapshot inconsistent"
-        )
-    if total_tokens == 0:
-        return
-
-    device = req_to_verify_expected_tokens.device
-    req_all_ids_flat_dev = req_all_ids_flat_cpu.to(device, non_blocking=True)
-    offsets_dev = offsets_cpu.to(device, non_blocking=True)
-    req_pool_indices_dev = forward_batch.req_pool_indices.to(
-        device=device, dtype=torch.int64
-    )
-
-    launch_scatter_req_token_ids_kernel(
-        flat_in=req_all_ids_flat_dev,
-        offsets=offsets_dev,
-        req_pool_indices=req_pool_indices_dev,
-        pool_out=req_to_verify_expected_tokens,
-    )
+    if (
+        flat is None
+        or lengths is None
+        or lengths.numel() != forward_batch.req_pool_indices.numel()
+    ):
+        raise ValueError("kv-canary: inconsistent token snapshot batch size")
+    if lengths.numel() >= offsets.numel() or flat.numel() > history.numel():
+        raise ValueError("kv-canary: token snapshot exceeds staging capacity")
+    host = torch.zeros(offsets.numel(), dtype=torch.int64, pin_memory=offsets.is_cuda)
+    host[1 : lengths.numel() + 1].copy_(lengths)
+    if (lengths < 0).any().item() or host.cumsum_(0)[-1].item() != flat.numel():
+        raise ValueError("kv-canary: invalid packed token snapshot lengths")
+    offsets.copy_(host, non_blocking=True)
+    history[: flat.numel()].copy_(flat, non_blocking=True)

@@ -1885,6 +1885,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 and not batch.forward_mode.is_idle()
                 and self.speculative_num_steps > 0
             ):
+                # draft_extend may already have published shared_read_done_event on
+                # last_shared_read_runner before this tail draft reads req_to_token.
+                # Invalidate that publication so the scheduler falls back to the
+                # whole-forward barrier unless the tail draft publishes a later one.
+                self.last_shared_read_runner.shared_read_done_event = None
                 # PP tail-draft: draft the NEXT round's chain now — earlier
                 # stages must have the tokens before running their half of the
                 # next verify forward, so drafting cannot wait for the next

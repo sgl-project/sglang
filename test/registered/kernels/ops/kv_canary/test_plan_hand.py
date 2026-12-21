@@ -5,22 +5,25 @@ import random
 import pytest
 import torch
 
-from sglang.kernels.ops.kv_canary.plan import launch_canary_plan_kernels
-from sglang.kernels.ops.kv_canary.plan_ref import (
-    launch_canary_plan_kernels_torch_reference,
-)
+from sglang.kernels.ops.kv_canary.plan.rows import resolve_rows
 from sglang.kernels.ops.kv_canary.verify import VerifyPlan
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kernels.kv_canary._constants import ANY_LABEL_ROWS
 from sglang.test.kernels.kv_canary._differential import run_plan_diff
 from sglang.test.kernels.kv_canary._fixtures import (
     allocate_plan_pair,
     derive_plan_capacity,
     empty_extras,
     make_lut,
+    make_out_cache_loc,
     make_req_to_token,
 )
 from sglang.test.kernels.kv_canary._invariants import PlanInvariants
+from sglang.test.kernels.kv_canary.explicit_plan import launch_canary_plan_kernels
+from sglang.test.kernels.kv_canary.plan_ref import (
+    launch_canary_plan_kernels_torch_reference,
+)
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -93,6 +96,12 @@ def _run_label(
         if label == "real"
         else launch_canary_plan_kernels_torch_reference
     )
+    out_cache_loc = make_out_cache_loc(
+        req_pool_indices=req_pool_indices,
+        prefix_lens=prefix_lens,
+        extend_seq_lens=extend_seq_lens,
+        req_to_token=req_to_token,
+    )
     runner(
         verify_plan_out=verify_plan,
         write_plan_out=write_plan,
@@ -100,8 +109,12 @@ def _run_label(
         prefix_lens=prefix_lens,
         extend_seq_lens=extend_seq_lens,
         req_to_token=req_to_token,
+        out_cache_loc=out_cache_loc,
+        write_rows_out=torch.empty_like(out_cache_loc),
         swa_window_size=swa_window_size,
-        full_to_swa_index_mapping=full_to_swa_index_mapping,
+        id_table=full_to_swa_index_mapping,
+        id_table_unit=1,
+        num_label_rows=ANY_LABEL_ROWS,
         verify_capacity=verify_capacity,
         req_to_verify_expected_tokens=None,
         req_to_verify_expected_tokens_valid_lens=None,
@@ -651,6 +664,12 @@ class TestMisc:
                 if label == "real"
                 else launch_canary_plan_kernels_torch_reference
             )
+            out_cache_loc = make_out_cache_loc(
+                req_pool_indices=big_rpi,
+                prefix_lens=big_pfx,
+                extend_seq_lens=big_ext,
+                req_to_token=rtt,
+            )
             runner(
                 verify_plan_out=verify_plan,
                 write_plan_out=write_plan,
@@ -658,14 +677,24 @@ class TestMisc:
                 prefix_lens=big_pfx,
                 extend_seq_lens=big_ext,
                 req_to_token=rtt,
+                out_cache_loc=out_cache_loc,
+                write_rows_out=torch.empty_like(out_cache_loc),
                 swa_window_size=0,
-                full_to_swa_index_mapping=None,
+                id_table=None,
+                id_table_unit=1,
+                num_label_rows=ANY_LABEL_ROWS,
                 verify_capacity=verify_capacity,
                 req_to_verify_expected_tokens=None,
                 req_to_verify_expected_tokens_valid_lens=None,
                 kv_token_id_vs_position_offset=0,
             )
             torch.cuda.synchronize()
+            out_cache_loc = make_out_cache_loc(
+                req_pool_indices=small_rpi,
+                prefix_lens=small_pfx,
+                extend_seq_lens=small_ext,
+                req_to_token=rtt,
+            )
             runner(
                 verify_plan_out=verify_plan,
                 write_plan_out=write_plan,
@@ -673,8 +702,12 @@ class TestMisc:
                 prefix_lens=small_pfx,
                 extend_seq_lens=small_ext,
                 req_to_token=rtt,
+                out_cache_loc=out_cache_loc,
+                write_rows_out=torch.empty_like(out_cache_loc),
                 swa_window_size=0,
-                full_to_swa_index_mapping=None,
+                id_table=None,
+                id_table_unit=1,
+                num_label_rows=ANY_LABEL_ROWS,
                 verify_capacity=verify_capacity,
                 req_to_verify_expected_tokens=None,
                 req_to_verify_expected_tokens_valid_lens=None,
@@ -1049,3 +1082,75 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+# A page map of 4-row pages over 14 label rows: page 3 holds rows 12 and 13
+# only. Entry 2**62 times the unit wraps 64 bits to 0, so its id 17 would land
+# on row 1; entries 0 and -1 are unmapped.
+_TABLE = [0, 1, 2, 3, 1 << 62, -1]
+_IDS = [4, 7, 13, 14, 17, 0, 21, 24, -1]
+_UNBOUND = -2
+
+
+class TestResolveRowVectors:
+    """One resolve rule in three implementations: the CUDA entries kernel's
+    (new rows and verified prefix rows), the Triton offsets kernel's (the seed
+    of each request's new rows) and torch's resolve_rows. They must agree on
+    an empty table, an entry whose row would wrap, and a partial last page."""
+
+    @pytest.mark.parametrize(
+        "table, expected",
+        [
+            (_TABLE, [4, 7, 13] + [_UNBOUND] * 6),
+            ([], [_UNBOUND] * len(_IDS)),
+        ],
+    )
+    def test_every_implementation_resolves_the_same_rows(self, table, expected):
+        ids = _tensor(_IDS)
+        id_table = torch.tensor(table, dtype=torch.int64, device=_DEVICE)
+        bs = len(_IDS)
+        # Request r + 1 holds id r at position 0, its prefix, and writes it as
+        # its one new row, so every resolver sees every id.
+        req_to_token = torch.zeros(bs + 1, 2, dtype=torch.int32, device=_DEVICE)
+        req_to_token[1:, 0] = ids.to(torch.int32)
+        assert (
+            resolve_rows(
+                ids, id_table=id_table, id_table_unit=4, num_label_rows=14
+            ).tolist()
+            == expected
+        )
+        for label in ("real", "ref"):
+            verify_plan = VerifyPlan.allocate(
+                verify_capacity=bs, device=_DEVICE
+            ).zero_for_testing_()
+            write_plan = WritePlan.allocate(
+                write_req_capacity=bs, device=_DEVICE
+            ).zero_for_testing_()
+            write_rows = torch.empty_like(ids)
+            runner = (
+                launch_canary_plan_kernels
+                if label == "real"
+                else launch_canary_plan_kernels_torch_reference
+            )
+            runner(
+                verify_plan_out=verify_plan,
+                write_plan_out=write_plan,
+                req_pool_indices=torch.arange(1, bs + 1, device=_DEVICE),
+                prefix_lens=_tensor([1] * bs),
+                extend_seq_lens=_tensor([1] * bs),
+                req_to_token=req_to_token,
+                out_cache_loc=ids,
+                write_rows_out=write_rows,
+                swa_window_size=0,
+                id_table=id_table,
+                id_table_unit=4,
+                num_label_rows=14,
+                verify_capacity=bs,
+                req_to_verify_expected_tokens=None,
+                req_to_verify_expected_tokens_valid_lens=None,
+                kv_token_id_vs_position_offset=0,
+            )
+            torch.cuda.synchronize()
+            assert write_rows.tolist() == expected, label
+            assert verify_plan.verify_slot_indices[:bs].tolist() == expected, label
+            assert write_plan.write_seed_slot_indices[:bs].tolist() == expected, label

@@ -25,7 +25,12 @@ class CanaryEnableWarner:
         )
 
     def _postprocess_on_host(self, host_tensor: torch.Tensor) -> None:
-        if int(host_tensor.item()) == 0:
+        previous_enable = int(host_tensor.item())
+        if previous_enable == -1:
+            logger.error(
+                "kv-canary: malformed request indices or lengths, skipped verification and label writes"
+            )
+        elif previous_enable == 0:
             self._overflow_count_total += 1
             logger.warning(
                 "kv-canary: per-forward verify skipped this step due to overflow "

@@ -35,6 +35,7 @@ from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
     from sglang.srt.dllm.overlap import DllmBlock
+    from sglang.srt.kv_canary.prefix import PrefixObservation
     from sglang.srt.managers.async_d2h_copy_worker import HostCopyDone
     from sglang.srt.managers.auxiliary_output import (
         DeviceAuxiliaryOutput,
@@ -303,6 +304,7 @@ class GenerationBatchResult:
     routed_experts_output: Optional[TopkCaptureOutput] = None
     indexer_topk_output: Optional[TopkCaptureOutput] = None
     kv_weight_version_record: Optional[KvWeightVersionRecord] = None
+    prefix_observation: PrefixObservation | None = None
 
     # metrics
     expert_distribution_metrics: Optional[ExpertDistributionMetrics] = None
@@ -424,6 +426,7 @@ class GenerationBatchResult:
             self.routed_experts_output,
             self.indexer_topk_output,
             self.kv_weight_version_record,
+            self.prefix_observation,
             self.expert_distribution_metrics,
         ):
             if holder is not None:

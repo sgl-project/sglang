@@ -15,9 +15,11 @@ from sglang.kernels.ops.attention.kv_indices import (
     create_flashmla_kv_indices_triton,
     get_num_kv_index_blocks_flashmla,
 )
+from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.layers.attention.flashinfer_mla_backend import FlashInferMLAAttnBackend
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.layout.paged_view import paged_view
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -51,6 +53,16 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
     # D2H is needed. Prefill (EXTEND) goes through the FlashInferMLA parent,
     # whose batches always carry the CPU mirror from the scheduler.
     needs_cpu_seq_lens: bool = False
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        meta = self.forward_metadata
+        if not isinstance(meta, FlashMLADecodeMetadata):
+            return super().physical_rows(batch, sub_pool=sub_pool)
+        return (
+            None
+            if sub_pool != IdSpaceKind.FULL
+            else PhysicalRows.table(meta.block_kv_indices, PAGE_SIZE)
+        )
 
     def __init__(
         self,
@@ -136,7 +148,6 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 bs=forward_batch.batch_size,
                 req_pool_indices=forward_batch.req_pool_indices,
                 seq_lens=forward_batch.seq_lens,
-                seq_lens_cpu=forward_batch.seq_lens_cpu,
                 forward_mode=forward_mode,
             )
         else:
@@ -339,32 +350,19 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
-        seq_lens_cpu: Optional[torch.Tensor],
         forward_mode: ForwardMode,
     ):
         """Shared decode/target-verify/draft-extend capture+replay body."""
         seq_lens = seq_lens[:bs]
-        seq_lens_cpu = seq_lens_cpu[:bs] if seq_lens_cpu is not None else None
 
         if forward_mode.is_target_verify():
             seq_lens = seq_lens + self.num_draft_tokens
-            if seq_lens_cpu is not None:
-                seq_lens_cpu = seq_lens_cpu + self.num_draft_tokens
         step_tokens = self._draft_step_tokens(forward_mode)
         if step_tokens:
             seq_lens = seq_lens + step_tokens
-            if seq_lens_cpu is not None:
-                seq_lens_cpu = seq_lens_cpu + step_tokens
-        # draft_extend_v2 graph batches arrive with the padded q window
-        # already included in seq_lens; use them as-is.
-
-        # Tight block-table slice when the CPU mirror is free; static
-        # bound otherwise (no D2H; kernel reads are capped by seq_lens_k).
-        if seq_lens_cpu is not None:
-            max_seqlen_pad = triton.cdiv(seq_lens_cpu.max().item(), PAGE_SIZE)
-        else:
-            max_seqlen_pad = self.cuda_graph_kv_indices.shape[1]
-
+        # Draft extend already includes its padded queries. Keep the entire
+        # block table at capture so longer replays can read every live page.
+        # seq_lens_k bounds the attention kernel on each replay.
         if self.runner_ids.reads_are_translated:
             assert self.page_size == PAGE_SIZE
             # The plan's table reaches a verify's draft tail.
@@ -434,7 +432,7 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         self.forward_metadata = FlashMLADecodeMetadata(
             self.cuda_graph_mla_metadata_view,
             self.cuda_graph_num_splits_view,
-            self.cuda_graph_kv_indices[:bs, :max_seqlen_pad],
+            self.cuda_graph_kv_indices[:bs],
             seq_lens_k,
         )
 
