@@ -48,6 +48,7 @@ def test_zigzag_reduce_scatter():
     residual = torch.ones(1, device=device)
     with (
         patch("sglang.srt.layers.cp.base.get_cp_strategy", return_value=strategy),
+        patch.object(ops, "_sum_group", return_value=group),
         patch.object(
             ops, "get_resources", return_value=SimpleNamespace(zigzag_reduce=workspace)
         ),
@@ -68,7 +69,7 @@ def test_zigzag_reduce_scatter():
                 per_rank_logical_token=logical,
             )
             batch = SimpleNamespace(attn_cp_metadata=meta)
-            for _ in range(3):
+            for owed in (SumGroup.TP, SumGroup.ATTN_CP, SumGroup.ATTN_CP):
                 x = torch.randn(
                     sum(split), weight.shape[1], device=device, dtype=weight.dtype
                 )
@@ -83,7 +84,7 @@ def test_zigzag_reduce_scatter():
                 assert slot is not None
                 torch.mm(x, weight.T, out=slot)
                 out, res = ops.cp_take_back_in_token_order(
-                    slot, residual, batch, group=SumGroup.TP
+                    slot, residual, batch, group=owed
                 )
                 assert res is residual
                 expected = x @ weight.T
@@ -102,7 +103,7 @@ def test_zigzag_reduce_scatter():
             patch.object(ops, "cp_shard_hidden_states", strategy.shard_hidden_states),
         ):
             out, _ = ops.cp_take_back_in_token_order(
-                ordinary, residual, batch, group=SumGroup.TP
+                ordinary, residual, batch, group=SumGroup.ATTN_CP
             )
             torch.testing.assert_close(out, torch.full_like(out, 2))
 

@@ -201,12 +201,14 @@ def cp_take_back_in_token_order(
 ):
     """The whole sequence in token order back to this rank's CP shard,
     completing the sum it owes over ``group`` first."""
-    if group is SumGroup.TP and hidden_states.is_cuda:
+    if group is not None and hidden_states.is_cuda:
         workspace = get_resources().zigzag_reduce
         # Only a projection written directly into this slot can use peer reads.
         if (
             workspace is not None
             and hidden_states.data_ptr() == workspace.local.data_ptr()
+            # The stage planner names the shared TP group ATTN_CP.
+            and _sum_group(group) is _sum_group(SumGroup.TP)
         ):
             return workspace.reduce(forward_batch), residual
     if group is not None:
