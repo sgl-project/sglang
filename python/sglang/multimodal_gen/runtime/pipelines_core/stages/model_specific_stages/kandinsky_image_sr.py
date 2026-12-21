@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
+import torch.nn.functional as F
 
 from sglang.multimodal_gen.configs.pipeline_configs.kandinsky_image_sr import (
     IMAGE_SR_LATENT_SCALE,
@@ -26,6 +27,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import Decodin
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.kandinsky_image_sr_image import (
     ImageSRTile,
     ImageSRTileGrid,
+    flash_color_correction,
+    flash_vae_pass,
     load_replica_rgb_pixels,
 )
 from sglang.multimodal_gen.runtime.utils.precision import (
@@ -95,23 +98,66 @@ class KandinskyImageSRStage(PipelineStage):
         sampling = batch.sampling_params
         pixels = load_replica_rgb_pixels(sampling.source_image_path())
         sampling.validate_output_size(*pixels.shape[-2:])
-        grid = ImageSRTileGrid(
-            pixels,
-            tile_size=IMAGE_SR_TILE_SIZE,
-            upscale_factor=sampling.upscale_factor,
-            overlap=IMAGE_SR_TILE_OVERLAP,
-        )
         device = get_local_torch_device()
         step = self._prepare_step(batch, server_args, device)
-        output = grid.blend(
-            self._predict_tiles(grid, step, batch, server_args), device
-        ).cpu()
+        if self.transformer.is_flash:
+            output = self._predict_flash(
+                pixels.to(device), step, batch, server_args
+            ).cpu()
+        else:
+            grid = ImageSRTileGrid(
+                pixels,
+                tile_size=IMAGE_SR_TILE_SIZE,
+                upscale_factor=sampling.upscale_factor,
+                overlap=IMAGE_SR_TILE_OVERLAP,
+            )
+            output = grid.blend(
+                self._predict_tiles(grid, step, batch, server_args), device
+            ).cpu()
         batch.height, batch.width = output.shape[-2:]
         return OutputBatch(
             output=output,
             output_size=(batch.height, batch.width, 1),
             metrics=batch.metrics,
         )
+
+    def _predict_flash(
+        self,
+        pixels: torch.Tensor,
+        step: _ImageSRStep,
+        batch: Req,
+        server_args: ServerArgs,
+    ) -> torch.Tensor:
+        """Run a single transformer pass over the shared, patch-aligned latent."""
+        factor = batch.upscale_factor
+        if factor != 1:
+            pixels = F.interpolate(
+                pixels, scale_factor=factor, mode="bicubic", align_corners=False
+            ).clamp_(0, 1)
+        h, w = pixels.shape[-2:]
+        padded = F.pad(
+            pixels,
+            (0, max(496 - w, (-w) % 16), 0, max(496 - h, (-h) % 16)),
+            mode="replicate",
+        )
+
+        def encode(tile: torch.Tensor) -> torch.Tensor:
+            self.check_cancelled(batch)
+            return self._encode_tile(tile, step)
+
+        def decode(tile: torch.Tensor) -> torch.Tensor:
+            self.check_cancelled(batch)
+            return self._decode_tile(tile, step, server_args)
+
+        latent = flash_vae_pass(
+            encode, padded, IMAGE_SR_TILE_SIZE, IMAGE_SR_TILE_OVERLAP, encode=True
+        )
+        del padded
+        corrected = self._correct_tile(latent, step, batch, server_args)
+        decoded = flash_vae_pass(
+            decode, corrected, IMAGE_SR_TILE_SIZE, IMAGE_SR_TILE_OVERLAP, encode=False
+        )
+        return flash_color_correction(decoded[..., :h, :w], pixels)
 
     def _prepare_step(
         self, batch: Req, server_args: ServerArgs, device: torch.device
@@ -175,7 +221,8 @@ class KandinskyImageSRStage(PipelineStage):
         self, lq: torch.Tensor, step: _ImageSRStep, batch: Req, server_args: ServerArgs
     ) -> torch.Tensor:
         side = self.transformer.baked_latent_size
-        assert lq.shape == (1, self.transformer.in_visual_dim, side, side)
+        if not self.transformer.is_flash:
+            assert lq.shape == (1, self.transformer.in_visual_dim, side, side)
         visual = lq.permute(0, 2, 3, 1).unsqueeze(1).to(step.dit_dtype)
         with (
             self.use_declared_component(

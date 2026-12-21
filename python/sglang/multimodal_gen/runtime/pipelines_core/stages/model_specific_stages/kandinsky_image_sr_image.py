@@ -1,8 +1,8 @@
 """Color conversion and overlap blending for ImageSR pixel tiles."""
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from io import BytesIO
-from math import pi
+from math import ceil, pi
 from typing import NamedTuple
 
 import numpy as np
@@ -173,3 +173,76 @@ class ImageSRTileGrid:
             weights[..., top : top + tile_size, left : left + tile_size] += window
         result = accumulator / weights.clamp_min_(1e-6)
         return result[..., : self.height * factor, : self.width * factor]
+
+
+def _vae_axis(length: int, side: int, overlap: float) -> tuple[list[int], int]:
+    if length <= side:
+        return [0], length
+    count = 1 + ceil((length - side) / (side * (1 - overlap)))
+    tile = min(side, 16 * ceil((length + (count - 1) * side * overlap) / (count * 16)))
+    return [
+        16 * round(i * (length - tile) / ((count - 1) * 16)) for i in range(count)
+    ], tile
+
+
+def flash_vae_pass(
+    transform: Callable[[torch.Tensor], torch.Tensor],
+    tensor: torch.Tensor,
+    side: int,
+    overlap: float,
+    *,
+    encode: bool,
+) -> torch.Tensor:
+    """Blend VAE tiles in latent space on encode and pixel space on decode."""
+    src, dst = (1, 8) if encode else (8, 1)
+    height, width = (n * src for n in tensor.shape[-2:])
+    ys, th = _vae_axis(height, side, overlap)
+    xs, tw = _vae_axis(width, side, overlap)
+    if len(ys) == len(xs) == 1:
+        return transform(tensor)
+    acc = tensor.new_zeros(
+        (1, 16 if encode else 3, height // dst, width // dst), dtype=torch.float32
+    )
+    weights = torch.zeros_like(acc[:, :1])
+
+    def window(size: int, first: bool, last: bool) -> torch.Tensor:
+        axis = torch.arange(size, device=tensor.device)
+        values = 0.5 - 0.5 * torch.cos(2 * pi * axis / size)
+        if first:
+            values[: size // 2] = 1
+        if last:
+            values[size // 2 :] = 1
+        return values
+
+    for y in ys:
+        wy = window(th // dst, y == 0, y + th == height)
+        for x in xs:
+            prediction = transform(
+                tensor[..., y // src : (y + th) // src, x // src : (x + tw) // src]
+            )
+            wx = window(tw // dst, x == 0, x + tw == width)
+            mask = wy[:, None] * wx[None, :]
+            rows, cols = (
+                slice(y // dst, (y + th) // dst),
+                slice(x // dst, (x + tw) // dst),
+            )
+            acc[..., rows, cols].addcmul_(prediction.float(), mask)
+            weights[..., rows, cols].add_(mask)
+    return acc.div_(weights.clamp_min_(1e-8))
+
+
+def flash_color_correction(
+    decoded: torch.Tensor, reference: torch.Tensor
+) -> torch.Tensor:
+    """Restore the reference's low frequencies with a five-level binomial filter."""
+    kernel = decoded.new_tensor([0.25, 0.5, 0.25])
+    kernel = torch.outer(kernel, kernel)[None, None].repeat(3, 1, 1, 1)
+    delta = reference - decoded
+    for radius in (1, 2, 4, 8, 16):
+        delta = F.conv2d(
+            F.pad(delta, (radius,) * 4, mode="replicate"),
+            kernel,
+            dilation=radius,
+            groups=3,
+        )
+    return (decoded + delta).clamp_(0, 1)

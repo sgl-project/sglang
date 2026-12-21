@@ -37,6 +37,7 @@ from sglang.multimodal_gen.configs.models.dits.kandinsky_image_sr import (
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_sp_world_size,
     get_tp_world_size,
     get_ulysses_ctx,
 )
@@ -62,7 +63,15 @@ from sglang.multimodal_gen.runtime.models.dits.kandinsky6 import (
     Kandinsky6VisualEmbeddings,
     _apply_rotary,
 )
+from sglang.multimodal_gen.runtime.models.dits.kandinsky_image_sr_flash import (
+    ImageSRFlashBlock,
+    flash_rope,
+)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+    inspect_comfy_quant_markers,
+    resolve_comfy_checkpoint_quantization,
+)
 
 _BLOCK_CONTAINERS = ("visual_transformer_blocks",)
 _DENSE_BACKENDS = {AttentionBackendEnum.FA, AttentionBackendEnum.TORCH_SDPA}
@@ -201,11 +210,13 @@ class KandinskyImageSRBakedTransformer3DModel(BaseDiT, LayerwiseOffloadableModul
         quant_config: QuantizationConfig | None = None,
     ) -> None:
         super().__init__(config=config, hf_config=hf_config)
-        if quant_config is not None:
-            raise ValueError(
-                "Kandinsky ImageSR currently supports the unquantized BF16 checkpoint"
-            )
         arch = config.arch_config
+        self.is_flash = arch.flash_layout is not None
+        self.is_gguf = quant_config is not None and quant_config.get_name() == "gguf"
+        if quant_config is not None and not self.is_flash:
+            raise ValueError("ImageSR 4B requires the unquantized BF16 checkpoint")
+        if self.is_flash and (get_tp_world_size() != 1 or get_sp_world_size() != 1):
+            raise ValueError("ImageSR Flash requires one device per replica")
         tp_size = get_tp_world_size()
         ulysses_size, _ = get_ulysses_ctx()
         if arch.num_attention_heads % (tp_size * ulysses_size) or arch.ff_dim % tp_size:
@@ -225,11 +236,23 @@ class KandinskyImageSRBakedTransformer3DModel(BaseDiT, LayerwiseOffloadableModul
         self.visual_embeddings = Kandinsky6VisualEmbeddings(
             arch.in_visual_dim, arch.model_dim, arch.patch_size
         ).bfloat16()
-        self.visual_rope_embeddings = Kandinsky6RoPE3D(arch.axes_dims)
-        self.visual_transformer_blocks = nn.ModuleList(
-            _ImageSRBlock(arch, arch.num_attention_heads // tp_size)
-            for _ in range(arch.num_visual_blocks)
-        )
+        if self.is_flash:
+            self.bridge = nn.Linear(
+                arch.model_dim, arch.model_dim, bias=False, dtype=torch.bfloat16
+            )
+            self.register_buffer(
+                "bridge_bias", torch.empty(arch.model_dim, dtype=torch.float32)
+            )
+            self.visual_transformer_blocks = nn.ModuleList(
+                ImageSRFlashBlock(arch, index, quant_config)
+                for index in range(arch.num_visual_blocks)
+            )
+        else:
+            self.visual_rope_embeddings = Kandinsky6RoPE3D(arch.axes_dims)
+            self.visual_transformer_blocks = nn.ModuleList(
+                _ImageSRBlock(arch, arch.num_attention_heads // tp_size)
+                for _ in range(arch.num_visual_blocks)
+            )
         self.out_layer = Kandinsky6OutLayer(
             arch.model_dim, arch.time_dim, arch.out_visual_dim, arch.patch_size
         )
@@ -241,6 +264,15 @@ class KandinskyImageSRBakedTransformer3DModel(BaseDiT, LayerwiseOffloadableModul
         )
         self.register_load_state_dict_pre_hook(self._restore_buffer_registration)
         self.__post_init__()
+
+    @staticmethod
+    def resolve_checkpoint_quantization(
+        weight_files: list[str],
+    ) -> QuantizationConfig | None:
+        """Resolve the per-layer ConvRot markers in Flash safetensors."""
+        return resolve_comfy_checkpoint_quantization(
+            inspect_comfy_quant_markers(weight_files)
+        )
 
     @staticmethod
     def _restore_buffer_registration(
@@ -275,6 +307,12 @@ class KandinskyImageSRBakedTransformer3DModel(BaseDiT, LayerwiseOffloadableModul
                     f"Unexpected or duplicate Kandinsky ImageSR checkpoint key {name!r}"
                 )
             shape, dtype = expected.pop(name)
+            if (
+                self.is_gguf
+                and dtype == torch.bfloat16
+                and tensor.dtype == torch.float16
+            ):
+                tensor = tensor.bfloat16()
             if tensor.shape != shape or tensor.dtype != dtype:
                 raise ValueError(
                     f"Kandinsky ImageSR checkpoint {name!r} expects {tuple(shape)} {dtype}, "
@@ -291,6 +329,10 @@ class KandinskyImageSRBakedTransformer3DModel(BaseDiT, LayerwiseOffloadableModul
     ) -> KandinskyImageSRBakedTransformer3DModel:
         """Move tables and output modulation without rounding their storage."""
         protected = {id(buffer) for buffer in self.buffers(recurse=recurse)}
+        if recurse and self.is_flash:
+            protected.update(
+                id(p) for p in self.parameters() if p.dtype != torch.bfloat16
+            )
         if recurse:
             protected.update(
                 id(parameter) for parameter in self.out_layer.modulation.parameters()
@@ -305,6 +347,8 @@ class KandinskyImageSRBakedTransformer3DModel(BaseDiT, LayerwiseOffloadableModul
 
     def post_load_weights(self) -> None:
         """Materialize the nonpersistent RoPE tables after meta initialization."""
+        if self.is_flash:
+            return
         rope = self.visual_rope_embeddings
         if any(buffer.is_meta for buffer in rope.buffers()):
             self.visual_rope_embeddings = Kandinsky6RoPE3D(rope.axes_dims).to(
@@ -320,7 +364,12 @@ class KandinskyImageSRBakedTransformer3DModel(BaseDiT, LayerwiseOffloadableModul
     ) -> Tensor:
         """Predict a BF16 BTHWC velocity for one tile using a resolved table row."""
         size = self.baked_latent_size
-        expected_shape = (1, 1, size, size, self.in_visual_dim)
+        height, width = hidden_states.shape[2:4] if self.is_flash else (size, size)
+        if self.is_flash and (min(height, width) < 62 or height % 2 or width % 2):
+            raise ValueError(
+                "ImageSR Flash requires even latent dimensions of at least 62"
+            )
+        expected_shape = (1, 1, height, width, self.in_visual_dim)
         if (
             hidden_states.shape != expected_shape
             or hidden_states.dtype != torch.bfloat16
@@ -345,6 +394,17 @@ class KandinskyImageSRBakedTransformer3DModel(BaseDiT, LayerwiseOffloadableModul
         time_embed = self.time_embed_table.index_select(0, baked_timestep_indices)
         visual = self.visual_embeddings(hidden_states)
         visual_shape = visual.shape[:-1]
+        if self.is_flash:
+            grid = (visual_shape[2], visual_shape[3])
+            rope = flash_rope(*grid, self.config.axes_dims, visual.device)
+            visual = visual.flatten(1, 3).float()
+            for index, block in enumerate(self.visual_transformer_blocks):
+                if index == 35:
+                    visual.add_(self.bridge(visual.bfloat16()).float()).add_(
+                        self.bridge_bias
+                    )
+                visual = block(visual, rope, baked_timestep_indices, grid)
+            return self.out_layer(visual.reshape(*visual_shape, -1), time_embed)
         rope = self.visual_rope_embeddings(visual_shape, visual_rope_pos)
         visual, shard = shard_seq(visual.flatten(1, 3))
         rope = shard_like(rope.flatten(1, 3), shard, pad_mode="repeat_last")

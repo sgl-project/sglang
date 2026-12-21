@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
+from safetensors import safe_open
 
 from sglang.multimodal_gen.configs.models.vaes.base import (
     should_use_spatial_shard_parallel_decode,
@@ -64,6 +66,39 @@ def _configure_tiled_vae(vae: AutoencoderKL, output_tile_size: int) -> None:
     vae.enable_tiling()
 
 
+def _validate_flash_weights(
+    quant: Any, files: list[str], config: dict[str, Any]
+) -> None:
+    """Match the embedded model configuration before loading packed linear weights."""
+    key = "kandinsky-imagesr.transformer_config"
+    if quant.get_name() == "gguf":
+        from gguf import GGUFReader
+
+        reader = GGUFReader(quant.gguf_file)
+        field = reader.get_field(key)
+        stored = field.contents() if field is not None else None
+        architecture = reader.get_field("general.architecture")
+        if architecture is None or architecture.contents() != "kandinsky-imagesr":
+            raise ValueError("Expected a Kandinsky ImageSR GGUF transformer")
+    elif (
+        quant.get_name() in ("convrot_int8", "kitchen_w4a8")
+        and len(files) == 1
+        and quant.layer_markers
+    ):
+        with safe_open(files[0], framework="pt", device="cpu") as state:
+            stored = (state.metadata() or {}).get(key)
+    else:
+        raise ValueError(
+            "ImageSR Flash supports GGUF and serialized INT8 or W4A8 ConvRot weights"
+        )
+    if not stored or json.loads(stored) != {
+        k: v for k, v in config.items() if not k.startswith("_")
+    }:
+        raise ValueError(
+            "Transformer weights do not match the ImageSR Flash configuration"
+        )
+
+
 class _ImageSRTransformerLoader(TransformerLoader):
     component_names: ClassVar[list[str]] = []
     expected_library = _TRANSFORMER_LIBRARY
@@ -83,10 +118,15 @@ class _ImageSRTransformerLoader(TransformerLoader):
             raise ValueError(
                 f"ImageSR requires {_TRANSFORMER_ARCHITECTURE}, got {model_cls.__name__}"
             )
-        if not weight_files or init_params.get("quant_config") is not None:
-            raise ValueError(
-                "ImageSR requires the unquantized safetensors transformer checkpoint"
-            )
+        quant = init_params.get("quant_config")
+        if quant is not None:
+            if init_params["config"].arch_config.flash_layout is None:
+                raise ValueError(
+                    "Quantized ImageSR weights require the Flash base model"
+                )
+            _validate_flash_weights(quant, weight_files, init_params["hf_config"])
+        elif not weight_files:
+            raise ValueError("ImageSR transformer weights are required")
         return super().load_state_dict_model(
             model_cls,
             init_params,
@@ -122,10 +162,19 @@ class KandinskyImageSRPipeline(ComposedPipelineBase):
         ):
             raise ValueError("Kandinsky ImageSR requires BF16 transformer autocast")
         if self.server_args.model_subfolder is None:
+            override = self.server_args.transformer_weights_path
+            patterns = ["model_index.json", "transformer/*", "vae/*"]
+            if override:
+                patterns = [
+                    "model_index.json",
+                    "transformer/config.json",
+                    "vae/config.json",
+                    "vae/diffusion_pytorch_model.safetensors",
+                ]
             self.model_path = maybe_download_model(
                 self.model_path,
-                allow_patterns=["model_index.json", "transformer/*", "vae/*"],
-                force_diffusers_model=True,
+                allow_patterns=patterns,
+                force_diffusers_model=not override,
                 revision=self.server_args.revision,
             )
             model_index = verify_model_config_and_directory(self.model_path)
