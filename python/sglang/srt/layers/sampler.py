@@ -412,7 +412,11 @@ class Sampler(nn.Module):
                             top_p_renorm_prob,
                         )
                     if sampling_info.facts.need_top_k:
-                        probs = top_k_renorm_prob(probs, sampling_info.top_ks)
+                        probs = top_k_renorm_prob(
+                            probs,
+                            sampling_info.top_ks,
+                            max_top_k=sampling_info.facts.max_top_k,
+                        )
                     batch_next_token_ids = min_p_sampling_from_probs(
                         probs, sampling_info.min_ps
                     )
@@ -456,7 +460,9 @@ class Sampler(nn.Module):
                         filtered_probs = capture_probs
                         if sampling_info.facts.need_top_k:
                             filtered_probs = top_k_renorm_prob(
-                                capture_probs, capture_top_ks
+                                capture_probs,
+                                capture_top_ks,
+                                max_top_k=sampling_info.facts.max_top_k,
                             )
                         if sampling_info.facts.need_top_p:
                             top_p_probs = request_top_p_renorm(
