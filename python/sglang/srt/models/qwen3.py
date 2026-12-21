@@ -9,6 +9,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.qk_norm_rope import qk_norm_rope
 from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 from sglang.srt.environ import envs
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.layer_boundary import (
     NORM_QUANT_READOUT,
@@ -867,6 +868,12 @@ class Qwen3ForCausalLM(nn.Module):
                     aux_hidden_states,
                 )
             else:
+                hidden_states, _ = layernorm_sp.maybe_exit_gather(
+                    hidden_states=hidden_states,
+                    hidden_states_before_norm=None,
+                    input_ids=input_ids,
+                    forward_mode=forward_batch.forward_mode,
+                )
                 return self.pooler(hidden_states, forward_batch)
         else:
             return hidden_states
