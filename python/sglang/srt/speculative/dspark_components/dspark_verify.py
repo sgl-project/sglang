@@ -696,7 +696,23 @@ class TargetVerifyExecutor:
             and layout.kind == "vocab"
             and logits_output.next_token_logits is not None
         ):
-            self.shard_verify.processor.materialize_deferred_logits(logits_output)
+            processor = self.shard_verify.processor
+            processor.materialize_deferred_logits(
+                logits_output,
+                out=self._graph_logits_rows(
+                    processor, logits_output.next_token_logits.shape[0]
+                ),
+            )
+
+    def _graph_logits_rows(self, processor, rows: int) -> Optional[torch.Tensor]:
+        """The graph's shared logits buffer for the fallback gather's whole-vocab logits. A deferred verify leaves it
+        unwritten, it exists with or without the knob, and every other reader of it has finished by the next forward,
+        as for the stock verify graph's output. None (a fresh tensor) where the runner has no such buffer or it is
+        shorter than the verify's rows (an eager step past the largest captured batch)."""
+        shared = getattr(self.target_worker.model_runner, "graph_shared_output", None)
+        if shared is None:
+            return None
+        return shared.logits_buffer_if_present(processor.vocab_size, rows=rows)
 
     def _verify_backend_self_adds_seq_lens(self) -> bool:
         if self._verify_backend_self_adds_seq_lens_cache is None:

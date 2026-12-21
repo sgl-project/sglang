@@ -592,6 +592,10 @@ class LogitsMetadata:
         )
 
 
+# Rows of rank-major staging a deferred gather into a caller's buffer holds at a time.
+_DEFERRED_GATHER_CHUNK_ROWS = 512
+
+
 def gathered_shards_to_float32(
     logits: torch.Tensor,
     out: Optional[torch.Tensor] = None,
@@ -1725,9 +1729,19 @@ class LogitsProcessor(nn.Module):
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
         return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
 
-    def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
+    def finish_deferred_gather(
+        self, logits: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """The TP all-gather a deferred target verify left to the caller. ``out`` (FP32 [rows, vocab]) is
+        where the whole-vocab logits go when it fits: storage the caller already holds, such as the graph's
+        logits buffer, which a deferred verify leaves unwritten. The one-shot gather allocates a rows x vocab
+        tensor plus a rank-major staging of the same size, neither of which the KV pool sizing counts."""
         if self.final_logit_softcapping:
             return self._gather_softcap_fused(logits, None, use_buffer=False)
+        if out is not None and self._fits_gather_out(logits, out):
+            return self._mask_invalid_vocab_columns(
+                self._gather_shards_into(logits, out)
+            )
         # The undeferred gather; its symmetric buffer is sized by the first eager
         # full-width call (the prefill logits).
         return self._mask_invalid_vocab_columns(
@@ -1735,12 +1749,48 @@ class LogitsProcessor(nn.Module):
         )
 
     def materialize_deferred_logits(
-        self, logits_output: LogitsProcessorOutput
+        self,
+        logits_output: LogitsProcessorOutput,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         assert logits_output.next_token_logits is not None
-        full = self.finish_deferred_gather(logits_output.next_token_logits)
+        full = self.finish_deferred_gather(logits_output.next_token_logits, out)
         logits_output.replace_next_token_logits(full)
         return full
+
+    def _fits_gather_out(self, logits: torch.Tensor, out: torch.Tensor) -> bool:
+        width = min(
+            self.vocab_size, get_parallel().tp_group.world_size * logits.shape[-1]
+        )
+        return (
+            out.dtype == torch.float32
+            and out.device == logits.device
+            and out.dim() == 2
+            and out.stride(-1) == 1
+            and tuple(out.shape) == (logits.shape[0], width)
+        )
+
+    def _gather_shards_into(
+        self, logits: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        """All-gather the vocab shards ``logits`` [rows, shard_width] into ``out`` [rows, vocab], a chunk of
+        rows at a time through one rank-major staging, so the staging is chunk-sized, not rows x vocab."""
+        group = get_parallel().tp_group
+        rows, shard_width = logits.shape
+        chunk = max(1, min(rows, _DEFERRED_GATHER_CHUNK_ROWS))
+        staging = torch.empty(
+            group.world_size * chunk * shard_width,
+            dtype=logits.dtype,
+            device=logits.device,
+        )
+        for start in range(0, rows, chunk):
+            part = logits[start : start + chunk]
+            gathered = staging[: group.world_size * part.numel()].view(
+                group.world_size, *part.shape
+            )
+            group.all_gather_into_tensor(gathered.view(-1, shard_width), part)
+            gathered_softcap_logits(gathered, None, out[start : start + part.shape[0]])
+        return out
 
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
         """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to

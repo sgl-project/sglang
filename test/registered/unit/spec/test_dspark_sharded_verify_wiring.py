@@ -1,7 +1,9 @@
 """DSpark sharded verify (SGLANG_INKLING2_DSPARK_SHARDED_VERIFY): a sampled verify accepts on the rank's vocab shard of
-the target logits; every batch that needs the whole vocab gathers it once after the forward; the knob stays off at
-startup where every step would gather."""
+the target logits; every batch that needs the whole vocab gathers it once after the forward, into the graph's logits
+buffer and a chunk-sized staging; the knob stays off at startup where every step would gather."""
 
+import contextlib
+import math
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -10,8 +12,10 @@ import torch
 
 from sglang.kernels.plugin_kernels.megakernel.spec import VocabShardView
 from sglang.srt.environ import envs
+from sglang.srt.layers import logits_processor
 from sglang.srt.layers.logits_layout import LogitsLayout
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
+from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.models.dspark import VocabShard
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dspark_components import dspark_verify, dspark_worker_v2
@@ -23,7 +27,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
 )
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -32,20 +36,26 @@ VOCAB = WIDTH * TP
 
 
 class _Processor:
+    vocab_size = VOCAB
+
     def __init__(self):
         self.gathers = 0
+        self.outs = []
 
-    def materialize_deferred_logits(self, logits_output):
+    def materialize_deferred_logits(self, logits_output, out=None):
         self.gathers += 1
-        logits_output.replace_next_token_logits(torch.zeros(ROWS, VOCAB))
+        self.outs.append(out)
+        full = torch.zeros(ROWS, VOCAB) if out is None else out.zero_()
+        logits_output.replace_next_token_logits(full)
 
 
-def _executor(processor, *, simulated=None, block_verification=False):
+def _executor(processor, *, simulated=None, block_verification=False, shared=None):
     target_worker = SimpleNamespace(
         model_runner=SimpleNamespace(
             model_config=SimpleNamespace(
                 hf_text_config=SimpleNamespace(model_type=None)
-            )
+            ),
+            graph_shared_output=shared,
         ),
         random_seed=0,
     )
@@ -185,6 +195,34 @@ class TestTargetLogitsOnShard(CustomTestCase):
         )
         self.assertEqual(processor.gathers, 0)
         self.assertEqual(out.next_token_logits.shape, (ROWS, WIDTH))
+
+    def _gather_with(self, shared):
+        processor = _Processor()
+        _executor(processor, shared=shared).target_logits_on_shard(
+            batch=_batch(facts=SamplingFacts(any_greedy=True)),
+            draft_block=_draft_block(0),
+            logits_output=_shard_output(start=0, valid=WIDTH),
+        )
+        self.assertEqual(len(processor.outs), 1)
+        return processor.outs[0]
+
+    def test_the_fallback_gathers_into_the_graphs_logits_buffer(self):
+        shared = GraphSharedOutput(device=torch.device("cpu"), max_rows=ROWS)
+        buffer = shared.get_logits_buffer(VOCAB, rows=ROWS)
+        got = self._gather_with(shared)
+        self.assertEqual(tuple(got.shape), (ROWS, VOCAB))
+        self.assertEqual(got.data_ptr(), buffer.data_ptr())
+
+    def test_a_missing_or_short_buffer_leaves_a_fresh_gather(self):
+        # no shared output; no buffer for this vocab (it must not be allocated); fewer rows than the verify has
+        self.assertIsNone(self._gather_with(None))
+        other = GraphSharedOutput(device=torch.device("cpu"), max_rows=ROWS)
+        other.get_logits_buffer(VOCAB + 8, rows=ROWS)
+        self.assertIsNone(self._gather_with(other))
+        self.assertIsNone(other.logits_buffer_if_present(VOCAB, rows=ROWS))
+        short = GraphSharedOutput(device=torch.device("cpu"), max_rows=ROWS - 1)
+        short.get_logits_buffer(VOCAB, rows=ROWS - 1)
+        self.assertIsNone(self._gather_with(short))
 
 
 class TestAcceptOnShard(CustomTestCase):
@@ -359,6 +397,171 @@ class TestShardVerifyGate(CustomTestCase):
             result = _build_shard_verify(_gate_worker(processor, tp_rank=1))
         self.assertIsNone(result)
         self.assertFalse(processor.defer_verify_gather)
+
+
+# The fallback gather of the stock verify's rows, at Inkling2's 8 TP ranks and a padded vocab with invalid columns.
+FB_TP, FB_WIDTH, FB_VALID = 8, 3141, 25000
+FB_VOCAB = FB_TP * FB_WIDTH
+FB_CHUNK = 16
+
+
+def _gather_cast_reference(gathered, softcap, output):
+    """The Triton gather-cast on the CPU: rank-major [world, rows, width] to vocab-major FP32 [rows, vocab]."""
+    assert softcap is None
+    world, rows, width = gathered.shape
+    full = gathered.permute(1, 0, 2).reshape(rows, world * width)
+    return output.copy_(full[: output.shape[0], : output.shape[1]].float())
+
+
+class _RankMajorGroup:
+    """The TP group as one rank sees it: the staging the gather fills is the peers' rows, in rank order, for the
+    rows of the local shard that the input is a view of."""
+
+    def __init__(self, peers, local):
+        self.world_size = len(peers)
+        self.rank_in_group = 2
+        self._peers, self._local = peers, local
+        self.staging_rows = []
+        self.staging_storage = []
+
+    def all_gather_into_tensor(self, out, local):
+        rows = local.shape[0]
+        row_bytes = local.shape[1] * local.element_size()
+        start = (local.data_ptr() - self._local.data_ptr()) // row_bytes
+        self.staging_rows.append(out.shape[0] // self.world_size)
+        storage = out.untyped_storage()
+        self.staging_storage.append((storage.data_ptr(), storage.nbytes()))
+        stacked = torch.stack([peer[start : start + rows] for peer in self._peers])
+        out.view(self.world_size, rows, -1).copy_(stacked)
+
+
+def _bits(tensor):
+    return tensor.contiguous().view(torch.int32)
+
+
+class TestDeferredGatherIntoBuffer(CustomTestCase):
+    """finish_deferred_gather(out=...): the whole-vocab logits of the fallback land in storage the caller holds (the
+    graph's logits buffer), through a rank-major staging of FB_CHUNK rows at a time, bitwise what the one-shot gather
+    gives. On a GPU the Triton gather-cast runs for real."""
+
+    def _devices(self):
+        return ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+
+    def _peers(self, rows, device):
+        generator = torch.Generator(device=device).manual_seed(0)
+        peers = (
+            torch.randn((FB_TP, rows, FB_WIDTH), generator=generator, device=device) * 3
+        )
+        # bit patterns a lossy copy would change; one padded column of the last rank is masked afterwards
+        peers[:, ::5, 3] = float("inf")
+        peers[:, 2::11, 5] = float("nan")
+        peers[:, 3::13, 17] = -0.0
+        peers[FB_TP - 1, ::3, FB_WIDTH - 1] = float("nan")
+        return peers
+
+    def _processor(self, peers):
+        with published_topology():
+            processor = LogitsProcessor(SimpleNamespace(vocab_size=FB_VOCAB))
+        processor.valid_vocab_size = FB_VALID
+        processor.final_logit_softcapping = None
+        processor._logits_gatherer = lambda x: torch.cat(list(peers), dim=1)
+        return processor
+
+    def _run(self, device, rows, **processor_attrs):
+        peers = self._peers(rows, device)
+        shard = peers[2]
+        group = _RankMajorGroup(peers, shard)
+        processor = self._processor(peers)
+        for name, value in processor_attrs.items():
+            setattr(processor, name, value)
+        patches = [
+            mock.patch.object(
+                logits_processor,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=group),
+            ),
+            mock.patch.object(
+                logits_processor, "_DEFERRED_GATHER_CHUNK_ROWS", FB_CHUNK
+            ),
+        ]
+        if device == "cpu":
+            patches.append(
+                mock.patch.object(
+                    logits_processor, "gathered_softcap_logits", _gather_cast_reference
+                )
+            )
+        return processor, shard, group, patches
+
+    def test_into_the_buffer_bitwise_the_one_shot_gather_with_bounded_staging(self):
+        for device in self._devices():
+            for rows in (1, 7, 64, 2048):
+                with self.subTest(device=device, rows=rows):
+                    processor, shard, group, patches = self._run(device, rows)
+                    buffer = torch.full((rows, FB_VOCAB), 7.0, device=device)
+                    with contextlib.ExitStack() as stack:
+                        for patch in patches:
+                            stack.enter_context(patch)
+                        stock = processor.finish_deferred_gather(shard)
+                        got = processor.finish_deferred_gather(shard, out=buffer)
+                    self.assertEqual(got.data_ptr(), buffer.data_ptr())
+                    self.assertTrue(torch.equal(_bits(got), _bits(stock)))
+                    self.assertTrue(torch.isneginf(got[:, FB_VALID:]).all().item())
+                    # chunks of at most FB_CHUNK rows, one collective each, never rows x vocab of staging
+                    self.assertEqual(
+                        group.staging_rows,
+                        [min(FB_CHUNK, rows - r) for r in range(0, rows, FB_CHUNK)],
+                    )
+                    self.assertEqual(
+                        len(group.staging_rows), math.ceil(rows / FB_CHUNK)
+                    )
+                    # one staging allocation for every chunk, FB_CHUNK rows of the rank-major layout
+                    staging_bytes = FB_TP * min(FB_CHUNK, rows) * FB_WIDTH * 4
+                    self.assertEqual(
+                        set(group.staging_storage),
+                        {(group.staging_storage[0][0], staging_bytes)},
+                    )
+
+    def test_a_buffer_that_does_not_fit_is_not_used(self):
+        device = self._devices()[-1]
+        rows = 20
+        for name, make in {
+            "dtype": lambda: torch.zeros(
+                (rows, FB_VOCAB), dtype=torch.bfloat16, device=device
+            ),
+            "rows": lambda: torch.zeros((rows - 1, FB_VOCAB), device=device),
+            "width": lambda: torch.zeros((rows, FB_VOCAB + 8), device=device),
+        }.items():
+            with self.subTest(name):
+                processor, shard, group, patches = self._run(device, rows)
+                buffer = make()
+                with contextlib.ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    stock = processor.finish_deferred_gather(shard)
+                    got = processor.finish_deferred_gather(shard, out=buffer)
+                self.assertNotEqual(got.data_ptr(), buffer.data_ptr())
+                self.assertTrue(torch.equal(_bits(got), _bits(stock)))
+                self.assertFalse((buffer == buffer[0, 0]).logical_not().any().item())
+                self.assertEqual(group.staging_rows, [])
+
+    def test_softcap_keeps_its_own_gather(self):
+        device = "cpu"
+        rows = 20
+        processor, shard, group, patches = self._run(
+            device, rows, final_logit_softcapping=20.0
+        )
+        buffer = torch.full((rows, FB_VOCAB), 7.0)
+        patches[-1] = mock.patch.object(
+            logits_processor,
+            "gathered_softcap_logits",
+            lambda gathered, softcap, output: output.fill_(1.5),
+        )
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            got = processor.finish_deferred_gather(shard, out=buffer)
+        self.assertNotEqual(got.data_ptr(), buffer.data_ptr())
+        self.assertTrue((buffer == 7.0).all().item())
 
 
 if __name__ == "__main__":
