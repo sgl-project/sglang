@@ -70,7 +70,8 @@ class Spec(msgspec.Struct):
     ] = None
     speculative_dflash_block_size: A[
         Optional[int],
-        "DFLASH only. Block size (verify window length). Alias of --speculative-num-draft-tokens for DFLASH.",
+        "DFLASH draft input block size. Equal to --speculative-num-draft-tokens "
+        "except for DMTP checkpoints whose verify window includes an extra proposal.",
     ] = None
     speculative_domino_candidate_pool_size: A[
         int,
@@ -131,6 +132,23 @@ class Spec(msgspec.Struct):
         Optional[str],
         "The path of the draft model's small vocab table.",
     ] = None
+    speculative_token_map_record: A[
+        bool,
+        "Profiling run: dump finished requests once the server is up and, at "
+        "graceful shutdown, write a --speculative-token-map list of their most "
+        "frequent generated token ids (plus the raw counts beside it).",
+    ] = False
+    speculative_token_map_record_path: A[
+        Optional[str],
+        "Where --speculative-token-map-record writes the token map list "
+        "(default: speculative_token_map.pt in the working directory); the counts "
+        "go beside it, with a trailing .pt replaced by .counts.pt.",
+    ] = None
+    speculative_token_map_size: A[
+        int,
+        "Number of token ids in the list --speculative-token-map-record writes "
+        "(at most the vocabulary).",
+    ] = 65536
     speculative_attention_mode: A[
         str,
         Arg(
@@ -175,9 +193,10 @@ class Spec(msgspec.Struct):
             "target lm_head; the weight is quantized once and cached (about one extra "
             "byte per lm_head parameter). 'fp8' runs torch._scaled_mm and requires "
             "gfx95x; 'mxfp8' runs FlashInfer's CuTe DSL mm_mxfp8 and requires "
-            "Blackwell. Target verify logits are unaffected. Default keeps the "
-            "lm_head's own dtype.",
-            choices=["fp8", "mxfp8"],
+            "Blackwell; 'none' keeps the lm_head's own dtype even when a model "
+            "defaults to a quantized dtype (e.g. Mistral Large 4 on SM100 defaults "
+            "to 'mxfp8'). Target verify logits are unaffected.",
+            choices=["none", "fp8", "mxfp8"],
             resolvable=True,
         ),
     ] = None
@@ -204,9 +223,11 @@ class Spec(msgspec.Struct):
         Arg(
             help="(Resolved) A DFLASH draft keeps its KV in a per-request ring of "
             "window + verify-block rows. On for an all-sliding-window MLA draft on "
-            "trtllm_mla / cutedsl_mla, and for an all-sliding-window MHA draft on "
-            "trtllm_mha / fa3 / fa4, unless SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0. "
-            "Under PD, both roles must resolve it the same way.",
+            "trtllm_mla / cutedsl_mla, for an all-sliding-window MHA draft on "
+            "trtllm_mha / fa3 / fa4, and for the Mistral Large 4 DSpark draft on "
+            "SM100 with trtllm_mha. Set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 "
+            "to disable. Under PD, both roles must agree. To enable the ring for "
+            "Mistral Large 4, set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 on both roles.",
             no_cli=True,
             resolvable=True,
         ),

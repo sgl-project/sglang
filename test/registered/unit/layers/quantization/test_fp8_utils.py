@@ -147,6 +147,9 @@ class TestMxfp8MoeScaleLayout(CustomTestCase):
             def is_flashinfer_trtllm_routed(self):
                 return False
 
+            def is_flashinfer_prims_ts(self):
+                return False
+
             def is_deep_gemm(self):
                 return False
 
@@ -601,6 +604,8 @@ class TestSailDeepGemmPrequantOutputDtype(CustomTestCase):
     FP8_DTYPE = torch.float8_e4m3fn
 
     def _run(self, output_dtype):
+        from sglang.srt.hardware_backend.sail.quantization import fp8 as sail_fp8
+
         M, K, N = 4, 128, 64
         qinput = torch.zeros(M, K, dtype=self.FP8_DTYPE, device="cpu")
         # apply_fp8_linear takes the weight as [K, N] and hands its transpose to
@@ -613,13 +618,18 @@ class TestSailDeepGemmPrequantOutputDtype(CustomTestCase):
         gemm_calls = []
 
         def fake_gemm_nt_f8f8bf16(a, a_scale, b, b_scale, out):
+            torch.testing.assert_close(a_scale, input_scale.expand(M, 1))
             gemm_calls.append((a, b, out))
             out.fill_(1.0)
 
         with (
-            patch.object(fp8_utils, "_is_sail", True),
+            patch.object(
+                fp8_utils,
+                "_sail_channelwise_fp8_linear",
+                sail_fp8.try_channelwise_fp8_linear,
+            ),
             patch.object(fp8_utils.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
-            patch.object(fp8_utils, "get_device_sm", lambda: 90),
+            patch.object(sail_fp8, "get_device_sm", return_value=90),
             patch.object(
                 fp8_utils,
                 "get_platform",
