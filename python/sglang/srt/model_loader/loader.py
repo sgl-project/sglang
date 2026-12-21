@@ -57,6 +57,7 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     get_remote_instance_nccl_param_names_digest,
     get_remote_instance_transfer_engine_info_per_rank,
     register_memory_region,
+    select_vision_probe_param_name,
     trigger_init_weights_send_group_for_remote_instance_request,
     trigger_transferring_weights_request,
 )
@@ -387,10 +388,17 @@ def _initialize_model(
     return model
 
 
+_DOTS_OMNI_MODEL_NAMES = (
+    "Dots3NoteForCausalLM",
+    "DotsNoteOmniForConditionalGeneration",
+    "DotsNoteOmniThinkerForConditionalGeneration",
+)
+
+
 def _checkpoint_has_vision_tower(
-    model: nn.Module, model_config: ModelConfig, *, is_lm_only: bool
+    model: nn.Module, model_config: ModelConfig, *, is_lm_only: bool = False
 ) -> bool:
-    if getattr(model, "_is_multimodal", True) is False:
+    if getattr(model_config, "is_draft_model", False):
         return False
     hf_config = getattr(model_config, "hf_config", None) or getattr(
         model, "config", None
@@ -401,13 +409,25 @@ def _checkpoint_has_vision_tower(
             getattr(cfg, attr, None) is not None
             for cfg in (hf_config, thinker_config)
             if cfg is not None
-            for attr in ("vision_config", "audio_config", "sound_config")
+            for attr in (
+                "vision_config",
+                "audio_config",
+                "sound_config",
+                "audio_encoder_config",
+            )
         ):
             return True
         if (
-            getattr(hf_config, "model_type", None) == "deepseek_v41"
+            getattr(hf_config, "model_type", None) in ("deepseek_v4", "deepseek_v41")
             and getattr(hf_config, "vision_n_layers", 0) > 0
         ):
+            return True
+        if (
+            getattr(hf_config, "model_type", None) == "dots3_note"
+            or "Dots3NoteForCausalLM"
+            in (getattr(hf_config, "architectures", None) or ())
+            or type(model).__name__ in _DOTS_OMNI_MODEL_NAMES
+        ) and not type(model).__name__.endswith("NextN"):
             return True
         if (
             isinstance(hf_config, PretrainedConfig)
@@ -416,10 +436,15 @@ def _checkpoint_has_vision_tower(
             or hasattr(hf_config, "model_type")
         ):
             return False
+    if getattr(model, "_is_multimodal", True) is False:
+        return False
     is_multimodal = getattr(model_config, "is_multimodal", None)
     if is_multimodal is not None and not is_lm_only:
         return bool(is_multimodal)
-    return True
+    return bool(
+        getattr(type(model), "vision_weight_prefixes", None)
+        or select_vision_probe_param_name(model) is not None
+    )
 
 
 def _skipped_vision_weight_prefixes(
@@ -431,9 +456,14 @@ def _skipped_vision_weight_prefixes(
     hf_config = getattr(model_config, "hf_config", None) or getattr(
         model, "config", None
     )
-    if getattr(hf_config, "encoder_only", False):
+    if getattr(hf_config, "encoder_only", False) or getattr(
+        model, "encoder_only", False
+    ):
         return ()
-    is_language_only = bool(getattr(hf_config, "language_only", False))
+    is_language_only = bool(
+        getattr(hf_config, "language_only", False)
+        or getattr(model, "language_only", False)
+    )
     prefixes = getattr(type(model), "vision_weight_prefixes", None)
     if prefixes is None:
         prefixes = ("vision_tower.",) if is_lm_only else ()
@@ -3706,10 +3736,18 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 f"parallelism ({pp_size=}) on {tp_rank=}."
             )
 
+        param_dict = dict(model.named_parameters())
+        vision_probe_name = select_vision_probe_param_name(model)
+        hf_config = getattr(model_config, "hf_config", None) or getattr(
+            model, "config", None
+        )
         skipped_vision = bool(
-            _skipped_vision_weight_prefixes(
-                model, model_config, dict(model.named_parameters())
-            )
+            _skipped_vision_weight_prefixes(model, model_config, param_dict)
+        ) or (
+            vision_probe_name is None
+            and not getattr(hf_config, "encoder_only", False)
+            and not getattr(model, "encoder_only", False)
+            and _checkpoint_has_vision_tower(model, model_config, is_lm_only=True)
         )
         seed_ip = load_config.remote_instance_weight_loader_seed_instance_ip
         seed_port = load_config.remote_instance_weight_loader_seed_instance_service_port
@@ -3722,6 +3760,8 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             return
 
         local_digest = compute_nccl_param_names_digest(model)
+        if skipped_vision:
+            vision_probe_name = None
         tp_group = (
             get_parallel().tp_group
             if model_parallel_is_initialized()
@@ -3730,7 +3770,12 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         )
         if tp_group is not None:
             fetched = (
-                get_remote_instance_nccl_param_names_digest(seed_ip, seed_port)
+                get_remote_instance_nccl_param_names_digest(
+                    seed_ip,
+                    seed_port,
+                    client_skipped_vision=skipped_vision,
+                    vision_probe_name=vision_probe_name,
+                )
                 if tp_group.rank_in_group == 0
                 else None
             )
@@ -3742,7 +3787,10 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             any_skipped_vision = any(item[2] for item in gathered)
         else:
             seed_result = get_remote_instance_nccl_param_names_digest(
-                seed_ip, seed_port
+                seed_ip,
+                seed_port,
+                client_skipped_vision=skipped_vision,
+                vision_probe_name=vision_probe_name,
             )
             client_digests = (local_digest,)
             any_skipped_vision = skipped_vision

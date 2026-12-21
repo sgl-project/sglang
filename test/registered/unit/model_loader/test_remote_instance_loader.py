@@ -102,17 +102,20 @@ def _tp_sharded_moe(tp_rank: int) -> nn.Module:
     return model
 
 
-def _weights_checker_payload(
-    digests: tuple[str, ...], *, pp_size: int = 1, dp_size: int = 1
+def _ranks_payload(
+    per_rank_checksums: tuple[dict[str, str], ...],
+    *,
+    pp_size: int = 1,
+    dp_size: int = 1,
 ) -> dict:
-    tp_size = len(digests)
+    tp_size = len(per_rank_checksums)
     return {
         "success": True,
         "message": "Success.",
         "ranks": [
             {
-                "checksums": {NCCL_PARAM_NAMES_DIGEST_KEY: d},
-                "per_gpu_checksum": d,
+                "checksums": checksums,
+                "per_gpu_checksum": "deadbeef",
                 "parallelism_info": [
                     {
                         "role": "target",
@@ -127,15 +130,52 @@ def _weights_checker_payload(
                     }
                 ],
             }
-            for tp_rank, d in enumerate(digests)
+            for tp_rank, checksums in enumerate(per_rank_checksums)
         ],
     }
+
+
+def _weights_checker_payload(
+    digests: tuple[str, ...], *, pp_size: int = 1, dp_size: int = 1
+) -> dict:
+    return _ranks_payload(
+        tuple({NCCL_PARAM_NAMES_DIGEST_KEY: d} for d in digests),
+        pp_size=pp_size,
+        dp_size=dp_size,
+    )
 
 
 _LEGACY_SEED_PAYLOAD = {
     "success": False,
     "message": f"Unsupported action={NCCL_PARAM_NAMES_DIGEST_KEY!r}",
 }
+
+
+def _legacy_seed_post(
+    seed_params: frozenset[str] = frozenset(),
+    *,
+    pp_size: int = 1,
+    dp_size: int = 1,
+    tp_size: int = 1,
+):
+    def _post(_url, *, json, **_kwargs):
+        if json["action"] == NCCL_PARAM_NAMES_DIGEST_KEY:
+            return SimpleNamespace(status_code=400, json=lambda: _LEGACY_SEED_PAYLOAD)
+        names = json.get("names") or []
+        if missing := sorted(set(names) - seed_params):
+            err = {
+                "success": False,
+                "message": f"raw_checksum names unavailable on target runner: {missing}",
+            }
+            return SimpleNamespace(status_code=400, json=lambda err=err: err)
+        body = _ranks_payload(
+            tuple({n: "abcd" for n in names} for _ in range(tp_size)),
+            pp_size=pp_size,
+            dp_size=dp_size,
+        )
+        return SimpleNamespace(status_code=200, json=lambda: body)
+
+    return _post
 
 
 class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
@@ -146,9 +186,10 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
     def _run_precheck(
         self,
         client_model: nn.Module,
-        response_payload: dict,
+        response_payload: dict | None = None,
         *,
         status_code: int = 200,
+        post_side_effect=None,
         model_config: SimpleNamespace | None = None,
         tp_rank: int = 0,
         send_ports: list[int] | None = None,
@@ -171,13 +212,19 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
             events.append("build_group")
             raise _StopAtBuildGroup
 
-        fake_resp = SimpleNamespace(
-            status_code=status_code, json=lambda: response_payload
+        post_kwargs = (
+            {"side_effect": post_side_effect}
+            if post_side_effect is not None
+            else {
+                "return_value": SimpleNamespace(
+                    status_code=status_code, json=lambda: response_payload
+                )
+            }
         )
         with (
             patch(
                 "sglang.srt.model_loader.remote_instance_weight_loader_utils.requests.post",
-                return_value=fake_resp,
+                **post_kwargs,
             ),
             patch.object(
                 loader_mod,
@@ -201,8 +248,10 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
         return events
 
     def test_nccl_param_digest_matrix_before_build_group(self):
-        full_d = compute_nccl_param_names_digest(_DummyVLM(skip_vision=False))
-        skip_d = compute_nccl_param_names_digest(_DummyVLM(skip_vision=True))
+        full_vlm = _DummyVLM(skip_vision=False)
+        skip_vlm = _DummyVLM(skip_vision=True)
+        full_d = compute_nccl_param_names_digest(full_vlm)
+        skip_d = compute_nccl_param_names_digest(skip_vlm)
         qkvr_full = compute_nccl_param_names_digest(
             _DummyVLM(skip_vision=False, attn_attr="qkvr")
         )
@@ -210,7 +259,17 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
             _DummyVLM(skip_vision=True, attn_attr="kvqr")
         )
 
-        def check(mode, skip_vision, payload, ok, *, pp=1, attn="qkv", status=200):
+        def check(
+            mode,
+            skip_vision,
+            payload=None,
+            ok=False,
+            *,
+            pp=1,
+            attn="qkv",
+            status=200,
+            post=None,
+        ):
             reset_context()
             publish(
                 ServerArgs(model_path="dummy", disaggregation_mode=mode, pp_size=pp),
@@ -220,11 +279,15 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
             if ok:
                 self.assertIn(
                     "build_group",
-                    self._run_precheck(model, payload, status_code=status),
+                    self._run_precheck(
+                        model, payload, status_code=status, post_side_effect=post
+                    ),
                 )
             else:
                 with self.assertRaises(RuntimeError):
-                    self._run_precheck(model, payload, status_code=status)
+                    self._run_precheck(
+                        model, payload, status_code=status, post_side_effect=post
+                    )
 
         check("decode", True, _LEGACY_SEED_PAYLOAD, False, status=400)
         check("decode", True, _weights_checker_payload((full_d,)), False)
@@ -241,8 +304,21 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
         check(
             "prefill", False, _weights_checker_payload((kvqr_skip,)), False, attn="kvqr"
         )
+        full_params = frozenset(dict(full_vlm.named_parameters()))
+        skip_params = frozenset(dict(skip_vlm.named_parameters()))
+        # Legacy pre-digest seeds: verify PP/DP/TP placement and vision-tower presence.
+        check(
+            "prefill", False, post=_legacy_seed_post(full_params, pp_size=2), ok=False
+        )
+        check(
+            "prefill", False, post=_legacy_seed_post(full_params, dp_size=2), ok=False
+        )
+        check(
+            "prefill", False, post=_legacy_seed_post(full_params, tp_size=2), ok=False
+        )
+        check("prefill", False, post=_legacy_seed_post(skip_params), ok=False)
         check("decode", True, _weights_checker_payload((skip_d,)), True)
-        check("prefill", False, _LEGACY_SEED_PAYLOAD, True, status=400)
+        check("prefill", False, post=_legacy_seed_post(full_params), ok=True)
         check(
             "prefill", False, _weights_checker_payload((qkvr_full,)), True, attn="kvqr"
         )
@@ -292,25 +368,62 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
                 verify_rank(rank, (d0, other_d))
 
     def test_vision_tower_checkpoint_and_language_only_gates(self):
-        for hf_cfg, expect_skipped in (
-            (PretrainedConfig(model_type="deepseek_v4", vision_n_layers=0), False),
-            (PretrainedConfig(model_type="deepseek_v41", vision_n_layers=0), False),
-            (PretrainedConfig(model_type="deepseek_v41", vision_n_layers=2), True),
+        with self.assertRaisesRegex(RuntimeError, "pipeline parallelism"):
+            reset_context()
+            publish(ServerArgs(model_path="dummy"), role="test")
+            self._run_precheck(
+                nn.Linear(4, 4), post_side_effect=_legacy_seed_post(pp_size=2)
+            )
+
+        for model, mode, hf_cfg, expect_skipped in (
             (
+                nn.Linear(4, 4),
+                "null",
+                PretrainedConfig(vision_config={"hidden_size": 4}),
+                True,
+            ),
+            (
+                nn.Linear(4, 4),
+                "null",
+                PretrainedConfig(model_type="dots3_note", language_only=True),
+                True,
+            ),
+            (
+                _DummyVLM(skip_vision=True),
+                "decode",
+                PretrainedConfig(model_type="deepseek_v4", vision_n_layers=0),
+                False,
+            ),
+            (
+                _DummyVLM(skip_vision=True),
+                "decode",
+                PretrainedConfig(model_type="deepseek_v41", vision_n_layers=0),
+                False,
+            ),
+            (
+                _DummyVLM(skip_vision=True),
+                "decode",
+                PretrainedConfig(model_type="deepseek_v41", vision_n_layers=2),
+                True,
+            ),
+            (
+                _DummyVLM(skip_vision=True),
+                "decode",
                 PretrainedConfig(vision_config={"hidden_size": 4}, language_only=True),
                 True,
             ),
             (
+                _DummyVLM(skip_vision=True),
+                "decode",
                 PretrainedConfig(vision_config={"hidden_size": 4}, encoder_only=True),
                 False,
             ),
         ):
             reset_context()
             publish(
-                ServerArgs(model_path="dummy", disaggregation_mode="decode"),
+                ServerArgs(model_path="dummy", disaggregation_mode=mode),
                 role="test",
             )
-            model = _DummyVLM(skip_vision=True)
             model_cfg = SimpleNamespace(
                 dtype=torch.float32,
                 is_lm_only=False,
@@ -322,8 +435,7 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
                     "build_group",
                     self._run_precheck(
                         model,
-                        _LEGACY_SEED_PAYLOAD,
-                        status_code=400,
+                        post_side_effect=_legacy_seed_post(),
                         model_config=model_cfg,
                     ),
                 )
