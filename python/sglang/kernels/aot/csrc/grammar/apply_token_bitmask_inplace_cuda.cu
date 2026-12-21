@@ -144,6 +144,9 @@ void ApplyTokenBitmaskInplaceDispatchToBitsPerThread(
     int32_t logits_stride,
     int32_t bitmask_stride,
     int32_t num_rows) {
+  if (num_rows <= 0 || vocab_size <= 0) {
+    return;
+  }
   constexpr int kAlignment = sizeof(PackedT) / sizeof(T);
   const int32_t num_blocks_per_row = CeilDiv(2048 / THREADS_PER_THREAD_BLOCK * 128, num_rows);
   const int32_t num_bits_per_thread = CeilDiv(vocab_size, THREADS_PER_THREAD_BLOCK * num_blocks_per_row);
@@ -226,6 +229,15 @@ void ApplyTokenBitmaskInplace(at::Tensor logits, at::Tensor bitmask, at::optiona
     indices_ptr = indices->data_ptr<int32_t>();
   } else {
     TORCH_CHECK(logits_shape.first == bitmask_shape.first, "logits and bitmask must have the same batch size.");
+  }
+
+  TORCH_CHECK(
+      logits.scalar_type() == torch::kFloat32 || logits.scalar_type() == torch::kFloat16 ||
+          logits.scalar_type() == torch::kBFloat16,
+      "logits dtype must be float, half or bfloat16.");
+
+  if (num_rows <= 0 || vocab_size <= 0) {
+    return;
   }
 
   switch (logits.scalar_type()) {

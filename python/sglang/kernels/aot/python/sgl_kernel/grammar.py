@@ -9,7 +9,10 @@ def apply_token_bitmask_inplace_cuda(
     indices: Optional[Union[List[int], torch.Tensor]] = None,
 ) -> None:
     if isinstance(indices, list):
-        indices = torch.tensor(indices, dtype=torch.int32, device=logits.device)
-    if indices is not None:
+        if len(indices) == 0:
+            indices = torch.empty(0, dtype=torch.int32, device=logits.device)
+        else:
+            indices = torch.tensor(indices, dtype=torch.int32, device=logits.device)
+    elif indices is not None:
         indices = indices.to(logits.device)
     torch.ops.sgl_kernel.apply_token_bitmask_inplace_cuda(logits, bitmask, indices)
