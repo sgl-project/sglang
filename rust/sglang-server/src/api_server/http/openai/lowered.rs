@@ -15,12 +15,12 @@ use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
 use sglang_processor::openai::{
     ChatModel, ChatResponder, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, ROUTING_KEY_HEADER,
-    Reply, TokenPieces, lower_chat,
+    Reply, TokenPieces, lower_chat_value,
 };
 use sglang_processor::{DynamoTokenizer, TemplateArgs, TemplateError};
 
 use super::super::request_headers::apply_header_overrides;
-use super::chat::ChatBody;
+use super::chat::{ChatBody, has_bigint, has_bigint_tool_arguments};
 use super::pd_routing::HintRoute;
 use super::template::RenderedChat;
 use super::{AppState, ChatFormatter, batch_n_error};
@@ -129,6 +129,9 @@ impl OpenAiChat {
         request: &Value,
         defaults: &super::ChatTemplateKwargs,
     ) -> Option<Vec<u32>> {
+        if has_bigint_tool_arguments(request) {
+            return None;
+        }
         if let Some(ids) = formatter.encode_request(request.clone(), defaults) {
             return ids.ok();
         }
@@ -317,7 +320,7 @@ pub(super) async fn prompt_ids(state: &Arc<AppState>, body: Bytes) -> Option<Vec
         .collect()
 }
 
-/// [`lower_chat`] with this server's processor, as JSON, under the request's
+/// [`lower_chat_value`] with this server's processor, as JSON, under the request's
 /// routing key and sglext-ids header.
 async fn lower(
     state: &Arc<AppState>,
@@ -337,8 +340,11 @@ async fn lower(
         };
         let defaults = &state.server_args.default_chat_template_kwargs;
         let render = |request: &Value| openai.render(formatter, request, defaults);
-        lower_chat(
-            &body,
+        if has_bigint(&body) {
+            return None;
+        }
+        lower_chat_value(
+            serde_json::from_slice(&body).ok()?,
             &headers,
             &openai.settings,
             &openai.model,
@@ -1345,6 +1351,61 @@ mod tests {
             json!([{"role": "System", "content": "Be brief."}, {"role": "user", "content": "hi"}]);
         let response = post_json(app, "/v1/tokenize", json!({"messages": messages})).await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn bigint_metadata_keeps_sampling_and_cache_settings() {
+        let tokenizer_json = std::fs::read_to_string(tokenizer_path()).unwrap();
+        let state = answering_app_state_built(
+            Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                ..Default::default()
+            }),
+            ChatFormatter::deepseek_v4(true, Some(&tokenizer_json)).unwrap(),
+            Some(tokenizer()),
+            |request| {
+                let request = request.kind.generate().unwrap();
+                assert_eq!(request.sampling_params.top_k, 1);
+                assert_eq!(request.cache_salt.as_deref(), Some("tenant-a"));
+                chunk(request.rid.as_str(), "ok", true)
+            },
+            None,
+        );
+        let body = r#"{"model":"model","messages":[{"role":"user","content":"hi"}],
+            "top_k":1,"cache_salt":"tenant-a","extra":{"id":18446744073709551616}}"#;
+        let request = axum::http::Request::post("/v1/chat/completions")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = oneshot(super::super::routes().with_state(state), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn chat_and_tokenize_refuse_lossy_tool_arguments() {
+        let app = lowered_state(|rid| chunk(rid, "ok", true));
+        let args = r#"{"id":18446744073709551617}"#;
+        for arguments in [args.to_owned(), json!(args).to_string()] {
+            let body = r#"{"model":"model","messages":[{"role":"user","content":"hi"},
+                {"role":"assistant","tool_calls":[{"id":"a","type":"function",
+                "function":{"name":"f","arguments":ARGS}}]},
+                {"role":"tool","tool_call_id":"a","content":"ok"}]}"#
+                .replace("ARGS", &arguments);
+            for path in ["/v1/chat/completions", "/v1/tokenize"] {
+                let request = axum::http::Request::post(path)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap();
+                let response = oneshot(app.clone(), request).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert!(
+                    body_json(response)
+                        .await
+                        .to_string()
+                        .contains("cannot represent JSON integers")
+                );
+            }
+        }
     }
 
     /// A request the processor does not reproduce reaches the typed handler.

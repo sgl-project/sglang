@@ -82,11 +82,20 @@ def loads_strict_json(raw: Union[str, bytes, bytearray]) -> Any:
     All decode failures raise ``json.JSONDecodeError``.
     """
     try:
-        return json.loads(
+        if not isinstance(raw, str):
+            raw = raw.decode("utf-8")
+        parsed = json.loads(
             raw,
             parse_float=_parse_finite_float,
             parse_constant=_reject_nonfinite_json_constant,
         )
+        # The stdlib accepts lone surrogates. Check decoded keys and strings
+        # when Unicode escapes can hide them, including in nested arguments.
+        if r"\u" in raw:
+            json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+        elif not raw.isascii():
+            raw.encode("utf-8")
+        return parsed
     except json.JSONDecodeError:
         raise
     except (ValueError, UnicodeDecodeError, RecursionError) as exc:

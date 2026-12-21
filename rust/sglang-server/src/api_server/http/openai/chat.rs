@@ -83,9 +83,49 @@ pub(super) struct ChatBody {
     pub(super) raw: Value,
 }
 
+pub(super) const BIGINT_ERROR: &str =
+    "The Rust chat server cannot represent JSON integers outside [-2^63, 2^64 - 1] exactly.";
+
+pub(super) fn has_bigint(body: &[u8]) -> bool {
+    if !std::str::from_utf8(body).is_ok_and(sglang_processor::has_bigint_literal) {
+        return false;
+    }
+    // These opaque metadata fields are only logged (from the original bytes).
+    // Falling back to Dynamo over them would lose sampling and cache settings.
+    let Ok(fields) = serde_json::from_slice::<BTreeMap<String, &serde_json::value::RawValue>>(body)
+    else {
+        return true;
+    };
+    fields.into_iter().any(|(name, raw)| {
+        !matches!(name.as_str(), "extra" | "metadata")
+            && sglang_processor::has_bigint_literal(raw.get())
+    })
+}
+
+// The outer JSON scanner skips strings, but renderers parse assistant arguments again.
+pub(super) fn has_bigint_tool_arguments(body: &Value) -> bool {
+    let Some(messages) = body["messages"].as_array() else {
+        return false;
+    };
+    messages
+        .iter()
+        .filter(|m| {
+            m["role"]
+                .as_str()
+                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+        })
+        .filter_map(|m| m["tool_calls"].as_array())
+        .flatten()
+        .filter_map(|call| call["function"]["arguments"].as_str())
+        .any(sglang_processor::has_bigint_literal)
+}
+
 impl<'de> Deserialize<'de> for ChatBody {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = Value::deserialize(deserializer)?;
+        if has_bigint_tool_arguments(&raw) {
+            return Err(serde::de::Error::custom(BIGINT_ERROR));
+        }
         let request = ChatRequest::deserialize(&raw).map_err(serde::de::Error::custom)?;
         Ok(Self { request, raw })
     }
@@ -120,6 +160,10 @@ async fn chat_completions(
             return openai_error(StatusCode::BAD_REQUEST, rejection.body_text(), false);
         }
     };
+    // Dynamo also uses f64 for out-of-range integers.
+    if has_bigint(&body) {
+        return openai_error(StatusCode::BAD_REQUEST, BIGINT_ERROR, false);
+    }
     let tool_choice = dynamo_tool_choice(&request.tool_choice);
     let tools =
         sglang_processor::chat_tool_definitions(request.tools.as_deref(), &request.messages);

@@ -131,6 +131,8 @@ class TestJSONResponseUtils(unittest.TestCase):
             b'{"x": ' + b"9" * 4301 + b"}",
             b"\xff",
             b"{bad",
+            r'{"city":"\ud800"}',
+            rb'{"nested":[{"\udfff":1}]}',
             deep_unclosed,
             deep_unclosed.encode("utf-8"),
             deep_closed,
@@ -141,6 +143,9 @@ class TestJSONResponseUtils(unittest.TestCase):
                 with self.subTest(loader=loader.__name__, raw=raw[:32]):
                     with self.assertRaises(json.JSONDecodeError):
                         loader(raw)
+
+    def test_loads_strict_json_accepts_surrogate_pair(self):
+        self.assertEqual(loads_strict_json(r'"\ud83d\ude00"'), "\U0001f600")
 
     def test_loads_strict_json_converts_recursion_error_to_json_decode_error(self):
         with mock.patch.object(

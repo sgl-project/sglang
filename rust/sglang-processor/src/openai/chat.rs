@@ -444,6 +444,19 @@ pub fn lower_chat(
     }
     let original: Value =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
+    lower_chat_value(original, headers, settings, model, render, tokenizer)
+}
+
+/// Lower a parsed request after the caller has checked integer precision.
+/// Standalone servers can ignore metadata that never reaches the prompt or engine.
+pub fn lower_chat_value(
+    original: Value,
+    headers: &OpenAiHeaders<'_>,
+    settings: &OpenAiSettings,
+    model: &ChatModel,
+    render: impl FnOnce(&Value) -> Option<Vec<u32>>,
+    tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
+) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
     let Value::Object(mut raw) = original.clone() else {
         return Err(Unsupported("unparsed_request"));
     };

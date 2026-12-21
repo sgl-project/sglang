@@ -3171,6 +3171,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         require_reasoning: bool,
         tool_adapter=None,
     ) -> AsyncGenerator[str, None]:
+        def serialize(payload: dict) -> str:
+            return f"event: {payload['type']}\ndata: {dumps_json(payload).decode()}\n\n"
+
         pending: list[dict] = []
         can_call_tools = (
             bool(self._response_tools_to_chat_tools(request))
@@ -3179,7 +3182,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         response_id = request.request_id
         stream_owner = await self._claim_response_id(request)
         try:
-            async for event in self._responses_stream_generator_non_harmony(
+            async for payload in self._responses_stream_generator_non_harmony(
                 request,
                 sampling_params,
                 result_generator,
@@ -3191,12 +3194,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tool_adapter=tool_adapter,
                 stream_owner=stream_owner,
             ):
-                if not event:
+                if not payload:
                     continue
                 if not can_call_tools:
-                    yield event
+                    yield serialize(payload)
                     continue
-                payload = loads_fast_json(event.split("data: ", 1)[1])
                 event_type = payload["type"]
                 item_type = payload.get("item", {}).get("type")
                 opens_item = event_type == "response.output_item.added"
@@ -3213,10 +3215,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                         for buffered in pending:
                             if buffered.get("item", {}).get("type") == "message":
                                 buffered["item"]["phase"] = phase
-                            yield f"event: {buffered['type']}\ndata: {dumps_json(buffered).decode()}\n\n"
+                            yield serialize(buffered)
                         pending.clear()
                 else:
-                    yield event
+                    yield serialize(payload)
         finally:
             self._release_response_claim(response_id, stream_owner)
 
@@ -3233,8 +3235,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         require_reasoning: bool,
         tool_adapter=None,
         stream_owner: object | None = None,
-    ) -> AsyncGenerator[str, None]:
-        """Stream a /v1/responses response as typed OpenAI SSE events for
+    ) -> AsyncGenerator[dict | None, None]:
+        """Stream a /v1/responses response as OpenAI event payloads for
         non-harmony models. Each engine chunk is run through the reasoning
         and function-call parsers; leftover text becomes
         ``response.output_text.delta``.
@@ -3251,7 +3253,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             nonlocal sequence_number
             if hasattr(event, "sequence_number"):
                 event.sequence_number = sequence_number
-            event_type = getattr(event, "type", "unknown")
             payload = event.model_dump()
             if isinstance(getattr(event, "item", None), ResponseOutputMessage):
                 payload["item"] = event.item.model_dump()
@@ -3259,10 +3260,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 # An event the adapter suppresses takes no sequence number.
                 payload = translate_event(payload)
                 if payload is None:
-                    return ""
-                event_type = payload["type"]
+                    return None
             sequence_number += 1
-            return f"event: {event_type}\ndata: {dumps_json(payload).decode()}\n\n"
+            return payload
 
         initial_response = ResponsesResponse.from_request(
             request,
@@ -4657,7 +4657,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     return
                 event_type = payload["type"]
             sequence_number += 1
-            yield f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
+            yield f"event: {event_type}\ndata: {dumps_json(payload).decode()}\n\n"
 
         def lifecycle_response(status: str, output: list) -> ResponsesResponse:
             return ResponsesResponse.from_request(

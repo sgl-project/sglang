@@ -330,11 +330,7 @@ impl Preprocessor {
         // MiniMax-M3.1's thinking contract, before anything renders or forwards the
         // body, so the engine and the router's render see the same request.
         if path == CHAT_PATH && self.tokenizers.is_minimax_m31(&model.0) {
-            if let Ok(mut value) = serde_json::from_slice::<Value>(&body) {
-                if enforce_minimax_m31_thinking(&mut value)? {
-                    body = Bytes::from(serde_json::to_vec(&value).map_err(|_| invalid_request())?);
-                }
-            }
+            body = minimax_m31_body(body)?;
         }
         // The fleet's sampling contract applies to the client's body on both routes.
         let sampling_defaults =
@@ -377,15 +373,24 @@ impl Preprocessor {
         let can_forward_input_ids =
             forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
         let needs_tokens = should_tokenize_request(can_forward_input_ids, needs_request_tokens);
-        // Skip serde_json::Value parsing when the body contains integers beyond
-        // 64 bits: serde_json rounds them to f64 (or rejects > f64) where the
-        // engine keeps exact integers, so router-rendered input_ids would differ.
-        let has_bigint = std::str::from_utf8(&body).is_ok_and(sglang_processor::has_bigint_literal);
-        // Parse the full body only when rendering or routing needs tokens.
-        let parsed_body = (needs_tokens && !has_bigint)
-            .then(|| serde_json::from_slice(&body))
-            .transpose()
-            .map_err(|_| invalid_request())?;
+        // Caller ids and their cache namespace still drive routing when the
+        // engine alone can render the complete prompt without rounding.
+        let routing_only = needs_tokens && has_bigint(&body);
+        let parsed_body = if !needs_tokens {
+            None
+        } else if routing_only {
+            let fields: BTreeMap<String, &RawValue> =
+                serde_json::from_slice(&body).map_err(|_| invalid_request())?;
+            let mut routing = json!({});
+            for key in ["input_ids", "model", "lora_path", "cache_salt"] {
+                if let Some(raw) = fields.get(key) {
+                    routing[key] = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
+                }
+            }
+            Some(routing)
+        } else {
+            Some(serde_json::from_slice(&body).map_err(|_| invalid_request())?)
+        };
         let tokens = parsed_body.as_ref().and_then(|parsed_body| {
             request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
         });
@@ -423,7 +428,7 @@ impl Preprocessor {
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
             engine_body: None,
-            parsed_body,
+            parsed_body: parsed_body.filter(|_| !routing_only && path == CHAT_PATH),
             sampling_defaults,
             responder: None,
             prefill_metadata: PrefillMetadata {
@@ -540,7 +545,7 @@ impl Preprocessor {
             input_ids_forwarding: None,
             forwarding_booked: false,
             engine_body: None,
-            parsed_body: Some(value),
+            parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
@@ -752,6 +757,7 @@ impl PreparedRequest {
         &mut self,
         ctx: &crate::server::app_context::AppContext,
     ) -> Result<(), ApiError> {
+        let parsed = self.parsed_body.take();
         let Some(prefetcher) = ctx.mm_prefetch.as_deref() else {
             return Ok(());
         };
@@ -762,32 +768,21 @@ impl PreparedRequest {
         let Some(policy) = shared_media_url_policy(&workers) else {
             return Ok(());
         };
-        let value = match self.parsed_body.take() {
-            Some(value) => value,
-            None if !may_carry_http_image(&self.body) => return Ok(()),
-            None => match crate::off_worker::run(|| serde_json::from_slice::<Value>(&self.body)) {
-                Ok(value) => value,
-                // `parse_routing_fields` already accepted this body (for example
-                // an out-of-range float literal such as `1e400` that serde_json
-                // rejects). Skip prefetch and let the engine apply its own
-                // media URL policy.
-                Err(_) => return Ok(()),
-            },
-        };
-        let Some(media) = prefetcher.prefetch(&value, &self.model.0, &policy).await? else {
-            self.parsed_body = Some(value);
+        let Some(value) = parsed.or_else(|| prefetch_body(&self.body)) else {
             return Ok(());
         };
-        let (bytes, value) = crate::off_worker::run(|| {
+        let Some(media) = prefetcher.prefetch(&value, &self.model.0, &policy).await? else {
+            return Ok(());
+        };
+        let bytes = crate::off_worker::run(|| {
             let mut value = value;
             media.apply(&mut value);
-            serde_json::to_vec(&value).map(|bytes| (Bytes::from(bytes), value))
+            serde_json::to_vec(&value).map(Bytes::from)
         })
         .map_err(|e| {
             ApiError::Internal(anyhow::Error::new(e).context("serialize the prefetched body"))
         })?;
         self.engine_body = Some(EngineBody { bytes, policy });
-        self.parsed_body = Some(value);
         Ok(())
     }
 
@@ -799,7 +794,6 @@ impl PreparedRequest {
             return;
         }
         self.engine_body = None;
-        self.parsed_body = None;
     }
 
     /// The engine body for one dispatch attempt; each attempt brings its own
@@ -1919,6 +1913,85 @@ fn invalid_request() -> ApiError {
     ApiError::BadRequest("invalid request: body must be a JSON object".into())
 }
 
+fn has_bigint(body: &[u8]) -> bool {
+    std::str::from_utf8(body).is_ok_and(sglang_processor::has_bigint_literal)
+}
+
+// Prefetch reserializes the whole request. Leave media URL handling to the engine
+// if serde_json would round an integer or reject a number such as 1e400.
+fn prefetch_body(body: &[u8]) -> Option<Value> {
+    if !may_carry_http_image(body) {
+        return None;
+    }
+    crate::off_worker::run(|| {
+        if has_bigint(body) {
+            return None;
+        }
+        serde_json::from_slice(body).ok()
+    })
+}
+
+// Apply the same policy as count_tokens to just the string controls. Keep all
+// siblings raw, including numbers in chat_template_kwargs and tool history.
+fn minimax_m31_body(body: Bytes) -> Result<Bytes, ApiError> {
+    type Fields<'a> = BTreeMap<String, &'a RawValue>;
+    fn string(fields: &Fields<'_>, key: &str) -> Option<String> {
+        serde_json::from_str(fields.get(key)?.get()).ok()
+    }
+
+    let mut fields: Fields = serde_json::from_slice(&body).map_err(|_| invalid_request())?;
+    let mut controls = json!({"reasoning_effort": string(&fields, "reasoning_effort")});
+    let mut nested = Vec::new();
+    for (parent, keys) in [
+        ("thinking", &["type"][..]),
+        ("reasoning", &["effort", "reasoning_effort"]),
+        (
+            "chat_template_kwargs",
+            &["thinking_mode", "reasoning_effort"],
+        ),
+    ] {
+        let Some(raw) = fields.get(parent) else {
+            continue;
+        };
+        let Ok(children) = serde_json::from_str::<Fields>(raw.get()) else {
+            continue;
+        };
+        for key in keys {
+            if let Some(s) = string(&children, key) {
+                controls[parent][*key] = s.into();
+            }
+        }
+        nested.push((parent, children));
+    }
+    if !enforce_minimax_m31_thinking(&mut controls)? {
+        return Ok(body);
+    }
+
+    let low = to_raw_field(&"low")?;
+    if controls["reasoning_effort"] == "low" {
+        fields.insert("reasoning_effort".into(), &low);
+    }
+    let mut updates = Vec::new();
+    for (parent, mut children) in nested {
+        let mut changed = false;
+        for (key, value) in &mut children {
+            if controls[parent][key] == "low" {
+                *value = &low;
+                changed = true;
+            }
+        }
+        if changed {
+            updates.push((parent, to_raw_field(&children)?));
+        }
+    }
+    for (key, value) in &updates {
+        fields.insert((*key).into(), value);
+    }
+    serde_json::to_vec(&fields)
+        .map(Bytes::from)
+        .map_err(|_| invalid_request())
+}
+
 /// MiniMax-M3.1's thinking contract (its inspection manual and MiniMax's Provider
 /// Verifier, `m3_a_reasoning_effort`), which the engine does not enforce:
 ///
@@ -1988,6 +2061,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn minimax_m31_rewrites_only_effort_fields() {
+        let raw = br#"{"reasoning_effort":"minimal","reasoning":{"effort":"Minimal"},
+            "chat_template_kwargs":{"reasoning_effort":"minimal","id":18446744073709551617},
+            "messages":[{"role":"user","content":"minimal","id":18446744073709551617}]}"#;
+        let body = minimax_m31_body(Bytes::from_static(raw)).unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert_eq!(text.matches("18446744073709551617").count(), 2);
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["reasoning_effort"], "low");
+        assert_eq!(value["reasoning"]["effort"], "low");
+        assert_eq!(value["chat_template_kwargs"]["reasoning_effort"], "low");
+        assert_eq!(value["messages"][0]["content"], "minimal");
+    }
+
+    #[test]
+    fn media_prefetch_skips_lossy_numbers() {
+        let body = r#"{"image_url":"https://example.org/a.png","id":18446744073709551617}"#;
+        assert!(prefetch_body(body.as_bytes()).is_none());
+        assert!(prefetch_body(body.replace("18446744073709551617", "1e20").as_bytes()).is_some());
+    }
+
+    #[test]
     fn minimax_m31_thinking_contract() {
         let run = |mut v: Value| enforce_minimax_m31_thinking(&mut v).map(|changed| (changed, v));
         for bad in [
@@ -2027,6 +2122,31 @@ mod tests {
     }
     use crate::tokenizer::TokenizerRegistry;
     use std::sync::Arc;
+
+    #[test]
+    fn bigint_does_not_disable_caller_token_accounting() {
+        let ids = vec![12345; 6000];
+        let body = Bytes::from(format!(
+            r#"{{"input_ids":{ids:?},"chat_template_kwargs":{{"id":18446744073709551617}},"cache_salt":"a"}}"#
+        ));
+        let request = tokenizer_ctx()
+            .openai(
+                None,
+                false,
+                CHAT_PATH,
+                ModelId("stub-model".into()),
+                parse_routing_fields(&body).unwrap(),
+                &HeaderMap::new(),
+                body.clone(),
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(request.input_token_count, ids.len());
+        assert_eq!(request.cache_namespace.cache_salt.as_deref(), Some("a"));
+        assert_eq!(request.body, body);
+        assert!(request.parsed_body.is_none());
+    }
 
     #[test]
     fn requested_token_metadata_requires_tokenization() {
