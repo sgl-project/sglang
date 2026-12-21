@@ -874,11 +874,32 @@ class TraceReqContextAsync:
 
     # -- cross-process serialization ------------------------------------
 
+    def _build_last_span_context(self) -> Optional[Dict[str, int]]:
+        """Build parent span context for cross-thread or cross-process linking.
+
+        Prefer the outermost open slice (if any), otherwise the last completed
+        first-level slice.
+        """
+        last_id = self._span_id_stack[0] if self._span_id_stack else self._last_span_id
+        if self._root_span_carrier and last_id:
+            tp_parts = self._root_span_carrier.get("traceparent", "").split("-")
+            if len(tp_parts) >= 2:
+                try:
+                    return {
+                        "trace_id": int(tp_parts[1], 16),
+                        "span_id": last_id,
+                    }
+                except ValueError:
+                    pass
+        return None
+
     def copy_for_thread(self) -> TraceReqContextAsync:
         if not self.tracing_enable:
             from sglang.srt.observability.trace import TraceNullContext
 
             return TraceNullContext()
+
+        lsc = self._build_last_span_context()
 
         copied = TraceReqContextAsync.__new__(TraceReqContextAsync)
         copied.rid = self.rid
@@ -893,10 +914,16 @@ class TraceReqContextAsync:
         copied._root_span_carrier = self._root_span_carrier
         copied._id_rng = random.Random(time.time_ns() ^ os.getpid() ^ id(copied))
         copied._span_id_stack = []
-        copied._last_span_id = self._last_span_id
+        copied._last_span_id = lsc["span_id"] if lsc else self._last_span_id
         copied._caller_pid = 0
         copied._context_id = random.getrandbits(64)
-        copied._init_last_span_context = None
+        copied._init_last_span_context = lsc
+        copied._append_op(
+            {
+                "type": "init",
+                "init_args": copied._init_args,
+            }
+        )
         return copied
 
     def __getstate__(self) -> Dict[str, Any]:
@@ -904,13 +931,6 @@ class TraceReqContextAsync:
             return {"tracing_enable": False}
 
         self._flush()
-
-        # Determine the span context to propagate for cross-process linking.
-        # Prefer the outermost open slice (if any), otherwise the last
-        # completed first-level slice.
-        last_id = self._last_span_id
-        if self._span_id_stack:
-            last_id = self._span_id_stack[0]
 
         state: Dict[str, Any] = {
             "tracing_enable": True,
@@ -924,16 +944,9 @@ class TraceReqContextAsync:
             state["root_span_carrier"] = self._root_span_carrier
 
         # Construct last_span_context from carrier's trace_id + last pre-generated span_id.
-        if self._root_span_carrier and last_id:
-            tp_parts = self._root_span_carrier.get("traceparent", "").split("-")
-            if len(tp_parts) >= 2:
-                try:
-                    state["last_span_context"] = {
-                        "trace_id": int(tp_parts[1], 16),
-                        "span_id": last_id,
-                    }
-                except ValueError:
-                    pass
+        lsc = self._build_last_span_context()
+        if lsc is not None:
+            state["last_span_context"] = lsc
 
         return state
 

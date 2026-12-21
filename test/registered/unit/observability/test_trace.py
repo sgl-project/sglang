@@ -415,5 +415,106 @@ class TestRequestSpanUsageAttrs(unittest.TestCase):
         self.assertEqual(attrs, {})
 
 
+class TestTraceReqContextAsyncCopyForThread(unittest.TestCase):
+    def _make_async_ctx(self, *, span_id_stack, last_span_id):
+        from sglang.srt.observability.trace_async import TraceReqContextAsync
+
+        ctx = TraceReqContextAsync.__new__(TraceReqContextAsync)
+        ctx.rid = "req-thread-copy"
+        ctx.tracing_enable = True
+        ctx.trace_level = 3
+        ctx.is_copy = False
+        ctx._init_args = {
+            "rid": "req-thread-copy",
+            "bootstrap_room": None,
+            "role": "prefill",
+            "module_name": "request",
+            "external_trace_header": None,
+            "trace_level": 3,
+        }
+        ctx._operations = []
+        ctx._flush_threshold = 100
+        ctx.root_span = None
+        ctx.root_span_context = None
+        ctx._root_span_carrier = {
+            "traceparent": "00-0123456789abcdef0123456789abcdef-1111111111111111-01"
+        }
+        ctx._span_id_stack = list(span_id_stack)
+        ctx._last_span_id = last_span_id
+        ctx._caller_pid = 0
+        ctx._context_id = 42
+        ctx._init_last_span_context = None
+        return ctx
+
+    def test_copy_for_thread_emits_init_and_links_parent_span(self):
+        """Worker-thread copies get a fresh _context_id and must emit an init op
+        plus parent span context so the async exporter does not drop their spans."""
+        from sglang.srt.observability.trace_async import _TraceExporterProcess
+
+        ctx = self._make_async_ctx(span_id_stack=[0x2222, 0x3333], last_span_id=0x1111)
+        copied = ctx.copy_for_thread()
+        try:
+            self.assertNotEqual(copied._context_id, ctx._context_id)
+            self.assertGreaterEqual(len(copied._operations), 1)
+            self.assertEqual(
+                copied._operations[0],
+                {"type": "init", "init_args": ctx._init_args},
+            )
+            self.assertEqual(
+                copied._init_last_span_context,
+                {
+                    "trace_id": 0x0123456789ABCDEF0123456789ABCDEF,
+                    "span_id": 0x2222,
+                },
+            )
+
+            # Verify exporter replay accepts the copied context and does not drop ops.
+            created_contexts = []
+
+            class _FakeTraceCtx:
+                def __init__(self, **kwargs):
+                    self.tracing_enable = True
+                    self.kwargs = kwargs
+                    created_contexts.append(self)
+
+            exporter = _TraceExporterProcess.__new__(_TraceExporterProcess)
+            contexts = {}
+            exporter._replay_batch(
+                {
+                    "rid": copied.rid,
+                    "context_id": copied._context_id,
+                    "operations": list(copied._operations),
+                },
+                contexts,
+                {},
+                object,
+                _FakeTraceCtx,
+                object,
+                object,
+            )
+            self.assertIn(copied._context_id, contexts)
+            self.assertEqual(len(created_contexts), 1)
+            self.assertEqual(created_contexts[0].kwargs["rid"], "req-thread-copy")
+        finally:
+            ctx.tracing_enable = False
+            copied.tracing_enable = False
+
+    def test_copy_for_thread_falls_back_to_last_span_id_when_stack_empty(self):
+        ctx = self._make_async_ctx(span_id_stack=[], last_span_id=0x4444)
+        copied = ctx.copy_for_thread()
+        try:
+            self.assertEqual(
+                copied._init_last_span_context,
+                {
+                    "trace_id": 0x0123456789ABCDEF0123456789ABCDEF,
+                    "span_id": 0x4444,
+                },
+            )
+            self.assertEqual(copied._operations[0]["type"], "init")
+        finally:
+            ctx.tracing_enable = False
+            copied.tracing_enable = False
+
+
 if __name__ == "__main__":
     unittest.main()
