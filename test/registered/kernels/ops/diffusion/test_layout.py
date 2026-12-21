@@ -367,6 +367,48 @@ def test_varlen_pack_handles_non_contiguous_input():
         assert torch.equal(got, want)
 
 
+def test_varlen_handles_non_contiguous_indices():
+    # The kernels read indices/inv_indices at unit stride, so the wrappers
+    # must materialize strided views (e.g. raw[::2]) instead of letting the
+    # kernel read the skipped storage entries between logical elements.
+    torch.manual_seed(4)
+    bs, s, num_heads, head_dim = 1, 8, 2, 16
+    q, k, v = (
+        torch.randn(bs, s, num_heads, head_dim, dtype=torch.bfloat16, device=DEVICE)
+        for _ in range(3)
+    )
+    # Sentinel 7s sit in the skipped slots: a unit-stride read of the raw
+    # storage would gather row 7 where the logical indices say 2, 4, 6.
+    raw_idx = torch.tensor([0, 7, 2, 7, 4, 7, 6, 7], dtype=torch.int64, device=DEVICE)
+    indices = raw_idx[::2]
+    assert not indices.is_contiguous()
+
+    fused = fused_pack_qkv(q, k, v, indices)
+    for got, src in zip(fused, (q, k, v), strict=True):
+        want = src.flatten(0, 1).index_select(0, indices)
+        assert torch.equal(got, want)
+
+    txt_qkv = tuple(t[:, :4].clone() for t in (q, k, v))
+    img_qkv = tuple(t[:, 4:].clone() for t in (q, k, v))
+    got = fused_pack_segmented_qkv(*txt_qkv, *img_qkv, indices)
+    for actual, txt, img in zip(got, txt_qkv, img_qkv, strict=True):
+        joint = torch.cat([txt, img], dim=1)
+        assert torch.equal(actual, joint.flatten(0, 1).index_select(0, indices))
+
+    raw_inv = torch.tensor(
+        [0, 3, 1, 3, 2, 3, 3, 3, -1, 3, -1, 3, -1, 3, -1, 3],
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    inv_indices = raw_inv[::2]
+    assert not inv_indices.is_contiguous()
+    out_unpad = fused[0]
+    flat = torch.zeros(bs * s, num_heads, head_dim, dtype=q.dtype, device=DEVICE)
+    flat.index_copy_(0, indices, out_unpad)
+    out_fused = fused_scatter_to_padded(out_unpad, inv_indices, bs, s)
+    assert torch.equal(out_fused, flat.view(bs, s, num_heads, head_dim))
+
+
 def test_build_inv_indices_matches_manual():
     torch.manual_seed(3)
     bs, s = 2, 32

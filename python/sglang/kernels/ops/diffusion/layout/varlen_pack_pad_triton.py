@@ -66,6 +66,7 @@ def fused_pack_qkv(
     q = q.contiguous()
     k = k.contiguous()
     v = v.contiguous()
+    indices = indices.contiguous()
     bs, seq, num_heads, head_dim = q.shape
     hd = num_heads * head_dim
     n_valid = indices.shape[0]
@@ -185,6 +186,7 @@ def fused_pack_segmented_qkv(
 
     q_prefix, k_prefix, v_prefix = (t.contiguous() for t in prefixes)
     q_main, k_main, v_main = (t.contiguous() for t in mains)
+    indices = indices.contiguous()
     prefixes = (q_prefix, k_prefix, v_prefix)
     mains = (q_main, k_main, v_main)
     batch_size, prefix_rows, num_heads, head_dim = q_prefix.shape
@@ -261,12 +263,13 @@ def fused_scatter_to_padded(
     """Scatter packed varlen output back to ``[B, S, H, D]`` with zero padding.
 
     ``inv_indices`` is ``[B*S]`` giving the pack row index for each padded
-    position (``-1`` for padding). Non-contiguous ``out_unpad`` is made contiguous.
+    position (``-1`` for padding). Non-contiguous inputs are made contiguous.
     """
     assert out_unpad.dim() == 3, "out_unpad must be [total_valid, H, D]"
     assert inv_indices.shape == (batch_size * seqlen,)
     assert inv_indices.dtype in (torch.int32, torch.int64)
     out_unpad = out_unpad.contiguous()
+    inv_indices = inv_indices.contiguous()
     _, num_heads, head_dim = out_unpad.shape
     hd = num_heads * head_dim
     block_hd = triton.next_power_of_2(hd)
