@@ -5,11 +5,11 @@
 // written once and read twice. Here the same scores are filtered while they are still in
 // registers:
 //
-//   1. score_kernel<RPW, false>  scores a strided sample of each row's keys (dense, small).
-//   2. sample_threshold_kernel   sets a per-row threshold T from that sample, low enough that
-//                                the row's top-k all reach it (`sigmas`).
-//   3. score_kernel<RPW, true>   scores every key and keeps (position, score) with score >= T.
-//   4. candidate_topk_kernel     selects the exact top-k of the kept candidates.
+//   1. score_kernel<RPW, false, kFma>  scores a strided sample of each row's keys (dense, small).
+//   2. sample_threshold_kernel         sets a per-row threshold T from that sample, low enough that
+//                                      the row's top-k all reach it (`sigmas`).
+//   3. score_kernel<RPW, true, kFma>   scores every key and keeps (position, score) with score >= T.
+//   4. candidate_topk_kernel           selects the exact top-k of the kept candidates.
 //
 // A row whose candidates do not contain its top-k (fewer than k reached T) or do not fit its
 // slab is redone by its select block: the same select over every key of the row, rescoring
@@ -21,11 +21,13 @@
 // SIMD fed to the end of the launch, where a few long ones leave a tail.
 //
 // The scores are bit-identical to the FlyDSL mfma32x32x64 fp8_mqa_logits kernel: the same
-// scaled MFMA per (64 dims, 32 heads x 32 keys), then per lane
-//   s = relu(a[0]) w[0]; s = s + relu(a[j]) w[j] (j = 1..15); s = s * key_scale
-// and logit = s(heads 0-3, 8-11, ..) + s(heads 4-7, 12-15, ..) across the two lane halves.
-// No FMA contraction and no reordering: build with -ffp-contract=off (-fno-honor-nans only
-// drops the NaN quieting ahead of each relu).
+// scaled MFMA per (64 dims, 32 heads x 32 keys), then per lane a head sum that AITER builds
+// fast-math, so its rounding is whatever the FlyDSL compiler emits (kFma):
+//   false: s = relu(a[0]) w[0]; s = s + relu(a[j]) w[j] (j = 1..15)
+//   true:  s = relu(a[1]) w[1]; s = fma(relu(a[j]), w[j], s) (j = 0, 2, 3, .., 15)
+// then s = s * key_scale and logit = s(heads 0-3, 8-11, ..) + s(heads 4-7, 12-15, ..) across
+// the two lane halves. Nothing else is contracted or reordered: build with -ffp-contract=off
+// (-fno-honor-nans only drops the NaN quieting ahead of each relu).
 //
 // Selection order is (score descending, position ascending), so equal scores at the k-th
 // place resolve to the lowest positions: the selected set is a function of the inputs. The
@@ -185,16 +187,26 @@ __device__ __forceinline__ f32x16 mfma_fp8(const V8& a, const V8& b, f32x16 c) {
 
 // The row's score of the lane's key from its 32 x 32 accumulator tile: FlyDSL's rounding
 // order, see the top of the file. Both lanes of a key (lane, lane ^ 32) return it.
+template <bool kFma>
 __device__ __forceinline__ float lane_score(const f32x16& acc, const f32x2* w, float scale, int lane) {
 #pragma clang fp contract(off)
-  // pairs so the products are packed multiplies (v_pk_mul_f32); the sum stays in element order
   float s = 0.f;
+  if constexpr (kFma) {
+    // FlyDSL's order: v_mul_f32 of element 1, then v_fmac_f32 of elements 0, 2, 3, .., 15
+    s = fmaxf(acc[1], 0.f) * w[0][1];
+    s = fmaf(fmaxf(acc[0], 0.f), w[0][0], s);
 #pragma unroll
-  for (int m = 0; m < 8; ++m) {
-    const f32x2 pair = {fmaxf(acc[2 * m], 0.f), fmaxf(acc[2 * m + 1], 0.f)};
-    const f32x2 p = pair * w[m];
-    s = m == 0 ? p[0] : s + p[0];
-    s = s + p[1];
+    for (int j = 2; j < 16; ++j)
+      s = fmaf(fmaxf(acc[j], 0.f), w[j / 2][j % 2], s);
+  } else {
+    // pairs so the products are packed multiplies (v_pk_mul_f32); the sum stays in element order
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const f32x2 pair = {fmaxf(acc[2 * m], 0.f), fmaxf(acc[2 * m + 1], 0.f)};
+      const f32x2 p = pair * w[m];
+      s = m == 0 ? p[0] : s + p[0];
+      s = s + p[1];
+    }
   }
   s = s * scale;
   return s + xor32(s, lane);
@@ -205,7 +217,7 @@ __device__ __forceinline__ float lane_score(const f32x16& acc, const f32x2* w, f
 //   FILTER false: sample[row, j] = score for the row's slots (stride > 1: the sample).
 //   FILTER true:  stride 1; (position - ks[row], score) with score >= thr[row] is appended to
 //                 the row's slab, cnt[row] counts them (past kCandCap too). cnt starts at 0.
-template <int RPW, bool FILTER>
+template <int RPW, bool FILTER, bool kFma>
 __global__ __launch_bounds__(64) void score_kernel(
     const uint8_t* __restrict__ q,
     const uint8_t* __restrict__ kv,
@@ -298,7 +310,7 @@ __global__ __launch_bounds__(64) void score_kernel(
       }
 #pragma unroll
       for (int r = 0; r < RPW; ++r) {
-        const float v = lane_score(acc[r], ops[r].w, sc, lane);
+        const float v = lane_score<kFma>(acc[r], ops[r].w, sc, lane);
         const bool in_window = (g == 0) && (col >= rs[r]) && (col < re[r]);
         if constexpr (FILTER) {
           const bool hit = in_window && (v >= t_row[r]);
@@ -455,7 +467,7 @@ struct ScoreInputs {
 // The select of candidate_topk_kernel over every key of the row's window instead of its
 // candidates: each wave rescores its share of the tiles once for the key range and once per
 // radix round. A row of at most topk keys gets them all, then -1.
-template <int Threads>
+template <int Threads, bool kFma>
 __device__ __forceinline__ void
 repair_row(SelectSmem& s, const ScoreInputs& in, int row, int32_t base, int32_t* __restrict__ o, int topk) {
 #pragma clang fp contract(off)
@@ -479,7 +491,7 @@ repair_row(SelectSmem& s, const ScoreInputs& in, int row, int32_t base, int32_t*
       load_tile(b0, b1, sc, in.kv, in.kscale, t, 1, in.n_kv, lane);
       const f32x16 zero = {};
       const f32x16 acc = mfma_fp8(ops.qa[1], b1, mfma_fp8(ops.qa[0], b0, zero));
-      const float v = lane_score(acc, ops.w, sc, lane);
+      const float v = lane_score<kFma>(acc, ops.w, sc, lane);
       const int col = t * kTile + (lane & 31);
       const uint64_t c = (static_cast<uint64_t>(order_key32(v)) << 32) | static_cast<uint32_t>(~(col - rs));
       op(c, lane < 32 && col >= rs && col < re);
@@ -547,7 +559,7 @@ repair_row(SelectSmem& s, const ScoreInputs& in, int row, int32_t base, int32_t*
 // highest bit that varies among the row's candidates down, until the candidates still in
 // play are exactly the ones wanted: positions are distinct, so at bit 0 at the latest, and
 // with distinct scores after two or three rounds.
-template <int kSelThreads>
+template <int kSelThreads, bool kFma>
 __global__ __launch_bounds__(kSelThreads) void candidate_topk_kernel(
     const uint64_t* __restrict__ cand,
     const uint32_t* __restrict__ cnt,
@@ -563,7 +575,7 @@ __global__ __launch_bounds__(kSelThreads) void candidate_topk_kernel(
 
   const uint32_t total = cnt[row];
   if (needs_repair(total, topk)) {
-    repair_row<kSelThreads>(s, in, row, base, o, topk);
+    repair_row<kSelThreads, kFma>(s, in, row, base, o, topk);
     return;
   }
   if (tx == 0) {
@@ -638,7 +650,7 @@ inline auto is_fp8_e4m3fn(DLDataType dtype) -> bool {
 
 }  // namespace prefill_filter_topk_hip_detail
 
-template <int RPW>
+template <int RPW, bool kFma>
 struct PrefillFilterTopkHip {
   static void check_inputs(
       const tvm::ffi::TensorView q,
@@ -695,7 +707,7 @@ struct PrefillFilterTopkHip {
         "sample must be fp32 [rows, at least the slots of whole tiles]");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>((rows + RPW - 1) / RPW * splits), 64, q.device())(
-        score_kernel<RPW, false>,
+        score_kernel<RPW, false, kFma>,
         static_cast<const uint8_t*>(q.data_ptr()),
         static_cast<const uint8_t*>(kv.data_ptr()),
         static_cast<const float*>(kscale.data_ptr()),
@@ -743,7 +755,7 @@ struct PrefillFilterTopkHip {
     RuntimeCheck(splits >= 1, "splits must be positive");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>((rows + RPW - 1) / RPW * splits), 64, q.device())(
-        score_kernel<RPW, true>,
+        score_kernel<RPW, true, kFma>,
         static_cast<const uint8_t*>(q.data_ptr()),
         static_cast<const uint8_t*>(kv.data_ptr()),
         static_cast<const float*>(kscale.data_ptr()),
@@ -762,7 +774,7 @@ struct PrefillFilterTopkHip {
   }
 };
 
-template <int THR, int SEL>
+template <int THR, int SEL, bool kFma>
 struct PrefillFilterTopkSelectHip {
   static void threshold(
       const tvm::ffi::TensorView sample,
@@ -816,7 +828,7 @@ struct PrefillFilterTopkSelectHip {
       const tvm::ffi::TensorView out) {
     using namespace host;
     using namespace prefill_filter_topk_hip_detail;
-    PrefillFilterTopkHip<1>::check_inputs(q, kv, kscale, weights, ks, ke);
+    PrefillFilterTopkHip<1, kFma>::check_inputs(q, kv, kscale, weights, ks, ke);
     const int64_t rows = q.size(0);
     RuntimeCheck(
         cand.ndim() == 2 && cand.size(0) == rows && cand.size(1) == kCandCap && cand.is_contiguous() &&
@@ -839,7 +851,7 @@ struct PrefillFilterTopkSelectHip {
     }
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>(rows), SEL, out.device())(
-        candidate_topk_kernel<SEL>,
+        candidate_topk_kernel<SEL, kFma>,
         static_cast<const uint64_t*>(cand.data_ptr()),
         static_cast<const uint32_t*>(cnt.data_ptr()),
         offsets_ptr,
