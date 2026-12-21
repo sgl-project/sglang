@@ -202,6 +202,17 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
             self.server_args.lora_path = self._release_lora_adapter_path(
                 adapter, self.model_path
             )
+            if (
+                isinstance(self.server_args, ServerArgs)
+                and self.server_args.minimax_h3_adaln_online_auto
+            ):
+                logger.info(
+                    "Disabling auto-enabled MiniMax H3 online AdaLN because "
+                    "this release bundles a LoRA adapter (%s).",
+                    adapter,
+                )
+                self.server_args.minimax_h3_adaln_online = False
+                self.server_args.minimax_h3_adaln_online_auto = False
         return model_index
 
     def _add_ref2va_transformer(self, model_index: dict) -> None:
@@ -258,6 +269,17 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                     metadata.lora_adapter, model_dir
                 )
                 self.dual_variant_lora_adapters.append((nickname, target, adapter_path))
+        if (
+            self.dual_variant_lora_adapters
+            and isinstance(self.server_args, ServerArgs)
+            and self.server_args.minimax_h3_adaln_online_auto
+        ):
+            logger.info(
+                "Disabling auto-enabled MiniMax H3 online AdaLN because this "
+                "dual-variant release bundles LoRA adapters."
+            )
+            self.server_args.minimax_h3_adaln_online = False
+            self.server_args.minimax_h3_adaln_online_auto = False
         logger.info(
             "MiniMax H3 %s: transformer from %s (%s), transformer_2 from %s (%s); "
             "text_encoder, video_vae, audio_vae, tokenizer and processor once, "

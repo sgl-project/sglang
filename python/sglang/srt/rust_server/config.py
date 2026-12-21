@@ -203,6 +203,7 @@ def _build_server_args(
         enable_request_decompression=envs.SGLANG_ENABLE_REQUEST_DECOMPRESSION.get(),
         mm_family_admission_high_water=envs.SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER.get(),
         mm_queue_capacity=envs.SGLANG_MM_QUEUE_CAPACITY.get(),
+        mm_queue_full_shed=envs.SGLANG_MM_QUEUE_FULL_SHED.get(),
         incremental_streaming_output=get_serving().incremental_streaming_output,
         disaggregation_mode=disaggregation_mode,
         model_config=ext.ModelConfig(

@@ -35,12 +35,12 @@ from sglang.srt.managers.data_parallel_controller import (
     DPBudget,
     DPRoutingUnavailable,
     LoadBalanceMethod,
-    WorkerPortHandshake,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
     TokenizedGenerateReqInput,
+    WorkerPortHandshake,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.managers.scheduler_components.request_receiver import (

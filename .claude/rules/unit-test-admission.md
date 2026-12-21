@@ -78,4 +78,4 @@ single PR's diff, the test belongs in a nightly or weekly suite rather than a
 per-commit lane.
 
 Test mechanics (placement, CI registration, fixtures) live in
-[`write-sglang-test`](../skills/write-sglang-test/SKILL.md).
+[`write-sglang-test`](../../.agents/skills/write-sglang-test/SKILL.md).

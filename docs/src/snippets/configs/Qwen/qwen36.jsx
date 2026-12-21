@@ -11,7 +11,7 @@ export const config = (() => {
         { id: 'b200', label: 'B200', default: false },
         { id: 'b300', label: 'B300', default: false },
         { id: 'xeon', label: 'XEON', default: false },
-        { id: 'rtx-spark', label: 'RTX Spark', default: false },
+        { id: 'rtx-spark', label: 'DGX Spark', default: false },
         { id: 'a3', label: 'A3 (NPU)', default: false },
         { id: 'arc_b', label: 'BMG', default: false },
       ],
@@ -29,11 +29,11 @@ export const config = (() => {
     modelSize: {
       name: 'modelSize',
       title: 'Model Size',
-      // RTX Spark only has a validated recipe for 35B-A3B NVFP4.
+      // DGX Spark only has a validated recipe for 35B-A3B NVFP4.
       getDynamicItems: (values) => [
         { id: '35b-a3b', label: '35B-A3B (MoE)', default: true },
         { id: '27b', label: '27B (Dense)', default: false, disabled: values.hardware === 'rtx-spark',
-          disabledReason: values.hardware === 'rtx-spark' ? 'Only 35B-A3B NVFP4 is validated on RTX Spark' : '' },
+          disabledReason: values.hardware === 'rtx-spark' ? 'Only 35B-A3B NVFP4 is validated on DGX Spark' : '' },
       ],
     },
     quantization: {
@@ -41,7 +41,7 @@ export const config = (() => {
       title: 'Quantization',
       // NVFP4 checkpoints are available for both model sizes on Blackwell (B200/B300).
       // Ascend NPU deployment offers BF16 for both model sizes.
-      // RTX Spark only has a validated NVFP4 recipe (35B-A3B).
+      // DGX Spark only has a validated NVFP4 recipe (35B-A3B).
       getDynamicItems: (values) => {
         if (values.hardware === 'a3') {
           return [{ id: 'bf16', label: 'BF16', default: true }];
@@ -92,7 +92,7 @@ export const config = (() => {
         return [
           { id: 'disabled', label: 'Disabled', default: noSpec },
           { id: 'enabled', label: 'Enabled', default: !noSpec, disabled: noSpec,
-            disabledReason: isXeon ? 'Speculative decoding is not supported on Xeon' : isSpark ? 'Speculative decoding is not validated on RTX Spark' : isArcB ? 'Speculative decoding is not enabled for this BMG recipe' : '' },
+            disabledReason: isXeon ? 'Speculative decoding is not supported on Xeon' : isSpark ? 'Speculative decoding is not validated on DGX Spark' : isArcB ? 'Speculative decoding is not enabled for this BMG recipe' : '' },
         ];
       },
       commandRule: (value, values) => {
@@ -111,7 +111,7 @@ export const config = (() => {
         if (values.hardware === 'rtx-spark') {
           return [
             { id: 'v1', label: 'V1', default: false, disabled: true,
-              disabledReason: 'The validated RTX Spark recipe uses extra_buffer (V2)' },
+              disabledReason: 'The validated DGX Spark recipe uses extra_buffer (V2)' },
             { id: 'v2', label: 'V2', default: true },
           ];
         }

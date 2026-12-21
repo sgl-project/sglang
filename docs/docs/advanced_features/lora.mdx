@@ -15,7 +15,7 @@ The following server arguments are relevant for multi-LoRA serving:
 
 * `enable_lora_overlap_loading`: Enable asynchronous LoRA weight loading in order to overlap H2D transfers with GPU compute. This should be enabled if you find that your LoRA workloads are bottlenecked by adapter weight loading, for example when frequently loading large LoRA adapters.
 
-* `lora_paths`: The list of LoRA adapters to load. Each adapter must be specified in one of the following formats: &lt;PATH&gt; | &lt;NAME&gt;=&lt;PATH&gt; | JSON with schema &#123;"lora_name":str,"lora_path":str,"pinned":bool&#125;.
+* `lora_paths`: The list of LoRA adapters to load. Each adapter must be specified in one of the following formats: `<PATH>` | `<NAME>=<PATH>` | JSON with schema `{"lora_name": str, "lora_path": str, "pinned": bool}`.
 
 * `max_device_loras`: GPU LoRA pool size in adapter slots, including the slot for base-model requests (`None`). A batch holds at most this many distinct adapters, and pinned adapters keep their slots. With pipeline parallelism, the pool is shared across all in-flight microbatches. More slots reserve more GPU memory. Defaults to 8.
 
@@ -31,7 +31,7 @@ The following server arguments are relevant for multi-LoRA serving:
 
 * `lora_target_modules`: The union set of all target modules where LoRA should be applied (e.g., `q_proj`, `k_proj`, `gate_proj`). If not specified, it will be automatically inferred from the adapters provided in `--lora-paths`. This argument is needed when you expect to dynamically load adapters of different target modules after server startup. You can also set it to `all` to enable LoRA for all supported modules. However, enabling LoRA on additional modules introduces a minor performance overhead. If your application is performance-sensitive, we recommend only specifying the modules for which you plan to load adapters.
 
-* `max_lora_chunk_size`: Maximum chunk size for the ChunkedSGMV LoRA backend. Only used when --lora-backend is 'csgmv'. Choosing a larger value might improve performance. Please tune this value based on your hardware and workload as needed. Defaults to 16.
+* `max_lora_chunk_size`: Maximum chunk size for the ChunkedSGMV LoRA backend. Only used when `--lora-backend` is `csgmv`. Choosing a larger value might improve performance. Please tune this value based on your hardware and workload as needed. Defaults to 16.
 
 * `lora_drain_wait_threshold`: Once an adapter's oldest waiting request exceeds this threshold (seconds), the scheduler can drain an unpinned running adapter to make room. Multiple adapters can be drained when several waiting adapters need slots. Each drain limits new requests to a fixed running request's remaining output budget. Pinned adapters are never drained. This is best effort: the threshold starts draining without reserving a freed slot or guaranteeing a maximum waiting time. Set to 0 to disable draining (default).
 

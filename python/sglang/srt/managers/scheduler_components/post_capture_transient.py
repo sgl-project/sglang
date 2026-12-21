@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import torch
+import torch.distributed as dist
 
 from sglang.srt.layers.dp_attention import require_mlp_sync, require_mlp_tp_gather
 from sglang.srt.managers.req import Req
@@ -16,10 +17,14 @@ from sglang.srt.mem_cache.allocation_sizing import (
     get_spec_decode_headroom,
 )
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
+from sglang.srt.model_executor.model_runner import _all_ranks
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
-from sglang.srt.runtime_context import get_disagg, get_schedule
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    PrefillCudaGraphRunner,
+)
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 if TYPE_CHECKING:
@@ -62,14 +67,37 @@ def _back_used_slots(
         new_pages = len(batch.reqs) * -(-ahead // page_size)
     rows = batch.req_to_token_pool.req_to_token[batch.req_pool_indices]
     num_tokens = int(rows.max()) + 1 + (new_pages + 1) * page_size
-    pools = [scheduler.tp_worker.model_runner.token_to_kv_pool]
+    runners = [scheduler.tp_worker.model_runner]
     if scheduler.draft_worker is not None:
-        pools += [
-            r.token_to_kv_pool for r in scheduler.draft_worker._draft_model_runners()
-        ]
-    for pool in pools:
-        if pool.post_capture_active:
-            pool.ensure_backed_tokens(num_tokens)
+        runners += list(scheduler.draft_worker._draft_model_runners())
+    for runner in runners:
+        if runner.token_to_kv_pool.post_capture_active:
+            runner.token_to_kv_pool.ensure_backed_tokens(num_tokens)
+    seen_backings = set()
+    for runner in runners:
+        req_pool = getattr(runner, "req_to_token_pool", None)
+        backing = getattr(req_pool, "mamba_backing", None)
+        if backing is None or id(backing) in seen_backings:
+            continue
+        seen_backings.add(id(backing))
+        max_slot = 0
+        mapping = getattr(req_pool, "req_index_to_mamba_index_mapping", None)
+        if mapping is not None and len(batch.req_pool_indices) > 0:
+            max_slot = max(max_slot, int(mapping[batch.req_pool_indices].max()))
+        track = getattr(
+            req_pool, "req_index_to_mamba_ping_pong_track_buffer_mapping", None
+        )
+        if track is not None and len(batch.req_pool_indices) > 0:
+            max_slot = max(max_slot, int(track[batch.req_pool_indices].max()))
+        allocator = getattr(req_pool, "mamba_allocator", None)
+        if allocator is not None:
+            # After clear() slots are allocated sequentially from 1; leave room
+            # for any extra tracking slots allocated inside the decode step.
+            used = allocator.size - allocator.available_size()
+            extra = len(batch.reqs) if decode_step else 0
+            max_slot = max(max_slot, used + extra)
+        if max_slot > 0:
+            backing.ensure_backed_slots(max_slot)
 
 
 def _prepare_launch(batch: ScheduleBatch, model_runner) -> None:
@@ -180,9 +208,35 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
     """Record the largest allocator growth of the worst shapes serving reaches, before
     the post-capture KV resize: the largest prefill bucket, then the largest decode
     batch, or one full speculative step at that batch when there is a draft (the
-    target verify replays inside it)."""
+    target verify replays inside it).
+
+    The recorded size is the largest any launch rank measured, so all ranks
+    size the same KV pool."""
     model_runner = scheduler.tp_worker.model_runner
+    # Capture drops batch sizes off the attention alignment, so the largest
+    # graph can be below the configured max_bs.
+    decode_runner = getattr(model_runner, "decode_cuda_graph_runner", None)
+    model_runner.post_capture_decode_max_bs = (
+        decode_runner.max_bs
+        if isinstance(decode_runner, DecodeCudaGraphRunner)
+        else None
+    )
     prefill = _peak_growth(lambda: model_runner.replay_post_capture_shape("prefill"))
+    eager_prefill = 0
+    if get_parallel().attn_dp_size > 1 and isinstance(
+        getattr(model_runner, "prefill_cuda_graph_runner", None),
+        PrefillCudaGraphRunner,
+    ):
+        # Under DP attention a step replays the prefill graph only when every
+        # rank votes for it. A rank whose batch cannot (a decode batch without
+        # the 1-token-extend view: grammar, logprobs, speculative decoding, a2a
+        # MoE, SSM state) makes every rank run that step eagerly, so the eager
+        # chunk is a served shape too.
+        eager_prefill = _peak_growth(
+            lambda: model_runner.replay_post_capture_shape(
+                "prefill", replay_graph=False
+            )
+        )
     if (
         scheduler.draft_worker is not None
         and get_disagg().disaggregation_mode != "prefill"
@@ -191,11 +245,17 @@ def measure_post_capture_transient(scheduler: Scheduler) -> None:
     else:
         decode_label = "decode"
         decode = _peak_growth(lambda: model_runner.replay_post_capture_shape("decode"))
-    model_runner.post_capture_transient_bytes = max(prefill, decode)
+    (model_runner.post_capture_transient_bytes,) = _all_ranks(
+        [max(prefill, eager_prefill, decode)], op=dist.ReduceOp.MAX
+    )
+    eager_note = (
+        f", eager prefill {eager_prefill / (1 << 30):.2f} GB" if eager_prefill else ""
+    )
     logger.info(
-        "Post-capture KV sizing: transient %.2f GB (prefill %.2f GB, %s %.2f GB)",
+        "Post-capture KV sizing: transient %.2f GB (prefill %.2f GB%s, %s %.2f GB)",
         model_runner.post_capture_transient_bytes / (1 << 30),
         prefill / (1 << 30),
+        eager_note,
         decode_label,
         decode / (1 << 30),
     )

@@ -80,11 +80,11 @@ export const PopularModels = ({
           aria-label="Previous model"
           style={navButtonStyle}
         >
-          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ display: "block" }} aria-hidden="true">
-            <path d="M7.75 2.5 4.25 6l3.5 3.5" />
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" style={{ display: "block" }} aria-hidden="true">
+            <path d="M9.75 4.25 6 8l3.75 3.75" />
           </svg>
         </button>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: "clamp(3px, 0.3rem, 5px)" }}>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: "0px" }}>
           {models.map((m, i) => (
             <button
               key={m.href || m.name}
@@ -93,19 +93,33 @@ export const PopularModels = ({
               aria-label={`Show ${m.name}`}
               aria-current={i === active ? "true" : undefined}
               style={{
-                width: i === active ? "clamp(14px, 1.1rem, 18px)" : "clamp(5px, 0.4rem, 7px)",
-                height: "clamp(5px, 0.4rem, 7px)",
-                padding: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                minWidth: "24px",
+                minHeight: "24px",
+                padding: "0 3px",
                 border: 0,
                 borderRadius: "999px",
-                background:
-                  i === active ? "rgba(255, 255, 255, 0.92)" : "rgba(255, 255, 255, 0.34)",
+                background: "transparent",
                 cursor: "pointer",
-                transition: reduceMotion
-                  ? "none"
-                  : "width 0.25s ease, background 0.25s ease",
               }}
-            />
+            >
+              <span
+                aria-hidden="true"
+                style={{
+                  display: "block",
+                  width: i === active ? "clamp(14px, 1.1rem, 18px)" : "clamp(5px, 0.4rem, 7px)",
+                  height: "clamp(5px, 0.4rem, 7px)",
+                  borderRadius: "999px",
+                  background:
+                    i === active ? "rgba(255, 255, 255, 0.92)" : "rgba(255, 255, 255, 0.34)",
+                  transition: reduceMotion
+                    ? "none"
+                    : "width 0.25s ease, background 0.25s ease",
+                }}
+              />
+            </button>
           ))}
         </span>
         <button
@@ -114,8 +128,8 @@ export const PopularModels = ({
           aria-label="Next model"
           style={navButtonStyle}
         >
-          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ display: "block" }} aria-hidden="true">
-            <path d="M4.25 2.5 7.75 6l-3.5 3.5" />
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" style={{ display: "block" }} aria-hidden="true">
+            <path d="M6.25 4.25 10 8l-3.75 3.75" />
           </svg>
         </button>
       </span>
@@ -376,6 +390,8 @@ export const PopularModels = ({
         onMouseLeave={() => setPaused(false)}
         onFocus={() => setPaused(true)}
         onBlur={() => setPaused(false)}
+        role="region"
+        className="sg-popular-models"
         aria-roledescription="carousel"
         aria-label={label}
         style={{
@@ -458,7 +474,7 @@ export const PopularModels = ({
           {controls}
         </div>
 
-        <div style={{ position: "relative", zIndex: 1, overflow: "hidden" }}>
+        <div style={{ position: "relative", zIndex: 1, overflow: "hidden", padding: "4px", margin: "-4px" }}>
           <div
             style={{
               display: "flex",

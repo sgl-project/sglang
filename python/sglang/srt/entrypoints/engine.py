@@ -169,6 +169,7 @@ from sglang.srt.utils import (
     set_ulimit,
     warn_if_torch_cuda_untested,
 )
+from sglang.srt.utils.device import local_worker_rank_ranges
 from sglang.srt.utils.foundry_adapter import activate_foundry
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.srt.utils.network import (
@@ -179,11 +180,8 @@ from sglang.srt.utils.network import (
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.watchdog import SubprocessWatchdog
 from sglang.srt.weight_cache.daemon import spawn_weight_cache_daemon
-from sglang.srt.weight_cache.protocol import (
-    cleanup_stale_daemon_files,
-    compute_local_gpu_id,
-    get_ready_path,
-)
+from sglang.srt.weight_cache.protocol import compute_local_gpu_id, get_ready_path
+from sglang.srt.weight_cache.utils import cleanup_stale_daemon_files
 from sglang.version import __version__
 
 logger = logging.getLogger(__name__)
@@ -2223,22 +2221,12 @@ def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
         - tp_size_per_node: number of TP ranks per node.
     """
     parallel = get_parallel()
-    nnodes = parallel.nnodes
-    pp_size_per_node = max(parallel.pp_size // nnodes, 1)
-    nnodes_per_pp_rank = max(nnodes // parallel.pp_size, 1)
-    pp_rank_range = range(
-        pp_size_per_node * (node_rank // nnodes_per_pp_rank),
-        pp_size_per_node * (node_rank // nnodes_per_pp_rank + 1),
+    return local_worker_rank_ranges(
+        nnodes=parallel.nnodes,
+        node_rank=node_rank,
+        pp_size=parallel.pp_size,
+        tp_size=parallel.tp_size,
     )
-
-    nnodes_per_tp_group = nnodes_per_pp_rank
-    tp_size_per_node = parallel.tp_size // nnodes_per_tp_group
-    tp_rank_range = range(
-        tp_size_per_node * (node_rank % nnodes_per_tp_group),
-        tp_size_per_node * (node_rank % nnodes_per_tp_group + 1),
-    )
-
-    return pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node
 
 
 def _check_rust_server_warmups() -> None:

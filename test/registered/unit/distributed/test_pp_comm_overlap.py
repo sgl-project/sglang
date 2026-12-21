@@ -75,6 +75,7 @@ class TestPPCommOverlap(CustomTestCase):
             device_module=SimpleNamespace(
                 current_stream=lambda: SimpleNamespace(wait_event=lambda event: None)
             ),
+            mb_metadata=[pp_mod.PPBatchMetadata(can_run_cuda_graph=False)],
         )
         rows_ready = SimpleNamespace(synchronize=lambda: ops.append("synchronize"))
         target = SimpleNamespace(forward_mode=pp_mod.ForwardMode.EXTEND)

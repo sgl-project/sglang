@@ -42,12 +42,14 @@ from ..attention_methods.dense_attention import (
 )
 from ..attention_methods.dense_attention import (
     build_dense_attention_fixture,
-    dense_fixture_inputs,
     expected_dense_output_from_inputs,
-    make_dense_padded_replay_inputs,
-    make_dense_random_inputs,
     prepare_dense_runner_inputs,
     run_dense_forward,
+)
+from ..attention_methods.hidden_inputs import (
+    hidden_fixture_inputs,
+    make_padded_hidden_replay_inputs,
+    make_random_hidden_inputs,
 )
 from ..attention_methods.mla_attention import DEFAULT_DEVICE as MLA_DEFAULT_DEVICE
 from ..attention_methods.mla_attention import DEFAULT_DTYPE as MLA_DEFAULT_DTYPE
@@ -73,9 +75,6 @@ from ..attention_methods.mla_attention import (
     build_mla_attention_fixture,
     expected_mla_output_from_inputs,
     make_mla_case_with_prefix_lens,
-    make_mla_padded_replay_inputs,
-    make_mla_random_inputs,
-    mla_fixture_inputs,
     prepare_mla_runner_inputs,
     run_mla_forward,
 )
@@ -270,9 +269,9 @@ def run_dense_draft_extend_v2_cuda_graph_case(
             )
         ),
         make_forward_batch=_make_dense_forward_batch,
-        fixture_inputs=dense_fixture_inputs,
-        make_capture_inputs=make_dense_random_inputs,
-        make_replay_inputs=make_dense_padded_replay_inputs,
+        fixture_inputs=hidden_fixture_inputs,
+        make_capture_inputs=make_random_hidden_inputs,
+        make_replay_inputs=make_padded_hidden_replay_inputs,
         prepare_inputs=prepare_dense_runner_inputs,
         run_forward=run_dense_forward,
         expected_output=expected_dense_output_from_inputs,
@@ -320,9 +319,9 @@ def run_mla_draft_extend_v2_cuda_graph_case(
             )
         ),
         make_forward_batch=_make_mla_forward_batch,
-        fixture_inputs=mla_fixture_inputs,
-        make_capture_inputs=make_mla_random_inputs,
-        make_replay_inputs=make_mla_padded_replay_inputs,
+        fixture_inputs=hidden_fixture_inputs,
+        make_capture_inputs=make_random_hidden_inputs,
+        make_replay_inputs=make_padded_hidden_replay_inputs,
         prepare_inputs=prepare_mla_runner_inputs,
         run_forward=run_mla_forward,
         expected_output=expected_mla_output_from_inputs,

@@ -12,6 +12,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.dllm.algorithm.nemotron_fast_diffuser import NemotronFastDiffuser
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
@@ -480,12 +481,21 @@ class TestNemotronFastDiffuser(CustomTestCase):
         from sglang.srt.session.session_controller import Session
 
         dllm_cfg = _nemotron_config(mask_id=3)
+
+        def _session_request(session, tokenized):
+            return session.create_req(
+                tokenized, tokenizer=None, vocab_size=512, dllm_config=dllm_cfg
+            )
+
         for field, value in (
             (None, None),
             ("token_indices_to_pool", [0]),
             ("multi_item_delimiter_indices", [1]),
         ):
-            with self.subTest(session_field=field), get_parallel().override(tp_rank=0):
+            with (
+                self.subTest(session_field=field),
+                get_parallel().override(tp_rank=0, attn_dp_size=1, pp_size=1),
+            ):
                 kwargs = {field: value} if field is not None else {}
                 tok_req = TokenizedGenerateReqInput(
                     rid=f"session-{field or 'default'}",
@@ -504,9 +514,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     **kwargs,
                 )
                 session = Session(128, session_id="s1")
-                session_req = session.create_req(
-                    tok_req, tokenizer=None, vocab_size=512, dllm_config=dllm_cfg
-                )
+                session_req = _session_request(session, tok_req)
                 self.assertIs(session_req.dllm_config, dllm_cfg)
                 self.assertEqual(session_req.dllm_phase, DllmReqPhase.INCOMING_PREFILL)
                 self.assertEqual(
@@ -531,12 +539,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         session_params=SessionParams(id="s1", rid=session_req.rid),
                         token_indices_to_pool=[0],
                     )
-                    append_req = session.create_req(
-                        append_tok,
-                        tokenizer=None,
-                        vocab_size=512,
-                        dllm_config=dllm_cfg,
-                    )
+                    append_req = _session_request(session, append_tok)
                     self.assertIsInstance(append_req.to_finish, FINISH_ABORT)
                     self.assertEqual(len(session.turns), 1)
                     for suffix, bad_kwargs in (
@@ -571,12 +574,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             session_params=SessionParams(id="s1"),
                             **bad_kwargs,
                         )
-                        bad_req = session.create_req(
-                            bad_tok,
-                            tokenizer=None,
-                            vocab_size=512,
-                            dllm_config=dllm_cfg,
-                        )
+                        bad_req = _session_request(session, bad_tok)
                         self.assertIsInstance(bad_req.to_finish, FINISH_ABORT)
                         self.assertIn(
                             "NemotronFastDiffuser supports greedy decoding",
@@ -584,16 +582,14 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         )
                         self.assertNotIn(bad_rid, session.turns)
                         self.assertEqual(len(session.turns), 1)
-                        child_req = session.create_req(
+                        child_req = _session_request(
+                            session,
                             msgspec.structs.replace(
                                 tok_req,
                                 rid=f"session-child-{suffix}",
                                 input_ids=[9],
                                 session_params=SessionParams(id="s1", rid=bad_rid),
                             ),
-                            tokenizer=None,
-                            vocab_size=512,
-                            dllm_config=dllm_cfg,
                         )
                         self.assertIsInstance(child_req.to_finish, FINISH_ABORT)
                         self.assertIn(
@@ -602,7 +598,6 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         self.assertEqual(len(session.turns), 1)
                     from contextlib import ExitStack
 
-                    from sglang.srt.disaggregation.mode import DisaggregationMode
                     from sglang.srt.managers.req import Req
                     from sglang.srt.managers.scheduler_components.request_retirer import (
                         RequestRetirer,
@@ -691,6 +686,17 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     sched_stub._finish_generate_request = lambda r: (
                         Scheduler._finish_generate_request(sched_stub, r)
                     )
+
+                    def _assert_rejected_child(rid, tokens, parent_rid):
+                        prev_aborted = len(aborted)
+                        _send_request(sched_stub, rid, tokens, parent_rid=parent_rid)
+                        self.assertEqual(queued, [])
+                        self.assertEqual(len(aborted), prev_aborted + 1)
+                        self.assertIn(
+                            "Invalid request session id",
+                            aborted[-1][1].finished_reason["message"],
+                        )
+
                     with (
                         patch(
                             "sglang.srt.managers.scheduler.get_serving",
@@ -730,16 +736,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             self.assertEqual(
                                 aborted[-1][1].finished_reason["status_code"], 400
                             )
-                            prev_aborted = len(aborted)
-                            _send_request(
-                                sched_stub, f"{bad_rid}-child", [8], parent_rid=bad_rid
-                            )
-                            self.assertEqual(queued, [])
-                            self.assertEqual(len(aborted), prev_aborted + 1)
-                            self.assertIn(
-                                "Invalid request session id",
-                                aborted[-1][1].finished_reason["message"],
-                            )
+                            _assert_rejected_child(f"{bad_rid}-child", [8], bad_rid)
 
                         _send_request(
                             sched_stub, "sched-valid-first", array("q", [1, 2, 3, 4, 5])
@@ -771,18 +768,8 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             refused_req = queued.pop()
                             self.assertIsInstance(refused_req.to_finish, FINISH_ABORT)
                             self.assertNotIn(bad_rid, sched_session.turns)
-                            prev_aborted = len(aborted)
-                            _send_request(
-                                sched_stub,
-                                f"{bad_rid}-child",
-                                array("q", [11]),
-                                parent_rid=bad_rid,
-                            )
-                            self.assertEqual(queued, [])
-                            self.assertEqual(len(aborted), prev_aborted + 1)
-                            self.assertIn(
-                                "Invalid request session id",
-                                aborted[-1][1].finished_reason["message"],
+                            _assert_rejected_child(
+                                f"{bad_rid}-child", array("q", [11]), bad_rid
                             )
 
                         queue_sched = SimpleNamespace(
@@ -827,18 +814,10 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             aborted[-1][1].finished_reason["status_code"], 503
                         )
                         self.assertNotIn("sched-queue-full", sched_session.turns)
-                        prev_aborted = len(aborted)
-                        _send_request(
-                            sched_stub,
+                        _assert_rejected_child(
                             "sched-queue-full-child",
                             array("q", [12]),
-                            parent_rid="sched-queue-full",
-                        )
-                        self.assertEqual(queued, [])
-                        self.assertEqual(len(aborted), prev_aborted + 1)
-                        self.assertIn(
-                            "Invalid request session id",
-                            aborted[-1][1].finished_reason["message"],
+                            "sched-queue-full",
                         )
 
                         _send_request(
@@ -927,12 +906,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             ),
                             session_params=SessionParams(id=hist_session.session_id),
                         )
-                        r0 = hist_session.create_req(
-                            turn0_tok,
-                            tokenizer=None,
-                            vocab_size=512,
-                            dllm_config=dllm_cfg,
-                        )
+                        r0 = _session_request(hist_session, turn0_tok)
                         r0.output_ids = array("q", [4, 9, 9, 9])
                         r0.finished_reason = FINISH_ABORT("done")
                         r0.finished_len = finished_len
@@ -947,12 +921,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                                 rid=None if streaming else r0.rid,
                             ),
                         )
-                        r1 = hist_session.create_req(
-                            turn1_tok,
-                            tokenizer=None,
-                            vocab_size=512,
-                            dllm_config=dllm_cfg,
-                        )
+                        r1 = _session_request(hist_session, turn1_tok)
                         self.assertEqual(list(r1.origin_input_ids), expected)
                         self.assertEqual(list(r1.origin_input_ids_unpadded), expected)
                         r1_err = NemotronFastDiffuser.validate_request(r1)
@@ -993,10 +962,17 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     self.assertLess(delta_peak, 2 * 8192 * itemsize)
                 from sglang.srt.managers.io_struct import GenerateReqInput
 
+                manager = SimpleNamespace(
+                    mm_processor=None,
+                    is_generation=True,
+                    disaggregation_mode=DisaggregationMode.NULL,
+                )
                 tok_obj = GenerateReqInput(
                     input_ids=[1, 2, 3],
                     session_params={"id": "s1"},
                     sampling_params={"max_new_tokens": 0},
+                    return_logprob=True,
+                    logprob_start_len=0,
                     token_indices_to_pool=(
                         value if field == "token_indices_to_pool" else None
                     ),
@@ -1007,7 +983,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                 if field is not None:
                     with self.assertRaisesRegex(ValueError, "sessions"):
                         TokenizerManager._validate_token_indices_to_pool(
-                            None, tok_obj, [1, 2, 3]
+                            manager, tok_obj, [1, 2, 3]
                         )
                     for null_sp in (
                         {"id": None},
@@ -1015,11 +991,11 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     ):
                         tok_obj.session_params = null_sp
                         TokenizerManager._validate_token_indices_to_pool(
-                            None, tok_obj, [1, 2, 3]
+                            manager, tok_obj, [1, 2, 3]
                         )
                 else:
                     TokenizerManager._validate_token_indices_to_pool(
-                        None, tok_obj, [1, 2, 3]
+                        manager, tok_obj, [1, 2, 3]
                     )
         algo = NemotronFastDiffuser(_nemotron_config(mask_id=3))
         runner = SimpleNamespace(

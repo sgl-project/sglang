@@ -91,6 +91,31 @@ def _fa4_draft_reads_kv_dtype(
     )
 
 
+KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW = "sliding_window"
+
+
+def kv_cache_dtype_skip_layers_swa_dtype(
+    *,
+    kv_cache_dtype: torch.dtype,
+    model_dtype: torch.dtype,
+    is_draft_worker: bool,
+) -> Optional[torch.dtype]:
+    """KV dtype of the sliding-window sub-pool under --kv-cache-dtype-skip-layers.
+
+    The skipped layers keep the model dtype while the full-attention layers use
+    ``kv_cache_dtype``. None means the flag does not apply and both sub-pools
+    share ``kv_cache_dtype``: the flag is unset, the runner is a draft (the flag
+    covers the target model only), or the cache already stores the model dtype.
+    """
+    from sglang.srt.runtime_context import get_model
+
+    if is_draft_worker or not get_model().kv_cache_dtype_skip_layers:
+        return None
+    if kv_cache_dtype == model_dtype:
+        return None
+    return model_dtype
+
+
 def mxfp8_kv_via_bf16(*, platform) -> bool:
     """SM90 and SM120 lack the tcgen05 block-scaled operands of the FA4 MXFP8
     path: prefill reads a BF16 copy of an MXFP8 cache, decode dequantizes inline."""

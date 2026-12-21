@@ -103,7 +103,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     build_timesteps,
 )
 from sglang.multimodal_gen.runtime.server_args import set_global_server_args
-from sglang.multimodal_gen.runtime.warmup_request_builder import lighten_warmup_req
+from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
 
 
 class TestTurboVAEPadTimeReplicate(unittest.TestCase):
@@ -769,6 +769,23 @@ class TestBlockMaskWidth(unittest.TestCase):
         grid = _grid(0, 0)
         mask = cached_block_mask(grid=grid, device=torch.device("cpu"))
         self.assertEqual(mask.kv_indices.shape[-1], grid.num_tiles)
+
+    def test_pure_padding_tiles_are_pruned(self):
+        device = torch.device("cpu")
+        # 256 video tokens, five tail tokens, then a mixed tile and two pure pad tiles.
+        grid = _grid(5, 379)
+        keep = cached_block_mask(grid=grid, device=device).to_dense()[0, 0].bool()
+        self.assertEqual(tuple(keep.shape), (5, 5))
+        self.assertFalse(keep[:, 3:].any())
+        self.assertTrue(keep[3:, 0].all())
+        self.assertFalse(keep[3:, 1:].any())
+
+        positions = torch.arange(grid.num_valid_tokens)
+        required = build_mask_mod(grid=grid, device=device)(
+            None, None, positions[:, None], positions[None, :]
+        )
+        kept = keep[positions[:, None] // 128, positions[None, :] // 128]
+        self.assertTrue(kept[required].all())
 
 
 class TestCompileRegions(unittest.TestCase):

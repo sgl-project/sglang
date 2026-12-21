@@ -213,13 +213,22 @@ export const SpecBundleDeployment = () => {
         style={{ ...cardStyle, ...(idx > 0 ? rowDividerStyle : {}) }}
         className="sg-specbundle-card"
       >
-        <label
-          htmlFor={inputId}
-          style={{ ...inputLabelStyle, ...(item.type === 'checkbox' ? { minHeight: '28px' } : {}) }}
-          className="sg-specbundle-label"
-        >
-          <span>{item.label}</span>
-        </label>
+        {item.type === 'checkbox' ? (
+          <div
+            style={{ ...inputLabelStyle, minHeight: '28px', cursor: 'default' }}
+            className="sg-specbundle-label"
+          >
+            <span>{item.label}</span>
+          </div>
+        ) : (
+          <label
+            htmlFor={inputId}
+            style={inputLabelStyle}
+            className="sg-specbundle-label"
+          >
+            <span>{item.label}</span>
+          </label>
+        )}
         <div style={inputContentStyle}>
           {item.type === 'textarea' ? (
             <textarea
@@ -265,8 +274,8 @@ export const SpecBundleDeployment = () => {
     <div style={containerStyle} className="not-prose sg-command-visualizer sg-specbundle">
       {displayOptions.mode && (
         <div style={{ ...standaloneCardStyle, alignItems: 'center' }} className="sg-specbundle-card">
-          <div style={titleStyle} className="sg-specbundle-label"><span>{displayOptions.mode.title}</span></div>
-          <div style={{ ...contentStyle, ...itemsStyle }}>
+          <div id="sg-sb-mode-title" style={titleStyle} className="sg-specbundle-label"><span>{displayOptions.mode.title}</span></div>
+          <div role="radiogroup" aria-labelledby="sg-sb-mode-title" style={{ ...contentStyle, ...itemsStyle }}>
             {displayOptions.mode.items.map(item => {
               const isChecked = values[displayOptions.mode.name] === item.id;
               return (

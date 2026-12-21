@@ -644,7 +644,7 @@ class TestBufferModeSidecar(unittest.TestCase):
                 pipeline.write_staged_tokens_ = 0
                 pipeline._kv_shard_host_pool = lambda: None
                 pipeline.host_allocation_units = lambda host_indices, transfers: 2
-                pipeline._release_queued_span = lambda intent: None
+                pipeline._release_queued_span = lambda intent, *, staged: None
                 intent = SimpleNamespace(snapshot=snapshot, pool=pool)
 
                 self.assertTrue(

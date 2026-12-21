@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from array import array
-from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, cast
 
 import numpy as np
 import torch
@@ -352,6 +352,20 @@ def retraction_needs_rebootstrap(
     ) or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
 
 
+def decode_retraction_strategy(
+    allocator: BaseTokenToKVPoolAllocator, backend: str
+) -> Literal["abort", "rebootstrap", "snapshot"]:
+    """Select the pool's backup path before checking individual requests."""
+    state = allocator.state
+    if backend == "none" or (state is not None and not state.backs_up_state):
+        return "abort"
+    if retraction_needs_rebootstrap(allocator):
+        return "rebootstrap"
+    if backend not in ("cpu_tensor", "host_pool"):
+        raise ValueError(f"Unknown retraction backup backend: {backend}")
+    return "snapshot"
+
+
 def backup_kv_cache(
     req: Req,
     tree_cache: BasePrefixCache,
@@ -361,21 +375,22 @@ def backup_kv_cache(
 ) -> bool:
     """Returns False when the request can be neither backed up nor recomputed;
     the caller aborts it."""
-    state = token_to_kv_pool_allocator.state
-    if backend == "none" or (state is not None and not state.backs_up_state):
+    strategy = decode_retraction_strategy(
+        allocator=token_to_kv_pool_allocator, backend=backend
+    )
+    if strategy == "abort":
         return False
-    if retraction_needs_rebootstrap(token_to_kv_pool_allocator):
+    if strategy == "rebootstrap":
         if not req.resumable_by_rebootstrap:
             return False
         # Drain the in-flight forward before its slots can receive recomputed KV.
         device = token_to_kv_pool_allocator.get_kvcache().device
         torch.get_device_module(device).synchronize(device)
         return True
+    assert req.inflight_steps == 0, "Cannot snapshot a request with a pending result"
     if backend == "cpu_tensor":
         req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
         return True
-    if backend != "host_pool":
-        raise ValueError(f"Unknown retraction backup backend: {backend}")
     if req.seqlen <= 1:
         return True
 

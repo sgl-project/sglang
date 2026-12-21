@@ -712,110 +712,7 @@ class GPTQMarlinConfig(_GPTQCheckpointMixin, QuantizationConfig):
             return False
 
 
-class GPTQLinearMethod(LinearMethodBase):
-    """Linear method for GPTQ.
-
-    Args:
-        quant_config: The GPTQ quantization config.
-    """
-
-    def __init__(self, quant_config: GPTQConfig):
-        self.quant_config = quant_config
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        if layer.scheme is None:
-            layer.scheme = self.quant_config.get_linear_scheme(layer)
-        weight_loader = extra_weight_attrs.get("weight_loader")
-        layer.scheme.create_weights(
-            layer=layer,
-            input_size_per_partition=input_size_per_partition,
-            output_partition_sizes=output_partition_sizes,
-            input_size=input_size,
-            output_size=output_size,
-            params_dtype=params_dtype,
-            weight_loader=weight_loader,
-        )
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.scheme.process_weights_after_loading(layer)
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        return layer.scheme.apply_weights(layer, x, bias)
-
-
-class GPTQMoEMethod(FusedMoEMethodBase):
-    def __init__(self, quant_config: GPTQConfig):
-        super().__init__()
-        self.quant_config = quant_config
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        num_experts: int,
-        hidden_size: int,
-        intermediate_size_per_partition: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        if layer.scheme is None:
-            layer.scheme = self.quant_config.get_moe_scheme(layer)
-        layer.scheme.create_weights(
-            layer=layer,
-            num_experts=num_experts,
-            hidden_size=hidden_size,
-            intermediate_size_per_partition=intermediate_size_per_partition,
-            params_dtype=params_dtype,
-            **extra_weight_attrs,
-        )
-
-    def create_moe_runner(
-        self,
-        layer: torch.nn.Module,
-        moe_runner_config: MoeRunnerConfig,
-        **extra_weight_attrs,
-    ):
-        layer.scheme.create_moe_runner(layer, moe_runner_config)
-
-    def get_moe_runner_backend(self, layer):
-        return layer.scheme.get_moe_runner_backend(layer)
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.scheme.process_weights_after_loading(layer)
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        dispatch_output: StandardDispatchOutput,
-    ) -> torch.Tensor:
-        return layer.scheme.apply_weights(layer, dispatch_output)
-
-
-class GPTQMarlinLinearMethod(LinearMethodBase):
-    """Linear method for GPTQ Marlin.
-
-    Args:
-        quant_config: The GPTQ Marlin quantization config.
-    """
-
-    _kernel_backends_being_used: set[str] = set()
-
-    def __init__(self, quant_config: GPTQMarlinConfig) -> None:
-        self.quant_config = quant_config
-
+class _GPTQLinearMethodBase(LinearMethodBase):
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -842,6 +739,17 @@ class GPTQMarlinLinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.scheme.process_weights_after_loading(layer)
 
+
+class GPTQLinearMethod(_GPTQLinearMethodBase):
+    """Linear method for GPTQ.
+
+    Args:
+        quant_config: The GPTQ quantization config.
+    """
+
+    def __init__(self, quant_config: GPTQConfig):
+        self.quant_config = quant_config
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -851,12 +759,7 @@ class GPTQMarlinLinearMethod(LinearMethodBase):
         return layer.scheme.apply_weights(layer, x, bias)
 
 
-class GPTQMarlinMoEMethod(FusedMoEMethodBase):
-    """MoE Marlin method with quantization."""
-
-    def __init__(self, quant_config: GPTQMarlinConfig) -> None:
-        self.quant_config = quant_config
-
+class _GPTQMoEMethodBase(FusedMoEMethodBase):
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -877,16 +780,65 @@ class GPTQMarlinMoEMethod(FusedMoEMethodBase):
             **extra_weight_attrs,
         )
 
+    def get_moe_runner_backend(self, layer):
+        return layer.scheme.get_moe_runner_backend(layer)
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         layer.scheme.process_weights_after_loading(layer)
+
+
+class GPTQMoEMethod(_GPTQMoEMethodBase):
+    def __init__(self, quant_config: GPTQConfig):
+        super().__init__()
+        self.quant_config = quant_config
+
+    def create_moe_runner(
+        self,
+        layer: torch.nn.Module,
+        moe_runner_config: MoeRunnerConfig,
+        **extra_weight_attrs,
+    ):
+        layer.scheme.create_moe_runner(layer, moe_runner_config)
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        dispatch_output: StandardDispatchOutput,
+    ) -> torch.Tensor:
+        return layer.scheme.apply_weights(layer, dispatch_output)
+
+
+class GPTQMarlinLinearMethod(_GPTQLinearMethodBase):
+    """Linear method for GPTQ Marlin.
+
+    Args:
+        quant_config: The GPTQ Marlin quantization config.
+    """
+
+    _kernel_backends_being_used: set[str] = set()
+
+    def __init__(self, quant_config: GPTQMarlinConfig) -> None:
+        self.quant_config = quant_config
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return layer.scheme.apply_weights(layer, x, bias)
+
+
+class GPTQMarlinMoEMethod(_GPTQMoEMethodBase):
+    """MoE Marlin method with quantization."""
+
+    def __init__(self, quant_config: GPTQMarlinConfig) -> None:
+        self.quant_config = quant_config
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         layer.scheme.create_moe_runner(layer, moe_runner_config)
-
-    def get_moe_runner_backend(self, layer):
-        return layer.scheme.get_moe_runner_backend(layer)
 
     def apply(
         self,

@@ -2947,6 +2947,34 @@ class _WanTextKVModel(nn.Module):
 
 @requires_inline_ptx
 @torch.no_grad()
+def test_wan_text_kv_respects_dynamic_lora_scale():
+    from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
+
+    with _wan_block_env():
+        model = _WanTextKVModel()
+        attn = model.blocks[0].attn2
+        context = torch.randn(1, 64, 1024, device="cuda", dtype=torch.bfloat16)
+        attn.to_k = wrap_with_lora_layer(attn.to_k, lora_rank=4, lora_alpha=4)
+        attn.to_k.set_lora_weights(
+            torch.randn(4, 1024, device="cuda", dtype=context.dtype) * 0.02,
+            torch.randn(1024, 4, device="cuda", dtype=context.dtype) * 0.02,
+            merge_weights=False,
+        )
+        req = Req(sampling_params=SamplingParams(prompt="test"))
+        with set_forward_context(0, None, req):
+            active = model._text_kvs(context, context)
+            assert active is not None and model._text_kvs(context, context) is active
+            assert model._text_kvs(context.clone(), context) is not active
+            req.runtime_lora_scale = 0.0
+            disabled = model._text_kvs(context, context)
+            assert not torch.equal(active[0][0], disabled[0][0])
+            torch.testing.assert_close(
+                disabled[0], attn.project_context_kv(context), atol=0, rtol=0
+            )
+
+
+@requires_inline_ptx
+@torch.no_grad()
 def test_wan_text_kv_lives_for_one_loop_of_one_request():
     """The text K/V projected once per loop live in the request for that loop only:
     the next expert, the end of the loop and the end of the request free them."""
@@ -2975,11 +3003,13 @@ def test_wan_text_kv_lives_for_one_loop_of_one_request():
 
         # another request projects its own; K/V left on another device are projected again
         assert text_kvs(expert, positive, new_req()) is not kvs
-        req.extra[DENOISING_LOOP_STATE][_TEXT_KV_STATE][(id(expert), id(positive))] = (
+        key = (id(expert), id(positive), req.runtime_lora_scale)
+        req.extra[DENOISING_LOOP_STATE][_TEXT_KV_STATE][key] = (
             positive,
             [(k.cpu(), v.cpu()) for k, v in kvs],
         )
         moved = text_kvs(expert, positive, req)
+        assert moved is not kvs
         assert moved[0][0].is_cuda and torch.equal(moved[0][0], kvs[0][0])
 
         # the second expert's first step frees the first expert's K/V

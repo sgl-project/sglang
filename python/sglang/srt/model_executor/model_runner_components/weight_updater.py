@@ -701,8 +701,10 @@ def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tenso
             default_weight_loader(param, tensor)
             mutated = True
     finally:
-        if mutated and isinstance(model, _DirectWeightUpdateRefreshable):
-            model._refresh_after_direct_weight_update()
+        if mutated:
+            for module in model.modules():
+                if isinstance(module, _DirectWeightUpdateRefreshable):
+                    module._refresh_after_direct_weight_update()
 
 
 def _engine_rank():

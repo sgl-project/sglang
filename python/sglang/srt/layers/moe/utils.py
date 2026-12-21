@@ -949,6 +949,18 @@ def filter_moe_weight_param_global_expert(name, x, num_local_experts):
     )
 
 
+def get_local_expert_weights(block) -> list[torch.Tensor]:
+    """Expert-parallel weights in parameter order, excluding routing bias and global scales."""
+    return [
+        x.data
+        for name, x in block.experts.named_parameters()
+        if name != "correction_bias"
+        and filter_moe_weight_param_global_expert(
+            name, x, block.experts.num_local_experts
+        )
+    ]
+
+
 def _fp4_allgather_disabled() -> bool:
     bound = bound_moe_backends()
     if bound is not None:

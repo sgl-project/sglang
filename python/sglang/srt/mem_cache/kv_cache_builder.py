@@ -147,6 +147,7 @@ def prepare_hicache_staging(
                     layout=memory.hicache_mem_layout,
                     use_mla=is_mla,
                     draft_layer_num=len(packed_drafts),
+                    buffer_info=info,
                 ).page_unified_layout
                 assert geometry is not None
                 layer_num = geometry.layer_num

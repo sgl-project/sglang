@@ -1142,6 +1142,7 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
         pool = object.__new__(DSATokenToKVPool)
         pool.__dict__.update(
             layer_num=5,
+            skip_kv_layers=[False] * 5,
             device="cpu",
             layer_shard_enabled=False,
             store_dtype=torch.bfloat16,
@@ -1295,6 +1296,44 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
             torch.testing.assert_close(pool.kv_buffer[layer], expected)
         self.assertEqual(pool.kv_buffer[1].shape[0], 0)
         pool.index_key_cache.move.assert_called_once_with(tgt, src)
+
+    def test_kv_sharing_compacts_mla_and_indexer_layers(self):
+        pool = self._stub()
+        for i in (2, 4):
+            pool.skip_kv_layers[i] = True
+            pool.kv_buffer[i] = pool.kv_buffer[i][:0]
+            pool.data_ptrs[i] = 0
+        for i in (1, 3):
+            pool.skip_topk_layers[i] = True
+            pool.index_key_cache.buffer[i] = pool.index_key_cache.buffer[i][:0]
+
+        kv, indexer = pool.get_device_pool_infos()
+        self.assertEqual(kv.layer_ids, (0, 1, 3))
+        self.assertEqual(indexer.layer_ids, (0, 2, 4))
+        self.assertEqual(
+            kv.buffer_info.data_ptrs.tolist(),
+            [pool.kv_buffer[i].data_ptr() for i in kv.layer_ids],
+        )
+
+        kwargs = dict(
+            host_to_device_ratio=2,
+            host_size=0,
+            page_size=pool.page_size,
+            layout="layer_first",
+            pin_memory=False,
+            device="cpu",
+            device_capacity_tokens=pool.size,
+            start_layer=pool.start_layer,
+            end_layer=pool.end_layer,
+        )
+        with self.assertRaisesRegex(ValueError, "target_layer_num=3"):
+            MLATokenToKVPoolHost(
+                kv.buffer_info, target_layer_num=pool.layer_num, **kwargs
+            )
+
+        host = MLATokenToKVPoolHost(kv.buffer_info, target_layer_num=3, **kwargs)
+        self.addCleanup(host.destroy)
+        self.assertEqual(host.layer_num, 3)
 
 
 class TestHostPagePadding(CustomTestCase):

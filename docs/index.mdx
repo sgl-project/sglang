@@ -16,27 +16,32 @@ import { PopularModels } from "/src/snippets/_popular_models.jsx";
     list as a compact strip. Edit the list, not this page. */}
 <PopularModels models={popularModels} variant="hero" />
 
-<a
-  class="github-button"
-  href="https://github.com/sgl-project/sglang"
-  data-size="large"
-  data-show-count="true"
-  aria-label="Star sgl-project/sglang on GitHub"
->
-  Star
-</a>
-<a
-  class="github-button"
-  href="https://github.com/sgl-project/sglang/fork"
-  data-icon="octicon-repo-forked"
-  data-size="large"
-  data-show-count="true"
-  aria-label="Fork sgl-project/sglang on GitHub"
->
-  Fork
-</a>
-<script async defer src="https://buttons.github.io/buttons.js"></script>
-<br></br>
+<div className="not-prose sg-home-gh-row">
+  <a
+    className="sg-home-gh-btn"
+    href="https://github.com/sgl-project/sglang"
+    target="_blank"
+    rel="noopener noreferrer"
+    aria-label="Star sgl-project/sglang on GitHub"
+  >
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M7.53 2.72a.52.52 0 0 1 .94 0l1.36 2.8c.08.16.23.27.4.3l3.08.43c.44.06.62.6.3.91l-2.24 2.16a.53.53 0 0 0-.15.46l.54 3.06c.08.44-.38.77-.77.56l-2.75-1.45a.52.52 0 0 0-.48 0l-2.75 1.45c-.39.21-.85-.12-.77-.56l.54-3.06a.53.53 0 0 0-.15-.46L2.39 7.16a.53.53 0 0 1 .3-.91l3.08-.43a.52.52 0 0 0 .4-.3l1.36-2.8Z" />
+    </svg>
+    <span>Star on GitHub</span>
+  </a>
+  <a
+    className="sg-home-gh-btn"
+    href="https://github.com/sgl-project/sglang/fork"
+    target="_blank"
+    rel="noopener noreferrer"
+    aria-label="Fork sgl-project/sglang on GitHub"
+  >
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4.45 2.75a1.55 1.55 0 1 0 0 3.1 1.55 1.55 0 0 0 0-3.1ZM11.55 2.75a1.55 1.55 0 1 0 0 3.1 1.55 1.55 0 0 0 0-3.1ZM8 10.15a1.55 1.55 0 1 0 0 3.1 1.55 1.55 0 0 0 0-3.1ZM4.45 5.85v.4A1.75 1.75 0 0 0 6.2 8h3.6a1.75 1.75 0 0 0 1.75-1.75v-.4M8 8v2.15" />
+    </svg>
+    <span>Fork</span>
+  </a>
+</div>
 
 <CardGroup cols={2}>
   <Card title="Performance & Runtime" icon="arrow-trend-up">
@@ -118,6 +123,7 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
+          noZoom
           src="https://lmsys.org/images/blog/sglang-generative-retrieval/fig1-gr-overview.png"
           alt="Generative Retrieval in SGLang: Production-Scale Constrained Beam Search"
           style={{
@@ -145,7 +151,7 @@ For image, video, audio, and action generation, start with
             margin: "auto 0 0",
             paddingTop: "0.55rem",
             fontSize: "0.85rem",
-            opacity: 0.75,
+            opacity: 0.86,
           }}
         >
           {"December 11, 2026"}
@@ -175,6 +181,7 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
+          noZoom
           src="https://lmsys.org/images/blog/qwen38-flash-next-mi355x/inferencex_qwen3.8_flash_next.png"
           alt="Qwen3.8-Flash-Next on AMD Instinct\u2122 MI355X: Fast Serving and Optimization with SGLang"
           style={{
@@ -202,7 +209,7 @@ For image, video, audio, and action generation, start with
             margin: "auto 0 0",
             paddingTop: "0.55rem",
             fontSize: "0.85rem",
-            opacity: 0.75,
+            opacity: 0.86,
           }}
         >
           {"December 8, 2026"}
@@ -232,6 +239,7 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
+          noZoom
           src="https://lmsys.org/images/blog/sglang-v1/cover.png"
           alt="Announcing SGLang v1.0"
           style={{
@@ -259,7 +267,7 @@ For image, video, audio, and action generation, start with
             margin: "auto 0 0",
             paddingTop: "0.55rem",
             fontSize: "0.85rem",
-            opacity: 0.75,
+            opacity: 0.86,
           }}
         >
           {"December 4, 2026"}
@@ -289,6 +297,7 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
+          noZoom
           src="https://lmsys.org/images/blog/sglang-paged-experts/cover.png"
           alt="Paged Experts: Serving MoE Models Larger Than Your GPU in SGLang"
           style={{
@@ -316,7 +325,7 @@ For image, video, audio, and action generation, start with
             margin: "auto 0 0",
             paddingTop: "0.55rem",
             fontSize: "0.85rem",
-            opacity: 0.75,
+            opacity: 0.86,
           }}
         >
           {"December 2, 2026"}
@@ -346,6 +355,7 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
+          noZoom
           src="https://lmsys.org/images/blog/amazon-ergo/cover.png"
           alt="SGLang and Miles Add Day-0 Support for Amazon Ergo"
           style={{
@@ -373,7 +383,7 @@ For image, video, audio, and action generation, start with
             margin: "auto 0 0",
             paddingTop: "0.55rem",
             fontSize: "0.85rem",
-            opacity: 0.75,
+            opacity: 0.86,
           }}
         >
           {"December 1, 2026"}
@@ -403,6 +413,7 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
+          noZoom
           src="https://lmsys.org/images/blog/sglang-project-iris/preview.png"
           alt="Safety monitoring in SGLang: Reflection's AI safety tools add activation monitors and per-token content classification"
           style={{
@@ -430,7 +441,7 @@ For image, video, audio, and action generation, start with
             margin: "auto 0 0",
             paddingTop: "0.55rem",
             fontSize: "0.85rem",
-            opacity: 0.75,
+            opacity: 0.86,
           }}
         >
           {"November 30, 2026"}

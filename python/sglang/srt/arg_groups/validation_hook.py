@@ -81,8 +81,10 @@ def check_watermark_server_args(server_args: Any) -> None:
         )
     if cfg.dllm_algorithm is not None:
         raise ValueError("--enable-watermark is not supported with diffusion LLM")
-    if cfg.disaggregation_mode != "null":
-        raise ValueError("--enable-watermark is not supported with PD disaggregation")
+    if cfg.disaggregation_mode in ("prefill", "decode") and cfg.pp_size > 1:
+        raise ValueError(
+            "--enable-watermark with PD disaggregation requires --pp-size 1"
+        )
     if cfg.speculative_algorithm not in {None, "NGRAM", "EAGLE", "EAGLE3", "DSPARK"}:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -533,6 +535,7 @@ def check_server_args(server_args: Any):
     assert cfg.detokenizer_worker_num > 0, "Detokenizer worker num must >= 1"
     assert cfg.mm_processor_worker_num >= 0, "Multimodal processor worker num must >= 0"
     assert cfg.mm_io_worker_num >= 0, "Multimodal I/O worker num must >= 0"
+    assert cfg.mm_decode_slots >= 0, "Multimodal decode slots must >= 0"
     validate_mm_preprocessing_device(cfg)
     validate_buckets_rule("--prompt-tokens-buckets", cfg.prompt_tokens_buckets)
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)

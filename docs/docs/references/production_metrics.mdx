@@ -178,7 +178,7 @@ The Rust frontend (`sglang-server`) exports the frontend metrics above under the
 | Metric | Type | Label | Meaning |
 |---|---|---|---|
 | `sglang:frontend_queue_depth` | gauge | `stage` | Requests waiting in a frontend stage queue, read at each scrape: `intake` (the request loop's inbox), `tokenizer` and `mm` (the tokenizer and multimodal worker pools), `scheduler` (the scheduler's request queue). |
-| `sglang:frontend_queue_full_total` | counter | `stage` | Generations failed as overloaded because a stage queue was full: a 503, or a 503 error item in a stream or batch. `stage` is the full queue: `tokenizer`, `mm` or `scheduler`, as in `sglang:frontend_queue_depth` (intake waits for room instead of refusing). `stage="mm_family"` counts the multimodal generations that family admission (`SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER`) turned away above the `mm` queue's high-water mark: a 429, or a 429 error item. |
+| `sglang:frontend_queue_full_total` | counter | `stage` | Generations refused because a stage queue was full: HTTP 503 by default, or the same code in a stream or batch error item. `SGLANG_MM_QUEUE_FULL_SHED=1` changes only `mm` refusals (including exhausted offload permits) to 429. `stage` is the full queue: `tokenizer`, `mm` or `scheduler`, as in `sglang:frontend_queue_depth` (intake waits for room instead of refusing). `stage="mm_family"` counts the multimodal generations that family admission (`SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER`) turned away above the `mm` queue's high-water mark: a 429, or a 429 error item. |
 | `sglang:frontend_media_fetch_slot_wait_seconds` | histogram | | Time a media fetch waited for one of the process's concurrent fetch slots. |
 
 The gauge is summed over processes.

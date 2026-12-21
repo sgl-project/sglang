@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -26,7 +26,6 @@ class TestMultimodalPiecewiseCudaGraph(CustomTestCase):
         runner.enable_lora = False
         runner._capture_chunked_prefix = False
         runner.prefill_backend_name = backend
-        runner.has_mha_companion_layers = backend == Backend.BREAKABLE
         runner.capture_hidden_mode = CaptureHiddenMode.NULL
         runner.capture_num_tokens = [4, 16]
         runner.max_context_size = None
@@ -51,23 +50,21 @@ class TestMultimodalPiecewiseCudaGraph(CustomTestCase):
             bidir_blocks=None,
         )
 
-    def test_breakable_prefill_with_cached_prefix_by_device(self):
+    def _can_run_after_capture(self, *, prefix_len, mha_companion=False):
         runner = self._make_prefill_runner(Backend.BREAKABLE)
+        runner._captured_mha_companion = mha_companion
         forward_batch = self._make_multimodal_forward_batch()
-        forward_batch.extend_prefix_lens_cpu = [1]
+        forward_batch.extend_prefix_lens_cpu = [prefix_len]
+        return runner.can_run_graph(forward_batch)
 
-        target = "sglang.srt.model_executor.runner.prefill_cuda_graph_runner"
-        for is_cuda, is_mlu, expected in (
-            (True, False, True),
-            (False, True, True),
-            (False, False, False),
-        ):
-            with (
-                self.subTest(is_cuda=is_cuda, is_mlu=is_mlu),
-                patch(f"{target}.is_cuda", return_value=is_cuda),
-                patch(f"{target}.is_mlu", return_value=is_mlu),
-            ):
-                self.assertEqual(runner.can_run_graph(forward_batch), expected)
+    def test_breakable_prefill_takes_nonzero_prefix_after_mla_capture(self):
+        """An MLA capture keeps prefix replays on every platform, not only CUDA."""
+        self.assertTrue(self._can_run_after_capture(prefix_len=1))
+
+    def test_breakable_prefill_rejects_nonzero_prefix_after_mha_capture(self):
+        """A captured MHA companion break replays only prefix-free batches."""
+        self.assertFalse(self._can_run_after_capture(prefix_len=1, mha_companion=True))
+        self.assertTrue(self._can_run_after_capture(prefix_len=0, mha_companion=True))
 
 
 if __name__ == "__main__":

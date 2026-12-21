@@ -919,6 +919,28 @@ def local_worker_gpu_id(
     )
 
 
+def local_worker_rank_ranges(
+    nnodes: int, node_rank: int, pp_size: int, tp_size: int
+) -> Tuple[range, range, int, int]:
+    """The PP and TP ranks the launcher places on `node_rank`, as
+    (pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node)."""
+    pp_size_per_node = max(pp_size // nnodes, 1)
+    nnodes_per_pp_rank = max(nnodes // pp_size, 1)
+    pp_rank_range = range(
+        pp_size_per_node * (node_rank // nnodes_per_pp_rank),
+        pp_size_per_node * (node_rank // nnodes_per_pp_rank + 1),
+    )
+
+    nnodes_per_tp_group = nnodes_per_pp_rank
+    tp_size_per_node = tp_size // nnodes_per_tp_group
+    tp_rank_range = range(
+        tp_size_per_node * (node_rank % nnodes_per_tp_group),
+        tp_size_per_node * (node_rank % nnodes_per_tp_group + 1),
+    )
+
+    return pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node
+
+
 def get_device_sm(device_id: Optional[int] = None):
     if torch.cuda.is_available() or is_musa():
         # Called at import time (e.g. by the DeepGEMM configurer): initializing
@@ -1594,9 +1616,13 @@ def parse_lscpu_topology():
         raise RuntimeError(f"Unexpected error running 'lscpu': {e}")
 
     cpu_info = []
+    has_l3 = False
     for line in output.splitlines():
         # Parse only data lines (skip comments)
         if line.startswith("#"):
+            # The column header ends in L3 only when lscpu lists one; some hosts stop at L2.
+            if line.startswith("# CPU,"):
+                has_l3 = line.rstrip().endswith("L3")
             continue
         parts = line.split(",")
         numa_parts = parts[:4]  # CPU, Core, Socket, Node
@@ -1606,7 +1632,7 @@ def parse_lscpu_topology():
         # 5 elements expected: [cpu, core, socket, node, L3]
         for p in numa_parts:
             line_info.append(int(p) if p.isdigit() else 0)
-        l3_cache_index = int(cache_parts[-1]) if cache_parts[-1] else 0
+        l3_cache_index = int(cache_parts[-1]) if has_l3 and cache_parts[-1] else 0
         line_info.append(l3_cache_index)
         cpu_info.append(line_info)
 

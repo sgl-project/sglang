@@ -29,6 +29,31 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-s
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 
+def _layer(q_heads, kv_heads, head_dim):
+    return SimpleNamespace(
+        tp_q_head_num=q_heads,
+        tp_k_head_num=kv_heads,
+        tp_v_head_num=kv_heads,
+        head_dim=head_dim,
+        v_head_dim=head_dim,
+        scaling=1 / math.sqrt(head_dim),
+    )
+
+
+def _qkv(count, q_heads, kv_heads, head_dim, generator):
+    return tuple(
+        torch.randn(
+            count,
+            heads,
+            head_dim,
+            generator=generator,
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        for heads in (q_heads, kv_heads, kv_heads)
+    )
+
+
 class TestPackedDecisionAttention(CustomTestCase):
     @unittest.skipUnless(
         torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10,
@@ -43,25 +68,8 @@ class TestPackedDecisionAttention(CustomTestCase):
     def _check_existing_questions_exact(self, packed, layout):
         positions = torch.arange(sum(layout), device="cuda")
         generator = torch.Generator(device="cuda").manual_seed(17)
-        q, k, v = (
-            torch.randn(
-                len(positions),
-                heads,
-                128,
-                dtype=torch.bfloat16,
-                device="cuda",
-                generator=generator,
-            )
-            for heads in (32, 8, 8)
-        )
-        layer = SimpleNamespace(
-            tp_q_head_num=32,
-            tp_k_head_num=8,
-            tp_v_head_num=8,
-            head_dim=128,
-            v_head_dim=128,
-            scaling=1 / math.sqrt(128),
-        )
+        q, k, v = _qkv(len(positions), 32, 8, 128, generator)
+        layer = _layer(32, 8, 128)
 
         def read(question_lengths):
             count = sum(question_lengths)
@@ -276,38 +284,8 @@ class TestPackedDecisionAttention(CustomTestCase):
                     positions.cpu(), torch.tensor(expected_positions)
                 )
                 generator = torch.Generator(device="cuda").manual_seed(42)
-                q = torch.randn(
-                    count,
-                    4,
-                    64,
-                    generator=generator,
-                    device="cuda",
-                    dtype=torch.bfloat16,
-                )
-                k = torch.randn(
-                    count,
-                    2,
-                    64,
-                    generator=generator,
-                    device="cuda",
-                    dtype=torch.bfloat16,
-                )
-                v = torch.randn(
-                    count,
-                    2,
-                    64,
-                    generator=generator,
-                    device="cuda",
-                    dtype=torch.bfloat16,
-                )
-                layer = SimpleNamespace(
-                    tp_q_head_num=4,
-                    tp_k_head_num=2,
-                    tp_v_head_num=2,
-                    head_dim=64,
-                    v_head_dim=64,
-                    scaling=1 / math.sqrt(64),
-                )
+                q, k, v = _qkv(count, 4, 2, 64, generator)
+                layer = _layer(4, 2, 64)
                 actual = packed.run(q, k, v, layer).view_as(q)
                 allowed = torch.zeros(count, count, dtype=torch.bool, device="cuda")
                 offset = 0
@@ -486,24 +464,9 @@ class TestPackedDecisionAttention(CustomTestCase):
             model.forward(None, positions, packed_batch)
             self.assertEqual(seen_active, [True])
             self.assertEqual(positions.tolist(), list(range(8)))
-            layer = SimpleNamespace(
-                tp_q_head_num=4,
-                tp_k_head_num=2,
-                tp_v_head_num=2,
-                head_dim=64,
-                v_head_dim=64,
-                scaling=1 / math.sqrt(64),
-            )
+            layer = _layer(4, 2, 64)
             generator = torch.Generator(device="cuda").manual_seed(7)
-            q = torch.randn(
-                12, 4, 64, generator=generator, device="cuda", dtype=torch.bfloat16
-            )
-            k = torch.randn(
-                12, 2, 64, generator=generator, device="cuda", dtype=torch.bfloat16
-            )
-            v = torch.randn(
-                12, 2, 64, generator=generator, device="cuda", dtype=torch.bfloat16
-            )
+            q, k, v = _qkv(12, 4, 2, 64, generator)
             padded_out = model.packed_attention.run(q, k, v, layer)
             exact_out = model.packed_attention.run(q[:8], k[:8], v[:8], layer)
             self.assertEqual(tuple(padded_out.shape), (12, 256))
@@ -539,28 +502,10 @@ class TestPackedDecisionAttention(CustomTestCase):
         batch = SimpleNamespace(
             decision_layouts=[layout], extend_seq_lens_cpu=[num_tokens]
         )
-        layer = SimpleNamespace(
-            tp_q_head_num=32,
-            tp_k_head_num=8,
-            tp_v_head_num=8,
-            head_dim=128,
-            v_head_dim=128,
-            scaling=1 / math.sqrt(128),
-        )
+        layer = _layer(32, 8, 128)
         packed = PackedDecisionAttention(deterministic=True)
         generator = torch.Generator(device="cuda").manual_seed(11)
-        inputs = [
-            torch.randn(
-                num_tokens,
-                heads,
-                128,
-                generator=generator,
-                device="cuda",
-                dtype=torch.bfloat16,
-            )
-            for heads in (32, 8, 8)
-        ]
-        q, k, v = inputs
+        q, k, v = _qkv(num_tokens, 32, 8, 128, generator)
         workspace = torch.empty(384 * 1024**2, dtype=torch.uint8, device="cuda")
         with patch(
             "sglang.srt.models.nemotron_decision.get_buffer", return_value=workspace

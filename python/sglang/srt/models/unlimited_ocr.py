@@ -20,6 +20,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek import DeepseekForCausalLM
 from sglang.srt.models.deepseek_ocr import (
     MlpProjector,
+    _process_ocr_amx_weights,
     build_clip_l,
     build_sam_vit_b,
     clear_sam_rel_pos_cache,
@@ -364,32 +365,7 @@ class UnlimitedOCRForCausalLM(nn.Module):
     def post_load_weights(self):
         """Apply post-loading weight transformations (e.g., AMX repacking on CPU)."""
         if _is_cpu and _is_cpu_amx_available:
-            from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
-
-            layer_ids = int(self.config.num_hidden_layers)
-            first_k_dense_replace_id = (
-                self.config.first_k_dense_replace
-                if hasattr(self.config, "first_k_dense_replace")
-                else -1
-            )
-            moe_layer_freq_id = (
-                self.config.moe_layer_freq
-                if hasattr(self.config, "moe_layer_freq")
-                else 1
-            )
-            for layer_id in range(0, layer_ids):
-                if (
-                    layer_id >= first_k_dense_replace_id
-                    and layer_id % moe_layer_freq_id == 0
-                ):
-                    if (
-                        hasattr(self.model, "model")
-                        and hasattr(self.model.model, "layers")
-                        and hasattr(self.model.model.layers[layer_id], "mlp")
-                    ):
-                        self_moe = self.model.model.layers[layer_id].mlp
-                        if hasattr(self_moe, "w1") and hasattr(self_moe, "w2"):
-                            _amx_process_weight_after_loading(self_moe, ["w1", "w2"])
+            _process_ocr_amx_weights(self)
 
 
 EntryClass = [UnlimitedOCRForCausalLM]

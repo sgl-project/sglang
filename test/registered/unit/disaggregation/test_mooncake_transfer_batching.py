@@ -703,7 +703,7 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
                 side_effect=lambda **kwargs: pack(**{"pack_offset_bytes": 0, **kwargs}),
             ),
             concurrent.futures.ThreadPoolExecutor() as executor,
@@ -916,7 +916,7 @@ class TestDcpPackLifetime(CustomTestCase):
         )
         with (
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.try_pack_dcp_src",
+                "sglang.srt.disaggregation.common.dcp.pack.try_pack_dcp_src",
                 return_value=([1000, 2000], np.array([0], dtype=np.int64)),
             ),
             concurrent.futures.ThreadPoolExecutor(max_workers=2) as transfers,
@@ -989,10 +989,12 @@ class TestMooncakeEarlySend(CustomTestCase):
             dst_kv_ptrs=[1000],
             dst_kv_layer_ids=[0],
             dst_kv_item_len=16,
+            dst_kv_item_lens=[16],
             dst_attn_tp_size=1,
             dst_aux_ptrs=[2000],
             dst_aux_item_lens=[16],
             num_draft_entries=None,
+            has_elided_dst_kv=False,
         )
         manager = SimpleNamespace(
             enable_trace=False,

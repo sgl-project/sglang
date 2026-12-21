@@ -1168,6 +1168,11 @@ pub struct SamplingParams {
     /// max_new_tokens wins.
     #[prost(bool, optional, tag = "29")]
     pub use_remaining_context: ::core::option::Option<bool>,
+    /// Exempt reasoning tokens from string/regex stop matching; stops only apply
+    /// once reasoning closes (default false for OpenAI parity; enabled on Anthropic
+    /// /v1/messages when thinking is active).
+    #[prost(bool, optional, tag = "30")]
+    pub ignore_stop_in_reasoning: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WatermarkRequestConfig {
@@ -1293,6 +1298,10 @@ pub struct GenerateRequest {
     /// its receive address there. Requires unexpanded input_ids and a rid.
     #[prost(string, optional, tag = "41")]
     pub encoder_handoff: ::core::option::Option<::prost::alloc::string::String>,
+    /// Single-source initial reasoning boundary ("closed" | "open" | "self_opened")
+    /// kept separate from `require_reasoning` (grammar gate).
+    #[prost(string, optional, tag = "42")]
+    pub initial_reasoning_state: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Per-request Unlimited-OCR options. The processor owns mode validation and
 /// defaults: an absent image_mode uses "gundam", an empty prefix adds no tokens.

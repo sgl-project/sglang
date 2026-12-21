@@ -635,7 +635,7 @@ Note that this feature is still under development on Blackwell.
 
 ### How to enable
 - Launch the server with `--tool-call-parser pythonic`
-- You may also specify --chat-template with the improved template for the model (e.g., `--chat-template=examples/chat_template/tool_chat_template_llama4_pythonic.jinja`).
+- You may also specify `--chat-template` with the improved template for the model (e.g., `--chat-template=examples/chat_template/tool_chat_template_llama4_pythonic.jinja`).
 This is recommended because the model expects a special prompt format to reliably produce valid pythonic tool call outputs. The template ensures that the prompt structure (e.g., special tokens, message boundaries like `<|eom|>`, and function call delimiters) matches what the model was trained or fine-tuned on. If you do not use the correct chat template, tool calling may fail or produce inconsistent results.
 
 #### Forcing Pythonic Tool Call Output Without a Chat Template

@@ -2504,7 +2504,7 @@ For a measured lower-count AMD deployment, set both `--num-gpus` and
 BF16 SDPA at cosine similarity `0.9999991655` on MI355X and `0.9999991059` on
 MI300X.
 
-## 10. Run in ComfyUI
+## 12. Run in ComfyUI
 
 import { ComfyUISupport } from '/src/snippets/diffusion/comfyui-support.jsx';
 

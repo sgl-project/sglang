@@ -322,3 +322,9 @@ KV is per layer: each block slices caches by `_layer_id`. Cache-DiT wraps
 `transformer_blocks` and forwards the same extras to every layer; without that
 slice, later layers reuse layer 0 and the image collapses to color noise.
 See the [Cache-DiT guide](/docs/sglang-diffusion/cache_dit).
+
+## 6. Run in ComfyUI
+
+import { ComfyUISupport } from '/src/snippets/diffusion/comfyui-support.jsx';
+
+<ComfyUISupport model="qwen-image-2.1" />

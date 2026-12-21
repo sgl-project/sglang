@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+from array import array
 from collections.abc import Iterable
 from functools import partial
 from typing import Any
@@ -56,6 +57,8 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.managers.mm_utils import pad_mm_tokens, prepare_mm_inputs
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -64,6 +67,13 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.step3_vl import embed_step3_image_items
+from sglang.srt.models.step3p7 import (
+    build_step_vision_modules,
+    is_step3p7_vision_weight,
+    step3p7_vision_weight_name,
+)
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel, get_spec
 
 
@@ -924,12 +934,12 @@ class Step5ForCausalLM(nn.Module):
         self._checkpoint_loaded = True
 
 
-class Step5ForConditionalGeneration(Step5ForCausalLM):
+class Step5ForConditionalGeneration(nn.Module):
     @classmethod
     def get_model_config_for_expert_location(
         cls, config: Step5VLConfig
     ) -> ModelConfigForExpertLocation:
-        return super().get_model_config_for_expert_location(config.text_config)
+        return Step5ForCausalLM.get_model_config_for_expert_location(config.text_config)
 
     def __init__(
         self,
@@ -937,9 +947,120 @@ class Step5ForConditionalGeneration(Step5ForCausalLM):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
+        super().__init__()
+        self.config = config
+        self.quant_config = quant_config
+        self.language_model = Step5ForCausalLM(
+            config.text_config, quant_config=quant_config, prefix=prefix
+        )
+        self.vision_model = None
+        self.vit_large_projector = None
         if not config.language_model_only:
-            raise ValueError("Step5 does not support image inputs yet")
-        super().__init__(config.text_config, quant_config=quant_config, prefix=prefix)
+            self.vision_model, self.vit_large_projector = build_step_vision_modules(
+                config, prefix=prefix
+            )
+
+    @property
+    def start_layer(self) -> int:
+        return self.language_model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.language_model.end_layer
+
+    def get_input_embeddings(self) -> VocabParallelEmbedding:
+        return self.language_model.get_input_embeddings()
+
+    def get_embed_and_head(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.language_model.get_embed_and_head()
+
+    def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
+        def encode(pixels: torch.Tensor) -> torch.Tensor:
+            features, _ = self.vit_large_projector(self.vision_model(pixels))
+            return features
+
+        return embed_step3_image_items(
+            items,
+            dtype=self.vision_model.dtype,
+            device=self.vit_large_projector.weight.device,
+            encode=encode,
+        )
+
+    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
+        return pad_mm_tokens(input_ids, mm_inputs)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: torch.Tensor | None = None,
+    ):
+        if self.vision_model is not None and forward_batch.contains_mm_inputs():
+            mm_embeds = prepare_mm_inputs(
+                input_ids,
+                forward_batch,
+                self.language_model,
+                {"positions": positions},
+                None,
+                {Modality.IMAGE: self.get_image_feature},
+            )
+            if mm_embeds is not None:
+                if (
+                    forward_batch.replace_embeds is not None
+                    and forward_batch.replace_positions is not None
+                ):
+                    mm_embeds[forward_batch.replace_positions] = (
+                        forward_batch.replace_embeds.to(mm_embeds.dtype)
+                    )
+                    if (
+                        forward_batch.mm_input_embeds is not None
+                        and forward_batch.mm_input_embeds is not mm_embeds
+                    ):
+                        forward_batch.mm_input_embeds[
+                            forward_batch.replace_positions
+                        ] = forward_batch.replace_embeds.to(
+                            forward_batch.mm_input_embeds.dtype
+                        )
+                input_embeds = mm_embeds
+        return self.language_model(input_ids, positions, forward_batch, input_embeds)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        vision_params = (
+            {
+                name: param
+                for name, param in self.named_parameters()
+                if not name.startswith("language_model.")
+            }
+            if self.vision_model is not None
+            else {}
+        )
+        loaded = set()
+        cold_load = not self.language_model._checkpoint_loaded
+
+        def iter_language_weights():
+            for name, weight in weights:
+                if not is_step3p7_vision_weight(name):
+                    yield name, weight
+                    continue
+                if self.vision_model is None:
+                    continue
+                target = step3p7_vision_weight_name(name)
+                if target not in vision_params:
+                    raise ValueError(f"Unknown Step5 vision weight: {name}")
+                param = vision_params[target]
+                getattr(param, "weight_loader", default_weight_loader)(param, weight)
+                loaded.add(target)
+
+        loaded_language = self.language_model.load_weights(iter_language_weights())
+        if self.vision_model is not None and cold_load:
+            missing = sorted(set(vision_params) - loaded)
+            if missing:
+                raise ValueError(f"Step5 vision weights not loaded: {missing[:16]}")
+        return loaded | {f"language_model.{name}" for name in loaded_language}
+
+    def post_load_weights(self) -> None:
+        self.language_model.post_load_weights()
 
 
 EntryClass = [Step5ForCausalLM, Step5ForConditionalGeneration]

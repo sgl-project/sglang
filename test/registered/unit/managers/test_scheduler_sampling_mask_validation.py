@@ -1,4 +1,4 @@
-"""Reject PD requests the metadata buffers cannot carry before entering transfer queues."""
+"""Reject requests the scheduler cannot serve before they enter any queue."""
 
 import unittest
 from array import array
@@ -23,16 +23,20 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-def _handle_pd_request(mode, req):
+def _handle_request(mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE):
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.enable_session_radix_cache = False
     scheduler.model_config = SimpleNamespace(
-        hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=120
+        hf_eos_token_id={1},
+        vocab_size=128,
+        token_id_vocab_size=120,
+        hf_config=SimpleNamespace(architectures=None),
     )
     scheduler.transfer_backend = TransferBackend.MOONCAKE
     scheduler.disagg_metadata_buffers = SimpleNamespace(enable_sampling_mask=False)
@@ -41,11 +45,7 @@ def _handle_pd_request(mode, req):
     scheduler.dllm_config = None
     scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
     scheduler._record_kv_event_lora_name = MagicMock()
-    scheduler.spec_algorithm = SimpleNamespace(
-        is_dflash_family=lambda: False,
-        uses_block_verify=lambda: False,
-        is_uno=lambda: False,
-    )
+    scheduler.spec_algorithm = spec_algorithm
     scheduler._add_request_to_queue = MagicMock()
     scheduler.output_streamer = MagicMock()
     scheduler.tree_cache = MagicMock()
@@ -83,7 +83,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         enter_scope(self, published_topology())
         for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
             with self.subTest(mode=mode):
-                abort, add_to_queue, make_req = _handle_pd_request(
+                abort, add_to_queue, make_req = _handle_request(
                     mode, MagicMock(return_sampling_mask=True, return_logprob=False)
                 )
                 self.assertEqual(make_req.call_args.kwargs["vocab_size"], 120)
@@ -107,7 +107,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 ):
                     req = MagicMock(return_sampling_mask=True, return_logprob=True)
                     req.logprob.top_logprobs_num = top_logprobs_num
-                    abort, add_to_queue, _ = _handle_pd_request(mode, req)
+                    abort, add_to_queue, _ = _handle_request(mode, req)
                     abort.assert_called_once()
                     self.assertIn(
                         (
@@ -121,6 +121,27 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         abort.call_args.kwargs["status_code"], HTTPStatus.BAD_REQUEST
                     )
                     add_to_queue.assert_not_called()
+
+    def test_dfly_refusal_returns_bad_request_before_admission(self):
+        """A DFly-refused request must not be queued: its prefill would still
+        sample with the refused custom logit processor."""
+        enter_scope(self, published_topology())
+        req = MagicMock(
+            return_sampling_mask=False,
+            return_logprob=False,
+            grammar=None,
+            custom_logit_processor="processor",
+            sampling_params=SamplingParams(top_k=1),
+        )
+        abort, add_to_queue, _ = _handle_request(
+            DisaggregationMode.NULL, req, spec_algorithm=SpeculativeAlgorithm.DFLY
+        )
+        abort.assert_called_once_with(
+            req,
+            "DFLY speculative decoding does not support custom logit processors.",
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+        add_to_queue.assert_not_called()
 
     def test_rejected_streaming_turn_leaves_session_idle(self):
         """A turn rejected after `create_req` must not wedge its streaming session."""
@@ -140,12 +161,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 )
                 scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
                 scheduler._record_kv_event_lora_name = MagicMock()
-                scheduler.spec_algorithm = SimpleNamespace(
-                    is_dflash_family=lambda: False,
-                    uses_block_verify=lambda: False,
-                    is_uno=lambda: False,
-                    is_none=lambda: True,
-                )
+                scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
                 scheduler.send_abort_output = MagicMock()
                 scheduler.output_streamer = MagicMock()
                 scheduler.tree_cache = MagicMock()

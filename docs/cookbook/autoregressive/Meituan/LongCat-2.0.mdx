@@ -39,8 +39,8 @@ Then run the **Python** output of the command panel below in that environment.
 
 ```bash Command
 # Choose the rolling nightly image for your hardware.
-SGLANG_DOCKER_IMAGE=lmsysorg/sglang:dev-cu13  # B300 / CUDA 13
-# SGLANG_DOCKER_IMAGE=lmsysorg/sglang:dev  # Other supported hardware
+SGLANG_DOCKER_IMAGE=lmsysorg/sglang-nightly:dev-cu13  # B300 / CUDA 13
+# SGLANG_DOCKER_IMAGE=lmsysorg/sglang-nightly:dev  # Other supported hardware
 
 docker pull "${SGLANG_DOCKER_IMAGE}"
 ```

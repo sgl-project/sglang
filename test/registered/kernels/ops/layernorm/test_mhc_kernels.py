@@ -261,7 +261,7 @@ def _mhc_mix_reference(x, w, scale, base):
     return pre, post, comb
 
 
-@pytest.mark.parametrize("num_tokens", [32, 33, 64, 128, 257, 4096, 4097, 8192])
+@pytest.mark.parametrize("num_tokens", [32, 33, 64, 128, 257, 3328, 4096, 4097, 8192])
 def test_hopper_compensated_mhc(num_tokens):
     from sglang.srt.environ import envs
     from sglang.srt.models import deepseek_v4_mhc as model_mhc
@@ -278,6 +278,13 @@ def test_hopper_compensated_mhc(num_tokens):
         assert layer._hc_attn_bf16_parts is not None
         assert layer._hc_attn_tf32_parts is None
         actual = model_mhc.mix_stats(layer.attn_hc, x)
+        if num_tokens == 3328:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                replay = model_mhc.mix_stats(layer.attn_hc, x)
+            for _ in range(4):
+                graph.replay()
+                torch.testing.assert_close(replay, actual, rtol=0, atol=0)
     reference = _mhc_mix_reference(x, w, scale, base)
     for result, expected in zip(actual, reference):
         torch.testing.assert_close(result.double(), expected, rtol=1e-5, atol=2e-6)
@@ -368,7 +375,7 @@ def test_hopper_combine_norm(num_tokens):
     torch.testing.assert_close(actual, expected, rtol=1 / 128, atol=1e-5)
 
 
-@pytest.mark.parametrize("num_tokens", [1, 4, 16, 64])
+@pytest.mark.parametrize("num_tokens", [1, 4, 16, 64, 128])
 def test_hopper_mhc_stats_stream_graph(num_tokens):
     from sglang.srt.layers.layernorm import RMSNorm
     from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -388,9 +395,13 @@ def test_hopper_mhc_stats_stream_graph(num_tokens):
     layer = _hopper_mhc_layer(norm, w, scale, base)
     layer.hc_stats_stream = torch.cuda.Stream()
     DeepseekV4DecoderLayer.refresh_mhc_norm_weight_cache(layer)
-    assert model_mhc.use_stats_stream(
-        layer.hc_cfg, SimpleNamespace(forward_mode=ForwardMode.DECODE), x
-    )
+    for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+        assert model_mhc.use_stats_stream(
+            layer.hc_cfg, SimpleNamespace(forward_mode=mode), x
+        )
+        assert not model_mhc.use_stats_stream(
+            layer.hc_cfg, SimpleNamespace(forward_mode=mode), x.new_empty(129, 4, 5120)
+        )
     stream = layer.hc_stats_stream
 
     def run(stats_stream):

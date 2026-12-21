@@ -1,19 +1,25 @@
 import itertools
+import random
 import unittest
 from array import array
 from unittest.mock import DEFAULT, patch
 
+import torch
+
 from sglang.srt.environ import envs
+from sglang.srt.managers.mm_cache_proof import MM_PAGE_PROOF_NAMESPACE
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.schedule_policies import planner as planner_mod
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
 from sglang.srt.managers.schedule_policies.planner import (
     FORCED_SKIP_MAX_IN_A_ROW,
     SchedulePlanner,
 )
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
-from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -593,6 +599,122 @@ class TestLpmWithPriority(_ServerArgsTestCase):
                 for req, (prefix_len, last_node) in zip(queue, before):
                     self.assertEqual(req.prefix_len, prefix_len, req.rid)
                     self.assertIs(req.last_node, last_node, req.rid)
+
+
+class TestInBatchPrefixCaching(_ServerArgsTestCase):
+    def test_differential_equivalence_against_simulated_radix_cache(self):
+        rng = random.Random(2026)
+        t_deprio = planner_mod.IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+        planner = _make_planner("shortest-prefill-first")
+        salts = (None, "", "s1", "s2")
+        extras = (None, "lora_a", "lora_b")
+        imgs = (b"\x01" * 32, b"\x02" * 32, b"\x03" * 32)
+        media_opts = (
+            None,
+            MediaPrefixIdentity(((2, imgs[0]),)),
+            MediaPrefixIdentity(((2, imgs[1]),)),
+            MediaPrefixIdentity(((2, imgs[0]), (t_deprio + 1, imgs[2]))),
+        )
+
+        for trial in range(200):
+            shared_pool = [
+                [rng.randrange(4) for _ in range(t_deprio + 4)] for _ in range(3)
+            ]
+            queue = []
+            for i in range(rng.randint(1, 14)):
+                shared = rng.choice(shared_pool)
+                share_len = rng.choice([0, t_deprio - 1, t_deprio, t_deprio + 2])
+                total_len = rng.choice([max(1, t_deprio - 2), t_deprio, t_deprio + 4])
+                tokens = shared[: min(share_len, total_len)]
+                while len(tokens) < total_len:
+                    tokens.append(rng.randrange(4))
+                split = (
+                    rng.randint(1, len(tokens)) if rng.random() < 0.3 else len(tokens)
+                )
+                req = _make_req(
+                    f"t{trial}_r{i}", "", tokens[:split], extra_key=rng.choice(extras)
+                )
+                req.output_ids = array("q", tokens[split:])
+                if (salt := rng.choice(salts)) is not None:
+                    req.cache_salt = salt
+                if (media := rng.choice(media_opts)) is not None:
+                    req.media_prefix_identity = media
+                queue.append(req)
+
+            actual = planner._compute_prefix_matches(queue)
+
+            ref_tree = RadixCache.create_simulated()
+            expected = set()
+            for r in queue:
+                key_ids = (r.origin_input_ids + r.output_ids)[:t_deprio]
+                key = RadixKey.from_req(r, key_ids)
+                res = ref_tree.match_prefix(MatchPrefixParams(key=key))
+                if res.device_prefix_len >= t_deprio:
+                    expected.add(r.rid)
+                else:
+                    ref_tree.insert(
+                        InsertParams(
+                            key=key,
+                            value=torch.empty(len(key_ids), dtype=torch.bool),
+                        )
+                    )
+            self.assertEqual(actual, expected, f"mismatch at trial {trial}")
+
+    def test_edge_modes_and_mm_page_proof(self):
+        t_deprio = planner_mod.IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
+        base = list(range(200, 200 + t_deprio + 4))
+        planner = _make_planner("shortest-prefill-first")
+        pair = [_make_req("a", "", base + [1]), _make_req("b", "", base + [2])]
+
+        with self.subTest("force_miss"):
+            with patch.object(envs.SGLANG_RADIX_FORCE_MISS, "get", return_value=True):
+                self.assertEqual(planner._compute_prefix_matches(pair), set())
+
+        for non_pos in (0, -1):
+            with self.subTest("non_positive_threshold", threshold=non_pos):
+                with patch.object(
+                    planner_mod,
+                    "IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD",
+                    non_pos,
+                ):
+                    self.assertEqual(planner._compute_prefix_matches(pair), {"a", "b"})
+
+        with self.subTest("disabled_check_threshold"):
+            with patch.object(
+                planner_mod, "IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD", -1
+            ):
+                self.assertEqual(planner._compute_prefix_matches(pair), set())
+
+        with self.subTest("mm_page_proof_alignment_and_projection"):
+            page_size = t_deprio - 8 if t_deprio > 8 else t_deprio + 1
+            aligned_t = ceil_div(t_deprio, page_size) * page_size
+            mm_planner = _make_planner(
+                "shortest-prefill-first",
+                tree_cache=RadixCache.create_simulated(page_size=page_size),
+            )
+            mm_salt = f"{MM_PAGE_PROOF_NAMESPACE}test"
+            short_toks = list(range(300, 300 + t_deprio))
+            full_toks = list(range(300, 300 + aligned_t + 4))
+            reqs = [
+                _make_req("s1", "", short_toks),
+                _make_req("s2", "", short_toks),
+                _make_req("a", "", full_toks),
+                _make_req("b", "", full_toks),
+                _make_req("c", "", full_toks),
+            ]
+            for req in reqs:
+                req.cache_salt = mm_salt
+            reqs[2].cache_key_token_ids = lambda ids: array("q", [1] * len(ids))
+            reqs[3].cache_key_token_ids = lambda ids: array("q", [2] * len(ids))
+            reqs[4].cache_key_token_ids = lambda ids: array("q", [1] * len(ids))
+            self.assertEqual(mm_planner._compute_prefix_matches(reqs), {"c"})
+
+        with self.subTest("spf_end_to_end_order"):
+            leader = _make_req("leader", "", base[:t_deprio] + [1])
+            dup = _make_req("dup", "", base[:t_deprio] + [2, 3])
+            unique = _make_req("unique", "", list(range(900, 900 + t_deprio + 20)))
+            ordered = planner.calc_priority([dup, unique, leader])
+            self.assertEqual([r.rid for r in ordered], ["leader", "unique", "dup"])
 
 
 if __name__ == "__main__":

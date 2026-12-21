@@ -223,6 +223,14 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
             TpModelWorker.init_cuda_graphs(self, capture_decode_cuda_graph=False)
             self._capture_cuda_graphs()
 
+    def cuda_graph_runners(self) -> list:
+        # This worker is its own draft TpModelWorker.
+        return [
+            *TpModelWorker.cuda_graph_runners(self),
+            self.cuda_graph_runner,
+            self.cuda_graph_runner_for_draft_extend,
+        ]
+
     @property
     def draft_model_runner(self):
         return self.model_runner

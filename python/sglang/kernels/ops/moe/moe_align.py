@@ -149,6 +149,7 @@ def moe_align_block_size(
     write_inactive_prefix_count: bool = False,
     map_invalid_experts_to_sentinel: bool = False,
     pad_expert_ids: bool = False,
+    try_single_cta: bool = True,
 ) -> None:
     """Align +1-offset buckets, optionally publishing a padded-token/block pair.
 
@@ -156,8 +157,10 @@ def moe_align_block_size(
     ``pad_expert_ids`` fills unused expert-map capacity with -1.
     IDs must be in ``[-1, num_experts - 2]`` unless
     ``map_invalid_experts_to_sentinel`` maps other signed IDs into bucket zero.
+    ``try_single_cta=False`` skips the single-CTA check when the caller has already
+    ruled it out.
     """
-    if topk_ids.is_cuda and torch.version.hip is None:
+    if try_single_cta and topk_ids.is_cuda and torch.version.hip is None:
         threads = select_single_cta_threads(
             topk_ids.numel(),
             num_experts,

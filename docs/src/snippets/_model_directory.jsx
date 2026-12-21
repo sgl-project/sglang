@@ -1181,7 +1181,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                   role="combobox"
                   aria-haspopup="listbox"
                   aria-expanded={mobileSelectOpen}
-                  aria-controls="sgc-dir-mobile-menu"
+                  aria-controls={mobileSelectOpen ? "sgc-dir-mobile-menu" : undefined}
                   aria-activedescendant={mobileSelectOpen ? `sgc-dir-mobile-opt-${mobileSelectIdx}` : undefined}
                   aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
                   onClick={() => {

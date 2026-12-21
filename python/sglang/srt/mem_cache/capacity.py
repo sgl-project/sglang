@@ -24,7 +24,7 @@ from __future__ import annotations
 import functools
 import logging
 import threading
-from typing import TYPE_CHECKING, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
@@ -126,9 +126,6 @@ class _OwnPools:
     def reclaim_for_prealloc(self, tree_cache, allocator, demand):
         return allocator.reclaim_for_prealloc(tree_cache, demand)
 
-    def admit_preallocation(self, tree_cache, allocator, admission, take, **budgets):
-        return allocator.admit_preallocation(tree_cache, admission, take, **budgets)
-
     def reclaim_for_load_back(self, tree_cache, allocator, demand):
         return allocator.reclaim_for_load_back(tree_cache, demand)
 
@@ -166,11 +163,6 @@ class _SharedMemory:
         if _shares_prefixes(tree_cache):
             _evict(tree_cache, allocator, demand)
         return allocator.prealloc_shortfall(demand)
-
-    def admit_preallocation(self, tree_cache, allocator, admission, take, **budgets):
-        if not allocator.prealloc_fits(admission, **budgets):
-            return False
-        return self.reclaim_for_prealloc(tree_cache, allocator, take) is None
 
     def reclaim_for_load_back(self, tree_cache, allocator, demand):
         return self.reclaim_for_prealloc(tree_cache, allocator, demand)
@@ -236,31 +228,6 @@ def reclaim_for_prealloc(
     """Free room for a preallocation of ``demand``; None means it is ready,
     else a description of the shortfall."""
     return discipline(allocator).reclaim_for_prealloc(tree_cache, allocator, demand)
-
-
-@capacity_decision
-def admit_preallocation(
-    tree_cache: Optional[BasePrefixCache],
-    allocator,
-    admission: KVDemand,
-    take: KVDemand,
-    *,
-    evictable,
-    full_budget_tokens: int,
-    window_budget_tokens: Optional[Mapping[str, int]] = None,
-) -> bool:
-    """Whether a decode-node preallocation is admitted (``admission``, crediting
-    what the cache could evict) and its rows (``take``) can be taken now; an
-    admission that credits eviction reclaims before the take."""
-    return discipline(allocator).admit_preallocation(
-        tree_cache,
-        allocator,
-        admission,
-        take,
-        evictable=evictable,
-        full_budget_tokens=full_budget_tokens,
-        window_budget_tokens=window_budget_tokens,
-    )
 
 
 @capacity_decision

@@ -901,26 +901,20 @@ class ServerArgsAutoTuner:
         if args.dit_cpu_offload is None:
             args.dit_cpu_offload = True
         if args.text_encoder_cpu_offload is None:
-            # Memory mode creates no CUDA context here otherwise; asking torch
-            # would leave one (about 0.5 GiB) on every GPU for the server's life.
             args.text_encoder_cpu_offload = not self._resident_component_fits(
-                "text_encoder", without_context=True
+                "text_encoder"
             )
         if args.image_encoder_cpu_offload is None:
             args.image_encoder_cpu_offload = False
 
-    def _resident_component_fits(
-        self, component: str, *, without_context: bool = False
-    ) -> bool:
+    def _resident_component_fits(self, component: str) -> bool:
         """Whether a component sized by resident_component_gb fits on the GPU
         next to the rest; an unsized one is assumed to fit."""
         args = self.server_args
         device_gb = args.pipeline_config.resident_component_gb(args).get(component)
         if not device_gb:
             return True
-        min_available_gb = self._get_min_available_device_memory_gb(
-            without_context=without_context
-        )
+        min_available_gb = self._get_min_available_device_memory_gb()
         if min_available_gb is None:
             return True
         threshold_gb = self._resolve_keep_resident_min_available_gb(
@@ -1234,23 +1228,14 @@ class ServerArgsAutoTuner:
         # num_gpus is the total across nodes; probe only this node's GPUs.
         return range(first, first + max(1, args.num_gpus // max(1, args.nnodes)))
 
-    def _get_min_available_device_memory_gb(
-        self, *, without_context: bool = False
-    ) -> float | None:
+    def _get_min_available_device_memory_gb(self) -> float | None:
         if current_platform.is_cpu():
             return None
 
-        # Multi-GPU defaults are limited by the least-free selected GPU.
-        if without_context:
-            return min(
-                current_platform.get_available_gpu_memory_without_context(device_id)
-                for device_id in self._local_device_ids()
-            )
+        # Multi-GPU defaults are limited by the least-free selected GPU. A CUDA
+        # context created here would stay on every GPU for the server's life.
         return min(
-            current_platform.get_available_gpu_memory(
-                device_id=device_id,
-                empty_cache=False,
-            )
+            current_platform.get_available_gpu_memory_without_context(device_id)
             for device_id in self._local_device_ids()
         )
 

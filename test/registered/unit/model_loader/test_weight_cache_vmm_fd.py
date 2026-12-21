@@ -429,16 +429,9 @@ class TestVmmExportAndImport(CustomTestCase):
             load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
         )
         loader._transport_backend = backend
-        with (
-            _host_vmm(),
-            mock.patch.object(
-                ipc_loader, "_initialize_model", return_value=model_on("meta")
-            ),
-        ):
+        with _host_vmm():
             daemon._export_state(preserve_aiter_shuffle=True)
-            model = loader._load_zero_copy_mode(
-                SimpleNamespace(dtype=torch.bfloat16), None, daemon.state_entries, None
-            )
+            model = loader._bind_entries(model_on("meta"), daemon.state_entries)
         try:
             self.assertTrue(model.w13_weight.is_shuffled)
             self.assertFalse(hasattr(model.w2_weight, "is_shuffled"))
@@ -1018,15 +1011,9 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
         )
         backend = loader._transport_backend = _Recording()
         meta_model = torch.nn.Linear(2, 3, bias=False, device="meta")
-        with mock.patch.object(
-            ipc_loader, "_initialize_model", return_value=meta_model
-        ):
-            model = loader._load_zero_copy_mode(
-                SimpleNamespace(dtype=torch.float32),
-                None,
-                {"weight": {"shape": [3, 2], "is_param": True}},
-                None,
-            )
+        model = loader._bind_entries(
+            meta_model, {"weight": {"shape": [3, 2], "is_param": True}}
+        )
         weight = model.weight
         del model, meta_model
         gc.collect()

@@ -713,7 +713,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
             encoder_audio = lambda: audio_job.result()[2]  # noqa: E731
         if encoder_audio is not None:
             streamed_output_path = streamed_video_output_path(
-                batch, server_args, batch_size
+                batch, server_args, batch_size, device=visual_latent.device
             )
 
         visual_frames = None

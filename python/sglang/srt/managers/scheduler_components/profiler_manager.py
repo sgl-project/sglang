@@ -20,7 +20,10 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.managers.io_struct import ProfileReq, ProfileReqOutput, ProfileReqType
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.step_span_utils import set_detailed_annotations_enabled
+from sglang.srt.model_executor.step_span_utils import (
+    emit_staged_seq_lens,
+    set_detailed_annotations_enabled,
+)
 from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
 from sglang.srt.observability.profile_utils import ProfileManager
 from sglang.srt.observability.roctx_profiler import (
@@ -451,6 +454,7 @@ class SchedulerProfilerManager:
             if _is_npu:
                 NPUTraceHandler.stop_capture(self.torch_profiler)
             else:
+                emit_staged_seq_lens(wait=True)
                 self.torch_profiler.stop()
                 # Build filename with only non-zero ranks to maintain backward compatibility
                 filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]

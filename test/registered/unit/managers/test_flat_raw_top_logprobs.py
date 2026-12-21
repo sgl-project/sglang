@@ -112,6 +112,28 @@ def _add_logprob_meta_info(state: ReqState, top_logprobs_num: int = 2) -> dict:
     return meta_info
 
 
+def _convert_logprobs(
+    meta_info,
+    state,
+    recv_obj,
+    *,
+    finished,
+    top_logprobs_num=2,
+    token_ids_logprob=None,
+    index=0,
+):
+    return _TokenizerManagerStub().convert_logprob_style(
+        meta_info,
+        state,
+        top_logprobs_num=top_logprobs_num,
+        token_ids_logprob=token_ids_logprob,
+        return_text_in_logprobs=False,
+        recv_obj=recv_obj,
+        recv_obj_index=index,
+        finished=finished,
+    )
+
+
 class TestFlatAssembly(CustomTestCase):
     def test_flat_matches_nested_rows(self):
         fields = _build_flat_top_logprobs_fields(
@@ -656,15 +678,8 @@ class TestTokenizerManagerLogprobs(CustomTestCase):
         )
         meta_info = {}
 
-        _TokenizerManagerStub().convert_logprob_style(
-            meta_info,
-            state,
-            top_logprobs_num=0,
-            token_ids_logprob=None,
-            return_text_in_logprobs=False,
-            recv_obj=recv_obj,
-            recv_obj_index=0,
-            finished=False,
+        _convert_logprobs(
+            meta_info, state, recv_obj, finished=False, top_logprobs_num=0
         )
 
         self.assertEqual(meta_info["input_token_logprobs"], [])
@@ -689,15 +704,8 @@ class TestTokenizerManagerLogprobs(CustomTestCase):
         )
         meta_info = {}
 
-        _TokenizerManagerStub().convert_logprob_style(
-            meta_info,
-            state,
-            top_logprobs_num=2,
-            token_ids_logprob=[42],
-            return_text_in_logprobs=False,
-            recv_obj=recv_obj,
-            recv_obj_index=0,
-            finished=True,
+        _convert_logprobs(
+            meta_info, state, recv_obj, finished=True, token_ids_logprob=[42]
         )
 
         for key in (
@@ -939,15 +947,12 @@ def _receive_batch(states, recv_obj) -> dict:
         if rid not in states:
             continue
         meta_infos[rid] = {}
-        _TokenizerManagerStub().convert_logprob_style(
+        _convert_logprobs(
             meta_infos[rid],
             states[rid],
-            top_logprobs_num=2,
-            token_ids_logprob=None,
-            return_text_in_logprobs=False,
-            recv_obj=recv_obj,
-            recv_obj_index=index,
+            recv_obj,
             finished=recv_obj.finished_reasons[index] is not None,
+            index=index,
         )
     return meta_infos
 
@@ -1379,16 +1384,7 @@ class TestCandidateWeights(_WithServerArgs):
         ):
             state = _make_state(return_logprob=True, top_logprobs_num=2, **obj_kwargs)
             meta_info = {}
-            _TokenizerManagerStub().convert_logprob_style(
-                meta_info,
-                state,
-                top_logprobs_num=2,
-                token_ids_logprob=None,
-                return_text_in_logprobs=False,
-                recv_obj=recv_obj,
-                recv_obj_index=0,
-                finished=True,
-            )
+            _convert_logprobs(meta_info, state, recv_obj, finished=True)
             self.assertEqual(
                 {key: meta_info[key] for key in meta_info if "weights" in key}, want
             )

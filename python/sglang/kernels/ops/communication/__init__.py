@@ -65,6 +65,12 @@ for _mod, _fn in [
     register_op(f"communication.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn
 
+register_op(
+    "communication.ergo_persistent_experts",
+    KernelBackend.JIT,
+    frozenset({spec.CapabilityRequirement.cuda(min_sm=(10, 7), max_sm=(10, 7))}),
+)
+
 register_op("communication.engram_gather_peer", KernelBackend.TRITON)
 
 

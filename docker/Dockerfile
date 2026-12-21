@@ -810,8 +810,8 @@ RUN --mount=type=cache,target=/var/cache/apt,id=runtime-apt \
     curl \
     ffmpeg \
     git \
-    # Runtime libraries
-    libopenmpi3 \
+    # Keep Ubuntu libfabric1 and its dependent libopenmpi3 out of this stage.
+    # On arm64 the loader cache can prefer Ubuntu libfabric over AWS EFA.
     libnuma1 \
     numactl \
     libibverbs1 \
@@ -830,7 +830,6 @@ RUN --mount=type=cache,target=/var/cache/apt,id=runtime-apt \
     libhiredis1.1.0 \
     libcurl4 \
     libczmq4 \
-    libfabric1 \
     libssl-dev \
     # RDMA runtime
     rdma-core \

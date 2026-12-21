@@ -6,6 +6,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.configs.quant_utils import get_quantization_config
+from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.runtime_context import get_platform
 
@@ -64,6 +65,11 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     quant = cfg.quantization or get_quantization_config(hf_config)
     platform = get_platform()
     on_rocm = platform.is_hip
+    default_runner = (
+        "marlin"
+        if (quant == "mxfp4" and platform.is_sm90 and not platform.is_sm100)
+        else "deep_gemm"
+    )
     if on_rocm:
         # AITER's gfx950 A16W4 ReLU² MoE is the only expert path here: the Triton
         # runner would dequantize all 1.1T expert parameters to BF16.
@@ -87,7 +93,7 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         if cfg.moe_runner_backend == "auto":
             overrides["moe_runner_backend"] = "aiter"
     elif cfg.moe_runner_backend == "auto":
-        overrides["moe_runner_backend"] = "deep_gemm"
+        overrides["moe_runner_backend"] = default_runner
     elif cfg.moe_runner_backend == "flashinfer_mxfp4":
         if quant != "mxfp4":
             raise ValueError(
@@ -108,12 +114,26 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
                 "Ergo with --moe-runner-backend flashinfer_mxfp4 requires "
                 f"--moe-a2a-backend none (all-reduce EP); got {a2a_backend!r}."
             )
-    if not on_rocm and quant == "mxfp4" and not platform.is_sm100:
-        raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
+    runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
+    if (
+        not on_rocm
+        and quant == "mxfp4"
+        and not platform.is_sm100
+        and not (platform.is_sm90 and runner == "marlin")
+    ):
+        raise ValueError(
+            "Ergo with --quantization mxfp4 requires a Blackwell GPU "
+            "or Hopper (SM90) with --moe-runner-backend marlin."
+        )
+    if cfg.dwdp_size > 1:
+        raise ValueError(
+            "Ergo does not support DWDP (--dwdp-size > 1): DWDP skips the "
+            "cross-DP metadata exchange required by Ergo's token gather."
+        )
     a2a_backend = cfg.moe_a2a_backend or "none"
     a2a_explicit = server_args.moe_a2a_backend is not None
     if a2a_backend == "megamoe":
-        if not get_platform().is_sm100:
+        if not platform.is_sm100:
             raise ValueError(
                 "Ergo with --moe-a2a-backend megamoe requires a Blackwell GPU."
             )
@@ -132,7 +152,6 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
                 "Ergo with --moe-a2a-backend megamoe does not support attention DP "
                 f"(got --attn-dp-size {cfg.attn_dp_size})."
             )
-        runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
         if runner != "deep_gemm":
             raise ValueError(
                 "Ergo with --moe-a2a-backend megamoe requires "
@@ -166,12 +185,18 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             "Ergo on ROCm supports all-reduce expert parallelism only "
             f"(--moe-a2a-backend none); got {a2a_backend!r}."
         )
+    if runner == "marlin" and a2a_backend != "none":
+        raise ValueError(
+            "Ergo with --moe-runner-backend marlin requires "
+            "--moe-a2a-backend none (all-reduce EP); "
+            f"got {a2a_backend!r}."
+        )
     if cfg.ep_size > 1 and not on_rocm:
         if cfg.moe_runner_backend == "flashinfer_mxfp4":
             if not a2a_explicit:
                 overrides["moe_a2a_backend"] = "none"
         elif a2a_backend == "none":
-            if not a2a_explicit:
+            if not a2a_explicit and runner != "marlin":
                 overrides["moe_a2a_backend"] = "deepep_v2"
         elif a2a_backend not in ("deepep_v2", "megamoe"):
             raise ValueError(
@@ -187,6 +212,17 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         overrides["speculative_draft_kv_cache_dtype"] = "bf16"
     if not on_rocm and cfg.moe_runner_backend == "flashinfer_prims_ts":
         _apply_flashinfer_prims_ts_overrides(server_args, cfg, hf_config, overrides)
+    resolved_a2a = overrides.get("moe_a2a_backend", a2a_backend)
+    if (
+        cfg.ep_size > 1
+        and cfg.attn_dp_size > 1
+        and resolved_a2a == "none"
+        and envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+    ):
+        raise ValueError(
+            "Ergo all-reduce EP with attention DP requires scheduler all-gather "
+            "metadata (SGLANG_SCHEDULER_SKIP_ALL_GATHER is unsupported)."
+        )
     return overrides
 
 

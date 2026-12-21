@@ -298,6 +298,9 @@ def _run_mtp(rank, port, kind):
         _mtp_make_draft_pool(target, allocator, kind, start_layer=start)
         for start in (0, 61)
     ]
+    if kind == "mha":
+        # Exercise the fallback writer against the same byte-exact checks.
+        drafts[-1]._use_store_cache = False
     pools = [target, *drafts]
     for other in drafts:
         assert other._page_pos.data_ptr() != target._page_pos.data_ptr()

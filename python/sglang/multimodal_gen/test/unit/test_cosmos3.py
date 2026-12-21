@@ -91,7 +91,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_guardrails import (
     is_cosmos_guardrail_available,
 )
-from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 from sglang.srt.environ import envs
 from sglang.test.test_utils import CustomTestCase
 
@@ -707,7 +707,7 @@ class TestCosmos3RequestSizeAlignment(unittest.TestCase):
     def test_warmup_resolution_aligns_to_the_latent_grid(self):
         server_args = _cosmos3_size_server_args()
         with mock.patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=Cosmos3SamplingParams(),
         ):
             reqs = build_warmup_reqs(

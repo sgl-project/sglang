@@ -1877,6 +1877,143 @@ mod tests {
         }
     }
 
+    /// Hold the sole worker or the sole offload permit while exercising the
+    /// actual native HTTP error path. Only the former fills the MM FIFO.
+    #[test]
+    fn mm_capacity_refusals_name_the_resource_on_http_and_in_process() {
+        use crate::{
+            GenerateRequest, MediaError, MmData, MmItem, MmProcessOutput, MmProcessor,
+            OffloadFuture, OffloadRequest, TokenIds,
+        };
+        use std::time::{Duration, Instant};
+
+        const WAIT: Duration = Duration::from_secs(10);
+        struct Gated {
+            offload: bool,
+            started: flume::Sender<()>,
+            release: flume::Receiver<()>,
+        }
+        impl MmProcessor for Gated {
+            fn process(&self, _: TokenIds, _: MmData) -> Result<MmProcessOutput, MediaError> {
+                self.started.send(()).unwrap();
+                self.release.recv_timeout(WAIT).unwrap();
+                Err(MediaError::Client("gate released".into()))
+            }
+
+            fn offload_limit(&self) -> Option<usize> {
+                self.offload.then_some(1)
+            }
+
+            fn offload(&self, _: OffloadRequest<'_>) -> Result<Option<OffloadFuture>, MediaError> {
+                let started = self.started.clone();
+                let release = self.release.clone();
+                Ok(Some(Box::pin(async move {
+                    // Reaching the future proves the worker took its permit.
+                    started.send(()).unwrap();
+                    let _ = tokio::time::timeout(WAIT, release.recv_async()).await;
+                    Err(MediaError::Client("gate released".into()))
+                })))
+            }
+        }
+
+        for (offload, shed, code, message) in [
+            (false, false, 503, "to_scheduler channel full"),
+            (false, true, 429, "mm queue full"),
+            (true, true, 429, "mm offload permits exhausted"),
+            (true, false, 503, "to_scheduler channel full"),
+        ] {
+            let (addr, _) = free_loopback_addrs();
+            let mut cfg = test_config(addr, None);
+            let args = Arc::make_mut(&mut cfg.server_args);
+            args.model_config.is_multimodal = true;
+            args.mm_queue_capacity = 1;
+            args.mm_queue_full_shed = shed;
+            let rt = start(cfg, None).expect("start runtime");
+            let (started, busy) = flume::unbounded();
+            let (unblock, release) = flume::unbounded();
+            rt.start_mm_workers_with_processor(
+                Arc::new(Gated {
+                    offload,
+                    started,
+                    release,
+                }),
+                1,
+                false,
+            );
+            let post = |stream: bool| {
+                send_http(
+                    addr,
+                    "POST",
+                    "/generate",
+                    &format!(
+                        r#"{{"input_ids":[1,2,3],"image_data":"data:image/png;base64,AAAA","stream":{stream}}}"#
+                    ),
+                )
+            };
+            let active = post(false);
+            busy.recv_timeout(WAIT)
+                .expect("first request holds capacity");
+            let queued = (!offload).then(|| {
+                let queued = post(false);
+                let deadline = Instant::now() + WAIT;
+                while !rt.mm_wiring.mm_rx.is_full() {
+                    assert!(Instant::now() < deadline, "MM queue never filled");
+                    std::thread::yield_now();
+                }
+                queued
+            });
+            for stream in [false, true] {
+                let response = read_response(post(stream));
+                let status = if stream { 200 } else { code };
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {status} ")),
+                    "{response}"
+                );
+                if stream {
+                    assert!(
+                        response.contains("data:") && response.contains("[DONE]"),
+                        "{response}"
+                    );
+                }
+                assert!(
+                    response.contains(&format!(r#""code":{code}"#)),
+                    "{response}"
+                );
+                assert!(
+                    response.contains(&format!(r#""message":"{message}""#)),
+                    "{response}"
+                );
+            }
+            if !offload {
+                let request = GenerateRequest {
+                    input_ids: Some(vec![1, 2, 3]),
+                    mm: Some(Box::new(MmData {
+                        image_data: vec![MmItem::Source("data:image/png;base64,AAAA".into())],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                let error = rt
+                    .mm_wiring
+                    .runtime
+                    .block_on(async {
+                        tokio::time::timeout(WAIT, rt.core.process_multimodal(request))
+                            .await
+                            .unwrap()
+                    })
+                    .err()
+                    .expect("in-process MM also sees the full queue");
+                assert_eq!(error.http_status().as_u16(), code);
+                assert_eq!(error.to_string(), message);
+            }
+            for conn in std::iter::once(active).chain(queued) {
+                unblock.send(()).unwrap();
+                assert!(read_response(conn).contains("gate released"));
+            }
+            rt.request_shutdown();
+        }
+    }
+
     /// A panic the only MM worker catches around one request fails only that
     /// request: it is answered with a 500 at once, counted in the pool's
     /// `request` series, and health stays 200. The worker goes on, so the

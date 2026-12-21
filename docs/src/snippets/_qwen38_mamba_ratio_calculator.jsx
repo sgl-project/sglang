@@ -428,7 +428,7 @@ export const Qwen38MambaRatioCalculator = () => {
       </div>
 
       {!valid ? (
-        <div style={{ color: colors.error, fontSize: "12px" }}>
+        <div role="alert" style={{ color: colors.error, fontSize: "12px" }}>
           {tp !== 1
             ? `This calculator models the single-GPU (TP1) geometry, while the panels are at TP${tp}.`
             : "Enter a valid request length."}

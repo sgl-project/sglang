@@ -135,7 +135,7 @@ Two thirds of the layers are Gated DeltaNet, and their recurrent state lives in 
   </thead>
   <tbody>
     <tr style={{background: "rgba(255,255,255,0.02)"}}>
-      <td style={{padding: "9px 12px"}}><code>--disable-radix-cache</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--disable-radix-cache"}</code></td>
       <td style={{padding: "9px 12px"}}>1</td>
     </tr>
     <tr>

@@ -92,7 +92,7 @@ fn tool_call_tag(function: &Value) -> Option<Value> {
         "type": "tag",
         "begin": format!("{CALL_OPEN} tool=\"{name}\" index=\""),
         "content": sequence(vec![
-            json!({"type": "regex", "pattern": "[1-9][0-9]*"}),
+            json!({"type": "regex", "pattern": "[1-9][0-9]{0,3}"}),
             json!({"type": "const_string", "value": "\"<|sep|>"}),
             auto_arguments_format(&function["parameters"])?,
         ]),
@@ -351,5 +351,14 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn call_index_regex_is_bounded() {
+        let tool = json!({"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}});
+        let tag = auto_tool_call_tag(&[tool], true, &[]).unwrap().unwrap();
+        let serialized = tag.to_string();
+        assert!(serialized.contains(r#""pattern":"[1-9][0-9]{0,3}""#));
+        assert!(!serialized.contains(r#""pattern":"[1-9][0-9]*""#));
     }
 }

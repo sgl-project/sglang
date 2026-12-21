@@ -79,6 +79,7 @@ class HarmonyContext(ConversationContext):
         tool_sessions: dict[str, Union["ClientSession", Tool]],
         *,
         max_tool_calls: int | None = None,
+        max_output_tokens: int | None = None,
     ):
         # TODO: Remove the hack of Union[ClientSession, Tool] by using MCP
         # when demo.
@@ -86,6 +87,7 @@ class HarmonyContext(ConversationContext):
         self.tool_sessions = tool_sessions
         self.tool_state = {}
         self.max_tool_calls = max_tool_calls
+        self.max_output_tokens = max_output_tokens
         self.num_tool_calls = 0
         # Indices into ``messages`` of tool calls this server will not dispatch.
         self.unexecuted_tool_calls: set[int] = set()
@@ -143,12 +145,17 @@ class HarmonyContext(ConversationContext):
         index = len(self.messages) - 1
         return index if index >= self.num_history_messages else -1
 
+    @property
+    def remaining_output_tokens(self) -> int | None:
+        if self.max_output_tokens is None:
+            return None
+        return max(0, self.max_output_tokens - self.num_output_tokens)
+
     def _record_unexecutable_tool_call(self) -> None:
         """Flag a trailing tool call this server will not dispatch.
 
-        Harmony can address a tool the request never declared, or spend past
-        ``max_tool_calls``. Streaming serializes a call the moment its turn
-        ends, so the decision has to be taken here, before the caller sees it.
+        A call needs a declared tool and both tool and output budget.
+        Streaming serializes it as soon as its turn ends.
         """
         messages = self.messages
         if len(messages) == self._num_checked_messages:
@@ -160,6 +167,9 @@ class HarmonyContext(ConversationContext):
 
         tool_name = _builtin_tool_for(messages[index].recipient)
         if tool_name is None:
+            return
+        if self.remaining_output_tokens == 0:
+            self.unexecuted_tool_calls.add(index)
             return
         if tool_name in self.tool_sessions and (
             self.max_tool_calls is None or self.num_tool_calls < self.max_tool_calls

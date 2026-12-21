@@ -3,7 +3,8 @@
 One CTA per row selects the ``k`` largest of at most 12288 candidates (all
 ``>= thr[row]``) and writes their key indices, unordered, ``-1`` past
 ``min(k, count[row])``; which copies of the k-th value are taken is
-unspecified, and a rank-k bin wider than 256 elements (rare) leaves the
+unspecified. A rank-k bin wider than 256 elements (wide exact ties) makes the
+fp32 kernel select the row again by exact score; the bf16 kernel leaves the
 part of the quota beyond them at ``-1``. fp32 and bf16 slabs run separate kernels with the same
 interface:
 ``kernels/jit/csrc/dsa/litetopk_prefill/topk_candidates_{fp32,bf16}.cuh``.

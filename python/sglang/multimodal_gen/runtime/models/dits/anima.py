@@ -15,6 +15,7 @@ from sglang.kernels.ops.diffusion import (
     modulate_scale_shift,
     residual_gate_add,
     tensors_equal,
+    try_gelu_erf_lookup,
 )
 from sglang.kernels.ops.diffusion.norm.flux2_gated_resnorm_jit import (
     try_anima_gated_resnorm,
@@ -42,6 +43,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from sglang.multimodal_gen.runtime.layers.lora.linear import (
+    ColumnParallelLinearWithLoRA,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     DENOISING_LOOP_STATE,
     get_forward_context,
@@ -66,6 +70,7 @@ _ANIMA_RESNORM = BitExactFusionGate(
     "Anima gated residual LayerNorm", per_signature=True
 )
 _ANIMA_ROPE = BitExactFusionGate("Anima FP32 RoPE", per_signature=True)
+_ANIMA_GELU = BitExactFusionGate("Anima BF16 erf GELU", per_signature=True)
 _ANIMA_NORM_ROPE = BitExactFusionGate("Anima RMSNorm and FP32 RoPE", per_signature=True)
 
 
@@ -348,6 +353,28 @@ class AnimaAttention(nn.Module):
         return self.to_out[0](out)[0]
 
 
+def _ffn_gelu(x: torch.Tensor) -> torch.Tensor:
+    if torch.compiler.is_compiling() or torch.is_grad_enabled() or not x.is_cuda:
+        return torch.nn.functional.gelu(x)
+
+    sig = (x.device, x.shape)
+    if not _ANIMA_GELU.can_attempt(sig):
+        return torch.nn.functional.gelu(x)
+    out = try_gelu_erf_lookup(x)
+    if out is None:
+        return torch.nn.functional.gelu(x)
+    if _ANIMA_GELU.is_verified(sig):
+        return out
+    return _ANIMA_GELU.accept_or_fallback(
+        out,
+        torch.nn.functional.gelu(x),
+        sig=sig,
+        logger=logger,
+        # Include signed zero and NaN payloads in the first-use check.
+        equal=lambda a, b: torch.equal(a.view(torch.int16), b.view(torch.int16)),
+    )
+
+
 class AnimaFeedForward(nn.Module):
     def __init__(self, config, quant_config, prefix):
         super().__init__()
@@ -376,7 +403,7 @@ class AnimaFeedForward(nn.Module):
         )
 
     def forward(self, x):
-        x = torch.nn.functional.gelu(self.net[0].proj(x)[0])
+        x = _ffn_gelu(self.net[0].proj(x)[0])
         return self.net[2](x)[0]
 
 
@@ -645,13 +672,14 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             return None
         ctx = get_forward_context_or_none()
         req = ctx.forward_batch if ctx is not None else None
+        projections = (ColumnParallelLinear, ColumnParallelLinearWithLoRA)
         if req is None or not all(
             type(block) is AnimaTransformerBlock
             and "forward" not in vars(block)
             and type(block.attn2) is AnimaAttention
             and "forward" not in vars(block.attn2)
-            and type(block.attn2.to_k) is ColumnParallelLinear
-            and type(block.attn2.to_v) is ColumnParallelLinear
+            and type(block.attn2.to_k) in projections
+            and type(block.attn2.to_v) in projections
             for block in self.transformer_blocks
         ):
             return None
@@ -669,8 +697,13 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             "anima_kv", {}
         )
         key = (id(self), branch)
+        # Adapters are fixed within a loop, but their scale may change each
+        # step. Replace stale K/V instead of retaining a copy per scale.
+        signature = (context.device, context.dtype, req.runtime_lora_scale)
         entry = cache.get(key)
-        if entry is None or entry[0] is not source or entry[1] != context.dtype:
+        if entry is None or entry[0] is not source or entry[1] != signature:
+            cache.pop(key, None)
+            del entry
             tokens = math.prod(context.shape[:-1])
             if (
                 req.do_classifier_free_guidance
@@ -694,7 +727,7 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     block.attn2.project_context_kv(context)
                     for block in self.transformer_blocks
                 ]
-            cache[key] = (source, context.dtype, kvs)
+            cache[key] = (source, signature, kvs)
             return kvs
         return entry[2]
 

@@ -88,7 +88,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.timestep_preparation im
 )
 from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph as bcg,
 )
@@ -236,7 +236,7 @@ def test_synthetic_warmup_uses_the_same_grid_as_serving(
     Image.new("RGB", (64, 64)).save(image_path)
     qwen21_server_args.enable_breakable_cuda_graph = bcg
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=defaults,
     ):
         reqs = build_warmup_reqs(
@@ -258,7 +258,7 @@ def test_torch_compile_prewarm_keeps_the_warmup_size(qwen21_server_args, tmp_pat
     qwen21_server_args.enable_torch_compile = True
     qwen21_server_args.is_arg_explicitly_set = lambda name: False
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=QwenImage21SamplingParams(),
     ):
         reqs = build_warmup_reqs(

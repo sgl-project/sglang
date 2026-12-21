@@ -46,6 +46,7 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.weight_cache import load_diff, validator
 from sglang.srt.weight_cache.config import (
     build_load_spec,
+    check_export_placement,
     path_checkpoint_id,
     require_checkpoint_loader,
     snapshot_support,
@@ -57,7 +58,11 @@ from sglang.srt.weight_cache.coordinator import (
 )
 from sglang.srt.weight_cache.schema import LoadSpec, SnapshotManifest, StorageMeta
 from sglang.srt.weight_cache.transport import WeightTransport
-from sglang.srt.weight_cache.utils import MetaDeviceGuard, resolve_load_group
+from sglang.srt.weight_cache.utils import (
+    MetaDeviceGuard,
+    load_format_identity,
+    resolve_load_group,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.configs.device_config import DeviceConfig
@@ -169,17 +174,6 @@ def _shares_marker(group: Optional[GroupCoordinator]) -> bool:
     return group is not None and group.world_size > 1
 
 
-def _format_identity(fmt: Any) -> tuple[str, str]:
-    """Canonical (kind, value) identity for a LoadFormat enum, string, or loader class."""
-    if isinstance(fmt, LoadFormat):
-        return ("format", fmt.value)
-    if isinstance(fmt, str):
-        return ("format", LoadFormat(fmt.lower()).value)
-    if isinstance(fmt, type):
-        return ("class", f"{fmt.__module__}.{fmt.__qualname__}")
-    raise ValueError(f"Unsupported load format {fmt!r}")
-
-
 def _group_tag(spec: LoadSpec, *, shared: bool) -> str:
     """The key of a publication's commit marker (see _shares_marker)."""
     return spec.digest(include_rank=False) if shared else spec.digest()
@@ -275,7 +269,7 @@ class SnapshotLoader(BaseModelLoader):
     def _check_raw_fallback(
         self, *, spec: LoadSpec, device_config: DeviceConfig
     ) -> None:
-        """Before a refused load goes raw: raise if this source already holds this
+        """Before any raw fallback, raise if this source already holds this
         GPU's weights for the load, as an external daemon may; a second, raw copy
         may not fit. A source that cannot hold them has nothing to check."""
 
@@ -471,11 +465,17 @@ class SnapshotLoader(BaseModelLoader):
             payload=LookupResult(found=manifest is not None, extra=extra),
         )
         if not all(r.found for r in results):
-            self.close()  # the version left before every rank found it
-            return None
+            return None  # Release any hit in the collective fallback check.
         if len({r.extra for r in results}) > 1:
             self.close()
-            raise RuntimeError("Ranks found the snapshot with different source details")
+            assert group is not None
+            details = "\n".join(
+                f"[rank {rank}] {result.extra!r}"
+                for rank, result in zip(group.ranks, results)
+            )
+            raise RuntimeError(
+                f"Ranks found the snapshot with different source details:\n{details}"
+            )
         return manifest
 
     def _reset_load_state(self) -> None:
@@ -511,9 +511,7 @@ class SnapshotLoader(BaseModelLoader):
             )
             raw_only = snapshot_support(spec)
             version: Optional[str] = None
-            if raw_only is not None:
-                self._check_raw_fallback(spec=spec, device_config=device_config)
-            elif leader:
+            if raw_only is None and leader:
                 version = self._read_committed_version(
                     spec=spec, shared_marker=_shares_marker(group)
                 )
@@ -521,7 +519,9 @@ class SnapshotLoader(BaseModelLoader):
                 group_spec_digest=spec.digest(include_rank=False),
                 eligible=raw_only is None,
                 owner=bool(self._owner),
-                fallback_format=_format_identity(self.load_config.fallback_load_format),
+                fallback_format=load_format_identity(
+                    self.load_config.fallback_load_format
+                ),
             )
             payload = SelectedVersion(version=version)
         except Exception as e:
@@ -582,16 +582,27 @@ class SnapshotLoader(BaseModelLoader):
         maps = False
         preloaded_bytes = 0
         exported: Optional[Exported] = None
-        try:
-            if manifest is None:
-                model, exported = self._load_raw(
-                    model_config=model_config,
-                    device_config=device_config,
-                    spec=spec,
-                    raw_only=raw_only,
-                )
-                origin = WeightsOrigin.RAW
-            else:
+        if manifest is None:
+            # A peer may have missed after this rank found the version. Release
+            # the hit and let every source veto a second copy on its device.
+            def prepare_raw() -> None:
+                self.close()
+                self._check_raw_fallback(spec=spec, device_config=device_config)
+
+            self._sync_call(
+                group=group, fn=prepare_raw, what="Raw fallback check failed"
+            )
+            # A raw loader may run its own collectives. On failure, exit
+            # immediately so peers blocked inside the loader can unwind.
+            model, exported = self._load_raw(
+                model_config=model_config,
+                device_config=device_config,
+                spec=spec,
+                raw_only=raw_only,
+            )
+            origin = WeightsOrigin.RAW
+        else:
+            try:
                 assert prepared is not None
                 skeleton, constructed = prepared
                 model, maps, preloaded_bytes = self._load_snapshot(
@@ -602,9 +613,9 @@ class SnapshotLoader(BaseModelLoader):
                     device_config=device_config,
                 )
                 origin = WeightsOrigin.SNAPSHOT
-        except Exception as e:
-            logger.exception("Model load failed")
-            error = repr(e)
+            except Exception as e:
+                logger.exception("Snapshot load failed")
+                error = repr(e)
 
         _, results = self._sync_payload(
             group=group,
@@ -631,13 +642,15 @@ class SnapshotLoader(BaseModelLoader):
     def load_model(
         self, *, model_config: ModelConfig, device_config: DeviceConfig
     ) -> nn.Module:
-        """Collective over resolve_load_group(self.load_config.load_group);
-        returns on every rank or raises on every rank.
+        """Collective over resolve_load_group(self.load_config.load_group).
+
+        Snapshot errors are reported on every rank. Raw loader exceptions
+        propagate immediately because peers may be in loader collectives.
 
         1. spec = build_load_spec(...); the leader reads the marker -> version | None
         2. sync_ranks(agree=spec.digest(include_rank=False), payload=version)
         3. hit:  find -> skeleton -> check_install -> fetch -> install -> validate
-           miss: fallback loader (owner: construct, record, load, export)
+           miss: agree on fallback -> raw loader (owner: construct, record, load, export)
         4. sync_ranks(result)
         Sets origin, preloaded_weights_bytes, and has_shared_weights.
         """
@@ -702,7 +715,7 @@ class SnapshotLoader(BaseModelLoader):
         }
 
     def _prepare_publish(
-        self, *, exported: Exported, leader: bool
+        self, *, spec: LoadSpec, exported: Exported, leader: bool
     ) -> tuple[
         Optional[WeightTransport],
         dict[str, StorageMeta],
@@ -716,6 +729,7 @@ class SnapshotLoader(BaseModelLoader):
         transport: Optional[WeightTransport] = None
         storages_meta: dict[str, StorageMeta] = {}
         try:
+            check_export_placement(spec)
             # A transport may consume these storages even if it fails partway.
             storages_meta = self._build_storages_meta(exported)
             transport = self._make_transport()
@@ -814,7 +828,7 @@ class SnapshotLoader(BaseModelLoader):
         group_tag = _group_tag(spec, shared=_shares_marker(group))
         tag = spec.digest()
         transport, storages_meta, source, plan, error = self._prepare_publish(
-            exported=exported, leader=leader
+            spec=spec, exported=exported, leader=leader
         )
 
         version: Optional[str] = None

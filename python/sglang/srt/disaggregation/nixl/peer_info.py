@@ -37,6 +37,7 @@ class KVXferPreparedSegment(msgspec.Struct, frozen=True):
     src_layout: str
     dst_layout: str
     dst_num_slots: int
+    num_entries: int = 0
 
 
 class TransferInfo(msgspec.Struct):

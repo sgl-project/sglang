@@ -229,9 +229,8 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
 
         The budgets are what the owner and each window (by sub-pool name) have
         left once decode headroom and retraction are reserved. Separate buffers
-        check each side against its own budget, which already holds what
-        ``evictable`` could free; state slots live in a pool of their own. A
-        pool cutting every side from one buffer overrides this.
+        include eviction credit in each budget and keep state slots in a
+        separate pool. Shared pools use `ChainPrefillBudget.admits`.
         """
         demand = demand.checked(self.window_pool_names())
         budgets = window_budget_tokens or {}
@@ -240,30 +239,6 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
             for name, tokens in demand.window_tokens.items()
             if name in budgets
         )
-
-    def admit_preallocation(
-        self,
-        tree_cache,
-        admission: KVDemand,
-        take: KVDemand,
-        *,
-        evictable: Mapping[str, int],
-        full_budget_tokens: int,
-        window_budget_tokens: Optional[Mapping[str, int]] = None,
-    ) -> bool:
-        """Whether a decode-node preallocation is admitted (``admission``,
-        with its decode reservation) and its rows (``take``) can be taken
-        now. The budgets credit what ``evictable`` could free, so the take is
-        reclaimed before admitting; on a shortfall the request takes nothing,
-        though the reclaim may already have evicted some cache."""
-        if not self.prealloc_fits(
-            admission,
-            evictable=evictable,
-            full_budget_tokens=full_budget_tokens,
-            window_budget_tokens=window_budget_tokens,
-        ):
-            return False
-        return self.reclaim_for_prealloc(tree_cache, take) is None
 
     def get_extend_allocation_demand(
         self,
@@ -425,9 +400,12 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         raise NotImplementedError("alloc_decode is only for paged allocator")
 
     def resize(self, config) -> None:
-        self.size = config.max_total_num_tokens
+        # Under DCP an allocator page spans attn_dcp_size pool pages (its ids are
+        # widened), so its capacity is the pool rows scaled by that ratio.
+        widen = self.page_size // self._kvcache.page_size
+        self.size = config.max_total_num_tokens * widen
         if self.page_size > 1:
-            self.num_pages = config.max_total_num_tokens // self.page_size
+            self.num_pages = self.size // self.page_size
         self.clear()
 
     @abc.abstractmethod

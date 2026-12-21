@@ -1175,8 +1175,11 @@ def _flash_attn_fwd(
                 and window_size_left + window_size_right + 1 == rel_extent
             )
         ), "for relative bias, require causal or window length == rel_extent"
+        # SM120 loads the bias tile with ldmatrix, so it stages all tile_m rows.
         tile_bias = (
-            (seqlen_q_packgqa + 7) // 8 * 8 if seqlen_q_packgqa < tile_m else tile_m
+            (seqlen_q_packgqa + 7) // 8 * 8
+            if seqlen_q_packgqa < tile_m and arch_forward_host is None
+            else tile_m
         )
     if rel_bias is not None and rel_bias_presheared:
         # The caller already wrote the sheared layout this call's shear step

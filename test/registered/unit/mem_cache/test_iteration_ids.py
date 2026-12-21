@@ -81,6 +81,17 @@ def _reference(req_to_token, rows, lens, v2p, width):
     return out
 
 
+def _track_table_builds(field):
+    builds = []
+    real = runner_ids.build_kv_read_table
+
+    def counting(**kwargs):
+        builds.append(kwargs[field])
+        return real(**kwargs)
+
+    return builds, counting
+
+
 class TestIterationIds(CustomTestCase):
     def setUp(self):
         # `RunnerIds.__init__` reads `attn_dcp_size`, a derived
@@ -331,18 +342,22 @@ class TestIterationIds(CustomTestCase):
         self.assertEqual(own_plan(ForwardMode.EXTEND, spec).read_extent, 0)
         self.assertEqual(own_plan(ForwardMode.DECODE, None).read_extent, 0)
 
+    def _reference_table(self, width):
+        return _reference(
+            self.req_to_token,
+            self.rpi,
+            self.seq_lens + 1,
+            self.allocator.full_v2p_page_table,
+            width,
+        )
+
     def test_a_captured_first_reader_holds_the_table(self):
         """When the plan's first reader is a captured table, the table is built
         in that buffer -- no table of the plan's own, no copy -- and serves the
         plan's other readers; the same buffer again is left alone, and another
         captured reader copies it rather than building again; an eager reader
         of the batch takes the batch's rows of it."""
-        builds = []
-        real = runner_ids.build_kv_read_table
-
-        def counting(**kwargs):
-            builds.append(kwargs["out"])
-            return real(**kwargs)
+        builds, counting = _track_table_builds("out")
 
         bs = int(self.rpi.numel())
         captured = torch.full((bs + 1, 8), 7, dtype=torch.int32)
@@ -361,13 +376,7 @@ class TestIterationIds(CustomTestCase):
             self.assertEqual(eager.row_ids.numel(), bs)
             self.assertEqual(eager.ids.data_ptr(), captured.data_ptr())
             width = table.ids.shape[1]
-            reference = _reference(
-                self.req_to_token,
-                self.rpi,
-                self.seq_lens + 1,
-                self.allocator.full_v2p_page_table,
-                width,
-            )
+            reference = self._reference_table(width)
             self.assertTrue(torch.equal(captured[:bs, :width], reference))
             self.assertEqual(int(captured[bs, :width].abs().sum()), 0)  # padded lane
             self.assertTrue(bool((captured[:, width:] == 7).all()))  # past the width
@@ -380,12 +389,7 @@ class TestIterationIds(CustomTestCase):
     def test_a_captured_table_bounds_a_build_without_host_lengths(self):
         """Without host lengths, a captured first reader narrower than a row
         has the table built in its own buffer, to its width."""
-        builds = []
-        real = runner_ids.build_kv_read_table
-
-        def counting(**kwargs):
-            builds.append(kwargs["out"])
-            return real(**kwargs)
+        builds, counting = _track_table_builds("out")
 
         bs = int(self.rpi.numel())
         row_pages = -(-self.req_to_token.shape[1] // _PS)
@@ -402,23 +406,12 @@ class TestIterationIds(CustomTestCase):
         self.assertEqual(len(builds), 1)
         self.assertEqual(builds[0].data_ptr(), captured.data_ptr())
         self.assertEqual(builds[0].shape[1], captured.shape[1])
-        reference = _reference(
-            self.req_to_token,
-            self.rpi,
-            self.seq_lens + 1,
-            self.allocator.full_v2p_page_table,
-            captured.shape[1],
-        )
+        reference = self._reference_table(captured.shape[1])
         self.assertTrue(torch.equal(captured[:bs], reference))
         self.assertEqual(int(captured[bs].abs().sum()), 0)  # padded lane
 
     def test_read_table_is_built_once_and_padded_by_copy(self):
-        builds = []
-        real = runner_ids.build_kv_read_table
-
-        def counting(**kwargs):
-            builds.append(kwargs["v2p"])
-            return real(**kwargs)
+        builds, counting = _track_table_builds("v2p")
 
         with patch.object(runner_ids, "build_kv_read_table", counting):
             plan = self._plan(read_extent=1)
@@ -436,13 +429,7 @@ class TestIterationIds(CustomTestCase):
             self.assertTrue(torch.equal(padded_swa.ids[:2], swa.ids))
             self.assertEqual(int(padded_swa.ids[2:].abs().sum()), 0)
         # The rows cover `seq_lens + read_extent`.
-        reference = _reference(
-            self.req_to_token,
-            self.rpi,
-            self.seq_lens + 1,
-            self.allocator.full_v2p_page_table,
-            table.ids.shape[1],
-        )
+        reference = self._reference_table(table.ids.shape[1])
         self.assertTrue(torch.equal(table.ids, reference))
 
     def test_a_compact_draft_reads_its_own_rows_over_the_shared_writes(self):
