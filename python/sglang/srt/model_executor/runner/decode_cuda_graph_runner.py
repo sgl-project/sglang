@@ -276,8 +276,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     in-place verify IDs independently of their staged metadata slots.
     """
 
-    # A retired runner may still be retained by an adaptive runtime state.
-    _retired: bool = False
     _restage_skip = False
     _staged_inputs = None
     # Unlimited-OCR v2 decode input/output relay; None for every other model.
@@ -978,8 +976,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def can_run_graph(self, forward_batch: ForwardBatch):
-        if self._retired:
-            return False
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
         # Disable for token embedding overrides (dynamic per-request)

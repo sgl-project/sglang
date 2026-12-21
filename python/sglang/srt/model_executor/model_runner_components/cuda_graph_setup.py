@@ -39,6 +39,7 @@ from sglang.srt.model_executor.hook_manager import register_forward_hooks
 from sglang.srt.model_executor.runner import (
     BaseCudaGraphRunner,
     BaseRunner,
+    DecodeCudaGraphRunner,
     EagerRunner,
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
@@ -431,6 +432,10 @@ def recapture_elastic_cuda_graph(
     return capture
 
 
+def _retired_decode_can_run_graph(forward_batch) -> bool:
+    return False
+
+
 def release_decode_cuda_graph(
     *, decode_runner: Optional[BaseRunner], eager_runner: EagerRunner
 ) -> None:
@@ -442,7 +447,10 @@ def release_decode_cuda_graph(
         # Break the owning cycle without invalidating saved runners.
         if getattr(backend, "_cuda_graph_runner", None) is decode_runner:
             backend._cuda_graph_runner = None
-        decode_runner._retired = True
+        # Saved adaptive states may retain this runner. Disable its admission
+        # once, at retirement, without adding a check to live decode batches.
+        if isinstance(decode_runner, DecodeCudaGraphRunner):
+            decode_runner.can_run_graph = _retired_decode_can_run_graph
         current_platform.synchronize()
 
 

@@ -237,6 +237,12 @@ def test_release_decode_runner_from_frozen_heap():
             pass
 
         class Graph:
+            def raw_cuda_graph(self):
+                return 0
+
+            def raw_cuda_graph_exec(self):
+                return 0
+
             def reset(self):
                 pass
 
@@ -319,6 +325,12 @@ def test_retired_decode_runner_falls_back_to_eager(monkeypatch, disable_padding)
     )
 
     class Graph:
+        def raw_cuda_graph(self):
+            return 0
+
+        def raw_cuda_graph_exec(self):
+            return 0
+
         def reset(self):
             pass
 
@@ -375,11 +387,16 @@ def test_retired_decode_runner_falls_back_to_eager(monkeypatch, disable_padding)
     active_owner.decode_cuda_graph_runner = None
     active_owner.decode_cuda_graph_runner = saved_state.decode_cuda_graph_runner
     saved_runner = active_owner.decode_cuda_graph_runner
+    assert type(saved_runner) is DecodeCudaGraphRunner
     assert saved_runner.backend is original_backend
     assert original_backend._cuda_graph_runner is None
     assert not original_backend._graphs
     assert not saved_runner.can_run_graph(forward_batch)
-    assert make_runner().can_run_graph(forward_batch)
+    assert "can_run_graph" in saved_runner.__dict__
+    fresh_runner = make_runner()
+    assert "can_run_graph" not in fresh_runner.__dict__
+    assert fresh_runner.can_run_graph.__func__ is DecodeCudaGraphRunner.can_run_graph
+    assert fresh_runner.can_run_graph(forward_batch)
 
     cuda_graph_setup.release_decode_cuda_graph(
         decode_runner=saved_runner, eager_runner=object()
