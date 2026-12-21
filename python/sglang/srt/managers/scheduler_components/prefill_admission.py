@@ -38,7 +38,7 @@ budgets. Nothing here depends on the schedule policy."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -261,9 +261,6 @@ class PrefillAdder:
         # Fixed pools keep a spare row even without speculation. Shared
         # pools already price the exact FULL demand in request_demand.
         self._decode_reserve = 0 if token_to_kv_pool_allocator.pools_share_memory else 1
-        self._spec_reserve = max(
-            0, decode_reserve(get_decode_ahead()) - self._decode_reserve
-        )
         self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
         self.new_chunked_req = None
         # The unfinished chunked request could not run this pass; only one is
@@ -416,7 +413,7 @@ class PrefillAdder:
     ) -> tuple[bool, Optional[int]]:
         """Whether ``req`` is admitted, and the chunk limit it is priced at; a
         whole-request budget may admit at a smaller limit than ``chunk_limit``.
-        A request of an exact length (`exact_length`) on a budget that
+        A request of an exact length (`_exact_length`) on a budget that
         `projects_decodes` runs the exact decodes to their ends, fewest left
         first, instead of charging them all at once."""
 
@@ -872,8 +869,19 @@ class PrefillAdder:
             if (rest := len(r.full_untruncated_fill_ids) - r.extend_end) > 0
         )
         prompt_tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
+        paged = self._storage_tokens(prompt_tokens, prefix_tokens=0)
+        if req.retracted_stain and req.output_ids:
+            # Replayed output is already part of the original decode budget.
+            # Its last page can take more output before we need another page.
+            # Keep the original prompt rounding and the per-request spare page.
+            replayed = min(prompt_tokens, len(req.output_ids))
+            paged = min(
+                paged,
+                self._storage_tokens(prompt_tokens - replayed, prefix_tokens=0)
+                + replayed,
+            )
         return (
-            self._storage_tokens(prompt_tokens, prefix_tokens=0)
+            paged
             + self.per_req_token_overhead
             + self.memory_budget.request_slot_reserve(req)
             + rests
@@ -895,12 +903,16 @@ class PrefillAdder:
         return [r for r in self.running_batch.reqs if not r.finished()]
 
     def _exact_length(self, req: Req) -> bool:
-        return self.rem_block_tokens is None and self.exact_length(req)
+        return self.projects_exact_length(
+            req, block_mode=self.rem_block_tokens is not None
+        )
 
     @staticmethod
-    def exact_length(req: Req) -> bool:
-        """Whether the output length is known. Beam rows finish as a group."""
-        return req.sampling_params.ignore_eos and req.beam_group is None
+    def projects_exact_length(req: Req, *, block_mode: bool) -> bool:
+        """Block and beam requests do not grow one token per row per step."""
+        return (
+            not block_mode and req.sampling_params.ignore_eos and req.beam_group is None
+        )
 
     def _tokens_left(self, req: Req) -> int:
         return req.sampling_params.max_new_tokens - len(req.output_ids)
@@ -913,6 +925,17 @@ class PrefillAdder:
             for r in reqs
             if self._exact_length(r) and (t := self._tokens_left(r)) > 0
         )
+
+    @cached_property
+    def _spec_reserve(self) -> int:
+        # Only the first projected decode in this pass needs the lookup.
+        # Shared pools already sampled the same value for window retirement.
+        ahead = (
+            self.memory_budget.retirement.decode_retire_lag
+            if self.memory_budget.prices_by_demand
+            else get_decode_ahead()
+        )
+        return max(0, decode_reserve(ahead) - self._decode_reserve)
 
     def _extra_reserve(self, req: Req) -> int:
         # A running decode with one token left still takes a step. A fresh
@@ -950,14 +973,15 @@ class PrefillAdder:
                 if shares_prefixes
                 else 0
             )
+            tokens_left = self._tokens_left(r) if self._exact_length(r) else 0
             requests.append(
                 DecodingRequest(
-                    tokens_left=(self._tokens_left(r) if self._exact_length(r) else 0),
+                    tokens_left=tokens_left,
                     private_tokens=len(r.origin_input_ids)
                     + len(r.output_ids)
                     - tree_tokens,
                     prefix_path=path,
-                    extra_reserve=self._extra_reserve(r),
+                    extra_reserve=self._extra_reserve(r) if tokens_left > 0 else 0,
                 )
             )
         return requests

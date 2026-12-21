@@ -959,6 +959,50 @@ class TestPrefillAdder(CustomTestCase):
                         expected = new + (31 if new > 1 else 1)
                         self.assertEqual(projection.peak_tokens(), expected)
 
+    def test_speculative_retract_reuses_replay_page(self):
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+        with get_context().override_server_args(
+            speculative_algorithm="DFLASH",
+            speculative_num_draft_tokens=16,
+            page_size=16,
+        ):
+            req = Req(
+                "replay",
+                None,
+                array("q", range(4016)),
+                SamplingParams(max_new_tokens=27, ignore_eos=True),
+            )
+            req.refresh_fill_ids()
+            adder = self.create_adder(page_size=16)
+            _add_req(adder, req)
+            self.assertIn(req, adder.can_run_list)
+            req.output_ids.extend([1] * 5)
+            req.reset_for_retract()
+            req.refresh_fill_ids()
+            resumed = self.create_adder(page_size=16)
+            for check in (resumed._decode_bound, resumed._decode_projection):
+                projection = check(req)
+                self.assertEqual(
+                    projection.paged_input + projection.peak_tokens(), 4090
+                )
+            _add_req(resumed, req)
+            self.assertIn(req, resumed.can_run_list)
+
+    def test_no_decode_ahead_lookup_without_projection(self):
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+        with patch.object(prefill_admission, "get_decode_ahead") as lookup:
+            adder = self.create_adder()
+            adder.memory_budget.projects_decodes = False
+            req = self.create_shared_req("unprojected", max_new_tokens=17)
+            req.sampling_params.ignore_eos = True
+            _add_req(adder, req)
+            self.assertIn(req, adder.can_run_list)
+            lookup.assert_not_called()
+
     def test_last_decode_step_and_prefill_only_token_share_a_batch(self):
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         running = self.create_mock_req(
@@ -968,11 +1012,14 @@ class TestPrefillAdder(CustomTestCase):
         for req in (running, handoff):
             req.sampling_params.ignore_eos = True
             req.origin_input_ids = req.full_untruncated_fill_ids = [0] * 12
-        with patch.object(prefill_admission, "get_decode_ahead", return_value=32):
+        with patch.object(
+            prefill_admission, "get_decode_ahead", return_value=32
+        ) as lookup:
             adder = self.create_adder(self.create_running_batch([running]))
             # Only the running request still needs a speculative allocation.
             self.assertEqual(adder._decode_bound(handoff).peak_tokens(), 32 + 2)
             self.assertEqual(adder._decode_projection(handoff).peak_tokens(), 32 + 2)
+            lookup.assert_called_once_with()
 
     def test_a_later_admitted_request_is_in_the_next_projection(self):
         """An ignore-EOS request's decode projection counts every request

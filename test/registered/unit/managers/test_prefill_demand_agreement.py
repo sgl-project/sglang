@@ -400,7 +400,7 @@ class TestMemoryClip(_AdderCase):
                 ),
                 patch(
                     "sglang.srt.managers.scheduler_components.prefill_admission.get_decode_ahead",
-                    return_value=32,
+                    side_effect=AssertionError("reuse the chain's decode lag"),
                 ),
             ):
                 limit = allocator.max_new_tokens_for_memory(

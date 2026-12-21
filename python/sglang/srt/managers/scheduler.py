@@ -3695,7 +3695,10 @@ class Scheduler(
             decode_retire_lag=retirement.decode_retire_lag,
             projection_headroom=(
                 max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
-                if PrefillAdder.exact_length(req)
+                if self.disaggregation_mode != DisaggregationMode.DECODE
+                and PrefillAdder.projects_exact_length(
+                    req, block_mode=blocks is not None
+                )
                 else None
             ),
             eviction_interval=retirement.eviction_interval,

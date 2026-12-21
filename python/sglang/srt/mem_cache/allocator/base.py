@@ -45,6 +45,8 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     # Whether every pool takes its rows from one shared memory, so the prefix
     # cache reclaims an allocation's demand as one; else each pool is its own.
     pools_share_memory = False
+    # A pure sliding-window pool has no FULL band to project.
+    supports_decode_projection = True
     # Ids handed out index a virtual space the allocator translates to physical
     # rows (a unified pool's chain), not the pool's rows themselves.
     hands_out_virtual_ids = False
@@ -194,7 +196,7 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         room = token_capacity - paged_input - self.page_size
         reserve = decode_reserve(decode_retire_lag)
         budget = room
-        if projection_headroom is not None:
+        if self.supports_decode_projection and projection_headroom is not None:
             # Invert PrefillBudget._future_fits, including its strict comparison.
             budget = math.floor(room / projection_headroom)
             if (
