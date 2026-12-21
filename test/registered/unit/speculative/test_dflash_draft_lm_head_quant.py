@@ -388,35 +388,40 @@ def test_worker_maybe_build_draft_sampler_wiring():
     )
 
     def make_worker(*, selector=None, lilicorr=None, dtype=None):
-        worker = object.__new__(worker_mod.DFlashWorkerV2)
-        worker._target_tp_rank = 0
-        worker.block_size = 4
-        worker.device = "cpu"
-        worker.selector = selector
-        worker.lilicorr = lilicorr
-        worker.corrector = None
-        worker._is_domino = False
-        worker._megakernel_dflash_runtime = None
-        worker._selector_sampling_enabled = False
-        worker._lilicorr_sampling_enabled = False
-        worker._acceptance_estimator = None
-        worker._fused_select = None
-        worker._draft_lm_head_dtype = dtype
-        worker._lilicorr_lm_head_cache = None
-        worker._sampling_lm_head = lm_head
-        worker.draft_model = SimpleNamespace(lm_head=None, draft_lm_head_cache=None)
-        worker.draft_model_runner = SimpleNamespace(
-            sampling_params_pool=SimpleNamespace(table=object())
-        )
-        worker._target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(
-                model=SimpleNamespace(
-                    lm_head=lm_head,
-                    get_input_embeddings=lambda: lm_head,
+        # Bind the unbound method to a stand-in rather than skip __init__ via __new__.
+        return SimpleNamespace(
+            _selector_sampler_cls=worker_mod.DFlashWorkerV2._selector_sampler_cls,
+            _target_tp_rank=0,
+            block_size=4,
+            device="cpu",
+            selector=selector,
+            lilicorr=lilicorr,
+            corrector=None,
+            _is_domino=False,
+            _megakernel_dflash_runtime=None,
+            _selector_sampling_enabled=False,
+            _lilicorr_sampling_enabled=False,
+            _acceptance_estimator=None,
+            _fused_select=None,
+            _draft_lm_head_dtype=dtype,
+            _lilicorr_lm_head_cache=None,
+            _sampling_lm_head=lm_head,
+            draft_model=SimpleNamespace(lm_head=None, draft_lm_head_cache=None),
+            draft_model_runner=SimpleNamespace(
+                sampling_params_pool=SimpleNamespace(table=object()),
+            ),
+            _target_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(
+                    model=SimpleNamespace(
+                        lm_head=lm_head,
+                        get_input_embeddings=lambda: lm_head,
+                    )
                 )
-            )
+            ),
         )
-        return worker
+
+    def build(worker):
+        return worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker)
 
     fake_exec = SimpleNamespace(
         graph=SimpleNamespace(
@@ -437,7 +442,7 @@ def test_worker_maybe_build_draft_sampler_wiring():
                 return_value=expected_cache,
             ) as prep_mock,
         ):
-            sampler = worker._maybe_build_draft_sampler()
+            sampler = build(worker)
         assert isinstance(sampler, worker_mod._DflashDraftSampler)
         assert sampler.quant_lm_head is expected_cache
         if flag is None:
@@ -465,18 +470,14 @@ def test_worker_maybe_build_draft_sampler_wiring():
 
     # 2. Selector path wires draft_model.lm_head and draft_model.draft_lm_head_cache.
     selector_worker = make_worker(selector=object(), dtype="nvfp4")
+    selector_worker._selector_sampler_cls = mock.Mock(return_value="selector_sampler")
     with (
         mock.patch.object(worker_mod, "get_exec", return_value=fake_exec),
         mock.patch.object(
             worker_mod, "prepare_dflash_draft_lm_head", return_value=fake_cache
         ) as prep_mock,
-        mock.patch.object(
-            worker_mod.DFlashWorkerV2,
-            "_selector_sampler_cls",
-            return_value="selector_sampler",
-        ),
     ):
-        assert selector_worker._maybe_build_draft_sampler() == "selector_sampler"
+        assert build(selector_worker) == "selector_sampler"
     assert selector_worker.draft_model.lm_head is lm_head
     assert selector_worker.draft_model.draft_lm_head_cache is fake_cache
     prep_mock.assert_called_once_with(
@@ -486,19 +487,17 @@ def test_worker_maybe_build_draft_sampler_wiring():
     # 2b. Selector with fused_select active skips preparation and logs a warning.
     fused_worker = make_worker(selector=object(), dtype="nvfp4")
     fused_worker._fused_select = object()
+    fused_worker._selector_sampler_cls = mock.Mock(
+        return_value="fused_selector_sampler"
+    )
     with (
         mock.patch.object(worker_mod, "get_exec", return_value=fake_exec),
         mock.patch.object(
             worker_mod, "prepare_dflash_draft_lm_head", return_value=fake_cache
         ) as prep_mock,
-        mock.patch.object(
-            worker_mod.DFlashWorkerV2,
-            "_selector_sampler_cls",
-            return_value="fused_selector_sampler",
-        ),
         mock.patch.object(worker_mod.logger, "warning") as warn_mock,
     ):
-        assert fused_worker._maybe_build_draft_sampler() == "fused_selector_sampler"
+        assert build(fused_worker) == "fused_selector_sampler"
     assert fused_worker.draft_model.draft_lm_head_cache is None
     prep_mock.assert_not_called()
     warn_mock.assert_called_once()
@@ -516,7 +515,7 @@ def test_worker_maybe_build_draft_sampler_wiring():
         ) as prep_mock,
         mock.patch.object(worker_mod.logger, "warning") as warn_mock,
     ):
-        bound = runtime_worker._maybe_build_draft_sampler()
+        bound = build(runtime_worker)
     assert isinstance(bound, worker_mod._BoundRuntimeDraftSampler)
     assert bound.runtime_sampler is runtime_sampler
     assert runtime_worker.draft_model.draft_lm_head_cache is None
@@ -534,7 +533,7 @@ def test_worker_maybe_build_draft_sampler_wiring():
             worker_mod, "build_lilicorr_draft_sampler", return_value="lilicorr_sampler"
         ) as build_mock,
     ):
-        assert lilicorr_worker._maybe_build_draft_sampler() == "lilicorr_sampler"
+        assert build(lilicorr_worker) == "lilicorr_sampler"
     prep_mock.assert_called_once_with(
         lm_head, "fp8", num_org=32, is_quantized=False, has_org_vocab=True
     )
