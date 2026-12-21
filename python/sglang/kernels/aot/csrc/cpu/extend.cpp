@@ -81,28 +81,28 @@ void extend_attention_kernel_impl(
 
   const int num_groups = num_heads / num_heads_kv;
   TORCH_CHECK(num_groups * num_heads_kv == num_heads);
-  // Number of blocks along M.
+
+  // number of blocks along M
   int MB = div_up(max_len_extend, BLOCK_M);
   const int score_m = use_swa_micro_m ? MICRO_M : BLOCK_M;
 
-  // Parallelize over [batch, head, M block].
+  // parallel on [batches, num_heads, BM]
   at::parallel_for(0, batches * num_heads * MB, 0, [&](int begin, int end) {
     const int tid = at::get_thread_num();
-    // s_i: [BLOCK_M, BLOCK_N]
+    // s_i: [score_m, BLOCK_N]
     float* __restrict__ s_i = reinterpret_cast<float*>((char*)(buffer) + tid * buffer_size_per_thread);
     // v_prime: [BLOCK_M, head_size_v]
-    // Micro-tiles reuse a smaller score buffer.
     float* v_prime = s_i + score_m * BLOCK_N;
     // s_prime and m_prime: [BLOCK_M] online-softmax state
     float* s_prime = v_prime + int64_t(BLOCK_M) * head_size_v;
     float* m_prime = s_prime + BLOCK_M;
-    // s_delta: [BLOCK_M, BLOCK_N]
+    // s_delta: [score_m, BLOCK_N]
     scalar_t* __restrict__ s_delta = reinterpret_cast<scalar_t*>(m_prime + BLOCK_M);
-    // we use same buffer for packed key and value
+    // K and V share packing storage unless both must stay live across micro-tiles.
     const int ldb_tmp = std::max(head_size, head_size_v);
     scalar_t* __restrict__ Btmp = reinterpret_cast<scalar_t*>(s_delta + score_m * BLOCK_N);
     scalar_t* Vtmp = use_swa_micro_m ? Btmp + int64_t(BLOCK_N) * head_size : Btmp;
-    // Initialize the packing buffer once per thread to prevent NaNs in padding.
+    // init Btmp just once for each thread to prevent NaN
     fill_stub(Btmp, 0.f, BLOCK_N * (use_swa_micro_m ? head_size + head_size_v : ldb_tmp));
     fill_stub(s_delta, 0.f, score_m * BLOCK_N);
 
@@ -110,7 +110,7 @@ void extend_attention_kernel_impl(
     data_index_init(begin, bs, batches, head_id, num_heads, mb, MB);
     for (int i = begin; i < end; ++i) {
       // seq_len = prefix + extend
-      const int head_kv_id = head_id / num_groups;
+      int head_kv_id = head_id / num_groups;
       int seq_len = seq_lens[bs];
       int seq_len_extend = extend_seq_lens[bs];
       int seq_len_prefix = seq_len - seq_len_extend;
@@ -146,7 +146,7 @@ void extend_attention_kernel_impl(
         continue;
       }
 
-      // Initialize online-softmax state for this query tile.
+      // init v', s' and m'
       fill_stub(v_prime, 0.f, m_size * head_size_v);
       fill_stub(s_prime, 0.f, m_size);
       fill_stub(m_prime, -std::numeric_limits<scalar_t>::infinity(), m_size);
@@ -300,7 +300,7 @@ void extend_attention_kernel_impl(
             s_prime[row] += std::exp(sinks[head_id] - m_prime[row]);
           }
           float s = 1 / s_prime[row];
-          copy_stub<scalar_t>(out_ptr + row * o_strideM, v_prime + int64_t(row) * head_size_v, s, head_size_v);
+          copy_stub<scalar_t>(out_ptr + row * o_strideM, v_prime + row * head_size_v, s, head_size_v);
         }
       };
 
@@ -597,7 +597,7 @@ void extend_attention_kernel_impl(
         }  // loop with seq_len_extend
       }
       store_output();
-      // Move to the next batch/head/M tile.
+      // move to the next index
       data_index_step(bs, batches, head_id, num_heads, mb, MB);
     }
     at::native::cpublas::brgemm_release();
@@ -615,7 +615,7 @@ resize_buffer(at::Tensor& buffer, int num_threads, int head_size, int head_size_
       int64_t(use_swa_micro_m ? MICRO_M : BLOCK_M) * BLOCK_N * (sizeof(float) + sizeof(uint16_t)) +
       /* v_prime + s_prime + m_prime */
       int64_t(BLOCK_M) * (int64_t(head_size_v) + 2) * sizeof(float) +
-      /* shared K/V packing buffer */
+      /* K/V packing buffer */
       int64_t(BLOCK_N) * (use_swa_micro_m ? int64_t(head_size) + head_size_v : std::max(head_size, head_size_v)) *
           sizeof(uint16_t);
 
