@@ -621,6 +621,7 @@ class TestByteTables(CustomTestCase):
                 self.tokenizer = tok
 
         with (
+            envs.SGLANG_DETOKENIZER_BYTE_TABLES.override(True),
             mock.patch.object(DetokenizerManager, "init_ipc_channels"),
             mock.patch.object(DetokenizerManager, "init_running_status"),
             mock.patch.object(DetokenizerManager, "init_request_dispatcher"),
@@ -632,7 +633,8 @@ class TestByteTables(CustomTestCase):
         detok = self._detok()
         with envs.SGLANG_DETOKENIZER_BYTE_TABLES.override(False):
             self.assertIsNone(detok._init_byte_tables())
-        self.assertIsNotNone(detok._init_byte_tables())
+        with envs.SGLANG_DETOKENIZER_BYTE_TABLES.override(True):
+            self.assertIsNotNone(detok._init_byte_tables())
 
 
 if __name__ == "__main__":
