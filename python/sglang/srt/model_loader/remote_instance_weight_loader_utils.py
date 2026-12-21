@@ -19,21 +19,6 @@ logger = logging.getLogger(__name__)
 NCCL_PARAM_NAMES_DIGEST_KEY = "nccl_param_names_digest"
 _WEIGHTS_CHECKER_TIMEOUT_S = 10
 _UNSUPPORTED_DIGEST_ACTION_MSG = f"Unsupported action={NCCL_PARAM_NAMES_DIGEST_KEY!r}"
-_MULTIMODAL_PROBE_PREFIXES = (
-    "visual.",
-    "vision.",
-    "vision_tower.",
-    "vision_model.",
-    "vision_encoder.",
-    "vision_embedder.",
-    "embed_vision.",
-    "audio.",
-    "audio_tower.",
-    "audio_encoder.",
-    "audio_tokenizer.",
-    "sound_encoder.",
-    "embed_audio.",
-)
 
 
 def _seed_admin_headers() -> dict:
@@ -47,7 +32,6 @@ def _seed_admin_headers() -> dict:
 
 class SeedParamDigestResult(msgspec.Struct, frozen=True):
     seed_digests: Optional[tuple[str, ...]] = None
-    seed_tp_size: Optional[int] = None
     error: Optional[str] = None
 
 
@@ -66,27 +50,6 @@ def _is_multi_dp(mapping: dict) -> bool:
     return (_is_plain_int(dp_size) and dp_size > 1) or (
         _is_plain_int(dp_rank) and dp_rank != 0
     )
-
-
-def select_vision_probe_param_name(model: nn.Module) -> Optional[str]:
-    """Return one small multimodal parameter name if ``model`` built a tower."""
-    cls_prefixes = getattr(type(model), "vision_weight_prefixes", None) or ()
-    candidates = [
-        (param.ndim > 1, param.numel(), name)
-        for name, param in model.named_parameters()
-        if param.numel() > 0
-        and ".base_layer." not in name
-        and not name.startswith("base_layer.")
-        and (
-            (cls_prefixes and name.startswith(cls_prefixes))
-            or name.removeprefix("model.")
-            .removeprefix("thinker.")
-            .startswith(_MULTIMODAL_PROBE_PREFIXES)
-        )
-    ]
-    if not candidates:
-        return None
-    return min(candidates)[2]
 
 
 def compute_nccl_param_names_digest(model: nn.Module) -> str:
@@ -117,8 +80,6 @@ def _parse_weights_checker_ranks(
     *,
     seed_url: str,
     endpoint: str,
-    required_keys: tuple[str, ...],
-    extract_digest: bool,
 ) -> SeedParamDigestResult:
     if not isinstance(data, dict) or data.get("success") is not True:
         return SeedParamDigestResult(error=f"Invalid JSON payload from {endpoint}")
@@ -159,21 +120,22 @@ def _parse_weights_checker_ranks(
         tp_rank = p_infos[0].get("tp_rank")
         tp_size = p_infos[0].get("tp_size")
         checksums = rank_entry.get("checksums")
+        digest = (
+            checksums.get(NCCL_PARAM_NAMES_DIGEST_KEY)
+            if isinstance(checksums, dict)
+            else None
+        )
         if (
             not _is_plain_int(tp_rank)
             or not _is_plain_int(tp_size)
             or tp_size < 1
             or not (0 <= tp_rank < tp_size)
-            or not isinstance(checksums, dict)
-            or any(
-                not isinstance(checksums.get(k), str) or not checksums.get(k)
-                for k in required_keys
-            )
+            or not isinstance(digest, str)
+            or not digest
         ):
             return SeedParamDigestResult(
                 error=f"Malformed rank digest entry from {endpoint}: {rank_entry!r}"
             )
-        digest = checksums[NCCL_PARAM_NAMES_DIGEST_KEY] if extract_digest else ""
         parsed_ranks.append((tp_rank, tp_size, digest))
 
     expected_tp_size = parsed_ranks[0][1]
@@ -190,111 +152,59 @@ def _parse_weights_checker_ranks(
         )
     parsed_ranks.sort(key=lambda item: item[0])
     return SeedParamDigestResult(
-        seed_digests=(
-            tuple(digest for _, _, digest in parsed_ranks) if extract_digest else None
-        ),
-        seed_tp_size=expected_tp_size,
+        seed_digests=tuple(digest for _, _, digest in parsed_ranks)
     )
 
 
 def get_remote_instance_nccl_param_names_digest(
     seed_ip: str,
     seed_port: int,
-    *,
-    client_skipped_vision: bool = False,
-    vision_probe_name: Optional[str] = None,
 ) -> SeedParamDigestResult:
     seed_url = NetworkAddress(seed_ip, seed_port).to_url()
     endpoint = f"{seed_url}/weights_checker"
-    headers = _seed_admin_headers()
     try:
         response = requests.post(
             endpoint,
             json={"action": NCCL_PARAM_NAMES_DIGEST_KEY, "selector": "target"},
-            headers=headers,
+            headers=_seed_admin_headers(),
             timeout=_WEIGHTS_CHECKER_TIMEOUT_S,
         )
-        if response.status_code == 400:
+        if response.status_code != 200:
             try:
                 err_data = response.json()
             except Exception:
                 err_data = None
-            if (
-                isinstance(err_data, dict)
-                and err_data.get("success") is False
-                and err_data.get("message") == _UNSUPPORTED_DIGEST_ACTION_MSG
-            ):
-                if client_skipped_vision:
-                    return SeedParamDigestResult()
-                probe_names = (
-                    (vision_probe_name,) if vision_probe_name is not None else ()
-                )
-                fallback_resp = requests.post(
-                    endpoint,
-                    json={
-                        "action": "raw_checksum",
-                        "selector": "target",
-                        "names": list(probe_names),
-                    },
-                    headers=headers,
-                    timeout=_WEIGHTS_CHECKER_TIMEOUT_S,
-                )
-                if fallback_resp.status_code != 200:
-                    try:
-                        fb_err = fallback_resp.json()
-                    except Exception:
-                        fb_err = None
-                    fb_detail = (
-                        str(fb_err["message"])
-                        if isinstance(fb_err, dict) and fb_err.get("message")
-                        else f"HTTP {fallback_resp.status_code}"
-                    )
-                    if (
-                        vision_probe_name is not None
-                        and "raw_checksum names unavailable" in fb_detail
-                    ):
-                        return SeedParamDigestResult(
-                            error=(
-                                f"legacy seed {seed_url} is missing client multimodal "
-                                f"parameter {vision_probe_name!r} ({fb_detail})"
-                            )
-                        )
-                    return SeedParamDigestResult(error=f"{fb_detail} from {endpoint}")
-                return _parse_weights_checker_ranks(
-                    fallback_resp.json(),
-                    seed_url=seed_url,
-                    endpoint=endpoint,
-                    required_keys=probe_names,
-                    extract_digest=False,
-                )
-            detail = (
+            err_msg = (
                 err_data.get("message")
-                if isinstance(err_data, dict) and err_data.get("message")
-                else f"HTTP {response.status_code}"
+                if isinstance(err_data, dict)
+                and isinstance(err_data.get("message"), str)
+                else None
             )
+            if (
+                response.status_code == 400
+                and err_msg == _UNSUPPORTED_DIGEST_ACTION_MSG
+            ):
+                return SeedParamDigestResult(
+                    error=(
+                        f"seed {seed_url} does not support {endpoint} "
+                        f"action={NCCL_PARAM_NAMES_DIGEST_KEY!r}; upgrade the seed "
+                        "instance to a compatible SGLang version before using "
+                        "remote_instance NCCL weight loading"
+                    )
+                )
+            detail = err_msg or f"HTTP {response.status_code}"
             return SeedParamDigestResult(error=f"{detail} from {endpoint}")
-        if response.status_code != 200:
-            return SeedParamDigestResult(
-                error=f"HTTP {response.status_code} from {endpoint}"
-            )
         data = response.json()
     except Exception as exc:
         return SeedParamDigestResult(error=str(exc))
 
-    return _parse_weights_checker_ranks(
-        data,
-        seed_url=seed_url,
-        endpoint=endpoint,
-        required_keys=(NCCL_PARAM_NAMES_DIGEST_KEY,),
-        extract_digest=True,
-    )
+    return _parse_weights_checker_ranks(data, seed_url=seed_url, endpoint=endpoint)
 
 
 def check_remote_instance_nccl_param_names_digest(
     *,
     client_digests: tuple[str, ...],
     seed_result: SeedParamDigestResult,
-    client_skipped_vision: bool,
     seed_url: str,
     tp_rank: int,
 ) -> Optional[str]:
@@ -304,42 +214,28 @@ def check_remote_instance_nccl_param_names_digest(
             f"{seed_url}/weights_checker on {tp_rank=}: {seed_result.error}"
         )
     seed_digests = seed_result.seed_digests
-    if seed_digests is not None:
-        if len(seed_digests) != len(client_digests):
-            return (
-                f"Remote instance NCCL TP size mismatch with seed {seed_url} "
-                f"on {tp_rank=}: seed_tp_size={len(seed_digests)} != "
-                f"client_tp_size={len(client_digests)}."
-            )
-        for rank_idx, (seed_digest, client_digest) in enumerate(
-            zip(seed_digests, client_digests)
-        ):
-            if seed_digest != client_digest:
-                return (
-                    f"Remote instance NCCL parameter layout mismatch with seed "
-                    f"{seed_url} at tp_rank={rank_idx} (local {tp_rank=}): "
-                    f"{seed_digest=!r} != {client_digest=!r} ({client_skipped_vision=}). "
-                    "Ensure seed and client share the same model, parallelism, and "
-                    "vision-tower configuration, or use transfer_engine."
-                )
-        return None
-    if client_skipped_vision:
+    if seed_digests is None:
         return (
-            f"Cannot load vision-tower-skipped model via NCCL from seed {seed_url} "
-            f"on {tp_rank=}: seed /weights_checker does not support "
-            f"{NCCL_PARAM_NAMES_DIGEST_KEY!r} (pre-digest seeds carry the vision tower)."
+            f"Failed to verify remote instance NCCL parameter layout against "
+            f"{seed_url}/weights_checker on {tp_rank=}: missing seed digests"
         )
-    if seed_result.seed_tp_size is None:
-        return (
-            f"Failed to verify legacy seed placement at {seed_url}/weights_checker "
-            f"on {tp_rank=}."
-        )
-    if seed_result.seed_tp_size != len(client_digests):
+    if len(seed_digests) != len(client_digests):
         return (
             f"Remote instance NCCL TP size mismatch with seed {seed_url} "
-            f"on {tp_rank=}: seed_tp_size={seed_result.seed_tp_size} != "
+            f"on {tp_rank=}: seed_tp_size={len(seed_digests)} != "
             f"client_tp_size={len(client_digests)}."
         )
+    for rank_idx, (seed_digest, client_digest) in enumerate(
+        zip(seed_digests, client_digests)
+    ):
+        if seed_digest != client_digest:
+            return (
+                f"Remote instance NCCL parameter layout mismatch with seed "
+                f"{seed_url} at tp_rank={rank_idx} (local {tp_rank=}): "
+                f"{seed_digest=!r} != {client_digest=!r}. "
+                "Ensure seed and client share the same model, parallelism, and "
+                "vision-tower configuration, or use transfer_engine."
+            )
     return None
 
 
