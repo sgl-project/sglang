@@ -22,6 +22,9 @@ from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_uti
 from sglang.multimodal_gen.runtime.entrypoints.openai import video_api, video_progress
 from sglang.multimodal_gen.runtime.entrypoints.openai.stores import VideoJobStore
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import select_output_variant
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.managers import progress_reporter
 from sglang.multimodal_gen.runtime.managers.progress_reporter import (
     ProgressReporter,
@@ -32,7 +35,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages import base as stage_base
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 
 
 def test_worker_error_with_output_cannot_complete_video_job(monkeypatch, tmp_path):
