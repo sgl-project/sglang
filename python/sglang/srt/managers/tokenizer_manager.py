@@ -2080,6 +2080,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 is_single_token_read=self.is_single_token_read,
                 packing_error=self.decision_packing_error,
             )
+        # Check the native request before length comparisons or auto-truncation
+        # can hide an invalid value from the scheduler's integer field.
+        max_new_tokens = obj.sampling_params.get("max_new_tokens")
+        if max_new_tokens is not None and type(max_new_tokens) is not int:
+            raise ValueError("max_new_tokens must be an integer or null.")
+
         if self.is_single_token_read:
             if isinstance(obj, GenerateReqInput) and obj.session_params is not None:
                 raise ValueError(
@@ -2107,7 +2113,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     f"({prompt_len} tokens, limit {limit}); shorten the input "
                     "or increase the server's prompt budget."
                 )
-            max_new_tokens = obj.sampling_params.get("max_new_tokens")
             if max_new_tokens is None or max_new_tokens > 1:
                 raise ValueError(
                     "Nemotron Decision supports single-token reads only; "
@@ -2148,7 +2153,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         input_token_num = len(input_ids) if input_ids is not None else 0
         input_token_num += self.num_reserved_tokens
-        max_new_tokens = obj.sampling_params.get("max_new_tokens")
         context_max_new_tokens = self.max_req_len - input_token_num
         if (
             self.validate_total_tokens

@@ -56,6 +56,27 @@ class TestSamplingMaskValidation(CustomTestCase):
         )
         self.manager._validate_one_request(req, req.input_ids)
 
+    def test_max_new_tokens_type_before_context_limit(self):
+        self.manager.validate_total_tokens = True
+        self.manager.allow_auto_truncate = True
+        for value in (True, False, 1.5, 300.5, "3"):
+            with self.subTest(value=value):
+                req = GenerateReqInput(
+                    input_ids=[1, 2, 3], sampling_params={"max_new_tokens": value}
+                )
+                req.normalize_batch_and_arguments()
+                with self.assertRaisesRegex(ValueError, "max_new_tokens"):
+                    self.manager._validate_one_request(req, req.input_ids)
+
+        for value, expected in ((None, None), (0, 0), (1, 1), (300, 125)):
+            with self.subTest(value=value):
+                req = GenerateReqInput(
+                    input_ids=[1, 2, 3], sampling_params={"max_new_tokens": value}
+                )
+                req.normalize_batch_and_arguments()
+                self.manager._validate_one_request(req, req.input_ids)
+                self.assertEqual(req.sampling_params["max_new_tokens"], expected)
+
     def test_top_logprobs_num_must_be_a_valid_count_when_logprobs_requested(self):
         """A malformed or oversized candidate count must not reach the scheduler."""
         self.manager.model_config.vocab_size = 32
