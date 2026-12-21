@@ -63,6 +63,36 @@ class ImageInput:
             )
 
 
+def _validate_video_input(item: "VideoInput | VideoAudioInput") -> None:
+    if not isinstance(item.video, (str, bytes, tuple)):
+        raise ValueError(
+            f"video must be a str, bytes, or tuple, but got {type(item.video)}"
+        )
+    if isinstance(item.video, tuple):
+        if len(item.video) != 2:
+            raise ValueError(
+                f"video must be a tuple of 2 elements (pixels, timestamps), but got {len(item.video)} elements"
+            )
+        if not isinstance(item.video[0], torch.Tensor) or not isinstance(
+            item.video[1], torch.Tensor
+        ):
+            raise ValueError(
+                f"video must be a tuple of Tensors (pixels, timestamps), but got {type(item.video[0])} and {type(item.video[1])}"
+            )
+        if (
+            item.video[0].ndim != 4
+            or item.video[1].ndim != 1
+            or item.video[0].shape[0] != item.video[1].shape[0]
+        ):
+            raise ValueError(
+                f"video must be a tuple of (pixels-TCHW, timestamps-T), but got {item.video[0].shape} and {item.video[1].shape}"
+            )
+    assert item.segment_type in ["individual", "partial"]
+    assert item.segment_type == "partial" or (
+        item.start_time is None and item.end_time is None
+    )
+
+
 @dataclass
 class VideoInput:
     video: str | bytes | tuple[torch.Tensor, torch.Tensor]
@@ -79,33 +109,7 @@ class VideoInput:
     segment_type: Literal["individual", "partial"] = "individual"
 
     def __post_init__(self):
-        if not isinstance(self.video, (str, bytes, tuple)):
-            raise ValueError(
-                f"video must be a str, bytes, or tuple, but got {type(self.video)}"
-            )
-        if isinstance(self.video, tuple):
-            if len(self.video) != 2:
-                raise ValueError(
-                    f"video must be a tuple of 2 elements (pixels, timestamps), but got {len(self.video)} elements"
-                )
-            if not isinstance(self.video[0], torch.Tensor) or not isinstance(
-                self.video[1], torch.Tensor
-            ):
-                raise ValueError(
-                    f"video must be a tuple of Tensors (pixels, timestamps), but got {type(self.video[0])} and {type(self.video[1])}"
-                )
-            if (
-                self.video[0].ndim != 4
-                or self.video[1].ndim != 1
-                or self.video[0].shape[0] != self.video[1].shape[0]
-            ):
-                raise ValueError(
-                    f"video must be a tuple of (pixels-TCHW, timestamps-T), but got {self.video[0].shape} and {self.video[1].shape}"
-                )
-        assert self.segment_type in ["individual", "partial"]
-        assert self.segment_type == "partial" or (
-            self.start_time is None and self.end_time is None
-        )
+        _validate_video_input(self)
 
 
 @dataclass
@@ -125,33 +129,7 @@ class VideoAudioInput:
     segment_type: Literal["individual", "partial"] = "individual"
 
     def __post_init__(self):
-        if not isinstance(self.video, (str, bytes, tuple)):
-            raise ValueError(
-                f"video must be a str, bytes, or tuple, but got {type(self.video)}"
-            )
-        if isinstance(self.video, tuple):
-            if len(self.video) != 2:
-                raise ValueError(
-                    f"video must be a tuple of 2 elements (pixels, timestamps), but got {len(self.video)} elements"
-                )
-            if not isinstance(self.video[0], torch.Tensor) or not isinstance(
-                self.video[1], torch.Tensor
-            ):
-                raise ValueError(
-                    f"video must be a tuple of Tensors (pixels, timestamps), but got {type(self.video[0])} and {type(self.video[1])}"
-                )
-            if (
-                self.video[0].ndim != 4
-                or self.video[1].ndim != 1
-                or self.video[0].shape[0] != self.video[1].shape[0]
-            ):
-                raise ValueError(
-                    f"video must be a tuple of (pixels-TCHW, timestamps-T), but got {self.video[0].shape} and {self.video[1].shape}"
-                )
-        assert self.segment_type in ["individual", "partial"]
-        assert self.segment_type == "partial" or (
-            self.start_time is None and self.end_time is None
-        )
+        _validate_video_input(self)
 
         if not isinstance(self.audio, (str, bytes, torch.Tensor)):
             raise ValueError(
