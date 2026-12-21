@@ -72,6 +72,7 @@ enum class CPUActMethod : int {
   silu_and_mul = 0,
   swiglu = 1,
   gelu_and_mul = 2,
+  relu2 = 3,
 };
 
 // swiglu is selected by its (alpha, limit) parameters rather than by name and
