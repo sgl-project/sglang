@@ -95,26 +95,29 @@ class GrammarManager:
         # Cache local Future outcomes across poll rounds so each completed
         # Future is resolved at most once while waiting for slower peers.
         self._resolved_futures: dict[futures.Future, _ResolvedGrammar] = {}
-        # Request IDs whose rejection was agreed across all TP/CP/PP ranks in
-        # the latest get_ready_grammar_requests() round so the scheduler can
-        # retire them before waiting_queue admission.
-        self._pp_agreed_rejected_rids: set[str] = set()
+        # Requests (keyed by object identity) whose rejection was agreed across
+        # all TP/CP/PP ranks so the scheduler can retire them before
+        # waiting_queue admission without ever colliding on reused client rids.
+        self._pp_agreed_rejected_reqs: dict[int, Req] = {}
 
     def __len__(self):
         return len(self.grammar_queue)
 
     def clear(self):
         self._resolved_futures.clear()
-        self._pp_agreed_rejected_rids.clear()
+        self._pp_agreed_rejected_reqs.clear()
         if self.grammar_backend:
             self.grammar_backend.reset()
 
     def should_retire_rejected(self, req: Req) -> bool:
         """Return True once for a grammar request rejected in lockstep across
         all ranks so the scheduler retires it before waiting_queue admission."""
-        if req.rid in self._pp_agreed_rejected_rids:
-            self._pp_agreed_rejected_rids.discard(req.rid)
-            return True
+        tracked = self._pp_agreed_rejected_reqs.get(id(req))
+        if tracked is req:
+            del self._pp_agreed_rejected_reqs[id(req)]
+            return getattr(req, "to_finish", None) is not None or (
+                callable(getattr(req, "finished", None)) and req.finished()
+            )
         return False
 
     def _active_sync_groups(self) -> list[tuple[object, int]]:
@@ -440,7 +443,7 @@ class GrammarManager:
                 )
                 self._abort_req(req, error_msg, resolved.status_code)
                 if pp_agreed_invalid:
-                    self._pp_agreed_rejected_rids.add(req.rid)
+                    self._pp_agreed_rejected_reqs[id(req)] = req
         return ready_reqs
 
     def _abort(self, recv_req: AbortReq) -> None:
@@ -494,7 +497,7 @@ class GrammarManager:
             if self.grammar_backend is None:
                 error_msg = "Grammar-based generation (json_schema, regex, ebnf, structural_tag) is not supported when the server is launched with --grammar-backend none"
                 req.set_finish_with_abort(error_msg)
-                self._pp_agreed_rejected_rids.add(req.rid)
+                self._pp_agreed_rejected_reqs[id(req)] = req
             else:
                 if req.sampling_params.json_schema is not None:
                     key = ("json", req.sampling_params.json_schema)
@@ -535,7 +538,7 @@ class GrammarManager:
                         )
                         req.set_finish_with_abort(error_msg)
                         if not getattr(value, "pp_local_error", False):
-                            self._pp_agreed_rejected_rids.add(req.rid)
+                            self._pp_agreed_rejected_reqs[id(req)] = req
                     else:
                         self._apply_request_reasoning_config(req)
         elif self._enable_strict_thinking:
@@ -568,7 +571,7 @@ class GrammarManager:
         ranks receive and apply the propagated ready/failed decision.
         """
         assert self.grammar_backend
-        self._pp_agreed_rejected_rids.clear()
+        self._pp_agreed_rejected_reqs.clear()
         # Indices into this snapshot are synced across ranks.
         grammar_queue = list(self.grammar_queue)
         ready_req_idxs: set[int] = set()
@@ -861,6 +864,6 @@ class GrammarManager:
             else:
                 error_msg = f"Grammar preprocessing timed out: {req.grammar_key=}"
             self._abort_req(req, error_msg, status_code)
-            self._pp_agreed_rejected_rids.add(req.rid)
+            self._pp_agreed_rejected_reqs[id(req)] = req
 
         return return_reqs

@@ -4580,8 +4580,14 @@ class SchedulerDisaggregationDecodeMixin:
         """Create a schedulebatch for fake completed prefill"""
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
+            should_retire = getattr(
+                self.grammar_manager, "should_retire_rejected", None
+            )
             for req in ready_grammar_requests:
-                self._add_request_to_queue(req)
+                if callable(should_retire) and should_retire(req):
+                    self._retire_rejected_grammar_request(req)
+                else:
+                    self._add_request_to_queue(req)
 
         if len(self.waiting_queue) == 0:
             return None

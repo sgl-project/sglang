@@ -553,6 +553,50 @@ class TestGrammarCpSync(unittest.TestCase):
         self.assertFalse(pp1.grammar_backend.cache[req_inv1.grammar_key].pp_local_error)
         self.assertTrue(pp1.grammar_backend.cache[req_ok1.grammar_key].pp_local_error)
 
+    def test_reused_client_rid_never_collides_and_pd_decode_retires_rejected(self):
+        """Object-identity tracking prevents a new valid Req with a reused rid
+        from matching an unconsumed rejection, and PD decode retires rejected
+        grammar requests cleanly."""
+        from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
+
+        tp = SimpleNamespace(
+            cpu_group=object(), world_size=1, first_rank=0, is_first_rank=True
+        )
+        mgr = _manager(tp, None, 1, dp_enabled=False)
+        rejected = _Request("shared_rid")
+        rejected.grammar.set_exception(
+            GrammarCompilationQueueFullError("Grammar compilation queue is full")
+        )
+        mgr.grammar_queue = [rejected]
+        self.assertEqual(mgr.get_ready_grammar_requests(), [rejected])
+
+        # A brand-new valid Req reusing the same rid must never match.
+        fresh_same_rid = _Request("shared_rid")
+        self.assertFalse(mgr.should_retire_rejected(fresh_same_rid))
+
+        # PD decode _get_new_prebuilt_batch consumes should_retire_rejected and
+        # retires rejected requests instead of queueing them.
+        retired, queued = [], []
+        decode_sched = SimpleNamespace(
+            grammar_manager=mgr,
+            _retire_rejected_grammar_request=lambda r: retired.append(r),
+            _add_request_to_queue=lambda r: queued.append(r),
+            waiting_queue=[],
+        )
+        rejected2 = _Request("shared_rid_2")
+        rejected2.grammar.set_exception(
+            GrammarCompilationQueueFullError("Grammar compilation queue is full")
+        )
+        mgr.grammar_queue = [rejected2]
+        self.assertIsNone(
+            SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(
+                decode_sched, SimpleNamespace()
+            )
+        )
+        self.assertEqual(retired, [rejected2])
+        self.assertEqual(queued, [])
+        self.assertEqual(mgr._pp_agreed_rejected_reqs, {})
+
     def test_pp1_single_rank_exception_caches_to_match_pp0_admission_path(self):
         """If PP0 already cached a schema and PP1 fails without recovery
         (compiler error or stub backend without sync-compile recovery), PP1
