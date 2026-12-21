@@ -21,6 +21,7 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
+    RustMmAudioSpec,
     RustMmProcessor,
     RustMmSpec,
 )
@@ -137,6 +138,60 @@ class TestWrapEncoded(CustomTestCase):
         self.assertEqual(list(video.model_specific_data), ["video_grid_thw"])
         grid = video.model_specific_data["video_grid_thw"]
         self.assertEqual((grid.tolist(), str(grid.dtype)), ([[2, 1, 2]], "torch.int64"))
+
+
+class TestWrapEncodedAudio(CustomTestCase):
+    def test_wraps_native_audio_projection_and_positions(self):
+        import torch
+
+        feature = np.zeros((1, 128, 2), dtype=np.float32)
+        mask = np.array([[1, 0]], dtype=np.int64)
+        buffers = {
+            "mm.feature.0": feature,
+            "mm.aux.0.0": mask,
+            "mm.meta": np.frombuffer(
+                msgspec.msgpack.encode(
+                    {
+                        "items": [
+                            {
+                                "modality": "audio",
+                                "hash": 21,
+                                "identity": [21] * 32,
+                                "offsets": [[2, 3]],
+                                "model_specific_data": {},
+                                "auxiliary_tensor_names": ["feature_attention_mask"],
+                            }
+                        ],
+                        "token_ids": None,
+                        "mrope_delta": 0,
+                    }
+                ),
+                dtype=np.uint8,
+            ),
+            "mm.mrope": np.tile(np.arange(6, dtype=np.int64), (3, 1)),
+        }
+        spec = RustMmAudioSpec(
+            max_frames=480_000,
+            max_bytes=1 << 20,
+            audio_start_id=31,
+            audio_token_id=32,
+            audio_end_id=33,
+        )
+        output = RustMmProcessor.wrap_encoded(spec, buffers)
+        (item,) = output.mm_items
+        self.assertEqual(item.modality, Modality.AUDIO)
+        self.assertEqual(item.offsets, [(2, 3)])
+        self.assertEqual(tuple(item.feature.shape), (1, 128, 2))
+        self.assertEqual(tuple(item.feature_attention_mask.shape), (1, 2))
+        self.assertEqual(item.feature_attention_mask.dtype, torch.int64)
+        mask[0, 0] = 0
+        self.assertEqual(item.feature_attention_mask.tolist(), [[0, 0]])
+        self.assertEqual(
+            (output.audio_start_id, output.audio_token_id, output.audio_end_id),
+            (31, 32, 33),
+        )
+        self.assertEqual(output.mrope_positions.tolist(), [list(range(6))] * 3)
+        self.assertEqual(output.mrope_position_delta.item(), 0)
 
 
 class FakeShmBuffer:
@@ -473,6 +528,24 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
             if tensor.numel():
                 self.assertIn(out[name].data_ptr(), ring, name)
         np.testing.assert_array_equal(out["array"], np.arange(5))
+        self.assertIn(out["array"].ctypes.data, ring)
+
+    def test_python_fallback_round_trips_unlimited_ocr_v2_output(self):
+        import torch
+
+        from sglang.srt.multimodal.processors.unlimited_ocr_v2 import (
+            UnlimitedOCRV2ProcessorOutput,
+        )
+        from sglang.srt.rust_server.multimodal import PythonMmFallback
+
+        item = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(2, 3))
+        words = ring_words(
+            PythonMmFallback.wrap(UnlimitedOCRV2ProcessorOutput(mm_items=[item]))
+        )
+        out = PythonMmFallback.unwrap({"mm.feature.0": words})
+        self.assertIsInstance(out, MultimodalProcessorOutput)
+        self.assertTrue(out.shm_model_specific_data)
+        self.assertTrue(torch.equal(out.mm_items[0].feature, item.feature))
 
     def test_external_wrapper_never_touches_ownership(self):
         """An external package's `_wrap_mm_result` builds stubs from the

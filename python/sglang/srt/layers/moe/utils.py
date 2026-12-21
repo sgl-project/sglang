@@ -4,7 +4,7 @@ import json
 import logging
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import msgspec
 import torch
@@ -16,6 +16,10 @@ from sglang.srt.configs.shared_experts import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
+)
+from sglang.srt.model_executor.forward_context import (
+    get_forward_context,
+    has_forward_context,
 )
 from sglang.srt.runtime_context import (
     get_context,
@@ -30,6 +34,9 @@ from sglang.srt.runtime_context import (
     model_execution_configs_installed,
 )
 from sglang.srt.utils import is_cuda, is_npu
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
 _is_npu = is_npu()
 
@@ -101,6 +108,11 @@ class MoeA2ABackend(Enum):
     def is_flashinfer_megamoe(self):
         return self == MoeA2ABackend.FLASHINFER_MEGAMOE
 
+    def runs_persistent_kernel(self) -> bool:
+        # The MoE kernel keeps its whole grid resident and syncs across ranks in
+        # kernel, so it must not overlap a collective issued on another stream.
+        return self.is_megamoe() or self.is_flashinfer_megamoe()
+
     def is_customized(self):
         return self == MoeA2ABackend.CUSTOMIZED
 
@@ -112,6 +124,17 @@ class MoeA2ABackend(Enum):
             or self.is_mooncake()
             or self.is_mori()
             or self.is_pplx()
+        )
+
+    def is_ep_a2a(self) -> bool:
+        return self in (
+            MoeA2ABackend.MEGAMOE,
+            MoeA2ABackend.FLASHINFER_MEGAMOE,
+            MoeA2ABackend.DEEPEP,
+            MoeA2ABackend.ASCEND_OPS,
+            MoeA2ABackend.MOONCAKE,
+            MoeA2ABackend.ASCEND_FUSEEP,
+            MoeA2ABackend.MORI,
         )
 
     def supports_aiter(self) -> bool:
@@ -242,6 +265,9 @@ class _MoeRunnerBackendPredicates:
     def is_flashinfer_megamoe(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MEGAMOE.value
 
+    def is_flashinfer_prims_ts(self):
+        return self.value == MoeRunnerBackend.FLASHINFER_PRIMS_TS.value
+
     def is_flashinfer_mxfp4(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MXFP4.value
 
@@ -295,6 +321,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     FLASHINFER_MXFP4 = "flashinfer_mxfp4"
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
+    FLASHINFER_PRIMS_TS = "flashinfer_prims_ts"
     CUTLASS = "cutlass"
     MARLIN = "marlin"
     HUMMING = "humming"
@@ -581,7 +608,6 @@ def initialize_moe_config():
             )
     moe.tbo_token_distribution_threshold = overlap.tbo_token_distribution_threshold
     moe.disable_fp4_allgather = exec_moe.disable_flashinfer_cutlass_moe_fp4_allgather
-    moe.quantization = get_model().quantization
 
 
 class MoeBackends(msgspec.Struct, frozen=True, kw_only=True):
@@ -812,8 +838,9 @@ def shared_experts_fusion_reads_quant_config(model_class) -> bool:
 def resolve_shared_experts_config(
     model_class, hf_config, quant_config
 ) -> SharedExpertsConfig:
-    """Resolve a model layout before construction; fusion requires both hooks.
-    ``quant_config`` is read only when ``shared_experts_fusion_reads_quant_config``."""
+    """Resolve the model's shared-expert layout before construction.
+    Class hooks decide fusion, layer-appended columns and per-layer exceptions;
+    ``quant_config`` is read only by a fusion gate that needs it."""
     disabled = get_exec().moe.disable_shared_experts_fusion
     gate = getattr(model_class, "shared_experts_fusion_disable_reason", None)
     if not disabled:
@@ -828,10 +855,23 @@ def resolve_shared_experts_config(
         num_fused = 0
     else:
         num_fused = count_fusable(hf_config)
+    appended_by_layer = bool(
+        getattr(model_class, "shared_experts_appended_by_layer", False)
+    )
+    unfused_layers_of = getattr(model_class, "shared_experts_unfused_layers", None)
+    unfused_layers = (
+        frozenset(unfused_layers_of(hf_config))
+        if num_fused > 0 and unfused_layers_of is not None
+        else frozenset()
+    )
     return SharedExpertsConfig(
         fusion_disabled=disabled,
         num_fused_shared_experts=num_fused,
-        use_waterfill=num_fused > 0 and get_exec().moe.enable_waterfill,
+        use_waterfill=(
+            num_fused > 0 and not appended_by_layer and get_exec().moe.enable_waterfill
+        ),
+        appended_by_layer=appended_by_layer,
+        unfused_layers=unfused_layers,
     )
 
 
@@ -916,6 +956,18 @@ def filter_moe_weight_param_global_expert(name, x, num_local_experts):
     )
 
 
+def get_local_expert_weights(block) -> list[torch.Tensor]:
+    """Expert-parallel weights in parameter order, excluding routing bias and global scales."""
+    return [
+        x.data
+        for name, x in block.experts.named_parameters()
+        if name != "correction_bias"
+        and filter_moe_weight_param_global_expert(
+            name, x, block.experts.num_local_experts
+        )
+    ]
+
+
 def _fp4_allgather_disabled() -> bool:
     bound = bound_moe_backends()
     if bound is not None:
@@ -932,7 +984,8 @@ def should_use_flashinfer_cutlass_moe_fp4_allgather():
         and get_moe_a2a_backend().is_none()
         and get_moe_runner_backend().is_flashinfer_cutlass()
         and is_dp_attention_enabled()
-        and get_flags().moe.quantization == "modelopt_fp4"
+        # The current model's own method: a draft may be quantized differently.
+        and get_model().quantization == "modelopt_fp4"
         and get_parallel().moe_ep_size == get_parallel().attn_dp_size
     )
 
@@ -1261,9 +1314,30 @@ def get_moe_weight_sizes(inter_dim, is_concat, is_packed, is_aiter_moe):
     return (w13_up_dim, w2_down_dim, False if not is_aiter_moe else is_padded)
 
 
+def _needs_dropped_expert_remap(
+    moe_runner_config: Optional[MoeRunnerConfig],
+) -> bool:
+    if (
+        moe_runner_config is None
+        or moe_runner_config.layer is None
+        or moe_runner_config.moe_ep_size > 1
+    ):
+        return True
+    if has_forward_context():
+        get_bound = get_forward_context().moe_num_token_non_padded
+        if get_bound is not None and get_bound() is not None:
+            return True
+    return False
+
+
 def route_dropped_experts_to_local(
-    topk_weights: torch.Tensor, topk_ids: torch.Tensor
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    moe_runner_config: Optional[MoeRunnerConfig] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map -1 ids (EP-dropped, padded) to expert 0 at weight 0 for sgl-kernel-xpu."""
+    if not _needs_dropped_expert_remap(moe_runner_config):
+        return topk_weights, topk_ids
     dropped = topk_ids < 0
     return topk_weights.masked_fill(dropped, 0), topk_ids.masked_fill(dropped, 0)
