@@ -70,6 +70,8 @@ def _streaming_session(storage):
             token_to_kv_pool_allocator=storage.allocator,
             page_size=4,
             logical_page_size=4,
+            supports_mamba=lambda: False,
+            fences_loads_behind_forward=True,
             unlock=lambda lock: None,
             free_kv_row=lambda kv, ranges: None,
         )

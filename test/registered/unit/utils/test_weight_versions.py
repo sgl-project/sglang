@@ -12,7 +12,6 @@ from sglang.srt.utils.weight_versions import (
     build_endpoint_weight_version_metadata,
     compute_weight_version_spans,
     record_weight_version_events,
-    truncate_weight_version_events,
     weight_version_spans_to_json,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -192,34 +191,6 @@ class TestRecordWeightVersionEvents(CustomTestCase):
         self.assertEqual(len(started_req.weight_version_events), 1)
         self.assertEqual(started_req.weight_version_events[0].old_version, "v1")
         self.assertEqual(started_req.weight_version_events[0].num_output_tokens, 4)
-
-
-class TestTruncateWeightVersionEvents(CustomTestCase):
-    def test_events_within_the_kept_prefix_are_preserved(self):
-        """Events entirely inside the streamed prefix survive a retract untouched."""
-        events = [WeightVersionEvent(old_version="v1", num_output_tokens=3)]
-        self.assertEqual(
-            truncate_weight_version_events(events, num_kept_tokens=5), events
-        )
-
-    def test_events_beyond_the_kept_prefix_are_clamped(self):
-        """An event past the streamed prefix is clamped so re-generated tokens forget it."""
-        events = [
-            WeightVersionEvent(old_version="v1", num_output_tokens=3),
-            WeightVersionEvent(old_version="v2", num_output_tokens=9),
-        ]
-        self.assertEqual(
-            truncate_weight_version_events(events, num_kept_tokens=5),
-            [
-                WeightVersionEvent(old_version="v1", num_output_tokens=3),
-                WeightVersionEvent(old_version="v2", num_output_tokens=5),
-            ],
-        )
-
-    def test_zero_kept_tokens_drops_all_events(self):
-        """With nothing streamed yet the whole history is discarded, as before the fix."""
-        events = [WeightVersionEvent(old_version="v1", num_output_tokens=3)]
-        self.assertEqual(truncate_weight_version_events(events, num_kept_tokens=0), [])
 
 
 class TestMakeAbortReq(CustomTestCase):
