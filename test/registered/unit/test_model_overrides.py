@@ -2997,6 +2997,24 @@ class TestMxfp8TrtllmDeviceConstraint(CustomTestCase):
                 {"architectures": ["HunYuanMoEV1ForCausalLM"], "num_experts": [4, 4]},
                 True,
             ),
+            # Round six: Bailing does the same thing HunYuan does -- both
+            # bailing_moe_linear.py and bailing_moe_v3.py take
+            # `if self.expert_num == 1` to a dense BailingMLP.
+            (
+                "bailing v2.5 single expert is dense",
+                {"architectures": ["BailingMoeV2_5ForCausalLM"], "num_experts": 1},
+                False,
+            ),
+            (
+                "bailing v3 single expert is dense",
+                {"architectures": ["BailingMoeV3ForCausalLM"], "num_experts": 1},
+                False,
+            ),
+            (
+                "bailing v3 real expert count still refused",
+                {"architectures": ["BailingMoeV3ForCausalLM"], "num_experts": 128},
+                True,
+            ),
             ("all-zero expert list", {"moe_num_experts": [0, 0]}, False),
             (
                 "ernie45 vl with use_moe false",

@@ -209,6 +209,10 @@ def use_mla_backend(server_args: Any):
 # Text model types treated as dense regardless of expert-count fields.
 _DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
 
+# Architecture-name prefixes for families where a single expert is built as a
+# dense MLP rather than an FusedMoE (HunYuan*, BailingMoeV2_5*, BailingMoeV3*).
+_SINGLE_EXPERT_DENSE_ARCH_PREFIXES = ("HunYuan", "BailingMoe")
+
 
 def has_routed_experts(model_config: Any) -> bool:
     text_config = model_config.hf_text_config
@@ -228,16 +232,19 @@ def has_routed_experts(model_config: Any) -> bool:
         if getattr(config, "use_moe", None) is False:
             return False
     # Whether a count of one still builds an FusedMoE is family-specific, so the
-    # bar moves rather than the rule. HunYuan is the family that treats one expert
-    # as dense: models/hunyuan.py, in _is_moe, builds the MoE block only above one, for
-    # both the int and the per-tower list spelling, and the dense arch ships
-    # `num_experts: [1, 1]`. Everyone else builds the layer at one --
-    # models/qwen3_moe.py, whose guard only refuses
-    # when tp exceeds the count and which passes config.num_experts straight to
-    # FusedMoE, and models/ernie45_vl.py, which feeds max(config.moe_num_experts)
-    # in -- so there a positive count is a routed model.
+    # bar moves rather than the rule. Two families route a single expert to a
+    # dense MLP: HunYuan (`models/hunyuan.py`, `_is_moe`, requiring more than one
+    # for both the int and the per-tower list spelling -- its dense arch ships
+    # `num_experts: [1, 1]`), and Bailing (`models/bailing_moe_linear.py` and
+    # `models/bailing_moe_v3.py`, each with `if self.expert_num == 1:` building
+    # `BailingMLP` instead of `BailingMoE`). The rest build the layer at one:
+    # `models/qwen3_moe.py` only refuses when tp exceeds the count and passes
+    # `config.num_experts` straight to `FusedMoE`, and `models/ernie45_vl.py`
+    # feeds `max(config.moe_num_experts)` in -- so there a positive count is a
+    # routed model. This is a whitelist keyed on architecture names; a model class
+    # declaring the property would be the sturdier form, see the PR discussion.
     arch = (getattr(model_config.hf_config, "architectures", None) or [""])[0]
-    threshold = 1 if arch.startswith("HunYuan") else 0
+    threshold = 1 if arch.startswith(_SINGLE_EXPERT_DENSE_ARCH_PREFIXES) else 0
     for config in (text_config, model_config.hf_config):
         for field in (
             "num_experts",
