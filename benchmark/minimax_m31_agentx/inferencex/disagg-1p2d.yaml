@@ -1,0 +1,281 @@
+# Drop-in replacement for:
+#   SemiAnalysisAI/InferenceX:
+#   inferencex-e2e/benchmarks/multi_node/srt-slurm-recipes/minimaxm31flash/sglang/mi355x-fp4/agentx/disagg-1p2d-mcstore.yaml
+#
+# 2-node 12-GPU 1P2D (1x TP4 Prefill on Node 0 GPUs 0-3 + 2x TP4 Decode on Node 1 GPUs 0-3 & 4-7)
+# with unified 2-node Mooncake Store L3 (1,408 GiB RDMA DRAM + 12.0 TiB local NVMe SSD tiering
+# via Mooncake native offload_on_evict + promotion_on_hit, zero-eviction prefix caching).
+#
+# Built for sgl-project/sglang branch `m3.1-amd-agentX` + `sgl-amd-mono` (`feat/ops-minimax-m31`).
+
+schema: 2
+
+base:
+  name: minimaxm31flash-fp4-mi355x-sglang-agentic-dspark-disagg-1p2d
+  slurm:
+    time_limit: '08:00:00'
+  sbatch_directives:
+    cpus-per-task: '128'
+    mem: '0'
+  srun_options:
+    container-remap-root: ''
+    container-writable: ''
+    mem: '0'
+  container_mounts:
+    /dev/infiniband: /dev/infiniband
+  extra_mount:
+    # Mount host Pensando ionic verbs provider so every container finds the RoCEv2 NICs.
+    - /usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:/usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:ro
+    - /etc/libibverbs.d/ionic.driver:/etc/libibverbs.d/ionic.driver:ro
+  resources:
+    gpu_type: mi355x
+    gpus_per_node: 8
+  frontend:
+    type: sglang-router
+    enable_multiple_frontends: false
+    placement:
+      node: head
+    args:
+      policy: power_of_two
+      prefill-policy: power_of_two
+      decode-policy: power_of_two
+      disable-circuit-breaker: true
+      request-timeout-secs: 1800
+      stale-request-timeout-secs: 1800
+      stream-idle-timeout-secs: 1800
+  observability:
+    enabled: false
+    tachometer:
+      enabled: false
+  health_check:
+    max_attempts: 1440
+    interval_seconds: 5
+  engine: sglang
+  roles:
+    prefill:
+      nodes: 1
+      args:
+        served-model-name: amd/MiniMax-M3.1-Flash-Quark-MXFP4
+        trust-remote-code: true
+        tensor-parallel-size: 4
+        reasoning-parser: minimax-m3
+        tool-call-parser: minimax-m3
+        speculative-algorithm: DSPARK
+        speculative-use-block-verification: true
+        speculative-dspark-block-size: 7
+        speculative-draft-kv-cache-dtype: fp8_e4m3
+        fp8-gemm-backend: aiter
+        tokenizer-worker-num: 8
+        enable-metrics: true
+        watchdog-timeout: 3600
+        disaggregation-mode: prefill
+        disaggregation-transfer-backend: mooncake
+        disaggregation-ib-device: '@fabric.rdma-devices'
+        mem-fraction-static: 0.52
+        chunked-prefill-size: 32768
+        max-running-requests: 96
+        schedule-policy: uniboost
+        disable-decode-cuda-graph: true
+        disable-prefill-cuda-graph: true
+        # Buffer-only host bounce buffer (96 GB/rank) backed by unified 2-node Mooncake L3
+        # DRAM + NVMe SSD store; write_through + yield_storage_prefetch prevents host-lock deadlocks.
+        enable-hierarchical-cache: true
+        hicache-size: 96
+        hicache-write-policy: write_through
+        hicache-mem-layout: page_first
+        hicache-storage-backend: mooncake
+        hicache-host-memory-mode: buffer_only
+        hicache-storage-prefetch-policy: timeout
+        hicache-storage-prefetch-retry-max-attempts: 64
+      env: &common_env
+        PYTHONNOUSERSITE: '1'
+        PYTHONUNBUFFERED: '1'
+        HF_HOME: /hf_hub_cache
+        HF_HUB_CACHE: /hf_hub_cache/hub
+        SGLANG_USE_AITER: '1'
+        SGLANG_SET_CPU_AFFINITY: '0'
+        SGLANG_TIMEOUT_KEEP_ALIVE: '1800'
+        TORCH_BLAS_PREFER_HIPBLASLT: '0'
+        RAYON_NUM_THREADS: '8'
+        HSA_USERPTR_FOR_PAGED_MEM: '1'
+        HSA_NO_SCRATCH_RECLAIM: '1'
+        HSA_ENABLE_SCRATCH_ASYNC_RECLAIM: '0'
+        SGLANG_ROCM_RUNTIME_RESERVE_GB: '8'
+        PYTORCH_HIP_ALLOC_CONF: garbage_collection_threshold:0.95
+        ROCM_QUICK_REDUCE_QUANTIZATION: NONE
+        SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS: '1'
+        NCCL_IB_DISABLE: '1'
+        RCCL_IB_DISABLE: '1'
+        NCCL_MAX_NCHANNELS: '16'
+        NCCL_GRAPH_MIXING_SUPPORT: '0'
+        SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT: '1800'
+        SGLANG_DISAGGREGATION_WAITING_TIMEOUT: '1800'
+        SGLANG_DISAGGREGATION_ENGINE_INIT_TIMEOUT: '300'
+        SGLANG_DISAGGREGATION_QUEUE_SIZE: '8'
+        SGLANG_DISAGGREGATION_THREAD_POOL_SIZE: '16'
+        SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL: '10'
+        SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE: '6'
+        SGLANG_ENABLE_FAILED_SESSION_PROBE: '1'
+        SGLANG_MOONCAKE_SEND_AUX_TCP: '1'
+        MOONCAKE_PROTOCOL: rdma
+        MC_MAX_CONCURRENT_REG_MR: '1'
+        MC_MAX_MR_SIZE: '1073741824'
+        MC_GID_INDEX: '@fabric.rdma-gid-index'
+        MC_IB_TC: '@fabric.rdma-tc'
+        MC_ENABLE_DEST_DEVICE_AFFINITY: '1'
+        RDMAV_FORK_SAFE: '1'
+        # Per-rank Mooncake Store L3 connection (4 sharded masters on decode node, 1 rail per TP rank).
+        MOONCAKE_LOCAL_HOSTNAME: '{node_ip}'
+        MOONCAKE_TE_META_DATA_SERVER: P2PHANDSHAKE
+        MOONCAKE_MASTER: '{"0":"{decode_ip}:26051","1":"{decode_ip}:26052","2":"{decode_ip}:26053","3":"{decode_ip}:26054"}'
+        MOONCAKE_DEVICE: '{"0":"ionic_0","1":"ionic_1","2":"ionic_2","3":"ionic_3"}'
+        MOONCAKE_GLOBAL_SEGMENT_SIZE: '0'
+        MOONCAKE_LOCAL_BUFFER_SIZE: '67108864'
+        SGLANG_HICACHE_MOONCAKE_REUSE_TE: '0'
+    decode:
+      # 2x TP4 decode workers share one 8-GPU node (GPUs 0-3 and 4-7).
+      nodes: 1
+      args:
+        served-model-name: amd/MiniMax-M3.1-Flash-Quark-MXFP4
+        trust-remote-code: true
+        tensor-parallel-size: 4
+        reasoning-parser: minimax-m3
+        tool-call-parser: minimax-m3
+        speculative-algorithm: DSPARK
+        speculative-use-block-verification: true
+        speculative-dspark-block-size: 7
+        speculative-draft-kv-cache-dtype: fp8_e4m3
+        fp8-gemm-backend: aiter
+        tokenizer-worker-num: 8
+        enable-metrics: true
+        watchdog-timeout: 3600
+        disaggregation-mode: decode
+        disaggregation-transfer-backend: mooncake
+        disaggregation-ib-device: '@fabric.rdma-devices'
+        disaggregation-decode-extra-slots: 6
+        disaggregation-decode-polling-interval: 2
+        mem-fraction-static: 0.58
+        max-running-requests: 32
+        cuda-graph-max-bs-decode: 32
+        cuda-graph-bs-decode: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 26, 28, 30, 32]
+      env:
+        <<: *common_env
+        # 256 MiB chunk cap prevents ionic GPU DMABUF registration exhaustion across 2x TP4 workers.
+        MC_MAX_MR_SIZE: '268435456'
+        DEBUG_HIP_DYNAMIC_QUEUES: '0'
+        DEBUG_HIP_IGNORE_STREAM_PRIORITY: '0'
+  # Unified 2-node Mooncake Store L3: 4 masters (1 per TP shard) + 8 RDMA/NVMe owners
+  # (4 on prefill node + 4 on decode node, 1 per rail ionic_0..3) = 1,408 GiB HOT RDMA DRAM
+  # + 12.0 TiB COLD local NVMe SSD via offload_on_evict + promotion_on_hit.
+  # Note: BUCKET_KEYS_LIMIT=256 + 64 MiB buckets keeps pwritev() below Linux IOV_MAX=1024;
+  # 64 MiB offload buf + 32 MiB local buf (1 owner/NIC) avoids Pensando ionic MTT exhaustion.
+  services:
+    - &mc_master
+      name: mc-master-0
+      type: generic
+      placement:
+        node: decode
+      start: before_workers
+      critical: true
+      inherit_discovery_env: false
+      command: [mooncake_master, '--rpc_address={node_ip}', --rpc_port=26051, --metrics_port=9003, --rpc_thread_num=32, --memory_allocator=offset, --eviction_high_watermark_ratio=0.85, --eviction_ratio=0.05, --default_kv_lease_ttl=5000, --enable_offload=true, --offload_on_evict=true, --offload_force_evict=false, --offloading_queue_limit=500000, --offload_cap_ratio=0.8, --promotion_on_hit=true, --promotion_admission_threshold=1, --promotion_max_per_heartbeat=256, --promotion_queue_limit=200000, --enable_disk_eviction=true]
+      env: &mc_base_env
+        ROCR_VISIBLE_DEVICES: ''
+        HIP_VISIBLE_DEVICES: '-1'
+        CUDA_VISIBLE_DEVICES: '-1'
+        MC_DISABLE_HIP: '1'
+        MOONCAKE_DISABLE_HIP_DMABUF: '1'
+        MC_GID_INDEX: '@fabric.rdma-gid-index'
+        MC_IB_TC: '@fabric.rdma-tc'
+      readiness:
+        port: 26051
+        timeout_seconds: 300
+    - <<: *mc_master
+      name: mc-master-1
+      command: [mooncake_master, '--rpc_address={node_ip}', --rpc_port=26052, --metrics_port=9004, --rpc_thread_num=32, --memory_allocator=offset, --eviction_high_watermark_ratio=0.85, --eviction_ratio=0.05, --default_kv_lease_ttl=5000, --enable_offload=true, --offload_on_evict=true, --offload_force_evict=false, --offloading_queue_limit=500000, --offload_cap_ratio=0.8, --promotion_on_hit=true, --promotion_admission_threshold=1, --promotion_max_per_heartbeat=256, --promotion_queue_limit=200000, --enable_disk_eviction=true]
+      readiness: { port: 26052, timeout_seconds: 300 }
+    - <<: *mc_master
+      name: mc-master-2
+      command: [mooncake_master, '--rpc_address={node_ip}', --rpc_port=26053, --metrics_port=9005, --rpc_thread_num=32, --memory_allocator=offset, --eviction_high_watermark_ratio=0.85, --eviction_ratio=0.05, --default_kv_lease_ttl=5000, --enable_offload=true, --offload_on_evict=true, --offload_force_evict=false, --offloading_queue_limit=500000, --offload_cap_ratio=0.8, --promotion_on_hit=true, --promotion_admission_threshold=1, --promotion_max_per_heartbeat=256, --promotion_queue_limit=200000, --enable_disk_eviction=true]
+      readiness: { port: 26053, timeout_seconds: 300 }
+    - <<: *mc_master
+      name: mc-master-3
+      command: [mooncake_master, '--rpc_address={node_ip}', --rpc_port=26054, --metrics_port=9006, --rpc_thread_num=32, --memory_allocator=offset, --eviction_high_watermark_ratio=0.85, --eviction_ratio=0.05, --default_kv_lease_ttl=5000, --enable_offload=true, --offload_on_evict=true, --offload_force_evict=false, --offloading_queue_limit=500000, --offload_cap_ratio=0.8, --promotion_on_hit=true, --promotion_admission_threshold=1, --promotion_max_per_heartbeat=256, --promotion_queue_limit=200000, --enable_disk_eviction=true]
+      readiness: { port: 26054, timeout_seconds: 300 }
+    # Decode-node owners (4 x 176 GiB DRAM + 4 x 1,536 GiB NVMe SSD = 704 GiB DRAM + 6.0 TiB SSD)
+    - &mc_owner_d
+      <<: *mc_master
+      name: mc-owner-d-0
+      command: [mooncake_client, '--host={node_ip}', --port=26061, '--master_server_address={node_ip}:26051', --metadata_server=P2PHANDSHAKE, --protocol=rdma, --device_names=ionic_0, --global_segment_size=188978561024, --local_buffer_size=33554432, --threads=4, --enable_offload=true, --start_offload_rpc_server=true]
+      env: &mc_owner_env
+        <<: *mc_base_env
+        MC_MAX_MR_SIZE: '68719476736'
+        MC_MAX_CONCURRENT_REG_MR: '1'
+        GLIBC_TUNABLES: glibc.malloc.hugetlb=1
+        MOONCAKE_OFFLOAD_FILE_STORAGE_PATH: /scratch/mc_ssd_d/owner_0
+        MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES: '1649267441664'
+        MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE: '1649267441664'
+        MOONCAKE_OFFLOAD_BUCKET_SIZE_LIMIT_BYTES: '67108864'
+        MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT: '256'
+        MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: '268435456'
+        MOONCAKE_OFFLOAD_CLIENT_BUFFER_GC_TTL_MS: '1000'
+        MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS: '1'
+        MOONCAKE_OFFLOAD_FLUSH_PARTIAL_BUCKETS: '1'
+        MOONCAKE_OFFLOAD_USE_URING: '0'
+        MOONCAKE_OFFLOAD_ENABLE_EVICTION: '1'
+      preamble: |
+        ulimit -l unlimited
+        mkdir -p "${MOONCAKE_OFFLOAD_FILE_STORAGE_PATH}"
+      readiness:
+        log:
+          pattern: Starting real client service
+        timeout_seconds: 1800
+        interval_seconds: 5
+    - <<: *mc_owner_d
+      name: mc-owner-d-1
+      command: [mooncake_client, '--host={node_ip}', --port=26062, '--master_server_address={node_ip}:26052', --metadata_server=P2PHANDSHAKE, --protocol=rdma, --device_names=ionic_1, --global_segment_size=188978561024, --local_buffer_size=33554432, --threads=4, --enable_offload=true, --start_offload_rpc_server=true]
+      env: { <<: *mc_owner_env, MOONCAKE_OFFLOAD_FILE_STORAGE_PATH: /scratch/mc_ssd_d/owner_1 }
+    - <<: *mc_owner_d
+      name: mc-owner-d-2
+      command: [mooncake_client, '--host={node_ip}', --port=26063, '--master_server_address={node_ip}:26053', --metadata_server=P2PHANDSHAKE, --protocol=rdma, --device_names=ionic_2, --global_segment_size=188978561024, --local_buffer_size=33554432, --threads=4, --enable_offload=true, --start_offload_rpc_server=true]
+      env: { <<: *mc_owner_env, MOONCAKE_OFFLOAD_FILE_STORAGE_PATH: /scratch/mc_ssd_d/owner_2 }
+    - <<: *mc_owner_d
+      name: mc-owner-d-3
+      command: [mooncake_client, '--host={node_ip}', --port=26064, '--master_server_address={node_ip}:26054', --metadata_server=P2PHANDSHAKE, --protocol=rdma, --device_names=ionic_3, --global_segment_size=188978561024, --local_buffer_size=33554432, --threads=4, --enable_offload=true, --start_offload_rpc_server=true]
+      env: { <<: *mc_owner_env, MOONCAKE_OFFLOAD_FILE_STORAGE_PATH: /scratch/mc_ssd_d/owner_3 }
+    # Prefill-node owners (4 x 176 GiB DRAM + 4 x 1,536 GiB NVMe SSD = 704 GiB DRAM + 6.0 TiB SSD)
+    - &mc_owner_p
+      <<: *mc_owner_d
+      name: mc-owner-p-0
+      placement:
+        node: prefill
+      command: [mooncake_client, '--host={node_ip}', --port=26071, '--master_server_address={decode_ip}:26051', --metadata_server=P2PHANDSHAKE, --protocol=rdma, --device_names=ionic_0, --global_segment_size=188978561024, --local_buffer_size=33554432, --threads=4, --enable_offload=true, --start_offload_rpc_server=true]
+      env: { <<: *mc_owner_env, MOONCAKE_OFFLOAD_FILE_STORAGE_PATH: /scratch/mc_ssd_p/owner_0, MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: '1073741824' }
+    - <<: *mc_owner_p
+      name: mc-owner-p-1
+      command: [mooncake_client, '--host={node_ip}', --port=26072, '--master_server_address={decode_ip}:26052', --metadata_server=P2PHANDSHAKE, --protocol=rdma, --device_names=ionic_1, --global_segment_size=188978561024, --local_buffer_size=33554432, --threads=4, --enable_offload=true, --start_offload_rpc_server=true]
+      env: { <<: *mc_owner_env, MOONCAKE_OFFLOAD_FILE_STORAGE_PATH: /scratch/mc_ssd_p/owner_1, MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: '1073741824' }
+    - <<: *mc_owner_p
+      name: mc-owner-p-2
+      command: [mooncake_client, '--host={node_ip}', --port=26073, '--master_server_address={decode_ip}:26053', --metadata_server=P2PHANDSHAKE, --protocol=rdma, --device_names=ionic_2, --global_segment_size=188978561024, --local_buffer_size=33554432, --threads=4, --enable_offload=true, --start_offload_rpc_server=true]
+      env: { <<: *mc_owner_env, MOONCAKE_OFFLOAD_FILE_STORAGE_PATH: /scratch/mc_ssd_p/owner_2, MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: '1073741824' }
+    - <<: *mc_owner_p
+      name: mc-owner-p-3
+      command: [mooncake_client, '--host={node_ip}', --port=26074, '--master_server_address={decode_ip}:26054', --metadata_server=P2PHANDSHAKE, --protocol=rdma, --device_names=ionic_3, --global_segment_size=188978561024, --local_buffer_size=33554432, --threads=4, --enable_offload=true, --start_offload_rpc_server=true]
+      env: { <<: *mc_owner_env, MOONCAKE_OFFLOAD_FILE_STORAGE_PATH: /scratch/mc_ssd_p/owner_3, MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES: '1073741824' }
+  benchmark:
+    placement:
+      node: head
+    env:
+      KV_OFFLOADING: dram+ssd
+      KV_OFFLOAD_DRAM_SIZE: '1408GiB'
+      KV_OFFLOAD_SSD_SIZE: '12TiB'
+      AIPERF_HTTP_TCP_USER_TIMEOUT: '900000'
+      AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'sglang:'
+
+# ---- 1P2D Concurrency Overrides ----
+# Active 1h MI355X cert #2004161 running C=260, dmr=32 (1,408 GiB RDMA DRAM + 12.0 TiB NVMe SSD).
+override_1p2d_c260_dmr32:
+  benchmark:
+    env:
+      CONC: '260'

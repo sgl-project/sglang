@@ -4,8 +4,8 @@
 #
 # Built for sgl-project/sglang branch `m3.1-amd-agentX` + `sgl-amd-mono` (`feat/ops-minimax-m31`)
 # with AMD Quark MXFP4 (`amd/MiniMax-M3.1-Flash-Quark-MXFP4`), native NVFP4 KV + index cache,
-# 7-token DSpark, and FlyDSL op kernels (V28). All MiniMax-M3.1 gfx950 TP4 fast-path kernel flags
-# auto-default in `minimax_m3_hip.py` and `sgl-amd-mono` (no per-kernel env boilerplate required).
+# 7-token DSpark, and FlyDSL op kernels (V45). All MiniMax-M3.1 gfx950 TP4 fast-path kernel
+# optimizations are baked in as defaults (zero M31_*/AKR_* env boilerplate required).
 
 base:
   schema: 2
@@ -70,75 +70,73 @@ base:
       AIPERF_HTTP_TCP_USER_TIMEOUT: '900000'
       AIPERF_REQUIRED_SERVER_METRIC_PREFIX: 'sglang:'
 
-# ---- Low-latency GPU-resident TP4 points ----
+# ---- Verified 1-Hour (3,600 s) MI355X Pareto Frontier Overrides (V45, Pure DRAM) ----
 
-# Verified 1h MI355X (#2002990, V24): 7,782.31 tok/s/GPU @ 1.607 ms p90 (622.4 tok/s/u, 1.518 ms p50);
-# V28 adds -284 us/step at BS=1 (inline fused MoE + 8-XCD sparse decode).
-override_tp4_c1:
+# Ultra-low-latency point (beats ATOM C1/C4/C8 and vLLM C1/C2/C4/C8 in one point):
+#   Verified 1h MI355X (#2003906): 22,936.57 tok/s/GPU @ 1.473 ms p90 ITL
+#   (678.76 tok/s/user, p50 ITL 1.420 ms, 97.1% prefix hit, 2,244 reqs).
+override_tp4_c16_lowc:
   roles:
     agg:
       args:
         tensor-parallel-size: 4
-        chunked-prefill-size: 2048
-        max-running-requests: 8
-        cuda-graph-max-bs-decode: 8
-        cuda-graph-bs-decode: [1, 2, 3, 4, 5, 6, 7, 8]
+        chunked-prefill-size: 32768
+        max-running-requests: 1
+        cuda-graph-max-bs-decode: 1
+        cuda-graph-bs-decode: [1]
         mem-fraction-static: 0.89
-        prefill-decode-interval: 8
-        prefill-decode-interval-min-bs: 1
+        enable-hierarchical-cache: true
+        hicache-size: 128
+        hicache-write-policy: write_back
   benchmark:
     env:
-      CONC: '1'
-      KV_OFFLOADING: none
+      CONC: '16'
+      KV_OFFLOADING: dram
+      KV_OFFLOAD_DRAM_SIZE: '512GB'
 
-# Tuned chunk=512 + pdi=16 + pdi_min_bs=1 cuts prefill interference in p90 ITL
-# (MI350X #2003079: 1.735 ms p90 vs 1.985 ms on MI355X #2003024 at 1K/pdi=8/min_bs=2).
-override_tp4_c4:
+# Low-mid interactivity point (beats ATOM C16 TP4 +63.4% and vLLM C56 4P+8D +26.9% on 4 GPUs):
+#   Verified 1h MI355X (#2004012): 47,941.38 tok/s/GPU @ 2.495 ms p90 ITL
+#   (400.77 tok/s/user, p50 ITL 2.251 ms, 4,525 reqs).
+override_tp4_c44_mr4:
   roles:
     agg:
       args:
         tensor-parallel-size: 4
-        chunked-prefill-size: 512
-        max-running-requests: 8
-        cuda-graph-max-bs-decode: 8
-        cuda-graph-bs-decode: [1, 2, 3, 4, 5, 6, 7, 8]
+        chunked-prefill-size: 32768
+        max-running-requests: 4
+        cuda-graph-max-bs-decode: 4
+        cuda-graph-bs-decode: [1, 2, 3, 4]
         mem-fraction-static: 0.89
-        prefill-decode-interval: 16
-        prefill-decode-interval-min-bs: 1
+        min-free-slots-delay: 2
+        prefill-decode-interval: 5
+        enable-prefill-delayer: true
+        prefill-delayer-mode: coalesce
+        prefill-delayer-fill-ratio: 0.65
+        prefill-delayer-stall-ticks: 8
+        prefill-delayer-ttft-ticks: 24
+        enable-hierarchical-cache: true
+        hicache-size: 350
+        hicache-write-policy: write_back
+      env:
+        HSA_USERPTR_FOR_PAGED_MEM: '1'
   benchmark:
     env:
-      CONC: '4'
-      KV_OFFLOADING: none
+      CONC: '44'
+      KV_OFFLOADING: dram
+      KV_OFFLOAD_DRAM_SIZE: '1400GB'
 
-# Verified 1h MI355X (#2003050, V26): 16,738.50 tok/s/GPU @ 2.267 ms p90 (441.2 tok/s/u, 1.719 ms p50).
-override_tp4_c8:
-  roles:
-    agg:
-      args:
-        tensor-parallel-size: 4
-        chunked-prefill-size: 2048
-        max-running-requests: 16
-        cuda-graph-max-bs-decode: 16
-        cuda-graph-bs-decode: [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16]
-        mem-fraction-static: 0.89
-        prefill-decode-interval: 8
-        prefill-decode-interval-min-bs: 2
-  benchmark:
-    env:
-      CONC: '8'
-      KV_OFFLOADING: none
-
-# ---- Mid/High-throughput DRAM HiCache TP4 points (240 GB/rank write_back = 960 GB/server) ----
-
-override_tp4_hicache_c42:
+# Mid-curve point (beats vLLM C32 TP4 +15.7% at -0.387 ms faster p90 ITL):
+#   Verified 1h MI355X (#2003959): 73,534.55 tok/s/GPU @ 3.793 ms p90 ITL
+#   (263.65 tok/s/user, p50 ITL 3.171 ms, 6,508 reqs).
+override_tp4_c46_mr8:
   roles:
     agg:
       args:
         tensor-parallel-size: 4
         chunked-prefill-size: 4096
-        max-running-requests: 64
-        cuda-graph-max-bs-decode: 64
-        cuda-graph-bs-decode: [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60, 64]
+        max-running-requests: 8
+        cuda-graph-max-bs-decode: 8
+        cuda-graph-bs-decode: [1, 2, 3, 4, 5, 6, 7, 8]
         mem-fraction-static: 0.89
         prefill-decode-interval: 8
         enable-hierarchical-cache: true
@@ -146,14 +144,14 @@ override_tp4_hicache_c42:
         hicache-write-policy: write_back
   benchmark:
     env:
-      CONC: '42'
+      CONC: '46'
       KV_OFFLOADING: dram
       KV_OFFLOAD_DRAM_SIZE: '960GB'
 
-# Interactive sweet-spot cell (100-150 tok/s/user):
-#   Verified 1h (3,600 s) MI355X (#2002697): 126,001.83 tok/s/GPU @ 8.295 ms p90 ITL
-#   (120.55 tok/s/user, p50 ITL 6.447 ms, hit_dev 79.61%, hit_host 15.39%, miss 5.00%, 0 server errs).
-override_tp4_hicache_c104_interactive:
+# Interactive sweet-spot cell (100-150 tok/s/user; Goal 1 cleared, +12.4% vs vLLM C64):
+#   Verified 1h MI355X (#2002697): 126,001.83 tok/s/GPU @ 8.295 ms p90 ITL
+#   (120.55 tok/s/user, p50 ITL 6.447 ms, 14,034 reqs, 0 server errs).
+override_tp4_c104_interactive:
   roles:
     agg:
       args:
@@ -180,27 +178,28 @@ override_tp4_hicache_c104_interactive:
       KV_OFFLOADING: dram
       KV_OFFLOAD_DRAM_SIZE: '960GB'
 
-# Peak-throughput cell:
-#   Verified 1h (3,600 s) MI355X (#2002716): 137,361.35 tok/s/GPU @ 13.464 ms p90 ITL
-#   (74.27 tok/s/user, p50 ITL 9.408 ms, p50 TTFT 556.6 ms, hit_dev 78.81%, hit_host 15.93%, miss 5.25%, 0 server errs).
-override_tp4_hicache_c104_peak:
+# Peak-throughput cell (Goal 2 cleared in pure DRAM, +10.8% vs vLLM C96 6 TB SSD at -1.80 ms faster ITL):
+#   Verified 1h MI355X (#2003919): 149,961.30 tok/s/GPU @ 10.911 ms p90 ITL
+#   (91.65 tok/s/user, p50 ITL 8.232 ms, p50 TTFT 464.0 ms, 16,327 reqs).
+override_tp4_c112_peak:
   roles:
     agg:
       args:
         tensor-parallel-size: 4
         chunked-prefill-size: 32768
-        max-running-requests: 64
-        cuda-graph-max-bs-decode: 64
-        cuda-graph-bs-decode: [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60, 64]
+        max-running-requests: 60
+        cuda-graph-max-bs-decode: 60
+        cuda-graph-bs-decode: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60]
         mem-fraction-static: 0.89
         min-free-slots-delay: 8
         prefill-decode-interval: 6
-        prefill-decode-interval-min-bs: 8
         enable-hierarchical-cache: true
-        hicache-size: 240
+        hicache-size: 350
         hicache-write-policy: write_back
+      env:
+        HSA_USERPTR_FOR_PAGED_MEM: '1'
   benchmark:
     env:
-      CONC: '104'
+      CONC: '112'
       KV_OFFLOADING: dram
-      KV_OFFLOAD_DRAM_SIZE: '960GB'
+      KV_OFFLOAD_DRAM_SIZE: '1400GB'
