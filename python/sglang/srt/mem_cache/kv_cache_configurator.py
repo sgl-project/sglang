@@ -127,6 +127,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_schedule,
     get_spec,
+    is_pure_pd_decode,
     mamba_cache_chunk_size,
     max_speculative_num_draft_tokens,
     pre_capture_activation_reserve_mb,
@@ -316,7 +317,7 @@ def mm_runtime_reservation_gb(
     the KV budget so it doesn't have to fit in the runtime slack."""
     if not is_multimodal:
         return 0.0
-    reserved_mb = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
+    reserved_mb = 0 if is_pure_pd_decode() else envs.SGLANG_VLM_CACHE_SIZE_MB.get()
     if mm_feature_transport in ("cuda_ipc", "cuda_vmm"):
         reserved_mb += envs.SGLANG_MM_FEATURE_CACHE_MB.get()
     if reserved_mb > 0:
@@ -336,6 +337,8 @@ def mm_runtime_reservation_gb(
 MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO = 3
 MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP = 1
 MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER = 1
+
+MIN_DEFAULT_MAX_RUNNING_REQUESTS = 2048
 
 
 if TYPE_CHECKING:
@@ -517,6 +520,9 @@ class KVCacheConfigurator:
     modelslim_cache_layout: Optional[Any] = field(init=False, default=None)
     _unified_plan: Any = field(init=False, default=None)
     _unified_sized: Any = field(init=False, default=None)
+    # The mamba state pool is a VA reservation backed after capture, its slot
+    # count split from the post-capture budget with the KV pool's.
+    post_capture_mamba_active: bool = field(init=False, default=False)
 
     @property
     def use_combined_kv_buffer(self) -> bool:
@@ -2014,6 +2020,7 @@ class KVCacheConfigurator:
             ),
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
             max_verify_batch_size=max_verify_batch_size(max_num_reqs),
+            mamba_post_capture=self.post_capture_mamba_active,
         )
         return req_to_token_pool
 
@@ -2077,6 +2084,8 @@ class KVCacheConfigurator:
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
             ),
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
+            mamba_post_capture=self.post_capture_mamba_active,
+            mamba_min_slots=self._post_capture_mamba_min_slots(max_num_reqs),
         )
         return req_to_token_pool
 
@@ -3396,7 +3405,12 @@ class KVCacheConfigurator:
         return token_to_kv_pool
 
     def _dflash_draft_kv_ring_bytes(self) -> int:
-        if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
+        # Only the last PP stage builds the draft.
+        if (
+            self.is_draft_worker
+            or not get_spec().speculative_dflash_draft_kv_ring
+            or (self.pp_size > 1 and not self.pp_group.is_last_rank)
+        ):
             return 0
         from sglang.srt.speculative.dflash_draft_ring import (
             draft_kv_ring_pool_rows_from_config,
@@ -3420,6 +3434,41 @@ class KVCacheConfigurator:
             ring_bytes / (1 << 30),
         )
         return ring_bytes
+
+    def _hyv4_dfly_buffer_bytes(self) -> int:
+        if self.is_draft_worker or not self.spec_algorithm.is_dfly():
+            return 0
+        from sglang.srt.configs.hy_v4 import HYV4VLConfig
+        from sglang.srt.configs.hy_v4_dfly import resolve_hyv4_dfly_spec
+        from sglang.srt.speculative.dfly_utils import vl_dfly_buffer_bytes
+        from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
+
+        hf_config = self.model_config.hf_config
+        if dfly_targets_hy4_flash(hf_config.architectures):
+            return 0
+        text_config = (
+            hf_config.text_config if isinstance(hf_config, HYV4VLConfig) else hf_config
+        )
+        max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
+        num_request_rows = (
+            self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
+        )
+        nbytes = vl_dfly_buffer_bytes(
+            spec=resolve_hyv4_dfly_spec(
+                text_config,
+                speculative_num_draft_tokens=get_spec().speculative_num_draft_tokens,
+            ),
+            hidden_size=text_config.hidden_size,
+            hidden_dtype=self.model_dtype,
+            num_request_rows=num_request_rows,
+        )
+        logger.info(
+            "DFLY request state and verify buffers: %d request rows, %.2f GB "
+            "charged to the KV budget.",
+            num_request_rows,
+            nbytes / (1 << 30),
+        )
+        return nbytes
 
     def _hybrid_full_attention_pool_class(
         self, *, mha_pool_class: type, mla_pool_class: type, dsa_pool_class: type
@@ -3793,10 +3842,12 @@ class KVCacheConfigurator:
             and request_slots is not None
             and prefill_max_requests <= request_slots
         )
+        self.post_capture_mamba_active = self._mamba_sized_after_capture()
         mamba_slack_raise_gb = 0.0
         if (
             self.mambaish_config is not None
             and self.post_capture_kv_active
+            and not self.post_capture_mamba_active
             and not capped_full_prefill_role
         ):
             # Mamba state is a fixed pre-capture allocation, so it can't ride the ~0 post-capture slack.
@@ -3819,14 +3870,15 @@ class KVCacheConfigurator:
             # The KV pool is backed after capture; keep the slack in its bound.
             rest_memory += mamba_slack_raise_gb
         draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
-        rest_memory -= draft_kv_ring_gb
+        hyv4_dfly_buffer_gb = self._hyv4_dfly_buffer_bytes() / (1 << 30)
+        rest_memory -= draft_kv_ring_gb + hyv4_dfly_buffer_gb
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
-            # The multimodal reservation and the draft KV ring come out of the
-            # budget at any fraction, so the fraction has to leave room for them
-            # as well as for the weights.
-            reserved_gb = mm_reservation_gb + draft_kv_ring_gb
+            # The multimodal reservation, draft KV ring, and DFLY buffers come
+            # out of the budget at any fraction, so the fraction has to leave
+            # room for them as well as for the weights.
+            reserved_gb = mm_reservation_gb + draft_kv_ring_gb + hyv4_dfly_buffer_gb
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )
@@ -3840,11 +3892,42 @@ class KVCacheConfigurator:
                 f"{suggested_mem_fraction_static:.3f} "
                 f"(minimum viable = 1 - (available - reserved)/pre = "
                 f"{minimum_mem_fraction_static:.4f}, with {reserved_gb:.2f} GB "
-                f"reserved for multimodal allocations and the draft KV ring). "
+                f"reserved for multimodal allocations, the draft KV ring, and "
+                f"DFLY buffers). "
                 f"If using speculative decoding, draft weights are now counted."
             )
 
         return int(rest_memory * (1 << 30))  # return in bytes
+
+    def _mamba_sized_after_capture(self) -> bool:
+        """Whether the mamba state pool is sized after capture together with the
+        KV pool: under post-capture KV sizing, when no explicit or request-derived
+        slot count fixes it before capture."""
+        return (
+            self.mambaish_config is not None
+            and self.post_capture_kv_active
+            and not self.is_draft_worker
+            and not get_memory().enable_unified_memory
+            and get_schedule().max_mamba_cache_size is None
+            and not (
+                (
+                    get_memory().disable_radix_cache
+                    or get_exec().mamba.decode_state_free_radix
+                )
+                and get_schedule().max_running_requests is not None
+            )
+        )
+
+    def _post_capture_mamba_min_slots(self, max_num_reqs: int) -> int:
+        """The fewest state slots post-capture sizing may give the pool: those of
+        an explicit --max-running-requests, else one request's. A derived request
+        limit is capped by the slots the split leaves, as before capture."""
+        requests = (
+            max(1, max_num_reqs)
+            if get_schedule()._max_running_requests_explicitly_set
+            else 1
+        )
+        return requests * self._calculate_mamba_ratio()
 
     def _calculate_mamba_ratio(self) -> int:
         if get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix:
@@ -3935,7 +4018,7 @@ class KVCacheConfigurator:
             return min(self._unified_sized.max_running_requests, token_capacity // 2)
         # Estimate pool size (used as upper bound when user specifies max_running_requests)
         estimated = int(token_capacity / self.model_config.context_len * 512)
-        estimated = max(min(estimated, 4096), 2048)
+        estimated = max(min(estimated, 4096), MIN_DEFAULT_MAX_RUNNING_REQUESTS)
 
         max_num_reqs = get_schedule().max_running_requests
         if max_num_reqs is not None:
@@ -4480,6 +4563,34 @@ class KVCacheConfigurator:
                     pp_layer_scale,
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
+        elif self.post_capture_mamba_active:
+            # Sized with the KV pool after capture (kv_pool_runtime): reserve VA
+            # for as many slots as the whole budget could hold and back none now.
+            per_slot = stage_per_req + extra_per_slot
+            reserved_slots = max(
+                1,
+                int((total_rest_memory * (1 << 30) - fixed_state_bytes) // per_slot)
+                - 1,
+            )
+            get_context().override(
+                "mamba_pool.post_capture_reservation",
+                max_mamba_cache_size=reserved_slots,
+            )
+            if reserves_spec_state:
+                max_reqs = max(
+                    1, get_schedule().max_running_requests // self.attn_dp_size
+                )
+                intermediate_size = self._spec_intermediate_bytes(
+                    max_reqs + spec_pre_alloc_rows + 1, stage_per_req, pp_layer_scale
+                )
+                total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
+            logger.info(
+                "Post-capture state sizing: mamba state pool reserves %d slots "
+                "(%.2f MB each); the slot count is set after capture",
+                reserved_slots,
+                per_slot / (1 << 20),
+            )
+            return total_rest_memory - fixed_state_bytes / (1 << 30)
         else:
             # Use ratio-based calculation to auto-fit available memory
             assert stage_per_req > 0
