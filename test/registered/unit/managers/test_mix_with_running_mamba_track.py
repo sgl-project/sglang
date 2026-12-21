@@ -22,9 +22,13 @@ maybe_stub_sgl_kernel()
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (  # noqa: E402
     MambaAttnBackendBase,
 )
-from sglang.srt.managers import schedule_batch as sb  # noqa: E402
 from sglang.srt.managers.schedule_batch import ScheduleBatch  # noqa: E402
+from sglang.srt.mem_cache import decode_tracking  # noqa: E402
 from sglang.srt.mem_cache import prefill_checkpoint  # noqa: E402
+from sglang.srt.mem_cache.decode_tracking import (  # noqa: E402
+    DecodeBoundaries,
+    DecodeTracking,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
@@ -177,12 +181,12 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
             seq_lens_cpu=torch.tensor([640, 203]),
             return_logprob=False,
             mamba_track_indices=torch.tensor([11 if lazy else 12, 6]),
-            mamba_track_buffer_indices=[1, 0],
+            decode_tracking=DecodeTracking(
+                (1, 0), DecodeBoundaries((True, False), None, (1, 1), lazy=lazy)
+            ),
             mamba_track_mask=torch.tensor([True, False]),
-            mamba_track_mask_cpu=[True, False],
         )
-        with patch.object(sb, "get_exec", return_value=_settings(lazy)):
-            extend.mix_with_running(running)
+        extend.mix_with_running(running)
         return extend, pool
 
     def test_mixed_batch_tracks_prefill_rows_into_the_donated_slot(self):
@@ -263,15 +267,14 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
             ),
         )
         batch = SimpleNamespace(
-            mamba_track_mask_cpu=[False],
-            mamba_track_mask_next_cpu=[True],
-            mamba_decode_batch_idx_cpu=[4],
+            decode_tracking=DecodeTracking(
+                (0,), DecodeBoundaries((False,), (True,), (4,), lazy=True)
+            ),
         )
         processor = SimpleNamespace(
             draft_worker=None,
             model_worker=None,
             tree_cache=object(),
-            _mamba_can_cache_finished_req=lambda req, result, i: True,
             _prepare_kv_cache_release=lambda req: None,
             _maybe_collect_routed_experts=lambda req: None,
             _maybe_collect_indexer_topk=lambda req: None,
@@ -280,14 +283,13 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
                 release=lambda req, checkpoint: released.append(checkpoint)
             ),
         )
-        processor._update_decode_tracking = partial(
-            brp.SchedulerBatchResultProcessor._update_decode_tracking, processor
-        )
         processor._release_finished_req = partial(
             brp.SchedulerBatchResultProcessor._release_finished_req, processor
         )
         with (
-            patch.object(brp, "get_exec", return_value=_settings(lazy=True)),
+            patch.object(
+                decode_tracking, "get_exec", return_value=_settings(lazy=True)
+            ),
             patch.object(
                 brp,
                 "get_disagg",
@@ -297,7 +299,12 @@ class TestLazyFinishBeforeBoundary(unittest.TestCase):
             ),
         ):
             brp.SchedulerBatchResultProcessor._handle_finish_state_updated_req(
-                processor, req, batch, None, 0, None
+                processor,
+                req,
+                batch,
+                SimpleNamespace(num_correct_drafts_per_req_cpu=None),
+                0,
+                None,
             )
         return released
 

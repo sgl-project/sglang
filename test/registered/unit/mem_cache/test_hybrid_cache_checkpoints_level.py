@@ -22,6 +22,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.decode_tracking import plan_verify_tracking
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -473,12 +474,11 @@ class _SpecRequest:
         batch.tree_cache = self.cache
         batch.req_pool_indices = torch.tensor([self.req.kv.req_pool_idx])
         batch.seq_lens = torch.tensor([device_seq_len])
-        batch.mamba_track_mask_cpu = None
         batch.spec_algorithm = SimpleNamespace(
             is_none=lambda: False, is_dflash=lambda: False
         )
         if self.lazy:
-            batch.mamba_lazy_spec_prepare(SPEC_GRID, SPEC_DRAFT)
+            batch.decode_tracking = plan_verify_tracking(batch, SPEC_GRID, SPEC_DRAFT)
         prepare_mamba_track_for_verify(batch)
         return batch
 

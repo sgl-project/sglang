@@ -936,12 +936,11 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         import sys
         import types
 
-        from sglang.srt.managers.schedule_batch import (
-            ScheduleBatch,
-            mamba_lazy_spec_in_window,
-        )
-        from sglang.srt.managers.scheduler_components.batch_result_processor import (
-            SchedulerBatchResultProcessor,
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.mem_cache.decode_tracking import (
+            plan_verify_tracking,
+            settle_decode_tracking,
+            verify_can_cross_boundary,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
         from sglang.srt.runtime_context import get_context
@@ -1128,33 +1127,26 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
 
         # Decode Mamba tracking is suppressed for bidir requests.
         req_sq.kv.set_row_len(126)
-        lazy_sb = ScheduleBatch.__new__(ScheduleBatch)
-        lazy_sb.reqs = [req_sq]
-        lazy_sb._alloc_tracking_slots = lambda candidates: [True] * len(candidates)
-        lazy_sb.mamba_lazy_spec_prepare(mamba_track_interval=64, max_draft_tokens=4)
-        self.assertEqual(lazy_sb.mamba_lazy_spec_track_positions_cpu, [-1])
+        lazy_sb = ScheduleBatch(reqs=[req_sq])
+        lazy_sb.token_to_kv_pool_allocator = SimpleNamespace(
+            storage=None, state=SimpleNamespace(tracks_decode_state=True)
+        )
+        lazy_sb.decode_tracking = plan_verify_tracking(
+            lazy_sb, mamba_track_interval=64, max_draft_tokens=4
+        )
+        self.assertEqual(lazy_sb.decode_tracking.positions, (-1,))
         req_causal.kv.set_row_len(126)
         self.assertTrue(
-            mamba_lazy_spec_in_window(
+            verify_can_cross_boundary(
                 req=req_causal, mamba_track_interval=64, max_draft_tokens=4
             )
         )
-        proc = SimpleNamespace(
-            _mamba_check_track_boundary=lambda *_a: self.fail(
-                "bidir decode must not advance mamba tracking"
+        lazy_sb.spec_algorithm = SimpleNamespace(is_none=lambda: False)
+        with patch("sglang.srt.mem_cache.decode_tracking._verify_boundary") as crossing:
+            settle_decode_tracking(
+                SimpleNamespace(page_size=1), req_sq, lazy_sb, SimpleNamespace(), 0
             )
-        )
-        SchedulerBatchResultProcessor._mamba_prefix_cache_update(
-            self=proc,
-            req=req_sq,
-            batch=SimpleNamespace(
-                token_to_kv_pool_allocator=SimpleNamespace(
-                    state=SimpleNamespace(tracks_decode_state=True)
-                )
-            ),
-            result=SimpleNamespace(),
-            i=0,
-        )
+            crossing.assert_not_called()
 
         # Prefill Mamba track end caps at bidir_prefix_len.
         from sglang.srt.configs.mamba_utils import SnapshotGrid
@@ -1237,7 +1229,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
         dec_sb.token_to_kv_pool_allocator = SimpleNamespace(page_size=1)
         with (
             patch(
-                "sglang.srt.managers.schedule_batch.get_exec",
+                "sglang.srt.mem_cache.decode_tracking.get_exec",
                 return_value=SimpleNamespace(
                     mamba=SimpleNamespace(
                         enable_mamba_extra_buffer=True,
@@ -1247,7 +1239,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
                 ),
             ),
             patch(
-                "sglang.srt.managers.schedule_batch.mamba_track_grid",
+                "sglang.srt.mem_cache.decode_tracking.mamba_track_grid",
                 return_value=64,
             ),
             patch(
@@ -1279,8 +1271,12 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
                     [start_len, start_len], dtype=torch.int64
                 )
                 dec_sb.prepare_for_decode()
-                self.assertEqual(dec_sb.mamba_track_mask_cpu, expected_mask)
-                self.assertEqual(dec_sb.mamba_track_mask_next_cpu, expected_next)
+                self.assertEqual(
+                    dec_sb.decode_tracking.boundaries.mask, tuple(expected_mask)
+                )
+                self.assertEqual(
+                    dec_sb.decode_tracking.boundaries.next_mask, tuple(expected_next)
+                )
 
 
 if __name__ == "__main__":

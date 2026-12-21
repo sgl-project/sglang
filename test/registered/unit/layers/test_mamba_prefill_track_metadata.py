@@ -476,7 +476,7 @@ def make_verify_batch():
         req_to_token_pool=SimpleNamespace(
             req_index_to_mamba_ping_pong_track_buffer_mapping=mapping
         ),
-        mamba_lazy_spec_track_positions_cpu=[1, 0, 0],
+        decode_tracking=None,
         token_to_kv_pool_allocator=SimpleNamespace(
             state=SimpleNamespace(tracks_decode_state=True)
         ),
@@ -530,7 +530,7 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
             patch.object(spec_utils, "_VERIFY_TRACK_INDICES", reuse),
         ):
             spec_utils.prepare_mamba_track_for_verify(batch)
-        return batch.mamba_track_indices.tolist(), batch.mamba_track_buffer_indices
+        return batch.mamba_track_indices.tolist(), list(batch.decode_tracking.positions)
 
     def test_reuse_matches_a_fresh_build(self):
         changes = {
@@ -580,8 +580,12 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
                 self.assertEqual(self.builds, builds + 1)
 
     def test_lazy_plan_is_never_reused_over(self):
+        from sglang.srt.mem_cache.decode_tracking import DecodeTracking
+
         batch, reuse = make_verify_batch(), spec_utils.VerifyTrackIndices()
         self._prepare(batch, reuse)
+        # The scheduler installs this launch's plan before verify.
+        batch.decode_tracking = DecodeTracking((1, 0, 0))
         self.assertEqual(
             self._prepare(batch, reuse, lazy=True), ([31, 0, 20], [1, 0, 0])
         )

@@ -40,7 +40,11 @@ from sglang.srt.layers.attention.linear.utils import (
     verify_scratch_source_rows,
 )
 from sglang.srt.layers.cp.base import disable_cp_strategy
-from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
+from sglang.srt.mem_cache.decode_tracking import (
+    DecodeTracking,
+    plan_verify_tracking,
+    set_mamba_track_indices_from_reqs,
+)
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.runtime_context import (
@@ -990,9 +994,9 @@ class VerifyTrackIndices:
             and self._versions is not None
             and _versions(req_pool_indices, mapping, self._indices) == self._versions
         ):
-            batch.mamba_track_buffer_indices = [
-                0 if p is None else p for p in positions
-            ]
+            batch.decode_tracking = DecodeTracking(
+                tuple(0 if p is None else p for p in positions)
+            )
             batch.mamba_track_indices = self._indices
             return
         set_mamba_track_indices_from_reqs(batch)
@@ -1026,7 +1030,7 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
     tracking during TARGET_VERIFY; tracking is done in
     commit_mamba_states_after_verify instead.
 
-    Lazy: gather the positions planned by mamba_lazy_spec_prepare. Runs
+    Lazy: gather the positions planned by plan_verify_tracking. Runs
     inside forward isolation, so it must not mutate req/pool state.
     """
     if not get_exec().mamba.enable_mamba_extra_buffer:
@@ -1036,11 +1040,15 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
         return
     track_positions = None
     if get_exec().mamba.enable_mamba_extra_buffer_lazy:
-        track_positions = batch.mamba_lazy_spec_track_positions_cpu
+        track_positions = (
+            batch.decode_tracking.positions
+            if batch.decode_tracking is not None
+            else None
+        )
         assert track_positions is not None and len(track_positions) == len(
             batch.reqs
         ), (
-            "lazy spec verify without a track plan: mamba_lazy_spec_prepare "
+            "lazy spec verify without a track plan: plan_verify_tracking "
             "must run in prepare_for_decode for every spec decode iteration"
         )
     elif batch.has_bidir_reqs:
@@ -1419,7 +1427,8 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
         and batch.token_to_kv_pool_allocator.state.tracks_decode_state
     ):
         # Scheduler phase (outside forward isolation).
-        batch.mamba_lazy_spec_prepare(
+        batch.decode_tracking = plan_verify_tracking(
+            batch,
             mamba_track_grid(batch.tree_cache.page_size),
             max_speculative_num_draft_tokens(),
         )

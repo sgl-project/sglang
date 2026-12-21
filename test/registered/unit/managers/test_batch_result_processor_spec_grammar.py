@@ -39,6 +39,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.decode_tracking import can_publish_finished_state
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import (
@@ -96,7 +97,7 @@ class _FakeBatch:
         self.return_logprob = False
         self.is_prefill_only = False
         self.forward_iter = 1
-        self.mamba_track_mask_cpu = None
+        self.decode_tracking = None
 
     def batch_size(self) -> int:
         return len(self.reqs)
@@ -570,7 +571,8 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                 else:
                     result.output_ids = [retained]
                 self.assertEqual(
-                    processor._mamba_can_cache_finished_req(req, result, 0), expected
+                    can_publish_finished_state(processor.tree_cache, req, result, 0),
+                    expected,
                 )
 
     def test_skip_checkpoint_survives_deferred_release(self):
@@ -587,7 +589,7 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             req.kv.req_pool_idx = 0
             result = _make_result(3, [3], [4, 5, 6])
             batch = _FakeBatch([req])
-            batch.mamba_track_mask_cpu = None
+            batch.decode_tracking = None
             tree = MagicMock()
             tree.supports_mamba.return_value = True
             tree.request_mamba_only = False

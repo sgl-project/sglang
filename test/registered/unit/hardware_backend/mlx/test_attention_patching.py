@@ -1240,7 +1240,6 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         # are not relevant to this test.  SchedulerBatchResultProcessor is
         # @dataclass(slots=True, frozen=True), so patches go on the class.
         noop_stubs = {
-            "_mamba_prefix_cache_update": lambda *a, **k: None,
             "_maybe_collect_routed_experts": lambda *a, **k: None,
             "_maybe_collect_indexer_topk": lambda *a, **k: None,
             "_maybe_collect_customized_info": lambda *a, **k: None,
@@ -1271,9 +1270,7 @@ class TestMlxOverlapScheduler(unittest.TestCase):
             ),
         )
         batch = SimpleNamespace(
-            mamba_track_mask_cpu=None,
-            mamba_track_mask_next_cpu=None,
-            mamba_decode_batch_idx_cpu=None,
+            decode_tracking=None,
         )
         result = GenerationBatchResult()
         i = 0
