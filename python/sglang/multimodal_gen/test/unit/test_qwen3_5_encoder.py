@@ -12,6 +12,21 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.models.encoders.qwen3_5 import Qwen3_5Model
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 
+# srt's MLP reads the published runtime context
+pytestmark = pytest.mark.usefixtures("srt_runtime")
+
+
+def _checkpoint_tensor(state_dict, name):
+    """A native parameter's value in the reference checkpoint."""
+    if ".gate_up_proj." in name:
+        return torch.cat(
+            [
+                state_dict[name.replace(".gate_up_proj.", ".gate_proj.")],
+                state_dict[name.replace(".gate_up_proj.", ".up_proj.")],
+            ]
+        )
+    return state_dict[name]
+
 
 @pytest.fixture(autouse=True)
 def restore_attention_backend(monkeypatch):
@@ -91,9 +106,10 @@ def test_native_encoder_registry_and_checkpoint(small_text_encoder):
     assert not model.should_materialize_checkpoint_weight(
         "visual.patch_embed.proj.weight"
     )
+    state_dict = small_text_encoder.state_dict()
     for name, parameter in model.named_parameters():
         torch.testing.assert_close(
-            parameter, small_text_encoder.state_dict()[name], rtol=0, atol=0
+            parameter, _checkpoint_tensor(state_dict, name), rtol=0, atol=0
         )
     with pytest.raises(KeyError):
         model.load_weights([("language_model.invalid.weight", torch.zeros(1))])
@@ -114,6 +130,42 @@ def test_conditional_generation_checkpoint_loads_only_the_text_model(
     ]
     weights += [("mtp.fc.weight", torch.zeros(1)), ("lm_head.weight", torch.zeros(1))]
     assert model.load_weights(weights) == set(dict(model.named_parameters()))
+
+
+def test_gate_up_halves_load_and_update_like_the_checkpoint(small_text_encoder):
+    from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+        _load_weights_into_module,
+    )
+
+    state_dict = small_text_encoder.state_dict()
+    gate = "language_model.layers.0.mlp.gate_proj.weight"
+    up = gate.replace("gate_proj", "up_proj")
+    fused = gate.replace("gate_proj", "gate_up_proj")
+    config = Qwen3_5EncoderConfig()
+    config.update_model_arch(small_text_encoder.config.to_dict())
+    config.post_diffusers_config_update()
+    with set_default_torch_dtype(small_text_encoder.dtype):
+        partial = Qwen3_5Model(config).eval()
+    loaded = partial.load_weights((n, t) for n, t in state_dict.items() if n != up)
+    assert set(dict(partial.named_parameters())) - loaded == {fused}
+
+    model = native_encoder(small_text_encoder)
+    changed = state_dict[gate] + 0.125
+    _load_weights_into_module(model, [(gate, changed)])
+    torch.testing.assert_close(
+        dict(model.named_parameters())[fused],
+        torch.cat([changed, state_dict[up]]),
+        rtol=0,
+        atol=0,
+    )
+    # a conditional-generation checkpoint nests the text model under "model."
+    _load_weights_into_module(model, [("model." + up, state_dict[up] + 0.25)])
+    torch.testing.assert_close(
+        dict(model.named_parameters())[fused],
+        torch.cat([changed, state_dict[up] + 0.25]),
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.parametrize("backend", [None, "torch_sdpa", "fa"])
@@ -246,6 +298,9 @@ def test_native_layerwise_and_weight_updates(
         expected = [encoder(ids).last_hidden_state.cpu() for ids in tokens]
     name = "language_model.layers.0.mlp.down_proj.weight"
     changed_weight = small_text_encoder.state_dict()[name].cpu().clone() + 0.125
+    # and one half of the fused gate/up projection
+    gate = "language_model.layers.0.mlp.gate_proj.weight"
+    changed_gate = small_text_encoder.state_dict()[gate].cpu().clone() + 0.125
     encoder.configure_layerwise_offload(
         SimpleNamespace(
             performance_mode="manual",
@@ -280,7 +335,9 @@ def test_native_layerwise_and_weight_updates(
             torch.cuda.synchronize()
             for output, reference in zip(outputs, expected[start : start + 2]):
                 torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
-        _load_weights_into_module(encoder, [(name, changed_weight)])
+        _load_weights_into_module(
+            encoder, [(name, changed_weight), (gate, changed_gate)]
+        )
         with torch.inference_mode(), set_forward_context(0, None):
             encoder.prepare_for_next_req()
             updated = encoder(tokens[0]).last_hidden_state.cpu()
@@ -289,6 +346,12 @@ def test_native_layerwise_and_weight_updates(
             resident = encoder(tokens[0]).last_hidden_state.cpu()
         torch.testing.assert_close(updated, resident, rtol=0, atol=0)
         assert not torch.equal(updated, expected[0])
+        gate_up = dict(encoder.named_parameters())[
+            gate.replace("gate_proj", "gate_up_proj")
+        ]
+        torch.testing.assert_close(
+            gate_up[: changed_gate.shape[0]].cpu(), changed_gate, rtol=0, atol=0
+        )
     finally:
         encoder.disable_offload()
         manager.release_host_stores()
