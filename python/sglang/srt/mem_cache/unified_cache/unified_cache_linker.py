@@ -791,7 +791,6 @@ class UnifiedCacheLinkerWrapper:
             req.full_untruncated_fill_ids,
             is_bigram=self.cache.tree_core.is_eagle,
             # Keep the restored window at the boundary admission can match.
-            # The tail reserved for SWA replay is not a queue-time eviction.
             limit=storage_prefetch_end(
                 self.cache,
                 req,
