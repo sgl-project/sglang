@@ -670,10 +670,9 @@ mod tests {
         else {
             panic!("the warmup message must render");
         };
-        // Dynamo writes the assistant header (200001) that Python leaves to the model.
         let ids = [
             200002, 200004, 133850, 6942, 3211, 25, 220, 15, 13, 24, 200010, 200000, 200005, -101,
-            200010, 200000, 200004, 61443, 290, 3621, 13, 200010, 200001,
+            200010, 200000, 200004, 61443, 290, 3621, 13, 200010,
         ];
         assert_eq!(chat.encode(&VocabTokenizer(INKLING_VOCAB)).unwrap(), ids);
     }
