@@ -811,9 +811,9 @@ class TestAnthropicServing(unittest.TestCase):
         }
         serving = self._serving(
             [
-                _chunk([_choice({"role": "assistant", "content": ""})]),
-                _chunk([_choice({"content": "ok"})], usage=usage),
-                _chunk([_choice({}, finish_reason="stop")]),
+                _chunk({"role": "assistant", "content": ""}),
+                _chunk({"content": "ok"}, usage=usage),
+                _chunk({}, finish_reason="stop"),
                 "data: [DONE]\n\n",
             ]
         )
@@ -856,10 +856,10 @@ class TestAnthropicServing(unittest.TestCase):
         }
         serving = self._serving(
             [
-                _chunk([_choice({"role": "assistant", "content": ""})]),
-                _chunk([_choice({"content": "ok"})], usage=start_usage),
-                _chunk([_choice({}, finish_reason="stop")]),
-                _chunk([], usage=media_usage),
+                _chunk({"role": "assistant", "content": ""}),
+                _chunk({"content": "ok"}, usage=start_usage),
+                _chunk({}, finish_reason="stop"),
+                _chunk(usage=media_usage),
                 "data: [DONE]\n\n",
             ]
         )
