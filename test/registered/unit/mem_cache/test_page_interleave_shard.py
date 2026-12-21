@@ -510,6 +510,28 @@ class TestClassedAllocator(CustomTestCase):
             [1 if r == owner else 0 for r in range(N)],
         )
 
+    def test_grouped_free_observes_schedule_stream_row_updates(self):
+        devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+        for device in devices:
+            with self.subTest(device=device):
+                stream = torch.cuda.Stream() if device == "cuda" else None
+                with torch.cuda.stream(stream) if stream else nullcontext():
+                    alloc = _make_allocator(pages_per_rank=2, device=device)
+                    # Exhaust all classes. Only the pages read by free_segment
+                    # can satisfy the next cyclic allocation.
+                    live = alloc.alloc_cyclic(1, N * PS)
+                    released = alloc.alloc_cyclic(1, N * PS)
+                    row = live.clone()
+                    alloc.free_group_begin()
+                    row.copy_(released)
+                    alloc.free_segment(row, start_pos=0, rotation_base=1)
+                    row.copy_(live)
+                    alloc.free_group_end()
+                    reused = alloc.alloc_cyclic(1, N * PS)
+                if stream is not None:
+                    stream.synchronize()
+                self.assertTrue(torch.equal(reused, released))
+
     def test_free_segment_returns_pages_to_their_classes(self):
         # The radix cache frees through free_segment/free_segments. The paged
         # base routes those to the stock free_pages list, which this allocator
