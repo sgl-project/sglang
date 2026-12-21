@@ -40,13 +40,13 @@ than the runner-up, in percent of the runner-up's timing.
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
 import csv
-from datetime import datetime, timezone
 import json
 import math
 import statistics
 import sys
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -220,7 +220,9 @@ def _setups(raw_dirs: Sequence[str | Path]) -> Dict[str, Dict[str, str]]:
 
 def _csvs_without_meta(raw_dirs: Sequence[str | Path]) -> List[Path]:
     """The raw CSVs with no ``.meta.json``, whose setup is unknown and so does not constrain the pool."""
-    return [csv_path for _, _, csv_path in csv_files(raw_dirs) if not read_meta(csv_path)]
+    return [
+        csv_path for _, _, csv_path in csv_files(raw_dirs) if not read_meta(csv_path)
+    ]
 
 
 def _notes_table(raw_dirs: Sequence[str | Path]) -> List[Dict[str, Any]]:
@@ -319,7 +321,9 @@ def _excluded(
     summary: Sequence[Dict[str, Any]], champions: Sequence[Dict[str, Any]]
 ) -> List[Dict[str, Any]]:
     """Per backend the lossy filter kept out of the champion table: how wrong it is and where it was faster anyway."""
-    best_by_size = {int(row["size"]): float(row["timing_champion"]) for row in champions}
+    best_by_size = {
+        int(row["size"]): float(row["timing_champion"]) for row in champions
+    }
     grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for row in summary:
         if row["lossy"]:
@@ -462,7 +466,13 @@ def main(argv: Optional[List[str]] = None) -> None:
             print(
                 _format_table(
                     excluded,
-                    ("backend", "sizes", "precision_error", "faster_at", "best_gain_pct"),
+                    (
+                        "backend",
+                        "sizes",
+                        "precision_error",
+                        "faster_at",
+                        "best_gain_pct",
+                    ),
                 )
             )
         print(f"wrote {csv_out} and {json_path}")

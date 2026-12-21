@@ -184,9 +184,7 @@ class SummaryTest(CustomTestCase):
     def test_the_time_runs_from_the_last_start_not_from_each_ranks_own_start(self):
         # Rank 1 starts 30 us after rank 0 and everyone ends 100 us after rank 0 started.
         # Rank 0's own span, 100 us, mostly waited for rank 1: the all-reduce took 70 us from the last arrival.
-        calls, _ = self._last_arrival(
-            raw(1024, [[100.0, 100.0]], arrival_skew_us=30.0)
-        )
+        calls, _ = self._last_arrival(raw(1024, [[100.0, 100.0]], arrival_skew_us=30.0))
         self.assertAlmostEqual(calls[0][1], 70.0, places=3)
 
     def test_graph_replays_are_divided_by_the_ingraph_calls_of_the_meta_file(self):
@@ -252,20 +250,16 @@ class SummaryTest(CustomTestCase):
                 flat(1024, 5.0, precision_error=float("inf")), tmp, "bad.Comm", "eager"
             )
             table = {
-                r["backend"]: r
-                for r in summary_round.summarize([tmp], 0.02)["eager"]
+                r["backend"]: r for r in summary_round.summarize([tmp], 0.02)["eager"]
             }
             self.assertAlmostEqual(table[CLASS_A]["precision_error"], 0.11)
-            self.assertAlmostEqual(
-                table[CLASS_A]["median_error"], (0.003 + 0.11) / 2
-            )
+            self.assertAlmostEqual(table[CLASS_A]["median_error"], (0.003 + 0.11) / 2)
             self.assertEqual(
                 {b: r["lossy"] for b, r in table.items()},
                 {CLASS_A: True, CLASS_B: False, "bad.Comm": True},
             )
             allowed = {
-                r["backend"]: r
-                for r in summary_round.summarize([tmp], 0.2)["eager"]
+                r["backend"]: r for r in summary_round.summarize([tmp], 0.2)["eager"]
             }
             self.assertEqual(allowed[CLASS_A]["lossy"], False)
             self.assertEqual(
@@ -380,9 +374,7 @@ class ChampionsTest(CustomTestCase):
             ["A", "B", "B", "C"],
         )
         self.assertEqual(champions[2048]["runner_up"], "A")
-        self.assertAlmostEqual(
-            champions[2048]["gain_pct"], (10.2 - 10.0) / 10.2 * 100
-        )
+        self.assertAlmostEqual(champions[2048]["gain_pct"], (10.2 - 10.0) / 10.2 * 100)
 
     def test_lossy_backends_do_not_compete_unless_allowed(self):
         summary = self.summary(
@@ -484,9 +476,7 @@ class MainTest(CustomTestCase):
             path = write(flat(1024, 10.0), Path(tmp, "raw"), CLASS_A, "eager")
             path.with_name(path.name + ".meta.json").unlink()
             main([str(Path(tmp, "raw")), "--output-dir", str(Path(tmp, "out"))])
-            payload = json.loads(
-                Path(tmp, "out", "summary_eager.json").read_text()
-            )
+            payload = json.loads(Path(tmp, "out", "summary_eager.json").read_text())
             self.assertEqual(payload["metadata"]["architecture"], "")
             self.assertEqual(payload["metadata"]["aiter_pin"], "")
             self.assertEqual(payload["metadata"]["sglang_pin"], "")
@@ -547,9 +537,7 @@ class MainTest(CustomTestCase):
             self.assertEqual(summary_round._notes_table([Path(tmp, "raw")]), [])
             with contextlib.redirect_stdout(io.StringIO()):
                 main([str(Path(tmp, "raw")), "--output-dir", str(Path(tmp, "out"))])
-            payload = json.loads(
-                Path(tmp, "out", "summary_eager.json").read_text()
-            )
+            payload = json.loads(Path(tmp, "out", "summary_eager.json").read_text())
             self.assertEqual(payload["notes"], [])
 
     def test_main_stops_when_there_is_nothing_to_summarize(self):

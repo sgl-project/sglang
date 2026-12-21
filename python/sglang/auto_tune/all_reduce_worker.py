@@ -44,6 +44,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Sequence,
     TextIO,
     Tuple,
     cast,
@@ -71,7 +72,6 @@ from sglang.auto_tune.round import (
     write_results,
 )
 from sglang.auto_tune.scan_comms import unscanned_source
-
 
 # ---------------------------------------------------------------------------
 # Precision

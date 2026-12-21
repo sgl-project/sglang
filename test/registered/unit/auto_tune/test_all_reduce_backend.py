@@ -18,8 +18,8 @@ from unittest import mock
 import torch
 from sglang.auto_tune import all_reduce_backends as backends
 from sglang.auto_tune import all_reduce_worker as worker
-from sglang.auto_tune.scan_comms import resolve_kind
 from sglang.auto_tune.round import COLUMNS, csv_files, read_meta, read_notes
+from sglang.auto_tune.scan_comms import resolve_kind
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -266,7 +266,16 @@ class MainTest(CustomTestCase):
 
     PLAN = {BACKEND: {"opener": "scanned", "params": {"qualname": BACKEND}}}
 
-    def run_main(self, tmp, sizes_rows, opened=True, collect_error=None, unscanned="", mode="eager", capture=None):  # fmt: skip
+    def run_main(
+        self,
+        tmp,
+        sizes_rows,
+        opened=True,
+        collect_error=None,
+        unscanned="",
+        mode="eager",
+        capture=None,
+    ):
         def gather(out, local, group=None):
             out[:] = [local, local]
 
@@ -418,7 +427,9 @@ class ReadFactsTest(CustomTestCase):
         opened = backends.QuantARBackend(self.Declared(), self._params("quant"))
         self.assertEqual(opened._floor, 4096)
         self.assertTrue(opened._has_preload)
-        self.assertEqual(backends.AllReduceBackend.unavailable_reason(self.Declared()), "")
+        self.assertEqual(
+            backends.AllReduceBackend.unavailable_reason(self.Declared()), ""
+        )
 
     def test_only_a_class_that_keeps_a_state_scope_has_one_to_enter(self):
         bare = backends.PlainARBackend(self.Bare(), self._params())
@@ -470,9 +481,9 @@ class PcieBackendTest(CustomTestCase):
         self.assertTrue(torch.equal(out, inp * 2))
 
     def test_a_declined_size_names_the_check_that_declined_it(self):
-        why = backends.PcieIpcBackend(
-            self.Comm(accepts=False), self._params()
-        ).check(torch.ones(8))
+        why = backends.PcieIpcBackend(self.Comm(accepts=False), self._params()).check(
+            torch.ones(8)
+        )
         self.assertIn("should_pcie_ipc_ar", why)
 
 
@@ -513,9 +524,9 @@ class FlyBackendTest(CustomTestCase):
         self.assertTrue(torch.equal(opened.call(inp), inp * 2))
 
     def test_a_declined_size_names_the_check_that_declined_it(self):
-        why = backends.FlyDSLBackend(
-            self.Comm(accepts=False), self._params()
-        ).check(torch.ones(8))
+        why = backends.FlyDSLBackend(self.Comm(accepts=False), self._params()).check(
+            torch.ones(8)
+        )
         self.assertIn("should_fly_ar", why)
 
 
