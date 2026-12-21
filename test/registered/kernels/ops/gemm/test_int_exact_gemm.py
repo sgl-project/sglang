@@ -55,7 +55,9 @@ class TestIntExactGemm(CustomTestCase):
 
     def test_gemm_matches_integer_reference_on_every_path(self):
         torch.manual_seed(0)
-        shapes = itertools.product((1, 4, 16, 33, 64, 300), ((4096, 4096), (12288, 4096)))
+        shapes = itertools.product(
+            (1, 4, 16, 33, 64, 300), ((4096, 4096), (12288, 4096))
+        )
         for M, (K, N) in shapes:
             a8 = torch.randint(-127, 128, (M, K), dtype=torch.int8, device="cuda")
             w8 = torch.randint(-127, 128, (N, K), dtype=torch.int8, device="cuda")
@@ -64,8 +66,12 @@ class TestIntExactGemm(CustomTestCase):
             bias = torch.randn(N, device="cuda").bfloat16()
             for out_dtype, b in ((torch.bfloat16, None), (torch.float32, bias)):
                 ref = _gemm_reference(a8, sa, w8, sw, out_dtype, b)
-                split = torch.empty(split_k_workspace_numel(N), dtype=torch.int32, device="cuda")
-                atomic = torch.zeros(atomic_split_k_workspace_shape(N), dtype=torch.int32, device="cuda")
+                split = torch.empty(
+                    split_k_workspace_numel(N), dtype=torch.int32, device="cuda"
+                )
+                atomic = torch.zeros(
+                    atomic_split_k_workspace_shape(N), dtype=torch.int32, device="cuda"
+                )
                 for workspaces in ((None, None), (split, None), (split, atomic)):
                     out = int_exact_gemm(
                         a8,
@@ -88,8 +94,12 @@ class TestIntExactGemm(CustomTestCase):
         w8 = torch.randint(-127, 128, (N, K), dtype=torch.int8, device="cuda")
         sw = torch.rand(N, device="cuda") + 0.01
         x = torch.randn(256, K, device="cuda").bfloat16()
-        split = torch.empty(split_k_workspace_numel(N), dtype=torch.int32, device="cuda")
-        atomic = torch.zeros(atomic_split_k_workspace_shape(N), dtype=torch.int32, device="cuda")
+        split = torch.empty(
+            split_k_workspace_numel(N), dtype=torch.int32, device="cuda"
+        )
+        atomic = torch.zeros(
+            atomic_split_k_workspace_shape(N), dtype=torch.int32, device="cuda"
+        )
 
         def gemm(rows):
             a8, sa = int_exact_quant8(rows)

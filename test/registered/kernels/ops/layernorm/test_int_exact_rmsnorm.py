@@ -54,14 +54,20 @@ class TestIntExactRMSNorm(CustomTestCase):
                 y, new_res, q, s = int_exact_rmsnorm(
                     x, w, 1e-6, residual=residual, quant=True
                 )
-                self.assertTrue(torch.equal(y.view(torch.int16), y_ref.view(torch.int16)))
+                self.assertTrue(
+                    torch.equal(y.view(torch.int16), y_ref.view(torch.int16))
+                )
                 if residual is not None:
                     self.assertTrue(
-                        torch.equal(new_res.view(torch.int16), res_ref.view(torch.int16))
+                        torch.equal(
+                            new_res.view(torch.int16), res_ref.view(torch.int16)
+                        )
                     )
                 q_ref, s_ref = int_exact_quant8(y_ref)
                 self.assertTrue(torch.equal(q, q_ref))
-                self.assertTrue(torch.equal(s.view(torch.int32), s_ref.view(torch.int32)))
+                self.assertTrue(
+                    torch.equal(s.view(torch.int32), s_ref.view(torch.int32))
+                )
 
     def test_row_does_not_depend_on_batch(self):
         torch.manual_seed(0)
@@ -69,7 +75,10 @@ class TestIntExactRMSNorm(CustomTestCase):
         w = (torch.rand(4096, device="cuda") + 0.5).bfloat16()
         alone = int_exact_rmsnorm(x[3:4], w, 1e-6)[0]
         self.assertTrue(
-            torch.equal(int_exact_rmsnorm(x, w, 1e-6)[0][3:4].view(torch.int16), alone.view(torch.int16))
+            torch.equal(
+                int_exact_rmsnorm(x, w, 1e-6)[0][3:4].view(torch.int16),
+                alone.view(torch.int16),
+            )
         )
 
 

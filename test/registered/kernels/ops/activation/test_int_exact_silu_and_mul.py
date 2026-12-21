@@ -53,11 +53,15 @@ class TestIntExactSiluAndMul(CustomTestCase):
             if width <= FUSED_CODES_MAX_WIDTH:
                 q_ref, s_ref = int_exact_quant8(ref)
                 self.assertTrue(torch.equal(q, q_ref))
-                self.assertTrue(torch.equal(s.view(torch.int32), s_ref.view(torch.int32)))
+                self.assertTrue(
+                    torch.equal(s.view(torch.int32), s_ref.view(torch.int32))
+                )
             else:
                 self.assertIsNone(q)
             a_plain, _, _ = int_exact_silu_and_mul(x)
-            self.assertTrue(torch.equal(a_plain.view(torch.int16), ref.view(torch.int16)))
+            self.assertTrue(
+                torch.equal(a_plain.view(torch.int16), ref.view(torch.int16))
+            )
 
 
 if __name__ == "__main__":

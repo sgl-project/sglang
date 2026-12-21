@@ -75,7 +75,9 @@ def _reference(q, k, v, scale, window):
             s = (k8[:, kvh].double() @ q8[t, h].double()).float()  # exact integer dot
             l = ((s * sq[t, h]) * ks[:, kvh]) * scale
             m = l[vis].max()
-            p = torch.where(vis, _exp(torch.clamp(l - m, min=-30.0)), torch.zeros_like(l))
+            p = torch.where(
+                vis, _exp(torch.clamp(l - m, min=-30.0)), torch.zeros_like(l)
+            )
             P = (p * 127.0 + C) - C
             smax = vs[:, kvh][vis].max()
             w = ((p * (vs[:, kvh] / smax)) * 127.0 + C) - C
@@ -95,23 +97,55 @@ class _Cache:
 def _store(cache, k, v, loc):
     KV, D = k.shape[1], k.shape[2]
     int_exact_store_kv(
-        k.reshape(-1, KV * D), v.reshape(-1, KV * D), loc, cache.k8, cache.ks,
-        cache.v8, cache.vs, num_kv_heads=KV, head_dim=D,
+        k.reshape(-1, KV * D),
+        v.reshape(-1, KV * D),
+        loc,
+        cache.k8,
+        cache.ks,
+        cache.v8,
+        cache.vs,
+        num_kv_heads=KV,
+        head_dim=D,
     )
 
 
-def _attend(cache, q_rows, req_to_token, reqs, seq_lens, q_lens, H, KV, D, scale,
-            window, workspace=None):
+def _attend(
+    cache,
+    q_rows,
+    req_to_token,
+    reqs,
+    seq_lens,
+    q_lens,
+    H,
+    KV,
+    D,
+    scale,
+    window,
+    workspace=None,
+):
     """q_rows [sum(q_lens), H * D]; reqs, seq_lens, q_lens per request."""
     q_lens_t = torch.tensor(q_lens, dtype=torch.int32, device="cuda")
     q_start = torch.cumsum(q_lens_t, 0, dtype=torch.int32) - q_lens_t
     o = torch.empty_like(q_rows)
     return int_exact_paged_attention(
-        q_rows, cache.k8, cache.v8, cache.ks, cache.vs, o, req_to_token,
+        q_rows,
+        cache.k8,
+        cache.v8,
+        cache.ks,
+        cache.vs,
+        o,
+        req_to_token,
         torch.tensor(reqs, dtype=torch.int32, device="cuda"),
         torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
-        q_start, q_lens_t, max(q_lens), num_heads=H, num_kv_heads=KV, head_dim=D,
-        scale=scale, window=window, decode_workspace=workspace,
+        q_start,
+        q_lens_t,
+        max(q_lens),
+        num_heads=H,
+        num_kv_heads=KV,
+        head_dim=D,
+        scale=scale,
+        window=window,
+        decode_workspace=workspace,
     )
 
 
@@ -120,7 +154,9 @@ class TestIntExactAttention(CustomTestCase):
         torch.manual_seed(0)
         slots = sum(lens) + 8
         cache = _Cache(slots, KV, D)
-        req_to_token = torch.zeros(len(lens), max(lens), dtype=torch.int32, device="cuda")
+        req_to_token = torch.zeros(
+            len(lens), max(lens), dtype=torch.int32, device="cuda"
+        )
         perm = torch.randperm(slots - 1, device="cuda")[: sum(lens)] + 1
         keys, vals, off = [], [], 0
         for r, n in enumerate(lens):
@@ -141,8 +177,19 @@ class TestIntExactAttention(CustomTestCase):
             scale = D**-0.5
             for T in (1, 4):  # decode, then the last 4 positions as an extend
                 qs = [torch.randn(T, H, D, device="cuda").bfloat16() for _ in lens]
-                out = _attend(cache, torch.cat(qs).reshape(-1, H * D), r2t, list(range(len(lens))),
-                              lens, [T] * len(lens), H, KV, D, scale, window)
+                out = _attend(
+                    cache,
+                    torch.cat(qs).reshape(-1, H * D),
+                    r2t,
+                    list(range(len(lens))),
+                    lens,
+                    [T] * len(lens),
+                    H,
+                    KV,
+                    D,
+                    scale,
+                    window,
+                )
                 off = 0
                 for r, n in enumerate(lens):
                     ref = _reference(qs[r], keys[r], vals[r], scale, window)
@@ -161,12 +208,22 @@ class TestIntExactAttention(CustomTestCase):
         sizes = decode_workspace_sizes(len(lens) * H, D, len(lens) * KV)
         ws = tuple(torch.zeros(n, dtype=torch.int32, device="cuda") for n in sizes)
         batched = _attend(cache, q, r2t, [0, 1, 2, 3], lens, [1] * 4, H, KV, D, 0.1, 0)
-        with_ws = _attend(cache, q, r2t, [0, 1, 2, 3], lens, [1] * 4, H, KV, D, 0.1, 0, ws)
-        self.assertTrue(torch.equal(batched.view(torch.int16), with_ws.view(torch.int16)))
+        with_ws = _attend(
+            cache, q, r2t, [0, 1, 2, 3], lens, [1] * 4, H, KV, D, 0.1, 0, ws
+        )
+        self.assertTrue(
+            torch.equal(batched.view(torch.int16), with_ws.view(torch.int16))
+        )
         self.assertTrue(all(int(w.abs().sum()) == 0 for w in ws))  # left zero
         for r in range(len(lens)):
-            alone = _attend(cache, q[r : r + 1], r2t, [r], [lens[r]], [1], H, KV, D, 0.1, 0)
-            self.assertTrue(torch.equal(alone.view(torch.int16), batched[r : r + 1].view(torch.int16)))
+            alone = _attend(
+                cache, q[r : r + 1], r2t, [r], [lens[r]], [1], H, KV, D, 0.1, 0
+            )
+            self.assertTrue(
+                torch.equal(
+                    alone.view(torch.int16), batched[r : r + 1].view(torch.int16)
+                )
+            )
 
 
 class TestIntExactRope(CustomTestCase):
@@ -195,7 +252,13 @@ class TestIntExactRope(CustomTestCase):
         fused = int_exact_qk_norm_rope(x, w, 1e-6, table, pos, d)
         normed = int_exact_rmsnorm(x.view(n * nh, d), w, 1e-6)[0].view(n, nh * d)
         apart, _ = int_exact_rope_torch(
-            pos, normed, normed[:, :d], table, head_size=d, rotary_dim=d, is_neox_style=True
+            pos,
+            normed,
+            normed[:, :d],
+            table,
+            head_size=d,
+            rotary_dim=d,
+            is_neox_style=True,
         )
         self.assertTrue(torch.equal(fused.view(torch.int16), apart.view(torch.int16)))
 
