@@ -46,10 +46,13 @@ class TestMuseGlimmerMXFP8FusionContracts(unittest.TestCase):
         w_lm = torch.nn.Parameter(torch.zeros((4, 4)), requires_grad=False)
         base_draft.own_lm_head = SimpleNamespace(weight=w_own)
         base_draft.lm_head = SimpleNamespace(weight=w_lm)
-        with mock.patch(
-            "sglang.srt.hardware_backend.npu.quantization.linear_method_npu."
-            "refresh_npu_mxfp8_weight_cache",
-            side_effect=lambda w: refreshed_weights.append(w),
+        with (
+            mock.patch("sglang.srt.models.dflash._is_npu", True),
+            mock.patch(
+                "sglang.srt.hardware_backend.npu.quantization.linear_method_npu."
+                "refresh_npu_mxfp8_weight_cache",
+                side_effect=lambda w: refreshed_weights.append(w),
+            ),
         ):
             base_draft.refresh_npu_derived_weights()
         self.assertEqual(len(refreshed_weights), 2)
@@ -57,29 +60,35 @@ class TestMuseGlimmerMXFP8FusionContracts(unittest.TestCase):
         self.assertIs(refreshed_weights[1], w_own)
 
     def test_mxfp8_qkv_ignored_layers_and_fused_exclusion(self):
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            can_fuse_npu_mxfp8_qkv,
+        )
+        from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
         from sglang.srt.layers.quantization.utils import is_layer_skipped
-        from sglang.srt.models.muse_glimmer import _can_fuse_npu_mxfp8_qkv
 
         prefix = "model.layers.0.self_attn"
-        with mock.patch("sglang.srt.models.muse_glimmer._is_npu", True):
+        with mock.patch(
+            "sglang.srt.hardware_backend.npu.quantization.linear_method_npu.is_npu",
+            return_value=True,
+        ):
             qcfg_hom = SimpleNamespace(
                 use_mxfp8=True, ignored_layers=[], packed_modules_mapping={}
             )
-            self.assertTrue(_can_fuse_npu_mxfp8_qkv(qcfg_hom, prefix))
+            self.assertTrue(can_fuse_npu_mxfp8_qkv(qcfg_hom, prefix))
 
             qcfg_het = SimpleNamespace(
                 use_mxfp8=True,
                 ignored_layers=[f"{prefix}.k_proj", f"{prefix}.v_proj"],
                 packed_modules_mapping={},
             )
-            self.assertFalse(_can_fuse_npu_mxfp8_qkv(qcfg_het, prefix))
+            self.assertFalse(can_fuse_npu_mxfp8_qkv(qcfg_het, prefix))
 
             qcfg_fused_excl = SimpleNamespace(
                 use_mxfp8=True,
                 ignored_layers=[f"{prefix}.qkv_proj"],
                 packed_modules_mapping={},
             )
-            self.assertTrue(_can_fuse_npu_mxfp8_qkv(qcfg_fused_excl, prefix))
+            self.assertTrue(can_fuse_npu_mxfp8_qkv(qcfg_fused_excl, prefix))
             self.assertTrue(
                 is_layer_skipped(
                     f"{prefix}.qkv_proj", qcfg_fused_excl.ignored_layers
@@ -95,13 +104,51 @@ class TestMuseGlimmerMXFP8FusionContracts(unittest.TestCase):
                 ],
                 packed_modules_mapping={},
             )
-            self.assertTrue(_can_fuse_npu_mxfp8_qkv(qcfg_all_excl, prefix))
+            self.assertTrue(can_fuse_npu_mxfp8_qkv(qcfg_all_excl, prefix))
+
+            # Offline ModelSlim checkpoint metadata detection.
+            ms_mxfp8 = ModelSlimConfig(
+                {
+                    f"{prefix}.q_proj.weight": "W8A8_MXFP8",
+                    f"{prefix}.k_proj.weight": "W8A8_MXFP8",
+                    f"{prefix}.v_proj.weight": "W8A8_MXFP8",
+                }
+            )
+            self.assertTrue(can_fuse_npu_mxfp8_qkv(ms_mxfp8, prefix))
+
+            ms_w4a8 = ModelSlimConfig(
+                {
+                    f"{prefix}.q_proj.weight": "W4A8_MXFP",
+                    f"{prefix}.k_proj.weight": "W4A8_MXFP",
+                    f"{prefix}.v_proj.weight": "W4A8_MXFP",
+                }
+            )
+            self.assertTrue(can_fuse_npu_mxfp8_qkv(ms_w4a8, prefix))
+
+            ms_het = ModelSlimConfig(
+                {
+                    f"{prefix}.q_proj.weight": "W8A8_MXFP8",
+                    f"{prefix}.k_proj.weight": "FLOAT",
+                    f"{prefix}.v_proj.weight": "FLOAT",
+                }
+            )
+            self.assertFalse(can_fuse_npu_mxfp8_qkv(ms_het, prefix))
+
+            ms_int8 = ModelSlimConfig(
+                {
+                    f"{prefix}.q_proj.weight": "W8A8",
+                    f"{prefix}.k_proj.weight": "W8A8",
+                    f"{prefix}.v_proj.weight": "W8A8",
+                }
+            )
+            self.assertFalse(can_fuse_npu_mxfp8_qkv(ms_int8, prefix))
 
     def test_mxfp8_lm_head_env_defaults(self):
         from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
             npu_arch35_mxfp8_lm_head_enabled,
         )
 
+        self.assertFalse(hasattr(envs, "SGLANG_NPU_ENABLE_MXFP8_FUSION"))
         self.assertEqual(envs.SGLANG_NPU_ARCH35_MXFP8_LM_HEAD.default, "off")
         with envs.SGLANG_NPU_ARCH35_MXFP8_LM_HEAD.override(
             envs.SGLANG_NPU_ARCH35_MXFP8_LM_HEAD.default
@@ -323,45 +370,84 @@ class TestMuseGlimmerMXFP8FusionContracts(unittest.TestCase):
         )
 
     def test_w4a8_prequantized_tuple_and_fusion_guards(self):
-        """W4A8 linears accept pre-quantized MXFP8 activation tuples and fuse
-        prologues/QKV while excluding ND QKV+gate weight concat."""
+        """Backend helpers detect online, offline, and ModelSlim MXFP8/W4A8
+        linears while excluding LoRA-wrapped, padded TP, and non-MXFP8 layers."""
         from sglang.srt.hardware_backend.npu.quantization import (
             linear_method_npu as lm_npu,
         )
-        from sglang.srt.models.muse_glimmer import (
-            _can_fuse_npu_mxfp8_qkv,
-            _is_npu_mxfp8_linear,
-            _is_npu_w8a8_mxfp8_linear,
+        from sglang.srt.layers.quantization.modelslim.modelslim import (
+            ModelSlimConfig,
+            ModelSlimLinearMethod,
         )
+        from sglang.srt.layers.quantization.modelslim.schemes import (
+            ModelSlimMXFP4Scheme,
+            ModelSlimMXFP4W4A8Scheme,
+            ModelSlimMXFP8Scheme,
+        )
+        from sglang.srt.layers.quantization.npu_mxfp4 import Mxfp4W4A8Config
 
         w8_lin = SimpleNamespace(quant_method=lm_npu.NPUMXFP8LinearMethod(None))
         w4_lin = SimpleNamespace(quant_method=lm_npu.NPUMXFP4W4A8LinearMethod(None))
         w4_off = SimpleNamespace(
             quant_method=lm_npu.NPUMXFP4W4A8OfflineLinearMethod(None)
         )
+        ms_cfg = ModelSlimConfig({})
+        ms_w8_lin = SimpleNamespace(
+            quant_method=ModelSlimLinearMethod(ms_cfg),
+            scheme=ModelSlimMXFP8Scheme(),
+        )
+        ms_w8_padded = SimpleNamespace(
+            quant_method=ModelSlimLinearMethod(ms_cfg),
+            scheme=ModelSlimMXFP8Scheme(),
+            mxfp8_tp_padding=(8, 8),
+        )
+        ms_w4a8_lin = SimpleNamespace(
+            quant_method=ModelSlimLinearMethod(ms_cfg),
+            scheme=ModelSlimMXFP4W4A8Scheme(),
+        )
+        ms_w4a4_lin = SimpleNamespace(
+            quant_method=ModelSlimLinearMethod(ms_cfg),
+            scheme=ModelSlimMXFP4Scheme(),
+        )
+        lora_wrapped = SimpleNamespace(
+            quant_method=lm_npu.NPUMXFP8LinearMethod(None),
+            base_layer=w8_lin,
+        )
 
-        with mock.patch("sglang.srt.models.muse_glimmer._is_npu", True):
-            self.assertTrue(_is_npu_mxfp8_linear(w8_lin))
-            self.assertTrue(_is_npu_mxfp8_linear(w4_lin))
-            self.assertTrue(_is_npu_mxfp8_linear(w4_off))
-            self.assertTrue(_is_npu_w8a8_mxfp8_linear(w8_lin))
-            self.assertFalse(_is_npu_w8a8_mxfp8_linear(w4_lin))
-            self.assertFalse(_is_npu_w8a8_mxfp8_linear(w4_off))
+        with mock.patch.object(lm_npu, "is_npu", return_value=True):
+            self.assertTrue(lm_npu.is_npu_mxfp8_act_linear(w8_lin))
+            self.assertTrue(lm_npu.is_npu_mxfp8_act_linear(w4_lin))
+            self.assertTrue(lm_npu.is_npu_mxfp8_act_linear(w4_off))
+            self.assertTrue(lm_npu.is_npu_mxfp8_act_linear(ms_w8_lin))
+            self.assertTrue(lm_npu.is_npu_mxfp8_act_linear(ms_w4a8_lin))
+            self.assertFalse(lm_npu.is_npu_mxfp8_act_linear(ms_w8_padded))
+            self.assertFalse(lm_npu.is_npu_mxfp8_act_linear(ms_w4a4_lin))
+            self.assertFalse(lm_npu.is_npu_mxfp8_act_linear(lora_wrapped))
 
-            class Mxfp4W4A8Config:
-                ignored_layers = []
-
-            self.assertTrue(
-                _can_fuse_npu_mxfp8_qkv(Mxfp4W4A8Config(), "model.layers.0.self_attn")
+            self.assertTrue(lm_npu.is_npu_w8a8_mxfp8_linear(w8_lin))
+            self.assertTrue(lm_npu.is_npu_w8a8_mxfp8_linear(ms_w8_lin))
+            self.assertFalse(lm_npu.is_npu_w8a8_mxfp8_linear(ms_w8_padded))
+            self.assertFalse(lm_npu.is_npu_w8a8_mxfp8_linear(w4_lin))
+            self.assertFalse(lm_npu.is_npu_w8a8_mxfp8_linear(w4_off))
+            self.assertFalse(lm_npu.is_npu_w8a8_mxfp8_linear(ms_w4a8_lin))
+            self.assertFalse(lm_npu.is_npu_w8a8_mxfp8_linear(lora_wrapped))
+            self.assertIsInstance(
+                lm_npu.resolve_npu_linear_method(ms_w8_lin),
+                lm_npu.NPUMXFP8LinearMethod,
             )
 
-            class Mxfp4W4A8ConfigHet:
-                ignored_layers = ["model.layers.0.self_attn.k_proj"]
-
-            Mxfp4W4A8ConfigHet.__name__ = "Mxfp4W4A8Config"
+            self.assertTrue(
+                lm_npu.can_fuse_npu_mxfp8_qkv(
+                    Mxfp4W4A8Config(ignored_layers=[]),
+                    "model.layers.0.self_attn",
+                )
+            )
             self.assertFalse(
-                _can_fuse_npu_mxfp8_qkv(
-                    Mxfp4W4A8ConfigHet(), "model.layers.0.self_attn"
+                lm_npu.can_fuse_npu_mxfp8_qkv(
+                    Mxfp4W4A8Config(
+                        ignored_layers=["model.layers.0.self_attn.k_proj"]
+                    ),
+                    "model.layers.0.self_attn",
                 )
             )
 
@@ -374,6 +460,12 @@ class TestMuseGlimmerMXFP8FusionContracts(unittest.TestCase):
 
         qx = torch.zeros((2, 3, 128), dtype=torch.float8_e4m3fn)
         scale_2d = torch.full((6, 4), 127, dtype=torch.uint8)
+        fake_quant_ops = SimpleNamespace(
+            dynamic_mx_quant=mock.Mock(
+                side_effect=AssertionError("must not re-quantize tuple input")
+            )
+        )
+        fake_matmul_ops = SimpleNamespace(quant_matmul=_fake_qmm)
         with (
             mock.patch.object(
                 lm_npu, "_get_float8_e8m0fnu_dtype", return_value=torch.uint8
@@ -381,14 +473,8 @@ class TestMuseGlimmerMXFP8FusionContracts(unittest.TestCase):
             mock.patch.object(
                 lm_npu, "_get_float4_e2m1fn_x2_dtype", return_value=296
             ),
-            mock.patch.object(
-                lm_npu.npu_quant_ops,
-                "dynamic_mx_quant",
-                side_effect=AssertionError("must not re-quantize tuple input"),
-            ),
-            mock.patch.object(
-                lm_npu.npu_matmul_ops, "quant_matmul", side_effect=_fake_qmm
-            ),
+            mock.patch.object(lm_npu, "npu_quant_ops", fake_quant_ops, create=True),
+            mock.patch.object(lm_npu, "npu_matmul_ops", fake_matmul_ops, create=True),
         ):
             out = lm_npu.npu_w4a8_mxfp4_linear(
                 (qx, scale_2d),
@@ -398,6 +484,453 @@ class TestMuseGlimmerMXFP8FusionContracts(unittest.TestCase):
         self.assertEqual(tuple(out.shape), (2, 3, 32))
         self.assertEqual(captured_mm["qx_shape"], (6, 128))
         self.assertEqual(captured_mm["ps_shape"], (6, 2, 2))
+
+    def test_lora_wrapped_projections_disable_prequant_tuple_fusion(self):
+        """Wrapping projections with LoRA ``base_layer`` after __init__ must
+        dynamically disable pre-quantized MXFP8 tuples and pass plain tensors."""
+        from sglang.srt.models import dflash as dflash_mod
+        from sglang.srt.models import muse_glimmer as mg_mod
+
+        class _LoRAWrapper(torch.nn.Module):
+            """Mimics LoRA wrapper accessing ``x.shape`` (fails on tuples)."""
+
+            def __init__(self, base_layer, out_dim=None):
+                super().__init__()
+                self.base_layer = base_layer
+                self.out_dim = out_dim
+                self.seen_inputs = []
+
+            def forward(self, x):
+                # Raises AttributeError if x is a (qx, xs) tuple.
+                _ = x.shape
+                self.seen_inputs.append(x)
+                out = (
+                    torch.zeros(
+                        (x.shape[0], self.out_dim), dtype=x.dtype, device=x.device
+                    )
+                    if self.out_dim is not None
+                    else x
+                )
+                return out, None
+
+        class _PlainLinear(torch.nn.Module):
+            def __init__(self, out_dim=None):
+                super().__init__()
+                self.out_dim = out_dim
+                self.seen_inputs = []
+
+            def forward(self, x):
+                self.seen_inputs.append(x)
+                out = (
+                    torch.zeros(
+                        (x.shape[0], self.out_dim), dtype=x.dtype, device=x.device
+                    )
+                    if self.out_dim is not None
+                    else x
+                )
+                return out, None
+
+        class _IdentityNorm(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        def _make_layer(unfused_qkv: bool):
+            layer = mg_mod.MuseGlimmerDecoderLayer.__new__(
+                mg_mod.MuseGlimmerDecoderLayer
+            )
+            torch.nn.Module.__init__(layer)
+            layer.input_layernorm = _IdentityNorm()
+            layer.post_attn_norm = _IdentityNorm()
+            layer.post_attention_layernorm = _IdentityNorm()
+            layer.post_ffn_norm = _IdentityNorm()
+            layer._fuse_attn_norm_mxfp8 = True
+            layer._fuse_mlp_norm_mxfp8 = True
+            layer._fuse_tl_double_norm = False
+
+            attn_seen = []
+
+            class _FakeAttn(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.unfused_qkv = unfused_qkv
+                    self.use_output_gate = False
+                    if unfused_qkv:
+                        self.q_proj = _PlainLinear()
+                        self.k_proj = _PlainLinear()
+                        self.v_proj = _PlainLinear()
+                    else:
+                        self.qkv_proj = _PlainLinear()
+
+                def forward(self, positions, hidden_states, forward_batch):
+                    attn_seen.append(hidden_states)
+                    if isinstance(hidden_states, tuple):
+                        return torch.zeros(
+                            hidden_states[0].shape, dtype=torch.bfloat16
+                        )
+                    return hidden_states
+
+            mlp_seen = []
+
+            class _FakeMLP(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.gate_up_proj = _PlainLinear()
+                    self.down_proj = _PlainLinear()
+
+                def forward(self, x):
+                    mlp_seen.append(x)
+                    if isinstance(x, tuple):
+                        return torch.zeros(x[0].shape, dtype=torch.bfloat16)
+                    return self.gate_up_proj(x)[0]
+
+            layer.self_attn = _FakeAttn()
+            layer.mlp = _FakeMLP()
+            return layer, attn_seen, mlp_seen
+
+        x_bf16 = torch.ones((2, 128), dtype=torch.bfloat16)
+        pos = torch.arange(2)
+
+        def _fake_norm_quant(norm, x, residual):
+            return (
+                torch.zeros_like(x, dtype=torch.float8_e4m3fn),
+                torch.zeros((x.shape[0], 2, 2), dtype=torch.uint8),
+            ), (x if residual is None else residual + x)
+
+        # 1. LoRA wrapping mlp.gate_up_proj disables MLP norm pre-quant tuple.
+        layer, attn_seen, mlp_seen = _make_layer(unfused_qkv=False)
+        layer.mlp.gate_up_proj = _LoRAWrapper(layer.mlp.gate_up_proj)
+        with mock.patch.object(
+            mg_mod, "_run_npu_norm_mx_quant", side_effect=_fake_norm_quant
+        ):
+            out = layer(pos, x_bf16, forward_batch=None)
+        self.assertEqual(tuple(out.shape), (2, 128))
+        self.assertIsInstance(attn_seen[0], tuple)
+        self.assertIsInstance(mlp_seen[0], torch.Tensor)
+        self.assertEqual(len(layer.mlp.gate_up_proj.seen_inputs), 1)
+
+        # 2. LoRA wrapping self_attn.qkv_proj disables attn norm pre-quant tuple.
+        layer, attn_seen, mlp_seen = _make_layer(unfused_qkv=False)
+        layer.self_attn.qkv_proj = _LoRAWrapper(layer.self_attn.qkv_proj)
+        with mock.patch.object(
+            mg_mod, "_run_npu_norm_mx_quant", side_effect=_fake_norm_quant
+        ):
+            out = layer(pos, x_bf16, forward_batch=None)
+        self.assertEqual(tuple(out.shape), (2, 128))
+        self.assertIsInstance(attn_seen[0], torch.Tensor)
+        self.assertIsInstance(mlp_seen[0], tuple)
+
+        # 3. LoRA wrapping self_attn.q_proj (unfused_qkv) disables attn norm tuple.
+        layer, attn_seen, _ = _make_layer(unfused_qkv=True)
+        layer.self_attn.q_proj = _LoRAWrapper(layer.self_attn.q_proj)
+        with mock.patch.object(
+            mg_mod, "_run_npu_norm_mx_quant", side_effect=_fake_norm_quant
+        ):
+            out = layer(pos, x_bf16, forward_batch=None)
+        self.assertEqual(tuple(out.shape), (2, 128))
+        self.assertIsInstance(attn_seen[0], torch.Tensor)
+
+        # 4. LoRA wrapping MuseGlimmerMLP.down_proj disables fused SwiGLU tuple.
+        mlp = mg_mod.MuseGlimmerMLP.__new__(mg_mod.MuseGlimmerMLP)
+        torch.nn.Module.__init__(mlp)
+        mlp.gate_up_proj = _PlainLinear(out_dim=256)
+        mlp.down_proj = _LoRAWrapper(_PlainLinear(out_dim=128), out_dim=128)
+        mlp.act_fn = lambda t: t[:, :128]
+        mlp._fuse_swiglu_mx_quant = True
+        out = mlp(x_bf16)
+        self.assertEqual(tuple(out.shape), (2, 128))
+        self.assertEqual(len(mlp.down_proj.seen_inputs), 1)
+        self.assertIsInstance(mlp.down_proj.seen_inputs[0], torch.Tensor)
+
+        # 5. LoRA wrapping DFlashMLP.down_proj disables cached fused SwiGLU tuple.
+        dmlp = dflash_mod.DFlashMLP.__new__(dflash_mod.DFlashMLP)
+        torch.nn.Module.__init__(dmlp)
+        dmlp.gate_up_on_hipblaslt = False
+        dmlp.gate_up_proj = _PlainLinear(out_dim=256)
+        dmlp.down_proj = _LoRAWrapper(_PlainLinear(out_dim=128), out_dim=128)
+        dmlp.act_fn = lambda t: t[:, :128]
+        dmlp._enable_npu_swiglu_mx_quant = True
+        with mock.patch.object(dflash_mod, "_is_npu", True):
+            out = dmlp(x_bf16)
+        self.assertEqual(tuple(out.shape), (2, 128))
+        self.assertEqual(len(dmlp.down_proj.seen_inputs), 1)
+        self.assertIsInstance(dmlp.down_proj.seen_inputs[0], torch.Tensor)
+
+    def test_muse_mlp_fp16_skips_fused_swiglu_and_preserves_fp16(self):
+        """FP16 input must skip BF16-only fused SwiGLU MXFP8 and keep FP16 output."""
+        from sglang.srt.models.muse_glimmer import MuseGlimmerMLP
+
+        mlp = MuseGlimmerMLP.__new__(MuseGlimmerMLP)
+        torch.nn.Module.__init__(mlp)
+        down_inputs = []
+        mlp.gate_up_proj = lambda t: (
+            torch.ones((t.shape[0], 256), dtype=t.dtype),
+            None,
+        )
+        mlp.act_fn = lambda t: t[:, :128]
+
+        def _fake_down(t):
+            down_inputs.append(t)
+            return torch.ones((t.shape[0], 128), dtype=t.dtype), None
+
+        mlp.down_proj = _fake_down
+        mlp._fuse_swiglu_mx_quant = True
+
+        x_fp16 = torch.ones((2, 128), dtype=torch.float16)
+        out = mlp(x_fp16)
+        self.assertEqual(out.dtype, torch.float16)
+        self.assertEqual(len(down_inputs), 1)
+        self.assertIsInstance(down_inputs[0], torch.Tensor)
+        self.assertEqual(down_inputs[0].dtype, torch.float16)
+
+    def test_dflash_attention_conv_prefix_honors_ignored_layers(self):
+        """attention_conv must pass canonical ``layers.<i>.attention_conv``
+        prefix so ignored_layers exclusions match the module path."""
+        from sglang.srt.hardware_backend.npu.quantization import (
+            linear_method_npu as lm_npu,
+        )
+        from sglang.srt.layers.quantization.fp8 import Fp8Config
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.models import dflash as dflash_mod
+
+        qcfg = Fp8Config(
+            use_mxfp8=True,
+            ignored_layers=["layers.0.attention_conv.kernel_projection"],
+        )
+        cfg = SimpleNamespace(
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=64,
+            vocab_size=256,
+            rms_norm_eps=1e-6,
+            hidden_act="silu",
+            max_position_embeddings=512,
+            dflash_config={
+                "target_layer_ids": [0],
+                "block_size": 4,
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+            },
+        )
+        fake_parallel = SimpleNamespace(
+            tp_size=1,
+            tp_rank=0,
+            tp_group=None,
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_dp_enabled=False,
+            attn_cp_size=1,
+        )
+
+        class _QuantizableDFlash(dflash_mod.DFlashDraftModel):
+            supports_quantization = True
+
+        with (
+            mock.patch.object(dflash_mod, "_is_npu", True),
+            mock.patch.object(lm_npu, "is_npu", return_value=True),
+            mock.patch("sglang.srt.layers.quantization.fp8.is_npu", return_value=True),
+            mock.patch.object(dflash_mod, "get_parallel", return_value=fake_parallel),
+            mock.patch.object(dflash_mod, "get_rope", return_value=torch.nn.Identity()),
+            mock.patch("sglang.srt.layers.linear.get_parallel", return_value=fake_parallel),
+        ):
+            model = _QuantizableDFlash(config=cfg, quant_config=qcfg, prefix="")
+
+        attn_conv_qm = model.layers[0].attention_conv.kernel_projection.quant_method
+        mlp_conv_qm = model.layers[0].mlp_conv.kernel_projection.quant_method
+        self.assertIsInstance(attn_conv_qm, UnquantizedLinearMethod)
+        self.assertIsInstance(mlp_conv_qm, lm_npu.NPUMXFP8LinearMethod)
+
+    def test_lm_head_projection_call_sites_wired(self):
+        """LogitsProcessor._compute_lm_head and dflash_candidate_topk must both
+        call npu_arch35_maybe_project_mxfp8_lm_head and fall back cleanly."""
+        from sglang.srt.hardware_backend.npu.quantization import (
+            linear_method_npu as lm_npu,
+        )
+        from sglang.srt.layers import logits_processor as lp_mod
+        from sglang.srt.speculative import dflash_candidate_topk as topk_mod
+
+        lp = lp_mod.LogitsProcessor.__new__(lp_mod.LogitsProcessor)
+        lp.use_fp32_lm_head = False
+        lp.use_fp32_lm_head_output = False
+        lp.rl_on_policy_target = None
+
+        w = torch.ones((16, 64), dtype=torch.bfloat16)
+        h = torch.ones((2, 64), dtype=torch.bfloat16)
+        lm_head = SimpleNamespace(weight=w, quant_method=None)
+        fake_logits = torch.full((2, 16), 7.0, dtype=torch.bfloat16)
+
+        calls = []
+
+        def _fake_proj(hs, head, *, is_draft=True):
+            calls.append(is_draft)
+            return fake_logits.clone()
+
+        with (
+            mock.patch.object(lp_mod, "_is_npu", True),
+            mock.patch.object(
+                lm_npu, "npu_arch35_maybe_project_mxfp8_lm_head", side_effect=_fake_proj
+            ),
+        ):
+            out = lp._compute_lm_head(h, lm_head, embedding_bias=None)
+        self.assertEqual(calls, [False])
+        torch.testing.assert_close(out, fake_logits)
+
+        with (
+            mock.patch.object(lp_mod, "_is_npu", True),
+            mock.patch.object(
+                lm_npu, "npu_arch35_maybe_project_mxfp8_lm_head", return_value=None
+            ),
+        ):
+            out_fb = lp._compute_lm_head(h, lm_head, embedding_bias=None)
+        torch.testing.assert_close(out_fb, torch.matmul(h, w.T))
+
+        calls.clear()
+        with (
+            mock.patch.object(topk_mod, "_is_npu", True),
+            mock.patch.object(
+                lm_npu, "npu_arch35_maybe_project_mxfp8_lm_head", side_effect=_fake_proj
+            ),
+        ):
+            out_cand = topk_mod._project_candidate_logits(
+                h, lm_head, num_org=10, use_quant_head=False
+            )
+        self.assertEqual(calls, [True])
+        self.assertTrue(torch.all(out_cand[:, :10] == 7.0).item())
+        self.assertTrue(torch.all(out_cand[:, 10:] == float("-inf")).item())
+
+        with (
+            mock.patch.object(topk_mod, "_is_npu", True),
+            mock.patch.object(
+                lm_npu, "npu_arch35_maybe_project_mxfp8_lm_head", return_value=None
+            ),
+        ):
+            out_cand_fb = topk_mod._project_candidate_logits(
+                h, lm_head, num_org=10, use_quant_head=False
+            )
+        torch.testing.assert_close(out_cand_fb, torch.matmul(h, w[:10].T))
+
+    def test_dflash_worker_wires_stacked_npu_kv_writer(self):
+        """DFlashWorkerV2 must invoke write_target_hidden_kv_npu_fused in both
+        prefix and sequential append paths and fall back when it returns False."""
+        from contextlib import nullcontext
+
+        from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+        worker = worker_mod.DFlashWorkerV2.__new__(worker_mod.DFlashWorkerV2)
+        worker.model_runner = SimpleNamespace(device=torch.device("cpu"))
+        worker.draft_parallel_layout = None
+        worker.draft_model_runner = SimpleNamespace(token_to_kv_pool=object())
+        worker.lilicorr = None
+        worker._use_fused_kv_materialize = False
+        worker._fused_kv_helper = None
+        worker._draft_writes_window_kv = lambda: False
+
+        seq_calls = []
+        worker._append_target_hidden_sequential = lambda **kw: seq_calls.append(kw)
+
+        kv_calls = []
+
+        def _make_draft(ret_val: bool):
+            return SimpleNamespace(
+                layers=[],
+                write_target_hidden_kv_npu_fused=lambda **kw: (
+                    kv_calls.append(kw) or ret_val
+                ),
+            )
+
+        hidden = torch.ones((4, 64), dtype=torch.bfloat16)
+        locs = torch.arange(4, dtype=torch.int64)
+        pos = torch.arange(4, dtype=torch.int64)
+        loc_2d = locs.view(2, 2)
+        commit_lens = torch.tensor([2, 2], dtype=torch.int32)
+
+        with (
+            mock.patch.object(worker_mod, "_is_npu", True),
+            mock.patch.object(
+                worker_mod, "draft_tp_context", return_value=nullcontext()
+            ),
+            mock.patch.object(
+                worker_mod, "draft_model_scope", return_value=nullcontext()
+            ),
+        ):
+            # Prefix path short-circuits when fused writer returns True.
+            worker.draft_model = _make_draft(True)
+            worker._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden,
+                cache_loc=locs,
+                positions=pos,
+                cache_loc_2d=loc_2d,
+                commit_lens=commit_lens,
+                projected=True,
+            )
+            self.assertEqual(len(kv_calls), 1)
+            self.assertEqual(kv_calls[0]["block_size"], 2)
+            self.assertIs(kv_calls[0]["commit_lens"], commit_lens)
+
+            # Non-prefix path short-circuits when fused writer returns True.
+            worker._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden,
+                cache_loc=locs,
+                positions=pos,
+                projected=True,
+            )
+            self.assertEqual(len(kv_calls), 2)
+            self.assertEqual(len(seq_calls), 0)
+
+            # Non-prefix path falls back to sequential when fused writer returns False.
+            worker.draft_model = _make_draft(False)
+            worker._append_target_hidden_to_draft_kv_by_loc(
+                target_hidden=hidden,
+                cache_loc=locs,
+                positions=pos,
+                projected=True,
+            )
+            self.assertEqual(len(kv_calls), 3)
+            self.assertEqual(len(seq_calls), 1)
+
+    def test_postprocess_and_direct_weight_reload_refresh_mxfp8_cache(self):
+        """Generic model reloads (postprocess_weights & direct tensor load) must
+        refresh cached online MXFP8 LM-head weights in-place for any model."""
+        from sglang.srt.hardware_backend.npu.quantization import (
+            linear_method_npu as lm_mod,
+        )
+        from sglang.srt.model_executor.model_runner_components import (
+            weight_updater as wu_mod,
+        )
+        from sglang.srt.model_loader import loader as loader_mod
+
+        class _PlainModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lm_head = torch.nn.Linear(64, 16, bias=False, dtype=torch.bfloat16)
+
+        model = _PlainModel()
+        new_weight = torch.full((16, 64), 2.5, dtype=torch.bfloat16)
+
+        with (
+            mock.patch.object(loader_mod, "is_npu", return_value=True),
+            mock.patch.object(
+                lm_mod, "refresh_npu_mxfp8_weight_cache"
+            ) as mock_refresh,
+        ):
+            loader_mod.DefaultModelLoader.postprocess_weights(
+                model, torch.device("cpu")
+            )
+            mock_refresh.assert_called_once_with()
+
+        with (
+            mock.patch.object(wu_mod, "is_npu", return_value=True),
+            mock.patch.object(
+                lm_mod, "refresh_npu_mxfp8_weight_cache"
+            ) as mock_refresh,
+        ):
+            wu_mod._model_load_weights_direct(
+                model, [("lm_head.weight", new_weight)]
+            )
+            mock_refresh.assert_called_once_with(model.lm_head.weight)
+        torch.testing.assert_close(model.lm_head.weight.data, new_weight)
 
 
 if __name__ == "__main__":

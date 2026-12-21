@@ -23,6 +23,7 @@ from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
@@ -89,6 +90,13 @@ from sglang.srt.utils.device import get_compiler_backend
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+# Imported after sglang.srt.layers.quantization to avoid its circular import
+# through modelslim -> linear_method_npu.
+from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (  # noqa: E402
+    is_npu_mxfp8_act_linear,
+    is_npu_mxfp8_act_quant_config,
+    is_npu_w8a8_mxfp8_linear,
+)
 _tl_dflash_grouped_conv = None
 _tl_dflash_conv_finish_add_rmsnorm = None
 _tl_draft_split_qkv_qknorm_rope = None
@@ -97,28 +105,36 @@ _tl_draft_kv_knorm_rope_store = None
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 
+    _tl_dflash_mod = None
     try:
-        from sglang.srt.hardware_backend.npu.modules.muse_glimmer_tilelang import (
-            fused_dflash_conv_finish_add_rmsnorm as _tl_dflash_conv_finish_add_rmsnorm,
-            fused_draft_kv_knorm_rope_store as _tl_draft_kv_knorm_rope_store,
-            fused_draft_split_qkv_qknorm_rope as _tl_draft_split_qkv_qknorm_rope,
-            fused_draft_split_qkv_qknorm_rope_kvcache as _tl_draft_split_qkv_qknorm_rope_kvcache,
-            is_tilelang_available as _tl_dflash_available,
-            tilelang_dflash_grouped_conv as _tl_dflash_grouped_conv,
-        )
+        from sgl_kernel_npu.operators.speculative import muse_glimmer as _sgl_mg
 
-        if not _tl_dflash_available():
-            _tl_dflash_grouped_conv = None
-            _tl_dflash_conv_finish_add_rmsnorm = None
-            _tl_draft_split_qkv_qknorm_rope = None
-            _tl_draft_split_qkv_qknorm_rope_kvcache = None
-            _tl_draft_kv_knorm_rope_store = None
+        if _sgl_mg.is_muse_glimmer_tilelang_available():
+            _tl_dflash_mod = _sgl_mg
     except Exception:
-        _tl_dflash_grouped_conv = None
-        _tl_dflash_conv_finish_add_rmsnorm = None
-        _tl_draft_split_qkv_qknorm_rope = None
-        _tl_draft_split_qkv_qknorm_rope_kvcache = None
-        _tl_draft_kv_knorm_rope_store = None
+        _tl_dflash_mod = None
+    if _tl_dflash_mod is None:
+        try:
+            from sglang.srt.hardware_backend.npu.modules import (
+                muse_glimmer_tilelang as _local_mg,
+            )
+
+            if _local_mg.is_tilelang_available():
+                _tl_dflash_mod = _local_mg
+        except Exception:
+            _tl_dflash_mod = None
+    if _tl_dflash_mod is not None:
+        _tl_dflash_grouped_conv = _tl_dflash_mod.tilelang_dflash_grouped_conv
+        _tl_dflash_conv_finish_add_rmsnorm = (
+            _tl_dflash_mod.fused_dflash_conv_finish_add_rmsnorm
+        )
+        _tl_draft_split_qkv_qknorm_rope = (
+            _tl_dflash_mod.fused_draft_split_qkv_qknorm_rope
+        )
+        _tl_draft_split_qkv_qknorm_rope_kvcache = (
+            _tl_dflash_mod.fused_draft_split_qkv_qknorm_rope_kvcache
+        )
+        _tl_draft_kv_knorm_rope_store = _tl_dflash_mod.fused_draft_kv_knorm_rope_store
 _is_gfx95 = is_hip() and is_gfx95_supported()
 if muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
@@ -697,10 +713,10 @@ class DFlashAttention(nn.Module):
             k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
         elif (
             _is_npu
-            and getattr(self.qkv_proj, "quant_method", None).__class__.__name__
-            == "NPUMXFP8LinearMethod"
+            and is_npu_w8a8_mxfp8_linear(self.qkv_proj)
             and self.qkv_proj.bias is None
             and hasattr(self.qkv_proj, "weight_scale_inv")
+            and hidden_states.dtype in (torch.float16, torch.bfloat16)
         ):
             # Ascend 950 MXFP8 column-slice fast path: weight [K, Q+2KV] and
             # weight_scale_inv [K//64, Q+2KV, 2] are transpose views, so slicing
@@ -986,17 +1002,19 @@ class DFlashMLP(nn.Module):
         if not _is_npu:
             return False
         if self._enable_npu_swiglu_mx_quant is None:
-            self._enable_npu_swiglu_mx_quant = (
-                isinstance(self.act_fn, SiluAndMul)
-                and envs.SGLANG_NPU_ENABLE_MXFP8_FUSION.get()
+            self._enable_npu_swiglu_mx_quant = bool(
+                is_npu_arch35()
+                and isinstance(self.act_fn, SiluAndMul)
                 and hasattr(getattr(torch.ops, "npu", None), "npu_swiglu_mx_quant")
-                and getattr(self.down_proj, "quant_method", None).__class__.__name__
-                == "NPUMXFP8LinearMethod"
+                and is_npu_mxfp8_act_linear(self.down_proj)
             )
         return (
             self._enable_npu_swiglu_mx_quant
+            and not hasattr(self.down_proj, "base_layer")
             and gate_up.ndim == 2
+            and gate_up.shape[0] > 0
             and gate_up.dtype == torch.bfloat16
+            and gate_up.shape[-1] % 128 == 0
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -1079,9 +1097,10 @@ class DFlashGroupedConv(nn.Module):
         base_kernel = torch.zeros(2, self.taps, hidden_size)
         base_kernel[:, 0] = 1.0
         self.base_kernel = nn.Parameter(base_kernel)
+        conv_prefix = f"{prefix}.kernel_projection" if prefix else ""
         conv_quant = (
             quant_config
-            if (_is_npu and getattr(quant_config, "use_mxfp8", False))
+            if (_is_npu and is_npu_mxfp8_act_quant_config(quant_config, conv_prefix or None))
             else None
         )
         self.kernel_projection = ReplicatedLinear(
@@ -1089,7 +1108,7 @@ class DFlashGroupedConv(nn.Module):
             2 * self.taps * self.num_groups,
             bias=False,
             quant_config=conv_quant,
-            prefix=f"{prefix}.kernel_projection" if prefix else "",
+            prefix=conv_prefix,
         )
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
@@ -1650,7 +1669,9 @@ class DFlashDraftModel(nn.Module):
                     layer_id=i,
                     attention_cls=attention_cls,
                     attention_conv=grouped_conv(
-                        f"{prefix}.layers.{i}.attn_conv" if prefix else f"layers.{i}.attn_conv"
+                        f"{prefix}.layers.{i}.attention_conv"
+                        if prefix
+                        else f"layers.{i}.attention_conv"
                     ),
                     mlp_conv=grouped_conv(
                         f"{prefix}.layers.{i}.mlp_conv" if prefix else f"layers.{i}.mlp_conv"
@@ -1813,7 +1834,7 @@ class DFlashDraftModel(nn.Module):
 
     def _build_npu_stacked_kv_mxfp8_parts(self):
         if (
-            not _is_npu
+            not (_is_npu and is_npu_arch35())
             or _tl_draft_kv_knorm_rope_store is None
             or type(self).prepare_context_hidden_for_kv
             is not DFlashDraftModel.prepare_context_hidden_for_kv
@@ -1827,8 +1848,7 @@ class DFlashDraftModel(nn.Module):
             attn = layer.self_attn
             if (
                 not isinstance(attn, DFlashAttention)
-                or getattr(attn.qkv_proj, "quant_method", None).__class__.__name__
-                != "NPUMXFP8LinearMethod"
+                or not is_npu_w8a8_mxfp8_linear(attn.qkv_proj)
                 or attn.qkv_proj.bias is not None
                 or not hasattr(attn.qkv_proj, "weight_scale_inv")
                 or attn.v_scale is not None
@@ -1928,17 +1948,30 @@ class DFlashDraftModel(nn.Module):
         block_size: int = 0,
     ) -> bool:
         """Single-quant, single-GEMM, fused TileLang K-norm+RoPE+KV-store across all draft layers."""
+        if (
+            ctx_hidden.ndim < 2
+            or ctx_hidden.shape[0] <= 0
+            or ctx_hidden.dtype != torch.bfloat16
+            or any(
+                hasattr(getattr(layer.self_attn, "qkv_proj", None), "base_layer")
+                for layer in self.layers
+            )
+        ):
+            return False
         packed = self._get_npu_stacked_kv_mxfp8()
-        if not packed or ctx_hidden.dtype != torch.bfloat16:
+        if not packed:
             return False
         if getattr(pool, "is_modelslim_mxfp8", False) or not hasattr(
             pool, "get_key_buffer"
         ):
             return False
+        layers_mapping = getattr(pool, "layers_mapping", None)
         k_bufs = []
         v_bufs = []
         for layer in self.layers:
             attn = layer.self_attn.attn
+            if layers_mapping is not None and layers_mapping[attn.layer_id][1]:
+                return False
             # BF16 KV caches store BF16 directly without applying FP8 k_scale/v_scale
             # (matches NPUMHATokenToKVPool.set_kv_buffer: scaling runs only on dtype cast).
             k_buf = pool.get_key_buffer(attn.layer_id)

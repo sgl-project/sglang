@@ -814,6 +814,47 @@ class ServingChatTestCase(CustomTestCase):
                 )
                 normalizer.assert_not_called()
 
+    def test_dsv32_tool_results_follow_call_order(self):
+        """DSML pairs results by position, even when parallel calls finish in reverse."""
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        _use_chat_encoding(self.chat, "dsv32")
+        self.tm.tokenizer.encode.side_effect = lambda text: list(text.encode())
+        calls = [
+            {
+                "id": call_id,
+                "function": {"name": "weather", "arguments": {"city": city}},
+            }
+            for call_id, city in [("b", "Oslo"), ("a", "Lima")]
+        ]
+        oslo = {"role": "tool", "tool_call_id": "b", "content": "2 C"}
+        lima = {"role": "tool", "tool_call_id": "a", "content": "25 C"}
+
+        def render(first, second, thinking=False):
+            request = ChatCompletionRequest(
+                model="x",
+                messages=[
+                    {"role": "user", "content": "Compare temperatures."},
+                    {"role": "assistant", "tool_calls": calls},
+                    first,
+                    second,
+                ],
+                chat_template_kwargs={"thinking": thinking},
+            )
+            result = self.chat._process_messages(request, is_multimodal=False)
+            return bytes(result.prompt_ids).decode()
+
+        for thinking in (False, True):
+            with self.subTest(thinking=thinking):
+                prompt = render(lima, oslo, thinking=thinking)
+                self.assertIn("<result>2 C</result>\n<result>25 C</result>", prompt)
+                self.assertEqual(prompt, render(oslo, lima, thinking=thinking))
+
+        for call_id in (None, "a", "unknown"):
+            with self.subTest(call_id=call_id):
+                prompt = render(lima, {**oslo, "tool_call_id": call_id})
+                self.assertIn("<result>25 C</result>\n<result>2 C</result>", prompt)
+
     def test_jinja_text_tool_result_order_follows_model_not_parser(self):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"
@@ -2641,6 +2682,19 @@ class ServingChatTestCase(CustomTestCase):
                     self.chat._validate_request(duplicate),
                     "Tool names must be unique across request and message tools.",
                 )
+
+    def test_dsv32_continues_a_lone_assistant_message(self):
+        """Continuing a request whose only message is the assistant one leaves
+        the dsv32 encoder an empty history; inserting the leading system
+        message indexed into it (IndexError, a 500)."""
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.chat.chat_encoding_spec = "dsv32"
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "assistant", "content": "Sure,", "prefix": True}],
+        )
+        self.chat._process_messages(request, is_multimodal=False)
 
     def test_history_tool_call_arguments_must_be_a_json_object(self):
         """History tool call arguments must parse to a JSON object, for Jinja

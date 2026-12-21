@@ -1917,7 +1917,18 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
-                if out is not None and out.dtype == lm_head.weight.dtype:
+                mxfp8_logits = None
+                if _is_npu and embedding_bias is None:
+                    from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                        npu_arch35_maybe_project_mxfp8_lm_head,
+                    )
+
+                    mxfp8_logits = npu_arch35_maybe_project_mxfp8_lm_head(
+                        lhs, lm_head, is_draft=False
+                    )
+                if mxfp8_logits is not None:
+                    logits = mxfp8_logits
+                elif out is not None and out.dtype == lm_head.weight.dtype:
                     logits = torch.matmul(lhs, lm_head.weight.T, out=out)
                 else:
                     logits = torch.matmul(lhs, lm_head.weight.T)

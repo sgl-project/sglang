@@ -2748,6 +2748,20 @@ class DFlashWorkerV2(BaseSpecWorker):
                     )
                 if bs == 0:
                     return
+                if (
+                    _is_npu
+                    and (swa_cache_loc is None or not self._draft_writes_window_kv())
+                    and hasattr(self.draft_model, "write_target_hidden_kv_npu_fused")
+                    and self.draft_model.write_target_hidden_kv_npu_fused(
+                        ctx_hidden=ctx_hidden,
+                        positions=positions,
+                        cache_loc=cache_loc,
+                        pool=self.draft_model_runner.token_to_kv_pool,
+                        commit_lens=commit_lens,
+                        block_size=int(cache_loc_2d.shape[1]),
+                    )
+                ):
+                    return
                 if self._use_fused_kv_materialize and self._fused_kv_helper is not None:
                     try:
                         self._append_target_hidden_fused(
@@ -2816,6 +2830,19 @@ class DFlashWorkerV2(BaseSpecWorker):
                         _unit_scale_on_hip(attn.attn.k_scale),
                         _unit_scale_on_hip(attn.attn.v_scale),
                     )
+                return
+
+            if (
+                _is_npu
+                and (swa_cache_loc is None or not self._draft_writes_window_kv())
+                and hasattr(self.draft_model, "write_target_hidden_kv_npu_fused")
+                and self.draft_model.write_target_hidden_kv_npu_fused(
+                    ctx_hidden=ctx_hidden,
+                    positions=positions,
+                    cache_loc=cache_loc,
+                    pool=self.draft_model_runner.token_to_kv_pool,
+                )
+            ):
                 return
 
             if self._use_fused_kv_materialize and self._fused_kv_helper is not None:
@@ -3730,8 +3757,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
         positions_2d = self._draft_block_positions_buf[:bs]
         verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
+        ring_block_locs = None
         if self._use_triton_prepare_block:
             try:
+                ring_kwargs = {}
+                if self.draft_kv_ring is not None:
+                    ring_block_locs = torch.empty(
+                        bs * block_size, dtype=torch.int64, device=device
+                    )
+                    ring_kwargs = self.draft_kv_ring.prepare_block_kwargs(
+                        ring_block_locs
+                    )
                 _prepare_dflash_draft_block_unchecked(
                     bonus_tokens=draft_input.bonus_tokens.view(-1),
                     prefix_lens=prefix_lens.view(-1),
@@ -3741,8 +3777,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     positions_out=positions_2d,
                     cache_loc_out=verify_out_cache_loc_2d,
                     mask_token_id=int(self._mask_token_id),
+                    **ring_kwargs,
                 )
             except Exception as e:
+                ring_block_locs = None
                 self._use_triton_prepare_block = False
                 logger.warning(
                     "DFLASH Triton prepare_block failed; falling back to eager path: %s",
@@ -3892,11 +3930,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             else iteration_ids
         )
         draft_plan.bind(forward_batch, draft_translator)
-        ring_block_locs = None
         if self.draft_kv_ring is not None:
-            ring_block_locs = self.draft_kv_ring.block_locs(
-                batch.req_pool_indices, positions, block_size
-            )
+            if ring_block_locs is None:
+                ring_block_locs = self.draft_kv_ring.block_locs(
+                    batch.req_pool_indices, positions, block_size
+                )
             forward_batch.out_cache_loc = ring_block_locs
             forward_batch.out_cache_loc_virtual = None
 

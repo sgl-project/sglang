@@ -6,7 +6,11 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
-from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, npu_format_cast
+from sglang.srt.hardware_backend.npu.utils import (
+    NPUACLFormat,
+    is_npu_arch35,
+    npu_format_cast,
+)
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
 from sglang.srt.layers.quantization.npu_mxfp4_utils import MXFP4_BLOCK_SIZE
 
@@ -631,8 +635,6 @@ def npu_arch35_maybe_project_mxfp8_lm_head(
     weight = getattr(lm_head, "weight", None)
     if not _is_valid_online_mxfp8_weight(weight):
         return None
-    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
     if not is_npu_arch35():
         return None
     return npu_arch35_online_mxfp8_matmul(hidden_states, lm_head)
@@ -1154,3 +1156,155 @@ class NPUDualLevelMXFP4LinearMethod(NPUSingleLevelMXFP4LinearMethod):
         # Restore original shape (replace last dim with output features).
         output_shape = list(input_shape[:-1]) + [output.shape[-1]]
         return output.reshape(output_shape)
+
+
+_NPU_MXFP8_ACT_LINEAR_METHOD_TYPES = (
+    NPUMXFP8LinearMethod,
+    NPUMXFP4W4A8LinearMethod,
+    NPUMXFP4W4A8OfflineLinearMethod,
+)
+
+_MODELSLIM_MXFP8_ACT_SCHEMES = frozenset({"W8A8_MXFP8", "W4A8_MXFP"})
+
+
+def resolve_npu_linear_method(
+    linear: Optional[torch.nn.Module],
+) -> Optional[LinearMethodBase]:
+    """Return the underlying NPU linear kernel method for ``linear``, or ``None``.
+
+    Returns ``None`` when ``linear`` is ``None`` or wrapped by a LoRA adapter
+    (``base_layer``), because LoRA wrappers require dense tensor activations
+    and must not be bypassed by packed-weight shortcuts. Unwraps scheme-based
+    wrappers (such as ``ModelSlimLinearMethod``) to their delegated
+    ``scheme.kernel``.
+    """
+    if linear is None or hasattr(linear, "base_layer"):
+        return None
+    qm = getattr(linear, "quant_method", None)
+    if qm is None:
+        return None
+    if isinstance(qm, _NPU_MXFP8_ACT_LINEAR_METHOD_TYPES):
+        return qm
+    scheme = getattr(linear, "scheme", None)
+    if scheme is None:
+        scheme = getattr(qm, "scheme", None)
+    kernel = getattr(scheme, "kernel", None) if scheme is not None else None
+    if kernel is not None:
+        return kernel
+    return qm
+
+
+def is_npu_mxfp8_act_linear(linear: Optional[torch.nn.Module]) -> bool:
+    """Return True if ``linear`` consumes pre-quantized MXFP8 (A8) activations.
+
+    Handles direct online/offline NPU linear methods as well as ModelSlim
+    wrappers (``ModelSlimMXFP8Scheme``, ``ModelSlimMXFP4W4A8Scheme``). Returns
+    False for LoRA-wrapped modules (``base_layer``) or unaligned ModelSlim TP
+    shards (``mxfp8_tp_padding``) that require dense inputs for block padding.
+    """
+    if not is_npu() or linear is None or getattr(linear, "mxfp8_tp_padding", None):
+        return False
+    return isinstance(
+        resolve_npu_linear_method(linear), _NPU_MXFP8_ACT_LINEAR_METHOD_TYPES
+    )
+
+
+def is_npu_w8a8_mxfp8_linear(linear: Optional[torch.nn.Module]) -> bool:
+    """Return True strictly for W8A8 MXFP8 linears supporting ND weight concat/slicing."""
+    if not is_npu() or linear is None or getattr(linear, "mxfp8_tp_padding", None):
+        return False
+    return isinstance(resolve_npu_linear_method(linear), NPUMXFP8LinearMethod)
+
+
+def is_npu_mxfp8_act_quant_config(
+    quant_config: Optional["QuantizationConfig"],
+    prefix: Optional[str] = None,
+) -> bool:
+    """Return True if ``quant_config`` selects an NPU MXFP8-activation linear scheme.
+
+    For online quantization, detects ``Fp8Config(use_mxfp8=True)`` and
+    ``Mxfp4W4A8Config``. For offline ModelSlim checkpoints, inspects
+    ``quant_description`` metadata (at ``prefix`` when provided).
+    """
+    if not is_npu() or quant_config is None:
+        return False
+    if getattr(quant_config, "use_mxfp8", False):
+        return True
+    from sglang.srt.layers.quantization.npu_mxfp4 import Mxfp4W4A8Config
+
+    if isinstance(quant_config, Mxfp4W4A8Config):
+        return True
+    from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+
+    if isinstance(quant_config, ModelSlimConfig):
+        desc = quant_config.quant_description
+        if prefix:
+            try:
+                quant_prefixes = quant_config._resolve_linear_quant_prefixes(prefix)
+            except ValueError:
+                return False
+            return (
+                desc.get(quant_prefixes[0] + ".weight") in _MODELSLIM_MXFP8_ACT_SCHEMES
+            )
+        return any(val in _MODELSLIM_MXFP8_ACT_SCHEMES for val in desc.values())
+    return False
+
+
+def can_fuse_npu_mxfp8_qkv(
+    quant_config: Optional["QuantizationConfig"], prefix: str
+) -> bool:
+    """Return True when Q, K, V, and qkv_proj share one homogeneous NPU MXFP decision."""
+    if not is_npu() or quant_config is None:
+        return False
+
+    from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+    from sglang.srt.layers.utils.common import add_prefix
+
+    qkv_prefix = add_prefix("qkv_proj", prefix)
+    if isinstance(quant_config, ModelSlimConfig):
+        try:
+            quant_prefixes = quant_config._resolve_linear_quant_prefixes(qkv_prefix)
+        except ValueError:
+            return False
+        desc = quant_config.quant_description
+        scheme_name = desc.get(quant_prefixes[0] + ".weight")
+        if scheme_name in _MODELSLIM_MXFP8_ACT_SCHEMES:
+            return True
+        if scheme_name == "FLOAT" and any(
+            val in _MODELSLIM_MXFP8_ACT_SCHEMES for val in desc.values()
+        ):
+            return True
+        return False
+
+    from sglang.srt.layers.quantization.npu_mxfp4 import Mxfp4W4A8Config
+
+    is_online_mxfp_cfg = bool(
+        getattr(quant_config, "use_mxfp8", False)
+        or isinstance(quant_config, Mxfp4W4A8Config)
+    )
+    if not is_online_mxfp_cfg:
+        return False
+    ignored = getattr(quant_config, "ignored_layers", None)
+    if not ignored:
+        return True
+    from sglang.srt.layers.quantization.utils import (
+        _module_path_match,
+        is_layer_skipped,
+    )
+
+    packed = getattr(quant_config, "packed_modules_mapping", None) or {}
+    # Preserve explicit fused-name exclusions (e.g. ignored_layers=["...qkv_proj"])
+    # by retaining QKVParallelLinear, which resolves to UnquantizedLinearMethod.
+    if any(_module_path_match(ig, qkv_prefix) for ig in ignored):
+        return True
+    shard_decisions = {
+        is_layer_skipped(add_prefix(name, prefix), ignored, fused_mapping=packed)
+        for name in ("q_proj", "k_proj", "v_proj")
+    }
+    if len(shard_decisions) != 1:
+        return False
+    try:
+        qkv_skipped = is_layer_skipped(qkv_prefix, ignored, fused_mapping=packed)
+    except ValueError:
+        return False
+    return qkv_skipped == next(iter(shard_decisions))

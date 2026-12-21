@@ -25,7 +25,7 @@ from transformers.vision_utils import (
     get_vision_window_index,
 )
 
-from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -53,6 +53,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -63,12 +64,25 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.utils import permute_inv
 from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.runtime_context import (
+    get_forward,
+    get_parallel,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import is_cpu, is_cuda, is_npu
 
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+# Imported after sglang.srt.layers.quantization to avoid its circular import
+# through modelslim -> linear_method_npu.
+from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (  # noqa: E402
+    NPUMXFP8LinearMethod,
+    can_fuse_npu_mxfp8_qkv,
+    is_npu_mxfp8_act_linear,
+    is_npu_w8a8_mxfp8_linear,
+    resolve_npu_linear_method,
+)
 _has_fused_sigmoid_mul = _is_cuda or _is_cpu
 
 if _is_cuda:
@@ -100,25 +114,29 @@ _tl_split_qkv_qknorm_rope_kvcache = None
 _tl_sigmoid_mul_mx_quant = None
 _tl_postnorm_add_prenorm_mxquant = None
 if _is_npu:
+    _tl_mod = None
     try:
-        from sglang.srt.hardware_backend.npu.modules.muse_glimmer_tilelang import (
-            fused_postnorm_add_prenorm_mxquant as _tl_postnorm_add_prenorm_mxquant,
-            fused_sigmoid_mul_mx_quant as _tl_sigmoid_mul_mx_quant,
-            fused_split_qkv_qknorm_rope as _tl_split_qkv_qknorm_rope,
-            fused_split_qkv_qknorm_rope_kvcache as _tl_split_qkv_qknorm_rope_kvcache,
-            is_tilelang_available as _tl_muse_available,
-        )
+        from sgl_kernel_npu.operators.speculative import muse_glimmer as _sgl_mg
 
-        if not _tl_muse_available():
-            _tl_split_qkv_qknorm_rope = None
-            _tl_split_qkv_qknorm_rope_kvcache = None
-            _tl_sigmoid_mul_mx_quant = None
-            _tl_postnorm_add_prenorm_mxquant = None
+        if _sgl_mg.is_muse_glimmer_tilelang_available():
+            _tl_mod = _sgl_mg
     except Exception:
-        _tl_split_qkv_qknorm_rope = None
-        _tl_split_qkv_qknorm_rope_kvcache = None
-        _tl_sigmoid_mul_mx_quant = None
-        _tl_postnorm_add_prenorm_mxquant = None
+        _tl_mod = None
+    if _tl_mod is None:
+        try:
+            from sglang.srt.hardware_backend.npu.modules import (
+                muse_glimmer_tilelang as _local_mg,
+            )
+
+            if _local_mg.is_tilelang_available():
+                _tl_mod = _local_mg
+        except Exception:
+            _tl_mod = None
+    if _tl_mod is not None:
+        _tl_split_qkv_qknorm_rope = _tl_mod.fused_split_qkv_qknorm_rope
+        _tl_split_qkv_qknorm_rope_kvcache = _tl_mod.fused_split_qkv_qknorm_rope_kvcache
+        _tl_sigmoid_mul_mx_quant = _tl_mod.fused_sigmoid_mul_mx_quant
+        _tl_postnorm_add_prenorm_mxquant = _tl_mod.fused_postnorm_add_prenorm_mxquant
 
 
 logger = logging.getLogger(__name__)
@@ -131,12 +149,12 @@ _OFFSET_NORM_SUFFIXES = (
     "post_ffn_norm.weight",
 )
 
-_VISION_NAME_FRAGMENTS = (
-    "vision_encoder",
-    "vision_tower",
-    "vision_adapter",
-    "vision_projection",
-    "perception_emb_norm",
+_VISION_WEIGHT_PREFIXES = (
+    "vision_encoder.",
+    "vision_tower.",
+    "vision_adapter.",
+    "vision_projection.",
+    "perception_emb_norm.",
 )
 
 # Shared by _vendor_weight_name and hf_to_sglang_mapper;
@@ -161,31 +179,17 @@ def _vendor_weight_name(name: str) -> str:
     return _VENDOR_TO_SGLANG.apply_list([name])[0]
 
 
-_NPU_MXFP8_ACT_LINEAR_METHODS = (
-    "NPUMXFP8LinearMethod",
-    "NPUMXFP4W4A8LinearMethod",
-    "NPUMXFP4W4A8OfflineLinearMethod",
-)
+def _can_consume_prequant_mxfp8(*linears: Optional[nn.Module]) -> bool:
+    """Return True if all active consumer linears still accept pre-quantized MXFP8 tuples.
 
-
-def _is_npu_mxfp8_linear(linear: Optional[nn.Module]) -> bool:
-    """Return True if linear consumes pre-quantized MXFP8 (A8) activations."""
-    if not _is_npu or linear is None or hasattr(linear, "base_layer"):
-        return False
-    qm = getattr(linear, "quant_method", None)
-    return qm is not None and qm.__class__.__name__ in _NPU_MXFP8_ACT_LINEAR_METHODS
-
-
-def _is_npu_w8a8_mxfp8_linear(linear: Optional[nn.Module]) -> bool:
-    """Return True strictly for W8A8 MXFP8 linears supporting ND weight concat."""
-    if not _is_npu or linear is None or hasattr(linear, "base_layer"):
-        return False
-    qm = getattr(linear, "quant_method", None)
-    return qm is not None and qm.__class__.__name__ == "NPUMXFP8LinearMethod"
+    Re-evaluated at forward time so LoRA wrappers (``base_layer``) installed
+    after model construction dynamically disable pre-quantized tuple inputs.
+    """
+    return all(lin is None or not hasattr(lin, "base_layer") for lin in linears)
 
 
 def _can_fuse_npu_norm_mxfp8(norm: nn.Module, *linears: Optional[nn.Module]) -> bool:
-    if not (_is_npu and envs.SGLANG_NPU_ENABLE_MXFP8_FUSION.get()):
+    if not (_is_npu and is_npu_arch35()):
         return False
     npu_ops = getattr(torch.ops, "npu", None)
     if not (
@@ -196,7 +200,7 @@ def _can_fuse_npu_norm_mxfp8(norm: nn.Module, *linears: Optional[nn.Module]) -> 
     if not (isinstance(norm, RMSNorm) and getattr(norm, "has_weight", True)):
         return False
     active = [lin for lin in linears if lin is not None]
-    return bool(active) and all(_is_npu_mxfp8_linear(lin) for lin in active)
+    return bool(active) and all(is_npu_mxfp8_act_linear(lin) for lin in active)
 
 
 def _run_npu_norm_mx_quant(
@@ -248,19 +252,19 @@ class MuseGlimmerMLP(nn.Module):
         npu_ops = getattr(torch.ops, "npu", None) if _is_npu else None
         self._fuse_swiglu_mx_quant = bool(
             _is_npu
-            and envs.SGLANG_NPU_ENABLE_MXFP8_FUSION.get()
+            and is_npu_arch35()
             and hasattr(npu_ops, "npu_swiglu_mx_quant")
-            and _is_npu_mxfp8_linear(self.down_proj)
+            and is_npu_mxfp8_act_linear(self.down_proj)
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
         if (
             self._fuse_swiglu_mx_quant
-            and not hasattr(self.down_proj, "base_layer")
+            and _can_consume_prequant_mxfp8(self.down_proj)
             and gate_up.ndim == 2
             and gate_up.shape[0] > 0
-            and gate_up.dtype in (torch.bfloat16, torch.float16)
+            and gate_up.dtype == torch.bfloat16
             and gate_up.shape[-1] % 128 == 0
         ):
             qx, xs = torch.ops.npu.npu_swiglu_mx_quant(
@@ -274,48 +278,6 @@ class MuseGlimmerMLP(nn.Module):
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
-
-
-def _can_fuse_npu_mxfp8_qkv(
-    quant_config: Optional[QuantizationConfig], prefix: str
-) -> bool:
-    """Return True when Q, K, V, and qkv_proj share one homogeneous NPU MXFP decision."""
-    is_mxfp_cfg = bool(
-        quant_config is not None
-        and (
-            getattr(quant_config, "use_mxfp8", False)
-            or quant_config.__class__.__name__ == "Mxfp4W4A8Config"
-        )
-    )
-    if not (_is_npu and is_mxfp_cfg):
-        return False
-    ignored = getattr(quant_config, "ignored_layers", None)
-    if not ignored:
-        return True
-    from sglang.srt.layers.quantization.utils import (
-        _module_path_match,
-        is_layer_skipped,
-    )
-
-    packed = getattr(quant_config, "packed_modules_mapping", None) or {}
-    qkv_prefix = add_prefix("qkv_proj", prefix)
-    # Preserve explicit fused-name exclusions (e.g. ignored_layers=["...qkv_proj"])
-    # by retaining QKVParallelLinear, which resolves to UnquantizedLinearMethod.
-    if any(_module_path_match(ig, qkv_prefix) for ig in ignored):
-        return True
-    shard_decisions = {
-        is_layer_skipped(add_prefix(name, prefix), ignored, fused_mapping=packed)
-        for name in ("q_proj", "k_proj", "v_proj")
-    }
-    if len(shard_decisions) != 1:
-        return False
-    try:
-        qkv_skipped = is_layer_skipped(
-            qkv_prefix, ignored, fused_mapping=packed
-        )
-    except ValueError:
-        return False
-    return qkv_skipped == next(iter(shard_decisions))
 
 
 class MuseGlimmerAttention(nn.Module):
@@ -354,10 +316,10 @@ class MuseGlimmerAttention(nn.Module):
         self.use_output_gate = config.use_attn_output_gate
 
         # Split q/k/v; one module holds one quant format.
-        # Homogeneous online NPU MXFP8 uses one quant format across Q/K/V, so
+        # Homogeneous NPU MXFP8/W4A8 uses one quant format across Q/K/V, so
         # keep qkv_proj fused to avoid 3x dynamic_mx_quant + tiny K/V GEMMs
         # whenever Q, K, V, and qkv_proj agree on quantization exclusion.
-        self.unfused_qkv = quant_config is not None and not _can_fuse_npu_mxfp8_qkv(
+        self.unfused_qkv = quant_config is not None and not can_fuse_npu_mxfp8_qkv(
             quant_config, prefix
         )
         if self.unfused_qkv:
@@ -471,9 +433,9 @@ class MuseGlimmerAttention(nn.Module):
         self._fused_qkv_gate_scale: Optional[torch.Tensor] = None
         self._fuse_o_proj_mxfp8 = bool(
             _is_npu
-            and envs.SGLANG_NPU_ENABLE_MXFP8_FUSION.get()
+            and is_npu_arch35()
             and _tl_sigmoid_mul_mx_quant is not None
-            and _is_npu_mxfp8_linear(self.o_proj)
+            and is_npu_mxfp8_act_linear(self.o_proj)
         )
 
     def _build_fused_qkv_gate_tensors(
@@ -481,18 +443,16 @@ class MuseGlimmerAttention(nn.Module):
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         if not (
             _is_npu
-            and envs.SGLANG_NPU_ENABLE_MXFP8_FUSION.get()
+            and is_npu_arch35()
             and self._can_tilelang_qkv_rope
             and self._fuse_o_proj_mxfp8
             and self.use_output_gate
             and not self.unfused_qkv
             and self.q_size % 64 == 0
-            and _is_npu_w8a8_mxfp8_linear(self.qkv_proj)
-            and _is_npu_w8a8_mxfp8_linear(self.output_gate_proj)
+            and is_npu_w8a8_mxfp8_linear(self.qkv_proj)
+            and is_npu_w8a8_mxfp8_linear(self.output_gate_proj)
             and not getattr(self.qkv_proj, "gather_output", False)
             and not getattr(self.output_gate_proj, "gather_output", False)
-            and not hasattr(self.qkv_proj, "base_layer")
-            and not hasattr(self.output_gate_proj, "base_layer")
             and self.qkv_proj.bias is None
             and self.output_gate_proj.bias is None
             and hasattr(self.qkv_proj, "weight_scale_inv")
@@ -576,13 +536,22 @@ class MuseGlimmerAttention(nn.Module):
             self.refresh_fused_qkv_gate()
         attn_out = None
         qkv = None
+        use_fused_qkv_gate = False
         if self._can_tilelang_qkv_rope:
-            if (
-                self._qkv_gate_fused
-                and self._fused_qkv_gate_weight is not None
-                and self._fused_qkv_gate_scale is not None
-            ):
-                qkv = self.qkv_proj.quant_method.apply_with_weight(
+            qkv_kernel = (
+                resolve_npu_linear_method(self.qkv_proj)
+                if (
+                    self._qkv_gate_fused
+                    and self._fused_qkv_gate_weight is not None
+                    and self._fused_qkv_gate_scale is not None
+                    and self.use_output_gate
+                    and _can_consume_prequant_mxfp8(self.output_gate_proj)
+                )
+                else None
+            )
+            use_fused_qkv_gate = isinstance(qkv_kernel, NPUMXFP8LinearMethod)
+            if use_fused_qkv_gate:
+                qkv = qkv_kernel.apply_with_weight(
                     hidden_states,
                     self._fused_qkv_gate_weight,
                     self._fused_qkv_gate_scale,
@@ -655,7 +624,7 @@ class MuseGlimmerAttention(nn.Module):
             if attn_out is None:
                 qkv_only = (
                     qkv[:, : self.q_size + 2 * self.kv_size]
-                    if self._qkv_gate_fused
+                    if use_fused_qkv_gate
                     else qkv
                 )
                 q, k, v = qkv_only.split(
@@ -696,9 +665,13 @@ class MuseGlimmerAttention(nn.Module):
             attn_out = self.attn(q, k, v, forward_batch)
 
         if self.use_output_gate:
-            if self._qkv_gate_fused and qkv is not None:
+            if use_fused_qkv_gate and qkv is not None:
                 gate_off = self.q_size + 2 * self.kv_size
-                if self._fuse_o_proj_mxfp8 and not hasattr(self.o_proj, "base_layer"):
+                if (
+                    self._fuse_o_proj_mxfp8
+                    and attn_out.dtype == torch.bfloat16
+                    and _can_consume_prequant_mxfp8(self.o_proj)
+                ):
                     sig_mx = _tl_sigmoid_mul_mx_quant(
                         attn_out, qkv, gate_offset=gate_off
                     )
@@ -708,7 +681,11 @@ class MuseGlimmerAttention(nn.Module):
                 gate = qkv[:, gate_off : gate_off + self.q_size].contiguous()
             else:
                 gate, _ = self.output_gate_proj(hidden_states)
-                if self._fuse_o_proj_mxfp8 and not hasattr(self.o_proj, "base_layer"):
+                if (
+                    self._fuse_o_proj_mxfp8
+                    and attn_out.dtype == torch.bfloat16
+                    and _can_consume_prequant_mxfp8(self.o_proj)
+                ):
                     sig_mx = _tl_sigmoid_mul_mx_quant(attn_out, gate, gate_offset=0)
                     if sig_mx is not None:
                         out, _ = self.o_proj(sig_mx)
@@ -746,23 +723,26 @@ class MuseGlimmerDecoderLayer(nn.Module):
             config, quant_config=quant_config, prefix=add_prefix("mlp", prefix)
         )
         self.post_ffn_norm = RMSNorm(config.hidden_size, eps=config.post_norm_eps)
-        attn_linears = (
-            (self.self_attn.q_proj, self.self_attn.k_proj, self.self_attn.v_proj)
-            if self.self_attn.unfused_qkv
-            else (self.self_attn.qkv_proj,)
-        )
-        if self.self_attn.use_output_gate:
-            attn_linears = (*attn_linears, self.self_attn.output_gate_proj)
         self._fuse_attn_norm_mxfp8 = _can_fuse_npu_norm_mxfp8(
-            self.input_layernorm, *attn_linears
+            self.input_layernorm, *self._attn_linears()
         )
         self._fuse_mlp_norm_mxfp8 = _can_fuse_npu_norm_mxfp8(
             self.post_attention_layernorm, self.mlp.gate_up_proj
         )
         self._fuse_tl_double_norm = bool(
-            _tl_postnorm_add_prenorm_mxquant is not None
-            and envs.SGLANG_NPU_ENABLE_MXFP8_FUSION.get()
+            _is_npu and is_npu_arch35() and _tl_postnorm_add_prenorm_mxquant is not None
         )
+
+    def _attn_linears(self) -> Tuple[nn.Module, ...]:
+        attn = self.self_attn
+        linears = (
+            (attn.q_proj, attn.k_proj, attn.v_proj)
+            if attn.unfused_qkv
+            else (attn.qkv_proj,)
+        )
+        if attn.use_output_gate:
+            return (*linears, attn.output_gate_proj)
+        return linears
 
     def forward(
         self,
@@ -781,7 +761,11 @@ class MuseGlimmerDecoderLayer(nn.Module):
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.shape[-1] % 64 == 0
         )
-        if self._fuse_attn_norm_mxfp8 and can_fuse_shape:
+        if (
+            self._fuse_attn_norm_mxfp8
+            and can_fuse_shape
+            and _can_consume_prequant_mxfp8(*self._attn_linears())
+        ):
             fused_in = None
             if (
                 prev_post_norm is not None
@@ -818,7 +802,12 @@ class MuseGlimmerDecoderLayer(nn.Module):
             hidden_states = self.input_layernorm(hidden_states)
             attn_out = self.self_attn(positions, hidden_states, forward_batch)
 
-        if self._fuse_mlp_norm_mxfp8 and can_fuse_shape:
+        if (
+            self._fuse_mlp_norm_mxfp8
+            and can_fuse_shape
+            and attn_out.dtype == torch.bfloat16
+            and _can_consume_prequant_mxfp8(self.mlp.gate_up_proj)
+        ):
             fused_mlp = None
             if self._fuse_tl_double_norm:
                 fused_mlp = _tl_postnorm_add_prenorm_mxquant(
@@ -1401,8 +1390,8 @@ class MuseGlimmerForCausalLM(nn.Module):
             # SGLang derives RoPE itself; the checkpoint ships a cached freqs buffer.
             if "rotary_emb.freqs" in name or "rotary_emb.inv_freq" in name:
                 continue
-            if not self.builds_vision_tower and any(
-                fragment in name for fragment in _VISION_NAME_FRAGMENTS
+            if not self.builds_vision_tower and name.removeprefix("model.").startswith(
+                _VISION_WEIGHT_PREFIXES
             ):
                 continue
 
@@ -1473,6 +1462,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
     hf_to_sglang_mapper = _VENDOR_TO_SGLANG
     checkpoint_uses_vendor_names = True
     builds_vision_tower = True
+    vision_weight_prefixes = _VISION_WEIGHT_PREFIXES
 
     def __init__(
         self,
@@ -1482,7 +1472,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
     ):
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         self.language_model_only = bool(config.language_model_only)
-        if self.language_model_only:
+        if should_skip_vision_tower(config):
             self.builds_vision_tower = False
             self.vision_tower = None
             self.vision_adapter = None
@@ -1519,12 +1509,13 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
         return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        vision_tower = require_vision_tower(self.vision_tower, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0)
         image_grid_thw = torch.cat([item.image_grid_thw for item in items], dim=0).cpu()
         assert pixel_values.dim() == 2, pixel_values.dim()
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
 
-        features = self.vision_tower(pixel_values, image_grid_thw)
+        features = vision_tower(pixel_values, image_grid_thw)
         features = self.vision_adapter(features)
         features, _ = self.vision_projection(features)
         return self.perception_emb_norm(features)

@@ -21,9 +21,10 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dflash_utils import is_dense_head_weight
-from sglang.srt.utils import is_gfx95_supported, is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 
 _is_gfx95 = is_hip() and is_gfx95_supported()
+_is_npu = is_npu()
 
 
 def _gfx1250_try_gfx95():
@@ -75,6 +76,18 @@ def _project_candidate_logits(
             and weight.dtype == torch.bfloat16
         ):
             return bf16_gemm_dispatch(h, weight[:num_org], None)
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                npu_arch35_maybe_project_mxfp8_lm_head,
+            )
+
+            mxfp8_logits = npu_arch35_maybe_project_mxfp8_lm_head(
+                h, lm_head, is_draft=True
+            )
+            if mxfp8_logits is not None:
+                if mxfp8_logits.shape[-1] > num_org:
+                    mxfp8_logits[:, num_org:] = float("-inf")
+                return mxfp8_logits
         return torch.matmul(h, weight[:num_org].T)
     # A packed weight cannot be row-sliced to the org vocab, and the radix top-k
     # would copy a crop view, so mask the padded tail out instead.
