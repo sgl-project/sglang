@@ -676,6 +676,87 @@ class TestCustomTopK(CustomTestCase):
             torch.testing.assert_close(out_ids, ref_ids.to(torch.int32), rtol=0, atol=0)
             torch.testing.assert_close(out_weights, ref_weights, rtol=5e-4, atol=5e-4)
 
+    def test_topk_sqrtsoftplus_cpu(self):
+        for (
+            (num_tokens, num_experts, topk),
+            with_bias,
+            renormalize,
+        ) in itertools.product(
+            [(1, 128, 8), (17, 256, 8), (3, 600, 8)],
+            [False, True],
+            [False, True],
+        ):
+            torch.manual_seed(0)
+            hidden_states = torch.empty((num_tokens, 1), dtype=torch.bfloat16)
+            logits = torch.randn((num_tokens, num_experts), dtype=torch.bfloat16) * 2.0
+            bias = (
+                torch.randn(num_experts, dtype=torch.float32) * 0.5
+                if with_bias
+                else None
+            )
+
+            w_ref_all = torch.nn.functional.softplus(logits.float()).sqrt()
+            scores_ref = w_ref_all + bias if bias is not None else w_ref_all
+            ref_scores, ref_ids = torch.topk(scores_ref, k=topk, dim=-1, sorted=True)
+            ref_weights = w_ref_all.gather(1, ref_ids)
+            if renormalize:
+                ref_weights = ref_weights / ref_weights.sum(dim=-1, keepdim=True)
+
+            out_weights, out_ids = torch.ops.sgl_kernel.topk_sqrtsoftplus_cpu(
+                hidden_states=hidden_states,
+                gating_output=logits,
+                topk=topk,
+                renormalize=renormalize,
+                correction_bias=bias,
+            )
+            out_scores = scores_ref.gather(1, out_ids.long())
+
+            torch.testing.assert_close(out_scores, ref_scores, rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(out_weights, ref_weights, rtol=1e-4, atol=1e-4)
+
+    def test_topk_sqrtsoftplus_cpu_nan_ranks_first(self):
+        topk = 4
+        num_experts = 35
+        nan_indices = [3, 19, 34]
+        for with_bias in [False, True]:
+            torch.manual_seed(0)
+            hidden_states = torch.empty((2, 1), dtype=torch.bfloat16)
+            logits = torch.linspace(
+                -2.0, 2.0, num_experts, dtype=torch.bfloat16
+            ).repeat(2, 1)
+            logits[0, nan_indices] = float("nan")
+            bias = (
+                torch.linspace(-0.2, 0.2, num_experts, dtype=torch.float32)
+                if with_bias
+                else None
+            )
+
+            w_ref_all = torch.nn.functional.softplus(logits.float()).sqrt()
+            scores_ref = w_ref_all + bias if bias is not None else w_ref_all
+            _, ref_ids = torch.topk(scores_ref, k=topk, dim=-1, sorted=True)
+
+            out_weights, out_ids = torch.ops.sgl_kernel.topk_sqrtsoftplus_cpu(
+                hidden_states=hidden_states,
+                gating_output=logits,
+                topk=topk,
+                renormalize=False,
+                correction_bias=bias,
+            )
+
+            self.assertEqual(out_ids[0, : len(nan_indices)].tolist(), nan_indices)
+            torch.testing.assert_close(
+                out_ids[0, len(nan_indices) :],
+                ref_ids[0, len(nan_indices) :].to(torch.int32),
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                out_ids[1], ref_ids[1].to(torch.int32), rtol=0, atol=0
+            )
+            self.assertTrue(torch.isnan(out_weights[0, : len(nan_indices)]).all())
+            self.assertFalse(torch.isnan(out_weights[0, len(nan_indices) :]).any())
+            self.assertFalse(torch.isnan(out_weights[1]).any())
+
 
 if __name__ == "__main__":
     unittest.main()

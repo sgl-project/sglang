@@ -900,6 +900,21 @@ def register_fake_ops(tp_size: int):
             torch.empty(shape, device=hidden_states.device, dtype=torch.int),
         )
 
+    @register_cpu_compile_fake("topk_sqrtsoftplus_cpu")
+    def _(
+        hidden_states,
+        gating_output,
+        topk,
+        renormalize,
+        correction_bias=None,
+    ):
+        num_tokens = hidden_states.shape[0]
+        shape = (num_tokens, topk)
+        return (
+            torch.empty(shape, device=hidden_states.device, dtype=torch.float32),
+            torch.empty(shape, device=hidden_states.device, dtype=torch.int32),
+        )
+
     for act_op in [
         "silu_and_mul_cpu",
         "gelu_tanh_and_mul_cpu",
