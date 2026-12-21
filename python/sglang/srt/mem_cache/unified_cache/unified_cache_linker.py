@@ -1174,7 +1174,7 @@ class UnifiedCacheLinkerWrapper:
             inserted = self.cache.insert(
                 InsertParams(
                     key=state.key,
-                    value=torch.cat([prefix, full]),
+                    value=torch.cat([prefix, full.to(prefix.device)]),
                     mamba_value=mamba.device_indices if mamba is not None else None,
                     prev_prefix_len=start,
                     inserted_len=end,
