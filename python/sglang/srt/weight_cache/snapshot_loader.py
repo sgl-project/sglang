@@ -18,7 +18,7 @@ import hashlib
 import logging
 import time
 import uuid
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -191,12 +191,96 @@ def _local_device_uuid(device_config: DeviceConfig) -> Optional[str]:
     return current_platform.get_device_uuid()
 
 
-class SnapshotLoader(BaseModelLoader):
-    """Base of the loaders that can read a snapshot: cache daemon, store, peer.
+class SnapshotSource(ABC):
+    """Rank-local read operations. SnapshotLoader owns all collectives."""
 
-    Engine code calls only ``load_model()``. Sources implement ``_read_marker``,
-    ``_find``, ``_stage``, ``_announce``, ``_discard``, and ``_make_transport``
-    (and may override ``_checkpoint_id``).
+    def checkpoint_id(self, model_config: ModelConfig) -> str:
+        """Checkpoint identity for LoadSpec; defaults to path and revision."""
+        return path_checkpoint_id()
+
+    @abstractmethod
+    def read_marker(self, *, group_tag: str) -> Optional[Union[str, Pending]]:
+        """Leader: one read of the shared commit marker under ``group_tag``.
+
+        Return the version the marker selects, None if there is none (every
+        rank loads raw), Pending while the owner is still publishing, and raise
+        if the source cannot serve this load (every rank stops; none loads raw).
+        Only the leader calls it, once per load; every rank then looks up that
+        version with ``find``. This is read-only and must finish within a
+        bounded time.
+        """
+
+    @abstractmethod
+    def find(
+        self, *, tag: str, version: str, device_config: DeviceConfig
+    ) -> Optional[Union[Found, Pending]]:
+        """One attempt to find this rank's manifest and transport under ``tag``
+        at exactly ``version``.
+
+        Return None if that version is gone, for example discarded since the
+        leader read the marker (every rank loads raw), Pending while the owner
+        is still publishing, and raise if the source cannot serve this load
+        (every rank stops; none loads raw). Never return another version.
+        This is read-only and must finish within a bounded time.
+        """
+
+    def check_raw_fallback(
+        self, *, spec: LoadSpec, device_config: DeviceConfig
+    ) -> None:
+        """Before any raw fallback, raise if this source already holds this
+        GPU's weights for the load, as an external daemon may; a second, raw copy
+        may not fit. A source that cannot hold them has nothing to check."""
+
+    def check_manifest_spec(
+        self, *, spec: LoadSpec, manifest: SnapshotManifest
+    ) -> None:
+        """Verify that ``manifest`` matches ``spec``; subclasses supporting
+        verified cross-replica reuse (e.g. pure-replica DP) may override."""
+        if manifest.spec_digest != spec.digest():
+            raise ValueError(
+                f"Snapshot was published for LoadSpec {manifest.spec_digest}, "
+                f"expected {spec.digest()}"
+            )
+
+    def lookup_agree_extra(
+        self, *, spec: LoadSpec, manifest: Optional[SnapshotManifest]
+    ) -> bytes:
+        """Optional source-specific canonical bytes for a found ``manifest``
+        (e.g. transfer mode or Tier 1 source versions). Once every rank found
+        the version, ranks that return different bytes all stop."""
+        return b""
+
+
+class SnapshotPublisher(ABC):
+    """Stage, expose and revoke one owner's publication."""
+
+    @abstractmethod
+    def stage(self, *, tag: str, manifest: SnapshotManifest) -> None:
+        """Owner: store this rank's manifest privately under tag and version."""
+
+    @abstractmethod
+    def announce(self, *, group_tag: str, version: str) -> None:
+        """Owner leader: atomically mark the staged version visible under ``group_tag``."""
+
+    @abstractmethod
+    def discard(self, *, tag: str, group_tag: str, version: str) -> None:
+        """Owner: idempotently revoke ``version`` under ``group_tag`` (if announced)
+        and remove this rank's staged manifest under ``tag`` and ``version``.
+
+        A revoked version cannot be announced later. Any other committed version
+        under ``group_tag`` stays visible. Raise if revocation failed.
+        """
+
+    @abstractmethod
+    def make_transport(self) -> WeightTransport:
+        """Owner: construct the transport used by ``publish_snapshot()``."""
+
+
+class SnapshotLoader(BaseModelLoader):
+    """Coordinate a snapshot read, checkpoint load and optional publication.
+
+    The source resolves a committed version and opens its transport. A
+    publisher can also start directly from a checkpoint without a source.
 
     A snapshot is installed without post-processing. After a miss, ``load_model``
     uses the configured fallback loader. An eligible owner constructs, records,
@@ -219,11 +303,15 @@ class SnapshotLoader(BaseModelLoader):
         self,
         load_config: LoadConfig,
         *,
-        owner: bool = False,
+        source: Optional[SnapshotSource] = None,
+        publisher: Optional[SnapshotPublisher] = None,
         max_pending_wait: float = 300.0,
     ):
         super().__init__(load_config)
-        self._owner = owner
+        if source is None and publisher is None:
+            raise ValueError("A snapshot load needs a source or a publisher")
+        self.source = source
+        self.publisher = publisher
         self._max_pending_wait = max_pending_wait  # seconds lookup waits on Pending
         self._transport: Optional[WeightTransport] = None
         self._pending_publish: Optional[_PendingPublish] = None
@@ -236,82 +324,8 @@ class SnapshotLoader(BaseModelLoader):
         self.has_shared_weights = False
         self.preloaded_weights_bytes = 0
 
-    def _checkpoint_id(self, model_config: ModelConfig) -> str:
-        """Checkpoint identity for LoadSpec; defaults to path and revision."""
-        return path_checkpoint_id()
-
-    @abstractmethod
-    def _read_marker(self, *, group_tag: str) -> Optional[Union[str, Pending]]:
-        """Leader: one read of the shared commit marker under ``group_tag``.
-
-        Return the version the marker selects, None if there is none (every
-        rank loads raw), Pending while the owner is still publishing, and raise
-        if the source cannot serve this load (every rank stops; none loads raw).
-        Only the leader calls it, once per load; every rank then looks up that
-        version with ``_find``. This is read-only and must finish within a
-        bounded time.
-        """
-
-    @abstractmethod
-    def _find(
-        self, *, tag: str, version: str, device_config: DeviceConfig
-    ) -> Optional[Union[Found, Pending]]:
-        """One attempt to find this rank's manifest and transport under ``tag``
-        at exactly ``version``.
-
-        Return None if that version is gone, for example discarded since the
-        leader read the marker (every rank loads raw), Pending while the owner
-        is still publishing, and raise if the source cannot serve this load
-        (every rank stops; none loads raw). Never return another version.
-        This is read-only and must finish within a bounded time.
-        """
-
-    def _check_raw_fallback(
-        self, *, spec: LoadSpec, device_config: DeviceConfig
-    ) -> None:
-        """Before any raw fallback, raise if this source already holds this
-        GPU's weights for the load, as an external daemon may; a second, raw copy
-        may not fit. A source that cannot hold them has nothing to check."""
-
-    def _check_manifest_spec(
-        self, *, spec: LoadSpec, manifest: SnapshotManifest
-    ) -> None:
-        """Verify that ``manifest`` matches ``spec``; subclasses supporting
-        verified cross-replica reuse (e.g. pure-replica DP) may override."""
-        if manifest.spec_digest != spec.digest():
-            raise ValueError(
-                f"Snapshot was published for LoadSpec {manifest.spec_digest}, "
-                f"expected {spec.digest()}"
-            )
-
-    def _lookup_agree_extra(
-        self, *, spec: LoadSpec, manifest: Optional[SnapshotManifest]
-    ) -> bytes:
-        """Optional source-specific canonical bytes for a found ``manifest``
-        (e.g. transfer mode or Tier 1 source versions). Once every rank found
-        the version, ranks that return different bytes all stop."""
-        return b""
-
-    @abstractmethod
-    def _stage(self, *, tag: str, manifest: SnapshotManifest) -> None:
-        """Owner: store this rank's manifest privately under tag and version."""
-
-    @abstractmethod
-    def _announce(self, *, group_tag: str, version: str) -> None:
-        """Owner leader: atomically mark the staged version visible under ``group_tag``."""
-
-    @abstractmethod
-    def _discard(self, *, tag: str, group_tag: str, version: str) -> None:
-        """Owner: idempotently revoke ``version`` under ``group_tag`` (if announced)
-        and remove this rank's staged manifest under ``tag`` and ``version``.
-
-        A revoked version cannot be announced later. Any other committed version
-        under ``group_tag`` stays visible. Raise if revocation failed.
-        """
-
-    @abstractmethod
-    def _make_transport(self) -> WeightTransport:
-        """Owner: construct the transport used by ``publish_snapshot()``."""
+    def download_model(self, model_config: ModelConfig) -> None:
+        """The configured checkpoint loader handles downloads on a raw load."""
 
     def close(self) -> None:
         """Release resources held for a rejected or unfinished snapshot load."""
@@ -408,7 +422,9 @@ class SnapshotLoader(BaseModelLoader):
     ) -> Optional[str]:
         """Leader: the version the commit marker selects for this load, None if none."""
         group_tag = _group_tag(spec, shared=shared_marker)
-        version = self._until_published(lambda: self._read_marker(group_tag=group_tag))
+        source = self.source
+        assert source is not None
+        version = self._until_published(lambda: source.read_marker(group_tag=group_tag))
         if version is not None and not version:
             raise ValueError("Snapshot version must be a non-empty string")
         return version
@@ -421,7 +437,7 @@ class SnapshotLoader(BaseModelLoader):
         device_config: DeviceConfig,
         group: Optional[GroupCoordinator],
     ) -> Optional[SnapshotManifest]:
-        """Every rank looks up the leader's ``version`` via ``_find`` (retrying
+        """Every rank looks up the leader's ``version`` via ``find`` (retrying
         while Pending), validates it, and syncs. A rank that no longer finds it
         (discarded since the leader read the marker) makes every rank load raw;
         an error on any rank stops every rank."""
@@ -430,9 +446,12 @@ class SnapshotLoader(BaseModelLoader):
             if self._transport is not None:
                 self._transport.close()
                 self._transport = None
+            source = self.source
+            if source is None:
+                raise RuntimeError("A selected snapshot requires a read source")
             tag = spec.digest()
             found = self._until_published(
-                lambda: self._find(
+                lambda: source.find(
                     tag=tag, version=version, device_config=device_config
                 )
             )
@@ -443,15 +462,15 @@ class SnapshotLoader(BaseModelLoader):
                         f"The source returned snapshot version {manifest.version}, "
                         f"expected {version}"
                     )
-                self._check_manifest_spec(spec=spec, manifest=manifest)
+                source.check_manifest_spec(spec=spec, manifest=manifest)
                 # Validate the attestation format BEFORE the lookup sync so an
                 # unknown/corrupt format stops every rank together before any rank
                 # enters _build_skeleton() (which may run constructor collectives).
                 validator.check_format(attestation=manifest.attestation)
-                extra = self._lookup_agree_extra(spec=spec, manifest=manifest)
+                extra = source.lookup_agree_extra(spec=spec, manifest=manifest)
                 if type(extra) is not bytes:
                     raise TypeError(
-                        "_lookup_agree_extra must return canonical bytes, "
+                        "lookup_agree_extra must return canonical bytes, "
                         f"got {type(extra).__name__}"
                     )
         except Exception as e:
@@ -505,20 +524,24 @@ class SnapshotLoader(BaseModelLoader):
         try:
             spec = build_load_spec(
                 model_config,
-                checkpoint_id=self._checkpoint_id(model_config),
+                checkpoint_id=(
+                    self.source.checkpoint_id(model_config)
+                    if self.source is not None
+                    else path_checkpoint_id()
+                ),
                 device=device_config.device,
                 draft_model_idx=self.load_config.draft_model_idx,
             )
             raw_only = snapshot_support(spec)
             version: Optional[str] = None
-            if raw_only is None and leader:
+            if raw_only is None and leader and self.source is not None:
                 version = self._read_committed_version(
                     spec=spec, shared_marker=_shares_marker(group)
                 )
             agree = PreLoadAgree(
                 group_spec_digest=spec.digest(include_rank=False),
                 eligible=raw_only is None,
-                owner=bool(self._owner),
+                owner=self.publisher is not None,
                 fallback_format=load_format_identity(
                     self.load_config.fallback_load_format
                 ),
@@ -587,7 +610,10 @@ class SnapshotLoader(BaseModelLoader):
             # the hit and let every source veto a second copy on its device.
             def prepare_raw() -> None:
                 self.close()
-                self._check_raw_fallback(spec=spec, device_config=device_config)
+                if self.source is not None:
+                    self.source.check_raw_fallback(
+                        spec=spec, device_config=device_config
+                    )
 
             self._sync_call(
                 group=group, fn=prepare_raw, what="Raw fallback check failed"
@@ -629,7 +655,7 @@ class SnapshotLoader(BaseModelLoader):
         # Writers run on every rank, so one rank's mapping makes the load's shared.
         self.has_shared_weights = any(r.maps_shared for r in results)
         self.preloaded_weights_bytes = preloaded_bytes
-        if self._owner:
+        if self.publisher is not None:
             if origin is WeightsOrigin.RAW:
                 assert exported is not None
                 self._pending_publish = _PendingPublish(
@@ -688,7 +714,7 @@ class SnapshotLoader(BaseModelLoader):
         )
 
     def _take_pending_publish(self) -> Union[SnapshotManifest, _PendingPublish]:
-        if not self._owner:
+        if self.publisher is None:
             raise RuntimeError("Only an owner loader can publish a snapshot")
         if self._loaded_manifest is not None:
             manifest, self._loaded_manifest = self._loaded_manifest, None
@@ -732,7 +758,7 @@ class SnapshotLoader(BaseModelLoader):
             check_export_placement(spec)
             # A transport may consume these storages even if it fails partway.
             storages_meta = self._build_storages_meta(exported)
-            transport = self._make_transport()
+            transport = self.publisher.make_transport()
             source = transport.publish(
                 storages=exported.storages, storages_meta=storages_meta
             )
@@ -802,7 +828,7 @@ class SnapshotLoader(BaseModelLoader):
                 attestation=exported.attestation,
                 source=source,
             )
-            self._stage(tag=tag, manifest=manifest)
+            self.publisher.stage(tag=tag, manifest=manifest)
             return manifest
 
         return self._sync_call(
@@ -849,7 +875,9 @@ class SnapshotLoader(BaseModelLoader):
             self._sync_call(
                 group=group,
                 fn=lambda: (
-                    self._announce(group_tag=group_tag, version=manifest.version)
+                    self.publisher.announce(
+                        group_tag=group_tag, version=manifest.version
+                    )
                     if leader
                     else None
                 ),
@@ -880,7 +908,7 @@ class SnapshotLoader(BaseModelLoader):
         if version is not None:
             # Hide the version and remove staged metadata before draining or closing.
             try:
-                self._discard(tag=tag, group_tag=group_tag, version=version)
+                self.publisher.discard(tag=tag, group_tag=group_tag, version=version)
             except BaseException as exc:
                 if commit_started:
                     _RETAINED_PUBLISHED_TRANSPORTS.append(transport)
@@ -1052,7 +1080,7 @@ class SnapshotLoader(BaseModelLoader):
         loader = get_model_loader(raw_config, model_config)
         if isinstance(loader, SnapshotLoader):
             raise ValueError(f"{raw_config.load_format} is not a raw load format")
-        if not self._owner:
+        if self.publisher is None:
             return (
                 loader.load_model(
                     model_config=model_config, device_config=device_config
