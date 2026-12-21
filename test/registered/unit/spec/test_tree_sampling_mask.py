@@ -148,6 +148,28 @@ class TestTreeSamplingMask(CustomTestCase):
         self.assertEqual(out.statuses.item(), SamplingMaskStatus.OVERFLOW)
         self.assertEqual(out.token_ids.shape[-1], 2)
 
+    def test_tree_status_reaches_context_parallel_replicas(self):
+        from sglang.srt.speculative.eagle_utils import sync_tree_sampling_mask_status
+
+        parallel = SimpleNamespace(
+            attn_tp_group=SimpleNamespace(world_size=1),
+            attn_cp_size=2,
+            attn_cp_group=SimpleNamespace(world_size=2, device_group="cp"),
+        )
+        statuses = torch.zeros((1, 2), dtype=torch.int8)
+        with (
+            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+            patch(
+                "sglang.srt.layers.dp_attention.is_dp_attention_enabled",
+                return_value=True,
+            ),
+            patch.object(torch.distributed, "all_reduce") as reduce,
+        ):
+            sync_tree_sampling_mask_status(statuses)
+        reduce.assert_called_once_with(
+            statuses, op=torch.distributed.ReduceOp.MAX, group="cp"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
