@@ -2472,6 +2472,7 @@ def init_model_parallel_group(
 _TP: Optional[GroupCoordinator] = None
 _ATTN_TP: Optional[GroupCoordinator] = None
 _SHARED_EXPERTS_TP: Optional[GroupCoordinator] = None
+_KDA_TP: Optional[GroupCoordinator] = None
 _ATTN_CP: Optional[GroupCoordinator] = None
 _DCP: Optional[GroupCoordinator] = None
 _LM_HEAD_VP: Optional[GroupCoordinator] = None
@@ -3112,6 +3113,25 @@ def initialize_model_parallel(
             max_world_size=max_world_size,
         )
 
+    global _KDA_TP
+    kda_size = parallel.kda_tp_size
+    if kda_size is not None and kda_size < tensor_model_parallel_size:
+        # KDA groups are contiguous slices of the TP group (PP=1, attention TP=1).
+        _KDA_TP = init_model_parallel_group(
+            [
+                list(range(start, start + kda_size))
+                for start in range(0, world_size, kda_size)
+            ],
+            get_world_group().local_rank,
+            backend,
+            use_custom_allreduce=False,
+            use_torch_symm_mem_allreduce=False,
+            group_name="kda_tp",
+            recovered_rank=recovered_rank,
+            rank_offset=rank_offset,
+            max_world_size=max_world_size,
+        )
+
     global _LM_HEAD_VP
     assert _LM_HEAD_VP is None, "lm_head_vp group already initialized"
     lm_head_vp_size = parallel.lm_head_vp_size
@@ -3300,6 +3320,7 @@ def initialize_model_parallel(
     # so reading them raises. WORLD was published by distributed initialization.
     built = {
         "tp_group": _TP,
+        "kda_tp_group": _KDA_TP,
         "pp_group": _PP,
         "moe_ep_group": _MOE_EP,
         "moe_dp_group": _MOE_DP,
@@ -3597,8 +3618,9 @@ def destroy_model_parallel():
         set_global_dwdp_manager(None)
 
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
-    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP
+    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP, _KDA_TP
     _destroy_groups_once(
+        _KDA_TP,
         _SHARED_EXPERTS_TP,
         _TP,
         _PP,
@@ -3610,7 +3632,7 @@ def destroy_model_parallel():
         _ATTN_TP,
         _LM_HEAD_VP,
     )
-    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = _LM_HEAD_VP = None
+    _KDA_TP = _SHARED_EXPERTS_TP = _TP = _PP = _DCP = _LM_HEAD_VP = None
     _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
 
 

@@ -760,13 +760,22 @@ class StaticKVStorage:
                 )
             ]
         if shape.has_state:
+            # Under KDA TP the local allocator owns a slice of the state pool.
+            from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+
+            slots = allocator.state_slots
+            capacity = (
+                slots.size
+                if isinstance(slots, MambaSlotAllocator)
+                else allocator.state.pool.size
+            )
             usage.append(
                 SubPoolUsage(
                     name="mamba",
                     metrics="mamba",
                     label="mamba",
-                    capacity=allocator.state.pool.size,
-                    available=allocator.state_slots.available_size(),
+                    capacity=capacity,
+                    available=slots.available_size(),
                 )
             )
         return tuple(usage)

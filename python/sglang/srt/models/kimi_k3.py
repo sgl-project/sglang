@@ -43,9 +43,10 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateList,
     AuxHiddenStatePacker,
 )
-from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
+from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective, kda_tp
 from sglang.srt.layers.communication.dense_dwdp import DenseDwdp
 from sglang.srt.layers.communication.k3_moe_front_partials import MoeFrontPartials
+from sglang.srt.layers.communication.kda_tp.forward import KdaTp
 from sglang.srt.layers.cp.interleave import (
     cp_interleave_to_sequence_order,
     cp_sequence_to_interleave_order,
@@ -2131,6 +2132,7 @@ class KimiK3DeltaAttention(nn.Module):
         bfa_alt_stream: Optional[torch.cuda.Stream] = None,
         sp_moe: bool = False,
         dense_dwdp: Optional[DenseDwdp] = None,
+        kda_tp: Optional[KdaTp] = None,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -2150,6 +2152,12 @@ class KimiK3DeltaAttention(nn.Module):
         self.head_group = linear_attn_parallel_group()
         self.head_tp_size = linear_attn_tp_size()
         self.head_tp_rank = linear_attn_tp_rank()
+        # KDA can shard heads within one node while MoE spans the full TP group.
+        if kda_tp is not None:
+            self.head_group = "kda_tp" if kda_tp.subgroup else "tp"
+            self.head_tp_rank, self.head_tp_size = resolve_linear_parallel_group(
+                self.head_group
+            )
         self.hidden_size = hidden_size
         self.config = config
         self.head_dim = config.linear_attn_config["head_dim"]
@@ -3386,6 +3394,7 @@ class KimiK3DecoderLayer(nn.Module):
         alt_streams: Optional[List[torch.cuda.Stream]] = None,
         attn_bank: Optional[AttnBank] = None,
         dense_dwdp: Optional[DenseDwdp] = None,
+        kda_tp: Optional[KdaTp] = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -3402,6 +3411,7 @@ class KimiK3DecoderLayer(nn.Module):
         self.all_reduce_fusion = not self._sp_moe and _fuses_attn_all_reduce(config)
 
         # Attention
+        self._kda_tp = kda_tp if config.is_kda_layer(layer_idx) else None
         if config.is_kda_layer(layer_idx):
             self.self_attn = KimiK3DeltaAttention(
                 layer_idx=layer_idx,
@@ -3412,6 +3422,7 @@ class KimiK3DecoderLayer(nn.Module):
                 all_reduce_fusion=self.all_reduce_fusion,
                 sp_moe=self._sp_moe,
                 dense_dwdp=dense_dwdp,
+                kda_tp=kda_tp,
                 # Shared with the MLA gate stream: KDA and MLA layers never
                 # run concurrently within one forward, so the stream is free.
                 bfa_alt_stream=(alt_streams[2] if alt_streams is not None else None),
@@ -3569,9 +3580,12 @@ class KimiK3DecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
     ) -> torch.Tensor:
-        # DP attention: idle ranks (padded to the global shape) have no
-        # attention metadata; pass hidden_states through shape-preserving
-        # (matching the idle skip in other DP-attention models).
+        if self._kda_tp is not None:
+            # Even idle DP ranks own heads for their KDA peers.
+            return self._kda_tp.forward(
+                self.self_attn, hidden_states, positions, zero_allocator
+            )
+        # Idle DP ranks have no local attention metadata.
         if forward_batch.forward_mode.is_idle():
             return hidden_states
 
@@ -3764,6 +3778,7 @@ class KimiK3LinearModel(nn.Module):
         dwdp_size = (
             parallel.shared_experts_dwdp_size if tp_only else parallel.dense_dwdp_size
         )
+        self.kda_tp = KdaTp() if kda_tp.enabled() else None
         if dwdp_size is not None:
             num_layers = config.num_hidden_layers
             shard_shared = (
@@ -3799,6 +3814,7 @@ class KimiK3LinearModel(nn.Module):
                 alt_streams=self.alt_streams,
                 attn_bank=self.attn_bank,
                 dense_dwdp=self.dense_dwdp,
+                kda_tp=self.kda_tp,
             ),
             prefix=f"{prefix}.layers",
             final_read=self._final_read if self.pp_group.is_last_rank else None,
@@ -3851,6 +3867,16 @@ class KimiK3LinearModel(nn.Module):
         else:
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
                 pp_proxy_tensors, forward_batch
+            )
+
+        if self.kda_tp is not None:
+            # Every rank, idle ones included: gathers this forward's KDA metadata.
+            from sglang.srt.model_executor.forward_context import get_attn_backend
+
+            self.kda_tp.begin_forward(
+                forward_batch,
+                get_attn_backend().linear_attn_backend,
+                hidden_states,
             )
 
         total_num_layers = self.end_layer - self.start_layer

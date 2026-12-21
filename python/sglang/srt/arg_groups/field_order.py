@@ -575,6 +575,8 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_reuse_cuda_graph",
     "enable_dsa_fp4_indexer",
     "dense_dwdp_size",
+    "enable_kda_tp",
+    "kda_tp_size",
     "weight_cache_transport",
     "uniboost_gamma",
     "enable_uniboost_gamma_ada",

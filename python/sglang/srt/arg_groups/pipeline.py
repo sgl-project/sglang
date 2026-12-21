@@ -207,6 +207,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_elastic_ep,
         handle_eplb_and_dispatch,
         handle_expert_distribution_metrics,
+        handle_kda_tp,
         handle_lm_head_vp,
         handle_shared_experts_dwdp,
         handle_shared_experts_tp,
@@ -447,5 +448,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
 
     run_hook(validate_training_free_loop, server_args)
+
+    run_hook(handle_kda_tp, server_args)
 
     server_args._resolution_finished = True
