@@ -74,6 +74,12 @@ repos:
           - '--extra-keys=metadata.kernelspec metadata.language_info.version'
   - repo: local
     hooks:
+      - id: diffusion-pipeline-index
+        name: update the diffusion pipeline index
+        entry: python3 scripts/ci/generate_diffusion_pipeline_index.py
+        language: system
+        pass_filenames: false
+        files: ^(python/sglang/multimodal_gen/runtime/pipelines/.*\.py|scripts/ci/generate_diffusion_pipeline_index\.py)$
       - id: forbid-test-srt-path
         name: forbid test/srt/ (use test/registered/ or test/manual/)
         entry: >-
@@ -150,6 +156,12 @@ repos:
         entry: python3 scripts/lint/check_registered_tests.py
         language: system
         files: ^(test/registered/.*\.py|scripts/ci/.*|\.github/(workflows|actions)/.*)$
+        pass_filenames: false
+      - id: check-test-constructor-bypass
+        name: reject new constructor bypasses (X.__new__) in tests
+        entry: python3 scripts/lint/check_test_constructor_bypass.py
+        language: system
+        files: ^(test/registered/.*\.py|python/sglang/test/.*\.py|scripts/lint/check_test_constructor_bypass\.py)$
         pass_filenames: false
       - id: check-no-registered-tests-in-package
         name: reject CI-registered tests inside the sglang package

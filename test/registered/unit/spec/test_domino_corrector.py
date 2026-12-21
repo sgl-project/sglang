@@ -242,6 +242,38 @@ class TestRolloutKernelDispatch(unittest.TestCase):
             0,
         )
 
+    def test_only_gfx950_can_fuse_the_dense_steps(self):
+        hidden = SimpleNamespace(
+            device=torch.device("cuda:0"),
+            is_cuda=True,
+            dtype=torch.bfloat16,
+            shape=(8, 4, 256),
+        )
+        with patch.object(dc, "current_arch") as arch:
+            for gfx in (None, "gfx942", "gfx951", "gfx1250"):
+                with self.subTest(gfx=gfx):
+                    arch.return_value.hip = gfx and SimpleNamespace(gcn_arch=gfx)
+                    self.assertFalse(dc._fused_rollout(hidden, hidden, head_dim=64))
+
+    def test_rocm_skips_the_cuda_cluster_kernel(self):
+        model, *_ = _corrector_case()
+        hidden = SimpleNamespace(
+            device=torch.device("cuda:0"),
+            is_cuda=True,
+            dtype=torch.bfloat16,
+            shape=(1, 3, 6),
+        )
+        with (
+            patch.object(dc, "is_cuda", return_value=False),
+            patch.object(torch.cuda, "get_device_capability") as capability,
+        ):
+            self.assertFalse(
+                dc._rollout_kernel_serves(
+                    hidden, model, num_unary_slots=1, pool=8, emb_dim=5
+                )
+            )
+        capability.assert_not_called()
+
     def test_serving_decision_is_made_once_per_shape(self):
         model, _, _, hidden, *_ = _corrector_case()
         shape = dict(num_unary_slots=1, pool=8, emb_dim=5)
