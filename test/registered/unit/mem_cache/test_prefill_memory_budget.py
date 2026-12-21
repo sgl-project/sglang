@@ -1042,6 +1042,57 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         self.assertGreater(req.extend_end, 0)
         self.assertLessEqual(req.extend_end, 1280)
 
+    def test_separate_context_cannot_wait_for_more_than_the_whole_window(self):
+        setup_allocator_context()
+        allocator = self._allocator()
+        allocator.page_size = 32
+        allocator._size_full = 4224
+        allocator._size_swa = 1056
+        allocator.full_available_size = lambda: 4224
+        allocator.swa_available_size = lambda: 1056
+        allocator.device = "cpu"
+        cache = RadixCache.create_simulated(page_size=32, mock_allocator=allocator)
+        cache.sliding_window_size = 1023
+        cache.window_evictable_size = lambda component: 0
+        config = DllmConfig(
+            "Gemma4Renoise", {}, 256, 15, 2, requires_separate_context_encoding=True
+        )
+        req = Req(
+            "context",
+            None,
+            array("q", [1] * 3167),
+            SamplingParams(max_new_tokens=769),
+            dllm_config=config,
+        )
+        req.init_next_round_input(cache)
+        adder = PrefillAdder(
+            page_size=32,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=None,
+            new_token_ratio=1.0,
+            rem_input_tokens=4096,
+            rem_chunk_tokens=None,
+            block_tokens=4096,
+        )
+        admission = DllmAdmission(config, adder)
+
+        # Four output blocks leave one token after window headroom.
+        outcome = admission.add_incoming(req, truncation_align_size=None)
+        self.assertFalse(outcome.admitted)
+        self.assertEqual(outcome.scan_verdict, AddReqResult.UNSCHEDULABLE)
+
+        # With the same free space in a larger pool, one page can return.
+        allocator._size_swa = 1088
+        outcome = admission.add_incoming(req, truncation_align_size=None)
+        self.assertFalse(outcome.admitted)
+        self.assertEqual(outcome.scan_verdict, AddReqResult.NO_TOKEN)
+        allocator.swa_available_size = lambda: 1088
+        self.assertTrue(
+            admission.add_incoming(req, truncation_align_size=None).admitted
+        )
+        self.assertEqual(req.extend_end, 32)
+
     def test_separate_canvas_can_take_the_final_page(self):
         allocator = self._allocator()
         allocator.swa_available_size = lambda: 8

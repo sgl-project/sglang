@@ -444,7 +444,9 @@ class PrefillAdder:
     def _refused(self) -> AddReqResult:
         """A request the memory budget refused: it waits for memory, or is
         unschedulable when nothing will give memory back."""
-        if self.memory_budget.unschedulable:
+        if self.memory_budget.unschedulable or (
+            self.rem_block_tokens is not None and self.memory_budget.block_unschedulable
+        ):
             return AddReqResult.UNSCHEDULABLE
         return AddReqResult.NO_TOKEN
 

@@ -194,6 +194,9 @@ class PrefillBudget:
     # Set when `check_prefill` refuses a request no wait can admit;
     # the scheduler aborts it instead of keeping it queued.
     unschedulable = False
+    # A fixed block reservation can leave no room for even the first page
+    # of context. Only block admission treats this as a terminal refusal.
+    block_unschedulable = False
     # True when admission prices each demand on the allocator rather than
     # against a remaining token count; such a budget has no `remaining_total`.
     prices_by_demand = False
@@ -636,11 +639,13 @@ class SWAPrefillBudget(PrefillBudget):
             host_hit_length=_single_window_hit(window_host_hit_lengths),
         )
 
+    def _window_capacity(self) -> int:
+        size = self.allocator.size_swa
+        return from_cp_sharded(size) if is_cp_sharded_padded() else size
+
     def swa_never_fits(self, extend_input_len, max_new_tokens, **kwargs):
         needed = self.swa_tokens(extend_input_len, max_new_tokens, **kwargs)
-        size_swa = self.allocator.size_swa
-        if is_cp_sharded_padded():
-            size_swa = from_cp_sharded(size_swa)
+        size_swa = self._window_capacity()
         return needed > size_swa if self.req_ring else needed >= size_swa
 
     def _chunk_cap(
@@ -682,6 +687,7 @@ class SWAPrefillBudget(PrefillBudget):
         decode_projection: Optional[DecodeProjection] = None,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> tuple[bool, int | None]:
+        self.block_unschedulable = False
         if not self._future_fits(total_tokens, state_slots, decode_projection):
             return False, None
         prefix_tokens = input_tokens - extend_input_len
@@ -716,6 +722,17 @@ class SWAPrefillBudget(PrefillBudget):
                 max_new_tokens,
                 window_host_hit_lengths,
                 prefix_tokens=prefix_tokens,
+            )
+            # A retry can change a match, release pages, or restore a
+            # smaller host prefix. Only a fresh request at full capacity
+            # has already seen the largest possible cut.
+            self.block_unschedulable = (
+                cap == 0
+                and chunk_limit is not None
+                and not self.req_ring
+                and prefix_tokens == 0
+                and not _single_window_hit(window_host_hit_lengths)
+                and self.remaining_window_tokens == self._window_capacity()
             )
             if chunk_align:
                 # A cap below the truncation alignment would cut the chunk
