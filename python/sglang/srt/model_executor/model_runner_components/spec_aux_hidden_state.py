@@ -168,14 +168,20 @@ def _resolve_eagle_aux_hidden_state(
     if config.draft_kv_num_layers is not None:
         config.draft_model_config = draft_mode_config
 
-    # A private draft pool is sized off the TARGET config when path-less, so
-    # a path-less MTP deployment's token budget does not depend on the
-    # draft-mode rewrite.
+    # For a bundled head, honor an explicit target depth, including zero.
     draft_model_config = draft_mode_config if draft_path else model_config
     num_nextn_predict_layers = draft_model_config.num_nextn_predict_layers
     if num_nextn_predict_layers is not None:
         config.eagle_draft_num_layers = int(num_nextn_predict_layers)
     elif draft_path:
+        config.eagle_draft_num_layers = config.draft_kv_num_layers
+    elif (
+        spec_algorithm.is_eagle()
+        and not spec_algorithm.is_eagle3()
+        and config.draft_kv_num_layers is not None
+    ):
+        # Only the draft-mode rewrite describes this MTP head and its SWA split.
+        draft_model_config = draft_mode_config
         config.eagle_draft_num_layers = config.draft_kv_num_layers
     else:
         return
