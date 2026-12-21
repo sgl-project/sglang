@@ -332,17 +332,24 @@ def test_prepared_opt_in_rejects_a_conflicting_sage_implementation(
         )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_h3_backend_binding_passes_the_dense_opt_in(monkeypatch, enabled):
+@pytest.mark.parametrize(
+    "config,expected_backend",
+    [
+        ({"quantize_before_a2a": False}, "nccl"),
+        ({"quantize_before_a2a": True}, "nccl"),
+        ({"quantize_before_a2a": True, "prepared_backend": "pcie"}, "pcie"),
+    ],
+)
+def test_h3_backend_binding_passes_dense_sage_config(
+    monkeypatch, config, expected_backend
+):
     from sglang.multimodal_gen.runtime import server_args
     from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as model
 
     monkeypatch.setattr(
         server_args,
         "get_global_server_args",
-        lambda: SimpleNamespace(
-            attention_backend_config={"quantize_before_a2a": enabled}
-        ),
+        lambda: SimpleNamespace(attention_backend_config=config),
     )
     monkeypatch.setattr(
         sage_attn.envs.SGLANG_USE_SAGE_ATTENTION_IMPL, "get", lambda: "auto"
@@ -358,7 +365,8 @@ def test_h3_backend_binding_passes_the_dense_opt_in(monkeypatch, enabled):
     model.MiniMaxH3Attention._set_attention_backend(
         attention, sage_attn.SageAttentionBackend
     )
-    assert attention._attention_impl.quantize_before_a2a is enabled
+    assert attention._attention_impl.quantize_before_a2a is config["quantize_before_a2a"]
+    assert attention._attention_impl.prepared_backend == expected_backend
     assert attention._attention_impl.packed_trailing_padding
 
 
