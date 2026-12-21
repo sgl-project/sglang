@@ -51,13 +51,8 @@ TOPK_CHUNK_ROWS = 96
 NUM_CLUSTERS = 4
 # The grouped scorer and the key layout are specialised for 1..8 rows per request.
 MAX_ROWS_PER_REQUEST = 8
-# Routing (select-only microbenchmark, GB300, CUDA-graph timed, us per layer, 489 points).
-# With a wide page table (the real server, ~1M) the fused path wins at every row count >= 8
-# except 4 of 273 points (worst 1.11x). Below 8 rows it wins at short live context but loses at
-# >= 400k (up to 1.6x at 1 request x 1 row, 1M context), so small graphs use the default
-# path. With a short page table the fused path wins below 128 rows and loses from 128
-# (1.3-1.95x at width 4k, 1.13-1.45x at 8k). Both facts are static: graph replay takes the
-# capture's path.
+# Measured on GB300 (select-only, CUDA-graph timed); re-tune when the kernels change.
+# The generic path wins below 8 rows, and from 128 rows with a table <= 8192 wide.
 FUSED_MIN_ROWS = 8
 SHORT_WIDTH_MAX = 8192
 SHORT_WIDTH_MIN_ROWS = 128
