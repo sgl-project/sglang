@@ -178,21 +178,40 @@ def test_pad_topk_width_does_not_share_a_buffer_across_different_real_widths():
     )
 
 
-def test_kpool_tail_guard_admits_aiter_sparse_prefill_for_prefill_only():
+@pytest.mark.parametrize(
+    "enabled, phase, logit_cap, admitted",
+    [
+        (True, "prefill", 0.0, True),
+        # OPUS applies no cap, and the per-token aiter path cannot take the tail
+        (True, "prefill", 5.0, False),
+        (True, "decode", 0.0, False),
+        (False, "prefill", 0.0, False),
+    ],
+)
+def test_kpool_tail_guard_admits_exactly_the_calls_dispatched_to_aiter_sparse_prefill(
+    enabled, phase, logit_cap, admitted
+):
     backend = SimpleNamespace(
         dsa_index_kpool=4,
         device_sm_major=9,
         dsa_kv_cache_store_fp8=False,
-        aiter_sparse_prefill=True,
+        aiter_sparse_prefill=enabled,
     )
+    layer = SimpleNamespace(logit_cap=logit_cap)
+    # 2,048 top-k columns and 3 kpool tail columns
     indices = torch.full((2, 2051), -1, dtype=torch.int32)
+
+    uses_opus = DeepseekSparseAttnBackend._uses_aiter_sparse_prefill(
+        backend, "aiter", phase, layer
+    )
+    assert uses_opus is admitted
+
     check = DeepseekSparseAttnBackendKPoolMixin._check_kpool_tail_backend
-    check(backend, indices, "aiter", "prefill")
-    with pytest.raises(NotImplementedError):
-        check(backend, indices, "aiter", "decode")
-    backend.aiter_sparse_prefill = False
-    with pytest.raises(NotImplementedError):
-        check(backend, indices, "aiter", "prefill")
+    if admitted:
+        check(backend, indices, "aiter", phase, aiter_sparse_prefill=uses_opus)
+    else:
+        with pytest.raises(NotImplementedError):
+            check(backend, indices, "aiter", phase, aiter_sparse_prefill=uses_opus)
 
 
 def test_kpool_tail_guard_still_rejects_q8_over_a_packed_fp8_pool():

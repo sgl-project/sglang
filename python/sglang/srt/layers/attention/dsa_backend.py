@@ -54,7 +54,7 @@ from sglang.kernels.ops.attention.dsa.transform_index import (
 from sglang.kernels.ops.attention.dsv4.opus_sparse_prefill_hip import (
     combined_to_csr,
     opus_sparse_prefill,
-    opus_sparse_prefill_available,
+    opus_sparse_prefill_without_sink_available,
 )
 from sglang.kernels.ops.attention.metadata import q8kv8_topk_length_from_indices
 from sglang.kernels.ops.attention.mla_qk_prep import (
@@ -1010,7 +1010,7 @@ class DeepseekSparseAttnBackend(
             and self.attn_dcp_size == 1
             and not self.dsa_shards_index_k
             and self.hisparse_coordinator is None
-            and opus_sparse_prefill_available()
+            and opus_sparse_prefill_without_sink_available()
         )
         if (
             not _is_hip
@@ -2999,6 +2999,18 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    def _uses_aiter_sparse_prefill(
+        self, dsa_impl: _DSA_IMPL_T, phase: str, layer: RadixAttention
+    ) -> bool:
+        """Whether this call prefills with aiter's OPUS kernel. It applies no
+        logit cap, so a capped layer takes the per-token aiter path instead."""
+        return (
+            self.aiter_sparse_prefill
+            and dsa_impl == "aiter"
+            and phase == "prefill"
+            and not layer.logit_cap
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -3043,7 +3055,10 @@ class DeepseekSparseAttnBackend(
             else "prefill"
         )
         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, dsa_impl)
-        self._check_kpool_tail_backend(topk_indices, dsa_impl, phase)
+        aiter_sparse_prefill = self._uses_aiter_sparse_prefill(dsa_impl, phase, layer)
+        self._check_kpool_tail_backend(
+            topk_indices, dsa_impl, phase, aiter_sparse_prefill=aiter_sparse_prefill
+        )
 
         if uses_raw_fp8_dsa_kv_layout(dsa_impl) and not self.use_mha:
             return self._forward_trtllm(
@@ -3420,7 +3435,7 @@ class DeepseekSparseAttnBackend(
                 page_size=1,
             )
         elif dsa_impl == "aiter":
-            if self.aiter_sparse_prefill and phase == "prefill" and not layer.logit_cap:
+            if aiter_sparse_prefill:
                 return _aiter_sparse_prefill(
                     q_nope, kv_cache, page_table_1, self.kv_lora_rank, layer.scaling
                 )

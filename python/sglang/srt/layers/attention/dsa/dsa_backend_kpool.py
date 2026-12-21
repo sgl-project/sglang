@@ -39,6 +39,7 @@ class DeepseekSparseAttnBackendKPoolMixin:
         topk_indices: Optional[torch.Tensor],
         dsa_impl: _DSA_IMPL_T,
         phase: str,
+        aiter_sparse_prefill: bool = False,
     ) -> None:
         # q8 prefill consumes the tail columns as ragged ids, like the history
         # picks. Only over a bf16 or raw NoPE fp8 pool: gathering packed fp8
@@ -51,7 +52,9 @@ class DeepseekSparseAttnBackendKPoolMixin:
         ):
             return
         # aiter's sparse prefill reads every column of the table, tail included.
-        if dsa_impl == "aiter" and phase == "prefill" and self.aiter_sparse_prefill:
+        # Only calls dispatched to it may pass: the per-token aiter path cannot
+        # take the tail.
+        if aiter_sparse_prefill:
             return
         if (
             topk_indices is None

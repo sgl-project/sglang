@@ -189,7 +189,8 @@ class TestDSABackendDPPadding(CustomTestCase):
                 )
             ),
             _resolve_kpool_tail_backend=lambda indices, impl: impl,
-            _check_kpool_tail_backend=lambda *args: None,
+            _uses_aiter_sparse_prefill=lambda *args: False,
+            _check_kpool_tail_backend=lambda *args, **kwargs: None,
             get_topk_transform_method=lambda _: TopkTransformMethod.PAGED,
             _pad_topk_indices=lambda indices, n: indices[:n],
             _get_fused_topk_page_table=lambda indices: indices,
