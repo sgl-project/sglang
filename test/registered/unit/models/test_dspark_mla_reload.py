@@ -12,12 +12,25 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+class _Draft(nn.Module):
+    """A plain module that carries the draft's own ``load_weights``.
+
+    ``load_weights`` reads ``named_parameters`` and ``named_modules`` and nothing
+    else of the draft, so the checkpoint rules it enforces can be exercised on a
+    module the test builds through its own constructor. Borrowing the method
+    keeps the test on the real code; building a runtime draft would need a model
+    config, a decoder stack and a parallel group this test has no use for.
+    """
+
+    load_weights = MistralDSparkMLADraftModel.load_weights
+
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(4, 4, bias=False)
+
+
 def _draft():
-    # load_weights only walks parameters and modules; skip the full constructor.
-    draft = MistralDSparkMLADraftModel.__new__(MistralDSparkMLADraftModel)
-    nn.Module.__init__(draft)
-    draft.fc = nn.Linear(4, 4, bias=False)
-    return draft
+    return _Draft()
 
 
 def _attach_target_modules(draft):
