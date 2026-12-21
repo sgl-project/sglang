@@ -153,7 +153,32 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
 
     if logits.is_cuda and argmax_jit.can_argmax(logits):
         return argmax_jit.argmax(logits, index_dtype=torch.int64)
+    if (
+        logits.device.type == "cpu"
+        and logits.dim() == 2
+        and logits.shape[0] <= 64
+        and logits.shape[1] >= 65536
+    ):
+        return _cpu_chunked_argmax(logits)
     return torch.argmax(logits, dim=-1)
+
+
+def _cpu_chunked_argmax(logits: torch.Tensor) -> torch.Tensor:
+    # torch.argmax over a few rows runs on one thread; per-chunk max spreads the vocab over the team.
+    import torch
+
+    rows, vocab = logits.shape
+    chunks = 32
+    width = vocab // chunks
+    main = logits[:, : chunks * width].reshape(rows, chunks, width)
+    vals, idx = main.max(dim=-1)
+    idx = idx + torch.arange(0, chunks * width, width, device=logits.device)
+    if vocab > chunks * width:
+        tail_val, tail_idx = logits[:, chunks * width :].max(dim=-1, keepdim=True)
+        vals = torch.cat([vals, tail_val], dim=1)
+        idx = torch.cat([idx, tail_idx + chunks * width], dim=1)
+    best = vals.argmax(dim=-1, keepdim=True)
+    return idx.gather(1, best).squeeze(1)
 
 
 def nemotron_diffusion_step(
