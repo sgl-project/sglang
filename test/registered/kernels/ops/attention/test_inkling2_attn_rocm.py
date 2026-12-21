@@ -9,7 +9,7 @@ import torch
 from sglang.test.ci.ci_register import register_amd_ci
 
 # backend-specific: the ROCm kernels and dispatch Inkling2 runs on MI35x
-register_amd_ci(est_time=80, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=100, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is None,
@@ -602,9 +602,20 @@ def test_rel_verify_gate_sink_in_combine(batch, ext):
         assert torch.equal(a, b)
 
 
-def test_long_kv_verify_deep_pipeline_is_bitwise_equal():
+@pytest.mark.parametrize(
+    "prefixes, context_len",
+    [
+        ([140000, 3000, 70000, 140000, 5000, 90000], None),
+        ([140000, 3000, 70000, 140000, 5000, 90000], 140000),  # 32 splits
+        ([524_289, 3000, 262_145, 0, 37, 140000], None),  # up to 128 splits
+        ([524_288, 3000, 262_145, 0, 37, 140000], 524_288),  # 64 splits
+    ],
+    ids=["uncapped", "capped-32", "uncapped-long", "capped-64"],
+)
+def test_long_kv_verify_deep_pipeline_is_bitwise_equal(prefixes, context_len):
     """With the long-KV split on, the deeper load pipeline for long split programs
-    changes the load schedule only: o and lse equal the default loop's, bitwise."""
+    changes the load schedule only: o and lse equal the default loop's, bitwise, at
+    every split count the context length allows."""
     from sglang.kernels.ops.attention.inkling2_attn_hip import rel_verify_attention
     from sglang.srt.environ import envs
     from sglang.srt.utils import is_gfx95_supported
@@ -613,7 +624,6 @@ def test_long_kv_verify_deep_pipeline_is_bitwise_equal():
         pytest.skip("the long-KV verify split is gfx950's")
     torch.manual_seed(0)
     ext = 8
-    prefixes = [140000, 3000, 70000, 140000, 5000, 90000]
     batch = len(prefixes)
     pool = sum(prefixes) + 7
     k_buf = torch.randn(pool, HKV, D, device="cuda").bfloat16()
@@ -640,7 +650,7 @@ def test_long_kv_verify_deep_pipeline_is_bitwise_equal():
         ):
             rel_verify_attention(
                 q, k_ext, v_ext, k_buf, v_buf, bias, o, lse, qo_indptr, kv_indptr,
-                kv_indices, ext, D**-0.5,
+                kv_indices, ext, D**-0.5, context_len=context_len,
             )  # fmt: skip
         return o, lse
 
