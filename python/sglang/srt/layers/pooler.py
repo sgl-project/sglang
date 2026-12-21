@@ -245,6 +245,19 @@ def _disable_normalize_embedding() -> bool:
     return get_model().disable_normalize_embedding
 
 
+def _normalize_embedding(tensor: torch.Tensor) -> torch.Tensor:
+    # Normalize half-precision embeddings in float32 and return float32:
+    # in bfloat16 (and, to a lesser extent, float16) the norm computation
+    # and the per-element rounding leave rows measurably off unit length
+    # (bf16 rows land ~0.997-1.003), which breaks dot-product indexes that
+    # assume unit vectors. Casting the result back to half precision would
+    # reintroduce the same rounding, so the float32 result is kept, as
+    # _FP32Pooler already does for Nemotron-3-Embed.
+    if tensor.dtype in (torch.float16, torch.bfloat16):
+        tensor = tensor.float()
+    return nn.functional.normalize(tensor, p=2, dim=-1)
+
+
 class Pooler(nn.Module):
     """A layer that pools specific information from hidden states.
     This layer does the following:
@@ -281,11 +294,10 @@ class Pooler(nn.Module):
         if self.normalize:
             if isinstance(pooled_data, list):
                 pooled_data = [
-                    nn.functional.normalize(tensor, p=2, dim=-1)
-                    for tensor in pooled_data
+                    _normalize_embedding(tensor) for tensor in pooled_data
                 ]
             else:
-                pooled_data = nn.functional.normalize(pooled_data, p=2, dim=-1)
+                pooled_data = _normalize_embedding(pooled_data)
 
         return EmbeddingPoolerOutput(embeddings=pooled_data)
 

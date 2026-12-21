@@ -137,6 +137,36 @@ class TestScoreAndPool(CustomTestCase):
         torch.testing.assert_close(scores[1], hidden[5])
 
 
+class TestNormalizeEmbeddingPrecision(CustomTestCase):
+    """Half-precision embeddings must come back unit length, in float32."""
+
+    def test_bfloat16_and_float16_rows_are_unit_length(self):
+        torch.manual_seed(0)
+        hidden = torch.randn(64, 1024)
+        fb = _make_forward_batch(extend_seq_lens=[1] * 64)
+        pooler = Pooler(pooling_type=PoolingType.LAST, normalize=True)
+
+        for dtype in (torch.bfloat16, torch.float16):
+            pooled = pooler(hidden.to(dtype), fb).embeddings
+            self.assertEqual(pooled.dtype, torch.float32)
+            norms = pooled.norm(dim=-1)
+            torch.testing.assert_close(
+                norms, torch.ones_like(norms), atol=1e-5, rtol=0
+            )
+
+    def test_float32_rows_keep_dtype(self):
+        torch.manual_seed(0)
+        hidden = torch.randn(4, 16)
+        fb = _make_forward_batch(extend_seq_lens=[1] * 4)
+        pooler = Pooler(pooling_type=PoolingType.LAST, normalize=True)
+
+        pooled = pooler(hidden, fb).embeddings
+        self.assertEqual(pooled.dtype, torch.float32)
+        torch.testing.assert_close(
+            pooled, nn.functional.normalize(hidden, p=2, dim=-1)
+        )
+
+
 class TestDisableNormalizeEmbedding(CustomTestCase):
     """Pooler reads the flag from a published config, so these tests publish one."""
 
