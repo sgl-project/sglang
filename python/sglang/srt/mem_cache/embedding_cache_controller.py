@@ -924,9 +924,9 @@ class EmbeddingCacheController:
         Returns: pending D2H handles; pass to wait_store_to_pool().
         """
         for tensor in tensors:
-            if tensor.device.type not in ("cuda", "npu", "xpu"):
+            if tensor.device.type == "cpu":
                 raise ValueError(
-                    f"store_to_pool_async expects XPU, CUDA or NPU tensors, "
+                    f"store_to_pool_async expects accelerator tensors, "
                     f"got device={tensor.device}"
                 )
 

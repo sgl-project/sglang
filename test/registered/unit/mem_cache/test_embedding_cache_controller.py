@@ -221,8 +221,23 @@ class TestStoreToPool(unittest.TestCase):
         ctrl = _make_controller(num_pages=8, dim=4, page_size=2)
         tensor = torch.empty((2, 4), dtype=torch.float32)
 
-        with self.assertRaisesRegex(ValueError, "CUDA or NPU"):
+        with self.assertRaisesRegex(ValueError, "accelerator tensors"):
             ctrl.store_to_pool_async(["h"], [tensor], Modality.IMAGE)
+
+    def test_store_to_pool_async_accepts_xpu_tensor(self):
+        ctrl = _make_controller(num_pages=8, dim=4, page_size=2)
+        tensor = _FakeDeviceTensor("xpu:0")
+        handle = MagicMock()
+
+        with mock.patch.object(
+            ctrl, "_copy_tensor_to_pool", return_value=handle
+        ) as copy_tensor_to_pool:
+            handles = ctrl.store_to_pool_async(["h"], [tensor], Modality.IMAGE)
+
+        copy_tensor_to_pool.assert_called_once()
+        self.assertIs(copy_tensor_to_pool.call_args.args[0], tensor)
+        self.assertEqual(handles, [(ctrl.entries["h"], handle)])
+        self.assertEqual(ctrl.entries["h"].state, EntryState.FILLING)
 
     def test_wait_store_isolates_failed_copy_and_waits_for_the_rest(self):
         ctrl = _make_controller(num_pages=4, dim=4, page_size=2)
