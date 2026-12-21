@@ -932,6 +932,124 @@ class TestMuseGlimmerMXFP8FusionContracts(unittest.TestCase):
             mock_refresh.assert_called_once_with(model.lm_head.weight)
         torch.testing.assert_close(model.lm_head.weight.data, new_weight)
 
+    @unittest.skipUnless(_is_arch35(), "Requires Ascend 950 (arch35)")
+    def test_w4a8_concat_nd_to_nz_and_lm_head_refresh(self):
+        """W4A8 ND->NZ concat/slice matches separate matmuls bit-exactly and
+        supports capture-stable in-place NZ base refresh (QKV+gate & lm_head)."""
+        import sglang.srt.layers.quantization  # noqa: F401
+        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+            _NPU_ARCH35_MXFP8_WEIGHT_CACHE,
+            _NPU_ARCH35_W4A8_WEIGHT_CACHE,
+            _quantize_online_w4a8_weight_pair,
+            concat_npu_w4a8_weights_nd_to_nz,
+            npu_arch35_online_mxfp8_matmul,
+            npu_arch35_online_w4a8_matmul,
+            npu_w4a8_mxfp4_linear,
+            refresh_npu_mxfp8_weight_cache,
+        )
+
+        torch.manual_seed(11)
+        device = torch.device("npu")
+        x = torch.randn(16, 1024, dtype=torch.bfloat16, device=device)
+        w1 = torch.randn(256, 1024, dtype=torch.bfloat16, device=device) * 0.02
+        w2 = torch.randn(128, 1024, dtype=torch.bfloat16, device=device) * 0.02
+
+        w1_t, s1_t, _, _ = _quantize_online_w4a8_weight_pair(w1)
+        w2_t, s2_t, _, _ = _quantize_online_w4a8_weight_pair(w2)
+        y1 = npu_w4a8_mxfp4_linear(x, w1_t, s1_t)
+        y2 = npu_w4a8_mxfp4_linear(x, w2_t, s2_t)
+
+        w_cat, s_cat, w_base, s_base = concat_npu_w4a8_weights_nd_to_nz(
+            ((w1_t, None), (w2_t, None)),
+            ((s1_t, None), (s2_t, None)),
+        )
+        y_cat = npu_w4a8_mxfp4_linear(x, w_cat, s_cat)
+        self.assertEqual(float((y_cat[:, :256] - y1).abs().max().item()), 0.0)
+        self.assertEqual(float((y_cat[:, 256:] - y2).abs().max().item()), 0.0)
+
+        sl = slice(64, 192)
+        w_sl, s_sl, _, _ = concat_npu_w4a8_weights_nd_to_nz(
+            ((w1_t, sl), (w2_t, slice(0, 64))),
+            ((s1_t, sl), (s2_t, slice(0, 64))),
+        )
+        y_sl = npu_w4a8_mxfp4_linear(x, w_sl, s_sl)
+        self.assertEqual(float((y_sl[:, :128] - y1[:, sl]).abs().max().item()), 0.0)
+        self.assertEqual(float((y_sl[:, 128:] - y2[:, :64]).abs().max().item()), 0.0)
+
+        ptr_w, ptr_s = w_cat.data_ptr(), s_cat.data_ptr()
+        w1_new = torch.randn_like(w1) * 0.02
+        w1_nt, s1_nt, _, _ = _quantize_online_w4a8_weight_pair(w1_new)
+        _, _, w_base_new, s_base_new = concat_npu_w4a8_weights_nd_to_nz(
+            ((w1_nt, None), (w2_t, None)),
+            ((s1_nt, None), (s2_t, None)),
+        )
+        w_base.copy_(w_base_new)
+        s_base.copy_(s_base_new)
+        self.assertEqual(w_cat.data_ptr(), ptr_w)
+        self.assertEqual(s_cat.data_ptr(), ptr_s)
+        y_cat_new = npu_w4a8_mxfp4_linear(x, w_cat, s_cat)
+        y1_new = npu_w4a8_mxfp4_linear(x, w1_nt, s1_nt)
+        self.assertEqual(float((y_cat_new[:, :256] - y1_new).abs().max().item()), 0.0)
+
+        w_lm = torch.randn(256, 1024, dtype=torch.bfloat16, device=device) * 0.02
+        out_m8_1 = npu_arch35_online_mxfp8_matmul(x, weight=w_lm)
+        out_w4_1 = npu_arch35_online_w4a8_matmul(x, weight=w_lm)
+        m8_ptr = _NPU_ARCH35_MXFP8_WEIGHT_CACHE[w_lm.data_ptr()][1].data_ptr()
+        w4_ptr = _NPU_ARCH35_W4A8_WEIGHT_CACHE[w_lm.data_ptr()][1].data_ptr()
+        w_lm.mul_(2.0)
+        refresh_npu_mxfp8_weight_cache(w_lm)
+        self.assertEqual(
+            _NPU_ARCH35_MXFP8_WEIGHT_CACHE[w_lm.data_ptr()][1].data_ptr(), m8_ptr
+        )
+        self.assertEqual(
+            _NPU_ARCH35_W4A8_WEIGHT_CACHE[w_lm.data_ptr()][1].data_ptr(), w4_ptr
+        )
+        out_m8_2 = npu_arch35_online_mxfp8_matmul(x, weight=w_lm)
+        out_w4_2 = npu_arch35_online_w4a8_matmul(x, weight=w_lm)
+        self.assertLess(float((out_m8_2 - 2.0 * out_m8_1).abs().max().item()), 1e-2)
+        self.assertLess(float((out_w4_2 - 2.0 * out_w4_1).abs().max().item()), 1e-2)
+
+    def test_draft_w4a8_and_muse_w4a8_guards(self):
+        """W4A8 linear methods are admitted by Muse W4A8 QKV+gate and DFlashMLP
+        SwiGLU MXFP8 fusion guards."""
+        from sglang.srt.hardware_backend.npu.quantization import (
+            linear_method_npu as lm_npu,
+        )
+        from sglang.srt.layers.activation import SiluAndMul
+        from sglang.srt.models.dflash import DFlashMLP
+        from sglang.srt.models.muse_glimmer import _is_npu_w4a8_linear
+
+        w4_lin = SimpleNamespace(quant_method=lm_npu.NPUMXFP4W4A8LinearMethod(None))
+        w4_off = SimpleNamespace(
+            quant_method=lm_npu.NPUMXFP4W4A8OfflineLinearMethod(None)
+        )
+        w8_lin = SimpleNamespace(quant_method=lm_npu.NPUMXFP8LinearMethod(None))
+        with (
+            mock.patch("sglang.srt.models.muse_glimmer._is_npu", True),
+            mock.patch.object(lm_npu, "is_npu", return_value=True),
+        ):
+            self.assertTrue(_is_npu_w4a8_linear(w4_lin))
+            self.assertTrue(_is_npu_w4a8_linear(w4_off))
+            self.assertFalse(_is_npu_w4a8_linear(w8_lin))
+
+        mlp = DFlashMLP.__new__(DFlashMLP)
+        torch.nn.Module.__init__(mlp)
+        mlp.act_fn = SiluAndMul()
+        mlp.down_proj = w4_lin
+        mlp._enable_npu_swiglu_mx_quant = None
+        fake_npu = SimpleNamespace(npu_swiglu_mx_quant=object())
+        with (
+            mock.patch("sglang.srt.models.dflash._is_npu", True),
+            mock.patch("sglang.srt.models.dflash.is_npu_arch35", return_value=True),
+            mock.patch.object(lm_npu, "is_npu", return_value=True),
+            mock.patch.object(torch.ops, "npu", fake_npu, create=True),
+        ):
+            self.assertTrue(
+                mlp._can_run_npu_swiglu_mx_quant(
+                    torch.zeros((4, 128), dtype=torch.bfloat16)
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

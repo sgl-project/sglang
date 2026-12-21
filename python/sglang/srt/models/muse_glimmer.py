@@ -188,6 +188,23 @@ def _can_consume_prequant_mxfp8(*linears: Optional[nn.Module]) -> bool:
     return all(lin is None or not hasattr(lin, "base_layer") for lin in linears)
 
 
+_NPU_W4A8_LINEAR_METHODS = (
+    "NPUMXFP4W4A8LinearMethod",
+    "NPUMXFP4W4A8OfflineLinearMethod",
+)
+# Above M=1024, fused W4A8 QKV+gate [8704, 6656] hits a large-M FRACTAL_NZ
+# matmul regression vs separate projections; keep it enabled for decode/verify/short prefill.
+_NPU_W4A8_QKV_GATE_MAX_TOKENS = 1024
+
+
+def _is_npu_w4a8_linear(linear: Optional[nn.Module]) -> bool:
+    """Return True for NPU W4A8 (packed-FP4 FRACTAL_NZ) linears."""
+    if not _is_npu or linear is None or hasattr(linear, "base_layer"):
+        return False
+    qm = resolve_npu_linear_method(linear)
+    return qm is not None and qm.__class__.__name__ in _NPU_W4A8_LINEAR_METHODS
+
+
 def _can_fuse_npu_norm_mxfp8(norm: nn.Module, *linears: Optional[nn.Module]) -> bool:
     if not (_is_npu and is_npu_arch35()):
         return False
@@ -431,6 +448,9 @@ class MuseGlimmerAttention(nn.Module):
         self._qkv_gate_fuse_checked = False
         self._fused_qkv_gate_weight: Optional[torch.Tensor] = None
         self._fused_qkv_gate_scale: Optional[torch.Tensor] = None
+        self._fused_qkv_gate_weight_base: Optional[torch.Tensor] = None
+        self._fused_qkv_gate_scale_base: Optional[torch.Tensor] = None
+        self._qkv_gate_max_tokens: Optional[int] = None
         self._fuse_o_proj_mxfp8 = bool(
             _is_npu
             and is_npu_arch35()
@@ -440,7 +460,15 @@ class MuseGlimmerAttention(nn.Module):
 
     def _build_fused_qkv_gate_tensors(
         self,
-    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    ) -> Optional[
+        Tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            Optional[int],
+        ]
+    ]:
         if not (
             _is_npu
             and is_npu_arch35()
@@ -449,20 +477,39 @@ class MuseGlimmerAttention(nn.Module):
             and self.use_output_gate
             and not self.unfused_qkv
             and self.q_size % 64 == 0
-            and is_npu_w8a8_mxfp8_linear(self.qkv_proj)
-            and is_npu_w8a8_mxfp8_linear(self.output_gate_proj)
             and not getattr(self.qkv_proj, "gather_output", False)
             and not getattr(self.output_gate_proj, "gather_output", False)
             and self.qkv_proj.bias is None
             and self.output_gate_proj.bias is None
+        ):
+            return None
+        is_w8a8 = (
+            is_npu_w8a8_mxfp8_linear(self.qkv_proj)
+            and is_npu_w8a8_mxfp8_linear(self.output_gate_proj)
             and hasattr(self.qkv_proj, "weight_scale_inv")
             and hasattr(self.output_gate_proj, "weight_scale_inv")
-        ):
+        )
+        is_w4a8 = (
+            not is_w8a8
+            and _is_npu_w4a8_linear(self.qkv_proj)
+            and _is_npu_w4a8_linear(self.output_gate_proj)
+            and hasattr(self.qkv_proj, "weight_scale")
+            and hasattr(self.output_gate_proj, "weight_scale")
+        )
+        if not (is_w8a8 or is_w4a8):
             return None
         wq = self.qkv_proj.weight.data
         wg = self.output_gate_proj.weight.data
-        sq = self.qkv_proj.weight_scale_inv.data
-        sg = self.output_gate_proj.weight_scale_inv.data
+        sq = (
+            self.qkv_proj.weight_scale_inv.data
+            if is_w8a8
+            else self.qkv_proj.weight_scale.data
+        )
+        sg = (
+            self.output_gate_proj.weight_scale_inv.data
+            if is_w8a8
+            else self.output_gate_proj.weight_scale.data
+        )
         if (
             wq.ndim != 2
             or wg.ndim != 2
@@ -473,6 +520,16 @@ class MuseGlimmerAttention(nn.Module):
             or sg.ndim != 3
         ):
             return None
+        if is_w4a8:
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                concat_npu_w4a8_weights_nd_to_nz,
+            )
+
+            w_fused, s_fused, w_base, s_base = concat_npu_w4a8_weights_nd_to_nz(
+                ((wq, None), (wg, None)),
+                ((sq, None), (sg, None)),
+            )
+            return w_fused, s_fused, w_base, s_base, _NPU_W4A8_QKV_GATE_MAX_TOKENS
         with torch.inference_mode(False), torch.no_grad():
             wq_t = wq.detach().transpose(0, 1)
             wg_t = wg.detach().transpose(0, 1)
@@ -486,12 +543,14 @@ class MuseGlimmerAttention(nn.Module):
                 sq_t = sq_t.clone()
             if sg_t.is_inference():
                 sg_t = sg_t.clone()
-            w_fused = torch.cat([wq_t, wg_t], dim=0).contiguous().transpose(0, 1)
-            s_fused = torch.cat([sq_t, sg_t], dim=0).contiguous().transpose(0, 1)
-        return w_fused, s_fused
+            w_base = torch.cat([wq_t, wg_t], dim=0).contiguous()
+            s_base = torch.cat([sq_t, sg_t], dim=0).contiguous()
+            w_fused = w_base.transpose(0, 1)
+            s_fused = s_base.transpose(0, 1)
+        return w_fused, s_fused, w_base, s_base, None
 
     def refresh_fused_qkv_gate(self) -> None:
-        """Build or in-place refresh the packed QKV+gate MXFP8 buffers without
+        """Build or in-place refresh the packed QKV+gate MXFP8/W4A8 buffers without
         mutating canonical qkv_proj / output_gate_proj nn.Parameters."""
         if not _is_npu:
             self._qkv_gate_fuse_checked = True
@@ -504,26 +563,34 @@ class MuseGlimmerAttention(nn.Module):
             self._qkv_gate_fused = False
             self._fused_qkv_gate_weight = None
             self._fused_qkv_gate_scale = None
+            self._fused_qkv_gate_weight_base = None
+            self._fused_qkv_gate_scale_base = None
+            self._qkv_gate_max_tokens = None
             return
-        w_fused, s_fused = built
+        w_fused, s_fused, w_base, s_base, max_tokens = built
+        old_w_base = getattr(self, "_fused_qkv_gate_weight_base", None)
+        old_s_base = getattr(self, "_fused_qkv_gate_scale_base", None)
         if (
-            self._fused_qkv_gate_weight is not None
-            and self._fused_qkv_gate_scale is not None
-            and not self._fused_qkv_gate_weight.is_inference()
-            and not self._fused_qkv_gate_scale.is_inference()
-            and self._fused_qkv_gate_weight.shape == w_fused.shape
-            and self._fused_qkv_gate_weight.dtype == w_fused.dtype
-            and self._fused_qkv_gate_weight.device == w_fused.device
-            and self._fused_qkv_gate_scale.shape == s_fused.shape
-            and self._fused_qkv_gate_scale.dtype == s_fused.dtype
-            and self._fused_qkv_gate_scale.device == s_fused.device
+            old_w_base is not None
+            and old_s_base is not None
+            and not old_w_base.is_inference()
+            and not old_s_base.is_inference()
+            and old_w_base.shape == w_base.shape
+            and old_w_base.dtype == w_base.dtype
+            and old_w_base.device == w_base.device
+            and old_s_base.shape == s_base.shape
+            and old_s_base.dtype == s_base.dtype
+            and old_s_base.device == s_base.device
         ):
             with torch.inference_mode(False), torch.no_grad():
-                self._fused_qkv_gate_weight.copy_(w_fused)
-                self._fused_qkv_gate_scale.copy_(s_fused)
+                old_w_base.copy_(w_base)
+                old_s_base.copy_(s_base)
         else:
             self._fused_qkv_gate_weight = w_fused
             self._fused_qkv_gate_scale = s_fused
+            self._fused_qkv_gate_weight_base = w_base
+            self._fused_qkv_gate_scale_base = s_base
+        self._qkv_gate_max_tokens = max_tokens
         self._qkv_gate_fused = True
 
     def forward(
@@ -536,6 +603,12 @@ class MuseGlimmerAttention(nn.Module):
             self.refresh_fused_qkv_gate()
         attn_out = None
         qkv = None
+        num_tokens = (
+            int(hidden_states[0].shape[0])
+            if isinstance(hidden_states, tuple)
+            else int(hidden_states.shape[0])
+        )
+        max_tokens = getattr(self, "_qkv_gate_max_tokens", None)
         use_fused_qkv_gate = False
         if self._can_tilelang_qkv_rope:
             qkv_kernel = (
@@ -546,10 +619,18 @@ class MuseGlimmerAttention(nn.Module):
                     and self._fused_qkv_gate_scale is not None
                     and self.use_output_gate
                     and _can_consume_prequant_mxfp8(self.output_gate_proj)
+                    and (max_tokens is None or num_tokens <= max_tokens)
                 )
                 else None
             )
-            use_fused_qkv_gate = isinstance(qkv_kernel, NPUMXFP8LinearMethod)
+            use_fused_qkv_gate = bool(
+                qkv_kernel is not None
+                and (
+                    isinstance(qkv_kernel, NPUMXFP8LinearMethod)
+                    or qkv_kernel.__class__.__name__ in _NPU_W4A8_LINEAR_METHODS
+                )
+                and hasattr(qkv_kernel, "apply_with_weight")
+            )
             if use_fused_qkv_gate:
                 qkv = qkv_kernel.apply_with_weight(
                     hidden_states,
@@ -1216,33 +1297,52 @@ class MuseGlimmerVisionModel(nn.Module):
         hidden_states = self.patch_embedder(pixel_values, grid_thw)
         hidden_states = self.ln_pre(hidden_states)
 
-        cu_seqlens = get_vision_cu_seqlens(grid_thw).to(self.device)
-        window_index, cu_window_seqlens = get_vision_window_index(
+        cu_seqlens_cpu = get_vision_cu_seqlens(grid_thw)
+        window_index, cu_window_seqlens_cpu = get_vision_window_index(
             grid_thw,
             spatial_merge_size=1,
             window_size=self.window_size,
             patch_size=self.patch_size,
         )
-        window_index = window_index.to(self.device)
-        cu_window_seqlens = cu_window_seqlens.to(self.device)
+        # Precompute host-side cumulative ends and max_seqlen before transferring
+        # to NPU so prepare_vision_attention_metadata and Ascend FIA avoid 52
+        # synchronous device-to-host copies per chunk.
+        full_ends_cpu = cu_seqlens_cpu[1:].to(torch.int32).tolist()
+        full_max_seqlen = int((cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]).max().item())
+        win_ends_cpu = cu_window_seqlens_cpu[1:].to(torch.int32).tolist()
+        win_max_seqlen = int(
+            (cu_window_seqlens_cpu[1:] - cu_window_seqlens_cpu[:-1]).max().item()
+        )
+        cu_seqlens = cu_seqlens_cpu.to(self.device, non_blocking=True)
+        window_index = window_index.to(self.device, non_blocking=True)
+        cu_window_seqlens = cu_window_seqlens_cpu.to(self.device, non_blocking=True)
 
         # The reference offsets patch coordinates by 1 and orders them (w, h).
         position_ids = get_vision_position_ids(grid_thw, spatial_merge_size=1)
-        position_ids = (position_ids.flip(-1) + 1).to(self.device)
+        position_ids = (position_ids.flip(-1) + 1).to(self.device, non_blocking=True)
 
         hidden_states = hidden_states[window_index]
         cos, sin = self.rotary_emb(position_ids[window_index])
-        position_embeddings = (
-            cos.to(self.dtype),
-            sin.to(self.dtype),
-        )
+        # Pre-duplicate cos/sin to full head_dim once instead of repeating 2x cat
+        # inside every VisionAttention layer (100 ops/chunk for 50L ViT).
+        cos = cos.to(self.dtype)
+        sin = sin.to(self.dtype)
+        cos = torch.cat([cos, cos], dim=-1)
+        sin = torch.cat([sin, sin], dim=-1)
+        position_embeddings = (cos, sin)
 
         metadata_by_type = {
             "full_attention": prepare_vision_attention_metadata(
-                cu_seqlens, device=self.device
+                cu_seqlens,
+                device=self.device,
+                max_seqlen=full_max_seqlen,
+                actual_seq_lengths_cpu=full_ends_cpu,
             ),
             "window_attention": prepare_vision_attention_metadata(
-                cu_window_seqlens, device=self.device
+                cu_window_seqlens,
+                device=self.device,
+                max_seqlen=win_max_seqlen,
+                actual_seq_lengths_cpu=win_ends_cpu,
             ),
         }
         cu_seqlens_by_type = {

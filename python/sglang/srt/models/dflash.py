@@ -102,6 +102,7 @@ _tl_dflash_conv_finish_add_rmsnorm = None
 _tl_draft_split_qkv_qknorm_rope = None
 _tl_draft_split_qkv_qknorm_rope_kvcache = None
 _tl_draft_kv_knorm_rope_store = None
+_tl_draft_kv_knorm_rope_store_all_layers = None
 if _is_npu:
     from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 
@@ -124,17 +125,24 @@ if _is_npu:
         except Exception:
             _tl_dflash_mod = None
     if _tl_dflash_mod is not None:
-        _tl_dflash_grouped_conv = _tl_dflash_mod.tilelang_dflash_grouped_conv
-        _tl_dflash_conv_finish_add_rmsnorm = (
-            _tl_dflash_mod.fused_dflash_conv_finish_add_rmsnorm
+        _tl_dflash_grouped_conv = getattr(
+            _tl_dflash_mod, "tilelang_dflash_grouped_conv", None
         )
-        _tl_draft_split_qkv_qknorm_rope = (
-            _tl_dflash_mod.fused_draft_split_qkv_qknorm_rope
+        _tl_dflash_conv_finish_add_rmsnorm = getattr(
+            _tl_dflash_mod, "fused_dflash_conv_finish_add_rmsnorm", None
         )
-        _tl_draft_split_qkv_qknorm_rope_kvcache = (
-            _tl_dflash_mod.fused_draft_split_qkv_qknorm_rope_kvcache
+        _tl_draft_split_qkv_qknorm_rope = getattr(
+            _tl_dflash_mod, "fused_draft_split_qkv_qknorm_rope", None
         )
-        _tl_draft_kv_knorm_rope_store = _tl_dflash_mod.fused_draft_kv_knorm_rope_store
+        _tl_draft_split_qkv_qknorm_rope_kvcache = getattr(
+            _tl_dflash_mod, "fused_draft_split_qkv_qknorm_rope_kvcache", None
+        )
+        _tl_draft_kv_knorm_rope_store = getattr(
+            _tl_dflash_mod, "fused_draft_kv_knorm_rope_store", None
+        )
+        _tl_draft_kv_knorm_rope_store_all_layers = getattr(
+            _tl_dflash_mod, "fused_draft_kv_knorm_rope_store_all_layers", None
+        )
 _is_gfx95 = is_hip() and is_gfx95_supported()
 if muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
@@ -739,6 +747,37 @@ class DFlashAttention(nn.Module):
                 output_dtype=orig_dtype,
             ).reshape(*hidden_states.shape[:-1], 2 * self.kv_size)
             k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
+        elif (
+            _is_npu
+            and getattr(self.qkv_proj, "quant_method", None).__class__.__name__
+            in ("NPUMXFP4W4A8LinearMethod", "NPUMXFP4W4A8OfflineLinearMethod")
+            and self.qkv_proj.bias is None
+            and hasattr(self.qkv_proj, "weight_scale")
+        ):
+            # Ascend 950 W4A8 cached KV column-slice fast path (FRACTAL_NZ requires
+            # ND round-trip once, cached with base tensors for capture-stable refresh).
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                concat_npu_w4a8_weights_nd_to_nz,
+                npu_w4a8_mxfp4_linear,
+            )
+
+            kv_slice = slice(self.q_size, self.q_size + 2 * self.kv_size)
+            cached_kv = getattr(self, "_npu_kv_w4a8_slice", None)
+            if (
+                cached_kv is None
+                and not torch.get_device_module().is_current_stream_capturing()
+            ):
+                cached_kv = concat_npu_w4a8_weights_nd_to_nz(
+                    ((self.qkv_proj.weight.data, kv_slice),),
+                    ((self.qkv_proj.weight_scale.data, kv_slice),),
+                )
+                self._npu_kv_w4a8_slice = cached_kv
+            if cached_kv is not None:
+                kv = npu_w4a8_mxfp4_linear(hidden_states, cached_kv[0], cached_kv[1])
+                k, v = kv.split([self.kv_size, self.kv_size], dim=-1)
+            else:
+                qkv, _ = self.qkv_proj(hidden_states)
+                _, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         else:
             # Fallback: compute full QKV and discard Q (keeps compatibility with quantized weights).
             qkv, _ = self.qkv_proj(hidden_states)
@@ -1100,7 +1139,17 @@ class DFlashGroupedConv(nn.Module):
         conv_prefix = f"{prefix}.kernel_projection" if prefix else ""
         conv_quant = (
             quant_config
-            if (_is_npu and is_npu_mxfp8_act_quant_config(quant_config, conv_prefix or None))
+            if (
+                _is_npu
+                and (
+                    is_npu_mxfp8_act_quant_config(quant_config, conv_prefix or None)
+                    or (
+                        quant_config is not None
+                        and quant_config.get_name()
+                        in ("mxfp_w4a8", "modelslim_w4a8_mxfp")
+                    )
+                )
+            )
             else None
         )
         self.kernel_projection = ReplicatedLinear(
@@ -1844,13 +1893,33 @@ class DFlashDraftModel(nn.Module):
         w_parts = []
         ws_parts = []
         kv_size0 = None
+        mode = None  # "mxfp8" or "w4a8"
         for layer in self.layers:
             attn = layer.self_attn
+            if not isinstance(attn, DFlashAttention):
+                return None
+            qm_name = getattr(attn.qkv_proj, "quant_method", None).__class__.__name__
+            if qm_name == "NPUMXFP8LinearMethod":
+                layer_mode = "mxfp8"
+                has_scale = hasattr(attn.qkv_proj, "weight_scale_inv")
+            elif qm_name in (
+                "NPUMXFP4W4A8LinearMethod",
+                "NPUMXFP4W4A8OfflineLinearMethod",
+            ):
+                layer_mode = "w4a8"
+                has_scale = hasattr(attn.qkv_proj, "weight_scale")
+            else:
+                return None
+            if mode is None:
+                mode = layer_mode
+            elif mode != layer_mode:
+                return None
             if (
                 not isinstance(attn, DFlashAttention)
-                or not is_npu_w8a8_mxfp8_linear(attn.qkv_proj)
+                or hasattr(attn.qkv_proj, "base_layer")
+                or getattr(attn.qkv_proj, "mxfp8_tp_padding", None)
                 or attn.qkv_proj.bias is not None
-                or not hasattr(attn.qkv_proj, "weight_scale_inv")
+                or not has_scale
                 or attn.v_scale is not None
                 or attn.use_gemma_norm
                 or getattr(attn.k_norm, "bias", None) is not None
@@ -1864,10 +1933,23 @@ class DFlashDraftModel(nn.Module):
             elif int(attn.kv_size) != kv_size0:
                 return None
             kv_sl = slice(attn.q_size, attn.q_size + 2 * attn.kv_size)
-            w_parts.append(attn.qkv_proj.weight.detach()[:, kv_sl].transpose(0, 1))
-            ws_parts.append(
-                attn.qkv_proj.weight_scale_inv.detach()[:, kv_sl, :].transpose(0, 1)
+            if mode == "w4a8":
+                w_parts.append((attn.qkv_proj.weight.data, kv_sl))
+                ws_parts.append((attn.qkv_proj.weight_scale.data, kv_sl))
+            else:
+                w_parts.append(attn.qkv_proj.weight.detach()[:, kv_sl].transpose(0, 1))
+                ws_parts.append(
+                    attn.qkv_proj.weight_scale_inv.detach()[:, kv_sl, :].transpose(0, 1)
+                )
+        if mode == "w4a8":
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                concat_npu_w4a8_weights_nd_to_nz,
             )
+
+            w_cat, ws_cat, w_base, ws_base = concat_npu_w4a8_weights_nd_to_nz(
+                tuple(w_parts), tuple(ws_parts)
+            )
+            return w_cat, ws_cat, kv_size0, True, w_base, ws_base
         # Allocate outside inference_mode so derived caches are ordinary tensors
         # that can be refreshed in-place under torch.no_grad() after weight updates.
         with torch.inference_mode(False), torch.no_grad():
@@ -1877,24 +1959,29 @@ class DFlashDraftModel(nn.Module):
             ws_parts_norm = [
                 p.clone() if p.is_inference() else p for p in ws_parts
             ]
-            w_cat = torch.cat(w_parts_norm, dim=0).contiguous().transpose(0, 1)
-            ws_cat = torch.cat(ws_parts_norm, dim=0).contiguous().transpose(0, 1)
-        return w_cat, ws_cat, kv_size0
+            w_base = torch.cat(w_parts_norm, dim=0).contiguous()
+            ws_base = torch.cat(ws_parts_norm, dim=0).contiguous()
+            w_cat = w_base.transpose(0, 1)
+            ws_cat = ws_base.transpose(0, 1)
+        return w_cat, ws_cat, kv_size0, False, w_base, ws_base
 
     def _get_npu_stacked_kv_mxfp8(self):
-        """Lazily pack all draft layers' MXFP8 KV slices into one GEMM weight."""
+        """Lazily pack all draft layers' MXFP8/W4A8 KV slices into one GEMM weight."""
         cached = getattr(self, "_npu_stacked_kv_mxfp8_cache", None)
         if cached is not None:
             return cached
         built = self._build_npu_stacked_kv_mxfp8_parts()
         if built is None:
             self._npu_stacked_kv_mxfp8_cache = False
+            self._npu_stacked_kv_mxfp8_meta = None
             return False
-        self._npu_stacked_kv_mxfp8_cache = built
+        w_cat, ws_cat, kv_size0, is_w4a8, w_base, ws_base = built
+        self._npu_stacked_kv_mxfp8_cache = (w_cat, ws_cat, kv_size0)
+        self._npu_stacked_kv_mxfp8_meta = (is_w4a8, w_base, ws_base)
         return self._npu_stacked_kv_mxfp8_cache
 
     def refresh_npu_derived_weights(self) -> None:
-        """Refresh capture-stable derived NPU MXFP8 weights after reload/updates."""
+        """Refresh capture-stable derived NPU MXFP8/W4A8 weights after reload/updates."""
         if not _is_npu:
             return
         cached = getattr(self, "_npu_stacked_kv_mxfp8_cache", None)
@@ -1902,27 +1989,73 @@ class DFlashDraftModel(nn.Module):
             built = self._build_npu_stacked_kv_mxfp8_parts()
             if built is None:
                 self._npu_stacked_kv_mxfp8_cache = None
+                self._npu_stacked_kv_mxfp8_meta = None
             else:
-                w_cat, ws_cat, kv_size0 = built
+                w_cat, ws_cat, kv_size0, is_w4a8, w_base, ws_base = built
                 old_w, old_ws, old_kv = cached
+                meta = getattr(self, "_npu_stacked_kv_mxfp8_meta", None)
+                old_is_w4a8, old_w_base, old_ws_base = (
+                    meta if isinstance(meta, tuple) else (False, old_w, old_ws)
+                )
                 if (
                     old_kv == kv_size0
-                    and not old_w.is_inference()
-                    and not old_ws.is_inference()
-                    and old_w.shape == w_cat.shape
-                    and old_w.dtype == w_cat.dtype
-                    and old_w.device == w_cat.device
-                    and old_ws.shape == ws_cat.shape
-                    and old_ws.dtype == ws_cat.dtype
-                    and old_ws.device == ws_cat.device
+                    and old_is_w4a8 == is_w4a8
+                    and not old_w_base.is_inference()
+                    and not old_ws_base.is_inference()
+                    and old_w_base.shape == w_base.shape
+                    and old_w_base.dtype == w_base.dtype
+                    and old_w_base.device == w_base.device
+                    and old_ws_base.shape == ws_base.shape
+                    and old_ws_base.dtype == ws_base.dtype
+                    and old_ws_base.device == ws_base.device
                 ):
                     with torch.inference_mode(False), torch.no_grad():
-                        old_w.copy_(w_cat)
-                        old_ws.copy_(ws_cat)
+                        old_w_base.copy_(w_base)
+                        old_ws_base.copy_(ws_base)
                 else:
-                    self._npu_stacked_kv_mxfp8_cache = built
+                    self._npu_stacked_kv_mxfp8_cache = (w_cat, ws_cat, kv_size0)
+                    self._npu_stacked_kv_mxfp8_meta = (is_w4a8, w_base, ws_base)
         elif cached is False:
             self._npu_stacked_kv_mxfp8_cache = None
+            self._npu_stacked_kv_mxfp8_meta = None
+        for layer in self.layers:
+            attn = layer.self_attn
+            old_slice = getattr(attn, "_npu_kv_w4a8_slice", None)
+            if old_slice is not None and isinstance(attn, DFlashAttention):
+                from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                    concat_npu_w4a8_weights_nd_to_nz,
+                )
+
+                kv_sl = slice(attn.q_size, attn.q_size + 2 * attn.kv_size)
+                new_slice = concat_npu_w4a8_weights_nd_to_nz(
+                    ((attn.qkv_proj.weight.data, kv_sl),),
+                    ((attn.qkv_proj.weight_scale.data, kv_sl),),
+                )
+                if (
+                    not old_slice[2].is_inference()
+                    and not old_slice[3].is_inference()
+                    and old_slice[2].shape == new_slice[2].shape
+                    and old_slice[3].shape == new_slice[3].shape
+                ):
+                    with torch.inference_mode(False), torch.no_grad():
+                        old_slice[2].copy_(new_slice[2])
+                        old_slice[3].copy_(new_slice[3])
+                else:
+                    attn._npu_kv_w4a8_slice = new_slice
+        old_wk = getattr(self, "_npu_stacked_kv_knorm_weights", None)
+        if old_wk is not None:
+            new_wk = self._build_npu_stacked_kv_knorm_weights()
+            if (
+                new_wk is not None
+                and not old_wk.is_inference()
+                and old_wk.shape == new_wk.shape
+                and old_wk.dtype == new_wk.dtype
+                and old_wk.device == new_wk.device
+            ):
+                with torch.inference_mode(False), torch.no_grad():
+                    old_wk.copy_(new_wk)
+            else:
+                self._npu_stacked_kv_knorm_weights = new_wk
         for head_attr in ("lm_head", "own_lm_head"):
             head = getattr(self, head_attr, None)
             if head is not None:
@@ -1936,6 +2069,33 @@ class DFlashDraftModel(nn.Module):
         self.refresh_npu_derived_weights()
         if hasattr(self, "refresh_hot_vocab"):
             self.refresh_hot_vocab()
+
+    def _build_npu_stacked_kv_knorm_weights(self) -> Optional[torch.Tensor]:
+        if len(self.layers) != 5:
+            return None
+        ws = []
+        ref_dtype = None
+        ref_dev = None
+        for layer in self.layers:
+            attn = layer.self_attn
+            w = getattr(getattr(attn, "k_norm", None), "weight", None)
+            if w is None or w.ndim != 1:
+                return None
+            if ref_dtype is None:
+                ref_dtype = w.dtype
+                ref_dev = w.device
+            elif w.dtype != ref_dtype or w.device != ref_dev:
+                return None
+            ws.append(w.detach())
+        with torch.inference_mode(False), torch.no_grad():
+            return torch.stack(ws, dim=0).contiguous()
+
+    def _get_npu_stacked_kv_knorm_weights(self) -> Optional[torch.Tensor]:
+        cached = getattr(self, "_npu_stacked_kv_knorm_weights", None)
+        if cached is None:
+            cached = self._build_npu_stacked_kv_knorm_weights()
+            self._npu_stacked_kv_knorm_weights = cached if cached is not None else False
+        return cached if isinstance(cached, torch.Tensor) else None
 
     def write_target_hidden_kv_npu_fused(
         self,
@@ -1988,41 +2148,87 @@ class DFlashDraftModel(nn.Module):
             k_bufs.append(k_buf)
             v_bufs.append(v_buf)
         w_cat, ws_cat, kv_size = packed
-        from sgl_kernel_npu.operators import quant as npu_quant_ops
-
-        from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
-            _npu_w8a8_mxfp8_quant_matmul,
-        )
-
+        meta = getattr(self, "_npu_stacked_kv_mxfp8_meta", None)
+        is_w4a8 = bool(meta[0]) if isinstance(meta, tuple) else False
         x_2d = ctx_hidden.reshape(-1, ctx_hidden.shape[-1])
-        qx, xs = npu_quant_ops.dynamic_mx_quant(x_2d, dst_type=torch.float8_e4m3fn)
-        kv_all = _npu_w8a8_mxfp8_quant_matmul(
-            qx, w_cat, ws_cat, xs, output_dtype=torch.bfloat16
+        if is_w4a8:
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                npu_w4a8_mxfp4_linear,
+            )
+
+            kv_all = npu_w4a8_mxfp4_linear(x_2d, w_cat, ws_cat)
+        else:
+            from sgl_kernel_npu.operators import quant as npu_quant_ops
+
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                _npu_w8a8_mxfp8_quant_matmul,
+            )
+
+            qx, xs = npu_quant_ops.dynamic_mx_quant(x_2d, dst_type=torch.float8_e4m3fn)
+            kv_all = _npu_w8a8_mxfp8_quant_matmul(
+                qx, w_cat, ws_cat, xs, output_dtype=torch.bfloat16
+            )
+        wk_all = (
+            self._get_npu_stacked_kv_knorm_weights()
+            if _tl_draft_kv_knorm_rope_store_all_layers is not None
+            else None
         )
-        for idx, layer in enumerate(self.layers):
-            attn = layer.self_attn
-            ok = _tl_draft_kv_knorm_rope_store(
+        attn0 = self.layers[0].self_attn
+        all_same_cfg = (
+            wk_all is not None
+            and len(self.layers) == 5
+            and all(
+                l.self_attn.num_kv_heads == attn0.num_kv_heads
+                and l.self_attn.head_dim == attn0.head_dim
+                and l.self_attn.k_norm.variance_epsilon
+                == attn0.k_norm.variance_epsilon
+                and l.self_attn.rotary_emb.cos_sin_cache.data_ptr()
+                == attn0.rotary_emb.cos_sin_cache.data_ptr()
+                for l in self.layers[1:]
+            )
+        )
+        all5_ok = False
+        if all_same_cfg:
+            all5_ok = _tl_draft_kv_knorm_rope_store_all_layers(
                 kv_all,
-                idx * 2 * kv_size,
                 positions,
-                attn.rotary_emb.cos_sin_cache,
-                attn.k_norm.weight,
-                k_bufs[idx],
-                v_bufs[idx],
+                attn0.rotary_emb.cos_sin_cache,
+                wk_all,
+                k_bufs,
+                v_bufs,
                 cache_loc,
-                attn.num_kv_heads,
-                attn.head_dim,
-                attn.k_norm.variance_epsilon,
+                attn0.num_kv_heads,
+                attn0.head_dim,
+                attn0.k_norm.variance_epsilon,
                 commit_lens=commit_lens,
                 block_size=block_size,
             )
-            if not ok:
-                return False
+        if not all5_ok:
+            for idx, layer in enumerate(self.layers):
+                attn = layer.self_attn
+                ok = _tl_draft_kv_knorm_rope_store(
+                    kv_all,
+                    idx * 2 * kv_size,
+                    positions,
+                    attn.rotary_emb.cos_sin_cache,
+                    attn.k_norm.weight,
+                    k_bufs[idx],
+                    v_bufs[idx],
+                    cache_loc,
+                    attn.num_kv_heads,
+                    attn.head_dim,
+                    attn.k_norm.variance_epsilon,
+                    commit_lens=commit_lens,
+                    block_size=block_size,
+                )
+                if not ok:
+                    return False
         if not getattr(self, "_logged_npu_fused_kv_inject", False):
             self._logged_npu_fused_kv_inject = True
             logger.info(
-                "DFLASH NPU fused %d-layer MXFP8 KV inject active (single quant + stacked GEMM + TileLang store)",
+                "DFLASH NPU fused %d-layer %s KV inject active (single quant + stacked GEMM + TileLang store)",
                 len(self.layers),
+                "W4A8" if is_w4a8 else "MXFP8",
             )
         return True
 
