@@ -1001,7 +1001,6 @@ class AscendAttnBackend(AttentionBackend):
             and forward_batch.spec_info is not None
         ):
             if self.forward_metadata.seq_lens_cpu_int is not None:
-                # .int() may have returned the shared int32 input unchanged.
                 self.forward_metadata.seq_lens_cpu_int = (
                     self.forward_metadata.seq_lens_cpu_int
                     + (self.speculative_step_id + 1)
@@ -2339,41 +2338,8 @@ class AscendAttnBackend(AttentionBackend):
         tile_size=None,
         forward_batch: Optional[ForwardBatch] = None,
     ):
-        a5_draft = (
-            forward_batch is not None
-            and forward_batch.forward_mode.is_decode()
-            and self.qk_rope_head_dim == 64
-            and packed_kv.dtype == torch.float8_e4m3fn
-            and getattr(self, "is_draft_worker", False)
-            and is_npu_arch35()
-        )
-        # A regular indexer fills min(seed length, Top-K) entries. KPool
-        # can leave a shorter tail, so it still needs the padding-aware reader.
-        use_indexshare = (
-            a5_draft
-            and forward_batch.reuse_dsa_topk_indices
-            and getattr(self, "dsa_index_kpool", 1) == 1
-        )
-        if use_indexshare:
-            # CANN bounds its sparse read by the KV length. Freeze only that
-            # bound, not the growing KV metadata used for writes and indexing.
-            if self.speculative_step_id == 0:
-                # A carried seed came from the last accepted token. Otherwise
-                # step zero runs the indexer with its own (one longer) length.
-                seed_lens = (
-                    forward_batch.seq_lens
-                    if forward_batch.spec_info.dsa_topk_indices is not None
-                    else actual_seq_lengths_kv
-                )
-                forward_batch.spec_info.npu_indexshare_kv_lens = seed_lens.to(
-                    device=q_nope.device, dtype=torch.int32
-                )
-            actual_seq_lengths_kv = forward_batch.spec_info.npu_indexshare_kv_lens
-
-        use_a5_draft_reader = a5_draft and not use_indexshare
-        if use_a5_draft_reader or (
-            self.qk_rope_head_dim == 0
-            and (packed_kv.dtype == torch.int8 or is_npu_arch35())
+        if self.qk_rope_head_dim == 0 and (
+            packed_kv.dtype == torch.int8 or is_npu_arch35()
         ):
             from sgl_kernel_npu.operators.attention import (
                 kv_quant_sparse_flash_attention,
@@ -2397,9 +2363,32 @@ class AscendAttnBackend(AttentionBackend):
                     device=q_nope.device, dtype=torch.int32
                 ),
                 scale_value=layer.scaling,
-                **({} if use_a5_draft_reader else {"return_softmax_lse": False}),
+                return_softmax_lse=False,
             )
             return output
+
+        if (
+            forward_batch is not None
+            and forward_batch.forward_mode.is_decode()
+            and self.is_draft_worker
+            and forward_batch.reuse_dsa_topk_indices
+            and self.qk_rope_head_dim == 64
+            and packed_kv.dtype == torch.float8_e4m3fn
+            and is_npu_arch35()
+        ):
+            # Bound CANN reads by the length that produced the shared indices.
+            # Only a seed computed at step zero includes the first draft token.
+            spec_info = forward_batch.spec_info
+            if self.speculative_step_id == 0:
+                seed_lens = (
+                    forward_batch.seq_lens
+                    if spec_info.dsa_topk_indices is not None
+                    else actual_seq_lengths_kv
+                )
+                spec_info.npu_indexshare_seed_lens = seed_lens.to(
+                    device=q_nope.device, dtype=torch.int32
+                )
+            actual_seq_lengths_kv = spec_info.npu_indexshare_seed_lens
 
         assert q_nope.dtype == q_pe.dtype == torch.bfloat16
         query = torch.cat((q_nope, q_pe), dim=-1).contiguous()

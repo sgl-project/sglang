@@ -168,10 +168,11 @@ class TestForwardFp8Sparse(CustomTestCase):
     def _draft_attention(self, backend, batch, live_lens, indices=None):
         if indices is None:
             indices = torch.tensor([[0, 1, -1, -1], [2, 4, 6, 7], [-1] * 4])
+        rope_dim = backend.qk_rope_head_dim
         return backend._forward_fp8_sparse(
             torch.zeros(3, 1, 512, dtype=torch.bfloat16),
-            torch.zeros(3, 1, 64, dtype=torch.bfloat16),
-            torch.empty(1, 128, 1, 656, dtype=backend.kv_cache_dtype),
+            torch.zeros(3, 1, rope_dim, dtype=torch.bfloat16),
+            torch.empty(1, 128, 1, 528 + 2 * rope_dim, dtype=backend.kv_cache_dtype),
             indices.to(torch.int32).unsqueeze(1),
             SimpleNamespace(scaling=0.1),
             torch.arange(1, 4),
@@ -214,13 +215,19 @@ class TestForwardFp8Sparse(CustomTestCase):
                 batch.spec_info.dsa_topk_indices = indices
         self.assertEqual(batch.seq_lens.tolist(), [2, 8, 0])
 
+    @patch.object(ab, "is_npu_arch35", return_value=True)
     @patch.object(ab, "kv_quant_sparse_flash_attention_torch_npu")
-    def test_int8_draft_and_fp8_target_keep_live_lengths(self, cann):
+    def test_cann_keeps_live_lengths_outside_fp8_indexshare_draft(self, cann, _arch):
         live = torch.tensor([3, 9, 0], dtype=torch.int32)
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.DECODE, reuse_dsa_topk_indices=True
+        cases = (
+            (True, torch.float8_e4m3fn, False),
+            (True, torch.int8, True),
+            (False, torch.float8_e4m3fn, True),
         )
-        for draft, dtype in [(True, torch.int8), (False, torch.float8_e4m3fn)]:
+        for draft, dtype, share in cases:
+            batch = SimpleNamespace(
+                forward_mode=ForwardMode.DECODE, reuse_dsa_topk_indices=share
+            )
             backend = _bare(
                 is_draft_worker=draft,
                 qk_rope_head_dim=64,
@@ -229,29 +236,27 @@ class TestForwardFp8Sparse(CustomTestCase):
             )
             self._draft_attention(backend, batch, live)
             self.assertIs(cann.call_args.kwargs["actual_seq_lengths_kv"], live)
-        self.assertEqual(cann.call_count, 2)
+        self.assertEqual(cann.call_count, len(cases))
 
-    def test_kpool_and_unshared_draft_keep_padding_aware_reader(self):
+    @patch.object(ab, "is_npu_arch35", return_value=True)
+    def test_rope0_draft_keeps_ascendc_without_lse(self, _arch):
         backend = _bare(
             is_draft_worker=True,
-            qk_rope_head_dim=64,
+            qk_rope_head_dim=0,
             kv_cache_dtype=torch.float8_e4m3fn,
         )
-        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, reuse_dsa_topk_indices=True
+        )
         live = torch.tensor([3, 9, 0], dtype=torch.int32)
-        with (
-            patch.object(ab, "is_npu_arch35", return_value=True),
-            patch(
-                "sgl_kernel_npu.operators.attention.kv_quant_sparse_flash_attention",
-                return_value=(torch.empty(0), None, None),
-            ) as reader,
-        ):
-            for share, pool in [(True, 4), (False, 1)]:
-                batch.reuse_dsa_topk_indices = share
-                backend.dsa_index_kpool = pool
-                self._draft_attention(backend, batch, live)
-                self.assertIs(reader.call_args.kwargs["actual_seq_lengths_kv"], live)
-            self.assertEqual(reader.call_count, 2)
+        with patch(
+            "sgl_kernel_npu.operators.attention.kv_quant_sparse_flash_attention",
+            return_value=(torch.empty(0), None, None),
+        ) as reader:
+            self._draft_attention(backend, batch, live)
+        reader.assert_called_once()
+        self.assertIs(reader.call_args.kwargs["actual_seq_lengths_kv"], live)
+        self.assertFalse(reader.call_args.kwargs["return_softmax_lse"])
 
     def test_draft_lengths_do_not_alias_runner_inputs(self):
         lengths = torch.tensor([2, 8, 0])
