@@ -46,7 +46,7 @@ PY
         "git+https://github.com/triton-lang/triton.git@c69c3a9544a8d3d4061848fed4e94e43770f9b10#subdirectory=python/triton_kernels"
     python3 -m pip wheel --index-url https://pypi.org/simple --no-deps --no-build-isolation \
         --wheel-dir "$wheel_dir" \
-        'blake3>=1.0.0' sgl-eval==0.1.2 math-verify==0.9.0 latex2sympy2-extended==1.11.0 \
+        'blake3>=1.0.0' 'meteorjson>=3.13.0,<4' sgl-eval==0.1.2 math-verify==0.9.0 latex2sympy2-extended==1.11.0 \
         antlr4-python3-runtime==4.9.3 editdistance==0.8.1
     python3 -m pip wheel --index-url https://pypi.org/simple --no-build-isolation \
         --wheel-dir "$wheel_dir" pytest

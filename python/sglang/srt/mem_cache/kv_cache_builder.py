@@ -73,6 +73,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
     get_schedule,
+    is_pure_pd_decode,
 )
 from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
 from sglang.srt.utils import ceil_align, is_hip, is_npu
@@ -635,9 +636,12 @@ def build_kv_cache(
             )
         tree_cache.validate_retraction_host_capacity()
 
-    embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
-    host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
-    init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
+    if is_pure_pd_decode():
+        init_mm_embedding_cache(0, 0)
+    else:
+        embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
+        host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
+        init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
 
     return KVCacheBuildResult(
         is_hybrid_swa=is_hybrid_swa,
