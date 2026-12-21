@@ -1,6 +1,6 @@
 """When Inkling2's gated decode takes the ROCm split-KV kernel: the init-time
-switch (model, architecture, determinism, DCP, KV dtype) and the per-call rule
-(gated decode only, at every batch size)."""
+switch (model, architecture, determinism, DCP, KV and model dtypes) and the per-call
+rule (gated decode only, at every batch size)."""
 
 from types import SimpleNamespace
 
@@ -23,15 +23,16 @@ def _enabled(**overrides):
         deterministic=False,
         dcp_size=1,
         kv_cache_dtype=torch.bfloat16,
+        model_dtype=torch.bfloat16,
     )
     return should_use_split_decode(**(args | overrides))
 
 
 def test_should_use_split_decode():
-    """On for 16-bit caches, and never where the kernel was not tuned or cannot read
-    the cache."""
+    """On for 16-bit caches of the model's dtype, and never where the kernel was not
+    tuned or cannot read the cache."""
     assert _enabled() is True
-    assert _enabled(kv_cache_dtype=torch.float16) is True
+    assert _enabled(kv_cache_dtype=torch.float16, model_dtype=torch.float16) is True
     assert _enabled(is_inkling2=False) is False
     assert _enabled(is_gfx95=False) is False
     assert _enabled(deterministic=True) is False
@@ -39,6 +40,12 @@ def test_should_use_split_decode():
     # no K / V descale in the kernel: an FP8 cache keeps decode_attention_fwd
     assert _enabled(kv_cache_dtype=torch.float8_e4m3fn) is False
     assert _enabled(kv_cache_dtype=torch.float8_e5m2) is False
+    # the kernel asserts one dtype for q, keys and values;
+    # an fp16 model on a bf16 cache (--kv-cache-dtype bf16) keeps decode_attention_fwd
+    assert _enabled(model_dtype=torch.float16) is False
+    assert _enabled(kv_cache_dtype=torch.float16) is False
+    # one dtype, but not 16-bit: a float32 model with its float32 cache
+    assert _enabled(kv_cache_dtype=torch.float32, model_dtype=torch.float32) is False
 
 
 @pytest.mark.parametrize("window", [None, -1, 512])
