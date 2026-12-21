@@ -254,7 +254,9 @@ def _model_around(monkeypatch, experts, quant):
         patch.setattr(
             inkling2,
             "get_parallel",
-            lambda: SimpleNamespace(pp_group=SimpleNamespace(world_size=1), dp_size=1),
+            lambda: SimpleNamespace(
+                pp_group=SimpleNamespace(world_size=1), attn_dp_enabled=False
+            ),
         )
         patch.setattr(
             inkling2,
