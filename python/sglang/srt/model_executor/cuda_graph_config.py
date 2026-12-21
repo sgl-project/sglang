@@ -48,27 +48,27 @@ class Backend:
     ALL = (FULL, BREAKABLE, DISABLED)
 
 
-def decode_graph_backend_for_role_switch(
-    server_args: Any, config: Optional["CudaGraphConfig"]
-) -> Optional[str]:
-    """Decode backend on a flip, preserving an explicit opt-out.
+def should_capture_decode_graphs_on_role_switch(
+    server_args: Any, config: "CudaGraphConfig"
+) -> bool:
+    """Allow capture on a flip, preserving an explicit opt-out.
 
     A prefill launch disables decode capture by default. Only that implicit
     disable may be undone; user-selected disabled backends remain eager.
     """
-    if config is None:
-        return Backend.FULL
+    assert config is not None, (
+        "CUDA graph configuration must be resolved before switching"
+    )
+    if not server_args.enable_pd_role_switch:
+        return False
     if config.decode.backend != Backend.DISABLED:
-        return config.decode.backend
-    locked = getattr(server_args, "_cuda_graph_config_locked", set())
-    if (
-        (Phase.DECODE, "backend") in locked
-        or server_args.disable_cuda_graph
-        or server_args.disable_decode_cuda_graph
-        or server_args.disaggregation_mode != "prefill"
-    ):
-        return None
-    return Backend.FULL
+        return True
+    return (
+        server_args.disaggregation_mode == "prefill"
+        and (Phase.DECODE, "backend") not in server_args._cuda_graph_config_locked
+        and not server_args.disable_cuda_graph
+        and not server_args.disable_decode_cuda_graph
+    )
 
 
 ALLOWED_BACKENDS_PER_PHASE = {
