@@ -218,28 +218,97 @@ class TestLeaseRefresh(CustomTestCase):
             worker._queue.join()
         self.assertEqual(result, ["alive"])
 
-    def test_only_full_components_use_tagged_object_keys(self):
+    def test_hybrid_components_renew_full_and_trailing_tagged_keys(self):
         linker = make_linker(
             FakeStore(), num_layers=1, layer_group=1, threads=1, pools={}
         )
         self.addCleanup(linker.load_io_executor.shutdown)
-        linker.pool_group = SimpleNamespace(
-            resolve_transfers=lambda *a, **kw: [
-                SimpleNamespace(hit_policy=PoolHitPolicy.ALL_PAGES, name="kv"),
-                SimpleNamespace(hit_policy=PoolHitPolicy.TRAILING_PAGES, name="tail"),
+        sources = {
+            PoolName.KV: PoolName.KV,
+            PoolName.SWA: PoolName.SWA,
+            PoolName.DEEPSEEK_V4_C4_STATE: PoolName.SWA,
+            PoolName.MAMBA: PoolName.MAMBA,
+        }
+        linker.offload_pools = {
+            PoolName.KV,
+            PoolName.SWA,
+            PoolName.DEEPSEEK_V4_C4_STATE,
+        }
+
+        def resolve_transfers(
+            transfers, *, allow_partial=False, allow_missing_kv=False
+        ):
+            self.assertTrue(allow_partial)
+            self.assertTrue(allow_missing_kv)
+            by_name = {t.name: t for t in transfers}
+            return [
+                PoolTransfer(name=name, keys=list(by_name[source].keys))
+                for name, source in sources.items()
+                if source in by_name
             ]
-        )
-        exists = []
+
+        linker.pool_group = SimpleNamespace(resolve_transfers=resolve_transfers)
+        batches = []
         linker.storage = SimpleNamespace(
             _get_hybrid_page_component_keys=lambda hashes, child: (
-                [child.name + h for h in hashes],
+                [f"{child.name}:{h}" for h in hashes],
                 1,
             ),
             _tag_keys=lambda keys: ["ns/" + k for k in keys],
-            _batch_exist=exists.extend,
+            _batch_exist=lambda keys: batches.append(list(keys)),
         )
-        linker._renew_pages(["a", "b"])
-        self.assertEqual(exists, ["ns/kva", "ns/kvb"])
+        linker._leases = LeaseRefresher(120, linker._renew_pages)
+        self.addCleanup(linker._leases.close)
+
+        with patch("time.monotonic", side_effect=[10, 11]):
+            linker.refresh_leases(
+                [
+                    PoolTransfer(name=PoolName.KV, keys=["a", "b", "c"]),
+                    PoolTransfer(
+                        name=PoolName.SWA,
+                        keys=["b", "c"],
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    ),
+                    PoolTransfer(
+                        name=PoolName.MAMBA,
+                        keys=["c"],
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    ),
+                ]
+            )
+            linker._leases._queue.join()
+            # Shorter prefix hit: KV a/b and SWA b are on cooldown, but SWA a
+            # was not in the first prefix's trailing window and must renew.
+            linker.refresh_leases(
+                [
+                    PoolTransfer(name=PoolName.KV, keys=["a", "b"]),
+                    PoolTransfer(
+                        name=PoolName.SWA,
+                        keys=["a", "b"],
+                        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    ),
+                ]
+            )
+            linker._leases._queue.join()
+
+        self.assertEqual(
+            batches,
+            [
+                [
+                    "ns/kv:a",
+                    "ns/kv:b",
+                    "ns/kv:c",
+                    "ns/swa:b",
+                    "ns/swa:c",
+                    f"ns/{PoolName.DEEPSEEK_V4_C4_STATE.value}:b",
+                    f"ns/{PoolName.DEEPSEEK_V4_C4_STATE.value}:c",
+                ],
+                [
+                    "ns/swa:a",
+                    f"ns/{PoolName.DEEPSEEK_V4_C4_STATE.value}:a",
+                ],
+            ],
+        )
 
 
 class TestGroupedLoad(CustomTestCase):

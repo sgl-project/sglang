@@ -159,6 +159,9 @@ class SupernodeLinker(UnifiedCacheLinker):
 
         self.publishes_inserted_kv = self.peer_tier is not None
         self.supports_peer_hint = self.peer_tier is not None
+        self.refresh_device_hits = any(
+            fallback.refresh_device_hits for fallback in self.fallback_linkers
+        )
         self.supernode_domain = (
             self.peer_tier.domain if self.peer_tier is not None else None
         )
@@ -370,6 +373,11 @@ class SupernodeLinker(UnifiedCacheLinker):
         if self.peer_tier is None:
             return None
         return self.peer_tier.publish_inserted_kv(transfers)
+
+    def refresh_leases(self, transfers: list[PoolTransfer]) -> None:
+        for fallback in self.fallback_linkers:
+            if fallback.refresh_device_hits:
+                fallback.refresh_leases(transfers)
 
     def offload(self, transfers, session_id=None) -> bool:
         return self.offload_linker is not None and self.offload_linker.offload(

@@ -5,38 +5,41 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Hashable, Sequence
 from queue import Empty, Full, Queue
+from typing import Generic, TypeVar
 
 logger = logging.getLogger(__name__)
+KeyT = TypeVar("KeyT", bound=Hashable)
 
 
-class LeaseRefresher:
-    """One store worker. Only the scheduler owns the per-page cooldowns.
+class LeaseRefresher(Generic[KeyT]):
+    """One store worker. Only the scheduler owns the per-key cooldowns.
 
     Hashes, unlike tree node IDs, survive a split and cannot alias a recycled
-    node. The queue contains only strings, never device buffers or tree refs.
+    node. The queue contains only immutable keys, never device buffers or tree
+    refs.
     """
 
-    def __init__(self, interval: float, renew: Callable[[list[str]], None]):
+    def __init__(self, interval: float, renew: Callable[[list[KeyT]], None]):
         if not math.isfinite(interval) or interval <= 0:
             raise ValueError("lease_refresh_interval_s must be finite and positive")
         self.interval = interval
         self.renew = renew
-        self._recent: OrderedDict[str, float] = OrderedDict()
-        self._queue: Queue[list[str] | None] = Queue(maxsize=64)
+        self._recent: OrderedDict[KeyT, float] = OrderedDict()
+        self._queue: Queue[list[KeyT] | None] = Queue(maxsize=64)
         self._worker = threading.Thread(
             target=self._run, daemon=True, name="moon-lease"
         )
         self._worker.start()
 
-    def submit(self, hashes: list[str]) -> None:
+    def submit(self, keys: Sequence[KeyT]) -> None:
         now = time.monotonic()
         # Bound the backlog even for very long contexts. Drop work under
         # pressure instead of blocking admission or marking dropped pages hot.
-        for start in range(0, len(hashes), 512):
+        for start in range(0, len(keys), 512):
             pages = [
-                h for h in hashes[start : start + 512] if self._recent.get(h, 0) <= now
+                k for k in keys[start : start + 512] if self._recent.get(k, 0) <= now
             ]
             if not pages:
                 continue
