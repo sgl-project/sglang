@@ -63,7 +63,9 @@ class TestFlashInferMLABoundedKV(CustomTestCase):
         cls.module = _load_backend()
 
     def setUp(self):
-        self.parallel = SimpleNamespace(dcp_enabled=False)
+        self.parallel = SimpleNamespace(
+            dcp_enabled=False, attn_tp_size=1, attn_dcp_size=1
+        )
         self.enterContext(
             patch.object(self.module, "get_parallel", return_value=self.parallel)
         )
@@ -78,11 +80,8 @@ class TestFlashInferMLABoundedKV(CustomTestCase):
         )
 
     def _backend(self, dtype=torch.float8_e4m3fn, page_size=1, rows=None):
-        backend = self.module.FlashInferMLAAttnBackend.__new__(
-            self.module.FlashInferMLAAttnBackend
-        )
         buffers = [torch.arange(256 * 8).remainder(31).view(256, 1, 8).to(dtype)]
-        backend.token_to_kv_pool = SimpleNamespace(
+        pool = SimpleNamespace(
             dtype=dtype,
             size=256 - page_size,
             page_size=page_size,
@@ -90,27 +89,9 @@ class TestFlashInferMLABoundedKV(CustomTestCase):
                 read=lambda layer_id: SimpleNamespace(key=lambda: buffers[layer_id])
             ),
         )
-        backend.kv_layers = backend.token_to_kv_pool.layer_router
-        reader_type = self.module._Fp8KvRowReader
-        backend.fp8_kv_reader = (
-            reader_type(backend.token_to_kv_pool)
-            if reader_type.enabled(backend.token_to_kv_pool, torch.bfloat16)
-            else None
-        )
-        backend.skip_prefill = False
-        backend.causal = True
-        backend.decode_wrapper = Mock()
-        backend.prefill_wrapper_paged = Mock()
-        backend.prefill_wrapper_ragged = Mock()
-        backend.prefill_wrapper_verify = Mock()
-        backend.decode_cuda_graph_metadata = {}
-        backend.kv_indptr = torch.zeros(5, dtype=torch.int32)
-        backend.q_indptr_decode = torch.arange(5, dtype=torch.int32)
-        backend.qo_indptr = torch.zeros(5, dtype=torch.int32)
-        backend.cuda_graph_kv_indices = torch.zeros(32, dtype=torch.int32)
         if rows is None:
             rows = torch.tensor([7, 2, 7, 0, 19], dtype=torch.int32)
-        backend.runner_ids = SimpleNamespace(
+        runner_ids = SimpleNamespace(
             pack_read_stream=lambda *args, out, **kwargs: out.copy_(rows) is not None,
             needs_read_translate=False,
         )
@@ -122,18 +103,41 @@ class TestFlashInferMLABoundedKV(CustomTestCase):
             v_head_dim=4,
             scaling=0.5,
         )
-        runner = SimpleNamespace(model_config=config, dtype=torch.bfloat16)
-        with patch.object(
-            self.module,
-            "get_parallel",
-            return_value=SimpleNamespace(attn_tp_size=1, attn_dcp_size=1),
+        runner = SimpleNamespace(
+            model_config=config,
+            model=torch.nn.Module(),
+            dtype=torch.bfloat16,
+            device="cpu",
+            page_size=page_size,
+            token_to_kv_pool=pool,
+            req_to_token_pool=SimpleNamespace(size=4, row_width=256),
+            runner_ids=runner_ids,
+        )
+        # A CPU-only build cannot allocate pinned host buffers.
+        zeros = torch.zeros
+
+        def cpu_zeros(*args, **kwargs):
+            kwargs.pop("pin_memory", None)
+            return zeros(*args, **kwargs)
+
+        with (
+            patch.object(torch, "zeros", cpu_zeros),
+            patch.multiple(
+                self.module,
+                get_buffer=Mock(return_value=None),
+                get_cuda_graph_max_batch_size=lambda size: size,
+                get_platform=lambda: SimpleNamespace(is_sm100=False),
+                get_disagg=lambda: SimpleNamespace(disaggregation_mode=None),
+                get_schedule=lambda: SimpleNamespace(disable_chunked_prefix_cache=True),
+                BatchMLAPagedAttentionWrapper=lambda *args, **kwargs: Mock(),
+                BatchPrefillWithRaggedKVCacheWrapper=Mock(),
+                create=True,
+            ),
         ):
-            backend.indices_updater_decode = (
-                self.module.FlashInferMLAIndicesUpdaterDecode(runner, backend)
-            )
-            backend.indices_updater_prefill = (
-                self.module.FlashInferMLAIndicesUpdaterPrefill(runner, backend)
-            )
+            backend = self.module.FlashInferMLAAttnBackend(runner)
+        # The stub base class has no kv_layers property.
+        backend.kv_layers = pool.layer_router
+        backend.cuda_graph_kv_indices = torch.zeros(32, dtype=torch.int32)
         return backend
 
     def _batch(self, *, mode=ForwardMode.EXTEND, spec_info=None):

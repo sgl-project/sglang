@@ -63,26 +63,30 @@ class TestMLAKVGather(CustomTestCase):
                             )
 
     def test_eager_peak_memory_is_bounded_by_full_pool_cast(self):
-        from sglang.srt.layers.attention.flashinfer_mla_backend import (
-            FlashInferMLAAttnBackend,
-            _Fp8KvRowReader,
+        from sglang.test.kits.attention_unittest import mla_cases
+        from sglang.test.kits.attention_unittest.attention_methods.mla_attention import (
+            build_mla_attention_fixture,
         )
 
         pool_rows = 65536
-        data = torch.zeros(
-            (pool_rows, 1, 576), device="cuda", dtype=torch.float8_e4m3fn
+        case = mla_cases.decode(
+            "flashinfer", "fp8_peak_memory", prefix_lens=(0,), page_size=64
         )
-        pool = SimpleNamespace(
-            dtype=data.dtype,
-            size=pool_rows - 64,
-            page_size=64,
-            layer_router=SimpleNamespace(
-                read=lambda layer_id: SimpleNamespace(key=lambda: data)
-            ),
+        fixture = build_mla_attention_fixture(
+            self,
+            case,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            hidden_size=1024,
+            # The runner reserves two pages and the pool pads one more.
+            max_context_len=pool_rows - 3 * case.page_size,
+            dtype=torch.bfloat16,
+            fp8_kv_cache=True,
         )
-        backend = FlashInferMLAAttnBackend.__new__(FlashInferMLAAttnBackend)
-        backend.token_to_kv_pool = pool
-        backend.fp8_kv_reader = _Fp8KvRowReader(pool)
+        backend = fixture.backend
+        data = backend.kv_layers.read(0).key()
+        self.assertEqual(data.shape, (pool_rows, 1, 576))
+        self.assertEqual(data.dtype, torch.float8_e4m3fn)
         layer = SimpleNamespace(layer_id=0)
 
         def peak_bytes(operation):
