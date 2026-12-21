@@ -217,6 +217,21 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
         sampling kernel to compute it; otherwise None."""
         return None
 
+    def try_sample_step(
+        self,
+        prev_tokens: torch.Tensor,
+        *,
+        base_logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        key: int,
+        offset: torch.Tensor,
+        step: int,
+        logits_out: Optional[torch.Tensor],
+        sharded_accept: bool,
+    ) -> Optional[torch.Tensor]:
+        """Optional backend step for stateless heads without a logit activation."""
+        return None
+
     def fold_gemv(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         """(weight, bias) when the step bias is exactly addmm(bias, latent, weight^T)
         of step_latent's latent, for the fused step kernel; otherwise None."""

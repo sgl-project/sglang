@@ -162,14 +162,22 @@ def _select_block(
         uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
         exp_noise = -libdevice.log1p(-uniform)
         key = value / temperature - tl.log(exp_noise)
-    nan = valid & (key != key)
-    has_nan = tl.sum(nan.to(tl.int32), 0) > 0
-    maximum = tl.max(tl.where(valid & ~nan, key, -float("inf")), 0)
-    wins = tl.where(has_nan, nan, valid & (key == maximum))
-    idx = tl.min(tl.where(wins, i + VOCAB_START, _NO_INDEX), 0)
-    maximum = tl.where(has_nan, float("nan"), maximum)
+    maximum, idx = _best_candidate(key, i + VOCAB_START, valid)
     tl.store(P + (row * PARTS + part) * 2, maximum)
     tl.store(P + (row * PARTS + part) * 2 + 1, idx.to(tl.float32, bitcast=True))
+
+
+@triton.jit
+def _best_candidate(value, idx, valid, AXIS: tl.constexpr = 0):
+    nan = valid & (value != value)
+    has_nan = tl.sum(nan.to(tl.int32), AXIS) > 0
+    maximum = tl.max(tl.where(valid & ~nan, value, -float("inf")), AXIS)
+    if AXIS == 1:
+        wins = tl.where(has_nan[:, None], nan, valid & (value == maximum[:, None]))
+    else:
+        wins = tl.where(has_nan, nan, valid & (value == maximum))
+    result = tl.min(tl.where(wins, idx, _NO_INDEX), AXIS)
+    return tl.where(has_nan, float("nan"), maximum), result
 
 
 @triton.jit
@@ -192,11 +200,7 @@ def _markov_sample_finish_kernel(
     # Indices are nonnegative int32 bits, so strip that sign bit to recover ID 0.
     idx &= _NO_INDEX
     valid &= idx != _NO_INDEX
-    nan = valid & (value != value)
-    has_nan = tl.sum(nan.to(tl.int32), 0) > 0
-    maximum = tl.max(tl.where(valid & ~nan, value, -float("inf")), 0)
-    wins = tl.where(has_nan, nan, valid & (value == maximum))
-    result = tl.min(tl.where(wins, idx, _NO_INDEX), 0)
+    _, result = _best_candidate(value, idx, valid)
     tl.store(OUT + row, result.to(tl.int64))
 
 
@@ -579,6 +583,22 @@ def markov_fold_step(
     return result
 
 
+def _finish_candidates(gathered, rows, device):
+    parts = gathered.shape[1] // 2
+    world = gathered.shape[0] // rows
+    result = torch.empty(rows, device=device, dtype=torch.int64)
+    _markov_sample_finish_kernel[(rows,)](
+        gathered,
+        result,
+        rows,
+        parts,
+        world,
+        triton.next_power_of_2(parts * world),
+        num_warps=4,
+    )
+    return result
+
+
 class MarkovSampleStep:
     """Returns global token ids. ``bias`` covers the first ``width`` columns of
     the rank's padded shard ``base_logits``. Sharded, ``gather`` exchanges
@@ -712,19 +732,7 @@ class MarkovSampleStep:
                 fold=fold,
             )
             gathered = partial if gather is None else gather(partial)
-        parts = gathered.shape[1] // 2
-        world = gathered.shape[0] // rows
-        result = torch.empty(rows, device=base_logits.device, dtype=torch.int64)
-        _markov_sample_finish_kernel[(rows,)](
-            gathered,
-            result,
-            rows,
-            parts,
-            world,
-            triton.next_power_of_2(parts * world),
-            num_warps=4,
-        )
-        return result
+        return _finish_candidates(gathered, rows, base_logits.device)
 
     @classmethod
     def torch(

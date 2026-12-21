@@ -315,6 +315,19 @@ def _draft_step(
         else None
     )
     if folded is None:
+        if activation is None and state is None and base_logits.is_cuda:
+            tokens = markov_head.try_sample_step(
+                prev_tokens,
+                base_logits=base_logits,
+                temperatures=temperatures,
+                key=noise.key,
+                offset=noise.offset,
+                step=step,
+                logits_out=logits_out,
+                sharded_accept=sharded_accept,
+            )
+            if tokens is not None:
+                return tokens, state
         fold = None
         bias, state = markov_head.step_bias(
             prev_tokens, hidden_states=hidden_states, state=state
