@@ -253,8 +253,7 @@ pub struct Node<K: ChildKeyType> {
     /// slots first, host after); device states also sit at plain component
     /// indices.
     pub values: [ValueState; NUM_VALUE_SLOTS],
-    /// Original element length of the storage backing `host_value(FULL)` while
-    /// it is a narrowed view from in-place tail trimming (`0` means exact fit).
+    /// Backing storage length of a narrowed `host_value(FULL)` view (`0` = exact fit).
     pub(crate) host_value_backing_len: usize,
     /// SWA lock-window uuid; stamped where a device lock walk fills the window.
     pub swa_uuid: Option<i64>,
@@ -1089,8 +1088,7 @@ pub trait ChildKeyType:
         (head.to_vec().into(), tail.to_vec().into())
     }
 
-    /// Truncate in place to the first `keep_len` atoms; panics if `keep_len` is
-    /// out of `(0, atom_len)`.
+    /// Truncate in place to the first `keep_len` atoms.
     fn truncate_prefix(&mut self, keep_len: usize) {
         let atom_len = self.atom_len();
         assert!(
@@ -1212,8 +1210,6 @@ fn hash_word(token_id: i64) -> u64 {
     u64::try_from(token_id).expect("token id must be a non-negative int64")
 }
 
-/// Truncate a `Vec`-backed key in place with geometric compaction so repeated
-/// tail trims stay O(1) amortized while bounding excess capacity to <= 2x len.
 fn truncate_vec_prefix<T>(vec: &mut Vec<T>, keep_len: usize) {
     let atom_len = vec.len();
     assert!(
