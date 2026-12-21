@@ -348,9 +348,7 @@ def _validate_backend_constraints(
     if launch.a2a_backend == "symm_ep":
         if platform_facts.device_type != "cuda":
             errors.append("moe_a2a_backend='symm_ep' requires a CUDA platform.")
-        elif (
-            platform_facts.sm_version is not None and platform_facts.sm_version < 90
-        ):
+        elif platform_facts.sm_version is not None and platform_facts.sm_version < 90:
             errors.append(
                 "moe_a2a_backend='symm_ep' requires SM >= 90, "
                 f"got SM{platform_facts.sm_version}."
@@ -568,9 +566,7 @@ def select_moe_execution_plan(
         errors.append(f"Weight layout invariant violated: {layout_reason}")
 
     budget_runner = (
-        prefill_runner
-        if eff_launch.disaggregation_mode != "decode"
-        else base_runner
+        prefill_runner if eff_launch.disaggregation_mode != "decode" else base_runner
     )
     capacity_budget = compute_moe_capacity_budget(
         eff_launch, model_facts, platform_facts, runner_backend=budget_runner

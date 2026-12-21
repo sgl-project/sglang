@@ -121,7 +121,9 @@ def _is_any_fp8(model_facts: MoeModelFacts) -> bool:
     return model_facts.quantization in _FP8_WIRE_QUANTS
 
 
-def _compact_all_tokens(num_assignments: int, num_experts: int, block_e: int = 128) -> int:
+def _compact_all_tokens(
+    num_assignments: int, num_experts: int, block_e: int = 128
+) -> int:
     """Exact mirror of ``deep_gemm._get_compact_all_tokens``."""
     if num_assignments <= 0:
         return 0
@@ -556,9 +558,7 @@ def compute_moe_capacity_budget(
             warnings.append(
                 "SymmEP NVLink A2A requires CUDA symmetric memory (has_symm_mem=True on SM90+)."
             )
-        push_slot_bytes = symm_ep_push_slot_bytes(
-            slab_cap, hidden, top_k, dtype_bytes
-        )
+        push_slot_bytes = symm_ep_push_slot_bytes(slab_cap, hidden, top_k, dtype_bytes)
         resident_slab_bytes = 2 * ep * push_slot_bytes
         runner_input_rows = ep * max_dispatch_per_rank
         # Both Triton and DeepGEMM (compact) size their buffers from the full
@@ -666,14 +666,11 @@ def compute_moe_capacity_budget(
     # Conservative OOM-admission upper bound: worst-case padding + combine output
     # + chunk temp + 15% PyTorch caching-allocator block-rounding headroom + 16 MiB
     # small-batch segment floor when active.
-    raw_upper = (
-        dispatch_bytes
-        + max(conservative_act + combine_out_bytes, chunk_temp_bytes)
+    raw_upper = dispatch_bytes + max(
+        conservative_act + combine_out_bytes, chunk_temp_bytes
     )
     upper_bound_bytes = (
-        int(math.ceil(raw_upper * 1.15)) + (16 << 20)
-        if raw_upper > 0
-        else 0
+        int(math.ceil(raw_upper * 1.15)) + (16 << 20) if raw_upper > 0 else 0
     )
 
     if (

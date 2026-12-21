@@ -937,7 +937,9 @@ class TestUnifiedCapacityBudget(CustomTestCase):
         self.assertEqual(symm_budget.comm_chunks_per_dispatch, 2)
         # Single Triton intermediate_cache3 = 4096 * 8 * 7168 * 2 = 448 MiB.
         cache3_only = 4096 * 8 * 7168 * 2
-        self.assertGreater(symm_budget.estimated_activation_workspace_bytes, cache3_only)
+        self.assertGreater(
+            symm_budget.estimated_activation_workspace_bytes, cache3_only
+        )
         self.assertGreater(
             symm_budget.estimated_peak_workspace_upper_bound_bytes,
             symm_budget.estimated_total_moe_workspace_bytes,
@@ -1089,7 +1091,10 @@ class TestUnifiedCapacityBudget(CustomTestCase):
         self.assertEqual(symm_decode_chunked.errors, ())
         self.assertEqual(symm_decode_chunked.comm_chunks_per_dispatch, 2)
         self.assertTrue(
-            any("512" in w and "256" in w and "2 static epochs" in w for w in symm_decode_chunked.warnings),
+            any(
+                "512" in w and "256" in w and "2 static epochs" in w
+                for w in symm_decode_chunked.warnings
+            ),
             symm_decode_chunked.warnings,
         )
 
