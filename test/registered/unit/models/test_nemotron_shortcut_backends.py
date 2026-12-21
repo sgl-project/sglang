@@ -143,6 +143,7 @@ def _runner(*, kv_dtype=torch.bfloat16, num_kv_heads=1, index_topk=2048):
     )
     pool = SdsaTokenToKVPool.__new__(SdsaTokenToKVPool)
     pool.sdsa_index_dtype = "bf16"
+    pool.sdsa_index_head_dim = 128
     return SimpleNamespace(
         model_config=model_config,
         kv_cache_dtype=kv_dtype,
@@ -270,6 +271,27 @@ class TestSdsaAttnBackendInit(CustomTestCase):
                     covered += range(last - n + 1, last + 1)
         # Every row once, in order, so a launch's groups are contiguous rows.
         self.assertEqual(covered, list(range(12)))
+
+    def test_fused_select_gate_by_new_rows_times_context(self):
+        pays = sdsa_backend._fused_select_pays
+        # (context, new rows) per request.
+        for batch, expected in (
+            ([(131072, 512)], True),
+            ([(524288, 128)], True),
+            ([(131072, 64)], False),  # near break-even
+            ([(4096, 4096)], False),  # long extend, short context
+            ([(1048576, 16)], False),  # short extend, long context
+            ([(262144, 32)] * 8, True),  # 4x tile padding
+            ([(1048576, 1)] * 64, False),  # single-row requests: 128x padding
+        ):
+            with self.subTest(batch=batch[:1], requests=len(batch)):
+                self.assertEqual(
+                    pays(
+                        seq_lens=[c for c, _ in batch],
+                        extend_lens=[n for _, n in batch],
+                    ),
+                    expected,
+                )
 
     def test_fused_select_tiles_cover_rows_and_sample_before_row_ends(self):
         # A fresh prefill over two tiles, a single row, exactly one tile, and a

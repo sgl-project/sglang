@@ -207,9 +207,11 @@ class TestSdsaSparseAttention(CustomTestCase):
                     index_head_dim=INDEX_DIM,
                     generator=torch.Generator("cuda").manual_seed(0),
                     device=torch.device("cuda"),
+                    nvfp4=self.backend.index_is_nvfp4,
                 )
                 chunk_rows = rows
-            union = self.backend._union_plan(spans=spans, chunk_rows=chunk_rows)
+            if self.backend.kv_is_nvfp4:
+                union = self.backend._union_plan(spans=spans, chunk_rows=chunk_rows)
         out = self.backend._sparse_attention(
             q, self.layer, batch, index_q, sdsa_rows, union=union
         )
@@ -276,6 +278,38 @@ class TestSdsaSparseAttention(CustomTestCase):
         requests = [r for r, (_, n, _) in enumerate(spans) for _ in range(n)]
         context_lens = [k + j for _, n, k in spans for j in range(n)]
         self._check(requests, context_lens, tol=8e-2, spans=spans, fused=True)
+
+    def _check_fused_extend_select(self, tol):
+        # BF16 or NVFP4 index keys take the fused selector with any KV cache; a
+        # tiny chunk budget crosses attention chunk boundaries.
+        from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
+
+        self.backend.select_topk_workspace = torch.zeros(
+            workspace_bytes() // 4, dtype=torch.int32, device="cuda"
+        )
+        spans = [(0, 1, 1), (1, 2, 99), (3, 3, 2046), (6, 2, 2048), (8, 3, 2998)]
+        requests = [r for r, (_, n, _) in enumerate(spans) for _ in range(n)]
+        context_lens = [k + j for _, n, k in spans for j in range(n)]
+        self.backend.extend_score_width = self.backend.score_width
+        slot_rows = "sglang.srt.layers.attention.sdsa_backend._SLOT_CHUNK_ROWS"
+        with patch(slot_rows, 3):
+            self._check(requests, context_lens, tol=tol, spans=spans, fused=True)
+
+    def test_bf16_index_keys_fused_extend_select(self):
+        self._check_fused_extend_select(tol=2e-2)
+
+    def test_bf16_index_keys_fused_extend_select_fp8_kv(self):
+        self._use_fp8_cache()
+        self._check_fused_extend_select(tol=5e-2)
+
+    def test_bf16_index_keys_fused_extend_select_nvfp4_kv(self):
+        self._use_nvfp4_cache(launch_rows=2)
+        self._check_fused_extend_select(tol=8e-2)
+
+    def test_nvfp4_index_keys_fused_extend_select_fp8_kv(self):
+        self._use_nvfp4_index()
+        self._use_fp8_cache()
+        self._check_fused_extend_select(tol=5e-2)
 
     def test_nvfp4_index_keys(self):
         self._use_nvfp4_index()
@@ -370,6 +404,9 @@ class TestSdsaFusedExtendSelect(CustomTestCase):
     def _check(self, positions):
         from flashinfer.sdsa import indexer_scores
 
+        def scales(x, row):
+            return None if x is None else x[row : row + 1]
+
         row = 0
         for request, (cached, new) in enumerate(self.spans):
             for i in range(new):
@@ -382,7 +419,7 @@ class TestSdsaFusedExtendSelect(CustomTestCase):
                     torch.tensor([context], dtype=torch.int32, device="cuda"),
                     requests=torch.tensor([request], dtype=torch.int32, device="cuda"),
                     scores=scores,
-                    query_scales=self.query_scales[row : row + 1],
+                    query_scales=scales(self.query_scales, row),
                     key_scales=self.scales,
                 )
                 scores = scores[0, :context]
@@ -418,6 +455,39 @@ class TestSdsaFusedExtendSelect(CustomTestCase):
                 ),
             ):
                 self._check(self._select())
+
+
+@unittest.skipUnless(_has_sdsa(), "needs SM100 and FlashInfer >= 0.7.4 (sdsa)")
+class TestSdsaFusedExtendSelectBf16(TestSdsaFusedExtendSelect):
+    """The same, over BF16 index keys (no scales)."""
+
+    def setUp(self):
+        super().setUp()
+        self.keys = torch.randn(
+            self.keys.shape[0], PAGE, INDEX_DIM, device="cuda", dtype=torch.bfloat16
+        )
+        self.scales = self.query_scales = None
+        self.query = self.index_q
+
+    def _select(self) -> torch.Tensor:
+        from sglang.srt.layers.attention.sdsa_backend import _SelectPlan
+
+        plan = _SelectPlan.build(
+            seq_lens=self.seq_lens,
+            extend_lens=[n for _, n in self.spans],
+            top_k=TOPK,
+            index_head_dim=INDEX_DIM,
+            generator=torch.Generator("cuda").manual_seed(0),
+            device=torch.device("cuda"),
+            nvfp4=False,
+        )
+        plan.query.index_copy_(0, plan.token_rows, self.index_q)
+        return plan.select(
+            key_cache=self.keys,
+            key_scales=None,
+            page_table=self.page_table,
+            topk_workspace=self.workspace,
+        )
 
 
 if __name__ == "__main__":

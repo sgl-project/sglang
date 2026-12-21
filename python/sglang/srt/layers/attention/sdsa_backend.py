@@ -32,15 +32,18 @@ With at most ``index_topk`` causal keys every key is kept, so this is exact for
 short contexts too. Decode always takes the sparse path (one graph-safe
 program); extend runs the dense TRT-LLM path unless some row sees more keys.
 
-With NVFP4 index keys and KV, extend rows skip steps 1-2 for a fused selector
-that never writes a row's full scores. Rows sit in 128-row tiles of one
+Large extends skip steps 1-2 for a fused selector that never writes a row's full
+scores: with an NVFP4 KV cache when the extend's rows times their keys are
+big enough to pay for its launches (``_use_sampled_select``), and with BF16 or
+FP8 KV under a similar static rule (``_fused_select_pays``).
+Rows sit in 128-row tiles of one
 request. SAMPLES keys of every PAGES 64-key pages are scored, each at a random
 offset drawn once per step; a row's RANK-th largest sampled score is its
 threshold. One sweep (``flashinfer.sdsa.indexer_threshold_select``) keeps the
 keys above it and up to top-k keys equal to it, and sweeps a row again inside
 the same launch, at most at its top-k-th score, when that leaves it short of
 top-k or over capacity; ``top_k_from_candidates`` then takes the exact top-k.
-Smaller extends keep steps 1-2, which cost less there (``_use_sampled_select``).
+Smaller extends keep steps 1-2, which cost less there.
 """
 
 from __future__ import annotations
@@ -91,6 +94,14 @@ _SAMPLES, _SAMPLE_PAGES = 3, 2
 # in 10^9 rows and overflows far less often (Poisson / Chernoff bound); a row
 # that misses is swept again in the same launch, so the result stays exact.
 _RANK_AND_CAPACITY = {2048: (96, 9216), 512: (39, 4608)}
+# Rows per slot lookup and attention launch after the fused selector.
+_SLOT_CHUNK_ROWS = 8192
+# With BF16/FP8 KV, the fused selector runs only when the
+# extend's new rows times their context reach this (its launches cost about
+# 0.5 ms; on B300 the dense scorer breaks even at about 2^25 and wins below) and
+# 128-row tile padding is at most this factor in rows (measured up to 4x).
+_SELECT_MIN_WORK = 1 << 26
+_SELECT_MAX_PADDING = 4
 # Bound on one select panel's per-row scratch; arbitrary, like _SCORE_CHUNK_BYTES.
 _SELECT_PANEL_BYTES = 1 << 30
 # The fused selector costs at least ~0.3 ms per layer, mostly its launches'
@@ -188,8 +199,8 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.extend_is_sparse = False
         self.extend_score_width = self.score_width
         self.extend_union: Optional[_UnionPlan] = None
-        # The fused extend selector serves NVFP4 index keys feeding NVFP4 attention.
-        self.extend_select_enabled = self.kv_is_nvfp4 and self.index_is_nvfp4
+        # The fused extend selector serves NVFP4 or BF16 index keys with any KV cache.
+        self.extend_select_enabled = self.index_topk in _RANK_AND_CAPACITY
         self.extend_select: Optional[_SelectPlan] = None
         if self.extend_select_enabled:
             from flashinfer.topk_varlen.kernels.gvr2_topk_host import workspace_bytes
@@ -234,19 +245,25 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         # GPU-only batches carry no host lengths; they convert per row and
         # take the dense selector.
         extend_lens = forward_batch.extend_seq_lens_cpu
-        if self.kv_is_nvfp4 and extend_lens is not None:
+        if extend_lens is None:
+            return
+        # The dense scorer wins on small extends (static rules).
+        if self.extend_select_enabled and (
+            _use_sampled_select(seq_lens=seq_lens, extend_lens=extend_lens)
+            if self.kv_is_nvfp4
+            else _fused_select_pays(seq_lens=seq_lens, extend_lens=extend_lens)
+        ):
+            self.extend_select = _SelectPlan.build(
+                seq_lens=seq_lens,
+                extend_lens=extend_lens,
+                top_k=self.index_topk,
+                index_head_dim=self.index_head_dim,
+                generator=self.sample_generator,
+                device=forward_batch.seq_lens.device,
+                nvfp4=self.index_is_nvfp4,
+            )
+        if self.kv_is_nvfp4:
             num_rows = sum(extend_lens)
-            if self.extend_select_enabled and _use_sampled_select(
-                seq_lens=seq_lens, extend_lens=extend_lens
-            ):
-                self.extend_select = _SelectPlan.build(
-                    seq_lens=seq_lens,
-                    extend_lens=extend_lens,
-                    top_k=self.index_topk,
-                    index_head_dim=self.index_head_dim,
-                    generator=self.sample_generator,
-                    device=forward_batch.seq_lens.device,
-                )
             self.extend_union = self._union_plan(
                 spans=_extend_spans(seq_lens=seq_lens, extend_lens=extend_lens),
                 # The fused selector writes no scores, so all rows are one chunk.
@@ -467,13 +484,15 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             self.req_to_token[:, ::SDSA_INDEX_PAGE][forward_batch.req_pool_indices]
             // SDSA_INDEX_PAGE
         )
+        selected = None
         if rows is self.extend_rows and self.extend_select is not None:
-            positions = self._select_extend(layer, index_q, page_table)
+            selected = self._select_extend(layer, index_q, page_table)
+        if selected is not None and self.kv_is_nvfp4:
             out = self._nvfp4_attention(
                 q,
                 layer,
                 launches=union.chunks[0],
-                positions=positions,
+                positions=selected,
                 rows=rows,
                 page_table=page_table,
                 out_dtype=out_dtype,
@@ -496,30 +515,38 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             else self.score_width
         )
         chunk = self._score_chunk_rows(num_rows, score_width)
+        if selected is not None:
+            # No scores to bound; the slot lookup holds int64 indices per row.
+            chunk = min(chunk, _SLOT_CHUNK_ROWS)
         for start in range(0, num_rows, chunk):
             end = min(num_rows, start + chunk)
             chunk_rows = SdsaRows(
                 requests=rows.requests[start:end],
                 context_lens=rows.context_lens[start:end],
             )
-            scores = torch.empty(
-                (end - start, score_width), dtype=torch.float32, device=q.device
-            )
-            indexer_scores(
-                index_q[start:end].contiguous(),
-                index_keys,
-                page_table,
-                chunk_rows.context_lens,
-                requests=chunk_rows.requests,
-                scores=scores,
-                query_scales=(
-                    None if index_q_scales is None else index_q_scales[start:end]
-                ),
-                key_scales=index_key_scales,
-            )
             batch_rows = forward_batch.req_pool_indices[chunk_rows.requests].to(
                 torch.int32
             )
+            if selected is not None:
+                scores = None
+                slots = self._positions_to_slots(selected[start:end], batch_rows)
+            else:
+                slots = None
+                scores = torch.empty(
+                    (end - start, score_width), dtype=torch.float32, device=q.device
+                )
+                indexer_scores(
+                    index_q[start:end].contiguous(),
+                    index_keys,
+                    page_table,
+                    chunk_rows.context_lens,
+                    requests=chunk_rows.requests,
+                    scores=scores,
+                    query_scales=(
+                        None if index_q_scales is None else index_q_scales[start:end]
+                    ),
+                    key_scales=index_key_scales,
+                )
             if self.kv_is_nvfp4:
                 positions = torch.empty(
                     end - start, self.index_topk, dtype=torch.int32, device=q.device
@@ -547,6 +574,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                     q[start:end],
                     layer,
                     scores=scores,
+                    slots=slots,
                     rows=chunk_rows,
                     batch_rows=batch_rows,
                     out_dtype=out_dtype,
@@ -558,16 +586,30 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         """Each extend row's top-k key positions (-1 padded), in token order, by
         the fused selector (module docstring)."""
         plan = self.extend_select
-        key_cache, key_scales = self._nvfp4_index_pages(layer)
-        self._index_queries(
-            layer, index_q, out=(plan.token_rows, plan.query, plan.query_scales)
-        )
+        if self.index_is_nvfp4:
+            key_cache, key_scales = self._nvfp4_index_pages(layer)
+            self._index_queries(
+                layer, index_q, out=(plan.token_rows, plan.query, plan.query_scales)
+            )
+        else:
+            key_scales = None
+            key_cache = self.index_pool.get_index_k_buffer(layer.layer_id).view(
+                -1, SDSA_INDEX_PAGE, index_q.shape[-1]
+            )
+            plan.query.index_copy_(0, plan.token_rows, index_q)
         return plan.select(
             key_cache=key_cache,
             key_scales=key_scales,
             page_table=page_table,
             topk_workspace=self.select_topk_workspace,
         )
+
+    def _positions_to_slots(self, positions, batch_rows) -> torch.Tensor:
+        """KV slots of the selected key positions (-1 stays -1)."""
+        rows = self.req_to_token[
+            batch_rows.long()[:, None], positions.clamp(min=0).long()
+        ]
+        return rows.masked_fill_(positions < 0, -1)
 
     def _score_chunk_rows(self, num_rows: int, score_width: int) -> int:
         return max(1, min(num_rows, _SCORE_CHUNK_BYTES // (4 * score_width)))
@@ -589,9 +631,10 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         )
 
     def _attention(
-        self, q, layer, *, scores, rows, batch_rows, out_dtype
+        self, q, layer, *, scores, slots, rows, batch_rows, out_dtype
     ) -> torch.Tensor:
-        """Token-sparse attention over the BF16 or FP8 cache's top-k slots."""
+        """Token-sparse attention over the BF16 or FP8 cache's top-k slots: given,
+        or taken from ``scores``."""
         from flashinfer import top_k_page_table_transform
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
 
@@ -602,14 +645,15 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             k_cache.view(-1, 1, 1, head_dim),
             v_cache.view(-1, 1, 1, head_dim),
         )
-        slots = top_k_page_table_transform(
-            scores,
-            self.req_to_token,
-            rows.context_lens,
-            topk,
-            row_to_batch=batch_rows,
-            dsa_graph_safe=True,
-        )
+        if slots is None:
+            slots = top_k_page_table_transform(
+                scores,
+                self.req_to_token,
+                rows.context_lens,
+                topk,
+                row_to_batch=batch_rows,
+                dsa_graph_safe=True,
+            )
         bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, 1.0)
         return trtllm_batch_decode_with_kv_cache(
             query=q,
@@ -765,11 +809,13 @@ class _SelectPlan(msgspec.Struct, frozen=True):
     sample_table: torch.Tensor  # int32 [requests, sample pages]
     sample_offsets: torch.Tensor  # uint8 [sample_capacity]
     arrivals: torch.Tensor  # int32, zeroed; every select leaves it zeroed
-    # NVFP4 query rows and scales; padding rows stay zero, so they score 0.
-    query: torch.Tensor  # uint8 [tiled rows, index_head_dim / 2]
-    query_scales: torch.Tensor  # E4M3 [tiled rows, index_head_dim / 16]
-    sample_keys: torch.Tensor  # uint8 [requests, sample_capacity, index_head_dim / 2]
-    sample_scales: torch.Tensor  # E4M3 [requests, sample_capacity, index_head_dim / 16]
+    # Query rows in the keys' format; padding rows stay zero, so they score 0.
+    # NVFP4: uint8 [tiled rows, index_head_dim / 2] with E4M3 scales
+    # [tiled rows, index_head_dim / 16]. BF16: [tiled rows, index_head_dim], no scales.
+    query: torch.Tensor
+    query_scales: Optional[torch.Tensor]
+    sample_keys: torch.Tensor  # [requests, sample_capacity, query.shape[1]]
+    sample_scales: Optional[torch.Tensor]  # E4M3 [requests, sample_capacity, / 16]
     top_k: int
     sample_capacity: int
     max_context: int
@@ -789,6 +835,7 @@ class _SelectPlan(msgspec.Struct, frozen=True):
         index_head_dim: int,
         generator: torch.Generator,
         device,
+        nvfp4: bool = True,
     ) -> _SelectPlan:
         layout = _select_layout(seq_lens=seq_lens, extend_lens=extend_lens, top_k=top_k)
         # One host-to-device copy for the int32 fields.
@@ -812,7 +859,9 @@ class _SelectPlan(msgspec.Struct, frozen=True):
             group_requests,
         ) = torch.split(packed, [len(f) for f in fields])
         capacity, requests = layout.sample_capacity, len(seq_lens)
-        tiled_rows, key_bytes = len(layout.row_ends), index_head_dim // 2
+        tiled_rows = len(layout.row_ends)
+        key_dim = index_head_dim // 2 if nvfp4 else index_head_dim
+        key_dtype = torch.uint8 if nvfp4 else torch.bfloat16
         scales = index_head_dim // 16
         return cls(
             tile_requests=tile_requests,
@@ -837,15 +886,23 @@ class _SelectPlan(msgspec.Struct, frozen=True):
                 dtype=torch.int32,
                 device=device,
             ),
-            query=torch.zeros(tiled_rows, key_bytes, dtype=torch.uint8, device=device),
-            query_scales=torch.zeros(
-                tiled_rows, scales, dtype=torch.float8_e4m3fn, device=device
+            query=torch.zeros(tiled_rows, key_dim, dtype=key_dtype, device=device),
+            query_scales=(
+                torch.zeros(
+                    tiled_rows, scales, dtype=torch.float8_e4m3fn, device=device
+                )
+                if nvfp4
+                else None
             ),
             sample_keys=torch.empty(
-                requests, capacity, key_bytes, dtype=torch.uint8, device=device
+                requests, capacity, key_dim, dtype=key_dtype, device=device
             ),
-            sample_scales=torch.empty(
-                requests, capacity, scales, dtype=torch.float8_e4m3fn, device=device
+            sample_scales=(
+                torch.empty(
+                    requests, capacity, scales, dtype=torch.float8_e4m3fn, device=device
+                )
+                if nvfp4
+                else None
             ),
             top_k=top_k,
             sample_capacity=capacity,
@@ -893,7 +950,7 @@ class _SelectPlan(msgspec.Struct, frozen=True):
                 self.group_sample_ends[groups],
                 requests=self.group_requests[groups],
                 scores=sample_scores,
-                query_scales=query_scales[rows],
+                query_scales=None if query_scales is None else query_scales[rows],
                 key_scales=sample_scales,
             )
             sample_top = torch.empty(n, rank, dtype=torch.int32, device=device)
@@ -926,7 +983,7 @@ class _SelectPlan(msgspec.Struct, frozen=True):
                 candidates=candidates,
                 max_context=self.max_context,
                 top_k=top_k,
-                query_scales=query_scales[rows],
+                query_scales=None if query_scales is None else query_scales[rows],
                 key_scales=key_scales,
                 arrivals=self.arrivals[: end - begin],
                 ranges=ranges,
@@ -955,7 +1012,9 @@ class _SelectPlan(msgspec.Struct, frozen=True):
         )
         return (
             sample_keys.view(-1, SDSA_INDEX_PAGE, key_cache.shape[-1]),
-            sample_scales.view(-1, SDSA_INDEX_PAGE, key_scales.shape[-1]),
+            None
+            if sample_scales is None
+            else sample_scales.view(-1, SDSA_INDEX_PAGE, key_scales.shape[-1]),
         )
 
 
@@ -964,6 +1023,17 @@ def _use_sampled_select(*, seq_lens: list[int], extend_lens: list[int]) -> bool:
     fused selector's fixed cost (_SAMPLED_SELECT_MIN_ROW_KEYS)."""
     row_keys = sum(rows * keys for rows, keys in zip(extend_lens, seq_lens))
     return row_keys >= _SAMPLED_SELECT_MIN_ROW_KEYS
+
+
+def _fused_select_pays(*, seq_lens: list[int], extend_lens: list[int]) -> bool:
+    """Whether the fused selector beats the dense scorer for this extend: the
+    new rows times their context must cover its fixed launches, and few rows may
+    be 128-row tile padding."""
+    work = sum(n * k for n, k in zip(extend_lens, seq_lens))
+    padded = sum(
+        -(-n // _SELECT_TILE) * _SELECT_TILE * k for n, k in zip(extend_lens, seq_lens)
+    )
+    return work >= _SELECT_MIN_WORK and padded <= _SELECT_MAX_PADDING * work
 
 
 def _extend_spans(
