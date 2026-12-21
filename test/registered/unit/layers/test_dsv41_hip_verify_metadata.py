@@ -39,7 +39,7 @@ class TestFixedVerifyMetadata(unittest.TestCase):
             cuda.return_value = True
             for extend in (None, torch.tensor([9, 0, 2, 6], dtype=torch.int32)):
                 with self.subTest(extend=extend):
-                    total, ext, causal, req, (pos, swa, lengths, pages) = (
+                    total, ext, causal, req, (pos, swa, lengths, pages), write_locs = (
                         attn_glue_hip.try_fixed_verify_metadata(
                             prefix,
                             requests,
@@ -53,6 +53,7 @@ class TestFixedVerifyMetadata(unittest.TestCase):
                             6,
                         )
                     )
+                    self.assertIsNone(write_locs)
                     ref_total = prefix + 6
                     ref_extend = 6 if extend is None else extend.to(prefix.dtype)
                     ref_ext = torch.minimum(
@@ -82,6 +83,70 @@ class TestFixedVerifyMetadata(unittest.TestCase):
                 # Exercise a shorter, reordered next step at the same capacity.
                 prefix.copy_(torch.tensor([0, 1, 5, 129]))
                 requests.copy_(torch.tensor([0, 3, 1, 4]))
+
+    def test_writer_locations_use_live_batch_view_on_replay(self):
+        prefix = torch.tensor([2, 0], dtype=torch.int32)
+        requests = torch.tensor([1, 0])
+        raw_loc = torch.arange(24, 36)
+        live_loc = torch.tensor([11, 0, -1, 5, 4, 5, 0, 0, 0, 0, 0, 0])
+        mapping = torch.arange(64) * 2
+        mapping[-1] = -1
+        req_to_token = torch.arange(512, dtype=torch.int32).reshape(2, 256) % 32
+        kernel = InterpretedFunction(attn_glue_hip._fixed_verify_metadata_kernel.fn)
+        launches = []
+
+        class CaptureKernel:
+            def __getitem__(self, grid):
+                def launch(*args, **kwargs):
+                    launches.append((grid, args, kwargs))
+                    return kernel[grid](*args, **kwargs)
+
+                return launch
+
+        args = (
+            prefix,
+            requests,
+            raw_loc,
+            None,
+            req_to_token,
+            mapping,
+            256,
+            256,
+            128,
+            6,
+        )
+        with (
+            patch.object(
+                torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True
+            ),
+            patch.object(
+                attn_glue_hip, "_fixed_verify_metadata_kernel", CaptureKernel()
+            ),
+        ):
+            *_, mapped = attn_glue_hip.try_fixed_verify_metadata(
+                *args, live_write_locs=live_loc
+            )
+            initial = mapped.clone()
+            torch.testing.assert_close(mapped, mapping[live_loc].to(torch.int32))
+
+            # Reuse the captured pointers and outputs with new requests, writer
+            # locations and cache mapping. Padded rows and sentinels must refresh too.
+            grid, kernel_args, keyword_args = launches[0]
+            live_loc.copy_(torch.tensor([20, 1, -1, -1, 12, 0, 5, 1, 5, 0, 0, 0]))
+            prefix.copy_(torch.tensor([0, 8]))
+            requests.copy_(torch.tensor([0, 1]))
+            mapping[5] = 3
+            kernel[grid](*kernel_args, **keyword_args)
+            self.assertFalse(torch.equal(initial, mapped))
+            torch.testing.assert_close(mapped, mapping[live_loc].to(torch.int32))
+            torch.testing.assert_close(raw_loc, torch.arange(24, 36))
+
+            # Layouts the kernel cannot consume still get reader metadata, but
+            # leave SWA writer addresses to the existing generic translation.
+            *_, mapped = attn_glue_hip.try_fixed_verify_metadata(
+                *args, live_write_locs=live_loc[::2]
+            )
+            self.assertIsNone(mapped)
 
     def test_declines_cpu_and_incompatible_shapes(self):
         prefix = torch.zeros(2, dtype=torch.int32)
@@ -113,6 +178,7 @@ class TestFixedVerifyMetadata(unittest.TestCase):
                     (4, req_to_token[:, ::2]),
                     (5, None),
                     (8, 64),
+                    (9, 5),
                 ):
                     with self.subTest(index=index):
                         bad = args.copy()

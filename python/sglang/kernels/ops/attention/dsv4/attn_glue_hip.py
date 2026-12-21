@@ -415,6 +415,8 @@ def _fixed_verify_metadata_kernel(
     swa_ptr,
     swa_len_ptr,
     page_ptr,
+    write_loc_ptr,
+    mapped_write_ptr,
     r2t_stride,
     mapping_size,
     num_cols,
@@ -423,6 +425,7 @@ def _fixed_verify_metadata_kernel(
     WINDOW: tl.constexpr,
     BLOCK: tl.constexpr,
     HAS_EXTEND: tl.constexpr,
+    HAS_WRITE_LOCS: tl.constexpr,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
     batch, token = row // Q, row % Q
@@ -449,6 +452,11 @@ def _fixed_verify_metadata_kernel(
         full_slot = tl.where(full_slot < 0, mapping_size + full_slot, full_slot)
         swa = tl.load(mapping_ptr + full_slot)
         tl.store(swa_ptr + row * WINDOW + age, swa.to(tl.int32))
+
+        if HAS_WRITE_LOCS:
+            write_slot = tl.load(write_loc_ptr + row).to(tl.int64)
+            write_slot = tl.where(write_slot < 0, mapping_size + write_slot, write_slot)
+            tl.store(mapped_write_ptr + row, tl.load(mapping_ptr + write_slot))
     else:
         col = (tile - 1) * BLOCK + tl.arange(0, BLOCK)
         mask = col < num_cols
@@ -470,6 +478,8 @@ def try_fixed_verify_metadata(
     page_size: int,
     window: int,
     q_len: int,
+    *,
+    live_write_locs: Optional[torch.Tensor] = None,
 ):
     """Build the raw VERIFY upgrade's request-major and paged metadata in one launch."""
     integer = (torch.int32, torch.int64)
@@ -506,6 +516,13 @@ def try_fixed_verify_metadata(
     num_cols = triton.cdiv(min(max_seq_len, req_to_token.shape[1]), page_size)
     if num_cols <= 0:
         return None
+    has_write_locs = (
+        live_write_locs is not None
+        and live_write_locs.shape == (rows,)
+        and live_write_locs.device == prefix.device
+        and live_write_locs.dtype in integer
+        and live_write_locs.is_contiguous()
+    )
 
     def i32(shape):
         return torch.empty(shape, dtype=torch.int32, device=prefix.device)
@@ -514,6 +531,7 @@ def try_fixed_verify_metadata(
     query_req = requests.new_empty(rows)
     query_len, position, swa_len = (i32(rows) for _ in range(3))
     swa, pages = i32((rows, window)), i32((rows, num_cols))
+    swa_write_locs = i32(rows) if has_write_locs else None
     block = min(1024, triton.next_power_of_2(num_cols))
     _fixed_verify_metadata_kernel[(rows, 1 + triton.cdiv(num_cols, block))](
         prefix,
@@ -529,6 +547,8 @@ def try_fixed_verify_metadata(
         swa,
         swa_len,
         pages,
+        live_write_locs if has_write_locs else out_loc,
+        swa_write_locs if has_write_locs else swa_len,
         req_to_token.stride(0),
         mapping.numel(),
         num_cols,
@@ -537,9 +557,17 @@ def try_fixed_verify_metadata(
         WINDOW=window,
         BLOCK=block,
         HAS_EXTEND=has_extend,
+        HAS_WRITE_LOCS=has_write_locs,
         num_warps=4,
     )
-    return total, extends, query_len, query_req, (position, swa, swa_len, pages)
+    return (
+        total,
+        extends,
+        query_len,
+        query_req,
+        (position, swa, swa_len, pages),
+        swa_write_locs,
+    )
 
 
 @triton.jit

@@ -1561,7 +1561,10 @@ class DeepseekV4HipRadixBackend(
         )
 
     def make_forward_metadata_from_raw_verify(
-        self, raw_metadata: DSV4RawVerifyMetadata
+        self,
+        raw_metadata: DSV4RawVerifyMetadata,
+        *,
+        live_write_locs: Optional[torch.Tensor] = None,
     ) -> DSV4Metadata:
         req_pool_indices = raw_metadata.req_pool_indices
         seq_lens = raw_metadata.seq_lens
@@ -1570,6 +1573,7 @@ class DeepseekV4HipRadixBackend(
         bs, num_draft_tokens = len(seq_lens), self.target_verify_num_draft_tokens
         extend_seq_lens = raw_metadata.extend_seq_lens
         fused = None
+        swa_write_locs = None
         if self._use_fixed_mapped_verify_metadata():
             fused = try_fixed_verify_metadata(
                 seq_lens,
@@ -1582,6 +1586,7 @@ class DeepseekV4HipRadixBackend(
                 self.page_size,
                 SWA_WINDOW,
                 num_draft_tokens,
+                live_write_locs=live_write_locs,
             )
         if fused is not None:
             (
@@ -1590,6 +1595,7 @@ class DeepseekV4HipRadixBackend(
                 seq_lens_casual,
                 req_pool_indices_repeated,
                 verify_window,
+                swa_write_locs,
             ) = fused
         else:
             seq_lens = seq_lens + num_draft_tokens
@@ -1618,6 +1624,8 @@ class DeepseekV4HipRadixBackend(
             direct_window=True,
             verify_window=verify_window,
         )
+        if swa_write_locs is not None:
+            core_attn_metadata.swa_out_cache_loc = swa_write_locs
         # extend_seq_lens is uniform here (seq_lens already carries the draft
         # block, so the minimum above cannot trim it), hence an exact token count.
         self._attach_unified_kv_prefill_meta(
@@ -1768,8 +1776,16 @@ class DeepseekV4HipRadixBackend(
         # Raw metadata must be materialized inside the graph to refresh on replay.
         upgraded_verify = isinstance(self.forward_metadata, DSV4RawVerifyMetadata)
         if upgraded_verify:
+            # Use the current batch's writer input, not the raw metadata's
+            # locations: graph setup may have rebound out_cache_loc.
             self.forward_metadata = self.make_forward_metadata_from_raw_verify(
                 raw_metadata=self.forward_metadata,
+                live_write_locs=(
+                    forward_batch.out_cache_loc
+                    if forward_batch.forward_mode.is_target_verify()
+                    and self.token_to_kv_pool.swa_valid_from is None
+                    else None
+                ),
             )
         elif isinstance(self.forward_metadata, DSV4RawDecodeMetadata):
             self.forward_metadata = self.make_forward_metadata_from_raw_decode(
@@ -1803,6 +1819,10 @@ class DeepseekV4HipRadixBackend(
             and forward_batch.out_cache_loc is not None
             and window is None
             and self.token_to_kv_pool.swa_valid_from is None
+            and not (
+                upgraded_verify
+                and metadata.core_attn_metadata.swa_out_cache_loc is not None
+            )
         ):
             out_cache_loc = forward_batch.out_cache_loc
             if (
