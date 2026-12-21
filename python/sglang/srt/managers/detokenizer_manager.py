@@ -95,6 +95,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
         # Init tokenizer
         self.init_tokenizer(server_args)
+        # Here, not in init_tokenizer, so a subclass loading its own tokenizer gets them.
+        if self.tokenizer is not None:
+            self.byte_tables = self._init_byte_tables()
 
         # Init running status
         self.init_running_status(server_args)
@@ -131,7 +134,6 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 self.vocab_size = len(self.tokenizer)
             except TypeError:
                 self.vocab_size = getattr(self.tokenizer, "vocab_size", None)
-            self.byte_tables = self._init_byte_tables()
 
     def _init_byte_tables(self) -> Optional[ByteTables]:
         if not envs.SGLANG_DETOKENIZER_BYTE_TABLES.get():

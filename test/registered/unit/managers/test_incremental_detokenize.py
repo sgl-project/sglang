@@ -611,6 +611,23 @@ class TestByteTables(CustomTestCase):
                 tables, summary = build_byte_tables(tok)
                 self.assertIsNone(tables, summary)
 
+    def test_a_subclass_loading_its_own_tokenizer_gets_the_tables(self):
+        """A DetokenizerManager subclass whose init_tokenizer never calls the
+        base one still builds the tables for its tokenizer."""
+        tok = self.tokenizer
+
+        class _OwnTokenizer(DetokenizerManager):
+            def init_tokenizer(self, server_args):
+                self.tokenizer = tok
+
+        with (
+            mock.patch.object(DetokenizerManager, "init_ipc_channels"),
+            mock.patch.object(DetokenizerManager, "init_running_status"),
+            mock.patch.object(DetokenizerManager, "init_request_dispatcher"),
+        ):
+            detok = _OwnTokenizer(server_args=None, port_args=None)
+        self.assertIsNotNone(detok.byte_tables)
+
     def test_the_switch_off_keeps_the_window(self):
         detok = self._detok()
         with envs.SGLANG_DETOKENIZER_BYTE_TABLES.override(False):
