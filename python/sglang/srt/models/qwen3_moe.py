@@ -50,7 +50,7 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK, TopKOutputChecker
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
     is_deepep_class_backend,
 )
 from sglang.srt.layers.qk_norm import apply_qk_norm
@@ -280,6 +280,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             quant_config=gate_quant_config,
             prefix=add_prefix("gate", prefix),
         )
+        self.gate.is_moe_router = True
         self.topk = self._make_topk(config, layer_id, norm_topk_prob)
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -327,14 +328,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             return self.forward_deepep(hidden_states, forward_batch)
 
     def get_moe_weights(self):
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def forward_normal(
         self,
