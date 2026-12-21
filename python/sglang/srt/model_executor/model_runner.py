@@ -384,6 +384,8 @@ class ModelRunnerOutput:
     routed_experts_output: Optional[TopkCaptureOutput] = None
     indexer_topk_output: Optional[TopkCaptureOutput] = None
     kv_weight_version_record: Optional[KvWeightVersionRecord] = None
+    # Captured bucket in requests (decode) or tokens (prefill).
+    graph_size: Optional[int] = None
 
 
 def resolve_draft_attention_backend(
@@ -2506,7 +2508,11 @@ class ModelRunner:
                     forward_batch,
                     pp_proxy_tensors=pp_proxy_tensors,
                 )
-                return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
+                return ModelRunnerOutput(
+                    logits_output=ret,
+                    can_run_graph=True,
+                    graph_size=getattr(self.decode_cuda_graph_runner, "bs", None),
+                )
 
             # DP / MLP-sync padding + attn-tp normalization. Only the decode
             # cuda-graph path above pre-pads its static buffers and returns
@@ -2551,11 +2557,15 @@ class ModelRunner:
                         forward_batch, **kwargs
                     )
                 can_run_graph = True
+                graph_size = getattr(
+                    self.prefill_cuda_graph_runner, "padded_num_tokens", None
+                )
             else:
                 # Eager: decode / extend / idle dispatched inside the runner.
                 ret = self.eager_runner.execute(
                     forward_batch, pp_proxy_tensors=pp_proxy_tensors
                 )
+                graph_size = None
 
             if (
                 forward_batch.global_num_tokens_cpu is not None
@@ -2563,7 +2573,9 @@ class ModelRunner:
             ):
                 forward_batch.post_forward_mlp_sync_batch(ret)
 
-            return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
+            return ModelRunnerOutput(
+                logits_output=ret, can_run_graph=can_run_graph, graph_size=graph_size
+            )
 
     def sample(
         self,

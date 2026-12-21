@@ -31,6 +31,11 @@ def run_resolution_pipeline(server_args: Any) -> None:
         apply_k31_gb_runtime_optimization,
     )
 
+    if server_args.engine_step_trace:
+        from sglang.srt.debug_utils.engine_step_trace import execution_env
+
+        # Resolution can set environment variables inherited by the scheduler.
+        server_args._step_trace_launch_env = execution_env()
     validate_env_values()
 
     # Before any step reads the environment; spawned processes inherit it.

@@ -619,5 +619,6 @@ POSITIONAL_FIELD_ORDER = (
     "mm_decode_slots",
     "gc_freeze_after_batches",
     "gc_freeze_every_batches",
+    "engine_step_trace",
 )
 # fmt: on
