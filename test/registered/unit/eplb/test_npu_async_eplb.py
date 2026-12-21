@@ -1065,6 +1065,57 @@ class TestAsyncEplbTransport(unittest.TestCase):
             for result, expected in zip(weights, target, strict=True):
                 self.assertTrue(torch.equal(result, expected))
 
+    def test_rotations_prefetch_without_overwriting_first_layer(self):
+        from sglang.srt.hardware_backend.npu.eplb import exchange, runtime
+
+        # Rank 0 is idle in the second layer. Ranks 1 and 2 send both
+        # layers to the same peer.
+        old = torch.arange(8)
+        targets = (
+            torch.tensor([6, 1, 0, 3, 2, 5, 4, 7]),
+            torch.tensor([0, 1, 6, 3, 2, 5, 4, 7]),
+        )
+        sends, receives, installs = [], [], []
+        for rank in range(4):
+            stage = [torch.zeros(16, 128, dtype=torch.uint8) for _ in range(2)]
+            buffers = exchange.RotationBuffers.create(stage)
+            plans = tuple(
+                exchange.plan_rotation(old, target, rank, 4, 2) for target in targets
+            )
+            local = old[2 * rank : 2 * rank + 2, None].byte()
+            layers = [
+                [(local + offset + i).expand(-1, 128).clone() for i in range(2)]
+                for offset in (0, 32)
+            ]
+            with patch.object(exchange.dist, "all_to_all_single") as transfer:
+                submitted = Mock()
+                rows = buffers.stage_pair(layers, plans, None, submitted)
+                submitted.assert_called_once()
+                transfer.return_value.wait.assert_called_once()
+            recv, send, recv_splits, send_splits = transfer.call_args.args
+            sends.append(send.split(send_splits))
+            receives.append(recv.split(recv_splits))
+            installs.append(
+                (
+                    layers,
+                    [
+                        runtime._make_weight_writeback(w, buffers.fields, r)
+                        for w, r in zip(layers, rows, strict=True)
+                    ],
+                )
+            )
+        for rank, (layers, write) in enumerate(installs):
+            for src, block in enumerate(receives[rank]):
+                block.copy_(sends[src][rank])
+            before = layers[1][0].clone()
+            write[0]()
+            self.assertTrue(torch.equal(layers[1][0], before))
+            write[1]()
+            for i, weights in enumerate(layers):
+                ids = targets[i][2 * rank : 2 * rank + 2, None].byte() + i * 32
+                for j, w in enumerate(weights):
+                    self.assertTrue(torch.equal(w, (ids + j).expand_as(w)))
+
     def test_two_row_rotation_orders_peers_and_experts(self):
         from sglang.srt.hardware_backend.npu.eplb import exchange
         from sglang.srt.hardware_backend.npu.eplb.weights import _make_weight_writeback
@@ -1882,6 +1933,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         control = Mock()
         control.vote.return_value = (True, False)
         runtime = Mock(world_size=2)
+        runtime.take_prefetched.return_value = None
         c = coordinator.AsyncEplbCoordinator(control, runtime, uses_deepep=uses_deepep)
         self.addCleanup(c.shutdown_worker)
         c.epoch = 4
@@ -2148,6 +2200,36 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         manager.on_forward_pass_end()
         c.runtime.install.assert_called_once()
         c._control.vote.assert_not_called()
+
+    def test_prefetch_rejects_a_wrong_step_and_drops_on_drain(self):
+        from sglang.srt.hardware_backend.npu.eplb.runtime import NpuEplbRuntime
+
+        worker = NpuEplbRuntime.__new__(NpuEplbRuntime)
+        worker._migration_stream, worker._owner_stream = Mock(), Mock()
+        write = Mock()
+        worker._prefetched = (9, write)
+        with self.assertRaisesRegex(RuntimeError, "prefetch"):
+            worker.take_prefetched(10)
+        worker.synchronize()
+        self.assertIsNone(worker.take_prefetched(9))
+        write.assert_not_called()
+
+    def test_prefetch_waits_for_its_own_vote(self):
+        c = self._staging()
+        c._layers = (7, 9)
+        c.runtime.order_submissions = True
+        writeback = Mock()
+        c.runtime.take_prefetched.return_value = writeback
+        c._control.vote.side_effect = [(True, False), (False, False), (True, False)]
+        self.assertFalse(c.poll())
+        c.runtime.take_prefetched.assert_called_once_with(9)
+        c.runtime.stage.assert_not_called()
+        c.runtime.record_source_ready.assert_not_called()
+        self.assertFalse(c.poll())
+        self.assertEqual(c.layers_installed, 1)
+        self.assertTrue(c.poll())
+        c.runtime.install.assert_called_with(9, writeback)
+        self.assertEqual(c.layers_installed, 2)
 
     def test_unordered_dispatch_only_tracks_stage_completion(self):
         c = self._staging()

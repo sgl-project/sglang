@@ -227,6 +227,7 @@ def create_npu_async_eplb(
             "p2p_batch_size": runtime.p2p_batch_size,
             "use_all_to_all": runtime.use_all_to_all,
             "staging_rows": runtime.staging_rows,
+            "prefetch": runtime.prefetch_route is not None,
             "HCCL_BUFFSIZE": hccl_buffer_mib,
             "warm_tp": warm_tp,
             "hccl_timeout": hccl_timeout,

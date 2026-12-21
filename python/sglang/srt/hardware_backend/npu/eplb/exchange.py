@@ -108,17 +108,50 @@ class RotationBuffers(NamedTuple):
     def stage(self, weights, plan: RotationPlan, group, on_submitted):
         """Pack all outgoing fields in peer order for one collective."""
         count = len(plan.indices)
+        fields = [w[i : i + 1] for i in plan.indices for w in weights]
+        (step,) = plan.rounds
+        self._exchange(
+            fields, count, step.send_splits, step.recv_splits, group, on_submitted
+        )
+        return plan.rows
+
+    def stage_pair(
+        self, weights, plans: tuple[RotationPlan, RotationPlan], group, on_submitted
+    ):
+        """Combine two independent rotations without combining their installs."""
+        # Each layer contributes at most one local row. Order by peer,
+        # then by layer position so a common peer sees the same order.
+        outgoing = []
+        incoming = []
+        size = len(plans[0].rounds[0].send_splits)
+        sends, receives = [0] * size, [0] * size
+        for i, plan in enumerate(plans):
+            if not plan.indices:
+                continue
+            (step,) = plan.rounds
+            dst, src = step.send_splits.index(1), step.recv_splits.index(1)
+            sends[dst] += 1
+            receives[src] += 1
+            outgoing.append((dst, i, plan.indices[0]))
+            incoming.append((src, i, plan.rows[0][1]))
+        fields = [
+            w[slot : slot + 1] for _, i, slot in sorted(outgoing) for w in weights[i]
+        ]
+        self._exchange(fields, len(outgoing), sends, receives, group, on_submitted)
+        rows = ([], [])
+        for index, (_, i, slot) in enumerate(sorted(incoming)):
+            rows[i].append((index, slot))
+        return rows
+
+    def _exchange(self, fields, count, send_splits, recv_splits, group, on_submitted):
         send = self.send[:count]
         if count:
-            fields = [w[i : i + 1] for i in plan.indices for w in weights]
             torch.cat(fields, dim=1, out=send.view(1, -1))
-
-        (step,) = plan.rounds
         work = dist.all_to_all_single(
             self.recv[:count],
             send,
-            step.recv_splits,
-            step.send_splits,
+            recv_splits,
+            send_splits,
             group=group,
             async_op=True,
         )
@@ -126,7 +159,6 @@ class RotationBuffers(NamedTuple):
             on_submitted()
         finally:
             work.wait()
-        return plan.rows
 
 
 def _ordered_moves(comm_ranks, world_size, by_pair):

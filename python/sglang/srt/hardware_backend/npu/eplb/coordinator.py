@@ -62,6 +62,8 @@ class Runtime(Protocol):
 
     def prepare(self, placement: Any) -> tuple[int, ...]: ...
 
+    def take_prefetched(self, step: int) -> WeightWriteback | None: ...
+
     def record_source_ready(self) -> None: ...
 
     def stage(self, layer: int, submitted: Future[None] | None) -> WeightWriteback: ...
@@ -304,7 +306,7 @@ class AsyncEplbCoordinator:
             self._enter_phase(Phase.IDLE)
             return True
 
-        # Stage only the next layer. The runtime reuses the same device buffers.
+        # Even a prefetched layer needs its own readiness vote and install.
         self._start_stage(self._layers[self.layers_installed])
         return False
 
@@ -312,6 +314,11 @@ class AsyncEplbCoordinator:
         self._enter_phase(Phase.STAGING, layer)
         self._deadline = time.monotonic() + self.timeout
         try:
+            prefetched = self.runtime.take_prefetched(layer)
+            if prefetched is not None:
+                self._future = Future()
+                self._future.set_result(prefetched)
+                return
             self.runtime.record_source_ready()
             track_enqueue = self.runtime.order_submissions or self._uses_deepep
             submitted = Future() if track_enqueue else None

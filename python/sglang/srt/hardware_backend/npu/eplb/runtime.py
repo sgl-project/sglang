@@ -82,6 +82,17 @@ class _RoutingTensors(NamedTuple):
             else None,
         )
 
+    @property
+    def nbytes(self) -> int:
+        return sum(t.nbytes for t in self if t is not None)
+
+    def with_width(self, width: int) -> _RoutingTensors:
+        buffer = self.logical_to_physical
+        logical = buffer.size(0)
+        return self._replace(
+            logical_to_physical=buffer.view(-1)[: logical * width].view(logical, width)
+        )
+
     def pin_memory(self) -> _RoutingTensors:
         return _RoutingTensors(
             *(
@@ -155,6 +166,7 @@ class _RoutingPlan:
     host_rows: deque[tuple[int, _RoutingTensors]]
     device_rows: _RoutingTensors
     next_weights: ExchangePlan | _P2PPlan | None = None
+    partner: RotationPlan | None = None
 
 
 class NpuEplbRuntime:
@@ -240,9 +252,16 @@ class NpuEplbRuntime:
             if self.use_all_to_all
             else None
         )
-        # Reserve one layer before KV sizing. The owner event fences its reuse
-        # after writes from the preceding layer have been enqueued.
+        # Reserve routing before KV sizing. The second layer shares weight
+        # staging, but needs independent routing until its own install vote.
         self._routing_buffers = _RoutingTensors.allocate_layer(metadata)
+        buffers = self._rotation_buffers
+        self.prefetch_route = (
+            _RoutingTensors.allocate_layer(metadata)
+            if buffers is not None and buffers.send.size(0) == 2
+            else None
+        )
+        self._prefetched: tuple[int, WeightWriteback] | None = None
         # A loaded placement can have holes before the last populated slot.
         initial_replicas = metadata.logical_to_all_physical_map_cpu
         self._replica_width = populated_replica_width(initial_replicas)
@@ -361,13 +380,7 @@ class NpuEplbRuntime:
         # overwrites stale replicas. The graph still points to the full table.
         install_width = max(self._replica_width, incoming_width)
         self._replica_width = install_width
-        num_logical = replica_table.size(1)
-        replica_buffer = self._routing_buffers.logical_to_physical
-        device_rows = self._routing_buffers._replace(
-            logical_to_physical=replica_buffer.view(-1)[
-                : num_logical * install_width
-            ].view(num_logical, install_width)
-        )
+        device_rows = self._routing_buffers.with_width(install_width)
         host_replica_table = replica_table
         if incoming_width < install_width:
             host_replica_table = torch.nn.functional.pad(
@@ -401,11 +414,61 @@ class NpuEplbRuntime:
         # Ordered decode waits for enqueue. Plan the first exchange on the
         # worker before the planning vote, just as stage looks one step ahead.
         if steps and self.order_submissions and self.use_all_to_all:
-            self._routing_plan.next_weights = self._plan_weights(
-                self.metadata.physical_to_logical_map_cpu[placement.layers[0]],
-                pinned.physical_to_logical[0],
-            )
+            self._plan_next(self._routing_plan)
         return steps
+
+    def _plan_next(
+        self,
+        routing: _RoutingPlan,
+        previous_layer: int | None = None,
+        previous: _RoutingTensors | None = None,
+        *,
+        lookahead: bool = False,
+    ) -> None:
+        step, target = routing.host_rows[0]
+        n = self.metadata.num_layers
+        layer = step % n
+        current = self.metadata.physical_to_logical_map_cpu
+        # Split steps are consecutive. The live map still predates the
+        # previous install, so continue from its target on the same layer.
+        source = (
+            previous.physical_to_logical
+            if previous is not None and layer == previous_layer
+            else current[layer]
+        )
+        plan = self._plan_weights(
+            source, target.physical_to_logical, lookahead=lookahead
+        )
+        routing.next_weights = plan
+        # Two-row rotations use both rows on every rank. A one-row rotation
+        # may leave ranks idle, but they must still join the same collective.
+        if (
+            self.prefetch_route is None
+            or not isinstance(plan, RotationPlan)
+            or len(plan.indices) > 1
+            or len(routing.host_rows) < 2
+        ):
+            return
+        step, target = routing.host_rows[1]
+        partner = step % n
+        if partner != layer and partner != previous_layer:
+            routing.partner = plan_rotation(
+                current[partner],
+                target.physical_to_logical,
+                self.rank,
+                self.world_size,
+                self.spec.local_experts,
+            )
+
+    def take_prefetched(self, step: int) -> WeightWriteback | None:
+        """Called after the preceding worker finished and its layer was installed."""
+        if self._prefetched is None:
+            return None
+        expected, writeback = self._prefetched
+        if expected != step:
+            raise RuntimeError("EPLB prefetch does not match the next install")
+        self._prefetched = None
+        return writeback
 
     def _check_stream(self):
         # Check identity without constructing another torch_npu Stream wrapper.
@@ -448,7 +511,7 @@ class NpuEplbRuntime:
                     write_weights = self._stage_exchange(
                         self.weights[layer],
                         plan,
-                        routing.device_rows,
+                        routing,
                         host_rows,
                         submitted,
                     )
@@ -462,23 +525,16 @@ class NpuEplbRuntime:
                 writeback = _make_layer_writeback(
                     self.metadata, layer, host_rows, routing.device_rows, write_weights
                 )
+                # Only the last staged row can precede a split step. The live
+                # layout of that layer has not yet been updated by the owner.
+                if self._prefetched is not None:
+                    step, host_rows = routing.host_rows.popleft()
+                    layer = step % self.metadata.num_layers
                 if self.use_all_to_all and routing.host_rows:
-                    # Hide CPU planning under the current transfer. Only stage
-                    # device data after the next owner event, as before.
-                    next_step, target = routing.host_rows[0]
-                    next_layer = next_step % self.metadata.num_layers
-                    # The live map still predates the current install. A split
-                    # layer must continue from the row we are about to publish.
-                    source = (
-                        host_rows.physical_to_logical
-                        if next_layer == layer
-                        else self.metadata.physical_to_logical_map_cpu[next_layer]
-                    )
-                    # A single round may finish before a second planning pass.
-                    # Use the global round count so every rank agrees.
-                    routing.next_weights = self._plan_weights(
-                        source,
-                        target.physical_to_logical,
+                    self._plan_next(
+                        routing,
+                        layer,
+                        host_rows,
                         lookahead=isinstance(plan, ExchangePlan)
                         and len(plan.rounds) > 1,
                     )
@@ -529,7 +585,7 @@ class NpuEplbRuntime:
         self,
         weights,
         plan: ExchangePlan,
-        device_rows: _RoutingTensors,
+        routing: _RoutingPlan,
         host_rows: _RoutingTensors,
         submitted: Future[None] | None,
     ) -> WeightWriteback:
@@ -538,11 +594,36 @@ class NpuEplbRuntime:
             # waits for stream completion and the all-rank readiness vote.
             if submitted is not None:
                 submitted.set_result(None)
-            device_rows.copy_from(host_rows)
+            routing.device_rows.copy_from(host_rows)
 
         buffers = self._rotation_buffers
         if isinstance(plan, RotationPlan) and buffers is not None:
-            rows = buffers.stage(weights, plan, self.migration_group, on_submitted)
+            if routing.partner is None:
+                rows = buffers.stage(weights, plan, self.migration_group, on_submitted)
+            else:
+                step, other_host = routing.host_rows[0]
+                layer = step % self.metadata.num_layers
+                other = self.weights[layer]
+                rows, later = buffers.stage_pair(
+                    (weights, other),
+                    (plan, routing.partner),
+                    self.migration_group,
+                    on_submitted,
+                )
+                routing.partner = None
+                assert self.prefetch_route is not None
+                other_device = self.prefetch_route.with_width(
+                    other_host.logical_to_physical.size(-1)
+                )
+                other_device.copy_from(other_host)
+                write_other = _make_weight_writeback(other, buffers.fields, later)
+                self._prefetched = (
+                    step,
+                    _make_layer_writeback(
+                        self.metadata, layer, other_host, other_device, write_other
+                    ),
+                )
+
             return _make_weight_writeback(weights, buffers.fields, rows)
 
         rows = stage_all_to_all(
@@ -633,13 +714,14 @@ class NpuEplbRuntime:
         self._migration_stream.synchronize()
         self._owner_stream.synchronize()
         self._routing_plan = None
+        self._prefetched = None
 
     def staging_memory(self) -> tuple[int, int, int]:
         """Return weight bytes, routing bytes, and the number of packed fields."""
         weight_bytes = sum(tensor.nbytes for tensor in self._weight_staging)
-        routing_bytes = sum(
-            tensor.nbytes for tensor in self._routing_buffers if tensor is not None
-        )
+        routing_bytes = self._routing_buffers.nbytes
+        if self.prefetch_route is not None:
+            routing_bytes += self.prefetch_route.nbytes
         if self._gather_indices is not None:
             routing_bytes += self._gather_indices.nbytes
         packed = self._packed_fields
