@@ -221,6 +221,9 @@ impl TryFrom<api::SamplingParams> for SamplingParams {
                 .spaces_between_special_tokens
                 .unwrap_or(defaults.spaces_between_special_tokens),
             no_stop_trim: p.no_stop_trim.unwrap_or(defaults.no_stop_trim),
+            ignore_stop_in_reasoning: p
+                .ignore_stop_in_reasoning
+                .unwrap_or(defaults.ignore_stop_in_reasoning),
             stream_interval: p.stream_interval,
             logit_bias: (!p.logit_bias.is_empty()).then(|| p.logit_bias.into_iter().collect()),
             sampling_seed: p.sampling_seed,
@@ -333,6 +336,30 @@ pub fn fill_preferred_sampling(
     serde_json::from_value(body["sampling_params"].take()).map_err(|e| e.to_string())
 }
 
+/// `use_remaining_context` is protobuf's `"max_new_tokens": null`: drop the limit
+/// the fills gave, but keep one the client sent. Runs before `into_requests`,
+/// which verifies against it.
+pub fn clear_remaining_context(
+    params: Option<&mut api::SamplingParamsOrList>,
+    client_max_new_tokens: &ClientMaxNewTokens,
+) {
+    use api::sampling_params_or_list::Value;
+    let clear = |params: &mut api::SamplingParams, sent: bool| {
+        if params.use_remaining_context == Some(true) && !sent {
+            params.max_new_tokens = None;
+        }
+    };
+    match params.and_then(|params| params.value.as_mut()) {
+        Some(Value::One(params)) => clear(params, client_max_new_tokens.sent(0)),
+        Some(Value::Many(list)) => {
+            for (i, params) in list.items.iter_mut().enumerate() {
+                clear(params, client_max_new_tokens.sent(i));
+            }
+        }
+        None => {}
+    }
+}
+
 /// Which requests of a `/generate` body sent their own `max_new_tokens`, read
 /// before any launch-time fill: a single (or absent) `sampling_params` object
 /// answers for every item, a list answers per object. Only a value the client
@@ -363,6 +390,14 @@ impl ClientMaxNewTokens {
             Some(Value::Many(list)) => Self::Many(list.items.iter().map(sent).collect()),
             Some(Value::One(params)) => Self::One(sent(params)),
             None => Self::One(false),
+        }
+    }
+
+    /// Whether the `i`th `sampling_params` object sent a limit.
+    fn sent(&self, i: usize) -> bool {
+        match self {
+            Self::One(sent) => *sent,
+            Self::Many(sent) => sent.get(i).copied().unwrap_or(false),
         }
     }
 
