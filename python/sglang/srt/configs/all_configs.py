@@ -16,6 +16,7 @@ from sglang.srt.configs.deepseekvl2 import DeepseekVL2Config
 from sglang.srt.configs.dots3 import Dots3Config
 from sglang.srt.configs.dots_ocr import DotsOCRConfig
 from sglang.srt.configs.dots_vlm import DotsVLMConfig
+from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
 from sglang.srt.configs.exaone import ExaoneConfig
 from sglang.srt.configs.falcon_h1 import FalconH1Config
@@ -24,7 +25,7 @@ from sglang.srt.configs.gigachat4 import GigaChat4Config
 from sglang.srt.configs.gigachat35 import GigaChat35Config
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
-from sglang.srt.configs.hy_v4 import HYV4Config
+from sglang.srt.configs.hy_v4 import HYV4Config, HYV4VLConfig, HYV4VLVisionConfig
 from sglang.srt.configs.hy_v4_flash import HYV4FlashConfig, HYV4FlashTextConfig
 from sglang.srt.configs.inkling import (
     InklingAudioConfig,
@@ -80,6 +81,9 @@ from sglang.srt.configs.nano_nemotron_vl import (
 )
 from sglang.srt.configs.nemotron_h import NemotronHConfig, NemotronHPuzzleConfig
 from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
+from sglang.srt.configs.nemotron_shortcut import (  # noqa: F401  registers its layout
+    NemotronShortcutLayout,
+)
 from sglang.srt.configs.olmo3 import Olmo3Config
 from sglang.srt.configs.qwen3_5 import (
     Qwen3_5Config,
@@ -151,6 +155,7 @@ __all__ = [
     "InternS2PreviewConfig",
     "IQuestQ1Config",
     "FlintConfig",
+    "ErgoConfig",
     "IQuestQ1MTPConfig",
     "InternS2MobiusConfig",
     "InternS2MobiusTextConfig",
@@ -164,6 +169,8 @@ __all__ = [
     "GigaChat35Config",
     "GraniteMoeHybridConfig",
     "HYV4Config",
+    "HYV4VLConfig",
+    "HYV4VLVisionConfig",
     "HYV4FlashConfig",
     "HYV4FlashTextConfig",
     "MambaConfig",
