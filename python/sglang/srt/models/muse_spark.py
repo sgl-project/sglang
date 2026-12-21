@@ -1617,12 +1617,20 @@ class MuseSpark1xModel(nn.Module):
         elif layernorm_sp.layernorm_sp_enabled():
             # Scope CUTLASS collectives to Muse; leave the generic Qwen SP
             # path unchanged. Decode never calls the SP participant hooks.
+            from sglang.srt.layers.communication.sp_collective_gemm_workspace import (
+                SPCollectiveAGStager,
+            )
+
+            ag_stager = SPCollectiveAGStager(get_parallel().tp_group.device_group)
             for layer in self.layers:
                 linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
                 if not layer.is_moe_layer:
                     linears.extend([layer.mlp.gate_up_proj, layer.mlp.down_proj])
                 for linear in linears:
                     linear._sp_use_cutlass = True
+            for layer, next_layer in zip(self.layers[:-1], self.layers[1:]):
+                if layernorm_sp.sp_fused_matmul_eligible(next_layer.self_attn.qkv_proj):
+                    layer._sp_ag_next = (ag_stager, None)
             moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
             if moe_layers and not getattr(
                 get_parallel(), "enable_megamoe_for_layernorm_sp", False

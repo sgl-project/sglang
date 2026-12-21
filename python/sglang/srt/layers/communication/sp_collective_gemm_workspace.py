@@ -6,7 +6,11 @@ Grow outside graph capture and retain old generations for captured replay.
 import torch
 import torch.distributed as dist
 
-from sglang.kernels.ops.communication.sp_collective_gemm import _TILE_M, _TILE_N
+from sglang.kernels.ops.communication.sp_collective_gemm import (
+    _TILE_M,
+    _TILE_N,
+    _use_ag_cublas,
+)
 
 _workspaces = {}
 _retired_workspaces = []
@@ -41,6 +45,7 @@ class SPCollectiveGemmWorkspace:
             )
             self.flags = torch.zeros(self.world, dtype=torch.int32, device=device)
             self.copy_stream = torch.cuda.Stream(device=device)
+            self.copy_events = tuple(torch.cuda.Event() for _ in range(self.world - 1))
         else:
             if not self.handle.multicast_ptr:
                 raise RuntimeError(
@@ -67,6 +72,26 @@ class SPCollectiveGemmWorkspace:
                 for r in range(self.world)
             )
         self.handle.barrier(channel=0)
+
+
+class SPCollectiveAGStager:
+    """Lets the producer of the next AG input write it into the staging buffer.
+
+    Only valid when a TP collective runs between the previous AG call and the
+    producer, as in layernorm SP (column-parallel AG, then row-parallel RS).
+    """
+
+    def __init__(self, group):
+        self._group = group
+
+    def stage(self, x: torch.Tensor, _parity=None) -> torch.Tensor | None:
+        if x.ndim != 2:
+            return None
+        rows, width = x.shape
+        ws = _workspaces.get(("ag", self._group, width, x.dtype, x.device))
+        if ws is None or rows > ws.capacity or not _use_ag_cublas(x, ws.world):
+            return None
+        return ws.storage[:rows]
 
 
 def sp_collective_gemm_workspace(
