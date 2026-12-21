@@ -222,7 +222,20 @@ class MambaPoolHost(HostKVCache):
         self._init_slot_state_device_ptrs()
         self._init_write_back_staging_buffers()
         self.lock = threading.RLock()
+        self._host_memory_released = False
         self.clear()
+
+    def _host_buffer_attr_names(self) -> tuple[str, ...]:
+        return (
+            "kv_buffer",
+            "temporal_buffer",
+            "conv_buffer",
+            "slot_state_buffers",
+        )
+
+    def _rebuild_host_buffers(self) -> None:
+        self.kv_buffer = self.init_kv_buffer()
+        self._init_write_back_staging_buffers()
 
     def init_kv_buffer(self):
         _host_alloc = ALLOC_MEMORY_FUNCS[self._buffer_device.type]
@@ -296,16 +309,18 @@ class MambaPoolHost(HostKVCache):
                 )
         # Side state keeps its own dtype and its own slot axis (axis 0 of the
         # per-layer view the device pool yields).
-        self.slot_state_buffers = [
-            alloc_func(
-                (self.size,) + tuple(state.shape[1:]),
-                dtype=state.dtype,
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
+        # Keep earlier allocations reachable if a later side state fails.
+        self.slot_state_buffers = []
+        for state in self.slot_state_device_tensors:
+            self.slot_state_buffers.append(
+                alloc_func(
+                    (self.size,) + tuple(state.shape[1:]),
+                    dtype=state.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                )
             )
-            for state in self.slot_state_device_tensors
-        ]
         # destroy() unregisters via kv_buffer; without this list the pinned
         # registrations leak past the buffers' mmap. 0-element buffers
         # (conv-only models' temporal state) were never registered.
@@ -352,6 +367,8 @@ class MambaPoolHost(HostKVCache):
 
     @synchronized
     def clear(self):
+        if getattr(self, "_host_memory_released", False):
+            return
         self.free_slots = torch.arange(self.size, dtype=torch.int64)
         self.release_slots = []
         self.num_release_slots = 0

@@ -65,7 +65,15 @@ class PageInterleaveHostPool:
             need_sort=False,
         )
 
+    @synchronized
+    def resume_memory_occupation(self) -> None:
+        if self.host_pool._host_memory_released:
+            self.host_pool.resume_memory_occupation()
+            self.clear()
+
     def available_size(self) -> int:
+        if self.host_pool._host_memory_released:
+            return 0
         return self._slots.available_size()
 
     def least_full_class(self) -> int:
@@ -77,6 +85,8 @@ class PageInterleaveHostPool:
     ) -> Optional[torch.Tensor]:
         if need_size == 0:
             return torch.empty((0,), dtype=torch.int64)
+        if self.host_pool._host_memory_released:
+            return None
         assert start_owner is not None, (
             "sharded host slots must follow the owners of the device pages "
             "they back up; pass the first page's owner class"
