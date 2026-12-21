@@ -781,9 +781,8 @@ def _fused_moe_kernel_sequence(
         )
 
     down_block_shape = w2_block_shape or block_shape
-    # Use the 512-wide prefill range shared with the DeepGEMM BF16 tail.
     # Count routed rows before TMA padding so padding cannot promote decode
-    # batches into the prefill path. Both layouts retain the up-GEMM row order.
+    # batches into the prefill path.
     fuse_clamped_fp8 = (
         swiglu_limit == 10.0
         and _is_cuda
