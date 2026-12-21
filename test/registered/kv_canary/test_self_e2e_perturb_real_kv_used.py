@@ -10,7 +10,12 @@ from sglang.test.kv_canary.consts import SWA_POOL_SERVER_ARGS
 from sglang.test.kv_canary.e2e_base import CanaryE2EBase
 
 register_cuda_ci(est_time=196, stage="extra-a", runner_config="1-gpu-small")
-register_amd_ci(est_time=170, stage="extra-a", runner_config="1-gpu-small-amd")
+register_amd_ci(
+    est_time=170,
+    stage="extra-a",
+    runner_config="1-gpu-small-amd",
+    disabled="Static KV canary excludes ROCm in the first release (#57766)",
+)
 
 
 class _PerturbRealKvUsedBase(CanaryE2EBase):
@@ -59,6 +64,13 @@ class TestPerturbRealKvUsedSwaSwa(_PerturbRealKvUsedBase):
         *_PerturbRealKvUsedBase.extra_server_args,
         *SWA_POOL_SERVER_ARGS,
     )
+
+
+class TestPerturbRealKvUsedHybridLinearMla(_PerturbRealKvUsedBase):
+    """A byte flip in a latent row of a hybrid's full-attention layers."""
+
+    model_mode = "hybrid_linear_mla"
+    target_group = TargetGroupKind.FULL
 
 
 if __name__ == "__main__":

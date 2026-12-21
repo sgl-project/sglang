@@ -1208,6 +1208,15 @@ class SchedulerBatchResultProcessor:
         if result.output_ids is not None:
             return result.output_ids
         still_in_batch_rows = self._rows_still_in_batch(batch)
+        if (
+            step := getattr(batch, "prefix_step", None)
+        ) is not None and step.speculative:
+            step.output_starts = tuple(
+                len(req.output_ids) if live else -1
+                for req, live in zip(
+                    batch.launched_reqs, still_in_batch_rows, strict=True
+                )
+            )
         if result.copy_done is not None:
             result.copy_done.synchronize()
         next_token_ids = result.next_token_ids

@@ -170,6 +170,14 @@ class AttentionBackend(ABC):
         """Return token-major K/V buffers and physical slots for a fused writer."""
         return None
 
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        """Borrow the named pool’s rows through the last reader, or return None.
+
+        IDs must index the persistent pool, even if a kernel uses scratch. Never
+        return scheduler storage or infer the layout from the model name.
+        """
+        return None
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Eager entry point. Default = ``_out_graph(fb) + _in_graph(fb)``.
 

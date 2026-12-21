@@ -93,6 +93,7 @@ from sglang.srt.utils.weight_versions import (
 
 if TYPE_CHECKING:
     from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.kv_canary.prefix import ExpectedPrefix
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
@@ -706,6 +707,7 @@ class Req(ReqDllmMixin):
         self.spec_cap_lens_histogram: List[int] = []
 
         # The number of times this request has been retracted / preempted.
+        self.canary_prefix: ExpectedPrefix | None = None
         self.retraction_count = 0
         self.retraction_mb_id = None
 
@@ -1674,6 +1676,7 @@ class Req(ReqDllmMixin):
         self.lock = None
         self.swa_branching_seqlen = None
         self.extend_end = None
+        self.canary_prefix = None
         self.is_retracted = True
         self.retracted_stain = True
         self.input_token_logprobs = None

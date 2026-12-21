@@ -790,8 +790,29 @@ class Scheduler(
         self.maybe_init_retraction_backup_fence()
         self.emit_metrics_constants()
 
+        self._prefix_checker = None
+        self._canary_managers = ()
         if (c := self.tp_worker.model_runner.canary_manager) is not None:
+            from sglang.srt.kv_canary.prefix import PrefixChecker
+
             c.attach_radix_cache(self.tree_cache)
+            drafts = (
+                self.draft_worker._draft_model_runners()
+                if self.draft_worker is not None
+                else ()
+            )
+            self._canary_managers = (
+                c,
+                *(
+                    runner.canary_manager
+                    for runner in drafts
+                    if runner.canary_manager is not None
+                ),
+            )
+            if self.is_generation:
+                self._prefix_checker = PrefixChecker(
+                    c, (get_parallel().pp_rank, get_parallel().tp_rank)
+                )
 
         self.init_hisparse_coordinator()
 
@@ -6105,6 +6126,8 @@ class Scheduler(
         # Whether to run the profiler; a capture it starts here covers this step.
         self.profiler_manager._profile_batch_predicate(batch)
         batch.add_inflight_step()
+        if getattr(self, "_prefix_checker", None) is not None:
+            batch.prefix_step = self._prefix_checker.launch(batch)
         # A pool that hands freed pages out from the schedule stream keeps the
         # pages freed while this step's forward runs pending until processed.
         forward_steps = forward_steps_of(
@@ -6133,6 +6156,8 @@ class Scheduler(
     ) -> None:
         """The bookkeeping of every step once its result is processed."""
         self.invariant_checker.run(CheckPhase.RESULT, batch)
+        if getattr(batch, "prefix_step", None) is not None:
+            self._prefix_checker.consume(batch, result)
         batch.drop_inflight_step()
         # The pages freed while the forward ran join the free lists. Every
         # result processor has already synchronized an event recorded behind
@@ -6512,6 +6537,12 @@ class Scheduler(
                         batch_result = self.model_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
+                        if batch.prefix_step is not None:
+                            batch_result.prefix_observation = (
+                                self._prefix_checker.capture(
+                                    batch.prefix_step, async_copy=False
+                                )
+                            )
                         # Deferred decode graph I/O owns this step's relay.
                         if (
                             batch.spec_algorithm.is_none()
@@ -6680,6 +6711,13 @@ class Scheduler(
                 self.update_cache_from_scheduler(batch, batch_result)
                 self._copy_auxiliary_output_to_cpu(batch, batch_result)
 
+            if (
+                batch.prefix_step is not None
+                and not get_schedule().launches_before_result
+            ):
+                batch_result.prefix_observation = self._prefix_checker.capture(
+                    batch.prefix_step, async_copy=get_parallel().pp_size > 1
+                )
             if self.uocr_runtime is not None:
                 # Commit the overlap text before the next batch is built from this one.
                 self.uocr_runtime.after_forward(batch, chunked_req=self.chunked_req)
@@ -7167,6 +7205,11 @@ class Scheduler(
         # O(queue) get_loads for both sinks; the fully-idle publish runs
         # post-flush below.
         fully_idle = self.is_fully_idle()
+        if fully_idle:
+            if getattr(self, "_prefix_checker", None) is not None:
+                self._prefix_checker.drain()
+            for manager in getattr(self, "_canary_managers", ()):
+                manager.drain()
         if not fully_idle:
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
             now = time.monotonic()

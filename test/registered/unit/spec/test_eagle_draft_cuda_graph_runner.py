@@ -82,7 +82,9 @@ def _extend_runner(raw_bs, *, keep_hidden_in_place=False):
     runner.extend_seq_lens_cpu = [width] * 2
     runner.forward_mode = ForwardMode.DRAFT_EXTEND_V2
     runner.model_runner = SimpleNamespace(
-        model_config=SimpleNamespace(model_is_mrope=False), device_timer=None
+        model_config=SimpleNamespace(model_is_mrope=False),
+        device_timer=None,
+        canary_manager=None,
     )
     runner.draft_extend_attn_backend = SimpleNamespace(
         init_forward_metadata_out_graph=lambda fb_view: None,
@@ -311,6 +313,62 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                     self.assertEqual(order, ["replay", "event"])
                 else:
                     self.assertEqual(order, ["replay"])
+
+    def test_kv_canary_fences_draft_extend_after_its_resolve(self):
+        """The KV canary resolves inside the graph, at its head: draft extend
+        hands out its marker only if the graph recorded it after that resolve,
+        and otherwise an event after replay, never one before replay."""
+        cases = (
+            # (declared, canary resolved before the marker, reads after the
+            # forward, published)
+            (SharedReadEnds.IN_REPLAY, True, False, "marker"),
+            (SharedReadEnds.IN_REPLAY, False, False, "after replay"),
+            # A pre-replay backend's draft-extend graph records no marker.
+            (SharedReadEnds.PRE_REPLAY, True, False, "after replay"),
+            # The post-forward window perturbation reads after the replay.
+            (SharedReadEnds.IN_REPLAY, True, True, None),
+            (SharedReadEnds.PRE_REPLAY, True, True, None),
+        )
+        for declared, resolved_first, reads_after, published in cases:
+            with self.subTest(
+                declared=declared,
+                resolved_first=resolved_first,
+                reads_after=reads_after,
+            ):
+                runner, forward_batch, select_index = _extend_runner(1)
+                runner.model_runner.canary_manager = SimpleNamespace(
+                    reads_shared_tables_after_forward=reads_after
+                )
+                runner._runtime_optimization = True
+                runner._pd_reuse_needs_full_replay = False
+                marker_event = (
+                    object() if declared is SharedReadEnds.IN_REPLAY else None
+                )
+                runner.in_graph_metadata_prep_done = marker_event
+                runner._canary_reads_after_marker = not resolved_first
+                runner.draft_extend_attn_backend.shared_read_ends = lambda fm: declared
+                order = []
+                runner.device_module = SimpleNamespace(
+                    Event=lambda: SimpleNamespace(record=lambda: order.append("event"))
+                )
+                runner.kv_reuse_guard = None
+                out = SimpleNamespace(
+                    next_token_logits=torch.zeros((2, 4)),
+                    hidden_states=torch.zeros((2, 2)),
+                )
+                runner._replay_graph = lambda key, fb: order.append("replay") or out
+                runner.execute(forward_batch, select_index)
+                read_done = runner.model_runner.shared_read_done_event
+                if published is None:
+                    self.assertIsNone(read_done)
+                    self.assertEqual(order, ["replay"])
+                elif published == "marker":
+                    self.assertIs(read_done, marker_event)
+                    self.assertEqual(order, ["replay"])
+                else:
+                    self.assertIsNotNone(read_done)
+                    self.assertIsNot(read_done, marker_event)
+                    self.assertEqual(order, ["replay", "event"])
 
     def test_padded_replay_keeps_seq_lens_sum_consistent(self):
         # raw_bs=2 < CAPTURE_BS=4: the batch is padded with fake rows of length
