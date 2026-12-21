@@ -33,6 +33,14 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
+# Per-rank default pinned-host tier budget across all loaded H3 DiTs (GB).
+# Dual-DiT deployments (fl2va+ref2va) divide this equally so total host pin
+# remains <= 8.0 GB/rank even before dynamic host-memory reserve clamping.
+DEFAULT_ONLINE_ADALN_HOST_CACHE_GB: float = 8.0
+# Resident adaln_proj is ~24.2 GiB / tp_size while the online GPU slab is
+# ~2.30 GiB unsharded; beyond tp_size=8 the slab would exceed sharded weights.
+DEFAULT_ONLINE_ADALN_MAX_TP_SIZE: int = 8
+
 
 @dataclass
 class MiniMaxH3PipelineConfig(PipelineConfig):
@@ -133,6 +141,26 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             auto_enable_cfg_parallel=False,
             supports_cfg_parallel=False,
         )
+
+    def checkpoint_subfolder(self, server_args) -> str | None:
+        from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
+            MiniMaxH3Pipeline,
+        )
+
+        if server_args.model_variant:
+            try:
+                return MiniMaxH3Pipeline.model_subfolder_for_variant(
+                    server_args.model_variant
+                )
+            except ValueError:
+                return server_args.model_subfolder
+        # as the pipeline resolves it: FL2VA unless a subfolder is given or the
+        # path is a directory with its own model_index.json
+        if server_args.model_subfolder is not None or os.path.isfile(
+            os.path.join(server_args.model_path, "model_index.json")
+        ):
+            return server_args.model_subfolder
+        return MiniMaxH3Pipeline.default_model_subfolder
 
     def extra_dit_components(self, server_args) -> tuple[str, ...]:
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (
@@ -284,6 +312,73 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
                 f"the strict 4xH200 fl2va deployment; mismatches: {mismatches}"
             )
 
+    def _supports_auto_online_adaln(self, server_args) -> bool:
+        """Whether this pipeline variant can safely auto-enable online AdaLN."""
+        del server_args
+        return True
+
+    def _configure_online_adaln(self, server_args) -> None:
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            names_gguf_checkpoint,
+        )
+
+        if server_args.minimax_h3_adaln_online is None:
+            dit_components = ("transformer", *self.extra_dit_components(server_args))
+            weights_override = server_args.transformer_weights_path
+            is_gguf_override = bool(
+                weights_override
+                and names_gguf_checkpoint(os.path.expanduser(weights_override))
+            )
+            component_quant_ok = all(
+                server_args.component_quantizations.get(comp) is None
+                for comp in dit_components
+            )
+            residency_ok = all(
+                server_args.residency_mode(comp) != LAYERWISE_OFFLOAD
+                for comp in dit_components
+            )
+            if (
+                self._supports_auto_online_adaln(server_args)
+                and current_platform.is_cuda_alike()
+                and server_args.performance_mode != "manual"
+                and server_args.minimax_h3_adaln_cache_path is None
+                and server_args.admin_api_key is None
+                and server_args.lora_path is None
+                and not server_args.lora_paths
+                and not server_args.allow_request_lora_paths
+                and not server_args.comfyui_mode
+                and not server_args.use_fsdp_inference
+                and (server_args.tp_size or 1) <= DEFAULT_ONLINE_ADALN_MAX_TP_SIZE
+                and residency_ok
+                and server_args.quantization is None
+                and not server_args.quantization_overrides
+                and component_quant_ok
+                and not is_gguf_override
+            ):
+                server_args.minimax_h3_adaln_online = True
+                server_args.minimax_h3_adaln_online_auto = True
+                logger.info(
+                    "Auto-enabled MiniMax H3 online AdaLN rebuild to avoid keeping "
+                    "24.2 GiB of constant adaln_proj weights resident; pass "
+                    "--minimax-h3-adaln-online false to keep them resident."
+                )
+        if server_args.minimax_h3_adaln_online is None:
+            server_args.minimax_h3_adaln_online = False
+        if (
+            server_args.minimax_h3_adaln_online
+            and server_args.minimax_h3_adaln_host_cache_gb is None
+        ):
+            num_dits = 1 + len(self.extra_dit_components(server_args))
+            server_args.minimax_h3_adaln_host_cache_gb = (
+                DEFAULT_ONLINE_ADALN_HOST_CACHE_GB / num_dits
+            )
+
+    def _maybe_configure_online_adaln(self, server_args) -> None:
+        from sglang.multimodal_gen.runtime.server_args.server_args import ServerArgs
+
+        if isinstance(server_args, ServerArgs):
+            self._configure_online_adaln(server_args)
+
     def validate_server_args(self, server_args) -> None:
         # Reject known-inexact VAE modes before any large component download.
         self.vae_config.resolved_parallel_decode_mode()
@@ -325,6 +420,7 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
                 "aiter backend for the transformer"
             )
         if selected_backend is None:
+            self._maybe_configure_online_adaln(server_args)
             return
         if selected_backend is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
             attention_config = server_args.attention_backend_config or {}
@@ -387,6 +483,7 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             selected_attention_backend=selected_backend,
             attention_requirements=AttentionRequirements(packed_varlen=True),
         )
+        self._maybe_configure_online_adaln(server_args)
 
     def select_vae_weight_files(
         self,
@@ -516,6 +613,11 @@ class PikaH3FlexPipelineConfig(MiniMaxH3PipelineConfig):
     # Pika's reference audio decode step trims to the video's duration.
     trim_audio_to_video: bool = True
 
+    def _supports_auto_online_adaln(self, server_args) -> bool:
+        # Pika H3 Flex bundles a release LoRA adapter loaded in _load_config.
+        del server_args
+        return False
+
     def validate_server_args(self, server_args) -> None:
         # A BF16 merge rounds away about a third of the adapters' update (by
         # norm, under auto's 50% cutoff), so keep them unmerged like the
@@ -535,6 +637,11 @@ class PikaH3FlexPipelineConfig(MiniMaxH3PipelineConfig):
 @dataclass
 class PiH3PipelineConfig(MiniMaxH3PipelineConfig):
     """pi-H3: pi-Flow adapters of the AdaLN-pruned MiniMax-H3."""
+
+    def _supports_auto_online_adaln(self, server_args) -> bool:
+        # pi-H3 uses a pruned AdaLN curve table rather than native adaln_proj.
+        del server_args
+        return False
 
     def validate_quality_deployment(self, server_args) -> None:
         raise ValueError(

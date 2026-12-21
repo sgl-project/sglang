@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from array import array
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
@@ -10,7 +11,12 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     TreeLock,
 )
+from sglang.srt.mem_cache.common import (
+    drop_inflight_sampled_tail,
+    trims_inflight_sampled_tail,
+)
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance, tracking_up_to
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils.common import ceil_align
@@ -47,11 +53,19 @@ class SessionSlot:
     # Until the first turn finishes or is retracted, its checkpoints publish
     # the prompt into the tree and move the lock onto the deepest published node.
     publishes_prompt: bool = False
+    tree_namespace: tuple = ()
 
 
 def is_virtual_node(node: Any) -> bool:
     """A slot's stand-in node: locking it is a no-op."""
     return isinstance(node, _VirtualNode)
+
+
+def _tree_namespace(req: Req) -> tuple:
+    """What a request's radix keys are scoped by besides their tokens, read off
+    `RadixKey.from_req` so it follows the keys the tree stores."""
+    key = RadixKey.from_req(req, array("q"))
+    return (key.extra_key, key.cache_salt, key.media_identity)
 
 
 def _is_streaming(req: Optional[Req]) -> bool:
@@ -152,6 +166,11 @@ class StreamingSession:
             req.kv.mamba_cow_src_index = (
                 req.kv.mamba_ping_pong_track_buffer[position].unsqueeze(0).clone()
             )
+        # Under another key namespace (new media, another cache salt) a second
+        # tree path would own the session's pages twice.
+        req.shares_history = req.shares_history and (
+            _tree_namespace(req) == slot.tree_namespace
+        )
 
         # Streaming sessions are append-only (session_controller rollback
         # ensures turns always points to the last successful req).
@@ -208,7 +227,11 @@ class StreamingSession:
             req.finished_len if req.finished_len is not None else len(req.output_ids)
         )
         target = len(req.origin_input_ids) + finished_len
-        self._trim_overshoot(req, finished_len)
+        kv_end = None
+        if trims_inflight_sampled_tail(self.cache):
+            # As release_kv_cache: the next turn prefills the stop token.
+            kv_end = drop_inflight_sampled_tail(req, req.kv.kv_committed_len)
+        self._trim_overshoot(req, finished_len, kv_end=kv_end)
         if self._resumes_from_checkpoint(req.kv):
             self._end_at_checkpoint(req)
 
@@ -229,9 +252,10 @@ class StreamingSession:
     def checkpoints_into_tree(self, req: Req) -> bool:
         """Whether a checkpoint of ``req`` inserts into the tree: always outside
         a streaming turn, and in a turn only while its slot publishes the first
-        prompt (`try_checkpoint`). Reads only; callers may ask ahead."""
+        prompt (`try_checkpoint`) or the turn shares its history. Reads only;
+        callers may ask ahead."""
         slot = self.borrowed_slot(req)
-        return slot is None or slot.publishes_prompt
+        return slot is None or slot.publishes_prompt or req.shares_history
 
     def try_checkpoint(self, req: Req, *, up_to: int, **kwargs) -> bool:
         # A turn publishes nothing of its own, except the first prompt: the slot
@@ -258,7 +282,9 @@ class StreamingSession:
             return
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"
-        slot = SessionSlot(kv=req.kv, publishes_prompt=True)
+        slot = SessionSlot(
+            kv=req.kv, publishes_prompt=True, tree_namespace=_tree_namespace(req)
+        )
         self._lock_to_slot(req, slot)
         self.slots[session_id] = slot
 
@@ -350,10 +376,15 @@ class StreamingSession:
         self._free_kv_aligned(kv, prefix_len, kv.kv_allocated_len)
         kv.truncate(prefix_len)
 
-    def _trim_overshoot(self, req: Req, finished_len: int) -> None:
+    def _trim_overshoot(
+        self, req: Req, finished_len: int, kv_end: Optional[int] = None
+    ) -> None:
         """Spec v2 can commit past max_new_tokens; the next turn's input is
-        output_ids[:finished_len], so release the KV past it."""
+        output_ids[:finished_len], so release the KV past it, or past
+        ``kv_end`` if that is earlier."""
         target = len(req.origin_input_ids) + finished_len
+        if kv_end is not None:
+            target = min(target, kv_end)
         if self.cache.page_size > 1 and req.kv.max_evicted_seqlen > target:
             # Same hazard as the match-path rewind: the cursor must stay
             # page-aligned; the partial page is re-prefilled next turn.
