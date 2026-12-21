@@ -61,9 +61,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import AutoWeightsLoader, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.utils import AutoWeightsLoader, WeightsMapper
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 from sglang.srt.utils import get_device
 from sglang.srt.utils.custom_op import direct_register_custom_op
 
@@ -82,11 +82,9 @@ def can_enable_torch_compile(config: PretrainedConfig) -> bool:
             return False
     rope_params = getattr(text_config, "rope_parameters", None)
     if isinstance(rope_params, dict):
-        if isinstance(next(iter(rope_params.values()), None), dict):
-            return not any(
-                rp.get("rope_type") == "dynamic" for rp in rope_params.values()
-            )
-        if rope_params.get("rope_type") == "dynamic":
+        # Flat, or per layer type with None for layer types without RoPE.
+        layer_params = [rp for rp in rope_params.values() if isinstance(rp, dict)]
+        if any(rp.get("rope_type") == "dynamic" for rp in (rope_params, *layer_params)):
             return False
     return True
 
@@ -119,6 +117,8 @@ def _resolve_attention_backend_model_cls(config: PretrainedConfig):
     )
     if model_cls is not None:
         return model_cls
+    if not get_model().trust_remote_code:
+        return None
 
     auto_map = getattr(config, "auto_map", {}) or {}
     for key in ("AutoModel", "AutoModelForCausalLM"):
@@ -231,6 +231,11 @@ def _normalize_tp_style(style: str) -> Style:
         "colwiseparallel": "colwise",
         "packed_colwise": "colwise",
         "local_colwise": "colwise",
+        # transformers>=5: ColwiseParallel(output_layouts=Replicate()), i.e. a
+        # column-sharded linear whose output is all-gathered (lm_head plans).
+        "colwise_gather_output": "colwise_rep",
+        # transformers>=5: RowwiseParallel(input_layouts=Replicate()).
+        "rowwise_split_input": "rowwise_rep",
         "rowwiseparallel": "rowwise",
         "packed_rowwise": "rowwise",
         "local_rowwise": "rowwise",
@@ -620,7 +625,7 @@ class TransformersBase(nn.Module):
                 self.model: PreTrainedModel = AutoModel.from_config(
                     self.config,
                     torch_dtype=torch.get_default_dtype(),
-                    trust_remote_code=True,
+                    trust_remote_code=get_model().trust_remote_code,
                 )
         else:
             raise ValueError(
@@ -1141,6 +1146,11 @@ class EmbeddingMixin:
 class MoEMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+
+    def release_moe_layer_registry(self) -> None:
+        """Empty the module-level MoE layer registry, which keeps every layer and
+        its expert weights alive."""
+        _TRANSFORMERS_MOE_LAYERS.clear()
 
     @classmethod
     def get_model_config_for_expert_location(

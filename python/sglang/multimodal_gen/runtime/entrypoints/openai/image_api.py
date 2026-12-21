@@ -54,9 +54,11 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     select_output_variant,
     temp_dir_if_disabled,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.srt.observability.trace import extract_trace_headers
 from sglang.srt.utils.json_response import orjson_response
@@ -270,7 +272,13 @@ async def generations(
         )
     ext = choose_output_image_ext(output_format, request.background)
     prompt = await maybe_enhance_prompt(
-        raw_request, request.prompt, enabled=request.enhance_prompt, task="image"
+        raw_request,
+        request.prompt,
+        enabled=request.enhance_prompt,
+        task="image",
+        size=request.size,
+        width=request.width,
+        height=request.height,
     )
 
     write_output_files = (
@@ -304,6 +312,7 @@ async def generations(
             flow_shift=request_field_value(request, "flow_shift"),
             enable_teacache=request.enable_teacache,
             enable_cache_dit=request_extra_value(request, "enable_cache_dit"),
+            vae_decoder=request_extra_value(request, "vae_decoder"),
             cache_dit_params=request_extra_value(request, "cache_dit_params"),
             cfg_gate_step=request_extra_value(request, "cfg_gate_step"),
             attention_backend_override=request_extra_value(
@@ -312,6 +321,9 @@ async def generations(
             skip_softmax_params=request_extra_value(request, "skip_softmax_params"),
             lora=request_field_value(request, "lora"),
             step_precision=request_extra_value(request, "step_precision"),
+            ulysses_comm_quantization=request_extra_value(
+                request, "ulysses_comm_quantization"
+            ),
             quality=_runtime_sampling_quality(request.quality),
             output_compression=request.output_compression,
             output_quality=request.output_quality,
@@ -425,6 +437,7 @@ async def edits(
     output_compression: Optional[int] = Form(None),
     enable_teacache: Optional[bool] = Form(False),
     enable_cache_dit: Optional[bool] = Form(None),
+    vae_decoder: Optional[str] = Form(None),
     cache_dit_params: Optional[Json[dict]] = Form(None),
     enable_upscaling: Optional[bool] = Form(False),
     upscaling_model_path: Optional[str] = Form(None),
@@ -520,6 +533,7 @@ async def edits(
             num_inference_steps=num_inference_steps,
             enable_teacache=enable_teacache,
             enable_cache_dit=enable_cache_dit,
+            vae_decoder=vae_decoder,
             cache_dit_params=cache_dit_params,
             num_frames=num_frames,
             lora=lora,

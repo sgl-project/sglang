@@ -126,6 +126,13 @@ class UlyssesQKVFormat(ABC):
         Returns the [B, S, H / world, D] output ``forward`` would return.
         """
 
+    def exchange_output(self, output: torch.Tensor) -> torch.Tensor | None:
+        """Return ``attend``'s output to the sequence shards, [B, S / world, H, D].
+
+        None takes the BF16 output all-to-all.
+        """
+        return None
+
 
 class AttentionImpl(ABC, Generic[T]):
     @abstractmethod

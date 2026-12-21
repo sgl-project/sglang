@@ -15,9 +15,11 @@ from sglang.srt.layers.moe.topk import (
     apply_routing_simulation,
     routing_simulation_enabled,
 )
-from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang.srt.utils import get_device_sm
+
+_device_sm = get_device_sm()
 
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"

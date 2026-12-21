@@ -1,6 +1,8 @@
 """Where serving runs media preprocessing, and how many tokens an image takes."""
 
-from typing import List, Optional
+import logging
+import traceback
+from typing import Callable, List, Optional, TypeVar
 
 import torch
 from transformers import BaseImageProcessor
@@ -8,9 +10,20 @@ from transformers import BaseImageProcessor
 from sglang.srt import platforms
 from sglang.srt.utils import is_cpu, is_npu, is_xpu
 
+logger = logging.getLogger(__name__)
+T = TypeVar("T")
+
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+
+
+def _preprocessing_forced_onto_cpu(
+    *, rl_on_policy_target: Optional[str], mm_preprocessing_device: str
+) -> bool:
+    return (
+        _is_cpu or rl_on_policy_target is not None or mm_preprocessing_device == "cpu"
+    )
 
 
 def is_cuda_out_of_memory(exc: BaseException) -> bool:
@@ -24,11 +37,40 @@ def is_cuda_out_of_memory(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
 
 
+def retry_on_cpu_after_gpu_oom(
+    run: Callable[[], T],
+    run_on_cpu: Callable[[], T],
+    *,
+    device: Optional[str],
+    what: str,
+) -> T:
+    """Return `run()`, or `run_on_cpu()` if `run` runs out of memory on `device`.
+
+    None or a CPU `device` just runs `run`.
+    """
+    if device is None or torch.device(device).type == "cpu":
+        return run()
+    try:
+        return run()
+    except RuntimeError as error:
+        if not is_cuda_out_of_memory(error):
+            raise
+        # Its frames may also sit in a reference cycle, as a decode thread's
+        # future holds its own traceback; only their locals hold the tensors.
+        traceback.clear_frames(error.__traceback__)
+    # Retried outside the except block: its traceback keeps the failed
+    # attempt's GPU tensors alive, which empty_cache could not release.
+    logger.warning("%s ran out of GPU memory on %s; retrying on CPU", what, device)
+    platforms.current_platform.empty_cache()
+    return run_on_cpu()
+
+
 def preprocessing_competes_with_the_scheduler(
     processor,
     *,
     disable_fast_image_processor: bool,
     rl_on_policy_target: Optional[str],
+    mm_preprocessing_device: str,
 ) -> bool:
     """Whether image preprocessing contends with the serving accelerator.
 
@@ -36,7 +78,10 @@ def preprocessing_competes_with_the_scheduler(
     the same accelerator as the scheduler. A second preprocessing worker there
     adds device contention rather than CPU preprocessing parallelism.
     """
-    if _is_cpu or rl_on_policy_target is not None:
+    if _preprocessing_forced_onto_cpu(
+        rl_on_policy_target=rl_on_policy_target,
+        mm_preprocessing_device=mm_preprocessing_device,
+    ):
         return False
     if disable_fast_image_processor:
         return False
@@ -74,11 +119,20 @@ def resolve_auto_mm_processor_worker_num(
 
 
 def fast_image_processor_device(
-    processor, *, base_gpu_id: int, rl_on_policy_target: Optional[str]
+    processor,
+    *,
+    base_gpu_id: int,
+    rl_on_policy_target: Optional[str],
+    mm_preprocessing_device: str,
 ) -> Optional[str]:
     """The device for the fast image processor, or None to leave it unset."""
-    if _is_cpu or rl_on_policy_target is not None:
+    if _preprocessing_forced_onto_cpu(
+        rl_on_policy_target=rl_on_policy_target,
+        mm_preprocessing_device=mm_preprocessing_device,
+    ):
         return "cpu"
+    if mm_preprocessing_device == "cuda":
+        return f"cuda:{base_gpu_id}"
     if _is_xpu:
         return "xpu"
     if _is_npu:

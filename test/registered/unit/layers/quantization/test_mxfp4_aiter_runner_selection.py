@@ -79,6 +79,7 @@ class TestMxfp4AiterRunnerSelection(CustomTestCase):
         layer.hidden_size = _HIDDEN
         layer.intermediate_size_per_partition = _INTERMEDIATE
         layer.num_local_experts = _EXPERTS
+        layer.moe_runner_config = MoeRunnerConfig(activation="silu")
         method.create_weights(
             layer,
             num_experts=_EXPERTS,
@@ -86,7 +87,7 @@ class TestMxfp4AiterRunnerSelection(CustomTestCase):
             intermediate_size_per_partition=_INTERMEDIATE,
             params_dtype=torch.bfloat16,
         )
-        method.create_moe_runner(layer, MoeRunnerConfig(activation="silu"))
+        method.create_moe_runner(layer, layer.moe_runner_config)
         self.assertEqual(method.runner.runner_backend.is_aiter(), expect_aiter)
         return method, layer, expect_aiter
 
