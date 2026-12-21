@@ -424,3 +424,69 @@ def widen_pair_i64(
             a, b, oa, ob, n, BLOCK=block, num_warps=4
         )
     return oa, ob
+
+
+@triton.jit
+def _expand_same_length_kernel(
+    seq_lens_ptr,
+    req_ptr,
+    casual_ptr,
+    rep_ptr,
+    seq_out_ptr,
+    extend_out_ptr,
+    n,
+    seq_offset,
+    QO: tl.constexpr,
+    PER_REQUEST: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    t = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = t < n
+    b = t // QO
+    seq = tl.load(seq_lens_ptr + b, mask=mask, other=0) + seq_offset
+    tl.store(casual_ptr + t, (seq - (QO - 1) + t % QO).to(tl.int32), mask=mask)
+    tl.store(rep_ptr + t, tl.load(req_ptr + b, mask=mask, other=0), mask=mask)
+    if PER_REQUEST:
+        first = mask & (t % QO == 0)
+        tl.store(seq_out_ptr + b, seq, mask=first)
+        tl.store(extend_out_ptr + b, tl.maximum(tl.minimum(seq, QO), 1), mask=first)
+
+
+def expand_same_length(
+    seq_lens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    qo_len: int,
+    seq_offset: int = 0,
+    per_request: bool = False,
+):
+    """The qo_len causal rows of each request in one launch: int32 ``(seq_lens + seq_offset)[:, None]
+    + arange(-qo_len + 1, 1)`` flattened, and ``req_pool_indices.repeat_interleave(qo_len)``.
+    ``per_request`` also returns ``seq_lens + seq_offset`` and ``min(qo_len, seq_lens + seq_offset)`` clamped
+    to >= 1 (the verify's uniform extend lengths), both in seq_lens' dtype."""
+    assert seq_lens.dim() == req_pool_indices.dim() == 1
+    assert seq_lens.stride(0) == 1 and req_pool_indices.stride(0) == 1
+    bs = seq_lens.shape[0]
+    n = bs * qo_len
+    casual = torch.empty(n, dtype=torch.int32, device=seq_lens.device)
+    rep = torch.empty(n, dtype=req_pool_indices.dtype, device=seq_lens.device)
+    seq_out = torch.empty_like(seq_lens) if per_request else None
+    extend_out = torch.empty_like(seq_lens) if per_request else None
+    if n:
+        block = min(1024, triton.next_power_of_2(n))
+        _expand_same_length_kernel[(triton.cdiv(n, block),)](
+            seq_lens,
+            req_pool_indices,
+            casual,
+            rep,
+            seq_out,
+            extend_out,
+            n,
+            seq_offset,
+            QO=qo_len,
+            PER_REQUEST=per_request,
+            BLOCK=block,
+            num_warps=4,
+        )
+    if per_request:
+        return casual, rep, seq_out, extend_out
+    return casual, rep

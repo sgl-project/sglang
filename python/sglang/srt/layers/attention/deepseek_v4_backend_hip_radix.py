@@ -22,6 +22,7 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.dsv4.attn_glue_hip import (
     expand_index_page_table,
+    expand_same_length,
     low_ratio_compression_metadata,
     mask_indices_by_length,
     page_table_from_req_to_token,
@@ -1512,13 +1513,11 @@ class DeepseekV4HipRadixBackend(
         assert out_cache_loc.shape[0] >= num_tokens, (
             f"{out_cache_loc.shape=} holds fewer than {num_tokens=} block slots"
         )
-        seq_lens_casual, req_pool_indices_repeated = (
-            self.expand_extend_with_same_length(
-                bs=batch_size,
-                qo_len=block_size,
-                seq_lens=seq_lens + block_size,
-                req_pool_indices=req_pool_indices,
-            )
+        seq_lens_casual, req_pool_indices_repeated = expand_same_length(
+            seq_lens.contiguous(),
+            req_pool_indices.contiguous(),
+            block_size,
+            seq_offset=block_size,
         )
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
@@ -1549,21 +1548,28 @@ class DeepseekV4HipRadixBackend(
         out_cache_loc = raw_metadata.out_cache_loc
 
         bs, num_draft_tokens = len(seq_lens), self.target_verify_num_draft_tokens
-        seq_lens = seq_lens + num_draft_tokens
         extend_seq_lens = raw_metadata.extend_seq_lens
         if extend_seq_lens is None or extend_seq_lens.numel() != bs:
-            extend_seq_lens = torch.full_like(seq_lens, num_draft_tokens)
+            seq_lens_casual, req_pool_indices_repeated, seq_lens, extend_seq_lens = (
+                expand_same_length(
+                    seq_lens,
+                    req_pool_indices,
+                    num_draft_tokens,
+                    seq_offset=num_draft_tokens,
+                    per_request=True,
+                )
+            )
         else:
+            seq_lens = seq_lens + num_draft_tokens
             extend_seq_lens = extend_seq_lens.to(
                 device=seq_lens.device, dtype=seq_lens.dtype
             )
-        extend_seq_lens = torch.minimum(extend_seq_lens, seq_lens).clamp_min_(1)
-
-        seq_lens_casual, req_pool_indices_repeated = (
-            self.expand_extend_with_same_length(
-                bs, num_draft_tokens, seq_lens, req_pool_indices
+            extend_seq_lens = torch.minimum(extend_seq_lens, seq_lens).clamp_min_(1)
+            seq_lens_casual, req_pool_indices_repeated = (
+                self.expand_extend_with_same_length(
+                    bs, num_draft_tokens, seq_lens, req_pool_indices
+                )
             )
-        )
         need_compress = self.need_compress
         core_attn_metadata = self.make_core_attn_metadata(
             req_to_token=self.req_to_token,
@@ -3828,15 +3834,11 @@ class DeepseekV4HipRadixBackend(
         seq_lens: torch.Tensor,
         req_pool_indices: torch.Tensor,
     ):
-        seq_lens_casual = seq_lens[:, None] + torch.arange(
-            -qo_len + 1, 1, **self.cuda_int32_kwargs
+        assert seq_lens.shape[0] == bs
+        # int32 rows: make_core_attn_metadata narrows them first thing
+        return expand_same_length(
+            seq_lens.contiguous(), req_pool_indices.contiguous(), qo_len
         )
-        seq_lens_casual = seq_lens_casual.flatten()
-        idx_to_req_repeated = torch.arange(
-            bs, **self.cuda_int32_kwargs
-        ).repeat_interleave(qo_len)
-        req_pool_indices_repeated = req_pool_indices[idx_to_req_repeated]
-        return seq_lens_casual, req_pool_indices_repeated
 
     def make_core_attn_metadata(
         self,
