@@ -96,7 +96,6 @@ from sglang.srt.utils.device import (
     async_h2d_tensor,
     is_cpu,
     is_gfx1250_supported,
-    is_hip,
     is_npu,
     is_pin_memory_available,
     use_intel_amx_backend,
@@ -1764,7 +1763,7 @@ class LogitsProcessor(nn.Module):
                 device=local.device,
             )
             group.all_gather_into_tensor(gathered.view(-1, 2), local)
-        if is_hip():
+        if gathered.is_cuda:
             return merge_row_argmax_shards(gathered)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
