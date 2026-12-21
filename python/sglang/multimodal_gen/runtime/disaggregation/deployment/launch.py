@@ -26,7 +26,7 @@ from sglang.multimodal_gen.runtime.utils.common import parse_tcp_host_port
 
 def launch_stage_deployment(server_args: ServerArgs):
     # the launcher owns process startup and shutdown; reuse it rather than fork it
-    from sglang.multimodal_gen.runtime import launch_server as launcher
+    from sglang.multimodal_gen.runtime.entrypoints import launch_server as launcher
 
     if server_args.disagg_timeout <= 0 or server_args.disagg_max_slots_per_instance < 1:
         raise ValueError("Deployment timeout and capacity must be positive")
