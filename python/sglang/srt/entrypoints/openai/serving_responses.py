@@ -132,11 +132,12 @@ from sglang.srt.entrypoints.search.web_tools import (
     extract_responses_web_tool_config,
     parse_tool_arguments,
 )
+from sglang.srt.function_call import muse_glimmer_format as muse
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.managers.io_struct import GenerateReqInput
-from sglang.srt.parser.reasoning_parser import ReasoningParser
+from sglang.srt.parser.reasoning_parser import MuseGlimmerDetector, ReasoningParser
 from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
     ResponseTemplateToolDetector,
@@ -1704,6 +1705,15 @@ class OpenAIServingResponses(OpenAIServingChat):
             if required_json and content:
                 content, calls = self._parse_required_tool_json(content)
             incomplete_calls = set()
+        elif (
+            self.reasoning_parser == "muse"
+            and self.tool_call_parser in (None, "muse")
+            and muse.EOM in final_output
+            and not (request.chat_template_kwargs or {}).get("force_nonempty_content")
+        ):
+            return self._muse_output_items(
+                request, final_output, chat_tools, output_logprobs
+            )
         else:
             reasoning_content, content, calls, incomplete_calls = (
                 self._parse_text_output(
@@ -1722,6 +1732,58 @@ class OpenAIServingResponses(OpenAIServingChat):
             incomplete_calls,
             output_logprobs,
         )
+
+    def _muse_output_items(
+        self,
+        request: ResponsesRequest,
+        final_output: str,
+        chat_tools: list[Tool],
+        output_logprobs: Optional[list],
+    ) -> list:
+        # A turn-wide parse puts all thoughts and updates before all
+        # calls. Feed one Muse message at a time through the stream
+        # detectors so even a truncated tool body stays in its channel.
+        parser = (
+            FunctionCallParser(
+                chat_tools, "muse", tool_choice=request.effective_tool_choice()
+            )
+            if self.tool_call_parser and self._tool_parsing_active(request, chat_tools)
+            else None
+        )
+        items = []
+        last_text = None
+        messages = final_output.split(muse.EOM)
+        for index, message in enumerate(messages):
+            last = index == len(messages) - 1
+            reasoner = ReasoningParser(
+                "muse", request=request, tool_call_parser_active=parser is not None
+            )
+            thought, text = reasoner.parse_stream_chunk(
+                message if last else message + muse.EOM
+            )
+            if last:
+                end_thought, end_text = reasoner.parse_stream_end()
+                thought = (thought or "") + (end_thought or "")
+                text = (text or "") + (end_text or "")
+            calls = []
+            if parser is not None:
+                text, calls = parser.parse_stream_chunk(text or "")
+                if last:
+                    tail, more_calls = parser.parse_stream_end()
+                    text += tail
+                    calls.extend(more_calls)
+            for item in self._output_items(request, thought, text, calls, set(), None):
+                if isinstance(item, ResponseOutputMessage):
+                    if message.partition(muse.MESSAGE)[0].endswith(
+                        f"to={muse.COMMENTARY_RECIPIENT}"
+                    ):
+                        item.phase = "commentary"
+                    last_text = item.content[0]
+                items.append(item)
+        # Logprobs cover the entire generation. Return them once.
+        if last_text is not None:
+            last_text.logprobs = output_logprobs
+        return items
 
     def _parse_text_output(
         self,
@@ -3198,7 +3260,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                 event_type = payload["type"]
                 item_type = payload.get("item", {}).get("type")
                 opens_item = event_type == "response.output_item.added"
-                if pending or (opens_item and item_type == "message"):
+                if pending or (
+                    opens_item
+                    and item_type == "message"
+                    and payload["item"].get("phase") != "commentary"
+                ):
                     pending.append(payload)
                     tool_follows = opens_item and item_type in CLIENT_CALL_ITEMS
                     terminal = event_type in (
@@ -3348,6 +3414,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             else None
         )
 
+        detector = reasoning_parser_obj.detector if reasoning_parser_obj else None
+        muse = detector if isinstance(detector, MuseGlimmerDetector) else None
         current_output_index = -1
         reasoning_state = {
             "open": False,
@@ -3372,7 +3440,6 @@ class OpenAIServingResponses(OpenAIServingChat):
         total_tokens_meta = 0
         reasoning_tokens_meta = 0
         finish_reason: Optional[dict[str, Any]] = None
-        flushed = False
         # Template parsers can finalize what an aborted generation produced.
         flushes_on_abort = (
             reasoning_parser_obj is not None
@@ -3384,7 +3451,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             and not isinstance(tool_parser, JsonArrayParser)
             and isinstance(tool_parser.detector, ResponseTemplateToolDetector)
         )
-        stream_offset = 0
         incremental = get_serving().incremental_streaming_output
         generated_parts: list[str] = []
 
@@ -3487,6 +3553,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             item_id = f"msg_{random_uuid()}"
             message_state.update(
                 open=True,
+                phase="commentary" if muse and muse.is_commentary else "final_answer",
                 item_id=item_id,
                 output_index=current_output_index,
                 text="",
@@ -3506,7 +3573,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 role="assistant",
                 content=[text_content],
                 status="completed",
-                phase="final_answer",
+                phase=message_state["phase"],
             )
             events = [
                 _send_event(
@@ -3656,7 +3723,12 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         if step_segments is not None:
             result_generator = _iter_segments(result_generator)
-        try:
+
+        async def _parsed_chunks():
+            nonlocal prompt_tokens, completion_tokens, cached_tokens
+            nonlocal total_tokens_meta, reasoning_tokens_meta, finish_reason
+            stream_offset = 0
+            flushed = False
             async for ctx in result_generator:
                 if isinstance(ctx, dict):
                     chunk = ctx
@@ -3716,6 +3788,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                     flushed = flushed or flush
 
                     if reasoning_parser_obj is not None:
+                        if muse is not None:
+                            messages, delta = muse.split_streaming_messages(delta)
+                            for message in messages:
+                                part = reasoning_parser_obj.parse_stream_chunk(message)
+                                yield (*part, [], False, True)
                         reasoning_chunk, delta = (
                             reasoning_parser_obj.parse_stream_chunk(delta)
                         )
@@ -3731,7 +3808,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                                 delta = (delta or "") + end_normal
                     else:
                         reasoning_chunk = None
+                yield reasoning_chunk, delta, token_calls, flush, False
 
+        try:
+            async for (
+                reasoning_chunk,
+                delta,
+                token_calls,
+                flush,
+                ended,
+            ) in _parsed_chunks():
                 if reasoning_chunk:
                     if not reasoning_state["open"]:
                         if message_state["open"]:
@@ -3816,7 +3902,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     if not inline_think_splitter.in_reasoning:
                         inline_think_splitter = None
 
-                if not inline_prefix and not delta and not flush and not token_calls:
+                if not (inline_prefix or delta or flush or token_calls or ended):
                     continue
 
                 # Each segment is (text, calls); segments are in generation
@@ -3995,7 +4081,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                         role="assistant",
                                         content=[],
                                         status="in_progress",
-                                        phase="final_answer",
+                                        phase=message_state["phase"],
                                     ),
                                 )
                             )
@@ -4044,6 +4130,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                     for ev in _emit_normal_text():
                         yield ev
                     for ev in _emit_tool_calls(opening):
+                        yield ev
+                if ended:
+                    for ev in _close_message_item():
                         yield ev
         except Exception as e:
             logger.exception(

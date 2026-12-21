@@ -238,6 +238,25 @@ class TestMuseGlimmerDetector(CustomTestCase):
 
     # ---- integration with the reasoning parser ----------------------------
 
+    def test_streamed_commentary_between_calls_keeps_its_position(self):
+        raw = (
+            f" to=get_weather<|message|>{atem('get_weather', city='Paris')}<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Now Tokyo.<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>"
+            f"{atem('get_weather', city='Tokyo')}"
+        )
+        for width in (1, 64, len(raw)):
+            with self.subTest(width=width):
+                parser = FunctionCallParser(self.tools, "muse")
+                output = []
+                for i in range(0, len(raw), width):
+                    for text, calls in parser.parse_stream_segments(
+                        raw[i : i + width], finished=i + width >= len(raw)
+                    ):
+                        output.append(text)
+                        output.extend(json.loads(c.parameters)["city"] for c in calls)
+                self.assertEqual("".join(output), "ParisNow Tokyo.Tokyo")
+
     def test_pipeline_with_reasoning_parser(self):
         """The real serving order: reasoning parser first, then this detector."""
         raw = (

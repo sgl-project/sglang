@@ -48,6 +48,37 @@ RESPONSE_TEMPLATE = {
 
 
 class NonHarmonyStreamTestCase(CustomTestCase):
+    def test_muse_commentary_is_separate_from_the_final_answer(self):
+        serving = make_serving()
+        serving.reasoning_parser = serving.tool_call_parser = "muse"
+        text = (
+            " to=commentary<|message|>Checking.<|eom|>"
+            "<|start|>assistant to=user<|message|>Done."
+        )
+        for tools in ([], [{"type": "function", "name": "lookup"}]):
+            for split in (0, text.index("<|eom|>") + 3):
+                with self.subTest(tools=tools, split=split):
+                    request = ResponsesRequest(
+                        model="x", input="hi", stream=True, store=False, tools=tools
+                    )
+                    chunks = [engine_chunk(text[:split])] if split else []
+                    chunks.append(engine_chunk(text, 12, finish=True))
+                    events = event_payloads(StreamFixture(serving, request).run(chunks))
+                    output = events[-1]["response"]["output"]
+                    self.assertEqual(
+                        [item["content"][0]["text"] for item in output],
+                        ["Checking.", "Done."],
+                    )
+                    for kind in ("added", "done"):
+                        self.assertEqual(
+                            [
+                                e["item"]["phase"]
+                                for e in events
+                                if e["type"] == f"response.output_item.{kind}"
+                            ],
+                            ["commentary", "final_answer"],
+                        )
+
     def test_reasoning_content_part_lifecycle_matches_terminal_output(self):
         for finish_reason, status, suffix in (
             ({"type": "stop"}, "completed", "</think>answer"),
@@ -596,6 +627,25 @@ class MultiToolCallStreamingOrderTestCase(CustomTestCase):
             if t == "response.output_item.done"
             and p["item"].get("type") == "function_call"
         ]
+
+    def test_muse_reasoning_between_calls(self):
+        """A single delta used to move the thought ahead of the first call."""
+        self.serving.reasoning_parser = self.serving.tool_call_parser = "muse"
+        call = (
+            ' to=lookup<|message|><atem:function_calls><atem:invoke name="lookup">'
+            "</atem:invoke></atem:function_calls>"
+        )
+        turn = (
+            call
+            + "<|eom|><|start|>assistant to=self<|message|>Next city"
+            + "<|eom|><|start|>assistant"
+            + call
+        )
+        seq = self._seq([turn], "lookup")
+        self.assertEqual(
+            self._added(seq),
+            [(0, "function_call"), (1, "reasoning"), (2, "function_call")],
+        )
 
     def test_prior_tool_call_done_before_next_added(self):
         full = self.weather + "\n" + self.time

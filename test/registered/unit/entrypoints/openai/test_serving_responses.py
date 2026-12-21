@@ -1289,6 +1289,46 @@ class OutputItemsTestCase(CustomTestCase):
             ],
         )
 
+    def test_muse_buffered_output_keeps_message_order(self):
+        serving = self.serving
+        serving.reasoning_parser = serving.tool_call_parser = "muse"
+        call = (
+            " to=get_weather<|message|><atem:function_calls>"
+            '<atem:invoke name="get_weather"></atem:invoke></atem:function_calls>'
+        )
+        update = " to=commentary<|message|>Checking."
+        thought = " to=self<|message|>Next city"
+        answer = " to=user<|message|>Done."
+        for messages, expected in (
+            (
+                [call, update, thought, call],
+                ["function_call", "commentary", "reasoning", "function_call"],
+            ),
+            ([update, answer], ["commentary", "final_answer"]),
+            (
+                [call, thought, " to=get_weather<|message|><atem"],
+                ["function_call", "reasoning"],
+            ),
+            (
+                [call, thought, call, " to=get_weather<|message|><atem"],
+                ["function_call", "reasoning", "function_call"],
+            ),
+        ):
+            with self.subTest(expected=expected):
+                items = serving._make_response_output_items(
+                    self._function_tool_request(),
+                    "<|eom|><|start|>assistant".join(messages),
+                    serving.tokenizer_manager.tokenizer,
+                    require_reasoning=True,
+                )
+                self.assertEqual(
+                    [
+                        item.phase if item.type == "message" else item.type
+                        for item in items
+                    ],
+                    expected,
+                )
+
     def test_k2_output_parser_reuses_effective_template_effort(self):
         from sglang.srt.entrypoints.openai.protocol import (
             ChatCompletionRequest,

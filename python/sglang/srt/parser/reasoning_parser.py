@@ -2608,6 +2608,7 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         self._pending_reasoning = ""
         self._tool_call_parser_active = tool_call_parser_active
         self._saw_reasoning_block = False
+        self.is_commentary = False
         # With constrained output the visible content is the constrained answer
         # alone, so `to=commentary` updates are returned as reasoning instead.
         self._reasoning_recipients = (
@@ -2661,6 +2662,8 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
                 header = self._buffer[:idx]
                 m = RECIPIENT_RE.search(header)
                 self._recipient = m.group(1) if m else "user"
+                # Responses needs the phase even if this chunk also closes the body.
+                self.is_commentary = self._recipient == COMMENTARY_RECIPIENT
                 self._buffer = self._buffer[idx + len(MESSAGE) :]
                 self._in_body = True
                 if self._sink(self._recipient) == "reasoning":
@@ -2728,6 +2731,19 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         return self._maybe_apply_force_nonempty_content(
             StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
         )
+
+    def split_streaming_messages(self, new_text: str) -> Tuple[List[str], str]:
+        """Separate complete Muse messages from the remaining stream delta.
+
+        A held marker prefix may complete an EOM in the new chunk. In that
+        case return it with the first message instead of consuming it twice.
+        """
+        text = self._buffer + new_text
+        if EOM not in text:
+            return [], new_text
+        self._buffer = ""
+        *messages, tail = text.split(EOM)
+        return [message + EOM for message in messages], tail
 
     def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
         self._buffer += new_text
