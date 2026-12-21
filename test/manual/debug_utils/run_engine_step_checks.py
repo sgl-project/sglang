@@ -1,4 +1,4 @@
-"""Measure long decode twice per setting and replay one four-request step on one GPU."""
+"""Measure long decode and replay full and padded decode batches on one GPU."""
 
 import json
 import os
@@ -45,6 +45,45 @@ def measure():
     return {key: result[key] for key in ("output_throughput", "mean_tpot_ms")}
 
 
+def record_step(path, rng, name, lengths):
+    rids = [f"{name}-{i}" for i in range(len(lengths))]
+    response = requests.post(
+        DEFAULT_URL_FOR_TEST + "/generate",
+        json={
+            "rid": rids,
+            "input_ids": [rng.choices(range(1000, 20000), k=n) for n in lengths],
+            "sampling_params": {
+                "temperature": 0,
+                "max_new_tokens": 32,
+                "ignore_eos": True,
+            },
+        },
+        timeout=120,
+    )
+    response.raise_for_status()
+
+    # After 16 generated tokens, decode consumes token 16 and predicts 17.
+    seq_lens = [n + 16 for n in lengths]
+    target = next(
+        (
+            row
+            for row in records(path)
+            if row.get("mode") == "DECODE"
+            and row["rids"] == rids
+            and row["seq_lens"] == seq_lens
+        ),
+        None,
+    )
+    assert target is not None, (
+        f"Expected {name} requests in one decode step at {seq_lens}"
+    )
+    assert target["graph_size"] == 4, (
+        f"{name}: expected bucket 4, got {target['graph_size']}"
+    )
+    assert target["tokens"] == [out["output_ids"][16] for out in response.json()]
+    return target["step"]
+
+
 def main():
     results = {}
     with tempfile.TemporaryDirectory(dir="/dev/shm") as tmp:
@@ -74,42 +113,16 @@ def main():
                 results[setting] = [measure(), measure()]
                 if setting == "on":
                     rng = random.Random(42)
-                    rids = [f"long-{i}" for i in range(4)]
-                    response = requests.post(
-                        DEFAULT_URL_FOR_TEST + "/generate",
-                        json={
-                            "rid": rids,
-                            "input_ids": [
-                                rng.choices(range(1000, 20000), k=4096) for _ in rids
-                            ],
-                            "sampling_params": {
-                                "temperature": 0,
-                                "max_new_tokens": 32,
-                                "ignore_eos": True,
-                            },
-                        },
-                        timeout=120,
-                    )
-                    response.raise_for_status()
+                    steps = [
+                        record_step(path, rng, "long", [4096] * 4),
+                        record_step(path, rng, "padded", [128, 512, 2048]),
+                    ]
             finally:
                 terminate_and_kill_process_tree(server)
 
         print(json.dumps(results, indent=2))
-        # After 16 generated tokens, decode consumes token 16 and predicts 17.
-        target = next(
-            (
-                row
-                for row in records(path)
-                if row.get("mode") == "DECODE"
-                and row["rids"] == rids
-                and row["seq_lens"] == [4096 + 16] * 4
-            ),
-            None,
-        )
-        assert target is not None, "Expected all four requests in the same decode step"
-        assert target["graph_size"] == 4
-        assert target["tokens"] == [out["output_ids"][16] for out in response.json()]
-        replay(path, target["step"], MODEL)
+        for step in steps:
+            replay(path, step, MODEL)
 
 
 if __name__ == "__main__":
