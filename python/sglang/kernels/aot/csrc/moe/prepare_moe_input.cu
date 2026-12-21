@@ -2,6 +2,7 @@
 #include <cudaTypedefs.h>
 #include <torch/all.h>
 
+#include <algorithm>
 #include <flashinfer/vec_dtypes.cuh>
 #include <iostream>
 
@@ -106,7 +107,8 @@ void get_moe_prepare_input_caller(
   auto options_int32 = torch::TensorOptions().dtype(torch::kInt32).device(topk_ids.device());
   torch::Tensor atomic_buffer = torch::zeros(num_experts, options_int32);
 
-  uint32_t num_threads = static_cast<uint32_t>(min(THREADS_PER_EXPERT, topk_ids.numel()));
+  // Even empty batches need one thread per expert to write the problem sizes.
+  uint32_t num_threads = std::clamp<int64_t>(topk_ids.numel(), 1, THREADS_PER_EXPERT);
   uint32_t num_blocks = static_cast<uint32_t>(num_experts);
 
   compute_problem_sizes<<<num_blocks, num_threads, 0, stream>>>(
@@ -222,7 +224,9 @@ DECLARE_SHUFFLE_ROWS(uint8_t);
 
 #define DTYPE_DISPATCH_CASE(T, CUDA_T) \
   case T:                              \
-    SHUFFLE_ROWS(CUDA_T);              \
+    if (num_dst_rows > 0) {            \
+      SHUFFLE_ROWS(CUDA_T);            \
+    }                                  \
     break;
 
 void shuffle_rows_caller(
