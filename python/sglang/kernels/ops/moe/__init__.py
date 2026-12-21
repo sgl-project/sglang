@@ -82,6 +82,12 @@ register_op(
     spec.CUDA_ONLY,
     module="ep_moe_kernels",
 )
+register_op(
+    "moe.relu2_row_masked",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="ep_moe_kernels",
+)
 
 
 def moe_align_block_size(

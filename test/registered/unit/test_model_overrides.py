@@ -3450,6 +3450,95 @@ class TestErgoServingBundle(CustomTestCase):
         )
         self.assertEqual(resolution_result(sa, "moe_a2a_backend"), "none")
 
+    def _resolve_ergo_with_platform(
+        self, kw: dict, hf_config, *, is_sm90: bool, is_sm100: bool
+    ):
+        from sglang.srt.server_args import ServerArgs
+
+        tok = SimpleNamespace(control_protocol=object())
+        with (
+            override_platform(is_cuda=True, is_sm90=is_sm90, is_sm100=is_sm100),
+            patch(
+                "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer",
+                return_value=tok,
+            ),
+        ):
+            sa = ServerArgs(model_path="dummy", **kw)
+            sa.resolve_once()
+            decls = collect_model_override_declarations(
+                "ErgoForCausalLM", sa, hf_config
+            )
+            validate_declarations(sa, decls)
+            sa._resolved_overrides.extend(decls)
+        return sa
+
+    def test_sm90_mxfp4_marlin_overrides(self):
+        hf_cfg = SimpleNamespace(quantization_config={"quant_method": "mxfp4"})
+        sa_sm90 = self._resolve_ergo_with_platform(
+            {"tp_size": 8, "ep_size": 8},
+            hf_cfg,
+            is_sm90=True,
+            is_sm100=False,
+        )
+        self.assertEqual(resolution_result(sa_sm90, "moe_runner_backend"), "marlin")
+        self.assertEqual(resolution_result(sa_sm90, "moe_a2a_backend"), "none")
+
+        # SM90 DP attention with all-reduce EP is enabled (#58158).
+        sa_sm90_dp = self._resolve_ergo_with_platform(
+            {"tp_size": 8, "ep_size": 8, "attn_dp_size": 2},
+            hf_cfg,
+            is_sm90=True,
+            is_sm100=False,
+        )
+        self.assertEqual(resolution_result(sa_sm90_dp, "moe_runner_backend"), "marlin")
+        self.assertEqual(resolution_result(sa_sm90_dp, "moe_a2a_backend"), "none")
+
+        # SM100 keeps deep_gemm + deepep_v2 defaults unchanged.
+        sa_sm100 = self._resolve_ergo_with_platform(
+            {"tp_size": 8, "ep_size": 8},
+            hf_cfg,
+            is_sm90=False,
+            is_sm100=True,
+        )
+        self.assertEqual(resolution_result(sa_sm100, "moe_runner_backend"), "deep_gemm")
+        self.assertEqual(resolution_result(sa_sm100, "moe_a2a_backend"), "deepep_v2")
+
+    def test_sm90_mxfp4_rejections(self):
+        hf_cfg = SimpleNamespace(quantization_config={"quant_method": "mxfp4"})
+        with self.assertRaisesRegex(ValueError, "marlin"):
+            self._resolve_ergo_with_platform(
+                {"tp_size": 8, "ep_size": 8, "moe_runner_backend": "deep_gemm"},
+                hf_cfg,
+                is_sm90=True,
+                is_sm100=False,
+            )
+        with self.assertRaisesRegex(ValueError, "moe-a2a-backend none"):
+            self._resolve_ergo_with_platform(
+                {"tp_size": 8, "ep_size": 8, "moe_a2a_backend": "deepep_v2"},
+                hf_cfg,
+                is_sm90=True,
+                is_sm100=False,
+            )
+        with self.assertRaisesRegex(ValueError, "Blackwell GPU"):
+            self._resolve_ergo_with_platform(
+                {"tp_size": 8, "ep_size": 8},
+                hf_cfg,
+                is_sm90=False,
+                is_sm100=False,
+            )
+        with self.assertRaisesRegex(ValueError, "Blackwell GPU"):
+            self._resolve_ergo_with_platform(
+                {
+                    "tp_size": 8,
+                    "ep_size": 8,
+                    "moe_runner_backend": "marlin",
+                    "moe_a2a_backend": "megamoe",
+                },
+                hf_cfg,
+                is_sm90=True,
+                is_sm100=False,
+            )
+
 
 class TestErgoRocmGuards(CustomTestCase):
     """Unsupported Ergo configs on ROCm must fail while the arguments resolve, before any weight loads."""

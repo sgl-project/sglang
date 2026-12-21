@@ -1569,6 +1569,8 @@ class Envs:
     SGLANG_HUMMING_INPUT_QUANT_CONFIG = EnvJSON(None)
     SGLANG_HUMMING_USE_F16_ACCUM = EnvBool(False)
     SGLANG_HUMMING_MOE_GEMM_TYPE = EnvStr("")
+    # Enable Humming SM90 W4A16 MoE fast path for MXFP4 Marlin layers (0 forces plain Marlin).
+    SGLANG_MXFP4_SM90_HUMMING = EnvBool(True)
 
     # ===================================================================
     # FlashInfer, FlashMLA, and TRT-LLM
