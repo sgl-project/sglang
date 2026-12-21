@@ -113,7 +113,7 @@ class TestCanaryInfoDigest(CustomTestCase):
         launch_canary_write_kernel_torch_reference(
             context=VerifyOrWriteContext(
                 canary_buf=buf,
-                kernel_kind=CanaryLaunchTag.TAIL_K_FULL,
+                kernel_kind=CanaryLaunchTag.TAIL_FULL,
                 violation_ring=log.ring,
                 violation_write_index=log.write_index,
                 slot_run_counter=log.slot_run_counter,
