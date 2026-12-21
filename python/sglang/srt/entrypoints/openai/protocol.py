@@ -1016,6 +1016,7 @@ class ChatCompletionRequest(PDRoutingFields):
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+    _answer_or_tools_constrained: bool = PrivateAttr(default=False)
     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
     _format_add_special_tokens: bool = PrivateAttr(default=False)
     _continuation_prefix: Optional[str] = PrivateAttr(default=None)
@@ -1145,6 +1146,7 @@ class ChatCompletionRequest(PDRoutingFields):
     stop_token_ids: Optional[List[int]] = None
     stop_regex: Optional[Union[str, List[str]]] = None
     no_stop_trim: bool = False
+    ignore_stop_in_reasoning: bool = False
     ignore_eos: bool = False
     continue_final_message: bool = False
     skip_special_tokens: bool = True
@@ -1374,6 +1376,7 @@ class ChatCompletionRequest(PDRoutingFields):
         model_generation_config: Dict[str, Any],
         tool_call_constraint: Optional[ToolCallConstraint] = None,
         renderer_handles_response_format: bool = False,
+        tool_call_constraint_covers_answer: bool = False,
     ) -> Dict[str, Any]:
         """
         Convert request to sampling parameters.
@@ -1412,6 +1415,7 @@ class ChatCompletionRequest(PDRoutingFields):
             "ebnf": self.ebnf,
             "n": self.n,
             "no_stop_trim": self.no_stop_trim,
+            "ignore_stop_in_reasoning": self.ignore_stop_in_reasoning,
             "ignore_eos": self.ignore_eos,
             "skip_special_tokens": self.skip_special_tokens,
             "logit_bias": self.logit_bias,
@@ -1439,6 +1443,8 @@ class ChatCompletionRequest(PDRoutingFields):
             and response_format
             and response_format.type in JSON_RESPONSE_FORMATS
         ):
+            response_format = None
+        if tool_call_constraint_covers_answer:
             response_format = None
 
         if response_format and response_format.type == "json_schema":
@@ -2082,12 +2088,13 @@ class ResponseReasoningParam(BaseModel):
     )
 
 
-# Only ``function`` / ``web_search*`` / ``code_interpreter`` are wired to
-# execution paths; the rest pass validation so clients aren't rejected.
+# Only ``function`` / ``web_search*`` / ``web_fetch`` / ``code_interpreter`` are
+# wired to execution paths; the rest pass validation so clients aren't rejected.
 RESPONSE_TOOL_TYPES = Literal[
     "function",
     "web_search",
     "web_search_preview",
+    "web_fetch",
     "code_interpreter",
     "file_search",
     "image_generation",
@@ -2195,6 +2202,7 @@ class ResponsesRequest(PDRoutingFields):
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+    _answer_or_tools_constrained: bool = PrivateAttr(default=False)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
     _inline_reasoning_open: bool = PrivateAttr(default=False)
 
@@ -2416,6 +2424,7 @@ class ResponsesRequest(PDRoutingFields):
         default_params: Optional[Dict] = None,
         stop: Optional[Union[str, List[str]]] = None,
         tool_call_constraint: Optional[ToolCallConstraint] = None,
+        tool_call_constraint_covers_answer: bool = False,
     ) -> Dict[str, Any]:
         """Convert to sampling parameters for generation.
 
@@ -2468,7 +2477,7 @@ class ResponsesRequest(PDRoutingFields):
                 params[key] = value
 
         json_schema = self._json_schema_from_text_format(self.text)
-        if json_schema is not None:
+        if json_schema is not None and not tool_call_constraint_covers_answer:
             params["json_schema"] = json_schema
             _set_answer_allows_tools(params, self.tools, self.tool_choice)
 
@@ -2723,6 +2732,7 @@ class MessageProcessingResult:
     modalities: List[str]
     stop: List[str]
     tool_call_constraint: Optional[ToolCallConstraint] = None
+    tool_call_constraint_covers_answer: bool = False
     skip_special_tokens: bool = True
     require_reasoning: bool = False
     reasoning_end_token_ids: Optional[List[int]] = None
