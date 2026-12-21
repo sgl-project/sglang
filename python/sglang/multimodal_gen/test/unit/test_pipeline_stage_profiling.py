@@ -46,7 +46,9 @@ class TestPipelineStageProfiling(unittest.TestCase):
 @pytest.mark.parametrize("requested", [1, 3, -1])
 def test_profiler_window_contains_requested_steps(tmp_path, requested):
     """The trace contains N post-warmup steps, or every step for -1."""
-    from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
+    from sglang.multimodal_gen.runtime.observability.profiler import (
+        SGLDiffusionProfiler,
+    )
 
     profiler = SGLDiffusionProfiler(
         request_id="window",
@@ -76,10 +78,12 @@ def test_profiler_window_contains_requested_steps(tmp_path, requested):
 @pytest.mark.parametrize("rollback", [False, True], ids=["success", "rollback"])
 def test_disk_weight_update_trace_identifies_worker_phases(tmp_path, rollback):
     """Distinguish per-module application from validation, cleanup and rollback."""
+    from sglang.multimodal_gen.runtime.observability.profiler import (
+        SGLDiffusionProfiler,
+    )
     from sglang.multimodal_gen.runtime.post_training.weights_updater import (
         WeightsUpdater,
     )
-    from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 
     modules = {
         name: torch.nn.Linear(2, 2, bias=False)
