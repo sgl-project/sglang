@@ -117,7 +117,6 @@ class DmdDenoisingStage(DenoisingStage):
                             boundary_timestep=self._handle_boundary_ratio(
                                 server_args, batch, scheduler
                             ),
-                            server_args=server_args,
                             batch=batch,
                         )
                     else:

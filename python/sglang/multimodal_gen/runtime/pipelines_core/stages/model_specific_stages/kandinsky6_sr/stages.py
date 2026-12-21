@@ -331,9 +331,9 @@ class Kandinsky6SRDenoisingStage(DenoisingStage):
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         with self._offload_for_torch_compile_warmup(batch):
-            return self._denoise_tiles(batch, server_args)
+            return self._denoise_tiles(batch)
 
-    def _denoise_tiles(self, batch: Req, server_args: ServerArgs) -> Req:
+    def _denoise_tiles(self, batch: Req) -> Req:
         spec = batch.extra.pop(SR_SAMPLING_SPEC_KEY)
         dit_spec = batch.extra.pop(SR_DIT_SPEC_KEY)
         chunks = batch.extra.pop(SR_CHUNKS_KEY)
