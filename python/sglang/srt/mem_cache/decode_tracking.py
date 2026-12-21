@@ -9,7 +9,10 @@ import torch
 
 from sglang.srt.mem_cache.allocation import alloc_tracking_slots
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
-from sglang.srt.mem_cache.kv.track_slots import resolve_request_track_slots
+from sglang.srt.mem_cache.kv.track_slots import (
+    StateTrackMetadata,
+    resolve_request_track_slots,
+)
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import (
     get_exec,
@@ -75,11 +78,6 @@ def prepare_decode_tracking(batch: ScheduleBatch) -> None:
     """Bind this decode's device writes and freeze the host evidence for completion."""
     config = get_exec().mamba
     if not config.enable_mamba_decode_tracking:
-        # An intact prefill batch can still point at its prompt checkpoint.
-        batch.decode_tracking = None
-        batch.mamba_track_mask = None
-        batch.mamba_track_indices = None
-        batch.mamba_track_seqlens = None
         return
 
     interval = mamba_track_grid(batch.tree_cache.page_size)
@@ -98,12 +96,10 @@ def prepare_decode_tracking(batch: ScheduleBatch) -> None:
             batch.req_to_token_pool, batch.req_pool_indices, batch.reqs
         )
         positions = tuple(slots.positions)
-        batch.mamba_track_indices = slots.indices
+        indices = slots.indices
     else:
         positions = ()
-        batch.mamba_track_indices = torch.empty(
-            (0,), dtype=torch.int64, device=batch.device
-        )
+        indices = torch.empty((0,), dtype=torch.int64, device=batch.device)
 
     batch.decode_tracking = DecodeTracking(
         positions,
@@ -113,8 +109,9 @@ def prepare_decode_tracking(batch: ScheduleBatch) -> None:
             lazy=lazy,
         ),
     )
-    batch.mamba_track_mask = mask.pin_memory().to(
-        device=batch.device, non_blocking=True
+    batch.state_track_metadata = StateTrackMetadata(
+        indices=indices,
+        mask=mask.pin_memory().to(device=batch.device, non_blocking=True),
     )
 
 
@@ -163,24 +160,12 @@ def _reserve_boundary_slots(
 def prepare_mixed_tracking(prefill: ScheduleBatch, running: ScheduleBatch) -> None:
     """Keep the prefill rows' checkpoint destinations and append an untracked tail."""
     prefill.decode_tracking = None
-    if prefill.mamba_track_indices is None:
+    if prefill.state_track_metadata.indices is None:
         return
     _cancel_boundary_slots(running)
-    count = running.batch_size()
-    # Slot zero absorbs writes for rows without a checkpoint.
-    indices = prefill.mamba_track_indices
-    untracked = torch.zeros(count, dtype=torch.int64, device=indices.device)
-    prefill.mamba_track_indices = torch.cat([indices, untracked])
-    prefill.mamba_track_mask = torch.cat(
-        [prefill.mamba_track_mask, torch.zeros_like(untracked, dtype=torch.bool)]
+    prefill.state_track_metadata = prefill.state_track_metadata.with_untracked_tail(
+        running.batch_size()
     )
-    prefill.mamba_track_seqlens = torch.cat(
-        [prefill.mamba_track_seqlens, torch.full_like(untracked, -1)]
-    )
-    prefill.mamba_prefill_track_mask_cpu = (
-        prefill.mamba_prefill_track_mask_cpu + [False] * count
-    )
-    prefill.mamba_track_seqlens_cpu = prefill.mamba_track_seqlens_cpu + [-1] * count
 
 
 def _cancel_boundary_slots(batch: ScheduleBatch) -> None:
@@ -276,14 +261,14 @@ def verify_can_cross_boundary(
     return seq_len // mamba_track_interval != (seq_len + window) // mamba_track_interval
 
 
-def set_mamba_track_indices_from_reqs(
+def resolve_verify_track_indices(
     batch: ScheduleBatch, track_positions: list[int] | tuple[int, ...] | None = None
-) -> None:
-    """Bind the verify destinations to device slots without changing ownership."""
+) -> torch.Tensor:
+    """Resolve verify destinations without changing ownership."""
     slots = resolve_request_track_slots(
         batch.req_to_token_pool, batch.req_pool_indices, batch.reqs, track_positions
     )
-    batch.mamba_track_indices = slots.indices
+    return slots.indices
 
 
 def settle_decode_tracking(

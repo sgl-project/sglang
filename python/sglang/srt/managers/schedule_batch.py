@@ -79,7 +79,7 @@ from sglang.srt.mem_cache.decode_tracking import (
     prepare_decode_tracking,
     prepare_mixed_tracking,
 )
-from sglang.srt.mem_cache.kv.track_slots import resolve_track_slots
+from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata, resolve_track_slots
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
 from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
@@ -509,14 +509,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # DSV4NPUTokenToKVPoolAllocator (None elsewhere).
     out_cache_loc_dsv4: Optional[Any] = None
 
-    # For hybrid GDN prefix cache
-    mamba_track_indices: torch.Tensor = None  # shape: [b], int64
+    # The forward inputs and the result's launch evidence have separate lifetimes.
+    state_track_metadata: StateTrackMetadata = StateTrackMetadata()
     decode_tracking: DecodeTracking | None = None
-    mamba_track_mask: torch.Tensor = None  # shape: [b], bool
-    mamba_track_seqlens: torch.Tensor = None  # shape: [b], int64
-    # TBO rejects Mamba tracking; enabling it must also slice these CPU lists.
-    mamba_track_seqlens_cpu: Optional[List[int]] = None
-    mamba_prefill_track_mask_cpu: Optional[List[bool]] = None
     pending_state_init: PendingStateInit = PendingStateInit()
 
     # Encoder-decoder device tensors (host fields in the host metadata group)
@@ -613,6 +608,27 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Speculative decoding
     # spec_info: Optional[SpecInput] = None
     spec_info: Optional[SpecInput] = None
+
+    # Read-only views for the existing forward and verify interfaces.
+    @property
+    def mamba_track_indices(self) -> torch.Tensor | None:
+        return self.state_track_metadata.indices
+
+    @property
+    def mamba_track_mask(self) -> torch.Tensor | None:
+        return self.state_track_metadata.mask
+
+    @property
+    def mamba_track_seqlens(self) -> torch.Tensor | None:
+        return self.state_track_metadata.seqlens
+
+    @property
+    def mamba_track_seqlens_cpu(self) -> list[int] | None:
+        return self.state_track_metadata.seqlens_cpu
+
+    @property
+    def mamba_prefill_track_mask_cpu(self) -> list[bool] | None:
+        return self.state_track_metadata.mask_cpu
 
     @classmethod
     def init_new(
@@ -1089,6 +1105,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         )
 
     def _prepare_prefill_tracking(self) -> None:
+        self._clear_tracking()
         checkpoints = prepare_prefill_checkpoints(
             self.reqs,
             tree_cache=self.tree_cache,
@@ -1099,16 +1116,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if checkpoints is None:
             return
 
-        self.mamba_track_indices = resolve_track_slots(
+        indices = resolve_track_slots(
             self.req_to_token_pool,
             self.req_pool_indices,
             [row.position for row in checkpoints.rows],
         )
-        metadata = build_prefill_track_metadata(checkpoints, self.reqs, self.device)
-        self.mamba_prefill_track_mask_cpu = metadata.mask_cpu
-        self.mamba_track_seqlens_cpu = metadata.seqlens_cpu
-        self.mamba_track_mask = metadata.mask
-        self.mamba_track_seqlens = metadata.seqlens
+        self.state_track_metadata = build_prefill_track_metadata(
+            checkpoints, self.reqs, self.device, indices=indices
+        )
 
     def mix_with_running(self, running_batch: ScheduleBatch):
         self.forward_mode = ForwardMode.MIXED
@@ -1297,8 +1312,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
-        self.mamba_track_seqlens_cpu = None
-        self.mamba_prefill_track_mask_cpu = None
+        self._clear_tracking()
         # Decode embeds the last output token via embed_tokens; clear the stale
         # prefill-time tensors so they don't leak into ForwardBatch.
         self.input_embeds = None
@@ -1311,7 +1325,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Spec decoding owns decode preparation (allocation, seq-lens bookkeeping).
             from sglang.srt.speculative.spec_utils import spec_prepare_for_decode
 
-            self.decode_tracking = None
             spec_prepare_for_decode(self)
             return
 
@@ -1436,12 +1449,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             )
 
     def _clear_tracking(self) -> None:
-        self.mamba_track_indices = None
+        self.state_track_metadata = StateTrackMetadata()
         self.decode_tracking = None
-        self.mamba_track_mask = None
-        self.mamba_track_seqlens = None
-        self.mamba_track_seqlens_cpu = None
-        self.mamba_prefill_track_mask_cpu = None
 
     def merge_batch(self, other: ScheduleBatch):
         self._clear_tracking()
@@ -1546,12 +1555,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             is_extend_in_batch=self.is_extend_in_batch,
             is_prefill_only=self.is_prefill_only,
             seq_lens_cpu=self.seq_lens_cpu,
-            mamba_track_indices=self.mamba_track_indices,
+            state_track_metadata=self.state_track_metadata,
             decode_tracking=self.decode_tracking,
-            mamba_track_mask=self.mamba_track_mask,
-            mamba_track_seqlens=self.mamba_track_seqlens,
-            mamba_track_seqlens_cpu=self.mamba_track_seqlens_cpu,
-            mamba_prefill_track_mask_cpu=self.mamba_prefill_track_mask_cpu,
             dp_cooperation_info=self.dp_cooperation_info,
             dp_balance_stats=self.dp_balance_stats,
             prefill_stats=self.prefill_stats,

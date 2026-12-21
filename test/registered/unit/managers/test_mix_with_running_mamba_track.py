@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
@@ -180,11 +181,13 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
             seq_lens=torch.tensor([640, 203]),
             seq_lens_cpu=torch.tensor([640, 203]),
             return_logprob=False,
-            mamba_track_indices=torch.tensor([11 if lazy else 12, 6]),
+            state_track_metadata=StateTrackMetadata(
+                indices=torch.tensor([11 if lazy else 12, 6]),
+                mask=torch.tensor([True, False]),
+            ),
             decode_tracking=DecodeTracking(
                 (1, 0), DecodeBoundaries((True, False), (1, 1), lazy=lazy)
             ),
-            mamba_track_mask=torch.tensor([True, False]),
         )
         extend.mix_with_running(running)
         return extend, pool

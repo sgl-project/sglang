@@ -24,11 +24,12 @@ from sglang.srt.mem_cache.decode_tracking import (
     DecodeBoundaries,
     DecodeTracking,
     plan_verify_tracking,
-    set_mamba_track_indices_from_reqs,
+    resolve_verify_track_indices,
     settle_decode_tracking,
 )
 from sglang.srt.mem_cache.kv.advance import advance_tracking, retire_window_rows
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_TOKEN
+from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata
 from sglang.srt.mem_cache.unified_cache.components import (
     BASE_COMPONENT_TYPE,
     ComponentType,
@@ -261,10 +262,15 @@ class TestMambaDecodeTrackingPolicy(unittest.TestCase):
     def test_first_decode_preserves_prompt_checkpoint(self):
         req, batch = _make_batch()
         # Reuse the prefill batch intact, including its tracked device row.
-        batch.mamba_track_indices = torch.tensor([4])
-        batch.mamba_track_mask = torch.tensor([True])
-        batch.mamba_track_seqlens = torch.tensor([TRACK_INTERVAL])
-        batch.mamba_prefill_track_mask_cpu = [True]
+        batch.state_track_metadata = StateTrackMetadata(
+            indices=torch.tensor([4]),
+            mask=torch.tensor([True]),
+            seqlens=torch.tensor([TRACK_INTERVAL]),
+            mask_cpu=[True],
+            seqlens_cpu=[TRACK_INTERVAL],
+        )
+        prefill = batch.copy()
+        self.assertIs(prefill.state_track_metadata, batch.state_track_metadata)
         req.kv.mamba_ping_pong_track_buffer = torch.tensor([4])
         req.kv.mamba_last_track_seqlen = TRACK_INTERVAL
         result = _make_result()
@@ -281,6 +287,9 @@ class TestMambaDecodeTrackingPolicy(unittest.TestCase):
         ):
             processor = _make_processor()
             batch.prepare_for_decode()
+            self.assertEqual(prefill.mamba_track_seqlens_cpu, [TRACK_INTERVAL])
+            self.assertIsNone(batch.mamba_track_seqlens_cpu)
+            self.assertIsNone(batch.mamba_prefill_track_mask_cpu)
             self.assertIsNone(batch.mamba_track_mask)
             self.assertIsNone(batch.mamba_track_indices)
             self.assertIsNone(batch.mamba_track_seqlens)
@@ -339,8 +348,8 @@ class TestMambaFreedTrackIndicesCPU(unittest.TestCase):
                         req_index_to_mamba_ping_pong_track_buffer_mapping=mapping
                     ),
                 )
-                set_mamba_track_indices_from_reqs(batch, positions)
-                self.assertEqual(batch.mamba_track_indices.tolist(), expected)
+                indices = resolve_verify_track_indices(batch, positions)
+                self.assertEqual(indices.tolist(), expected)
 
     def test_rows_planned_at_minus_one_point_at_the_reserved_slot(self):
         mapping = torch.tensor([[7, 8], [11, 12]], dtype=torch.int64)
@@ -354,10 +363,10 @@ class TestMambaFreedTrackIndicesCPU(unittest.TestCase):
                 req_index_to_mamba_ping_pong_track_buffer_mapping=mapping
             ),
         )
-        set_mamba_track_indices_from_reqs(batch, [1, 0])
-        self.assertEqual(batch.mamba_track_indices.tolist(), [8, 11])
-        set_mamba_track_indices_from_reqs(batch, [1, -1])
-        self.assertEqual(batch.mamba_track_indices.tolist(), [8, 0])
+        indices = resolve_verify_track_indices(batch, [1, 0])
+        self.assertEqual(indices.tolist(), [8, 11])
+        indices = resolve_verify_track_indices(batch, [1, -1])
+        self.assertEqual(indices.tolist(), [8, 0])
 
 
 def _lazy_tracking(**options):

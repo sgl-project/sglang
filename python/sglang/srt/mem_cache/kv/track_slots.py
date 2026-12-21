@@ -13,6 +13,36 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
 
 
+class StateTrackMetadata(msgspec.Struct, frozen=True):
+    """Forward inputs for one row layout. Replace together across launches.
+
+    Verify needs only indices. Decode adds a mask. Prefill also supplies
+    token lengths and host mirrors that ForwardBatch copies before padding.
+    """
+
+    indices: torch.Tensor | None = None
+    mask: torch.Tensor | None = None
+    seqlens: torch.Tensor | None = None
+    mask_cpu: list[bool] | None = None
+    seqlens_cpu: list[int] | None = None
+
+    def with_untracked_tail(self, count: int) -> StateTrackMetadata:
+        """Append the decode rows of a mixed prefill without tracking them."""
+        if self.indices is None:
+            return self
+        assert self.mask is not None and self.seqlens is not None
+        assert self.mask_cpu is not None and self.seqlens_cpu is not None
+        # Slot zero absorbs writes for rows without a checkpoint.
+        tail = self.indices.new_zeros((count,))
+        return StateTrackMetadata(
+            indices=torch.cat([self.indices, tail]),
+            mask=torch.cat([self.mask, torch.zeros_like(tail, dtype=torch.bool)]),
+            seqlens=torch.cat([self.seqlens, torch.full_like(tail, -1)]),
+            mask_cpu=self.mask_cpu + [False] * count,
+            seqlens_cpu=self.seqlens_cpu + [-1] * count,
+        )
+
+
 def upload_track_metadata(
     values: list[int] | list[bool], *, dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:

@@ -17,7 +17,10 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.decode_tracking import DecodeTracking, prepare_verify_tracking
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
-from sglang.srt.mem_cache.kv.track_slots import resolve_request_track_slots
+from sglang.srt.mem_cache.kv.track_slots import (
+    StateTrackMetadata,
+    resolve_request_track_slots,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context
@@ -275,10 +278,13 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
             extend_lens=[1],
             prefix_lens=[64],
             extend_num_tokens=1,
-            mamba_track_mask=torch.tensor([True]),
-            mamba_track_seqlens=torch.tensor([65]),
-            mamba_prefill_track_mask_cpu=[True],
-            mamba_track_seqlens_cpu=[65],
+            state_track_metadata=StateTrackMetadata(
+                indices=torch.tensor([11]),
+                mask=torch.tensor([True]),
+                seqlens=torch.tensor([65]),
+                mask_cpu=[True],
+                seqlens_cpu=[65],
+            ),
         )
         runner = SimpleNamespace(
             device="cpu",
@@ -467,7 +473,7 @@ def track_mapping(batch):
 
 def make_verify_batch():
     mapping = torch.tensor([[10, 11], [20, 21], [30, 31]])
-    return SimpleNamespace(
+    return ScheduleBatch(
         reqs=[
             SimpleNamespace(kv=SimpleNamespace(mamba_next_track_idx=p))
             for p in (0, None, 1)
@@ -503,7 +509,7 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
 
     def setUp(self):
         self.builds = 0
-        build, tensor = spec_utils.set_mamba_track_indices_from_reqs, torch.tensor
+        build, tensor = spec_utils.resolve_verify_track_indices, torch.tensor
 
         def build_unpinned(batch, track_positions=None):
             self.builds += 1
@@ -511,10 +517,10 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
             with patch.object(
                 torch, "tensor", lambda *a, pin_memory=False, **k: tensor(*a, **k)
             ):
-                build(batch, track_positions)
+                return build(batch, track_positions)
 
         patcher = patch.object(
-            spec_utils, "set_mamba_track_indices_from_reqs", build_unpinned
+            spec_utils, "resolve_verify_track_indices", build_unpinned
         )
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -601,11 +607,13 @@ class TestVerifyTrackIndexReuse(unittest.TestCase):
                     batch = make_verify_batch()
                     batch.reqs = []
                     batch.req_pool_indices = torch.zeros(rows, dtype=torch.int64)
-                    batch.mamba_track_indices = torch.tensor([11])
-                    batch.mamba_track_mask = torch.tensor([True])
-                    batch.mamba_track_seqlens = torch.tensor([64])
-                    batch.mamba_prefill_track_mask_cpu = [True]
-                    batch.mamba_track_seqlens_cpu = [64]
+                    batch.state_track_metadata = StateTrackMetadata(
+                        indices=torch.tensor([11]),
+                        mask=torch.tensor([True]),
+                        seqlens=torch.tensor([64]),
+                        mask_cpu=[True],
+                        seqlens_cpu=[64],
+                    )
                     spec_utils.prepare_mamba_track_for_verify(batch)
                     self.assertIsNone(batch.mamba_track_indices)
                     self.assertIsNone(batch.mamba_track_mask)

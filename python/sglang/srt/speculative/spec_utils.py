@@ -42,10 +42,11 @@ from sglang.srt.layers.attention.linear.utils import (
 from sglang.srt.layers.cp.base import disable_cp_strategy
 from sglang.srt.mem_cache.decode_tracking import (
     prepare_verify_tracking,
-    set_mamba_track_indices_from_reqs,
+    resolve_verify_track_indices,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
+from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -975,8 +976,8 @@ class VerifyTrackIndices:
         self._req_pool_indices = self._mapping = self._indices = None
         self._positions = self._versions = None
 
-    def set_from_reqs(self, batch: ScheduleBatch) -> None:
-        """set_mamba_track_indices_from_reqs, without its gathers and host-to-device
+    def resolve(self, batch: ScheduleBatch) -> torch.Tensor:
+        """resolve_verify_track_indices, without its gathers and host-to-device
         copy when the request slots and the ping-pong mapping are the same tensors at
         the same versions, no track position moved and the last indices are unwritten.
         """
@@ -997,12 +998,12 @@ class VerifyTrackIndices:
             and self._versions is not None
             and _versions(req_pool_indices, mapping, self._indices) == self._versions
         ):
-            batch.mamba_track_indices = self._indices
-            return
-        set_mamba_track_indices_from_reqs(batch, positions)
+            return self._indices
+        indices = resolve_verify_track_indices(batch, positions)
         self._req_pool_indices, self._mapping = req_pool_indices, mapping
-        self._indices, self._positions = batch.mamba_track_indices, positions
-        self._versions = _versions(req_pool_indices, mapping, self._indices)
+        self._indices, self._positions = indices, positions
+        self._versions = _versions(req_pool_indices, mapping, indices)
+        return indices
 
 
 def _versions(*tensors: torch.Tensor) -> Optional[tuple[int, ...]]:
@@ -1028,13 +1029,9 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
     """
     if not get_exec().mamba.enable_mamba_extra_buffer:
         return
-    batch.mamba_track_mask = None
-    batch.mamba_track_seqlens = None
-    batch.mamba_prefill_track_mask_cpu = None
-    batch.mamba_track_seqlens_cpu = None
     # An idle DP rank can run verify with only padding rows and no plan.
     if not batch.token_to_kv_pool_allocator.state.tracks_decode_state or not batch.reqs:
-        batch.mamba_track_indices = None
+        batch.state_track_metadata = StateTrackMetadata()
         return
     plan = batch.decode_tracking
     assert plan is not None and len(plan.positions) == len(batch.reqs), (
@@ -1044,9 +1041,10 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
         _VERIFY_TRACK_INDICES is not None
         and not get_exec().mamba.enable_mamba_extra_buffer_lazy
     ):
-        _VERIFY_TRACK_INDICES.set_from_reqs(batch)
+        indices = _VERIFY_TRACK_INDICES.resolve(batch)
     else:
-        set_mamba_track_indices_from_reqs(batch, plan.positions)
+        indices = resolve_verify_track_indices(batch, plan.positions)
+    batch.state_track_metadata = StateTrackMetadata(indices=indices)
 
 
 def _verify_commit_step_indices(
