@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
@@ -925,6 +926,16 @@ class DFlashGroupedConv(nn.Module):
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV): the projection's row-major split-K partials are summed inside the
         # input convolution kernel, and the output convolution runs inside the next residual add + RMSNorm.
         self.fused = muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CONV.get()
+        # Only extend the existing power-of-two path to Kimi's tested draft shape.
+        self.fused_any_num_groups = False
+        if (
+            self.fused
+            and self.num_groups == 448
+            and self.group_size == 16
+            and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        ):
+            hip = current_arch().hip
+            self.fused_any_num_groups = hip is not None and hip.gcn_arch == "gfx950"
 
     def _fused_applies(self, hidden_states: torch.Tensor) -> bool:
         return self.fused and conv_applies(
@@ -932,6 +943,7 @@ class DFlashGroupedConv(nn.Module):
             block_size=self.block_size,
             taps=self.taps,
             num_groups=self.num_groups,
+            any_num_groups=self.fused_any_num_groups,
         )
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
