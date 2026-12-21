@@ -1748,10 +1748,19 @@ if current_platform.is_xpu():
 ONE_GPU_XPU_CASES = _select_xpu_cases(ONE_GPU_XPU_CASE_IDS)
 
 
-# Nested unit/ tests verified to pass on AMD/ROCm as-is (no code change).
-# The CUDA lane runs the whole unit/ tree recursively; AMD enables nested
-# files incrementally as they are vetted, in follow-up PRs. Paths are
-# relative to the unit/ dir.
+# ROCm runs the shared suites (formerly all at the unit/ root), plus
+# individually vetted tests from the remaining directories.
+_SHARED_UNIT_DIRS = (
+    ".",
+    "attention",
+    "disaggregation",
+    "distributed",
+    "loader",
+    "memory",
+    "vla",
+)
+
+
 _AMD_READY_NESTED_UNIT_TESTS = (
     "realtime/test_causal_denoising.py",
     "realtime/test_output_materialization.py",
@@ -1778,15 +1787,18 @@ def _discover_unit_tests() -> list[str]:
         # pytest recurses into the directory: every unit test runs, nested
         # subdirs included, and new files need no registry edit.
         return ["../unit"]
-    # AMD/ROCm keeps the vetted set: the flat files plus the nested tests
-    # verified to pass on ROCm.
-    flat = [f"../unit/{f.name}" for f in unit_dir.glob("test_*.py") if f.is_file()]
+    shared = [
+        f"../unit/{f.relative_to(unit_dir)}"
+        for suite in _SHARED_UNIT_DIRS
+        for f in (unit_dir / suite).glob("test_*.py")
+        if f.is_file()
+    ]
     nested = [
         f"../unit/{rel}"
         for rel in _AMD_READY_NESTED_UNIT_TESTS
         if (unit_dir / rel).is_file()
     ]
-    return sorted(flat + nested)
+    return sorted(shared + nested)
 
 
 FILE_SUITES = {
@@ -1830,10 +1842,14 @@ STANDALONE_FILES = {
         "../single_test_file/test_lingbot_vla_v2.py",
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py",
         "../single_test_file/test_ideogram4_nf4_http.py",
-        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py",
+        # Schedule these separately. The dedicated suite still runs the full file.
+        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py::TestComponentAccuracy1GPU::test_transformer_accuracy",
+        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py::TestComponentAccuracy1GPU::test_encoder_accuracy",
+        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py::TestComponentAccuracy1GPU::test_vae_accuracy",
+        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py::TestVAEChannelsLast3DParity1GPU::test_vae_channels_last_3d_parity",
         "../single_test_file/test_generate_zimage_turbo_cli.py",
-        "../single_test_file/test_nomas_offline.py",
         "../single_test_file/test_update_weights_from_disk.py",
+        "test_server_vidu_s3.py",
     ],
     "2-gpu": [
         "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py",
@@ -1851,11 +1867,8 @@ STANDALONE_FILES = {
         "../single_test_file/test_cosmos3_action_sp_2_gpu.py",
         "../single_test_file/test_vdn_ulysses_exchange_2_gpu.py",
         "../unit/test_async_output_save.py",
-        "../unit/test_kandinsky6_sequence_parallel.py",
-        "../unit/test_kandinsky6_sr_decode_parallel.py",
-        "../unit/test_kandinsky6_sr_sequence_parallel.py",
-        "../unit/test_nomas_parallel.py",
         "../unit/test_qwen3_encoder_graph_cuda.py",
+        "../unit/test_qwen3vl_srt_text.py",
         "../unit/test_qwen_image21_distributed.py",
         "../unit/test_text_encoding_cache.py",
     ],
@@ -1871,7 +1884,9 @@ if not current_platform.is_cuda():
     )
     for suite in ("1-gpu", "2-gpu"):
         STANDALONE_FILES[suite] = [
-            path for path in STANDALONE_FILES[suite] if path not in cuda_only_files
+            path
+            for path in STANDALONE_FILES[suite]
+            if path.partition("::")[0] not in cuda_only_files
         ]
 
 
@@ -1881,13 +1896,11 @@ TWO_GPU_UNIT_NODES = {
     "../unit/test_async_output_save.py": [
         "test_finalize_materializes_pixels_on_nonzero_worker_device"
     ],
+    "../unit/test_qwen3_encoder_graph_cuda.py": [
+        "test_tensor_parallel_encoder_replays_bitwise_like_eager"
+    ],
     "../unit/test_text_encoding_cache.py": [
         "test_fsdp_group_reuse_agrees_across_shards_and_expires"
-    ],
-    "../unit/test_kandinsky6_sr_decode_parallel.py": [
-        f"test_sr_parallel_decode[{mode}-2-{tp}-1]"
-        for mode in ("tiles", "spatial")
-        for tp in (2, 1)
     ],
 }
 
@@ -1917,16 +1930,19 @@ STANDALONE_FILE_EST_TIMES = {
     "1-gpu": {
         "../single_test_file/test_lingbot_vla_v2.py": 320.0,  # Base 164s + RoboTwin 148s on SM90
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py": 210.0,
-        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py": 360.0,
+        # H100 medians over 22 runs, including a pytest startup allowance per target
+        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py::TestComponentAccuracy1GPU::test_transformer_accuracy": 420.0,
+        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py::TestComponentAccuracy1GPU::test_encoder_accuracy": 280.0,
+        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py::TestComponentAccuracy1GPU::test_vae_accuracy": 100.0,
+        "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py::TestVAEChannelsLast3DParity1GPU::test_vae_channels_last_3d_parity": 30.0,
         "../single_test_file/test_generate_zimage_turbo_cli.py": 180.0,
         "../single_test_file/test_ideogram4_nf4_http.py": 80.0,
-        # Initial H200 full-process observation: 97 s; refresh on H100 CI.
-        # This is a partitioning estimate, not a performance gate.
-        "../single_test_file/test_nomas_offline.py": 100.0,
         "../single_test_file/test_update_weights_from_disk.py": 200.0,
+        # H100 CI, cached weights: two servers, each with one warmup request
+        "test_server_vidu_s3.py": 240.0,
     },
     "2-gpu": {
-        "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py": 450.0,
+        "../single_test_file/component_accuracy/test_component_accuracy_2_gpu.py": 540.0,
         "../single_test_file/test_disagg_server.py": 780.0,
         "../single_test_file/test_ar_models.py": 120.0,
         # no model load; the cost is the one-time JIT build of the sync kernels
@@ -1951,14 +1967,10 @@ STANDALONE_FILE_EST_TIMES = {
         "../single_test_file/test_vdn_ulysses_exchange_2_gpu.py": 30.0,
         # the unit/ suite runs on one GPU; these files carry its 2-GPU cases
         "../unit/test_async_output_save.py": 20.0,
-        "../unit/test_kandinsky6_sequence_parallel.py": 90.0,
-        # 2x GB300: 204 s, six spawned SR decode cases
-        "../unit/test_kandinsky6_sr_decode_parallel.py": 240.0,
-        "../unit/test_kandinsky6_sr_sequence_parallel.py": 90.0,
-        # H200: TP/SP parity for SDPA and FA3 (55 s each), window decode (22 s)
-        "../unit/test_nomas_parallel.py": 140.0,
         # 2x B300: 63 s, two spawned TP2 cases
         "../unit/test_qwen3_encoder_graph_cuda.py": 70.0,
+        # 4x B200: 6 s for the two spawned TP2 cases, plus process startup
+        "../unit/test_qwen3vl_srt_text.py": 40.0,
         "../unit/test_qwen_image21_distributed.py": 40.0,
         # 2x GB300: 101 s, mostly the spawned DP/FSDP cases
         "../unit/test_text_encoding_cache.py": 120.0,
