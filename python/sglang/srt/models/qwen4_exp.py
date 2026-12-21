@@ -555,10 +555,46 @@ def _ple_track_targets(
     return dst, aligned[:rows].clamp(min=0).minimum(batch.lengths)
 
 
-def _pad_token_rows(x: torch.Tensor, total_tokens: int) -> torch.Tensor:
+# The PLE short conv is depthwise and dilated. PyTorch does not send dilated grouped
+# convs to MIOpen, so ROCm runs PyTorch's native depthwise kernel, which rejects
+# inputs and outputs with 2**31 - 1 or more elements.
+_SHORT_CONV_MAX_NUMEL = torch.iinfo(torch.int32).max
+
+
+def _short_conv1d(conv_input: torch.Tensor, weight: torch.Tensor, dilation: int):
+    """Depthwise conv of [rows, channels, halo + width] into [rows, channels, width].
+
+    A prefill batch pads every request to the longest one, so the input can exceed
+    the element limit; rows and output columns are independent, so it is split.
+    """
+    rows, channels, in_width = conv_input.shape
+
+    def conv(x: torch.Tensor) -> torch.Tensor:
+        return F.conv1d(x, weight, bias=None, dilation=dilation, groups=channels)
+
+    if conv_input.numel() < _SHORT_CONV_MAX_NUMEL:
+        return conv(conv_input)
+    halo = (weight.shape[-1] - 1) * dilation
+    width = in_width - halo
+    limit = _SHORT_CONV_MAX_NUMEL - 1
+    cols = min(width, limit // channels - halo)
+    rows_per_call = limit // (channels * (cols + halo))
+    output = conv_input.new_empty((rows, channels, width))
+    for row in range(0, rows, rows_per_call):
+        for col in range(0, width, cols):
+            output[row : row + rows_per_call, :, col : col + cols] = conv(
+                conv_input[row : row + rows_per_call, :, col : col + cols + halo]
+            )
+    return output
+
+
+def _pad_token_rows(
+    x: torch.Tensor, total_tokens: int, pad_value: int | torch.Tensor = 0
+) -> torch.Tensor:
     if x.shape[0] == total_tokens:
         return x
-    out = x.new_zeros((total_tokens, *x.shape[1:]))
+    out = x.new_empty((total_tokens, *x.shape[1:]))
+    out[x.shape[0] :] = pad_value
     out[: x.shape[0]] = x
     return out
 
@@ -731,6 +767,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         # Offload only needs this embedding's metadata: build it on meta so the
         # shard is never allocated on the device.
         with torch.device("meta") if offload_embedding else nullcontext():
+            engram_options = {}
+            if get_memory().enable_hi_engram:
+                engram_options = dict(
+                    engram_head_bounds=(*head_offsets, total_vocab_size),
+                    engram_namespace=ngram_prefix,
+                )
             ngram_embedding = embedding_cls(
                 padded_vocab_size,
                 self.head_dim_per_ngram,
@@ -741,6 +783,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ),
                 output_dtype=torch.bfloat16,
                 use_attn_tp_group=self.use_attn_tp_ngram,
+                **engram_options,
             )
         # weight_scale stays a real device tensor.
         ngram_embedding.register_buffer(
@@ -820,7 +863,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if not self.gather_dp_tokens:
             return ngram_ids, semantic_tokens
 
-        padded_ngram_ids = _pad_token_rows(ngram_ids, physical_tokens)
+        # Idle DP ranks still join the global lookup. Padding must name a valid
+        # row in every head; zero is outside all but the first head.
+        padded_ngram_ids = _pad_token_rows(
+            ngram_ids, physical_tokens, pad_value=self.ngram_heads_offsets
+        )
         global_tokens = forward_batch.global_dp_buffer_len
         if global_tokens is None:
             raise RuntimeError(
@@ -1382,8 +1429,10 @@ class Qwen4ExpPLELayer(nn.Module):
         )
         padded_seq[batch.req_indices, batch.token_offsets] = x
         conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
+        # conv_input holds a copy; free the padded batch before the conv runs.
+        del padded_seq
         # Decode/verify use the graph-capturable NPU kernel. Its output is
-        # already [B, W, C]; ordinary prefill retains native convolution.
+        # already [B, W, C]; ordinary prefill uses the chunked native convolution.
         if _is_npu and (batch.mode.is_target_verify() or batch.mode.is_decode()):
             conv_output = ple_short_conv(
                 conv_input,
@@ -1391,12 +1440,10 @@ class Qwen4ExpPLELayer(nn.Module):
                 self.short_conv_dilation,
             )
         else:
-            conv_output = F.conv1d(
+            conv_output = _short_conv1d(
                 conv_input,
                 self.conv1d.weight.to(dtype=x.dtype),
-                bias=None,
-                dilation=self.short_conv_dilation,
-                groups=self.conv_channels,
+                self.short_conv_dilation,
             ).transpose(1, 2)
 
         if batch.mode.is_target_verify():
@@ -2815,8 +2862,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         def copy_ple_rows_to_tp_embedding(
             emb, loaded_weight: torch.Tensor, row_start: int, row_end: int
         ) -> None:
-            tp_start = emb.shard_indices.org_vocab_start_index
-            tp_end = emb.shard_indices.org_vocab_end_index
+            tp_start = getattr(
+                emb, "storage_row_start", emb.shard_indices.org_vocab_start_index
+            )
+            tp_end = getattr(
+                emb, "storage_row_end", emb.shard_indices.org_vocab_end_index
+            )
             ov_start = max(row_start, tp_start)
             ov_end = min(row_end, tp_end)
             if ov_start < ov_end:
@@ -2923,7 +2974,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
                 continue
-            if "visual" in name and self.language_model_only:
+            if "visual" in name and self.visual is None:
                 skipped_visual_count += 1
                 continue
             if "language_model" in name:
@@ -3092,8 +3143,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
         if skipped_visual_count > 0:
             logger.info(
-                f"[language_model_only] Qwen4 load_weights: skipped "
-                f"{skipped_visual_count} visual weights"
+                f"Qwen4 load_weights: skipped {skipped_visual_count} visual weights"
             )
 
         for module in self.modules():
