@@ -17,6 +17,9 @@ KERNELS = {
     "d": ("bf16_gfx942_n4096_k2048_d.co", "glm_oproj_gfx942_d", 512, 512),
     "r": ("bf16_gfx942_n4096_k2048_r.co", "glm_oproj_gfx942_r1", 2048, 256),
     "s": ("bf16_gfx942_n4096_k2048_r.co", "glm_oproj_gfx942_r2", 2048, 256),
+    "e": ("bf16_gfx942_n6416_k4096_a.co", "glm_kda_inproj_gfx942_a", 3208, 64),
+    "f": ("bf16_gfx942_n6416_k4096_b.co", "glm_kda_inproj_gfx942_b", 6416, 128),
+    "g": ("bf16_gfx942_n6416_k4096_c.co", "glm_kda_inproj_gfx942_c", 3208, 128),
 }
 # (N, K) -> kernel per M (index M - 1); MI300X.
 SHAPES = {
@@ -24,6 +27,7 @@ SHAPES = {
 }
 REORDERED = {
     (4096, 2048): "rs",
+    (6416, 4096): "efgg",
 }
 _fns = {}
 logger = logging.getLogger(__name__)
@@ -45,6 +49,9 @@ def try_bf16_smallm_linear(x, weight):
         return None
     (M, K), N = x.shape, weight.shape[0]
     table = SHAPES.get((N, weight.shape[1]))
+    fast = REORDERED.get((N, weight.shape[1]))
+    if fast and M <= len(fast) and envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED.get():
+        table = fast
     if not (
         table is not None
         and envs.SGLANG_ROCM_BF16_SMALLM_GFX942.get()
@@ -60,9 +67,6 @@ def try_bf16_smallm_linear(x, weight):
         and not torch.compiler.is_compiling()
     ):
         return None
-    fast = REORDERED.get((N, K))
-    if fast and M <= len(fast) and envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED.get():
-        table = fast
     key = (x.device.index, table[M - 1])
     fn = _fns.get(key)
     if fn is False:

@@ -56,13 +56,18 @@ class TestBf16SmallMGfx942(CustomTestCase):
             B.envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED, "get", return_value=True
         )
         for (n, k), fast in B.REORDERED.items():
-            table = B.SHAPES[(n, k)]
+            table = B.SHAPES.get((n, k), fast)
             w = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
-            for m in range(1, len(table) + 1):
+            if (n, k) not in B.SHAPES:
+                self.assertIsNone(B.try_bf16_smallm_linear(_x(1, k, "randn"), w))
+            for m in range(1, len(table) + 2):
                 for kind in ("randn", "range"):
                     x = _x(m, k, kind)
                     with on:
                         out = B.try_bf16_smallm_linear(x, w)
+                    if m > len(table):
+                        self.assertIsNone(out, f"{n=} {k=} {m=}")
+                        continue
                     ref = F.linear(x, w)
                     if m > len(fast):
                         self.assertTrue(torch.equal(out, ref), f"{n=} {k=} {m=}")
