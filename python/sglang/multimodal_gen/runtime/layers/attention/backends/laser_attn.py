@@ -46,9 +46,7 @@ class LaserAttentionImpl(AttentionImpl):
                 "Laser attention requires non-causal attention with zero dropout"
             )
         if torch.npu.get_soc_version() >= 260:
-            raise NotImplementedError(
-                "Laser attention is supported only on Ascend 910"
-            )
+            raise NotImplementedError("Laser attention is supported only on Ascend 910")
         self.softmax_scale = (
             head_size**-0.5 if softmax_scale is None else float(softmax_scale)
         )
@@ -68,8 +66,7 @@ class LaserAttentionImpl(AttentionImpl):
         # Preserve dense dispatch for cross-attention. The SDK also routes
         # short sequences to fused attention, which needs no rescaling.
         use_laser = (
-            query.shape[1] == key.shape[1]
-            and query.shape[1] >= _LASER_MIN_SEQLEN
+            query.shape[1] == key.shape[1] and query.shape[1] >= _LASER_MIN_SEQLEN
         )
         scale = self.softmax_scale
         rescale = use_laser and preserve_bf16_range and query.dtype == torch.bfloat16

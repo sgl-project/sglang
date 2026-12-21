@@ -16,7 +16,10 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum, current_platform
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 if current_platform.is_npu():
@@ -305,7 +308,9 @@ class AscendFAImpl(AttentionImpl):
         executor = self._get_sd_executor(metadata)
         if executor is not None:
             if return_softmax_lse:
-                raise NotImplementedError("MindIE-SD attention does not return softmax LSE")
+                raise NotImplementedError(
+                    "MindIE-SD attention does not return softmax LSE"
+                )
             return executor.forward(query, key, value)
 
         mask = None
