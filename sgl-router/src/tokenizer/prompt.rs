@@ -8,9 +8,10 @@ use crate::discovery::ModelId;
 /// full chat-template renders, and raw-text fallback extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenSource {
-    /// Caller supplied `input_ids` directly; the engine skips chat rendering
-    /// and does not extract images from `messages`.
-    CallerInputIds,
+    /// Caller supplied `input_ids` directly. `unexpanded_image_placeholders`
+    /// is non-zero when `ids` contains isolated single image placeholder tokens
+    /// (not yet expanded into contiguous runs of visual tokens).
+    CallerInputIds { unexpanded_image_placeholders: usize },
     /// Router rendered the full chat template (with `image_placeholders` media
     /// placeholder tokens; 0 for text-only chats).
     RenderedChat { image_placeholders: usize },
@@ -64,11 +65,15 @@ pub(crate) fn request_tokens_for_worker(
         // else yields none, leaving validation to the engine.
         let ids: Vec<u32> = serde::Deserialize::deserialize(&value["input_ids"]).ok()?;
         let prompt_token_count = ids.len();
+        let unexpanded_image_placeholders =
+            count_unexpanded_placeholders(&ids, tokenizers.media_token_ids());
         return Some(RequestTokens {
             ids,
             prompt_token_count,
             rendered_from_chat: false,
-            source: TokenSource::CallerInputIds,
+            source: TokenSource::CallerInputIds {
+                unexpanded_image_placeholders,
+            },
         });
     }
     if tokenizers.has_chat_formatter(&model_id.0)
@@ -172,4 +177,29 @@ pub(crate) fn extract_prompt_text_from_value(v: &serde_json::Value) -> Option<St
         return Some(s.to_string());
     }
     None
+}
+
+/// Count isolated single image placeholder tokens in caller-supplied `ids`.
+///
+/// Returns `0` when `media_token_ids` is empty, when no placeholder appears, or
+/// when any placeholder appears in a contiguous run of length > 1 (indicating
+/// the caller already expanded the visual token sequence).
+pub(crate) fn count_unexpanded_placeholders(ids: &[u32], media_token_ids: &[u32]) -> usize {
+    if media_token_ids.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut run = 0usize;
+    for &id in ids {
+        if media_token_ids.contains(&id) {
+            run += 1;
+            if run > 1 {
+                return 0;
+            }
+            count += 1;
+        } else {
+            run = 0;
+        }
+    }
+    count
 }

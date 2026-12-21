@@ -429,7 +429,9 @@ impl Preprocessor {
                             ids,
                             prompt_token_count,
                             rendered_from_chat: false,
-                            source: TokenSource::CallerInputIds,
+                            source: TokenSource::CallerInputIds {
+                                unexpanded_image_placeholders: 0,
+                            },
                         }
                     })
             })
@@ -843,17 +845,26 @@ impl PreparedRequest {
             .expected_peak_sequence_tokens
             .map(|peak| peak.saturating_sub(self.sequence_token_count as u64));
         let (base_text_tokens, placeholders_to_subtract, text_is_exact) = match &self.tokens {
-            // Caller supplied `input_ids` directly: the engine skips chat
-            // rendering and does not extract images from `messages`.
-            Some(tokens) if tokens.source == TokenSource::CallerInputIds => return,
             Some(tokens) => match tokens.source {
+                // Caller supplied `input_ids` directly: only expand when the
+                // sequence contains isolated single image placeholders matching
+                // the request's image count; already-expanded or placeholder-free
+                // sequences keep their caller-provided length untouched.
+                TokenSource::CallerInputIds {
+                    unexpanded_image_placeholders,
+                } => {
+                    if unexpanded_image_placeholders == est.image_count {
+                        (tokens.prompt_token_count, unexpanded_image_placeholders, true)
+                    } else {
+                        return;
+                    }
+                }
                 TokenSource::RenderedChat { image_placeholders } => (
                     tokens.prompt_token_count,
                     image_placeholders.min(est.image_count),
                     image_placeholders == est.image_count,
                 ),
                 TokenSource::ExtractedTextFallback => (tokens.prompt_token_count, 0, false),
-                TokenSource::CallerInputIds => unreachable!(),
             },
             // Untokenized request: strip raw JSON `image_url` string bytes
             // (including JSON escapes like `\/` or `\u002b`) before estimating
@@ -868,8 +879,13 @@ impl PreparedRequest {
             .saturating_sub(placeholders_to_subtract)
             .saturating_add(est.estimated_tokens)
             .max(1);
-        let bucket_tokens = if text_is_exact && est.all_exact {
-            load_total
+        // Preserve confirmed exact visual tokens as a lower bound for bucket
+        // selection even when another image in the same request is heuristic.
+        let bucket_tokens = if text_is_exact && est.exact_image_count > 0 {
+            base_text_tokens
+                .saturating_sub(placeholders_to_subtract.min(est.exact_image_count))
+                .saturating_add(est.exact_tokens)
+                .max(1)
         } else {
             base_text_tokens.max(1)
         };
@@ -952,15 +968,25 @@ impl PreparedRequest {
                     })
                 } else {
                     let mut estimated_tokens = 0usize;
+                    let mut exact_image_count = 0usize;
+                    let mut exact_tokens = 0usize;
                     let mut all_exact = true;
                     for _ in 0..self.media.images {
                         let computed = profile.compute_image_tokens(None, None);
-                        estimated_tokens = estimated_tokens.saturating_add(computed.estimated());
-                        all_exact &= computed.is_exact();
+                        let tokens = computed.estimated();
+                        estimated_tokens = estimated_tokens.saturating_add(tokens);
+                        if computed.is_exact() {
+                            exact_image_count += 1;
+                            exact_tokens = exact_tokens.saturating_add(tokens);
+                        } else {
+                            all_exact = false;
+                        }
                     }
                     RequestImageTokenEstimate {
                         image_count: self.media.images as usize,
                         estimated_tokens,
+                        exact_image_count,
+                        exact_tokens,
                         all_exact,
                     }
                 };
@@ -3548,6 +3574,8 @@ mod tests {
         req.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 2,
             estimated_tokens: 2 * unknown,
+            exact_image_count: 0,
+            exact_tokens: 0,
             all_exact: false,
         });
         assert_eq!(req.input_token_count, 18 + 2 * unknown);
@@ -3555,11 +3583,26 @@ mod tests {
         assert_eq!(req.expected_peak_sequence_tokens, Some(120));
         assert_eq!(req.prefix_query_tokens(), Some(20));
 
+        // Mixed request (1 exact known image = 2594, 1 unknown HTTP image = 1024):
+        // load includes both; bucket preserves the confirmed exact image lower bound!
+        req.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 2,
+            estimated_tokens: 2594 + unknown,
+            exact_image_count: 1,
+            exact_tokens: 2594,
+            all_exact: false,
+        });
+        assert_eq!(req.input_token_count, 18 + 2594 + unknown);
+        assert_eq!(req.sequence_token_count, 20 - 1 + 2594);
+        assert_eq!(req.expected_peak_sequence_tokens, Some((19 + 2594 + 100) as u64));
+
         // Refined exact computation after prefetch resolves dimensions (200 + 800 = 1000):
         // idempotently promotes both load accounting AND bucket lengths to the exact total.
         req.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 2,
             estimated_tokens: 1000,
+            exact_image_count: 2,
+            exact_tokens: 1000,
             all_exact: true,
         });
         assert_eq!(req.input_token_count, 1018);
@@ -3583,28 +3626,56 @@ mod tests {
         text_only.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 3,
             estimated_tokens: 48,
+            exact_image_count: 3,
+            exact_tokens: 48,
             all_exact: true,
         });
         assert_eq!(text_only.input_token_count, 5 + 48);
         assert_eq!(text_only.sequence_token_count, 5);
 
-        // Case 1b: caller-supplied `input_ids` skips visual token addition
-        // (engine skips template & image extraction when `input_ids` is present).
+        // Case 1b: caller-supplied `input_ids` without unexpanded placeholders
+        // (e.g. already expanded or text-only) skips visual token addition.
         let mut caller =
             PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[3]);
         caller.tokens = Some(RequestTokens {
             ids: vec![1, 2, 3],
             prompt_token_count: 3,
             rendered_from_chat: false,
-            source: TokenSource::CallerInputIds,
+            source: TokenSource::CallerInputIds {
+                unexpanded_image_placeholders: 0,
+            },
         });
         caller.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 1,
             estimated_tokens: 202,
+            exact_image_count: 1,
+            exact_tokens: 202,
             all_exact: true,
         });
         assert_eq!(caller.input_token_count, 3);
         assert_eq!(caller.sequence_token_count, 3);
+
+        // Case 1c: caller-supplied `input_ids` carrying 1 isolated image
+        // placeholder (`[101, 10, 102]`) expands to 204 for both load and bucket.
+        let mut caller_placeholder =
+            PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[3]);
+        caller_placeholder.tokens = Some(RequestTokens {
+            ids: vec![101, 10, 102],
+            prompt_token_count: 3,
+            rendered_from_chat: false,
+            source: TokenSource::CallerInputIds {
+                unexpanded_image_placeholders: 1,
+            },
+        });
+        caller_placeholder.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 1,
+            estimated_tokens: 202,
+            exact_image_count: 1,
+            exact_tokens: 202,
+            all_exact: true,
+        });
+        assert_eq!(caller_placeholder.input_token_count, 204);
+        assert_eq!(caller_placeholder.sequence_token_count, 204);
 
         // Case 2: untokenized (`tokens == None`) strips raw JSON `image_url`
         // bytes (including JSON escapes like `\/` and `\u002b`) for both load
@@ -3633,6 +3704,8 @@ mod tests {
             req.apply_image_token_estimate(RequestImageTokenEstimate {
                 image_count: 1,
                 estimated_tokens: 16,
+                exact_image_count: 0,
+                exact_tokens: 0,
                 all_exact: false,
             });
             results.push(req);
