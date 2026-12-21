@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.dmtp_worker import (
     DMTPWorkerV2,
@@ -29,8 +30,16 @@ class _Selector:
         return candidate_ids[..., 0], scores.softmax(-1)
 
 
+class _WorkerStub:
+    _resolve_draft_block_size = DMTPWorkerV2._resolve_draft_block_size
+    _fill_draft_block = DMTPWorkerV2._fill_draft_block
+    _condition_draft_embeds = DMTPWorkerV2._condition_draft_embeds
+    _sampling_params = DMTPWorkerV2._sampling_params
+    _propose_selector_block = DMTPWorkerV2._propose_selector_block
+
+
 def _worker(draft_slots, verify_slots=9):
-    worker = object.__new__(DMTPWorkerV2)
+    worker = _WorkerStub()
     config = dict(
         block_size=draft_slots,
         mtp_t1_input_slot=1,

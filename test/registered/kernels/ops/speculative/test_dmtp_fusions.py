@@ -5,6 +5,7 @@ import json
 import unittest
 
 import torch
+
 from sglang.kernels.ops.speculative.dmtp import dmtp_sample_scatter
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+
 from sglang.srt.speculative.dmtp_worker import DMTPWorkerV2, _T1Proposer
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -76,7 +77,7 @@ class TestDMTPPrepareCUDA(CustomTestCase):
     def test_reorder_shrink_and_stable_buffers(self):
         for draft_width in (8, 9):
             for captured_sampler in (False, True):
-                worker = object.__new__(DMTPWorkerV2)
+                worker = SimpleNamespace()
                 worker.draft_block_size = draft_width
                 worker.block_size = 9
                 worker._mask_offsets = torch.arange(1, draft_width - 1, device="cuda")
@@ -126,11 +127,12 @@ class TestDMTPPrepareCUDA(CustomTestCase):
                     )
                     expected = embeds.clone().view(bs, draft_width, h)
                     expected[:, 1].add_(state.residual[index])
-                    worker._fill_draft_block(
+                    DMTPWorkerV2._fill_draft_block(
+                        worker,
                         SimpleNamespace(req_pool_indices=index),
                         block,
                     )
-                    result = worker._condition_draft_embeds(embeds)
+                    result = DMTPWorkerV2._condition_draft_embeds(worker, embeds)
                     self.assertTrue(torch.equal(result.view_as(expected), expected))
                     self.assertTrue(torch.equal(block[:, 1], state.tokens[index]))
                     self.assertTrue(
