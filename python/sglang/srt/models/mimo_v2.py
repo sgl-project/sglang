@@ -92,6 +92,7 @@ from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -107,6 +108,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
     get_parallel,
+    should_skip_vision_tower,
 )
 from sglang.srt.utils import LazyValue, ceil_align
 
@@ -188,13 +190,16 @@ def load_mimo_v2_qkv_proj_weight(
 
 
 def _get_ckpt_qkv_shard_sizes(config, layer_name, ckpt_tp):
-    m = re.search(r"layers\.(\d+)\.", layer_name)
-    if m is None:
-        return None
-    layer_id = int(m.group(1))
+    if ".mtp_block." in layer_name:
+        # The MTP draft block (MiMoV2MTPLayer) is a sliding-window attention layer.
+        is_swa = True
+    else:
+        m = re.search(r"layers\.(\d+)\.", layer_name)
+        if m is None:
+            return None
+        layer_id = int(m.group(1))
 
-    pattern = getattr(config, "hybrid_layer_pattern", None)
-    is_swa = pattern is not None and pattern[layer_id] == 1
+        is_swa = config.hybrid_layer_pattern[layer_id] == 1
 
     if is_swa:
         nh = config.swa_num_attention_heads
@@ -1268,9 +1273,14 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
     # Prefixes for weight routing in encoder_only/language_only modes
     _LANGUAGE_WEIGHT_PREFIXES = ("model.", "lm_head.")
     _VISION_WEIGHT_PREFIXES = ("visual.", "vision_model.")
-    # ``audio_`` already covers ``audio_encoder.`` so a single prefix is enough.
-    _AUDIO_WEIGHT_PREFIXES = ("audio_",)
-    _AUDIO_WEIGHT_SUBSTRING = "speech_embeddings"
+    _AUDIO_WEIGHT_PREFIXES = (
+        "audio_",
+        "input_local_transformer.",
+        "speech_embeddings.",
+        "speech_group_downcast.",
+        "projection.",
+    )
+    vision_weight_prefixes = _VISION_WEIGHT_PREFIXES + _AUDIO_WEIGHT_PREFIXES
 
     def __init__(
         self,
@@ -1311,9 +1321,12 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         vision_config = getattr(config, "vision_config", None)
         audio_config = getattr(config, "audio_config", None)
         self._is_multimodal = vision_config is not None and audio_config is not None
-        # Always build vision/audio encoders so P can fall back to local
-        # encoding when the EPD encoder is unreachable.
-        if self._is_multimodal:
+        self._skip_vision = should_skip_vision_tower(config)
+        self.visual = None
+        self.audio_tokenizer = None
+        # Always build vision/audio encoders on non-decode workers so P can fall
+        # back to local encoding when the EPD encoder is unreachable.
+        if self._is_multimodal and not self._skip_vision:
             if hasattr(vision_config, "to_dict"):
                 vision_config = vision_config.to_dict()
             if hasattr(audio_config, "to_dict"):
@@ -1356,22 +1369,24 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         return self._encoder_processor.preprocess_for_encoder(mm_data, modality)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        visual = require_vision_tower(self.visual, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+            visual.dtype
         )
         image_grid_thw = torch.cat([item.image_grid_thw for item in items], dim=0)
         assert pixel_values.dim() == 2, pixel_values.dim()
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
-        return self.visual(pixel_values, grid_thw=image_grid_thw)
+        return visual(pixel_values, grid_thw=image_grid_thw)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        visual = require_vision_tower(self.visual, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(
-            self.visual.dtype
+            visual.dtype
         )
         video_grid_thw = torch.cat([item.video_grid_thw for item in items], dim=0)
         assert pixel_values.dim() == 2, pixel_values.dim()
         assert video_grid_thw.dim() == 2, video_grid_thw.dim()
-        return self.visual(pixel_values, grid_thw=video_grid_thw)
+        return visual(pixel_values, grid_thw=video_grid_thw)
 
     @torch.inference_mode()
     def encode_video_audio(self, mm_inputs: Dict) -> Optional[torch.Tensor]:
@@ -1538,12 +1553,11 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
 
         for name, loaded_weight in weights:
             is_vision_weight = name.startswith(self._VISION_WEIGHT_PREFIXES)
-            is_audio_weight = (
-                name.startswith(self._AUDIO_WEIGHT_PREFIXES)
-                or self._AUDIO_WEIGHT_SUBSTRING in name
-            )
+            is_audio_weight = name.startswith(self._AUDIO_WEIGHT_PREFIXES)
 
-            if not self._is_multimodal and (is_vision_weight or is_audio_weight):
+            if (is_vision_weight or is_audio_weight) and (
+                not self._is_multimodal or self._skip_vision
+            ):
                 continue
 
             if self.config.encoder_only and name.startswith(
@@ -1581,7 +1595,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
                     continue
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                if self._AUDIO_WEIGHT_SUBSTRING in name:
+                if name.startswith("speech_embeddings."):
                     weight_loader(param, loaded_weight[: param.shape[0], :])
                 else:
                     weight_loader(param, loaded_weight)
