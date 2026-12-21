@@ -3300,6 +3300,10 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
             latent_patch_size=2,
             hidden_size=4096,
             intermediate_size=12288,
+            num_hidden_layers=36,
+            num_key_value_heads=8,
+            head_dim=128,
+            cached_kv={},
         )
         stage = Cosmos3DenoisingStage(
             transformer=transformer,
@@ -3314,7 +3318,9 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
 
         server_args = types.SimpleNamespace(use_fsdp_inference=False)
         fake_cuda_latents = types.SimpleNamespace(
-            dtype=torch.bfloat16, device=torch.device("cuda", 0)
+            shape=(1, 48, 1, 30, 52),
+            dtype=torch.bfloat16,
+            device=torch.device("cuda", 0),
         )
 
         def _run_gate(
@@ -3324,6 +3330,8 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
             free_gb: float = 20.0,
             use_fsdp: bool = False,
             world_size: int = 1,
+            cond_text_seq_len: int = 21,
+            uncond_text_seq_len: int = 10,
         ) -> bool:
             server_args.use_fsdp_inference = use_fsdp
             with (
@@ -3345,6 +3353,8 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
                     sound_latents=None,
                     action_latents=None,
                     latents=fake_cuda_latents,
+                    cond_text_seq_len=cond_text_seq_len,
+                    uncond_text_seq_len=uncond_text_seq_len,
                 )
 
         # quality="exact" stays serial even when VRAM is plentiful.
@@ -3360,6 +3370,26 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
         )
         self.assertTrue(
             _run_gate(quality="lossless", video_shape=(48, 45, 80), free_gb=12.0)
+        )
+        # Uncached long text branches (4096 vs 4095 -> +1.13 GiB UND KV) are
+        # accounted for, rejecting 9.9 GiB free while allowing 11.5 GiB free.
+        self.assertFalse(
+            _run_gate(
+                quality="lossless",
+                video_shape=(48, 45, 80),
+                free_gb=9.9,
+                cond_text_seq_len=4096,
+                uncond_text_seq_len=4095,
+            )
+        )
+        self.assertTrue(
+            _run_gate(
+                quality="lossless",
+                video_shape=(48, 45, 80),
+                free_gb=11.5,
+                cond_text_seq_len=4096,
+                uncond_text_seq_len=4095,
+            )
         )
         # Multi-rank FSDP stays serial so ranks cannot diverge on free VRAM.
         self.assertFalse(_run_gate(use_fsdp=True, world_size=2, free_gb=80.0))
