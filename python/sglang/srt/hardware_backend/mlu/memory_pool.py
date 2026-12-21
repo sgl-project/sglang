@@ -292,13 +292,22 @@ class MLUDSAIndexKeyCache(IndexKeyCache):
         self, layer_id: int, requests: list[tuple[int, torch.Tensor]]
     ) -> torch.Tensor:
         cache = self.pool.get_index_k_buffer(layer_id)
-        chunks = [
-            cache.index_select(0, pages).reshape(-1, self.pool.index_head_dim)[:length]
-            for length, pages in requests
-        ]
-        if not chunks:
-            return cache.new_empty((0, self.pool.index_head_dim))
-        return chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+        head_dim = self.pool.index_head_dim
+        if len(requests) == 1:
+            length, pages = requests[0]
+            return cache.index_select(0, pages).view(-1, head_dim)[:length]
+
+        # Gather whole pages directly into packed K. The next request overwrites
+        # the unused tail of the previous request's last page.
+        page_size = self.pool.index_page_size
+        total = sum(length for length, _ in requests)
+        packed = cache.new_empty((total + page_size - 1, head_dim))
+        offset = 0
+        for length, pages in requests:
+            out = packed.narrow(0, offset, pages.numel() * page_size)
+            torch.index_select(cache, 0, pages, out=out.view(-1, *cache.shape[1:]))
+            offset += length
+        return packed[:total]
 
     def store_quantized(self, layer_id, loc, index_k, index_k_scale):
         raise NotImplementedError("MLU DSA stores unquantized BF16 index keys.")

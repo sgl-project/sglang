@@ -131,6 +131,14 @@ class TestDSAIndexerMLU(CustomTestCase):
                     self.assertEqual(
                         scoring.call_count, 0 if short else q.shape[0] if chunked else 1
                     )
+                    if prefill and chunked:
+                        # The tiny budget forces one whole request per K gather.
+                        self.assertEqual(
+                            max(
+                                c.kwargs["kv"].shape[0] for c in scoring.call_args_list
+                            ),
+                            case.batch.seq_lens_cpu.max().item(),
+                        )
                     self.assertEqual(
                         scheduling.call_count,
                         0 if prefill else q.shape[0] if chunked else 1,

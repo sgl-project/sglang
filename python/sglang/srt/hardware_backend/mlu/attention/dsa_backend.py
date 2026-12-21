@@ -58,6 +58,7 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
     # Prefill shares lengths and page indices across layers, but not the keys.
     seq_lens_cpu: torch.Tensor | None = None
     index_k_gather: list[tuple[int, torch.Tensor]] | None = None
+    index_k_groups: list[tuple[slice, MLUDSAIndexerMetadata]] | None = None
     # When every visible key fits, all Indexer layers select the same slots.
     k_only_slots: torch.Tensor | None = None
     indexer_positions: torch.Tensor | None = None
@@ -132,16 +133,54 @@ class MLUDSAIndexerMetadata(
     def get_indexer_seq_len_cpu(self) -> torch.Tensor:
         return self.attn_metadata.seq_lens_cpu
 
-    def gather_index_k(self, pool: MLUDSATokenToKVPool, layer_id: int) -> torch.Tensor:
-        # Prepare lazily so K-only prefill skips this work.
+    def prepare_ragged_groups(
+        self, pool: MLUDSATokenToKVPool, get_budget_bytes: Callable[[int], int]
+    ) -> list[tuple[slice, MLUDSAIndexerMetadata]] | None:
+        """Bound packed K before logits chunking, keeping each request intact."""
         meta = self.attn_metadata
-        cache = pool.index_key_cache
-        if meta.index_k_gather is None:
-            meta.index_k_gather = cache.prepare_gather(
-                lengths=self.get_indexer_seq_len().tolist(),
-                page_indices=self.get_logical_page_table(),
+        if meta.index_k_gather is not None:
+            return meta.index_k_groups
+
+        lengths = self.get_indexer_seq_len().tolist()
+        meta.index_k_gather = pool.index_key_cache.prepare_gather(
+            lengths=lengths, page_indices=self.get_logical_page_table()
+        )
+        if len(lengths) < 2:
+            return None
+
+        # Allow for the last partial page written by gather().
+        budget = get_budget_bytes(meta.block_tables.device.index)
+        max_tokens = budget // pool.index_bytes_per_token - (pool.index_page_size - 1)
+        if sum(lengths) <= max_tokens:
+            return None
+
+        groups = []
+        start = row_start = key_start = 0
+        while start < len(lengths):
+            end = start + 1
+            tokens = lengths[start]
+            while end < len(lengths) and tokens + lengths[end] <= max_tokens:
+                tokens += lengths[end]
+                end += 1
+            row_end = row_start + sum(meta.extend_lens_cpu[start:end])
+            rows = slice(row_start, row_end)
+            # K bounds are group-relative. Slot lookup still uses the full page table.
+            group = msgspec.structs.replace(
+                meta,
+                index_k_gather=meta.index_k_gather[start:end],
+                row_starts=meta.row_starts[rows] - key_start,
+                row_ends=meta.row_ends[rows] - key_start,
+                row_lengths=meta.row_lengths[rows],
+                page_table_row_offsets=meta.page_table_row_offsets[rows],
             )
-        return cache.gather(layer_id, meta.index_k_gather)
+            groups.append((rows, MLUDSAIndexerMetadata(attn_metadata=group)))
+            start, row_start = end, row_end
+            key_start += tokens
+        meta.index_k_groups = groups
+        return groups
+
+    def gather_index_k(self, pool: MLUDSATokenToKVPool, layer_id: int) -> torch.Tensor:
+        return pool.index_key_cache.gather(layer_id, self.attn_metadata.index_k_gather)
 
     def get_dsa_extend_len_cpu(self) -> list[int]:
         return self.attn_metadata.extend_lens_cpu

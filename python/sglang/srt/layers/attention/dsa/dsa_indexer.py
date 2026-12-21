@@ -3673,6 +3673,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights = self._project_and_scale_head_gates(x) * self.softmax_scale
         weights = weights.contiguous().unsqueeze(-1)
         if is_prefill:
+            groups = metadata.prepare_ragged_groups(
+                pool=get_token_to_kv_pool(),
+                get_budget_bytes=self._get_mqa_logits_budget_bytes,
+            )
+            if groups:
+                if topk_result is None:
+                    topk_result = torch.empty(
+                        (active_token_count, self.index_topk),
+                        dtype=torch.int32,
+                        device=query.device,
+                    )
+                for rows, group in groups:
+                    self._get_topk_ragged(
+                        forward_batch=forward_batch,
+                        layer_id=layer_id,
+                        q_fp8=query[rows],
+                        weights=weights[rows],
+                        metadata=group,
+                        topk_result=topk_result[rows],
+                    )
+                return topk_result
             return self._get_topk_ragged(
                 forward_batch=forward_batch,
                 layer_id=layer_id,
