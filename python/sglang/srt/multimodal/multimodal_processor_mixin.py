@@ -637,7 +637,11 @@ class MultimodalProcessorMixin:
                 future.cancel()
             # A second cancellation must not cancel the wrappers while the
             # underlying workers still own their decoders.
-            pending = {asyncio.wrap_future(f) for _, _, f in futures if not f.done()}
+            pending = {
+                asyncio.wrap_future(f)
+                for modality, _, f in futures
+                if modality == Modality.VIDEO and not f.done()
+            }
             while pending:
                 try:
                     done, pending = await asyncio.wait(pending)
