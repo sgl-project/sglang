@@ -520,7 +520,6 @@ class MLUDSABackend(MLUMLABackend):
         is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
 
         metadata = self.forward_metadata
-        is_k_only = is_prefill and topk_indices is metadata.k_only_slots
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
         v = None
@@ -565,7 +564,12 @@ class MLUDSABackend(MLUMLABackend):
             or layer.layer_id != metadata.sparse_context_lens_layer_id + 1
             or slot_layout != metadata.sparse_context_lens_layout
         ):
-            # K-only prefill selects every visible key in each query row.
+            # BCG copies K-only slots into a fixed buffer, so compare active shapes.
+            is_k_only = (
+                is_prefill
+                and metadata.k_only_slots is not None
+                and physical_slots.shape == metadata.k_only_slots.shape
+            )
             metadata.sparse_context_lens = (
                 metadata.row_lengths
                 if is_k_only
