@@ -33,7 +33,7 @@ from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     route_logit_space,
 )
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 _ACTIVATIONS = SimpleNamespace(

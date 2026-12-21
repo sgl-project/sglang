@@ -26,7 +26,7 @@ from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.wy_fast import recompute_w_u_fwd
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=4, stage="base-b", runner_config="1-gpu-small")
 
 BT = CHUNK_SIZE
 HG, H, K, V = 16, 32, 128, 128

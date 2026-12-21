@@ -74,8 +74,8 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=180, stage="base-b", runner_config="2-gpu-large")
-register_cuda_ci(est_time=274, stage="extra-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=178, stage="base-b", runner_config="2-gpu-large")
+register_cuda_ci(est_time=270, stage="extra-b", runner_config="4-gpu-b200")
 from sglang.test.page_interleave_utils import (
     _GATHER_DTYPE,
     _GATHER_GRANULE,

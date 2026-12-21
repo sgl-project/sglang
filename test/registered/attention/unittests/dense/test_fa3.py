@@ -11,7 +11,7 @@ from sglang.test.kits.attention_unittest.attention_methods.dense_attention impor
 from sglang.test.kits.attention_unittest.flash_attention import FlashAttentionMixin
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=27, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=34, stage="base-b", runner_config="1-gpu-large")
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")

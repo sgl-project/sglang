@@ -10,7 +10,7 @@ from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_marlin_utils import _run_single_gemm
 
-register_cuda_ci(est_time=275, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=240, stage="extra-a", runner_config="1-gpu-large")
 
 
 def _mxfp8_moe_weights(e: int, n: int, k: int):

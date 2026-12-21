@@ -22,7 +22,7 @@ from sglang.srt.layers.quantization.modelslim.modelslim import (
 )
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestModelSlimMapping(CustomTestCase):

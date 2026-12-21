@@ -8,7 +8,7 @@ from sglang.srt.layers.rotary_embedding import base, factory, rope_variant
 from sglang.srt.layers.rotary_embedding.yarn import deepseek_yarn_inv_freq
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 @pytest.mark.parametrize("kind", ("yarn", "deepseek_yarn", "mrope"))

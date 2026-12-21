@@ -29,7 +29,7 @@ from sglang.srt.runtime_context import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # (algorithm, multi-layer EAGLE) -> whether its draft is built and run with
 # (its own MoE runner, its own all-to-all backend), else the target's.

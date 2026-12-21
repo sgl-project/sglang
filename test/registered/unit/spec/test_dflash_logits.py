@@ -36,7 +36,7 @@ from sglang.srt.speculative.domino_utils import corrector_unary_scores
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_cpu_ci(est_time=26, suite="base-a-test-cpu")
 
 
 def _sampling_params_table(num_rows, device):

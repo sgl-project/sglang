@@ -40,7 +40,7 @@ from sglang.srt.plugins import GENERAL_PLUGINS_GROUP, load_plugins  # noqa: E402
 from sglang.srt.plugins.hook_registry import HookRegistry  # noqa: E402
 from sglang.srt.runtime_context import get_parallel  # noqa: E402
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 PLUGIN_DIR = (
     Path(__file__).resolve().parents[4] / "examples" / "plugins" / "forward_hot_reload"

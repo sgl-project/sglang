@@ -34,9 +34,9 @@ from sglang.srt.weight_cache.load_diff.format import (
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 # The GPU digest test compares the BLAKE3 kernel with the host digest.
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=19, stage="base-b", runner_config="1-gpu-small")
 
 CPU = torch.device("cpu")
 

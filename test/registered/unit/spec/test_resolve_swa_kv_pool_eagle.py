@@ -7,7 +7,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=11, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=12, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=8, suite="extra-a-test-1-gpu-large-amd")
 from sglang.test.swa_kv_pool_utils import (
     _mock_runner,

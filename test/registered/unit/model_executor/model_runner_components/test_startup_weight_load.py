@@ -43,7 +43,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.weight_cache import coordinator
 from sglang.srt.weight_cache.coordinator import RankMessage
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 _STARTUP_MODULE = (

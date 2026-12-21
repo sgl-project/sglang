@@ -24,7 +24,7 @@ os.environ.setdefault("SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "1024")
 
 ib_devices = get_rdma_devices_args()
 
-register_cuda_ci(est_time=450, stage="extra-b", runner_config="8-gpu-h200")
+register_cuda_ci(est_time=491, stage="extra-b", runner_config="8-gpu-h200")
 
 NIXL_COMMON = [
     "--trust-remote-code",

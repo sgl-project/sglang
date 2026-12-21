@@ -14,7 +14,7 @@ from sglang.srt.utils import weight_page_cache_prefetch as wp
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(1.0, "base-a-test-cpu")
+register_cpu_ci(2, "base-a-test-cpu")
 
 _LOCAL_MOUNTS = [("/", "ext4")]
 _REAL_GPU_HAS_DEDICATED_MEMORY = wp._gpu_has_dedicated_memory

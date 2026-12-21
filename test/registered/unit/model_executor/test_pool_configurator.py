@@ -25,7 +25,7 @@ from sglang.test.pool_configurator_fixtures import (
 from sglang.test.pool_configurator_fixtures import publish_config as _publish_config
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 KV_SIZE = 2  # bf16

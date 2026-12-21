@@ -23,7 +23,7 @@ from sglang.test.unified_allocator_fixtures import build_test_unified_pools
 maybe_stub_sgl_kernel()
 
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def setUpModule():

@@ -13,7 +13,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.layers import offloader  # noqa: E402
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestOffloaderFactory(CustomTestCase):

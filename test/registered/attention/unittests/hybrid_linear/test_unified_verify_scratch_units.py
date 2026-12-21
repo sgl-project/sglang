@@ -36,7 +36,7 @@ from test_pp_spec_verify_scratch_rows import (  # noqa: E402
     _SLOTS,
 )
 
-register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 
 def _units(top):

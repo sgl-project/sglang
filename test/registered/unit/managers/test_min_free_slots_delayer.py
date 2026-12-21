@@ -16,7 +16,7 @@ from sglang.srt.managers.scheduler_components.internal_state import (
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestResolveMinFreeSlots(CustomTestCase):

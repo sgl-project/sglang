@@ -11,7 +11,7 @@ from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=20, stage="base-c", runner_config="2-gpu-gb300")
+register_cuda_ci(est_time=13, stage="base-c", runner_config="2-gpu-gb300")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()

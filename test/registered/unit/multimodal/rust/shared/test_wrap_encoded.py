@@ -26,7 +26,7 @@ from sglang.srt.rust_server.multimodal import (  # noqa: E402
     RustMmSpec,
 )
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # The input ids each drained request carries.
 INPUT_LEN = 7

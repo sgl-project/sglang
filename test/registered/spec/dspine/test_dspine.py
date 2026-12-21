@@ -9,7 +9,7 @@ from huggingface_hub import hf_hub_download
 import sglang as sgl
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=600, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=81, stage="base-b", runner_config="1-gpu-small")
 
 TARGET = "Qwen/Qwen3-8B"
 DRAFT = "tencent/Qwen3-8B-DSpine-b16"

@@ -14,7 +14,7 @@ from sglang.kernels.ops.gemm.hc_boundary_sm120 import (
 from sglang.kernels.ops.gemm.hc_mix_sm120 import hc_norm_mix_sm120
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 
 # A marker, not pytest.skip(): the suite runs this file as a script.
 pytestmark = pytest.mark.skipif(

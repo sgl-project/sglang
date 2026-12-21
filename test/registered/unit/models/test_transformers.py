@@ -10,7 +10,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.models.transformers import can_enable_torch_compile  # noqa: E402
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _config(rope_parameters):

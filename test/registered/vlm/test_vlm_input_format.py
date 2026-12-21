@@ -35,7 +35,7 @@ if not hasattr(_hf_activations, "PytorchGELUTanh"):
         lambda x: torch.nn.functional.gelu(x, approximate="tanh"),
     )
 
-register_cuda_ci(est_time=120, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=407, stage="extra-a", runner_config="1-gpu-large")
 
 
 # Updated Kimi-VL test to use the new input format.

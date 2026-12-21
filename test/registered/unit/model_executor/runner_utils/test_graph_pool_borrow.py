@@ -31,7 +31,7 @@ from sglang.test.graph_pool_borrow_fixture import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-small")
 
 
 class TestGraphPoolBorrow(CustomTestCase):
