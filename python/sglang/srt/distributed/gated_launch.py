@@ -5,12 +5,13 @@ from typing import Optional
 
 import torch
 import torch.distributed as dist
-import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import PlainTextResponse
+from typing import TYPE_CHECKING
 
 from sglang.srt.distributed.parallel_state import get_world_group
-from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
+
+if TYPE_CHECKING:
+    import uvicorn
+    from fastapi import FastAPI
 
 logger = logging.getLogger(__name__)
 
@@ -69,10 +70,12 @@ def _wait_until_activated(*, world_group, server: "_GatedLaunchServer") -> None:
 class _GatedLaunchServer:
     def __init__(self):
         self.activated = False
-        self._server: Optional[uvicorn.Server] = None
+        self._server: Optional["uvicorn.Server"] = None
         self._thread: Optional[threading.Thread] = None
 
     def serve(self, *, host: str, port: int) -> None:
+        import uvicorn
+
         config = uvicorn.Config(
             _build_app(self), host=host, port=port, log_level="warning"
         )
@@ -82,7 +85,11 @@ class _GatedLaunchServer:
         logger.info(f"Gated launch control server started on {host}:{port}")
 
 
-def _build_app(server: _GatedLaunchServer) -> FastAPI:
+def _build_app(server: _GatedLaunchServer) -> "FastAPI":
+    from fastapi import FastAPI
+    from fastapi.responses import PlainTextResponse
+    from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
+
     app = FastAPI(**fastapi_telemetry_disabled_kwargs())
 
     @app.get("/health")

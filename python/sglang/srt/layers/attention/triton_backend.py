@@ -267,11 +267,16 @@ class TritonAttnBackend(AttentionBackend):
 
         super().__init__()
 
-        self.decode_attention_fwd = torch.compiler.disable(decode_attention_fwd)
-        self.decode_attention_fp4_block16_fwd = torch.compiler.disable(
+        _disable_compile = (
+            torch.compiler.disable
+            if getattr(getattr(model_runner, "server_args", None), "enable_torch_compile", False)
+            else (lambda fn: fn)
+        )
+        self.decode_attention_fwd = _disable_compile(decode_attention_fwd)
+        self.decode_attention_fp4_block16_fwd = _disable_compile(
             decode_attention_fp4_block16_fwd
         )
-        self.gather_dequant_fp4_block16_kv = torch.compiler.disable(
+        self.gather_dequant_fp4_block16_kv = _disable_compile(
             gather_dequant_fp4_block16_kv
         )
         # Work-Centric (Lean) Attention activation. None => auto-gate from host-side
@@ -279,15 +284,15 @@ class TritonAttnBackend(AttentionBackend):
         self.enable_lean_attention = get_exec().kernel.enable_lean_attention
         self._lean_decode_seqlen_gate = lean_decode_seqlen_gate
         self._lean_capture_policy = lean_capture_policy
-        self.extend_attention_fwd = torch.compiler.disable(extend_attention_fwd)
-        self.extend_attention_fwd_unified = torch.compiler.disable(
+        self.extend_attention_fwd = _disable_compile(extend_attention_fwd)
+        self.extend_attention_fwd_unified = _disable_compile(
             extend_attention_fwd_unified
         )
-        self.build_unified_kv_indices = torch.compiler.disable(build_unified_kv_indices)
-        self.align_window_kv_to_tiles = torch.compiler.disable(align_window_kv_to_tiles)
+        self.build_unified_kv_indices = _disable_compile(build_unified_kv_indices)
+        self.align_window_kv_to_tiles = _disable_compile(align_window_kv_to_tiles)
         # Dense (non-absorbed) MLA prefill over a materialized prefix; see
         # handle_attention_triton for when the dispatcher selects it.
-        self.dense_prefill_attention_fwd = torch.compiler.disable(
+        self.dense_prefill_attention_fwd = _disable_compile(
             dense_prefill_attention_fwd
         )
         self.can_use_dense_prefill_fp8 = can_use_dense_prefill_fp8
@@ -295,9 +300,9 @@ class TritonAttnBackend(AttentionBackend):
         # on first use per forward and reset by init_forward_metadata.
         self._dense_one_shot_kv_indptr = None
         # Split-KV EAGLE-verify kernel; enabled below once topk is known (valid only at topk == 1).
-        self.verify_splitkv_fwd = torch.compiler.disable(verify_splitkv_fwd)
+        self.verify_splitkv_fwd = _disable_compile(verify_splitkv_fwd)
         # Grouped-head split-KV verify kernel for MLA or one shared local KV head.
-        self.verify_shared_kv_fwd = torch.compiler.disable(verify_shared_kv_fwd)
+        self.verify_shared_kv_fwd = _disable_compile(verify_shared_kv_fwd)
 
         # Parse args
         self.skip_prefill = skip_prefill

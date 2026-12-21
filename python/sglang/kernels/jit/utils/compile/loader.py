@@ -34,13 +34,31 @@ from sglang.kernels.jit.utils.compile.spec import BuildSpec, resolve_sources
 from sglang.kernels.jit.utils.deps import REGISTERED_DEPENDENCIES
 from sglang.srt.environ import envs
 
+import functools
+import sys
+
 if TYPE_CHECKING:
     from tvm_ffi import Module
 
     _DISABLE_TORCH_COMPILE = lambda f: f
 else:
-    # NOTE: this is not friendly to type checking
-    _DISABLE_TORCH_COMPILE = torch.compiler.disable
+    def _DISABLE_TORCH_COMPILE(fn):
+        _real = None
+
+        @functools.wraps(fn)
+        def _wrapper(*args, **kwargs):
+            nonlocal _real
+            if "torch._dynamo" in sys.modules:
+                if _real is None:
+                    _real = torch.compiler.disable(fn)
+                return _real(*args, **kwargs)
+            return fn(*args, **kwargs)
+
+        _wrapper._torchdynamo_disable = True
+        _wrapper._torchdynamo_disable_recursive = True
+        _wrapper._torchdynamo_orig_callable = fn
+        _wrapper._torchdynamo_wrapper_id = id(_wrapper)
+        return _wrapper
 
 
 logger = logging.getLogger(__name__)

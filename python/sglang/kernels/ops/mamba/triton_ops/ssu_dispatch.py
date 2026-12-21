@@ -51,11 +51,7 @@ class TritonSSUBackend(MambaSSUBackend):
         enable_stochastic_rounding: bool = False,
         cache_philox_rounds: int = 0,
     ) -> None:
-        from sglang.kernels.ops.mamba.triton_ops.mamba_ssm import (
-            selective_state_update,
-        )
-
-        self._kernel = selective_state_update
+        self._kernel = None
         self._enable_stochastic_rounding = enable_stochastic_rounding
         self._cache_philox_rounds = cache_philox_rounds
 
@@ -84,6 +80,12 @@ class TritonSSUBackend(MambaSSUBackend):
         retrieve_parent_token: torch.Tensor | None = None,
         intermediate_state_indices: torch.Tensor | None = None,
     ) -> None:
+        if self._kernel is None:
+            from sglang.kernels.ops.mamba.triton_ops.mamba_ssm import (
+                selective_state_update,
+            )
+
+            self._kernel = selective_state_update
         self._kernel(
             state,
             x,

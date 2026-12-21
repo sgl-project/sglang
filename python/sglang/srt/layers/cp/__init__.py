@@ -26,15 +26,40 @@ from sglang.srt.layers.cp.base import (
     is_interleave,
     is_zigzag,
 )
-from sglang.srt.layers.cp.interleave import (
-    InterleaveContextParallelMetadata,
-    InterleaveCPStrategy,
-)
-from sglang.srt.layers.cp.zigzag import (
-    ContextParallelMetadata,
-    ZigzagContextParallelMetadata,
-    ZigzagCPStrategy,
-)
+_LAZY_EXPORTS = {
+    "InterleaveContextParallelMetadata": (
+        "sglang.srt.layers.cp.interleave",
+        "InterleaveContextParallelMetadata",
+    ),
+    "InterleaveCPStrategy": (
+        "sglang.srt.layers.cp.interleave",
+        "InterleaveCPStrategy",
+    ),
+    "ContextParallelMetadata": (
+        "sglang.srt.layers.cp.zigzag",
+        "ContextParallelMetadata",
+    ),
+    "ZigzagContextParallelMetadata": (
+        "sglang.srt.layers.cp.zigzag",
+        "ZigzagContextParallelMetadata",
+    ),
+    "ZigzagCPStrategy": (
+        "sglang.srt.layers.cp.zigzag",
+        "ZigzagCPStrategy",
+    ),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    mod_name, attr_name = target
+    val = getattr(importlib.import_module(mod_name), attr_name)
+    globals()[name] = val
+    return val
 
 __all__ = [
     "BaseContextParallelMetadata",

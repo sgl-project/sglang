@@ -40,6 +40,7 @@ from sglang.srt.utils.device import (
     is_hip,
     is_musa,
     is_npu,
+    lazy_torch_compile,
     is_xpu,
 )
 
@@ -1112,7 +1113,7 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
     return batch_next_token_ids, filtered_probs
 
 
-@torch.compile(dynamic=True, disable=is_npu())
+@lazy_torch_compile(dynamic=True, disable=is_npu())
 def multinomial_with_seed(
     logprobs: torch.Tensor, seed: torch.Tensor, positions: torch.Tensor
 ) -> torch.Tensor:

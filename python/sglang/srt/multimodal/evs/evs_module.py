@@ -23,7 +23,6 @@ from transformers import PretrainedConfig
 
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult
-from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 
 from .evs_core import compute_retention_mask, replace_offsets_with_tokens_per_frame
 
@@ -70,6 +69,10 @@ class EVSEmbeddingResult(EmbeddingResult):
         input_ids = torch.tensor(
             input_ids_list, dtype=input_ids.dtype, device=input_ids.device
         )
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+        )
+
         offsets = BaseMultimodalProcessor.get_mm_items_offset(
             input_ids, filler_token_id
         )

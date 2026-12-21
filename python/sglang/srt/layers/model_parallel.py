@@ -7,27 +7,88 @@ from typing import Optional, Sequence
 
 import torch
 import torch.nn as nn
-from torch.distributed.device_mesh import DeviceMesh
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from torch.distributed.device_mesh import DeviceMesh
 
 logger = logging.getLogger(__name__)
 
-try:
-    import torch.distributed.tensor as dt
-except ImportError:
-    # torch 2.4 or older
-    import torch.distributed._tensor as dt
+_DTENSOR_READY = False
 
-from torch.distributed.tensor.parallel import (
-    ColwiseParallel,
-    RowwiseParallel,
-    parallelize_module,
-)
+
+def _ensure_dtensor():
+    global _DTENSOR_READY, dt, ColwiseParallel, RowwiseParallel, parallelize_module
+    global ColwiseParallelSharded, RowwiseParallelMaybeWait
+    if _DTENSOR_READY:
+        return
+    try:
+        import torch.distributed.tensor as _dt
+    except ImportError:
+        import torch.distributed._tensor as _dt
+    from torch.distributed.tensor.parallel import (
+        ColwiseParallel as _ColwiseParallel,
+        RowwiseParallel as _RowwiseParallel,
+        parallelize_module as _parallelize_module,
+    )
+    dt = _dt
+    ColwiseParallel = _ColwiseParallel
+    RowwiseParallel = _RowwiseParallel
+    parallelize_module = _parallelize_module
+
+    class _ColwiseParallelSharded(_ColwiseParallel):
+        def _partition_linear_fn(self, name, module, device_mesh):
+            for name, param in module.named_parameters():
+                dtensor = dt.DTensor.from_local(param, device_mesh, [dt.Shard(0)])
+                dist_param = torch.nn.Parameter(dtensor, requires_grad=False)
+                module.register_parameter(name, dist_param)
+
+    class _RowwiseParallelMaybeWait(_RowwiseParallel):
+        def _partition_linear_fn(self, name, module, device_mesh):
+            module.register_parameter(
+                "weight",
+                nn.Parameter(_shard_tensor(module.weight, device_mesh, [dt.Shard(1)])),
+            )
+            if getattr(module, "bias", None) is not None:
+                module.register_parameter(
+                    "bias",
+                    nn.Parameter(
+                        dt.distribute_tensor(module.bias, device_mesh, [dt.Replicate()])
+                    ),
+                )
+
+        @staticmethod
+        def _prepare_output_fn(output_layouts, use_local_output, mod, outputs, device_mesh):
+            outputs = super(
+                _RowwiseParallelMaybeWait, _RowwiseParallelMaybeWait
+            )._prepare_output_fn(
+                output_layouts, use_local_output, mod, outputs, device_mesh
+            )
+            return torch.distributed._functional_collectives.wait_tensor(outputs)
+
+    ColwiseParallelSharded = _ColwiseParallelSharded
+    RowwiseParallelMaybeWait = _RowwiseParallelMaybeWait
+    _DTENSOR_READY = True
+
+
+def __getattr__(name: str):
+    if name in (
+        "dt",
+        "ColwiseParallel",
+        "RowwiseParallel",
+        "parallelize_module",
+        "ColwiseParallelSharded",
+        "RowwiseParallelMaybeWait",
+    ):
+        _ensure_dtensor()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _shard_tensor(
     full_tensor: torch.Tensor,
-    device_mesh: DeviceMesh,
-    placements: Sequence[dt.Shard],
+    device_mesh: "DeviceMesh",
+    placements: Sequence["dt.Shard"],
 ) -> "dt.DTensor":
     """
     Locally shards a full tensor based on indicated sharding arrangement, and
@@ -57,6 +118,7 @@ def _shard_tensor(
         >>> full_tensor = torch.arange(world_size, device=f"cuda:{rank}")
         >>> dtensor = _shard_tensor(full_tensor, device_mesh, [Shard(1)])
     """
+    _ensure_dtensor()
     shape, offset = dt._utils.compute_local_shape_and_global_offset(
         full_tensor.shape, device_mesh, placements
     )
@@ -68,62 +130,9 @@ def _shard_tensor(
     return dt.DTensor.from_local(local_tensor, device_mesh, placements)
 
 
-class ColwiseParallelSharded(ColwiseParallel):
-    """
-    A version of ColwiseParallel where the local weight has been already
-    sharded.  This is used for the fused wqkv case, where during loading, we
-    already sharded wq, wk, wv before fusing them.
-    """
-
-    # Override the _partition_linear_fn in ColwiseParallel
-    def _partition_linear_fn(self, name, module, device_mesh):
-        # colwise shard weight/bias to Shard(0), weight be Shard(0)
-        # means Colwise as Linear is input * weight^T + bias, where
-        # weight would become Shard(1)
-        for name, param in module.named_parameters():
-            dtensor = dt.DTensor.from_local(param, device_mesh, [dt.Shard(0)])
-            dist_param = torch.nn.Parameter(dtensor, requires_grad=False)
-            module.register_parameter(name, dist_param)
-
-
-class RowwiseParallelMaybeWait(RowwiseParallel):
-    """
-    A version of RowwiseParallel that waits for the output (establish dependency
-    between comm stream and compute stream in CUDA sense) before going into the
-    next op. This is needed to workaround the current interaction between
-    AsyncCollectiveTensor and multi-platform ops, such as `RMSNorm`.
-    """
-
-    def _partition_linear_fn(self, name, module, device_mesh):
-        # Rowwise shard weight to Shard(1), bias to Replicate(), weight be Shard(1)
-        # means Rowwise as nn.Linear is input * weight^T + bias, where
-        # weight would become Shard(0)
-        module.register_parameter(
-            "weight",
-            nn.Parameter(_shard_tensor(module.weight, device_mesh, [dt.Shard(1)])),
-        )
-        if getattr(module, "bias", None) is not None:
-            # The Linear module has bias
-            module.register_parameter(
-                "bias",
-                nn.Parameter(
-                    dt.distribute_tensor(module.bias, device_mesh, [dt.Replicate()])
-                ),
-            )
-
-    @staticmethod
-    def _prepare_output_fn(output_layouts, use_local_output, mod, outputs, device_mesh):
-        outputs = super(
-            RowwiseParallelMaybeWait, RowwiseParallelMaybeWait
-        )._prepare_output_fn(
-            output_layouts, use_local_output, mod, outputs, device_mesh
-        )
-        return torch.distributed._functional_collectives.wait_tensor(outputs)
-
-
 def tensor_parallel(
     module: torch.nn.Module,
-    device_mesh: Optional[DeviceMesh] = None,
+    device_mesh: Optional["DeviceMesh"] = None,
 ):
     """
     Tensor parallelize the model across the given device mesh.
@@ -138,6 +147,8 @@ def tensor_parallel(
     # No op if `_tp_plan` attribute does not exist under the module.
     # This is a helper function to be used with `model.apply` to recursively
     # parallelize a model.
+    _ensure_dtensor()
+
     def tplize(mod: torch.nn.Module) -> None:
         tp_plan = getattr(mod, "_tp_plan", None)
         if tp_plan is None:

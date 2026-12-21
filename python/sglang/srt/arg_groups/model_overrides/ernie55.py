@@ -27,7 +27,7 @@ from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
     DSV4_PAGE_SIZE,
 )
-from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH, check_mega_moe_situ_betas
+ERNIE5_5_MOE_ARCH = "Ernie5_5_MoeForCausalLM"
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_sm100_supported
 
@@ -156,6 +156,8 @@ def _ernie55_overrides(server_args: Any, hf_config: Any) -> dict:
         )
     if cfg.moe_a2a_backend == "megamoe" and hf_config is not None:
         # Fail before weights load rather than at the first forward.
+        from sglang.srt.configs.ernie55 import check_mega_moe_situ_betas
+
         check_mega_moe_situ_betas(hf_config)
         if not model_config_of(server_args).is_fp4_experts:
             raise ValueError(

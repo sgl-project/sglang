@@ -4,12 +4,13 @@ import dataclasses
 import importlib
 import json
 from enum import Enum
-from typing import Any, Union
+from typing import TYPE_CHECKING, Any, Union
 
 import meteorjson
 import msgspec
-from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from fastapi.responses import Response
 
 # Responses use meteorjson, Trail of Bits' fork of orjson with the same API.
 # orjson up to at least 3.13.0 has unpatched heap overflows in `dumps` and a
@@ -75,11 +76,16 @@ def dumps_json(content: Any) -> bytes:
         )
 
 
-class ORJSONResponse(JSONResponse):
-    """Stands in for ``fastapi.responses.ORJSONResponse``, which renders with orjson."""
+def _build_orjson_response_cls():
+    from fastapi.responses import JSONResponse
 
-    def render(self, content: Any) -> bytes:
-        return dumps_json(content)
+    class ORJSONResponse(JSONResponse):
+        """Stands in for ``fastapi.responses.ORJSONResponse``, which renders with orjson."""
+
+        def render(self, content: Any) -> bytes:
+            return dumps_json(content)
+
+    return ORJSONResponse
 
 
 def orjson_import_is_safe() -> bool:
@@ -99,16 +105,26 @@ def orjson_import_is_safe() -> bool:
     return module is meteorjson
 
 
-SGLangORJSONResponse = ORJSONResponse
+def __getattr__(name: str):
+    if name in ("ORJSONResponse", "SGLangORJSONResponse"):
+        cls = _build_orjson_response_cls()
+        globals()["ORJSONResponse"] = cls
+        globals()["SGLangORJSONResponse"] = cls
+        return cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def orjson_response(content: Any, status_code: int = 200) -> Response:
+def orjson_response(content: Any, status_code: int = 200) -> "Response":
     """Create a JSON response with stable ORJSON serialization options."""
-    return SGLangORJSONResponse(content=content, status_code=status_code)
+    cls = globals().get("SGLangORJSONResponse") or __getattr__("SGLangORJSONResponse")
+    return cls(content=content, status_code=status_code)
 
 
 def model_json_response(content: Any) -> Any:
     """Serialize a pydantic result in one pass, skipping FastAPI's jsonable_encoder walk."""
+    from fastapi.responses import Response
+    from pydantic import BaseModel
+
     if not isinstance(content, BaseModel):
         return content
     return Response(

@@ -7,7 +7,6 @@ This mechanism allows upstream callers to leave the body opaque
 import math
 from typing import Optional
 
-from fastapi import HTTPException
 
 # request header -> (target attribute, value type)
 _HEADER_OVERRIDES = {
@@ -31,12 +30,16 @@ def apply_header_overrides(obj, headers) -> None:
         try:
             setattr(obj, attr, cast(value))
         except ValueError as e:
+            from fastapi import HTTPException
+
             raise HTTPException(
                 status_code=400, detail=f"invalid {header} header {value!r}: {e}"
             ) from e
     try:
         prefill_received_ts(headers)
     except ValueError as e:
+        from fastapi import HTTPException
+
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 

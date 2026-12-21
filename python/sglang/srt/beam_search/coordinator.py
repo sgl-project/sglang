@@ -54,8 +54,6 @@ from sglang.srt.beam_search.fork import (
     remap_kv_mapping,
 )
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
-from sglang.srt.beam_search.trie_config import get_beam_trie_config
-from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logprob_processor import compute_row_log_normalizer
@@ -78,6 +76,7 @@ from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.selection_cuda_graph import TrieSelectionGraphCache
+    from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -138,8 +137,12 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
 
     def __post_init__(self) -> None:
         self._use_fast_vocab_selection = envs.SGLANG_USE_BEAM_FAST_VOCAB_SELECTION.get()
+        from sglang.srt.beam_search.trie_config import get_beam_trie_config
+
         config = get_beam_trie_config(self.model_config)
         if config is not None:
+            from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
+
             self.trie_constraint = BeamTrieConstraint.load(
                 config, self.req_to_token_pool.device
             )

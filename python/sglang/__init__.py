@@ -35,36 +35,53 @@ if _sys.platform == "darwin" and _platform.machine() == "arm64":
     _install_platform_stubs()
 
 from sglang._lazy_import import LazyImport
-from sglang.lang.api import (
-    Runtime,
-    assistant,
-    assistant_begin,
-    assistant_end,
-    flush_cache,
-    function,
-    gen,
-    gen_int,
-    gen_string,
-    get_server_info,
-    image,
-    select,
-    separate_reasoning,
-    set_default_backend,
-    system,
-    system_begin,
-    system_end,
-    user,
-    user_begin,
-    user_end,
-    video,
-)
-from sglang.lang.backend.runtime_endpoint import RuntimeEndpoint
-from sglang.lang.choices import (
-    greedy_token_selection,
-    token_length_normalized,
-    unconditional_likelihood_normalized,
-)
-from sglang.lang.global_config import global_config
+_LAZY_LANG_EXPORTS = {
+    "Runtime": ("sglang.lang.api", "Runtime"),
+    "assistant": ("sglang.lang.api", "assistant"),
+    "assistant_begin": ("sglang.lang.api", "assistant_begin"),
+    "assistant_end": ("sglang.lang.api", "assistant_end"),
+    "flush_cache": ("sglang.lang.api", "flush_cache"),
+    "function": ("sglang.lang.api", "function"),
+    "gen": ("sglang.lang.api", "gen"),
+    "gen_int": ("sglang.lang.api", "gen_int"),
+    "gen_string": ("sglang.lang.api", "gen_string"),
+    "get_server_info": ("sglang.lang.api", "get_server_info"),
+    "image": ("sglang.lang.api", "image"),
+    "select": ("sglang.lang.api", "select"),
+    "separate_reasoning": ("sglang.lang.api", "separate_reasoning"),
+    "set_default_backend": ("sglang.lang.api", "set_default_backend"),
+    "system": ("sglang.lang.api", "system"),
+    "system_begin": ("sglang.lang.api", "system_begin"),
+    "system_end": ("sglang.lang.api", "system_end"),
+    "user": ("sglang.lang.api", "user"),
+    "user_begin": ("sglang.lang.api", "user_begin"),
+    "user_end": ("sglang.lang.api", "user_end"),
+    "video": ("sglang.lang.api", "video"),
+    "RuntimeEndpoint": ("sglang.lang.backend.runtime_endpoint", "RuntimeEndpoint"),
+    "greedy_token_selection": ("sglang.lang.choices", "greedy_token_selection"),
+    "token_length_normalized": ("sglang.lang.choices", "token_length_normalized"),
+    "unconditional_likelihood_normalized": (
+        "sglang.lang.choices",
+        "unconditional_likelihood_normalized",
+    ),
+    "global_config": ("sglang.lang.global_config", "global_config"),
+}
+
+
+def __getattr__(name: str):
+    spec = _LAZY_LANG_EXPORTS.get(name)
+    if spec is not None:
+        import importlib
+
+        mod_name, attr_name = spec
+        value = getattr(importlib.import_module(mod_name), attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY_LANG_EXPORTS))
 from sglang.version import __version__
 
 # Lazy backend clients

@@ -59,7 +59,6 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
-from sglang.srt.elastic_ep.expert_backup_manager import run_expert_backup_manager
 from sglang.srt.entrypoints.engine_info_bootstrap_server import (
     EngineInfoBootstrapServer,
 )
@@ -73,13 +72,6 @@ from sglang.srt.entrypoints.server_utils import (
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
 from sglang.srt.environ import envs
-from sglang.srt.managers.data_parallel_controller import (
-    SCHEDULER_PIDS_ARG,
-    run_data_parallel_controller_process,
-    run_scheduler_process_with_init_pipe,
-)
-from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
-from sglang.srt.managers.disagg_service import start_disagg_service_for_rust_server
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     CheckpointReqOutput,
@@ -114,12 +106,6 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
     write_data_for_multi_tokenizer,
 )
 from sglang.srt.managers.req_types import ReturnHiddenStatesMode
-from sglang.srt.managers.scheduler import run_scheduler_process
-from sglang.srt.managers.tokenizer_manager import (
-    TokenizerManager,
-    get_tokenizer_worker_class,
-)
-from sglang.srt.mem_cache.hicache_storage import merge_scheduler_info_layouts
 from sglang.srt.observability import metrics_collector
 from sglang.srt.observability.metrics_collector import (
     STAT_LOGGER_ROLE_TOKENIZER,
@@ -129,8 +115,6 @@ from sglang.srt.observability.metrics_collector import (
 from sglang.srt.observability.request_dump import CrashDumpGrace
 from sglang.srt.observability.startup_time import build_engine_startup_time
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
-from sglang.srt.parser.template_detection import resolve_auto_parsers
-from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
 from sglang.srt.runtime_context import (
@@ -186,6 +170,43 @@ from sglang.srt.weight_cache.utils import cleanup_stale_daemon_files
 from sglang.version import __version__
 
 logger = logging.getLogger(__name__)
+
+_SCHEDULER_PIDS_ARG = "scheduler_pids"
+
+
+def _is_tokenizer_manager(obj: Any) -> bool:
+    import sys
+
+    tm_mod = sys.modules.get("sglang.srt.managers.tokenizer_manager")
+    return tm_mod is not None and isinstance(obj, tm_mod.TokenizerManager)
+
+
+def _lazy_run_scheduler_process(*args, **kwargs):
+    from sglang.srt.managers.scheduler import run_scheduler_process
+
+    return run_scheduler_process(*args, **kwargs)
+
+
+def _lazy_run_detokenizer_process(*args, **kwargs):
+    from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
+
+    return run_detokenizer_process(*args, **kwargs)
+
+
+def _lazy_run_scheduler_process_with_init_pipe(*args, **kwargs):
+    from sglang.srt.managers.data_parallel_controller import (
+        run_scheduler_process_with_init_pipe,
+    )
+
+    return run_scheduler_process_with_init_pipe(*args, **kwargs)
+
+
+def _lazy_run_data_parallel_controller_process(*args, **kwargs):
+    from sglang.srt.managers.data_parallel_controller import (
+        run_data_parallel_controller_process,
+    )
+
+    return run_data_parallel_controller_process(*args, **kwargs)
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
 _is_cuda = is_cuda()
@@ -220,13 +241,18 @@ class SchedulerInitResult:
 def init_tokenizer_manager(
     server_args: ServerArgs,
     port_args: PortArgs,
-    TokenizerManagerClass: Optional[TokenizerManager] = None,
-) -> Tuple[TokenizerManager, TemplateManager]:
+    TokenizerManagerClass: Optional["TokenizerManager"] = None,
+) -> Tuple["TokenizerManager", "TemplateManager"]:
     # Launch tokenizer process
-    TokenizerManagerClass = TokenizerManagerClass or TokenizerManager
+    if TokenizerManagerClass is None:
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        TokenizerManagerClass = TokenizerManager
     tokenizer_manager = TokenizerManagerClass(server_args, port_args)
 
     # Initialize templates
+    from sglang.srt.parser.template_manager import TemplateManager
+
     template_manager = TemplateManager()
     template_manager.initialize_templates(
         tokenizer_manager=tokenizer_manager,
@@ -287,8 +313,8 @@ class Engine(EngineScoreMixin, EngineBase):
     # and launch processes for their private forks.
     server_args_class: ServerArgs = ServerArgs
     init_tokenizer_manager_func: Callable = staticmethod(init_tokenizer_manager)
-    run_scheduler_process_func: Callable = staticmethod(run_scheduler_process)
-    run_detokenizer_process_func: Callable = staticmethod(run_detokenizer_process)
+    run_scheduler_process_func: Callable = staticmethod(_lazy_run_scheduler_process)
+    run_detokenizer_process_func: Callable = staticmethod(_lazy_run_detokenizer_process)
 
     # Backend-specific launch handle: the Ray engine schedules its actors onto a
     # placement group. Not config — a live cluster object.
@@ -973,7 +999,7 @@ class Engine(EngineScoreMixin, EngineBase):
                         # ones larger than a pipe buffer block start() until the
                         # child has imported the scheduler, one rank after another.
                         proc = mp.Process(
-                            target=run_scheduler_process_with_init_pipe,
+                            target=_lazy_run_scheduler_process_with_init_pipe,
                             args=(run_scheduler_process_func, writer),
                         )
                         with (
@@ -1013,7 +1039,7 @@ class Engine(EngineScoreMixin, EngineBase):
             reader, writer = mp.Pipe(duplex=False)
             scheduler_pipe_readers = [reader]
             proc = mp.Process(
-                target=run_data_parallel_controller_process,
+                target=_lazy_run_data_parallel_controller_process,
                 kwargs=dict(
                     server_args=server_args,
                     port_args=port_args,
@@ -1037,12 +1063,16 @@ class Engine(EngineScoreMixin, EngineBase):
         def wait_for_ready():
             infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
             # Each PP stage reports only its own L3 pools; give every info the merged layout.
+            from sglang.srt.mem_cache.hicache_storage import (
+                merge_scheduler_info_layouts,
+            )
+
             merge_scheduler_info_layouts(infos)
             scheduler_infos.extend(infos)
             if use_dp_controller and not prelaunch_dp_schedulers:
                 for info in infos:
-                    if SCHEDULER_PIDS_ARG in info:
-                        all_child_pids.extend(info[SCHEDULER_PIDS_ARG])
+                    if _SCHEDULER_PIDS_ARG in info:
+                        all_child_pids.extend(info[_SCHEDULER_PIDS_ARG])
 
         def block_until_scheduler_exits():
             watchdog = None
@@ -1213,8 +1243,8 @@ class Engine(EngineScoreMixin, EngineBase):
         port_args: Optional[PortArgs] = None,
         placement_group=None,
     ) -> Tuple[
-        TokenizerManager,
-        TemplateManager,
+        "TokenizerManager",
+        "TemplateManager",
         PortArgs,
         SchedulerInitResult,
         Optional[SubprocessWatchdog],
@@ -1244,6 +1274,8 @@ class Engine(EngineScoreMixin, EngineBase):
 
         # Architecture defaults and template auto-detection must run before
         # publication; plugins may register parsers used by either path.
+        from sglang.srt.parser.template_detection import resolve_auto_parsers
+
         resolve_auto_parsers(server_args)
 
         # This publish replaces whatever was published before it, so the
@@ -1354,7 +1386,11 @@ class Engine(EngineScoreMixin, EngineBase):
                 get_exec().moe.enable_elastic_expert_backup
                 and get_exec().moe.elastic_ep_backend is not None
             ):
-                run_expert_backup_manager(server_args, port_args)
+                from sglang.srt.elastic_ep.expert_backup_manager import (
+                run_expert_backup_manager,
+            )
+
+            run_expert_backup_manager(server_args, port_args)
 
             if get_parallel().node_rank >= 1:
                 # Non-zero-rank nodes do not run tokenizer processes.
@@ -1432,7 +1468,10 @@ class Engine(EngineScoreMixin, EngineBase):
                 # In place of the tokenizer manager, which starts the KV bootstrap
                 # server in Python mode.
                 scheduler_init_result.kv_bootstrap_server = (
-                    start_disagg_service_for_rust_server()
+                    __import__(
+                    "sglang.srt.managers.disagg_service",
+                    fromlist=["start_disagg_service_for_rust_server"],
+                ).start_disagg_service_for_rust_server()
                 )
                 scheduler_init_result.wait_for_ready()
                 cls._set_startup_time(
@@ -1533,7 +1572,7 @@ class Engine(EngineScoreMixin, EngineBase):
     @staticmethod
     def _init_tokenizer_worker(
         server_args: ServerArgs, port_args: PortArgs, scheduler_info: Dict[str, Any]
-    ) -> Tuple[TokenizerManager, TemplateManager]:
+    ) -> Tuple["TokenizerManager", "TemplateManager"]:
         # TokenizerManager.__init__ registers with the router over a zmq.asyncio
         # socket, which needs the loop the Engine will later run to be current.
         Engine._ensure_event_loop()
@@ -1544,7 +1583,10 @@ class Engine(EngineScoreMixin, EngineBase):
         tokenizer_manager, template_manager = init_tokenizer_manager(
             server_args,
             port_args,
-            TokenizerManagerClass=get_tokenizer_worker_class(server_args),
+            TokenizerManagerClass=__import__(
+                "sglang.srt.managers.tokenizer_manager",
+                fromlist=["get_tokenizer_worker_class"],
+            ).get_tokenizer_worker_class(server_args),
         )
         tokenizer_manager.max_req_len = scheduler_info["max_req_len"]
         tokenizer_manager.max_req_input_len = scheduler_info["max_req_input_len"]
@@ -1602,7 +1644,7 @@ class Engine(EngineScoreMixin, EngineBase):
         its GPU context so the caller can immediately reallocate on the same
         device."""
         if self._attached:
-            if isinstance(self.tokenizer_manager, TokenizerManager):
+            if _is_tokenizer_manager(self.tokenizer_manager):
                 mm_processor = getattr(self.tokenizer_manager, "mm_processor", None)
                 if mm_processor is not None:
                     mm_processor.shutdown()
@@ -1641,7 +1683,7 @@ class Engine(EngineScoreMixin, EngineBase):
 
             kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
         finally:
-            if isinstance(self.tokenizer_manager, TokenizerManager):
+            if _is_tokenizer_manager(self.tokenizer_manager):
                 mm_processor = getattr(self.tokenizer_manager, "mm_processor", None)
                 if mm_processor is not None:
                     mm_processor.shutdown()
@@ -2349,3 +2391,19 @@ def node_hosts_rust_server() -> bool:
     from sglang.srt.rust_server.server import node_listener_ports
 
     return bool(node_listener_ports())
+
+
+def __getattr__(name: str):
+    if name in ("TokenizerManager", "get_tokenizer_worker_class"):
+        from sglang.srt.managers import tokenizer_manager as _tm
+
+        return getattr(_tm, name)
+    if name == "TemplateManager":
+        from sglang.srt.parser.template_manager import TemplateManager
+
+        return TemplateManager
+    if name == "resolve_auto_parsers":
+        from sglang.srt.parser.template_detection import resolve_auto_parsers
+
+        return resolve_auto_parsers
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

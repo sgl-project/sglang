@@ -146,7 +146,6 @@ from sglang.srt.layers.offloader import (
     set_offloader,
 )
 from sglang.srt.layers.sampler import create_sampler
-from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.req_types import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache import kv_cache_dtype
@@ -503,7 +502,7 @@ class ModelRunner:
             assert_published(server_args, role="scheduler")
         # Set by maybe_init_lora_manager; stays None when LoRA is off and on
         # draft runners, which serve adapters' target model unadapted.
-        self.lora_manager: Optional[LoRAManager] = None
+        self.lora_manager: Optional["LoRAManager"] = None
         self.device = get_device().device
         self.draft_attention_backend = resolve_draft_attention_backend(
             draft_attention_backend=draft_attention_backend,
@@ -1931,6 +1930,11 @@ class ModelRunner:
         manager.setup(self.model)
 
     def init_lora_manager(self):
+        from sglang.srt.lora.lora_manager import (
+            LoRAManager,
+            init_lora_cuda_graph_moe_buffers,
+        )
+
         self.lora_manager = LoRAManager(
             base_model=self.model,
             base_hf_config=self.model_config.hf_config,

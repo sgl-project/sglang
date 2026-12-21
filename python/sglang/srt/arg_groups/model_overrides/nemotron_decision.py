@@ -4,13 +4,6 @@ from sglang.srt.arg_groups.model_override_base import (
     register_model_override,
     resolving_view,
 )
-from sglang.srt.configs.nemotron_decision import (
-    PACKED_ATTENTION_LAYOUT,
-    PACKED_DECISION_CUDA_ERROR,
-    is_nemotron_decision,
-    nemotron_decision_attention_layout,
-    supports_packed_decision_device,
-)
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import get_device_memory_capacity
 
@@ -20,6 +13,8 @@ _UNSET = object()
 def apply_nemotron_decision_prefill_defaults(
     server_args: Any, model_config: Any, *, gpu_mem: Any = _UNSET
 ) -> None:
+    from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+
     if not is_nemotron_decision(model_config.hf_config):
         return
     if any(
@@ -52,6 +47,8 @@ def apply_nemotron_decision_prefill_defaults(
 def nemotron_decision_activation_reserve_mb(
     model_config: Any, activation_tokens: int, gpu_mem: Optional[float]
 ) -> Optional[float]:
+    from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+
     if not is_nemotron_decision(model_config.hf_config) or gpu_mem is None:
         return None
 
@@ -68,6 +65,13 @@ def nemotron_decision_activation_reserve_mb(
 
 @register_model_override("NemotronForDecision")
 def _nemotron_decision_overrides(server_args: Any, hf_config: Any) -> dict:
+    from sglang.srt.configs.nemotron_decision import (
+        PACKED_ATTENTION_LAYOUT,
+        PACKED_DECISION_CUDA_ERROR,
+        nemotron_decision_attention_layout,
+        supports_packed_decision_device,
+    )
+
     cfg = resolving_view(server_args)
     layout = nemotron_decision_attention_layout(hf_config)
     if get_platform().is_hip:

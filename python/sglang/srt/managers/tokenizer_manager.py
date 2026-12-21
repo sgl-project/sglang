@@ -54,7 +54,15 @@ from typing import (
     Union,
 )
 
-import fastapi
+class _LazyFastapi:
+    def __getattr__(self, name: str):
+        import fastapi as _real_fastapi
+
+        globals()["fastapi"] = _real_fastapi
+        return getattr(_real_fastapi, name)
+
+
+fastapi = _LazyFastapi()
 import msgspec
 import numpy as np
 import pybase64
@@ -62,7 +70,6 @@ import torch
 import uvloop
 import zmq
 import zmq.asyncio
-from fastapi import BackgroundTasks
 from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.beam_search.output import (
@@ -80,7 +87,6 @@ from sglang.srt.configs.nemotron_decision import (
     validate_packed_decision_request,
 )
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
-from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
 from sglang.srt.elastic_ep.topology import (
@@ -167,8 +173,6 @@ from sglang.srt.managers.load_snapshot import (
     pushed_counts_path,
     unsent_counts_path,
 )
-from sglang.srt.managers.mm_utils import wrap_shm_features
-from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.managers.req_types import (
@@ -188,14 +192,8 @@ from sglang.srt.managers.utils import (
     truncate_input_ids,
 )
 from sglang.srt.mem_cache.events import attach_mm_routing_labels
-from sglang.srt.model_executor.forward_batch_info import (
-    get_server_return_hidden_states_mode,
-)
 from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.multimodal.mm_utils import has_valid_data
-from sglang.srt.multimodal.token_space_mm_process.registry import (
-    register_token_space_models,
-)
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmFeatureTransport
@@ -972,6 +970,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Initialize tokenizer and processor
         if self.model_config.is_multimodal and not get_disagg().language_model_only:
+            from sglang.srt.managers.multimodal_processor import (
+                get_mm_processor,
+                import_processors,
+            )
+            from sglang.srt.multimodal.token_space_mm_process.registry import (
+                register_token_space_models,
+            )
+
             import_processors("sglang.srt.multimodal.processors")
             register_token_space_models()
             if mm_process_pkg := envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get():
@@ -1311,6 +1317,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 port=get_disagg().encoder_bootstrap_port,
                 urls=self.encoder_urls,
             )
+            from sglang.srt.disaggregation.encoder.receiver import (
+                create_mm_receiver,
+            )
+
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,
@@ -1414,7 +1424,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def generate_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
-        request: Optional[fastapi.Request] = None,
+        request: Optional["fastapi.Request"] = None,
     ):
         self.auto_create_handle_loop()
         if has_health_check_rid(obj.rid):
@@ -2320,6 +2330,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             requested_hidden_mode = get_request_return_hidden_states_mode(
                 obj.return_hidden_states
             )
+            from sglang.srt.model_executor.forward_batch_info import (
+                get_server_return_hidden_states_mode,
+            )
+
             server_hidden_mode = get_server_return_hidden_states_mode()
             if requested_hidden_mode > server_hidden_mode:
                 if server_hidden_mode.need_capture():
@@ -3034,7 +3048,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         send: Awaitable[None],
         obj: Union[GenerateReqInput, EmbeddingReqInput],
-        request: Optional[fastapi.Request],
+        request: Optional["fastapi.Request"],
     ):
         if request is None or obj.background:
             return await send
@@ -3332,6 +3346,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             time_stats.set_api_server_dispatch_time()
             dispatch_span_started = True
             if self.shm_feature_writer is None:
+                from sglang.srt.managers.mm_utils import wrap_shm_features
+
                 wrap_shm_features(
                     tokenized_obj,
                     pending_handles=pending_handles,
@@ -3789,7 +3805,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _wait_one_response(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
-        request: Optional[fastapi.Request] = None,
+        request: Optional["fastapi.Request"] = None,
         *,
         state: Optional[ReqState] = None,
     ):
@@ -3811,7 +3827,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
         state: ReqState,
-        request: Optional[fastapi.Request] = None,
+        request: Optional["fastapi.Request"] = None,
     ):
         # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
         is_stream = getattr(obj, "stream", False)
@@ -3958,7 +3974,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _handle_batch_request(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
-        request: Optional[fastapi.Request],
+        request: Optional["fastapi.Request"],
         request_states: Dict[str, ReqState],
     ):
         batch_size = obj.batch_size
@@ -4488,7 +4504,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def update_weights_from_disk(
         self,
         obj: UpdateWeightFromDiskReqInput,
-        request: Optional[fastapi.Request] = None,
+        request: Optional["fastapi.Request"] = None,
     ) -> Tuple[bool, str]:
         self.auto_create_handle_loop()
 
@@ -4652,6 +4668,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for rid in rids:
                 if rid in self.rid_to_state:
                     self.abort_request(rid)
+
+        from fastapi import BackgroundTasks
 
         background_tasks = BackgroundTasks()
         background_tasks.add_task(abort_request)
@@ -6340,7 +6358,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _init_req_state(
         self,
         obj: Union[GenerateReqInput, EmbeddingReqInput],
-        request: Optional[fastapi.Request] = None,
+        request: Optional["fastapi.Request"] = None,
     ):
         created_time = obj.received_time
         received_ts = (

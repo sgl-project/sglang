@@ -24,7 +24,7 @@ import subprocess
 from collections import defaultdict
 from contextlib import contextmanager
 from ctypes import byref
-from functools import lru_cache
+from functools import lru_cache, wraps
 from importlib.util import find_spec
 from typing import Any, Iterator, List, Optional, Sequence, Tuple
 
@@ -1454,6 +1454,31 @@ def get_compiler_backend(mode=None) -> str:
         return npu_backend
 
     return "inductor"
+
+
+def lazy_torch_compile(fn=None, **compile_kwargs):
+    """Defer ``torch.compile(...)`` until first invocation so optional/fallback
+    helpers do not eagerly import ``torch._inductor`` / ``torch._dynamo`` /
+    ``sympy`` / ``networkx`` (~4 s per worker rank) during module import."""
+
+    def _decorate(func):
+        if compile_kwargs.get("disable"):
+            return func
+        compiled = None
+
+        @wraps(func)
+        def _wrapper(*args, **kwargs):
+            nonlocal compiled
+            if compiled is None:
+                compiled = torch.compile(**compile_kwargs)(func)
+            return compiled(*args, **kwargs)
+
+        _wrapper.__wrapped__ = func
+        return _wrapper
+
+    if fn is not None:
+        return _decorate(fn)
+    return _decorate
 
 
 def set_cuda_arch():
