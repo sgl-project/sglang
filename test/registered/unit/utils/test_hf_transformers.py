@@ -609,6 +609,24 @@ class TestPatchTextConfig(CustomTestCase):
         self.assertEqual(parent.pad_token_id, 0)
         self.assertEqual(text.pad_token_id, 99)
 
+    def test_parent_false_tie_word_embeddings_overrides_text_default_true(self):
+        parent = PretrainedConfig()
+        parent.tie_word_embeddings = False
+        text = PretrainedConfig()
+        text.tie_word_embeddings = True
+
+        result = _patch_text_config(parent, text)
+        self.assertIs(result.tie_word_embeddings, False)
+
+    def test_text_false_tie_word_embeddings_is_preserved_when_parent_true(self):
+        parent = PretrainedConfig()
+        parent.tie_word_embeddings = True
+        text = PretrainedConfig()
+        text.tie_word_embeddings = False
+
+        result = _patch_text_config(parent, text)
+        self.assertIs(result.tie_word_embeddings, False)
+
 
 # ---------------------------------------------------------------------------
 # get_context_length
@@ -749,6 +767,19 @@ class TestGetHfTextConfig(CustomTestCase):
         cfg.text_config = text_cfg
         result = get_hf_text_config(cfg)
         self.assertIs(result, cfg)
+
+    def test_propagates_parent_tie_word_embeddings_false_to_text_config(self):
+        cfg = PretrainedConfig()
+        cfg.architectures = ["SomeVLMForCausalLM"]
+        cfg.tie_word_embeddings = False
+        text_cfg = PretrainedConfig()
+        text_cfg.num_attention_heads = 32
+        text_cfg.tie_word_embeddings = True
+        cfg.text_config = text_cfg
+
+        result = get_hf_text_config(cfg)
+        self.assertIs(result, text_cfg)
+        self.assertIs(result.tie_word_embeddings, False)
 
     def test_calls_normalize_rope_scaling(self):
         cfg = PretrainedConfig()

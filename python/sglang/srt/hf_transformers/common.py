@@ -593,6 +593,16 @@ def _patch_text_config(parent_config: PretrainedConfig, text_config):
             setattr(text_config, attr, getattr(parent_config, attr))
         elif text_has and not parent_has:
             setattr(parent_config, attr, getattr(text_config, attr))
+        elif (
+            attr == "tie_word_embeddings"
+            and getattr(parent_config, attr) is False
+            and getattr(text_config, attr) is not False
+        ):
+            # transformers v5 sub-configs can default tie_word_embeddings to
+            # True even when the parent sets it to False. A top-level False
+            # means the checkpoint has a separate lm_head, so it must win over
+            # the sub-config default.
+            setattr(text_config, attr, False)
     return text_config
 
 
