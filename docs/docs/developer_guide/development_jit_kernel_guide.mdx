@@ -301,12 +301,12 @@ and its key APIs.
     <tr>
       <td><code>utils.h</code></td>
       <td><code>host</code></td>
-      <td>Host-side essentials: <code>RuntimeCheck</code>, <code>CHECK_HOST(cond) &lt;&lt; ...</code>, <code>Panic</code>, <code>div_ceil</code>, <code>irange</code></td>
+      <td>Host-side essentials: <code>RuntimeCheck</code>, <code>{"CHECK_HOST(cond) << ..."}</code>, <code>Panic</code>, <code>div_ceil</code>, <code>irange</code></td>
     </tr>
     <tr>
       <td><code>utils.cuh</code></td>
       <td><code>device</code> / <code>host</code></td>
-      <td>Type aliases (<code>fp16_t</code>, <code>bf16_t</code>, ...), <code>SGL_DEVICE</code> macro, PDL helpers, <code>LaunchKernel</code>, <code>RuntimeDeviceCheck</code>, <code>CHECK_CUDA(expr) &lt;&lt; ...</code></td>
+      <td>Type aliases (<code>fp16_t</code>, <code>bf16_t</code>, ...), <code>SGL_DEVICE</code> macro, PDL helpers, <code>LaunchKernel</code>, <code>RuntimeDeviceCheck</code>, <code>{"CHECK_CUDA(expr) << ..."}</code></td>
     </tr>
     <tr>
       <td><code>source_location.h</code></td>

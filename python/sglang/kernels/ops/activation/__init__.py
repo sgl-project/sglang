@@ -12,17 +12,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+from sglang.kernels import spec
 from sglang.kernels.fused_op import BaseFusedOp, register_fused_op
-from sglang.kernels.registry import _register_op, register_kernel
-from sglang.kernels.spec import (
-    CUDA_ONLY,
-    CUDA_OR_HIP,
-    CUDA_SM12X,
-    CUDA_SM89_PLUS,
-    HIP_ONLY,
-    KernelBackend,
-    KernelSpec,
-)
+from sglang.kernels.registry import register_op
+from sglang.kernels.spec import KernelBackend
 
 if TYPE_CHECKING:
     import torch
@@ -43,9 +36,9 @@ class SiluAndMulOp(BaseFusedOp):
         KernelBackend.TORCH,
     )
     capabilities = {
-        KernelBackend.AOT: CUDA_OR_HIP,
-        KernelBackend.JIT: CUDA_ONLY,
-        KernelBackend.AITER: HIP_ONLY,
+        KernelBackend.AOT: spec.CUDA_OR_HIP,
+        KernelBackend.JIT: spec.CUDA_ONLY,
+        KernelBackend.AITER: spec.HIP_ONLY,
     }
 
     def forward_native(
@@ -172,26 +165,24 @@ __all__ = [
 
 # Triton kernel migrated into this group (from layers/triton_ops/softcap);
 # registered for inventory. Import it from its module.
-_register_op(
-    "activation.softcap_inplace_logits", KernelBackend.TRITON, module="softcap"
-)
+register_op("activation.softcap_inplace_logits", KernelBackend.TRITON, module="softcap")
 
 for _op in (
     "activation.softcap_to_float32_logits",
     "activation.cast_to_float32_logits",
 ):
-    _register_op(_op, KernelBackend.TRITON, module="softcap", capabilities=CUDA_ONLY)
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="softcap")
 del _op
 
-_register_op("activation.multimax", KernelBackend.TRITON, capabilities=CUDA_ONLY)
+register_op("activation.multimax", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
-_register_op(
+register_op(
     "activation.situ_and_mul",
     KernelBackend.JIT,
+    spec.CUDA_ONLY,
     module="kimi_k3_situ_and_mul",
-    capabilities=CUDA_ONLY,
 )
 
 
@@ -202,31 +193,31 @@ for _fn in (
     "situ_and_mul_post_quant_mxfp4",
     "situ_and_mul_masked_post_quant_mxfp4",
 ):
-    _register_op(
+    register_op(
         f"activation.{_fn}",
         KernelBackend.JIT,
+        spec.CUDA_ONLY,
         module="kimi_k3_situ_and_mul",
-        capabilities=CUDA_ONLY,
     )
 del _fn
 
-_register_op(
+register_op(
     "activation.silu_and_mul_with_fp32_gate",
     KernelBackend.JIT,
+    spec.CUDA_ONLY,
     module="activation",
-    capabilities=CUDA_ONLY,
 )
 
 
 # MXFP8-quantizing SwiGLU producers; registered for inventory.
-_register_op(
+register_op(
     "activation.silu_mul_mxfp8",
     KernelBackend.TRITON,
+    spec.CUDA_ONLY,
     module="swiglu_mxfp8_swizzled",
-    capabilities=CUDA_ONLY,
 )
 for _fn in ("swiglu_oai_mxfp8", "swiglu_oai_mxfp8_deepgemm"):
-    _register_op(
+    register_op(
         f"activation.{_fn}", KernelBackend.TRITON, module="swiglu_mxfp8_swizzled"
     )
 del _fn
@@ -237,36 +228,29 @@ for _fn in (
     "silu_and_mul_post_per_token_quant_fp8",
     "silu_and_mul_masked_post_quant_mxfp4",
 ):
-    _register_op(
-        f"activation.{_fn}",
-        KernelBackend.JIT,
-        module="silu_mul_quant",
-        capabilities=CUDA_ONLY,
+    register_op(
+        f"activation.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module="silu_mul_quant"
     )
 del _fn
 for _fn in ("silu_and_mul_clamp", "silu_and_mul_contig_post_quant"):
-    _register_op(
+    register_op(
         f"activation.{_fn}",
         KernelBackend.JIT,
+        spec.CUDA_OR_HIP,
         module="silu_and_mul_clamp",
-        capabilities=CUDA_OR_HIP,
     )
 del _fn
 
-_register_op(
+register_op(
     "activation.silu_and_mul_block_quant_two_group",
     KernelBackend.TRITON,
+    spec.CUDA_SM89_PLUS,
     module="silu_and_mul_block_quant",
-    capabilities=CUDA_SM89_PLUS,
 )
-register_kernel(
-    KernelSpec(
-        op="activation.inkling2_nvfp4_swiglu_quant_bf16_lowm_sm120",
-        backend=KernelBackend.JIT,
-        target=(
-            "sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120:"
-            "nvfp4_swiglu_quant_bf16_lowm"
-        ),
-        capabilities=CUDA_SM12X,
-    )
+register_op(
+    "activation.inkling2_nvfp4_swiglu_quant_bf16_lowm_sm120",
+    KernelBackend.JIT,
+    spec.CUDA_SM12X,
+    target="sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120:"
+    "nvfp4_swiglu_quant_bf16_lowm",
 )

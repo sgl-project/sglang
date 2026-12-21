@@ -35,15 +35,11 @@ import msgspec
 import torch
 import torch.distributed as dist
 
-from sglang.kernels.plugin_kernels.nvidia.spec import (
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     ENTRIES,
-    ENTRY_POINT,
-    FLAG,
-    FLAG_SETS_ENV,
     GRAPH_VARIANT_RUNNERS,
     BuildContext,
     BuiltMegakernel,
-    Feature,
     MegakernelSpec,
     SpeculativeRuntimeHooks,
     Step,
@@ -52,6 +48,7 @@ from sglang.kernels.plugin_kernels.nvidia.spec import (
     SupportsStateSlotReset,
     WeightRelayout,
     find_spec,
+    find_spec_with_path,
     registered_architectures,
     spec_registered,
 )
@@ -59,6 +56,7 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
+from sglang.srt.kernel_plugins.nvidia.settings import ENTRY_POINT, FLAG, FLAG_SETS_ENV
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
@@ -554,6 +552,9 @@ class MegakernelBinding:
         # (pool, req_pool) and their tensor identities
         self._hybrid_sources: Optional[tuple] = None
         self._hybrid_identity: Optional[tuple] = None
+        # The pools as the megakernel last saw them: at preparation, then again
+        # once post-capture sizing has set their serving size.
+        self.prepared_view: Optional[PreparationView] = None
         # a sealed source assert_live does not re-read itself -> its re-read
         self._sources: dict[str, Callable[[], Any]] = {}
         self._dsa_backends: list[AttentionBackend] = []
@@ -781,7 +782,9 @@ class MegakernelBinding:
                         "megakernel captured auxiliary buffer differs from runner"
                     )
 
-    def pool_view(self, pool: Any, req_pool: Any) -> PreparationView:
+    def pool_view(
+        self, pool: Any, req_pool: Any, *, reserved_capacity: Optional[int] = None
+    ) -> PreparationView:
         from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 
         if not (isinstance(pool, HybridLinearKVPool) and pool.use_mla):
@@ -807,7 +810,9 @@ class MegakernelBinding:
             )
         hybrid = HybridPoolView(
             mla=MlaPoolView(
-                reserved_capacity=full.size,
+                reserved_capacity=(
+                    full.size if reserved_capacity is None else reserved_capacity
+                ),
                 serving_capacity=full.size,
                 post_capture_active=full.post_capture_active,
                 page_size=pool.page_size,
@@ -831,7 +836,28 @@ class MegakernelBinding:
         )
         self._hybrid_sources = pool, req_pool
         self._hybrid_identity = self._pool_identity(pool, req_pool)
-        return PreparationView(hybrid=hybrid)
+        self.prepared_view = PreparationView(hybrid=hybrid)
+        return self.prepared_view
+
+    def refresh_pool_view(self) -> Optional[PreparationView]:
+        """Re-read the prepared hybrid pools after post-capture sizing. Sizing
+        backs the pools in place and narrows the state tensors to the serving
+        slots, so the view takes the serving capacities and shapes; a buffer
+        that moved or changed its layout is still refused."""
+        if self._hybrid_sources is None:
+            return None
+        before = self._hybrid_identity
+        after = self._pool_identity(*self._hybrid_sources)
+        # (data_ptr, shape, dtype, stride): only the shape may change.
+        if len(before) != len(after) or any(
+            (old[0], old[2], old[3]) != (new[0], new[2], new[3])
+            for old, new in zip(before, after)
+        ):
+            raise RuntimeError("megakernel hybrid buffers moved during sizing")
+        return self.pool_view(
+            *self._hybrid_sources,
+            reserved_capacity=self.prepared_view.hybrid.mla.reserved_capacity,
+        )
 
     @staticmethod
     def _pool_identity(pool: Any, req_pool: Any) -> tuple:
@@ -860,7 +886,7 @@ class MegakernelBinding:
         req_pool = linear.req_to_token_pool
         last_layer = max(req_pool.mamba_map)
         state = linear.state_layer_cache(last_layer)
-        linear._track_mamba_state_decode(
+        linear.track_mamba_state_decode(
             forward_batch,
             state.conv[0],
             state.temporal,
@@ -1065,11 +1091,11 @@ PLUGIN_URL = "https://github.com/sgl-project/sgl-nvidia-mega"
 MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
 
 
-def device_isa() -> Optional[str]:
-    """This process's GPU as "sm_<major><minor>", or None without a visible GPU."""
+def get_device_target(gpu_id: Optional[int] = None) -> Optional[str]:
+    """Return the supplied CUDA device target, defaulting to the current device."""
     if not torch.cuda.is_available():
         return None
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(gpu_id)
     return f"sm_{props.major}{props.minor}"
 
 
@@ -1080,53 +1106,65 @@ def deadline_s(watchdog_timeout: Optional[float]) -> float:
     return min(MAX_DEADLINE_S, 0.5 * float(watchdog_timeout))
 
 
-def _ragged_verify(cfg: Any) -> bool:
-    mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
-    return cfg.speculative_algorithm is not None and mode != "static"
-
-
-# One probe a feature, on the resolved settings; a spec accepts features by listing
-# them. PARTITIONED_GPU needs the loaded device, so the runtime checks it.
-FEATURE_PROBES = {
-    Feature.PIPELINE_PARALLEL: lambda c: c.pp_size > 1,
-    Feature.MULTI_NODE_TP: lambda c: c.nnodes > 1,
-    Feature.DP_ATTENTION: lambda c: (c.attn_dp_size or 1) > 1,
-    Feature.EXPERT_PARALLEL: lambda c: (c.ep_size or 1) > 1,
-    Feature.EPLB: lambda c: bool(c.enable_eplb),
-    Feature.CONTEXT_PARALLEL: lambda c: (
-        (c.attn_cp_size or 1) > 1 or (c.dcp_size or 1) > 1 or bool(c.enable_prefill_cp)
-    ),
-    Feature.SPECULATIVE_DECODING: lambda c: c.speculative_algorithm is not None,
-    Feature.RAGGED_VERIFY: _ragged_verify,
-    Feature.TWO_BATCH_OVERLAP: lambda c: bool(
-        c.enable_two_batch_overlap or c.enable_single_batch_overlap
-    ),
-    Feature.LORA: lambda c: bool(c.enable_lora or c.lora_paths),
-    Feature.PD_DISAGGREGATION: lambda c: (c.disaggregation_mode or "null") != "null",
-    Feature.RETURN_ROUTED_EXPERTS: lambda c: bool(c.enable_return_routed_experts),
-    Feature.RETURN_INDEXER_TOPK: lambda c: bool(c.enable_return_indexer_topk),
-    Feature.KV_OFFLOAD: lambda c: bool(
-        c.enable_hierarchical_cache
-        or c.disaggregation_decode_enable_offload_kvcache
-        or c.enable_lmcache
-        or c.enable_flexkv
-    ),
-    Feature.HISPARSE: lambda c: bool(c.enable_hisparse),
-    Feature.MEMORY_RELEASE: lambda c: bool(
-        c.enable_memory_saver or c.enable_weights_cpu_backup
-    ),
-    Feature.CPU_OFFLOAD: lambda c: (
-        (c.cpu_offload_gb or 0) > 0 or (c.offload_group_size or 0) > 0
-    ),
-    Feature.TORCH_COMPILE: lambda c: bool(c.enable_torch_compile),
-    Feature.DETERMINISTIC_INFERENCE: lambda c: bool(
-        c.enable_deterministic_inference or c.rl_on_policy_target
-    ),
+# Reject active launch options unless the provider overrides that argument.
+# Predicates preserve the launcher's unset and disabled values.
+_DEFAULT_LAUNCH_REJECTIONS = {
+    "pp_size": lambda value: value > 1,
+    "nnodes": lambda value: value > 1,
+    "attn_dp_size": lambda value: (value or 1) > 1,
+    "ep_size": lambda value: (value or 1) > 1,
+    "enable_eplb": bool,
+    "attn_cp_size": lambda value: (value or 1) > 1,
+    "dcp_size": lambda value: (value or 1) > 1,
+    "enable_prefill_cp": bool,
+    "speculative_algorithm": lambda value: value is not None,
+    "enable_two_batch_overlap": bool,
+    "enable_single_batch_overlap": bool,
+    "enable_lora": bool,
+    "lora_paths": bool,
+    "disaggregation_mode": lambda value: (value or "null") != "null",
+    "enable_return_routed_experts": bool,
+    "enable_return_indexer_topk": bool,
+    "enable_hierarchical_cache": bool,
+    "disaggregation_decode_enable_offload_kvcache": bool,
+    "enable_lmcache": bool,
+    "enable_flexkv": bool,
+    "enable_hisparse": bool,
+    "enable_memory_saver": bool,
+    "enable_weights_cpu_backup": bool,
+    "cpu_offload_gb": lambda value: (value or 0) > 0,
+    "offload_group_size": lambda value: (value or 0) > 0,
+    "enable_torch_compile": bool,
+    "enable_deterministic_inference": bool,
+    "rl_on_policy_target": bool,
 }
 
 
-def features_in_use(cfg: Any) -> set[Feature]:
-    return {feature for feature, probe in FEATURE_PROBES.items() if probe(cfg)}
+def _launch_arg_value(cfg: Any, arg: str) -> Any:
+    value = getattr(cfg, arg)
+    if arg == "enable_lora" and value is None and cfg.lora_paths:
+        # Match the implicit enablement in check_lora_server_args.
+        return True
+    return value
+
+
+def megakernel_launch_disable_reasons(cfg: Any, spec: MegakernelSpec) -> list[str]:
+    """Check shared megakernel admission against the resolving config."""
+    requires = spec.requires
+    reasons = [
+        f"{arg}={value!r} is in use and {spec.name} does not accept it"
+        for arg, rejects in _DEFAULT_LAUNCH_REJECTIONS.items()
+        if arg not in requires.server_args
+        and rejects(value := _launch_arg_value(cfg, arg))
+    ]
+    if cfg.speculative_algorithm is not None and requires.ragged_verify_modes:
+        mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
+        if mode not in requires.ragged_verify_modes:
+            reasons.append(
+                f"SGLANG_RAGGED_VERIFY_MODE={mode!r} is not one of "
+                f"{sorted(requires.ragged_verify_modes)}"
+            )
+    return reasons
 
 
 def plugin_reasons() -> list[str]:
@@ -1158,10 +1196,7 @@ def megakernel_disable_reasons(
     if spec is None:
         return None, [why]
     req = spec.requires
-    reasons = [
-        f"{f.value} is in use and {spec.name} does not accept it"
-        for f in sorted(features_in_use(cfg) - spec.features, key=lambda f: f.name)
-    ]
+    reasons = megakernel_launch_disable_reasons(cfg, spec)
     one_of = [
         ("tp_size", cfg.tp_size, req.tp_sizes),
         (
@@ -1169,7 +1204,7 @@ def megakernel_disable_reasons(
             cfg.cuda_graph_config.decode.backend,
             req.decode_graph_backends,
         ),
-    ] + [(arg, getattr(cfg, arg), ok) for arg, ok in req.server_args.items()]
+    ] + [(arg, _launch_arg_value(cfg, arg), ok) for arg, ok in req.server_args.items()]
     exactly = [
         # another model's config may not have the field at all
         (f"config.{key}", getattr(hf_config, key, None), want)
@@ -1233,12 +1268,14 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     reasons = plugin_reasons()
     if not reasons:
         model_config = model_config_of(server_args)
-        hf_config, isa = model_config.hf_config, device_isa()
-        env_set = set_flag_env(
-            find_spec(architectures=hf_config.architectures, isa=isa)[0]
+        hf_config = model_config.hf_config
+        target = get_device_target(cfg.base_gpu_id)
+        selected, path, _ = find_spec_with_path(
+            architectures=hf_config.architectures, isa=target
         )
+        env_set = set_flag_env(selected)
         spec, reasons = megakernel_disable_reasons(
-            cfg=cfg, hf_config=hf_config, isa=isa
+            cfg=cfg, hf_config=hf_config, isa=target
         )
         reasons += _dtype_reasons(spec, model_config)
     if cfg.enable_amd_monokernel:
@@ -1252,7 +1289,8 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
             f"{FLAG} cannot run this setup:\n  - " + "\n  - ".join(reasons)
         )
     logger.warning("%s is experimental. Its kernels and coverage may change.", FLAG)
-    logger.info("%s: %s on %s", FLAG, spec.name, device_isa())
+    server_args._nvidia_megakernel_provider = (path, spec.name, spec.api_version)
+    logger.info("%s: %s on %s", FLAG, spec.name, target)
     for name in env_set:
         logger.info(
             "%s: set %s=%s for %s", FLAG, name, getattr(envs, name).get(), spec.name
@@ -1323,15 +1361,18 @@ def install_megakernel(
     hf_config: PretrainedConfig,
     capture_tail_hooks: list[Callable[..., None]],
     is_draft: bool,
+    launch_provider: tuple[str, str, int] | None = None,
 ) -> None:
     """Build the model's spec and install its forward; runs before KV cache sizing."""
     if not megakernel_enabled() or msa_serves(hf_config.architectures):
         return
-    spec = _find_spec_on_every_rank(hf_config=hf_config, is_draft=is_draft)
+    spec = _find_spec_on_every_rank(
+        hf_config=hf_config, is_draft=is_draft, launch_provider=launch_provider
+    )
     if spec is None:
         return
-    # Resolution checked the target's spec on the server arguments; a draft's spec
-    # is checked only here, on what the runner reads (no server-argument checks).
+    # Argument resolution checks the target against launch settings. Installation
+    # checks the selected provider against this worker and its loaded model.
     tokens = _tokens_per_request()
     tensor_verify = tokens > 1 and spec.tensor_verify_build is not None
     reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
@@ -1466,6 +1507,17 @@ def prepare_megakernel(model_runner: ModelRunner) -> None:
     own_state = megakernel_state(model_runner.model)
     if own_state is not None:
         model_runner.token_to_kv_pool_allocator.state.own_state = own_state
+
+
+def refresh_megakernel_pool_view(
+    model: Optional[torch.nn.Module],
+) -> Optional[PreparationView]:
+    """After post-capture sizing: refresh the binding's view of the pools the
+    megakernel was prepared on (serving capacities, narrowed state tensors)."""
+    installed = _installed(model)
+    if installed is None or not isinstance(installed.binding, MegakernelBinding):
+        return None
+    return installed.binding.refresh_pool_view()
 
 
 def megakernel_state(model: torch.nn.Module) -> Optional[SupportsStateSlotReset]:
@@ -1623,18 +1675,34 @@ def _binding_class(architectures: Optional[list[str]], kind: str = "") -> type:
 
 
 def _find_spec_on_every_rank(
-    *, hf_config: PretrainedConfig, is_draft: bool
+    *,
+    hf_config: PretrainedConfig,
+    is_draft: bool,
+    launch_provider: tuple[str, str, int] | None = None,
 ) -> Optional[MegakernelSpec]:
     """The spec every rank found; for a draft model, None when no rank has one
     registered; else raise on every rank."""
     archs = hf_config.architectures
-    spec, why = find_spec(architectures=archs, isa=device_isa())
+    gpu_id = get_device().gpu_id
+    target = get_device_target(gpu_id)
+    spec, path, why = find_spec_with_path(architectures=archs, isa=target)
+    identity = None if spec is None else (path, spec.name, spec.api_version)
+    if (
+        identity is not None
+        and not is_draft
+        and launch_provider not in (None, identity)
+    ):
+        why = (
+            f"GPU {gpu_id} ({target}) selected {identity!r}, "
+            f"but launch validated {launch_provider!r}"
+        )
+        identity = None
     # Ranks branch together; one skipping the collectives below would hang its peers.
     lookups = _gather_tp(
         (
-            spec_registered(archs),
+            spec_registered(archs, target=target) or spec_registered(archs),
             why,
-            None if spec is None else (spec.name, spec.api_version),
+            identity,
         )
     )
     if not any(is_registered for is_registered, _, _ in lookups):
@@ -1726,12 +1794,10 @@ def _model_disable_reasons(
 
 def _residency_reasons(spec: MegakernelSpec) -> list[str]:
     """This rank's GPU cannot keep the spec's persistent grids resident."""
-    sms = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).multi_processor_count
+    sms = torch.cuda.get_device_properties(get_device().gpu_id).multi_processor_count
     if sms < spec.requires.resident_blocks:
         return [
-            f"{Feature.PARTITIONED_GPU.value}: {sms} SMs, the persistent grids need "
+            f"partitioned GPUs: {sms} SMs, the persistent grids need "
             f"{spec.requires.resident_blocks}"
         ]
     return []
