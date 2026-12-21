@@ -90,11 +90,12 @@ def validate_native_adaln_weights(
     hidden_size: int,
     time_embed_dim: int,
 ) -> str | None:
-    """Verify every required native adaln_proj tensor's presence, shape, and dtype.
+    """Verify every required native adaln_proj tensor's presence, uniqueness, shape, and dtype.
 
     Reads safetensors headers only (zero tensor data). Returns ``None`` when
-    all required unquantized projection weights and biases are present and
-    valid, or a short incompatibility description otherwise.
+    all required unquantized projection weights and biases are present once
+    across ``weight_files`` and valid, or a short incompatibility description
+    otherwise.
     """
     if not weight_files:
         return "checkpoint has no safetensors files"
@@ -108,24 +109,36 @@ def validate_native_adaln_weights(
     expected["final_layer.adaln_proj.linear.weight"] = [final_width, time_embed_dim]
     expected["final_layer.adaln_proj.linear.bias"] = [final_width]
 
-    found: dict[str, tuple[list[int], str]] = {}
+    found: dict[str, tuple[list[int], str, str]] = {}
     for file in weight_files:
         with safe_open(file, framework="pt", device="cpu") as handle:
             for key in handle.keys():
-                if key in expected:
-                    # Last shard wins for duplicate keys, matching checkpoint
-                    # rebuild and safetensors_weights_iterator.
-                    tensor_slice = handle.get_slice(key)
-                    found[key] = (
-                        list(tensor_slice.get_shape()),
-                        str(tensor_slice.get_dtype()),
-                    )
+                if key not in expected:
+                    continue
+                previous = found.get(key)
+                if previous is not None:
+                    # Reject cross-file duplicates up front to match
+                    # safetensors_weights_iterator before any weight write or
+                    # rollback runs.
+                    if previous[2] != file:
+                        return (
+                            f"duplicate native tensor {key!r} across "
+                            f"{os.path.basename(previous[2])!r} and "
+                            f"{os.path.basename(file)!r}"
+                        )
+                    continue
+                tensor_slice = handle.get_slice(key)
+                found[key] = (
+                    list(tensor_slice.get_shape()),
+                    str(tensor_slice.get_dtype()),
+                    file,
+                )
 
     for key, want_shape in expected.items():
         meta = found.get(key)
         if meta is None:
             return f"missing native tensor {key!r}"
-        got_shape, got_dtype = meta
+        got_shape, got_dtype, _ = meta
         if got_shape != want_shape:
             return (
                 f"unexpected shape for {key!r}: got {got_shape}, expected {want_shape}"
@@ -938,16 +951,26 @@ class MiniMaxH3AdalnCache(nn.Module):
         if not owned_layers and not owns_final:
             return
         with ExitStack() as stack:
-            index: dict[str, tuple[object, torch.device | str | None]] = {}
+            index: dict[str, tuple[object, torch.device | str | None, str]] = {}
             for f in self.weight_files:
                 handle, move_to = on_device_or_cpu(
                     partial(safe_open, f, framework="pt"), device=str(device)
                 )
                 stack.enter_context(handle)
-                index.update(dict.fromkeys(handle.keys(), (handle, move_to)))
+                for key in handle.keys():
+                    if ".adaln_proj.linear." not in key:
+                        continue
+                    previous = index.get(key)
+                    if previous is not None and previous[2] != f:
+                        raise ValueError(
+                            f"MiniMax H3 online AdaLN found duplicate tensor "
+                            f"{key!r} across {os.path.basename(previous[2])!r} "
+                            f"and {os.path.basename(f)!r}"
+                        )
+                    index[key] = (handle, move_to, f)
 
             def read_shard(name: str, out_features: int) -> torch.Tensor:
-                handle, move_to = index[name]
+                handle, move_to, _ = index[name]
                 if tp_size == 1:
                     tensor = handle.get_tensor(name)
                 else:

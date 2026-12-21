@@ -1524,39 +1524,47 @@ def test_equal_sum_row_swapped_fp32_lora_a_invalidates_both_adaln_tiers(tmp_path
     assert not torch.equal(params_a_v2, params_a_v1)
 
 
-def test_indexed_bf16_disk_update_ignores_unindexed_int8_and_matches_last_shard_wins(
+def test_indexed_bf16_disk_update_ignores_unindexed_int8_and_rejects_duplicates(
     tmp_path,
 ):
-    """Disk weight updates must honor model.safetensors.index.json for both
-    validation and rebuild (ignoring older unindexed INT8 files sorting first),
-    and use last-shard-wins duplicate-key precedence matching rebuild."""
+    """Disk weight updates must reject duplicate native adaln_proj keys before
+    applying weights or triggering rollback, and honor model.safetensors.index.json
+    for both validation and rebuild when an older unindexed INT8 file sorts first."""
     from sglang.multimodal_gen.runtime.post_training.weights_updater import (
         WeightsUpdater,
     )
 
-    orig_dir = tmp_path / "orig"
-    (orig_dir / "transformer").mkdir(parents=True)
-    orig_weights = orig_dir / "transformer" / "model.safetensors"
-    _write_bf16_weights(orig_weights)
+    # Simulate a startup transformer override whose live probe/AdaLN weights
+    # differ from the base model_path checkpoint so an accidental rollback
+    # would visibly overwrite model.probe with base weights.
+    base_dir = tmp_path / "base"
+    (base_dir / "transformer").mkdir(parents=True)
+    save_file(
+        {"probe": torch.full((2,), -1.0)},
+        base_dir / "transformer" / "model.safetensors",
+    )
+    override_weights = tmp_path / "override.safetensors"
+    _write_bf16_weights(override_weights)
 
     cache = MiniMaxH3AdalnCache(
         _ARCH,
-        weight_files=[str(orig_weights)],
+        weight_files=[str(override_weights)],
         max_plans=2,
         max_plan_width=1,
     )
     cache.load(torch.device("cpu"))
     model = _cache_mode_model(cache)
-    model.register_parameter("probe", nn.Parameter(torch.zeros(2)))
+    override_probe = torch.full((2,), 5.0)
+    model.register_parameter("probe", nn.Parameter(override_probe.clone()))
 
     plan_a = torch.tensor([0.25])
     cache.build([plan_a], embed=_embed_bf16)
     before_a = cache.block_params[int(cache.lookup(plan_a)), :1].clone()
 
-    # Build an indexed 2-shard BF16 checkpoint directory that also contains a
-    # lexicographically earlier unindexed INT8 export.
-    indexed_dir = tmp_path / "indexed_bf16"
-    t_dir = indexed_dir / "transformer"
+    # Build a checkpoint directory containing a lexicographically earlier INT8
+    # export alongside two BF16 shards.
+    update_dir = tmp_path / "update_ckpt"
+    t_dir = update_dir / "transformer"
     t_dir.mkdir(parents=True)
 
     stale_int8 = t_dir / "000_stale_int8.safetensors"
@@ -1601,6 +1609,52 @@ def test_indexed_bf16_disk_update_ignores_unindexed_int8_and_matches_last_shard_
     shard2_path = t_dir / shard2_name
     save_file(shard1_tensors, shard1_path)
     save_file(shard2_tensors, shard2_path)
+
+    pipeline = SimpleNamespace(modules={"transformer": model}, model_path=str(base_dir))
+    updater = WeightsUpdater(pipeline)
+
+    # 1. Without an index file, all three shards are selected (INT8 copy first,
+    # BF16 copy last). Validation must reject the duplicate key BEFORE
+    # _apply_weights or rollback runs so the live override and AdaLN stay intact.
+    with patch.object(
+        updater, "_apply_weights", wraps=updater._apply_weights
+    ) as apply_spy:
+        ok, message = updater.update_weights_from_disk(str(update_dir))
+    assert not ok
+    assert "duplicate native tensor" in message
+    assert apply_spy.call_count == 0
+    assert torch.equal(model.probe, override_probe)
+    assert pipeline.model_path == str(base_dir)
+    assert cache.weight_files == [str(override_weights)]
+    assert torch.equal(cache.block_params[int(cache.lookup(plan_a)), :1], before_a)
+
+    # Duplicate rejection holds regardless of shard ordering, in both header
+    # validation and direct rebuild.
+    for dup_files in (
+        [str(stale_int8), str(shard1_path), str(shard2_path)],
+        [str(shard1_path), str(shard2_path), str(stale_int8)],
+    ):
+        err = validate_native_adaln_weights(
+            dup_files,
+            num_layers=_ARCH.num_layers,
+            hidden_size=_ARCH.hidden_size,
+            time_embed_dim=_ARCH.time_embed_dim,
+        )
+        assert err is not None and "duplicate native tensor" in err
+
+    dup_cache = MiniMaxH3AdalnCache(
+        _ARCH,
+        weight_files=[str(stale_int8), str(shard1_path), str(shard2_path)],
+        max_plans=2,
+        max_plan_width=1,
+    )
+    dup_cache.load(torch.device("cpu"))
+    with pytest.raises(ValueError, match="duplicate tensor"):
+        dup_cache.build([plan_a], embed=_embed_bf16)
+
+    # 2. Adding model.safetensors.index.json selects only the BF16 shards
+    # (ignoring 000_stale_int8.safetensors), so the disk update succeeds and
+    # rebuilds from the indexed BF16 shards.
     weight_map = {
         **dict.fromkeys(shard1_tensors, shard1_name),
         **dict.fromkeys(shard2_tensors, shard2_name),
@@ -1609,15 +1663,11 @@ def test_indexed_bf16_disk_update_ignores_unindexed_int8_and_matches_last_shard_
         json.dumps({"weight_map": weight_map})
     )
 
-    pipeline = SimpleNamespace(modules={"transformer": model}, model_path=str(orig_dir))
-    updater = WeightsUpdater(pipeline)
-
-    ok, message = updater.update_weights_from_disk(str(indexed_dir))
+    ok, message = updater.update_weights_from_disk(str(update_dir))
     assert ok, message
     assert torch.equal(model.probe, torch.full((2,), 7.0))
     assert cache.weight_files == [str(shard1_path), str(shard2_path)]
 
-    # Rebuild uses the indexed BF16 shards and matches their exact linear math.
     cache.build([plan_a], embed=_embed_bf16)
     slot = int(cache.lookup(plan_a))
     after_a = cache.block_params[slot, :1].clone()
@@ -1628,22 +1678,3 @@ def test_indexed_bf16_disk_update_ignores_unindexed_int8_and_matches_last_shard_
         shard1_tensors["blocks.0.adaln_proj.linear.bias"],
     )
     assert torch.equal(cache.block_params[slot, :1, 0], expected_block0)
-
-    # Duplicate-key precedence: validate_native_adaln_weights must follow
-    # last-shard-wins just like rebuild (and safetensors_weights_iterator).
-    assert (
-        validate_native_adaln_weights(
-            [str(stale_int8), str(shard1_path), str(shard2_path)],
-            num_layers=_ARCH.num_layers,
-            hidden_size=_ARCH.hidden_size,
-            time_embed_dim=_ARCH.time_embed_dim,
-        )
-        is None
-    )
-    err = validate_native_adaln_weights(
-        [str(shard1_path), str(shard2_path), str(stale_int8)],
-        num_layers=_ARCH.num_layers,
-        hidden_size=_ARCH.hidden_size,
-        time_embed_dim=_ARCH.time_embed_dim,
-    )
-    assert err is not None and "unsupported dtype" in err
