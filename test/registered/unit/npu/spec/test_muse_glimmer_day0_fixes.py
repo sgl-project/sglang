@@ -69,6 +69,146 @@ class TestMuseGlimmerDay0Bringup(unittest.TestCase):
                 reader.get_batch([0, 1, 2, 3])
             mocked_check.assert_called_once_with(h * w * 3 * 4)
 
+        # Verify ascending scalar accesses reuse a single PyAV decode pass
+        # and every bytes open enforces protocol_whitelist="data".
+        open_calls = []
+        real_open = av.open
+
+        def _spy_open(*args, **kwargs):
+            open_calls.append(kwargs.get("options"))
+            return real_open(*args, **kwargs)
+
+        with mock.patch("av.open", side_effect=_spy_open):
+            reader2 = _PyAVVideoReader(mkv_bytes)
+            init_opens = len(open_calls)
+            self.assertGreaterEqual(init_opens, 1)
+            self.assertTrue(
+                all(opt == {"protocol_whitelist": "data"} for opt in open_calls)
+            )
+
+            expected_batch = reader2.get_batch([0, 3, 7, 11])
+            self.assertEqual(len(open_calls), init_opens + 1)
+            self.assertEqual(open_calls[-1], {"protocol_whitelist": "data"})
+
+            # Ascending scalar reads + repeat of last index should open once total.
+            opens_before_seq = len(open_calls)
+            seq_frames = [reader2[i] for i in (0, 3, 7, 11, 11)]
+            self.assertEqual(len(open_calls), opens_before_seq + 1)
+            self.assertEqual(open_calls[-1], {"protocol_whitelist": "data"})
+            for k in range(4):
+                np.testing.assert_array_equal(seq_frames[k], expected_batch[k])
+            np.testing.assert_array_equal(seq_frames[4], expected_batch[3])
+
+            # Backward scalar read reopens cleanly with the same protocol whitelist.
+            back_frame = reader2[0]
+            self.assertEqual(len(open_calls), opens_before_seq + 2)
+            self.assertEqual(open_calls[-1], {"protocol_whitelist": "data"})
+            np.testing.assert_array_equal(back_frame, expected_batch[0])
+            reader2.close()
+
+        reader.close()
+
+    def test_pyav_protocol_whitelist_and_muse_video_batching(self):
+        """Verify bytes vs file-path protocol_whitelist and that muse_spark_omni
+        batches VideoDecoderWrapper reads through get_frames_at()."""
+        from sglang.srt.multimodal.processors.muse_spark_omni import _video_frames
+        from sglang.srt.utils.video_decoder import (
+            VideoDecoderWrapper,
+            _PyAVVideoReader,
+        )
+
+        # Fake PyAV container that hits both metadata open and shape-fallback open.
+        recorded_options = []
+
+        class _FakeFrame:
+            def __init__(self, val):
+                self.height = 4
+                self.width = 4
+                self._val = val
+
+            def to_ndarray(self, format="rgb24"):
+                return np.full((4, 4, 3), self._val, dtype=np.uint8)
+
+        class _FakeContainer:
+            def __init__(self):
+                stream = SimpleNamespace(
+                    average_rate=24,
+                    base_rate=24,
+                    frames=4,
+                    codec_context=SimpleNamespace(height=0, width=0),
+                )
+                self.streams = SimpleNamespace(video=[stream])
+
+            def decode(self, stream):
+                return iter([_FakeFrame(i) for i in range(4)])
+
+            def close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def _fake_open(src, options=None):
+            recorded_options.append(options)
+            return _FakeContainer()
+
+        fake_av = SimpleNamespace(open=_fake_open)
+        with mock.patch.dict("sys.modules", {"av": fake_av}):
+            r_bytes = _PyAVVideoReader(b"fake-bytes")
+            _ = r_bytes.get_batch([0, 2])
+            _ = r_bytes[1]
+            r_bytes.close()
+            # 1 metadata probe + 1 shape fallback + 1 get_batch + 1 scalar open
+            self.assertEqual(len(recorded_options), 4)
+            self.assertTrue(
+                all(opt == {"protocol_whitelist": "data"} for opt in recorded_options)
+            )
+
+            recorded_options.clear()
+            r_path = _PyAVVideoReader("/tmp/fake.mp4")
+            _ = r_path.get_batch([0])
+            r_path.close()
+            self.assertTrue(all(opt == {} for opt in recorded_options))
+
+        # Verify muse_spark_omni._video_frames batches via get_frames_at().
+        class _FakeWrapper(VideoDecoderWrapper):
+            def __init__(self):
+                self.batch_calls = []
+
+            def __len__(self):
+                return 8
+
+            @property
+            def avg_fps(self):
+                return 2.0
+
+            def __getitem__(self, idx):
+                raise AssertionError("scalar __getitem__ should not be called")
+
+            def get_frames_at(self, indices):
+                self.batch_calls.append(list(indices))
+                return np.zeros((len(indices), 4, 4, 3), dtype=np.uint8)
+
+            def close(self):
+                pass
+
+        wrapper = _FakeWrapper()
+        cfg = SimpleNamespace(
+            frame_factor=2,
+            patch_temporal=2,
+            sampling_fps=1.0,
+            num_frames_per_video=4,
+            use_gpu_preprocess=False,
+        )
+        frames, timestamps = _video_frames(wrapper, cfg)
+        self.assertEqual(len(wrapper.batch_calls), 1)
+        self.assertEqual(len(wrapper.batch_calls[0]), 4)
+        self.assertEqual(len(frames), 4)
+        self.assertEqual(len(timestamps), 4)
+
     @unittest.skipUnless(_IS_NPU, "Requires Ascend NPU")
     def test_prefix_valid_kv_store_paged_and_fia_with_canary(self):
         """Test _set_mha_kv_buffer_prefix_valid with both page_size=1 (FIA) and
