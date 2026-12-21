@@ -250,6 +250,47 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
                 self.assertIsNone(req.to_finish)
                 self.assertEqual(req.sampling_params.max_new_tokens, expected)
 
+    def test_dllm_unaligned_prompt_leaves_room_for_a_separate_canvas(self):
+        """Rounding the prompt before reserving the final canvas used to
+        reject a request one token below the strict admission limit."""
+        scheduler = self._new_scheduler(
+            max_req_len=8192, max_total_num_tokens=4096, page_size=32
+        )
+        for prompt, requested, expected in (
+            (4031, 1, 1),
+            (4031, 33, 32),
+            (3999, 33, 33),
+            (4032, 1, None),
+        ):
+            with self.subTest(prompt=prompt, requested=requested):
+                req = self._dllm_request(scheduler, prompt, requested, block=32)
+                if expected is None:
+                    self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                else:
+                    self.assertIsNone(req.to_finish)
+                    self.assertEqual(req.sampling_params.max_new_tokens, expected)
+
+    def test_padded_cp_reserves_one_logical_page_for_mixed_blocks(self):
+        scheduler = self._new_scheduler(max_total_num_tokens=16, page_size=4)
+        scheduler.logical_page_size = 16
+        with (
+            patch(
+                "sglang.srt.managers.scheduler.is_cp_sharded_padded", return_value=True
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.from_cp_sharded",
+                side_effect=lambda n: n * 4,
+            ),
+        ):
+            # Ordinary decode rounds 33 to 48 before reserving the guard page.
+            ordinary = self._new_req(max_new_tokens=9, input_len=33)
+            scheduler.init_req_max_new_tokens(ordinary)
+            self.assertEqual(ordinary.sampling_params.max_new_tokens, 0)
+            # The last mixed block ends at 44. The guard page fits beside it.
+            req = self._dllm_request(scheduler, 33, 9, block=4, separate=False)
+            self.assertIsNone(req.to_finish)
+            self.assertEqual(req.sampling_params.max_new_tokens, 9)
+
     def test_dllm_prompt_must_leave_room_for_one_block(self):
         scheduler = self._new_scheduler(
             max_req_len=1024, max_total_num_tokens=384, page_size=32

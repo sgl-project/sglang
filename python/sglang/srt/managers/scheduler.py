@@ -3665,16 +3665,12 @@ class Scheduler(
             self.max_total_num_tokens * self.kv_shard_widening
             - self.page_size * (self.kv_shard_widening - 1)
         )
+        prompt_alignment = self.page_size
         if is_cp_sharded_padded():
             token_capacity = from_cp_sharded(token_capacity)
-            # (-input_len) % size is padding to the next multiple of size.
-            # Replace physical-page padding and decode headroom with a CP group.
-            group_size = self.logical_page_size
-            group_padding = (-input_len) % group_size
-            page_padding = (-input_len) % self.page_size
-            extra_padding = group_padding - page_padding
-            extra_headroom = group_size - self.page_size
-            token_capacity -= extra_padding + extra_headroom
+            # Reserve one logical page across the CP group.
+            prompt_alignment = self.logical_page_size
+            token_capacity -= self.logical_page_size - self.page_size
         retirement = window_retirement(
             shares_prefixes=self.tree_cache.supports_prefix_sharing()
         )
@@ -3688,6 +3684,7 @@ class Scheduler(
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
             input_tokens=input_len,
             max_new_tokens=blocks.span(requested) if blocks else requested,
+            prompt_alignment=1 if blocks else prompt_alignment,
             token_capacity=token_capacity,
             sliding_window_size=self.sliding_window_size,
             # Admission never splits a block-bidirectional prompt: price it whole.
