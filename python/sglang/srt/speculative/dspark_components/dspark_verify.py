@@ -152,10 +152,7 @@ class TargetVerifyExecutor:
     ) -> None:
         self.target_worker = target_worker
         # candidate_max_seq_len_upper_bound only feeds the V4.1 candidate graphs.
-        self._target_is_dsv41 = target_model_type(target_worker) in (
-            "deepseek_v41",
-            "deepseek_v41_text",
-        )
+        self._target_is_dsv41 = target_model_type(target_worker) == "deepseek_v41"
         self.gamma = int(gamma)
         self.verify_num_draft_tokens = verify_num_draft_tokens
         self.model_runner = model_runner

@@ -184,37 +184,6 @@ def test_ragged_verify_uses_upper_bound_without_d2h_for_dsv41():
 
 
 @pytest.mark.parametrize(
-    ("model_type", "expected"),
-    [
-        ("deepseek_v41", True),
-        ("deepseek_v41_text", True),
-        ("deepseek_v3", False),
-        (None, False),
-    ],
-)
-def test_target_is_dsv41_recognizes_deepseek_v41_text(model_type, expected):
-    from sglang.srt.speculative.dspark_components import dspark_verify
-
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(
-            model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(model_type=model_type)
-            )
-        )
-    )
-    executor = dspark_verify.TargetVerifyExecutor(
-        target_worker=worker,
-        gamma=5,
-        verify_num_draft_tokens=6,
-        model_runner=None,
-        kv_injector=None,
-        tp_sync=None,
-        verify_epilogue=None,
-    )
-    assert executor._target_is_dsv41 is expected
-
-
-@pytest.mark.parametrize(
     ("backend", "needs_confidence_relay", "expected_d2h_syncs"),
     [
         ("cpu", True, 0),

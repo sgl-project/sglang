@@ -493,10 +493,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             if is_cuda() and envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
             else None
         )
-        target_is_dsv41 = target_model_type(self.target_worker) in (
-            "deepseek_v41",
-            "deepseek_v41_text",
-        )
+        target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
         self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
         static_mode = (
             self._verify_planner.mode_value == "static"
