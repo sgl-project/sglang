@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Optional
 from sglang.srt.dllm.config import DllmConfig
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.dllm.overlap import DllmBlock
+    from sglang.srt.managers.req import Req
 
 
 class DllmReqPhase(str, enum.Enum):
@@ -26,6 +27,7 @@ class ReqDllmMixin:
 
     def reset_dllm_progress(self: Req):
         self.dllm_initialized = False
+        self.dllm_block: Optional[DllmBlock] = None
         self.dllm_incomplete_ids = array("q")
         self.dllm_algo_state = None
         self.dllm_phase: Optional[DllmReqPhase] = None

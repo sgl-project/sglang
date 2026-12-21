@@ -9,11 +9,15 @@ the router can subscribe per replica (the `dp_size` it reads from
 
 import atexit
 import json
+import os
+import shutil
+import tempfile
 import threading
 import time
 import unittest
 from collections import OrderedDict, deque
 from queue import Queue
+from typing import get_args, get_type_hints
 from unittest.mock import patch
 
 import msgspec
@@ -23,28 +27,33 @@ from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
+    EventBatch,
     EventPublisherFactory,
     KVEventBatch,
-    NullEventPublisher,
     StorageMedium,
     ZmqEventPublisher,
     kv_event_namespace_seed,
     namespaced_block_hash,
-    resolve_load_pub_range,
 )
-from sglang.srt.runtime_context import describe_kv_events_publisher
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+
+RUST_KV_EVENT_BATCH_FIXTURE = os.path.join(
+    os.path.dirname(__file__),
+    *[os.pardir] * 4,
+    "rust/sglang-server/testdata/kv_event_batch.hex",
+)
 
 
 class TestLocalKvEventSource(CustomTestCase):
-    def _publisher(self, attn_dp_rank=0, **config):
+    def _publisher(self, attn_dp_rank=0, local_relay=False, **config):
         publisher = EventPublisherFactory.create(
-            json.dumps({"publisher": "zmq", **config}), attn_dp_rank=attn_dp_rank
+            json.dumps({"publisher": "zmq", **config}),
+            attn_dp_rank=attn_dp_rank,
+            local_relay=local_relay,
         )
         atexit.unregister(publisher.shutdown)
         self.addCleanup(publisher.shutdown)
@@ -53,8 +62,9 @@ class TestLocalKvEventSource(CustomTestCase):
     def test_advertised_source_delivers_events(self):
         for host, bind, topic in (("*", None, "kv"), ("127.0.0.1", True, "")):
             with self.subTest(host=host):
-                with zmq.Context.instance().socket(zmq.PUB) as probe:
-                    port = probe.bind_to_random_port("tcp://127.0.0.1")
+                # A ZMQ probe socket releases its port asynchronously, so the
+                # publisher could race it; a plain socket closes synchronously.
+                port = get_free_port()
                 publisher = self._publisher(
                     attn_dp_rank=4,
                     endpoint=f"tcp://{host}:{port - 4}",
@@ -73,6 +83,17 @@ class TestLocalKvEventSource(CustomTestCase):
                 )
                 self._assert_event_received(publisher, source)
 
+    def test_wildcard_bind_reports_the_advertised_host(self):
+        port = get_free_port()
+        publisher = self._publisher(endpoint=f"tcp://*:{port}")
+        self.assertEqual(
+            publisher.describe_local_source(64, advertise_host="10.1.2.3")["endpoint"],
+            f"tcp://10.1.2.3:{port}",
+        )
+        self.assertEqual(
+            publisher.describe_local_source(64)["endpoint"], f"tcp://127.0.0.1:{port}"
+        )
+
     def _assert_event_received(self, publisher, source):
         with zmq.Context() as context, context.socket(zmq.SUB) as subscriber:
             subscriber.setsockopt_string(zmq.SUBSCRIBE, source["topic"])
@@ -90,71 +111,70 @@ class TestLocalKvEventSource(CustomTestCase):
             else:
                 self.fail("No event received from the advertised local source")
 
+    def test_private_socket_carries_the_stream_for_the_rust_server(self):
+        """The private socket the Rust server relays carries the published batches;
+        only a publishing zmq publisher binds it."""
+        for config in (None, json.dumps({"publisher": "null"})):
+            off = EventPublisherFactory.create(config, local_relay=True)
+            self.assertIsNone(off.local_relay_endpoint())
 
-class TestNullPublisherConfig(CustomTestCase):
-    def test_config_without_a_real_publisher_builds_the_noop(self):
-        """A config that names the "null" publisher, or omits the key (the schema
-        default), builds the no-op publisher instead of failing at startup."""
-        for config in ({"publisher": "null"}, {"endpoint": "tcp://*:5557"}):
-            with self.subTest(config=config):
-                publisher = EventPublisherFactory.create(json.dumps(config))
-                self.assertIsInstance(publisher, NullEventPublisher)
+        publisher = self._publisher(local_relay=True, endpoint="inproc://kv-relay-test")
+        relay = {
+            "endpoint": publisher.local_relay_endpoint(),
+            "topic": "",
+            "dp_rank": 0,
+        }
+        self._assert_event_received(publisher, relay)
 
-
-class TestOffsetEndpointPort(CustomTestCase):
-    def test_ipc_endpoint_gets_a_dp_suffix(self):
-        self.assertEqual(
-            ZmqEventPublisher.offset_endpoint_port("ipc:///tmp/kv_events", 2),
-            "ipc:///tmp/kv_events_dp2",
-        )
+    def test_relay_socket_that_cannot_bind_leaves_the_launch_running(self):
+        """A TMPDIR too long for a socket path turns off only the gRPC stream."""
+        long_tmpdir = os.path.join(tempfile.mkdtemp(), "d" * 120)
+        os.mkdir(long_tmpdir)
+        self.addCleanup(shutil.rmtree, os.path.dirname(long_tmpdir))
+        with patch.object(tempfile, "tempdir", long_tmpdir):
+            publisher = self._publisher(
+                local_relay=True, endpoint="inproc://kv-relay-too-long"
+            )
+        self.assertIsNone(publisher.local_relay_endpoint())
+        self.assertEqual(os.listdir(long_tmpdir), [])
 
 
 class TestShutdown(CustomTestCase):
     def test_full_queue_does_not_skip_socket_cleanup(self):
         with patch.object(threading.Thread, "start"):
             publisher = ZmqEventPublisher(
-                attn_dp_rank=0, endpoint="inproc://kv-shutdown-test", max_queue_size=1
+                attn_dp_rank=0,
+                endpoint="inproc://kv-shutdown-test",
+                max_queue_size=1,
+                local_relay=True,
             )
         atexit.unregister(publisher.shutdown)
         publisher.publish(KVEventBatch(ts=1.0, events=[]))
         publisher.shutdown()
         self.assertTrue(publisher._pub.closed)
-
-
-class TestResolveLoadPubRange(CustomTestCase):
-    """The single source of truth both the bind and /server_info route through."""
-
-    def test_reason_is_set_only_for_actionable_declines(self):
-        # Off by default is unremarkable (no reason); an opt-in the operator
-        # asked for that can't resolve is worth surfacing.
-        _, quiet = resolve_load_pub_range(
-            kv_endpoint="tcp://10.0.0.5:5557", replay_endpoint=None, dp_size=1
-        )
-        self.assertIsNone(quiet)
-        _, auto_loud = resolve_load_pub_range(
-            kv_endpoint="tcp://10.0.0.5:5557",  # connect-style: can't derive
-            replay_endpoint=None,
-            dp_size=1,
-            load_publish_endpoint="auto",
-        )
-        self.assertIsNotNone(auto_loud)
-        # A missing config surfaces at startup — no message may render a bare
-        # "None". Both the likely mistakes (auto and an explicit address
-        # without --kv-events-config) go through this.
-        for endpoint in ("auto", "tcp://*:7000"):
-            with self.subTest(endpoint=endpoint):
-                _, no_cfg = resolve_load_pub_range(
-                    kv_endpoint=None,
-                    replay_endpoint=None,
-                    dp_size=1,
-                    load_publish_endpoint=endpoint,
-                )
-                self.assertIsNotNone(no_cfg)
-                self.assertNotIn("None", no_cfg)
-                self.assertIn("--kv-events-config", no_cfg)
+        self.assertFalse(os.path.exists(publisher._relay_endpoint[len("ipc://") :]))
 
 
 class TestBlockStoredWireFormat(CustomTestCase):
+    def test_request_cache_salt_distinguishes_omitted_from_unsalted(self):
+        for salt in (msgspec.UNSET, None, "tenant-a"):
+            with self.subTest(salt=salt):
+                event = self._event()
+                event.request_cache_salt = salt
+                payload = msgspec.msgpack.encode(event)
+                decoded = msgspec.msgpack.decode(payload)
+                self.assertEqual(
+                    "request_cache_salt" in decoded, salt is not msgspec.UNSET
+                )
+                if salt is not msgspec.UNSET:
+                    self.assertEqual(decoded["request_cache_salt"], salt)
+                self.assertEqual(
+                    msgspec.msgpack.decode(
+                        payload, type=BlockStored
+                    ).request_cache_salt,
+                    salt,
+                )
+
     def _event(self, **extra):
         return BlockStored(
             block_hashes=[123],
@@ -186,6 +206,104 @@ class TestBlockStoredWireFormat(CustomTestCase):
         self.assertIsInstance(round_tripped.events[3], BlockRemoved)
         self.assertIsInstance(round_tripped.events[4], AllBlocksCleared)
 
+    def test_ownership_is_an_optional_map_key(self):
+        """Framework events omit it; backend-owned events name their owner."""
+        framework = [
+            self._event(),
+            BlockRemoved(block_hashes=[123], medium=StorageMedium.GPU),
+            AllBlocksCleared(),
+        ]
+        owned = [
+            msgspec.structs.replace(
+                self._event(), medium=StorageMedium.CPU, ownership="kvcr"
+            ),
+            BlockRemoved(
+                block_hashes=[123], medium=StorageMedium.CPU, ownership="kvcr"
+            ),
+        ]
+        for event in framework:
+            encoded = msgspec.msgpack.decode(msgspec.msgpack.encode(event))
+            self.assertNotIn("ownership", encoded)
+        batch = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(KVEventBatch(ts=1.0, events=framework + owned)),
+            type=KVEventBatch,
+        )
+        self.assertEqual(
+            [getattr(event, "ownership", None) for event in batch.events],
+            [None, None, None, "kvcr", "kvcr"],
+        )
+
+
+class TestRustServerDecodedFields(CustomTestCase):
+    def test_event_fields_match_the_rust_server_decoder(self):
+        """A new event type fails the Rust server's decoder (kv_events/wire.rs), a new
+        field is dropped: add both there, in kv_events.proto and in the fixture. The
+        router decodes the same bytes in sgl-router/src/state/kv_events/wire.rs and
+        sgl-router/sgl-kv-indexer/src/bridge.rs."""
+        self.assertEqual(EventBatch.__struct_fields__, ("ts", "events", "attn_dp_rank"))
+        (events,) = get_args(get_type_hints(KVEventBatch)["events"])
+        self.assertEqual(
+            {
+                event.__struct_config__.tag: event.__struct_fields__
+                for event in get_args(events)
+            },
+            {
+                "BlockStored": (
+                    "block_hashes",
+                    "parent_block_hash",
+                    "token_ids",
+                    "block_size",
+                    "lora_id",
+                    "medium",
+                    "cache_salt",
+                    "session_id",
+                    "lora_name",
+                    "mm_routing_spans",
+                    "request_cache_salt",
+                    "ownership",
+                ),
+                "BlockRemoved": ("block_hashes", "medium", "ownership"),
+                "AllBlocksCleared": (),
+            },
+        )
+        batch = KVEventBatch(
+            ts=1.5,
+            attn_dp_rank=3,
+            events=[
+                BlockStored(
+                    block_hashes=[-7, 2**62],
+                    parent_block_hash=-1,
+                    token_ids=[1, 2, 2**40, 3],
+                    block_size=2,
+                    lora_id=5,
+                    medium=StorageMedium.CPU,
+                    cache_salt="salt",
+                    session_id="session",
+                    lora_name="adapter",
+                    mm_routing_spans=[[(0, 1, "image")], []],
+                    request_cache_salt="request",
+                    ownership="kvcr",
+                ),
+                # An EAGLE page: (token, next token) pairs.
+                BlockStored(
+                    block_hashes=[11],
+                    parent_block_hash=None,
+                    token_ids=[(1, 2), (2, 3)],
+                    block_size=2,
+                    lora_id=None,
+                    request_cache_salt=None,
+                ),
+                BlockRemoved(
+                    block_hashes=[-7], medium=StorageMedium.GPU, ownership="kvcr"
+                ),
+                AllBlocksCleared(),
+            ],
+        )
+        with open(RUST_KV_EVENT_BATCH_FIXTURE) as fixture:
+            self.assertEqual(
+                msgspec.msgpack.encode(batch).hex(), fixture.read().strip()
+            )
+
 
 class TestNamespacedBlockHash(CustomTestCase):
     def test_values_are_pinned(self):
@@ -200,20 +318,144 @@ class TestNamespacedBlockHash(CustomTestCase):
             namespaced_block_hash(-5, namespace_seed=seed), -1810974732006142875
         )
 
+    def test_bidir_extra_key_preserves_causal_and_isolates_default_kv_events(self):
+        import sys
+        import types
+        from array import array
+        from types import SimpleNamespace
 
-class TestReplay(CustomTestCase):
-    def test_descriptor_advertises_replay_port(self):
-        def descriptor(**cfg):
-            cfg = msgspec.json.encode({"publisher": "zmq", **cfg}).decode()
-            args = ServerArgs(model_path="dummy", page_size=16, kv_events_config=cfg)
-            return describe_kv_events_publisher(args)
+        from sglang.srt.disaggregation.kv_events import (
+            _escape_causal_extra_key,
+            _is_bidir_extra_key,
+            _unescape_causal_extra_key,
+        )
+        from sglang.srt.managers.req import Req
+        from sglang.srt.mem_cache.events import (
+            KvEventLoraNames,
+            event_namespace_seed,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
 
-        self.assertNotIn("replay_endpoint_port_base", descriptor())
-        self.assertEqual(
-            descriptor(replay_endpoint="tcp://*:6000")["replay_endpoint_port_base"],
-            6000,
+        # Printable causal extra_key values stay unchanged across upgrades.
+        for key in ("bidirectional-translation", "bidir", "bidir-foo"):
+            req = Req(
+                rid=f"c-{key}",
+                origin_input_text="",
+                origin_input_ids=array("q", [1, 2, 3]),
+                sampling_params=SamplingParams(),
+                extra_key=key,
+                bidir_prefix_len=-1,
+            )
+            self.assertEqual(req.extra_key, key)
+            self.assertFalse(_is_bidir_extra_key(req.extra_key))
+
+        # Adversarial control-prefixed causal keys escape injectively and invert.
+        raw_ctrl = "\x1fsglang_bidir:abcd|0|"
+        escaped = _escape_causal_extra_key(raw_ctrl)
+        self.assertFalse(_is_bidir_extra_key(escaped))
+        self.assertEqual(_unescape_causal_extra_key(escaped), raw_ctrl)
+
+        bidir_req = Req(
+            rid="b-1",
+            origin_input_text="",
+            origin_input_ids=array("q", [1, 2, 3, 4]),
+            sampling_params=SamplingParams(),
+            extra_key="bidirectional-translation",
+            bidir_prefix_len=4,
+        )
+        self.assertTrue(_is_bidir_extra_key(bidir_req.extra_key))
+
+        lora_names = KvEventLoraNames()
+        causal_seed = event_namespace_seed(
+            extra_key=None,
+            cache_salt=None,
+            dynamo_format=False,
+            lora_names=lora_names,
+        )
+        bidir_seed = event_namespace_seed(
+            extra_key=bidir_req.extra_key,
+            cache_salt=None,
+            dynamo_format=False,
+            lora_names=lora_names,
+        )
+        self.assertIsNone(causal_seed)
+        self.assertIsNotNone(bidir_seed)
+        self.assertNotEqual(
+            namespaced_block_hash(block_hash=123, namespace_seed=bidir_seed),
+            namespaced_block_hash(block_hash=123, namespace_seed=causal_seed),
         )
 
+        # Rust adapter default-format events mirror event_namespace_seed.
+        fake_ext = types.ModuleType("sglang.srt.mem_cache.rust_tree_core.extension")
+        fake_ext.bindings = SimpleNamespace()
+        with patch.dict(
+            sys.modules, {"sglang.srt.mem_cache.rust_tree_core.extension": fake_ext}
+        ):
+            from sglang.srt.mem_cache.rust_tree_core.adapter import (
+                _kv_event_from_tagged,
+            )
+
+            def convert_event(event):
+                return _kv_event_from_tagged(
+                    event=event, lora_names=lora_names, dynamo_format=False
+                )
+
+            stored_c = convert_event(
+                ("block_stored", [123], None, [1, 2], 2, "GPU", None, None, None)
+            )
+            stored_b = convert_event(
+                (
+                    "block_stored",
+                    [123],
+                    None,
+                    [1, 2],
+                    2,
+                    "GPU",
+                    None,
+                    None,
+                    bidir_req.extra_key,
+                )
+            )
+            removed_c = convert_event(("block_removed", [123], "GPU", None))
+            removed_b = convert_event(
+                ("block_removed", [123], "GPU", bidir_req.extra_key)
+            )
+        self.assertEqual(stored_c.block_hashes, [123])
+        self.assertEqual(removed_c.block_hashes, [123])
+        self.assertEqual(
+            stored_b.block_hashes,
+            [namespaced_block_hash(block_hash=123, namespace_seed=bidir_seed)],
+        )
+        self.assertEqual(removed_b.block_hashes, stored_b.block_hashes)
+
+        # LoRA table keeps one normalized entry across distinct bidir states.
+        lora_id = "a" * 32
+        b1 = Req(
+            rid="bl1",
+            origin_input_text="",
+            origin_input_ids=array("q", [1, 2]),
+            sampling_params=SamplingParams(),
+            lora_id=lora_id,
+            bidir_prefix_len=2,
+        )
+        b2 = Req(
+            rid="bl2",
+            origin_input_text="",
+            origin_input_ids=array("q", [3, 4]),
+            sampling_params=SamplingParams(),
+            lora_id=lora_id,
+            bidir_prefix_len=2,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        lora_names.register(req=b1, lora_name="adapter-x")
+        self.assertEqual(lora_names.get(b2.extra_key), "adapter-x")
+        with get_parallel().override(tp_rank=0):
+            b1.set_finish_with_abort("aborted")
+        self.assertEqual(b1.extra_key, lora_id)
+
+
+class TestReplay(CustomTestCase):
     def test_router_serves_buffered_batches_then_end_seq(self):
         # The router's DEALER client relies on this exact framing.
         replay = f"tcp://127.0.0.1:{get_free_port()}"
@@ -260,6 +502,9 @@ class TestZmqReplayBackpressure(CustomTestCase):
         self.publisher._endpoint = "inproc://live"
         self.publisher._replay_endpoint = "inproc://replay"
         self.publisher._hwm = 100
+        self.publisher._local_relay = False
+        self.publisher._relay_endpoint = None
+        self.publisher._relay_dir = None
         self.publisher._bind = None
         self.publisher._topic_bytes = b"kv@prefill@model"
         self.publisher._buffer = deque(maxlen=1024)
@@ -399,7 +644,9 @@ class TestZmqReplayBackpressure(CustomTestCase):
         state = self.publisher._pending_replays[b"stalled"]
         with patch(
             "sglang.srt.disaggregation.kv_events.time.monotonic",
-            return_value=state.last_progress + self.publisher.REPLAY_IDLE_TIMEOUT,
+            # Advance past the deadline: subtracting floats at the exact boundary
+            # can round the elapsed time below REPLAY_IDLE_TIMEOUT.
+            return_value=state.last_progress + self.publisher.REPLAY_IDLE_TIMEOUT + 1,
         ):
             self.publisher._service_replay()
         self.assertNotIn(b"stalled", self.publisher._pending_replays)

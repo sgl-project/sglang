@@ -1,21 +1,26 @@
 """MiniMax checkpoints use the generic DFlash2 layers with different math."""
 
+import contextlib
 import sys
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 import torch.nn.functional as F
+from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
 from sglang.kernels.spec import KernelBackend
-from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
+from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.model_executor.model_runner_components import weight_updater
+from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.models import dflash
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 
 @pytest.fixture(autouse=True)
@@ -29,6 +34,8 @@ def single_rank_native():
             get_parallel().override(tp_size=1, tp_rank=0, tp_group=None),
             # CPU runners have no CUDA rope kernel; keep RoPE on the native path.
             patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
+            # The QK-norm reshape reads the CUDA graph config only on CUDA.
+            patch("sglang.srt.layers.qk_norm._is_cuda", False),
         ):
             yield
     finally:
@@ -74,39 +81,6 @@ def _reference_norm(x, norm, gemma):
         x.float().square().mean(dim=-1, keepdim=True) + norm.variance_epsilon
     )
     return (normalized * scale).to(x.dtype)
-
-
-@pytest.mark.parametrize("gemma", [False, True])
-def test_every_backbone_norm_uses_checkpoint_convention(gemma):
-    # Omit the new flag entirely for the existing Qwen-style default.
-    model = dflash.DFlash2DraftModel(
-        _config(
-            partial_rotary_factor=1.0,
-            **({"use_gemma_norm": True} if gemma else {}),
-        )
-    )
-    norms = [model.norm, model.hidden_norm]
-    for layer in model.layers:
-        norms.extend(
-            [
-                layer.input_layernorm,
-                layer.post_attention_layernorm,
-                layer.self_attn.q_norm,
-                layer.self_attn.k_norm,
-            ]
-        )
-    for norm in norms:
-        assert type(norm) is (GemmaRMSNorm if gemma else RMSNorm)
-        _load_norm(norm)
-        x = torch.arange(1, 3 * norm.weight.numel() + 1, dtype=torch.float32).reshape(
-            3, -1
-        )
-        torch.testing.assert_close(norm(x), _reference_norm(x, norm, gemma))
-    assert model.supports_fused_context_kv is (not gemma)
-    # Full RoPE would otherwise admit the RMSNorm-only fused table path.
-    assert all(
-        layer.self_attn.use_table_qk_norm_rope is (not gemma) for layer in model.layers
-    )
 
 
 @pytest.mark.parametrize("gemma", [False, True])
@@ -215,48 +189,214 @@ def test_gemma_attention_and_npu_context_preparation_share_correct_qk_math(monke
     torch.testing.assert_close(attention(positions, hidden, None), expected_q)
 
 
-def test_legacy_architecture_name_loads_the_generic_dflash2_state():
-    config = _config(
-        use_gemma_norm=True,
-        hidden_act="swigluoai",
-        swiglu_alpha=1.702,
-        swiglu_limit=7.0,
-    )
-    generic = dflash.DFlash2DraftModel(config)
-    legacy = dflash.MiniMaxDFlash2DraftModel(config)
+def test_npu_attention_projects_qkv_once_per_forward(monkeypatch):
+    """On NPU the draft attention must run a single QKV projection per call and
+    produce the same output as the default branch."""
+    attention = dflash.DFlashAttention(_config(use_gemma_norm=True), layer_id=0)
+    _load_norm(attention.q_norm)
+    _load_norm(attention.k_norm)
     with torch.no_grad():
-        for parameter in generic.parameters():
-            parameter.copy_(
-                torch.linspace(-0.2, 0.3, parameter.numel()).reshape_as(parameter)
-            )
-    # Serving exports store separate Q/K/V and gate/up projections. Exercise
-    # their real weight loaders, including Gemma's offset-weight buffer update.
+        attention.qkv_proj.weight.copy_(torch.arange(128).reshape(16, 8) / 128)
+        attention.o_proj.weight.copy_(torch.eye(8))
+    hidden = torch.linspace(-1, 2, 16).reshape(2, 8)
+    positions = torch.tensor([1, 3])
+    monkeypatch.setattr(attention.attn, "forward", lambda q, k, v, forward_batch: q)
+    expected = attention(positions, hidden, None)
+
+    projections = []
+    attention.qkv_proj.register_forward_hook(
+        lambda module, args, output: projections.append(args[0])
+    )
+    monkeypatch.setattr(dflash, "_is_npu", True)
+    torch.testing.assert_close(attention(positions, hidden, None), expected)
+    assert len(projections) == 1
+
+
+def _serving_checkpoint(model, prefix=""):
+    # Serving exports store separate Q/K/V and gate/up projections.
     checkpoint = []
-    for name, weight in generic.named_parameters():
+    for name, weight in model.named_parameters():
         if ".qkv_proj." in name:
             for projection, shard in zip(("q", "k", "v"), weight.split([8, 4, 4])):
                 checkpoint.append(
-                    (name.replace("qkv_proj", projection + "_proj"), shard)
+                    (prefix + name.replace("qkv_proj", projection + "_proj"), shard)
                 )
         elif ".gate_up_proj." in name:
             for projection, shard in zip(("gate", "up"), weight.chunk(2)):
                 checkpoint.append(
-                    (name.replace("gate_up_proj", projection + "_proj"), shard)
+                    (prefix + name.replace("gate_up_proj", projection + "_proj"), shard)
                 )
         else:
-            checkpoint.append((name, weight))
-    legacy.load_weights(checkpoint)
-    for name, weight in legacy.named_parameters():
-        torch.testing.assert_close(weight, dict(generic.named_parameters())[name])
-    context = torch.linspace(-1, 1, 48).reshape(3, 16)
-    hidden = torch.linspace(-1, 1, 24).reshape(3, 8)
-    torch.testing.assert_close(
-        legacy.project_target_hidden(context), generic.project_target_hidden(context)
+            checkpoint.append((prefix + name, weight))
+    return checkpoint
+
+
+def _fill(model):
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.copy_(
+                torch.linspace(-0.2, 0.3, parameter.numel()).reshape_as(parameter)
+            )
+
+
+# A narrow draft runs at hidden_size=8 between a target of width 16.
+_NARROW = dict(target_hidden_size=16)
+
+
+@pytest.mark.parametrize("target_hidden_size", ["absent", None, 8])
+def test_full_width_draft_is_unchanged(target_hidden_size):
+    # Exported full-width drafts write `"target_hidden_size": null`.
+    overrides = (
+        {}
+        if target_hidden_size == "absent"
+        else {"target_hidden_size": target_hidden_size}
     )
-    torch.testing.assert_close(
-        legacy.layers[0].mlp(hidden), generic.layers[0].mlp(hidden)
+    model = dflash.DFlashDraftModel(_config(**overrides))
+    assert isinstance(model.input_adapter, nn.Identity)
+    assert isinstance(model.output_adapter, nn.Identity)
+    assert model.input_embeds_hidden_size == 8
+    assert tuple(model.fc.weight.shape) == (8, 2 * 8)
+
+
+def test_narrow_draft_maps_target_width_in_and_out():
+    model = dflash.DFlashDraftModel(_config(**_NARROW))
+    _fill(model)
+    assert model.input_embeds_hidden_size == 16
+    context = torch.linspace(-2, 3, 3 * 2 * 16).reshape(3, 2 * 16)
+    assert tuple(model.project_target_hidden(context).shape) == (3, 8)
+
+    # Without decoder layers forward needs no attention backend.
+    model.layers = nn.ModuleList()
+    embeds = torch.linspace(-1, 1, 3 * 16).reshape(3, 16)
+    hidden = model(
+        input_ids=torch.zeros(3, dtype=torch.long),
+        positions=torch.arange(3),
+        forward_batch=None,
+        input_embeds=embeds,
+    ).hidden_states
+    expected = F.linear(
+        model.norm(F.linear(embeds, model.input_adapter.weight)),
+        model.output_adapter.weight,
     )
-    assert dflash.MiniMaxDFlash2DraftModel in dflash.EntryClass
+    torch.testing.assert_close(hidden, expected)
+
+
+def test_narrow_config_on_a_draft_variant_fails_clearly():
+    with pytest.raises(ValueError, match="DFlash2DraftModel does not support"):
+        dflash.DFlash2DraftModel(_config(**_NARROW))
+
+
+def test_narrow_draft_with_its_own_head_fails_clearly():
+    config = _config(
+        **_NARROW,
+        has_own_lm_head=True,
+        dflash_config=dict(block_size=4, target_layer_ids=[0, 2]),
+    )
+    with pytest.raises(ValueError, match="narrower than its target"):
+        dflash.DFlashDraftModel(config)
+
+
+def test_narrow_domino_draft_fails_clearly():
+    config = _config(
+        **_NARROW,
+        dflash_config=dict(
+            block_size=4,
+            target_layer_ids=[0, 2],
+            projector_type="domino",
+            shift_label=True,
+            pure_draft_prefix_len=1,
+            gru_hidden_dim=4,
+            emb_dim=4,
+        ),
+    )
+    with pytest.raises(ValueError, match="Domino draft cannot be narrower"):
+        dflash.DFlashDraftModel(config)
+
+
+def _full_load(model, checkpoint):
+    # The path startup and full disk reloads take, which validates completeness.
+    DefaultModelLoader.load_weights_only(model, iter(checkpoint), torch.device("cpu"))
+
+
+@pytest.mark.parametrize("prefix", ["", "model."])
+def test_narrow_draft_loads_its_adapters(prefix):
+    source = dflash.DFlashDraftModel(_config(**_NARROW))
+    _fill(source)
+    loaded = dflash.DFlashDraftModel(_config(**_NARROW))
+    _full_load(loaded, _serving_checkpoint(source, prefix))
+    for name in ("input_adapter.weight", "output_adapter.weight", "fc.weight"):
+        torch.testing.assert_close(
+            loaded.get_parameter(name), source.get_parameter(name)
+        )
+
+
+@pytest.mark.parametrize("missing", ["input_adapter.weight", "output_adapter.weight"])
+def test_narrow_checkpoint_without_an_adapter_fails_to_load(missing):
+    """An unloaded adapter must not serve on its uninitialized weights."""
+    source = dflash.DFlashDraftModel(_config(**_NARROW))
+    checkpoint = [(n, w) for n, w in _serving_checkpoint(source) if n != missing]
+    with pytest.raises(ValueError, match=missing):
+        _full_load(dflash.DFlashDraftModel(_config(**_NARROW)), checkpoint)
+
+
+def test_disk_reload_without_an_adapter_fails_and_rolls_back():
+    """A full reload missing an adapter must fail and restore the serving weights."""
+    original = dflash.DFlashDraftModel(_config(**_NARROW))
+    _fill(original)
+    update = dflash.DFlashDraftModel(_config(**_NARROW))
+    model = dflash.DFlashDraftModel(_config(**_NARROW))
+    _full_load(model, _serving_checkpoint(original))
+    checkpoints = {
+        "old": _serving_checkpoint(original),
+        "new": [
+            (n, w)
+            for n, w in _serving_checkpoint(update)
+            if n != "output_adapter.weight"
+        ],
+    }
+    updater = SimpleNamespace(
+        get_model=lambda: model,
+        get_model_runner=lambda: SimpleNamespace(load_config=LoadConfig()),
+        weight_scope=contextlib.nullcontext,
+        _assert_weight_cache_inactive=Mock(),
+        device="cpu",
+        gpu_id=0,
+        model_config=SimpleNamespace(model_path="old", dtype=torch.float32),
+    )
+    loader = Mock(spec=DefaultModelLoader)
+    loader._get_weights_iterator.side_effect = lambda _: iter(
+        checkpoints[updater.model_config.model_path]
+    )
+    loader.load_weights_and_postprocess.side_effect = lambda model, weights, _: (
+        _full_load(model, weights)
+    )
+    module = weight_updater.__name__
+    with (
+        patch(f"{module}.get_model_loader", return_value=loader),
+        patch(f"{module}.get_available_gpu_memory", return_value=0.0),
+        patch.object(DefaultModelLoader.Source, "init_new"),
+        patch.object(DefaultModelLoader, "restore_weights_before_loading"),
+    ):
+        ok, message = weight_updater.WeightUpdater.update_weights_from_disk(
+            updater, "new", "auto"
+        )
+    assert not ok
+    assert "output_adapter.weight" in message
+    assert "Rolled back" in message
+    torch.testing.assert_close(model.fc.weight, original.fc.weight)
+
+
+@pytest.mark.parametrize("startup", ["full_load", "copied"])
+def test_narrow_draft_accepts_a_weight_update_without_its_adapters(startup):
+    """Online weight updates may send fc and the adapters in separate buckets."""
+    source = dflash.DFlashDraftModel(_config(**_NARROW))
+    model = dflash.DFlashDraftModel(_config(**_NARROW))
+    if startup == "full_load":
+        _full_load(model, _serving_checkpoint(source))
+    # "copied": presharded loading copies the weights in without load_weights.
+    _fill(source)
+    model.load_weights([("fc.weight", source.fc.weight)])
+    torch.testing.assert_close(model.fc.weight, source.fc.weight)
 
 
 if __name__ == "__main__":

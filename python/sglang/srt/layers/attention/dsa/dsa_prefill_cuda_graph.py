@@ -110,20 +110,21 @@ def pcg_dsa_indexer_prefill_split(
             num_tokens=extend_num_tokens,
         )
         indexer._get_topk_ragged(
-            False,
             forward_batch,
             layer_id,
             q_fp8,
             weights,
             metadata,
             topk_result,
+            x=x,
         )
         return
 
     # Fused path stores K and computes q_fp8 + head gate in the
     # fused kernels, sliced to the unpadded count. Single stream: the split op is
     # captured, so the dual-stream overlap is disabled.
-    if indexer.use_dsa_indexer_fusion and not in_cp:
+    # The fused rope kernels index the cache with 1-D positions only.
+    if indexer.use_dsa_indexer_fusion and positions.ndim == 1 and not in_cp:
         q_fp8, weights = indexer._fused_q_prepare_and_store(
             x,
             q_lora,
@@ -135,13 +136,13 @@ def pcg_dsa_indexer_prefill_split(
             enable_dual_stream=False,
         )
         indexer._get_topk_ragged(
-            False,
             forward_batch,
             layer_id,
             q_fp8,
             weights,
             metadata,
             topk_result,
+            x=x,
         )
         return
 
@@ -202,13 +203,13 @@ def pcg_dsa_indexer_prefill_split(
     if not return_indices:
         return
     indexer._get_topk_ragged(
-        False,
         forward_batch,
         layer_id,
         q_fp8 if in_cp else q_fp8[:extend_num_tokens],
         weights,
         metadata,
         topk_result,
+        x=x,
     )
     if is_interleave_extend(forward_batch):
         # Interleave BCG replays a bucket-sized local shard: the top-k rows

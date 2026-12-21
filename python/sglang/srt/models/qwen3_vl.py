@@ -14,12 +14,13 @@
 # ==============================================================================
 """Inference-only Qwen3-VL model compatible with HuggingFace weights."""
 
+import dataclasses
 import logging
 import re
 from array import array
 from collections import defaultdict
 from copy import copy
-from functools import lru_cache, partial
+from functools import partial
 from typing import Callable, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
@@ -30,7 +31,6 @@ from transformers.activations import ACT2FN
 
 from sglang.srt.configs.qwen3_vl import Qwen3VLConfig, Qwen3VLVisionConfig
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers import get_processor
 from sglang.srt.layers.attention.vision import (
     BATCH_BUCKETS,
     FLASHINFER_MAX_SEQLEN_BUCKETS,
@@ -53,6 +53,7 @@ from sglang.srt.layers.linear import (
     resolve_linear_parallel_group,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.parameter import BasevLLMParameter
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
@@ -69,16 +70,15 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3 import Qwen3Model
 from sglang.srt.models.utils import (
-    RotaryPosMixin,
-    WeightsMapper,
-    compute_cu_seqlens_from_grid_numpy,
+    merge_block_positions,
 )
 from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
-    run_dp_sharded_mrope_vision_model,
+    run_dp_sharded_vision_model_on_items,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
@@ -87,6 +87,11 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
     CudaIpcTensorTransportProxy,
 )
+from sglang.srt.multimodal.vision_geometry_cache import (
+    BoundedVisionGeometryCache,
+    tensor_version_token,
+)
+from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
@@ -108,6 +113,150 @@ _is_cpu = is_cpu()
 # Below this image count the per-image loop beats the vectorized path (which has a
 # fixed setup cost; measured crossover ~6 on H20); both give the same result.
 _VECTORIZED_VL_POS_EMBED_MIN_IMAGES = 6
+
+
+@dataclasses.dataclass(frozen=True)
+class _Qwen3VisionGeometry:
+    pos_embeds: torch.Tensor
+    rotary_pos_emb_cos: torch.Tensor
+    rotary_pos_emb_sin: torch.Tensor
+    cu_seqlens: torch.Tensor
+    cu_seqlens_cpu: torch.Tensor
+    cu_seqlens_tuple: tuple[int, ...]
+    max_seqlen: int
+
+
+def _build_qwen3_cu_seqlens(
+    grid_thw_list: list[list[int]],
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, tuple[int, ...], int]:
+    cu_list = [0]
+    total = 0
+    max_seqlen = 0
+    for t, h, w in grid_thw_list:
+        hw = int(h) * int(w)
+        t_int = int(t)
+        if t_int > 0 and hw > max_seqlen:
+            max_seqlen = hw
+        for _ in range(t_int):
+            total += hw
+            cu_list.append(total)
+    cu_seqlens_tuple = tuple(cu_list)
+    cu_seqlens_cpu = torch.tensor(cu_list, dtype=torch.int32)
+    cu_seqlens = (
+        cu_seqlens_cpu
+        if _is_npu
+        else cu_seqlens_cpu.to(device=device, non_blocking=True)
+    )
+    return cu_seqlens, cu_seqlens_cpu, cu_seqlens_tuple, max_seqlen
+
+
+def _resolve_qwen3_vision_geometry(
+    vision: "Qwen3VLMoeVisionModel",
+    grid_thw: torch.Tensor | list[list[int]],
+    *,
+    for_graph: bool,
+) -> _Qwen3VisionGeometry:
+    """compute or reuse invariant grid geometry with byte-bounded LRU caching"""
+    if isinstance(grid_thw, list):
+        grid_thw_list = grid_thw
+        grid_thw_tensor = None
+    else:
+        grid_thw_list = grid_thw.tolist()
+        grid_thw_tensor = grid_thw
+
+    grid_key = tuple((int(t), int(h), int(w)) for t, h, w in grid_thw_list)
+    cache = vision.__dict__.get("_geometry_cache")
+    use_cache = cache is not None and not torch.is_grad_enabled()
+
+    if use_cache:
+        generation_token = (
+            vision._pos_embed_load_version,
+            tuple(tensor_version_token(p) for p in vision.pos_embed.parameters()),
+            tensor_version_token(vision.rotary_pos_emb.cos_sin_cache),
+        )
+        cache_key = (
+            grid_key,
+            vision.dtype,
+            vision.device,
+            for_graph,
+            vision.align_corners if for_graph else True,
+        )
+        cached = cache.get(cache_key, generation_token=generation_token)
+        if cached is not None:
+            return cached
+
+    if for_graph:
+        if vision.align_corners and vision._use_vectorized_pos_embed(
+            len(grid_thw_list)
+        ):
+            # The vectorized implementation uses linspace coordinates. In graph mode
+            # the legacy fallback honors enable_precise_embedding_interpolation, so
+            # only use the vectorized path when the active graph interpolation mode
+            # is also linspace; otherwise image count would change the output.
+            pos_embeds = vision.fast_pos_embed_interpolate_vectorized(grid_thw_list)
+        else:
+            if grid_thw_tensor is None:
+                grid_thw_tensor = torch.tensor(grid_thw_list, dtype=torch.int32)
+            pos_embeds = vision.fast_pos_embed_interpolate(grid_thw_tensor)
+    else:
+        if vision._use_vectorized_pos_embed(len(grid_thw_list)):
+            pos_embeds = vision.fast_pos_embed_interpolate_vectorized(grid_thw_list)
+        else:
+            pos_embeds = vision.fast_pos_embed_interpolate_from_list(grid_thw_list)
+
+    rotary_pos_emb_cos, rotary_pos_emb_sin = vision.rot_pos_emb(grid_thw_list)
+    cu_seqlens, cu_seqlens_cpu, cu_seqlens_tuple, max_seqlen = _build_qwen3_cu_seqlens(
+        grid_thw_list, vision.device
+    )
+    geometry = _Qwen3VisionGeometry(
+        pos_embeds=pos_embeds,
+        rotary_pos_emb_cos=rotary_pos_emb_cos,
+        rotary_pos_emb_sin=rotary_pos_emb_sin,
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        cu_seqlens_tuple=cu_seqlens_tuple,
+        max_seqlen=max_seqlen,
+    )
+    if use_cache:
+        cache.put(cache_key, geometry, generation_token=generation_token)
+    return geometry
+
+
+def _prepare_graph_inputs_with_geometry(
+    vision: "Qwen3VLMoeVisionModel",
+    x: torch.Tensor,
+    grid_thw: torch.Tensor | list[list[int]],
+) -> tuple[torch.Tensor, _Qwen3VisionGeometry]:
+    x = x.to(device=vision.device, dtype=vision.dtype, non_blocking=True)
+    x = vision.patch_embed(x)
+    geometry = _resolve_qwen3_vision_geometry(vision, grid_thw, for_graph=True)
+    x += geometry.pos_embeds
+    return x, geometry
+
+
+def _wrap_param_weight_loader(
+    param: nn.Parameter,
+    on_loaded: Callable[[], None],
+) -> None:
+    """wrap a parameter's weight_loader to run on_loaded after weight loads"""
+    if isinstance(param, BasevLLMParameter):
+        base_weight_loader = param._weight_loader or default_weight_loader
+    else:
+        base_weight_loader = param.__dict__.get("weight_loader")
+        if base_weight_loader is None:
+            base_weight_loader = default_weight_loader
+
+    def _wrapped_weight_loader(p, loaded_weight, *args, **kwargs):
+        try:
+            return base_weight_loader(p, loaded_weight, *args, **kwargs)
+        finally:
+            on_loaded()
+
+    if isinstance(param, BasevLLMParameter):
+        param._weight_loader = _wrapped_weight_loader
+    else:
+        param.weight_loader = _wrapped_weight_loader
 
 
 def _resolve_vision_parallel_group(
@@ -358,7 +507,7 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
         return x
 
 
-class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
+class Qwen3VLMoeVisionModel(nn.Module):
     def __init__(
         self,
         vision_config: Qwen3VLVisionConfig,
@@ -480,7 +629,20 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         )
 
         self.tp_size = 1 if use_data_parallel else get_parallel().tp_size
+        self._pos_embed_load_version = 0
+        self._geometry_cache: Optional[BoundedVisionGeometryCache] = None
+        if self.pp_group.is_first_rank:
+            self._geometry_cache = BoundedVisionGeometryCache()
+            for param in self.pos_embed.parameters():
+                _wrap_param_weight_loader(param, self.clear_geometry_cache)
         self.graph_runners = graph_runners_dict[self.device.type](self)
+
+    def clear_geometry_cache(self) -> None:
+        self._pos_embed_load_version += 1
+        if self._geometry_cache is not None:
+            self._geometry_cache.clear()
+
+    _refresh_after_direct_weight_update = clear_geometry_cache
 
     @property
     def dtype(self) -> torch.dtype:
@@ -493,11 +655,12 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
     def rot_pos_emb(
         self, grid_thw: list[list[int]]
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # grid_thw is a list here: build the positions directly, without
+        # vision_position_ids' extra call and tensor check per forward
         pos_ids = []
         for t, h, w in grid_thw:
-            base = self.rot_pos_ids(h, w, self.spatial_merge_size)
+            base = merge_block_positions(h, w, self.spatial_merge_size)
             pos_ids.append(base if t == 1 else base.repeat(t, 1))
-
         pos_ids = torch.cat(pos_ids, dim=0).to(self.device, non_blocking=True)
         max_grid_size = max(max(h, w) for _, h, w in grid_thw)
 
@@ -817,8 +980,12 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
                 all_weights_np[i, current_idx:end_idx] = weights[i]
             current_idx = end_idx
 
-        idx_tensor = torch.from_numpy(all_indices_np).to(device)
-        weight_tensor = torch.from_numpy(all_weights_np).to(dtype=dtype, device=device)
+        # The driver stages a pageable non-blocking copy without waiting for queued
+        # work (measured up to 2 MB); pinning it first costs more per call.
+        idx_tensor = torch.from_numpy(all_indices_np).to(device, non_blocking=True)
+        weight_tensor = (
+            torch.from_numpy(all_weights_np).to(dtype).to(device, non_blocking=True)
+        )
 
         # calculate interpolation
         pos_embeds = self.pos_embed(idx_tensor.view(-1))
@@ -907,28 +1074,12 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         x = x.to(device=self.device, dtype=self.dtype, non_blocking=True)
         x = self.patch_embed(x)
 
-        if isinstance(grid_thw, list):
-            grid_thw_list = grid_thw
-            grid_thw = np.array(grid_thw, dtype=np.int32)
-        else:
-            grid_thw_list = grid_thw.tolist()
-            grid_thw = grid_thw.cpu().numpy()
+        geometry = _resolve_qwen3_vision_geometry(self, grid_thw, for_graph=False)
+        x += geometry.pos_embeds
 
-        if self._use_vectorized_pos_embed(len(grid_thw_list)):
-            pos_embeds = self.fast_pos_embed_interpolate_vectorized(grid_thw_list)
-        else:
-            pos_embeds = self.fast_pos_embed_interpolate_from_list(grid_thw_list)
-        x += pos_embeds
-
-        rotary_pos_emb_cos, rotary_pos_emb_sin = self.rot_pos_emb(grid_thw_list)
-
-        # ---- build token indptr (B+1,) ----
-        token_cu_seqlens = np.repeat(
-            grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]
-        ).cumsum(axis=0, dtype=np.int32)
-        token_cu_seqlens = np.concatenate(
-            [np.zeros(1, dtype=np.int32), token_cu_seqlens]
-        )
+        rotary_pos_emb_cos = geometry.rotary_pos_emb_cos
+        rotary_pos_emb_sin = geometry.rotary_pos_emb_sin
+        cu_seqlens = geometry.cu_seqlens
 
         # ---- pre-compute attention metadata once for all layers ----
         packed_indptrs = None
@@ -936,10 +1087,9 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         flashinfer_max_seqlen = 0
 
         if get_mm().mm_attention_backend == "flashinfer_cudnn":
-            # real token lens (B,)
-            real_seq_lens = token_cu_seqlens[1:] - token_cu_seqlens[:-1]
+            token_cu_seqlens = geometry.cu_seqlens_cpu.numpy()
             flashinfer_max_seqlen = self.bucket_flashinfer_max_seqlen(
-                int(real_seq_lens.max()) if real_seq_lens.size > 0 else 0
+                geometry.max_seqlen
             )
 
             # (B_padded,) token lengths
@@ -966,15 +1116,15 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
                 device=self.device, dtype=torch.int32, non_blocking=True
             )
 
-        cu_seqlens = torch.from_numpy(token_cu_seqlens)
-        if not _is_npu:
-            cu_seqlens = cu_seqlens.to(self.device, non_blocking=True)
-        else:
-            cu_seqlens = cu_seqlens.to("cpu")
-
+        # SDPA reads the host offsets instead of copying cu_seqlens back in every block.
+        actual_seq_lengths_cpu = None
+        if not _is_npu and get_mm().mm_attention_backend in ("sdpa", "auto"):
+            actual_seq_lengths_cpu = list(geometry.cu_seqlens_tuple[1:])
         forward_metadata = prepare_vision_attention_metadata(
             cu_seqlens,
             device=self.device,
+            max_seqlen=geometry.max_seqlen,
+            actual_seq_lengths_cpu=actual_seq_lengths_cpu,
             packed_indptrs=packed_indptrs,
             sequence_lengths=flashinfer_sequence_lengths,
             flashinfer_max_seqlen=flashinfer_max_seqlen,
@@ -1011,22 +1161,14 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         x: torch.Tensor,
         grid_thw: torch.Tensor,
     ) -> torch.Tensor:
-        (
-            x,
-            cu_seqlens,
-            rotary_pos_emb_cos,
-            rotary_pos_emb_sin,
-        ) = self._prepare_graph_inputs(x, grid_thw)
-
-        attention_layout_key = (tuple(cu_seqlens.tolist()), None)
-        cu_seqlens = cu_seqlens.to("cpu")
+        x, geometry = _prepare_graph_inputs_with_geometry(self, x, grid_thw)
         return self.graph_runners.run(
             x=x,
-            rotary_pos_emb_cos=rotary_pos_emb_cos,
-            rotary_pos_emb_sin=rotary_pos_emb_sin,
-            cu_seqlens=cu_seqlens,
+            rotary_pos_emb_cos=geometry.rotary_pos_emb_cos,
+            rotary_pos_emb_sin=geometry.rotary_pos_emb_sin,
+            cu_seqlens=geometry.cu_seqlens_cpu,
             output_indices=None,
-            attention_layout_key=attention_layout_key,
+            attention_layout_key=(geometry.cu_seqlens_tuple, None),
         )
 
     def forward_with_cuda_graph(
@@ -1034,28 +1176,16 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         x: torch.Tensor,
         grid_thw: torch.Tensor,
     ) -> torch.Tensor:
-        (
-            x,
-            cu_seqlens,
-            rotary_pos_emb_cos,
-            rotary_pos_emb_sin,
-        ) = self._prepare_graph_inputs(x, grid_thw)
-        attention_layout_key = (tuple(cu_seqlens.tolist()), None)
-        if not isinstance(cu_seqlens, torch.Tensor):
-            cu_seqlens = torch.tensor(cu_seqlens, device=x.device, dtype=torch.int32)
-        else:
-            cu_seqlens = cu_seqlens.to(device=x.device, dtype=torch.int32)
-        cu_seqlens = cu_seqlens.contiguous()
-
+        x, geometry = _prepare_graph_inputs_with_geometry(self, x, grid_thw)
         return self.graph_runners.run(
             x=x,
             position_embeddings=None,
-            rotary_pos_emb_cos=rotary_pos_emb_cos,
-            rotary_pos_emb_sin=rotary_pos_emb_sin,
-            cu_seqlens=cu_seqlens,
+            rotary_pos_emb_cos=geometry.rotary_pos_emb_cos,
+            rotary_pos_emb_sin=geometry.rotary_pos_emb_sin,
+            cu_seqlens=geometry.cu_seqlens,
             cu_window_seqlens=None,
             output_indices=None,
-            attention_layout_key=attention_layout_key,
+            attention_layout_key=(geometry.cu_seqlens_tuple, None),
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -1083,6 +1213,7 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
             loaded_params.add(name)
+        self.clear_geometry_cache()
         return loaded_params
 
     def _prepare_graph_inputs(
@@ -1093,35 +1224,13 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         torch.Tensor,
         torch.Tensor,
     ]:
-        # patchify
-        x = x.to(device=self.device, dtype=self.dtype, non_blocking=True)
-        x = self.patch_embed(x)
-
-        if isinstance(grid_thw, list):
-            grid_thw_list = grid_thw
-            grid_thw = torch.tensor(grid_thw, dtype=torch.int32)
-        else:
-            grid_thw_list = grid_thw.tolist()
-
-        if self.align_corners and self._use_vectorized_pos_embed(len(grid_thw_list)):
-            # The vectorized implementation uses linspace coordinates. In graph mode
-            # the legacy fallback honors enable_precise_embedding_interpolation, so
-            # only use the vectorized path when the active graph interpolation mode
-            # is also linspace; otherwise image count would change the output.
-            pos_embeds = self.fast_pos_embed_interpolate_vectorized(grid_thw_list)
-        else:
-            pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
-        x += pos_embeds
-
-        # rotary embedding -> (cos, sin)
-        rotary_pos_emb_cos, rotary_pos_emb_sin = self.rot_pos_emb(grid_thw_list)
-
-        # compute cu_seqlens
-        cu_seqlens = compute_cu_seqlens_from_grid_numpy(grid_thw)
-        return x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin
-
-
-cached_get_processor = lru_cache(get_processor)
+        x, geometry = _prepare_graph_inputs_with_geometry(self, x, grid_thw)
+        return (
+            x,
+            geometry.cu_seqlens_cpu,
+            geometry.rotary_pos_emb_cos,
+            geometry.rotary_pos_emb_sin,
+        )
 
 
 class Qwen3LLMModel(Qwen3Model):
@@ -1274,6 +1383,10 @@ def check_not_image_generation_head(name: str) -> None:
 
 class Qwen3VLForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
+    # Vision attention, position embedding and rotary are per temporal patch, so
+    # a long video is encoded one temporal patch per frame group. Read from this
+    # class only: a subclass declares it once validated.
+    video_frame_group_temporal_patches = 1
 
     # To ensure correct weight loading and mapping.
     hf_to_sglang_mapper = WeightsMapper(
@@ -1315,8 +1428,10 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 vision_quant_config.apply_weight_name_mapper(
                     Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
                 )
+            # MoE and Qwen3.5 keep only the text config in self.config.
+            self.vision_config = config.vision_config
             self.visual = Qwen3VLMoeVisionModel(
-                config.vision_config,
+                self.vision_config,
                 # NOTE: Qwen3-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
                 # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
                 quant_config=vision_quant_config,
@@ -1397,6 +1512,14 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
 
+    def video_embedding_bytes_per_token(self) -> int:
+        # The weights' element size; a quantized tower can only make this an underestimate.
+        return self.visual.out_hidden_size * self.visual.dtype.itemsize
+
+    # Opt-in for the prefill graph runner's DeepStack replay slot; 0 means no slot.
+    def get_num_deepstack_embeddings(self) -> int:
+        return self.num_deepstack_embeddings
+
     def separate_deepstack_embeds(self, embedding):
         assert embedding.shape[-1] % (1 + self.num_deepstack_embeddings) == 0, (
             f"hidden_state of {embedding.shape} should be divisible by ({1 + self.num_deepstack_embeddings})"
@@ -1425,6 +1548,15 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             _require_vision(self)
         return pad_mm_tokens(input_ids, mm_inputs)
 
+    def vision_warmup_items(self, *, num_images: int) -> List[MultimodalDataItem]:
+        if self.visual is None or not self.pp_group.is_first_rank:
+            return []
+        return qwen_vl_warmup_items(
+            vision_config=self.vision_config,
+            num_images=num_images,
+            device=self.visual.device,
+        )
+
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         _require_vision(self)
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
@@ -1440,9 +1572,9 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     ) -> torch.Tensor:
         assert grid_thw.dim() == 2, grid_thw.dim()
         if self.use_data_parallel:
-            return run_dp_sharded_mrope_vision_model(
+            return run_dp_sharded_vision_model_on_items(
+                items,
                 self.visual,
-                None,
                 grid_thw.tolist(),
                 rope_type="rope_3d",
                 load_local_pixel_values=partial(self._materialize_visual_items, items),
@@ -1674,14 +1806,7 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         self.model.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            ("gate_up_proj", "up_proj", 1),
-            ("gate_up_proj", "gate_proj", 0),
-        ]
+        stacked_params_mapping = VL_STACKED_MAPPING.mappings
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         for name, loaded_weight in weights:
             check_not_image_generation_head(name)
@@ -1742,18 +1867,13 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                     name = name.replace(r"attn.qkv.", r"attn.qkv_proj.")
                     name = name.replace(r"model.visual.", r"visual.")
 
-                try:
-                    # Skip loading extra bias for GPTQ models.
-                    if name.endswith(".bias") and name not in params_dict:
-                        continue
-                    if name in params_dict.keys():
-                        param = params_dict[name]
-                    else:
-                        continue
-
-                except KeyError:
-                    print(params_dict.keys())
-                    raise
+                # Skip loading extra bias for GPTQ models.
+                if name.endswith(".bias") and name not in params_dict:
+                    continue
+                if name in params_dict.keys():
+                    param = params_dict[name]
+                else:
+                    continue
 
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)

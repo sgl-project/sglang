@@ -357,7 +357,11 @@ async fn run_manager(
                     &kv_index,
                     &introspector,
                     &mut pending,
-                    |w| w.model_ids.is_empty() || w.lacks_bootstrap_port(),
+                    |w| {
+                        w.model_ids.is_empty()
+                            || w.lacks_bootstrap_port()
+                            || w.server_info_missing()
+                    },
                 );
             }
             _ = port_retry.tick() => {
@@ -673,8 +677,30 @@ async fn handle_discovery_event(
             // secondary index needs updating.
             match registry.get(&id) {
                 Some(w) => {
+                    let prev_mode = w.mode();
                     tracing::info!("discovery: ~worker {id} mode→{mode:?}");
                     w.set_mode(mode);
+                    // A flip across the Decode boundary changes what the
+                    // KV-event index may consume from this worker; rebuild
+                    // its subscriptions off the event loop, tracked in
+                    // `pending` so later events for this id order after it.
+                    if (prev_mode == WorkerMode::Decode) != (mode == WorkerMode::Decode) {
+                        if let Some(idx) = kv_index {
+                            let idx = Arc::clone(idx);
+                            let url = w.url.clone();
+                            let subscribe_kv = mode != WorkerMode::Decode;
+                            let handle = tokio::spawn(async move {
+                                idx.set_subscribe_kv(&url, subscribe_kv).await;
+                            });
+                            pending.insert(
+                                id,
+                                PendingRegistration {
+                                    url: w.url.clone(),
+                                    handle,
+                                },
+                            );
+                        }
+                    }
                 }
                 None => {
                     tracing::warn!(
@@ -922,7 +948,11 @@ async fn register_one(
         openai: info.openai.map(Arc::new),
         grpc_port: info.grpc_port,
         supports_inline_system: info.supports_inline_system,
+        prefill_answers_alone: info.prefill_answers_alone,
+        media_url_policy: info.media_url_policy,
+        server_info_missing: info.server_info_missing,
     };
+    let subscribe_kv = spec.mode != WorkerMode::Decode;
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration
         // time. Log loudly so the operator notices the conflicting
@@ -959,7 +989,8 @@ async fn register_one(
     if let Some(idx) = kv_index {
         // Pass the pre-resolved EventConfig so the KvEventIndex does
         // not issue a second `/server_info` round-trip.
-        idx.add_worker(&worker_url, info.event_config).await;
+        idx.add_worker_with_kv(&worker_url, info.event_config, subscribe_kv)
+            .await;
     }
     Ok(())
 }
@@ -2259,5 +2290,73 @@ mod tests {
         drop(tx);
         let _ = manager_handle.await;
         let _ = shutdown_tx.send(());
+    }
+
+    /// PD decode workers must not seed the KV-event index's hash config nor
+    /// open KV subscriptions, whatever order the fleet registers in; a PD
+    /// role flip into `Decode` demotes the worker's index entry.
+    #[tokio::test]
+    async fn decode_before_prefill_protects_oracle_and_skips_kv_subscription() {
+        let dec = json!({"served_model_name": "m", "disaggregation_mode": "decode",
+            "speculative_algorithm": "EAGLE", "uses_mamba_radix_cache": false,
+            "kv_events": {"publisher": "zmq", "endpoint_host": "127.0.0.1", "endpoint_port_base": 60700,
+                "topic": "", "block_size": 128, "dp_size": 1, "load_endpoint_port_base": 60750, "load_topic": "load"}});
+        let pre = json!({"served_model_name": "m", "disaggregation_mode": "prefill",
+            "disaggregation_bootstrap_port": 8998, "speculative_algorithm": "EAGLE", "uses_mamba_radix_cache": true,
+            "kv_events": {"publisher": "zmq", "endpoint_host": "127.0.0.1", "endpoint_port_base": 60800,
+                "topic": "", "block_size": 64, "dp_size": 1}});
+        let ((d_url, _sd), (p_url, _sp)) = (
+            spawn_fake_server_info_worker(dec).await,
+            spawn_fake_server_info_worker(pre).await,
+        );
+        let (reg, kv) = (Arc::new(WorkerRegistry::default()), KvEventIndex::new());
+        let (tx, rx) = mpsc::channel::<DiscoveryEvent>(8);
+        let mgr = tokio::spawn(run_with_config(
+            rx,
+            reg.clone(),
+            None,
+            Some(kv.clone()),
+            None,
+        ));
+        let (d_id, p_id) = (WorkerId("d-1".into()), WorkerId("p-1".into()));
+        let add = |id: &WorkerId, url, mode| {
+            DiscoveryEvent::Added(WorkerSpec {
+                id: id.clone(),
+                url,
+                mode,
+                ..Default::default()
+            })
+        };
+        async fn wait(pred: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !pred() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        tx.send(add(&d_id, d_url, WorkerMode::Decode))
+            .await
+            .unwrap();
+        wait(|| reg.get(&d_id).is_some() && kv.known_worker_count() == 1).await;
+        assert_eq!(
+            kv.block_size_oracle().hash_config(),
+            None,
+            "a decode worker registering first must not latch the hash config"
+        );
+        tx.send(add(&p_id, p_url, WorkerMode::Prefill))
+            .await
+            .unwrap();
+        wait(|| kv.block_size_oracle().hash_config() == Some((64, false))).await;
+        let demote = DiscoveryEvent::ModeChanged {
+            id: p_id,
+            mode: WorkerMode::Decode,
+        };
+        tx.send(demote).await.unwrap();
+        wait(|| kv.known_worker_count() == 1).await;
+        drop(tx);
+        let _ = mgr.await;
+        kv.shutdown().await;
     }
 }
