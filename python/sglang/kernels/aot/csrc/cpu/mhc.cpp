@@ -16,7 +16,7 @@
 //        BF16x2 compensated AMX-BF16 BRGEMM using VNNI-2 packed fn (hi + lo parts)
 //        to preserve FP32 accuracy. Token-parallel in BLOCK_M=32 tiles with zero barrier;
 //        fused path computes cur_residual[tb:tb+m_blk] and feeds it to BRGEMM while L2-hot.
-//    - Path B (16 < num_tokens < 128, or FP16/FP32):
+//    - Path B (16 < num_tokens < 128, or FP32):
 //        Token-parallel AVX-512 4-token x 4-row register-tiled GEMM reusing fn loads
 //        across 4 tokens, with sqrsum fused into the first row block (zero barrier).
 //    - Path C (num_tokens <= 16, decode):
@@ -29,6 +29,8 @@
 //    - Token-parallel for num_tokens > 16; H-split across threads for small batches.
 //
 
+#if defined(CPU_CAPABILITY_AVX512)
+
 namespace {
 
 // Fixed token thresholds decoupled from thread count for deterministic behavior
@@ -37,6 +39,13 @@ constexpr int64_t kHcMult = 4;
 constexpr int64_t kHcMult3 = kHcMult * (2 + kHcMult);
 constexpr int64_t kSplitKMaxTokens = 16;
 constexpr int64_t kAmxMinTokens = 128;
+
+inline void split_range(int64_t n, int64_t n_splits, int64_t sp, int64_t& begin, int64_t& end) {
+  const int64_t base = n / n_splits;
+  const int64_t rem = n % n_splits;
+  begin = sp * base + std::min(sp, rem);
+  end = begin + base + (sp < rem ? 1 : 0);
+}
 
 inline float fast_sigmoid_scalar(float x) {
   return 1.0f / (1.0f + std::exp(-x));
@@ -112,7 +121,6 @@ pack_mhc_fn_bf16x2_impl(const float* __restrict__ fn, at::BFloat16* __restrict__
   });
 }
 
-#if defined(CPU_CAPABILITY_AVX512)
 // Execute AMX-BF16 BRGEMM for a block of M_blk <= block_size_m() tokens against
 // BF16x2 VNNI-packed fn, writing [M_blk, N_pad] fp32 results into Ctmp.
 inline void amx_gemm_bf16x2_block(
@@ -143,13 +151,10 @@ template <typename scalar_t>
 inline __m512 load16_fp32(const scalar_t* ptr) {
   if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
     return CVT_BF16_TO_FP32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)));
-  } else if constexpr (std::is_same_v<scalar_t, at::Half>) {
-    return CVT_FP16_TO_FP32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)));
   } else {
     return _mm512_loadu_ps(ptr);
   }
 }
-#endif
 
 // Compute partial GEMM (x @ fn^T) and sum-of-squares over K-range [k_begin, k_end)
 // for a single token.
@@ -163,7 +168,6 @@ inline void gemm_sqrsum_1token_kslice(
     int64_t k_end,
     float* __restrict__ out_mul,
     float& out_sqrsum) {
-#if defined(CPU_CAPABILITY_AVX512)
   constexpr int64_t kTileK = 512;
   constexpr int64_t kVec32 = 32;
   constexpr int kRows = 6;
@@ -245,25 +249,6 @@ inline void gemm_sqrsum_1token_kslice(
     }
   }
   out_sqrsum = sqrsum;
-#else
-  using fVec = at::vec::Vectorized<float>;
-  constexpr int64_t kVec = 2 * fVec::size();
-  out_sqrsum = compute_sqrsum_1token(x + k_begin, k_end - k_begin);
-  for (int64_t j = 0; j < M_out; ++j) {
-    const float* fnj = fn + j * D;
-    fVec vacc(0.0f);
-    int64_t k = k_begin;
-    for (; k <= k_end - kVec; k += kVec) {
-      auto [vx0, vx1] = load_float_vec2(x + k);
-      vacc += vx0 * fVec::loadu(fnj + k) + vx1 * fVec::loadu(fnj + k + fVec::size());
-    }
-    float sum = vec_reduce_sum(vacc);
-    for (; k < k_end; ++k) {
-      sum += static_cast<float>(x[k]) * fnj[k];
-    }
-    out_mul[j] = sum;
-  }
-#endif
 }
 
 // Compute GEMM (x @ fn^T) and sum-of-squares for 4 consecutive tokens,
@@ -276,7 +261,6 @@ inline void gemm_sqrsum_4tokens(
     int64_t M_out,
     float* __restrict__ out_mul,  // [4, M_out]
     float* __restrict__ out_sqrsum) {
-#if defined(CPU_CAPABILITY_AVX512)
   constexpr int64_t kTileK = 512;
   constexpr int64_t kVec16 = 16;
   constexpr int kB = 4;
@@ -374,11 +358,6 @@ inline void gemm_sqrsum_4tokens(
       }
     }
   }
-#else
-  Unroll<4>{}([&](auto b) {
-    gemm_sqrsum_1token_kslice(x_base + b * D, fn, D, M_out, 0, D, out_mul + b * M_out, out_sqrsum[b]);
-  });
-#endif
 }
 
 template <typename mix_t = float>
@@ -633,7 +612,6 @@ void mhc_pre_kernel_impl(
   const int64_t nth = at::get_num_threads();
   const int64_t scratch_stride = div_up<int64_t>(H, 16) * 16;
 
-#if defined(CPU_CAPABILITY_AVX512)
   // Path A: Large-batch AMX-BF16 (BF16x2 compensated weights, zero barrier).
   if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
     if (fn_packed != nullptr && num_tokens >= kAmxMinTokens && (D % 2 == 0)) {
@@ -686,7 +664,6 @@ void mhc_pre_kernel_impl(
       return;
     }
   }
-#endif
 
   // Path B: Medium/large batch AVX-512 token-parallel (zero barrier, 4-token weight reuse).
   if (num_tokens > kSplitKMaxTokens || D < 512 || nth == 1) {
@@ -780,7 +757,7 @@ void mhc_pre_kernel_impl(
       const int64_t t = task / n_splits;
       const int64_t sp = task % n_splits;
       int64_t c_begin = 0, c_end = 0;
-      balance211(num_k32, n_splits, sp, c_begin, c_end);
+      split_range(num_k32, n_splits, sp, c_begin, c_end);
       const int64_t k_begin = std::min(c_begin * 32, D);
       const int64_t k_end = std::min(c_end * 32, D);
       float* dst = partials_ptr + task * partial_stride;
@@ -859,7 +836,6 @@ void mhc_fused_post_pre_kernel_impl(
   const int64_t nth = at::get_num_threads();
   const int64_t scratch_stride = div_up<int64_t>(H, 16) * 16;
 
-#if defined(CPU_CAPABILITY_AVX512)
   // Path A: Large-batch L2-tiled post + AMX-BF16 GEMM + Sinkhorn + mix/norm (zero barrier).
   if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
     if (fn_packed != nullptr && num_tokens >= kAmxMinTokens && (D % 2 == 0)) {
@@ -923,7 +899,6 @@ void mhc_fused_post_pre_kernel_impl(
       return;
     }
   }
-#endif
 
   // Path B: Medium batch (num_tokens > kSplitKMaxTokens): zero-barrier 4-token L2 fusion.
   if (num_tokens > kSplitKMaxTokens || H < 128 || nth == 1) {
@@ -1036,7 +1011,7 @@ void mhc_fused_post_pre_kernel_impl(
       const int64_t t = task / n_splits;
       const int64_t sp = task % n_splits;
       int64_t c_begin = 0, c_end = 0;
-      balance211(num_h32, n_splits, sp, c_begin, c_end);
+      split_range(num_h32, n_splits, sp, c_begin, c_end);
       const int64_t h_begin = std::min(c_begin * 32, H);
       const int64_t h_end = std::min(c_end * 32, H);
       float* dst = partials_ptr + task * partial_stride;
@@ -1153,7 +1128,7 @@ void mhc_post_kernel_impl(
         const int64_t t = task / h_blocks;
         const int64_t hb = task % h_blocks;
         int64_t c_begin = 0, c_end = 0;
-        balance211(num_h32, h_blocks, hb, c_begin, c_end);
+        split_range(num_h32, h_blocks, hb, c_begin, c_end);
         const int64_t h_begin = std::min(c_begin * 32, H);
         const int64_t h_end = std::min(c_end * 32, H);
         if (h_begin < h_end) {
@@ -1181,7 +1156,6 @@ void mhc_post_kernel_impl(
 //      so real serving and benchmark requests incur zero packing overhead.
 inline const at::BFloat16* resolve_amx_fn_packed(
     const at::Tensor& residual, const at::Tensor& fn, int64_t num_tokens, int64_t D, at::Tensor& packed_storage) {
-#if defined(CPU_CAPABILITY_AVX512)
   if (residual.scalar_type() != at::kBFloat16 || (D % 2 != 0)) {
     return nullptr;
   }
@@ -1194,17 +1168,28 @@ inline const at::BFloat16* resolve_amx_fn_packed(
     return packed;
   });
   return (num_tokens >= kAmxMinTokens) ? packed_storage.data_ptr<at::BFloat16>() : nullptr;
-#else
-  UNUSED(residual);
-  UNUSED(fn);
-  UNUSED(num_tokens);
-  UNUSED(D);
-  UNUSED(packed_storage);
-  return nullptr;
-#endif
 }
 
 }  // anonymous namespace
+
+#define MHC_DISPATCH_BF16_AND_FLOAT(TYPE, NAME, ...) \
+  AT_DISPATCH_SWITCH(                                \
+      TYPE,                                          \
+      NAME,                                          \
+      AT_DISPATCH_CASE(at::ScalarType::BFloat16, __VA_ARGS__) AT_DISPATCH_CASE(at::ScalarType::Float, __VA_ARGS__))
+
+#define MHC_DISPATCH_BF16_AND_FLOAT_WITH_PARAM(TYPE1, TYPE2, NAME, ...)    \
+  MHC_DISPATCH_BF16_AND_FLOAT(TYPE1, NAME, [&] {                           \
+    if (TYPE2 == at::ScalarType::BFloat16) {                               \
+      using param_t = at::BFloat16;                                        \
+      __VA_ARGS__();                                                       \
+    } else if (TYPE2 == at::ScalarType::Float) {                           \
+      using param_t = float;                                               \
+      __VA_ARGS__();                                                       \
+    } else {                                                               \
+      TORCH_CHECK(false, NAME, ": unsupported norm_weight dtype ", TYPE2); \
+    }                                                                      \
+  })
 
 // residual   : {num_tokens, 4, hidden_size}
 // fn         : {24, 4 * hidden_size}, float32
@@ -1258,7 +1243,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> mhc_pre_cpu(
   const at::BFloat16* fn_packed_ptr = resolve_amx_fn_packed(residual, fn, num_tokens, hc_hidden_size, packed_storage);
 
   const at::ScalarType param_dtype = has_out_norm ? norm_weight->scalar_type() : residual.scalar_type();
-  CPU_DISPATCH_FLOATING_TYPES_EXT(residual.scalar_type(), param_dtype, [&] {
+  MHC_DISPATCH_BF16_AND_FLOAT_WITH_PARAM(residual.scalar_type(), param_dtype, "mhc_pre_cpu", [&] {
     AT_DISPATCH_BOOL(has_out_norm, kHasNorm, [&] {
       const param_t* norm_w_ptr = kHasNorm ? norm_weight->data_ptr<param_t>() : nullptr;
       mhc_pre_kernel_impl<scalar_t, param_t, kHasNorm, /*DO_COMBINE=*/true>(
@@ -1312,7 +1297,7 @@ at::Tensor mhc_post_cpu(
     return out;
   }
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::ScalarType::Float, residual.scalar_type(), "mhc_post_cpu", [&] {
+  MHC_DISPATCH_BF16_AND_FLOAT(residual.scalar_type(), "mhc_post_cpu", [&] {
     mhc_post_kernel_impl<scalar_t>(
         x.data_ptr<scalar_t>(),
         residual.data_ptr<scalar_t>(),
@@ -1388,7 +1373,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mhc_fused_post_pre_cp
   const at::BFloat16* fn_packed_ptr = resolve_amx_fn_packed(residual, fn, num_tokens, hc_hidden_size, packed_storage);
 
   const at::ScalarType param_dtype = has_out_norm ? norm_weight->scalar_type() : residual.scalar_type();
-  CPU_DISPATCH_FLOATING_TYPES_EXT(residual.scalar_type(), param_dtype, [&] {
+  MHC_DISPATCH_BF16_AND_FLOAT_WITH_PARAM(residual.scalar_type(), param_dtype, "mhc_fused_post_pre_cpu", [&] {
     AT_DISPATCH_BOOL(has_out_norm, kHasNorm, [&] {
       const param_t* norm_w_ptr = kHasNorm ? norm_weight->data_ptr<param_t>() : nullptr;
       mhc_fused_post_pre_kernel_impl<scalar_t, param_t, kHasNorm>(
@@ -1449,7 +1434,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_split_sinkhorn_cpu(
   const float* scale_ptr = hc_scale.data_ptr<float>();
   const float* base_ptr = hc_base.data_ptr<float>();
   const float eps_f = static_cast<float>(eps);
-  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::ScalarType::Float, mixes.scalar_type(), "hc_split_sinkhorn_cpu", [&] {
+  MHC_DISPATCH_BF16_AND_FLOAT(mixes.scalar_type(), "hc_split_sinkhorn_cpu", [&] {
     const scalar_t* mixes_ptr = mixes.data_ptr<scalar_t>();
     float* pre_ptr = pre.data_ptr<float>();
     float* post_ptr = post.data_ptr<float>();
@@ -1511,7 +1496,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_mix_stats_sinkhorn_cpu(
   at::Tensor packed_storage;
   const at::BFloat16* fn_packed_ptr = resolve_amx_fn_packed(x_flat, fn, num_tokens, hc_hidden_size, packed_storage);
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::ScalarType::Float, x_flat.scalar_type(), "hc_mix_stats_sinkhorn_cpu", [&] {
+  MHC_DISPATCH_BF16_AND_FLOAT(x_flat.scalar_type(), "hc_mix_stats_sinkhorn_cpu", [&] {
     mhc_pre_kernel_impl<scalar_t, scalar_t, /*HAS_OUT_NORM=*/false, /*DO_COMBINE=*/false>(
         x_flat.data_ptr<scalar_t>(),
         fn.data_ptr<float>(),
@@ -1555,7 +1540,7 @@ at::Tensor hc_combine_cpu(const at::Tensor& x_flat, const at::Tensor& pre) {
     return out;
   }
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::ScalarType::Float, x_flat.scalar_type(), "hc_combine_cpu", [&] {
+  MHC_DISPATCH_BF16_AND_FLOAT(x_flat.scalar_type(), "hc_combine_cpu", [&] {
     const scalar_t* x_ptr = x_flat.data_ptr<scalar_t>();
     const float* pre_ptr = pre.data_ptr<float>();
     scalar_t* out_ptr = out.data_ptr<scalar_t>();
@@ -1575,3 +1560,61 @@ at::Tensor hc_combine_cpu(const at::Tensor& x_flat, const at::Tensor& pre) {
 
   return out;
 }
+
+#else
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> mhc_pre_cpu(
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    double,
+    double,
+    double,
+    double,
+    int64_t,
+    const std::optional<at::Tensor>&,
+    const std::optional<double>&,
+    bool,
+    int64_t) {
+  TORCH_CHECK(false, "mhc_pre_cpu: requires CPU_CAPABILITY_AVX512!");
+}
+
+at::Tensor mhc_post_cpu(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&) {
+  TORCH_CHECK(false, "mhc_post_cpu: requires CPU_CAPABILITY_AVX512!");
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mhc_fused_post_pre_cpu(
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    double,
+    double,
+    double,
+    double,
+    int64_t,
+    const std::optional<at::Tensor>&,
+    const std::optional<double>&,
+    bool) {
+  TORCH_CHECK(false, "mhc_fused_post_pre_cpu: requires CPU_CAPABILITY_AVX512!");
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+hc_split_sinkhorn_cpu(const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, double) {
+  TORCH_CHECK(false, "hc_split_sinkhorn_cpu: requires CPU_CAPABILITY_AVX512!");
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_mix_stats_sinkhorn_cpu(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, double, double) {
+  TORCH_CHECK(false, "hc_mix_stats_sinkhorn_cpu: requires CPU_CAPABILITY_AVX512!");
+}
+
+at::Tensor hc_combine_cpu(const at::Tensor&, const at::Tensor&) {
+  TORCH_CHECK(false, "hc_combine_cpu: requires CPU_CAPABILITY_AVX512!");
+}
+
+#endif

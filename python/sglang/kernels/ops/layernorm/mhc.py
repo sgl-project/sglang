@@ -21,10 +21,15 @@ from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.utils.common import strict_contiguous
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
-from sglang.srt.utils.device import is_cpu, is_gfx1250_supported, is_npu
+from sglang.srt.utils.device import (
+    cpu_has_amx_support,
+    is_cpu,
+    is_gfx1250_supported,
+    is_npu,
+)
 
 _is_hip = is_hip()
-_is_cpu = is_cpu()
+_is_cpu = is_cpu() and cpu_has_amx_support()
 if _is_hip:
     from sglang.kernels.ops.layernorm.mhc_boundary_hip import (
         hc_mix_reduce_sinkhorn_vec,

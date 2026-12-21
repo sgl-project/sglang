@@ -15,12 +15,11 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import precision
 
 register_cpu_ci(est_time=5, suite="extra-test-cpu-intel")
-register_cpu_ci(est_time=10, suite="extra-test-cpu-arm64")
 
 kernel = torch.ops.sgl_kernel
 
-DTYPES = [torch.bfloat16, torch.float16, torch.float32]
-DTYPE_IDS = ["bfloat16", "float16", "float32"]
+DTYPES = [torch.bfloat16, torch.float32]
+DTYPE_IDS = ["bfloat16", "float32"]
 
 
 def _rmsnorm_ref(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:

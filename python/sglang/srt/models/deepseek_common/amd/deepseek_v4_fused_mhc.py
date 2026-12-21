@@ -19,11 +19,11 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
 from sglang.srt.utils.aiter import use_aiter
-from sglang.srt.utils.device import is_cpu, is_gfx1250_supported
+from sglang.srt.utils.device import cpu_has_amx_support, is_cpu, is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
 
-_is_cpu = is_cpu()
+_is_cpu = is_cpu() and cpu_has_amx_support()
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
