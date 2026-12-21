@@ -424,13 +424,12 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             else empty_context()
         )
         with record_ctx:
-            self._capture_one(shape_key, forward_fn, capture_inputs, post_warmup_hook)
+            self._capture_one(shape_key, forward_fn, post_warmup_hook)
 
     def _capture_one(
         self,
         shape_key: ShapeKey,
         forward_fn: Callable[[], Any],
-        capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
         import torch_npu  # noqa: F401  (verifies NPU availability)

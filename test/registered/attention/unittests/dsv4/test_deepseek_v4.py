@@ -785,17 +785,16 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         spec = SimpleNamespace(
             speculative_algorithm="EAGLE", speculative_num_draft_tokens=4
         )
-        model_runner = SimpleNamespace()
         with (
             mock.patch.object(trtllm, "get_schedule", return_value=schedule),
             mock.patch.object(trtllm, "get_spec", return_value=spec),
             mock.patch.object(trtllm, "max_prefill_buffer_tokens", return_value=4096),
         ):
             # Prefill chunk / max_prefill_tokens dominates.
-            self.assertEqual(trtllm._trtllm_query_row_capacity(model_runner), 16384)
+            self.assertEqual(trtllm._trtllm_query_row_capacity(), 16384)
             # Decode rows = requests x draft tokens dominate.
             schedule.max_running_requests = 8192
-            self.assertEqual(trtllm._trtllm_query_row_capacity(model_runner), 32768)
+            self.assertEqual(trtllm._trtllm_query_row_capacity(), 32768)
 
         with mock.patch.object(trtllm, "_trtllm_semaphore_rows", 64):
             trtllm._check_trtllm_query_rows(64)

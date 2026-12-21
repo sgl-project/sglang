@@ -38,7 +38,7 @@ def weights():
 @pytest.mark.parametrize("m", [136, 192, 256, 320])
 @pytest.mark.parametrize("sigma", [0.0, 0.3])
 def test_verify_tile_bit_identical(weights, m, sigma):
-    assert F._pick_flydsl_config(m, TOPK, E, False)["BLOCK_M"] == 32
+    assert F._pick_flydsl_config(m, TOPK, False)["BLOCK_M"] == 32
     g = torch.Generator(device="cuda").manual_seed(m)
     x = (torch.randn(m, 4096, device="cuda", generator=g) * 0.5).bfloat16()
     logits = (

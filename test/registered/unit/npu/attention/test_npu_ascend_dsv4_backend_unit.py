@@ -212,7 +212,6 @@ class TestForwardSwa(CustomTestCase):
             out = backend._forward_swa(
                 q=torch.zeros(_TOKENS, _HEADS, _DIM, dtype=torch.bfloat16),
                 layer=layer,
-                forward_batch=_forward_batch(),
                 attn_sink=None,
             )
 
@@ -241,7 +240,6 @@ class TestForwardSwa(CustomTestCase):
             backend._forward_swa(
                 q=torch.zeros(_TOKENS, _HEADS, _DIM, dtype=torch.bfloat16),
                 layer=layer,
-                forward_batch=_forward_batch(),
                 attn_sink=None,
             )
 
@@ -3940,7 +3938,7 @@ class TestInitDs41GraphMetadata(CustomTestCase):
             patch.object(dsv4, "is_npu_arch35", return_value=True),
         ):
             backend._init_dsv41_graph_metadata(
-                metadata, bs=2, tokens_per_req=2, device="cpu", num_tokens=4
+                metadata, bs=2, device="cpu", num_tokens=4
             )
         self.assertTrue(hasattr(metadata, "positions_cmp_padding_c1"))
         self.assertIn("win_metadata", metadata.kernel_metadata)
@@ -3969,7 +3967,7 @@ class TestInitDs41GraphMetadata(CustomTestCase):
         ):
             with self.assertRaises(RuntimeError):
                 backend._init_dsv41_graph_metadata(
-                    metadata, bs=2, tokens_per_req=2, device="cpu", num_tokens=4
+                    metadata, bs=2, device="cpu", num_tokens=4
                 )
 
 

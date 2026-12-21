@@ -295,7 +295,6 @@ def create_paged_compressor_data(
     if _use_online_compress(compress_ratio):
         return _create_online_paged_compressor_data(
             is_prefill=is_prefill,
-            token_to_kv_pool=token_to_kv_pool,
             req_to_token=req_to_token,
             req_pool_indices=req_pool_indices,
             seq_lens=seq_lens,
@@ -356,7 +355,6 @@ def create_paged_compressor_data(
 def _create_online_paged_compressor_data(
     *,
     is_prefill: bool,
-    token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
     req_pool_indices: torch.Tensor,
     seq_lens: torch.Tensor,
