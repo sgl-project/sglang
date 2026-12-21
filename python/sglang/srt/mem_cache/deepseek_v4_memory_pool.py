@@ -521,9 +521,14 @@ class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPoo
         compressed_indices = full_indices[mask] // self.compress_ratio
         return compressed_indices
 
-    def translate_loc_to_hisparse_device(self, compressed_indices: torch.Tensor):
-        return (
-            super().translate_loc_to_hisparse_device(compressed_indices).to(torch.int32)
+    def translate_loc_to_hisparse_device(
+        self,
+        compressed_indices: torch.Tensor,
+        *,
+        out_dtype: Optional[torch.dtype] = torch.int32,
+    ):
+        return super().translate_loc_to_hisparse_device(
+            compressed_indices, out_dtype=out_dtype
         )
 
     def set_key_buffer(

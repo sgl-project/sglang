@@ -75,6 +75,45 @@ class TestHiSparseSlotMapping(CustomTestCase):
                                 locations, original, rtol=0, atol=0
                             )
 
+    def test_nd_and_out_dtype_translation(self):
+        from sglang.kernels.ops.kvcache.hisparse_slot_mapping import (
+            translate_padded_hisparse_locations as translate,
+        )
+
+        mapping = torch.arange(512, dtype=torch.int64, device=DEVICE) * 2 + 5
+        # 2D contiguous, 2D column-sliced non-contiguous, 2D transposed, and 3D
+        base2d = (
+            torch.arange(64 * 16, dtype=torch.int32, device=DEVICE).view(64, 16) % 512
+        )
+        base2d[:, 3::4] = -1
+        cases = [
+            base2d,
+            base2d[:, :10],  # non-contiguous 2D slice
+            base2d.t(),  # transposed 2D
+            base2d.view(4, 16, 16),  # 3D contiguous
+            base2d.view(4, 16, 16)[:, :, ::2],  # 3D non-contiguous
+            torch.empty((0, 8), dtype=torch.int32, device=DEVICE),
+        ]
+        for loc in cases:
+            for out_dtype in (None, torch.int32, torch.int64):
+                with self.subTest(
+                    shape=tuple(loc.shape),
+                    contig=loc.is_contiguous(),
+                    out_dtype=out_dtype,
+                ):
+                    expected_dtype = (
+                        torch.promote_types(mapping.dtype, loc.dtype)
+                        if out_dtype is None
+                        else out_dtype
+                    )
+                    expected = torch.where(
+                        loc >= 0, mapping[loc.clamp_min(0)], loc.to(mapping.dtype)
+                    ).to(expected_dtype)
+                    actual = translate(mapping, loc, out_dtype=out_dtype)
+                    self.assertEqual(actual.dtype, expected_dtype)
+                    self.assertEqual(actual.shape, loc.shape)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

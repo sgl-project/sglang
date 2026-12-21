@@ -1083,8 +1083,8 @@ class C4IndexerBackendMixin:
                 # flash_mla C4 attention requires int32 page indices.
                 core_metadata.c4_sparse_page_indices = (
                     token_to_kv_pool.c4_kv_pool.translate_loc_to_hisparse_device(
-                        core_metadata.c4_sparse_page_indices
-                    ).to(torch.int32)
+                        core_metadata.c4_sparse_page_indices, out_dtype=torch.int32
+                    )
                 )
 
         if capture_enabled:
