@@ -18,6 +18,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.load_inquirer import (
     SchedulerLoadInquirer,
 )
@@ -35,6 +36,20 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+class _SchedulerStub(Scheduler):
+    """A bare scheduler; each test assigns just the attributes its path reads."""
+
+    def __init__(self):
+        pass
+
+
+class _PreallocQueueStub(DecodePreallocQueue):
+    """A bare prealloc queue for exercising its budget arithmetic."""
+
+    def __init__(self):
+        pass
 
 
 def _req(rid: str, local: bool, num_tokens: int = 4) -> Req:
@@ -80,11 +95,13 @@ class TestDecodeLocalPrefillScheduler(CustomTestCase):
         super().setUp()
         reset_context()
         self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="test")
+        # Scheduler.disaggregation_mode reads the published disagg config.
+        publish(
+            ServerArgs(model_path="dummy", disaggregation_mode="decode"), role="test"
+        )
 
     def _scheduler(self, local_prefill: bool = True) -> Scheduler:
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.disaggregation_mode = DisaggregationMode.DECODE
+        scheduler = _SchedulerStub()
         scheduler.enable_priority_scheduling = False
         scheduler.abort_on_priority_when_disabled = False
         scheduler.max_queued_requests = None
@@ -198,7 +215,7 @@ class TestDecodeLocalPrefillScheduler(CustomTestCase):
         scheduler.ngram_embedding_manager.prepare_for_forward.return_value = None
 
         plan = scheduler.get_next_disagg_decode_batch_to_run(
-            running_batch=running_batch, last_batch=MagicMock()
+            running_batch=running_batch
         )
 
         self.assertIsNone(plan.batch_to_run)
@@ -342,6 +359,7 @@ class TestDecodeLocalPrefillScheduler(CustomTestCase):
         scheduler.running_batch.is_empty.return_value = True
         scheduler.last_batch = None
         scheduler.enable_overlap = False
+        scheduler.inflight_steps = InflightSteps()
         scheduler._pp_microbatches_drained = MagicMock(return_value=True)
         scheduler.pause_state = SimpleNamespace(paused=False)
         scheduler.request_lists = lambda: {
@@ -393,11 +411,13 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
                         "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache"
                     ),
                 ):
-                    self.assertTrue(retirer.retract(req, offload_kv=True))
+                    self.assertTrue(
+                        retirer.retract(req, evict_for_req_count=0, offload_kv=True)
+                    )
                 self.assertEqual(backup.called, backed_up)
 
     def _prealloc_queue(self, local_prefill: bool) -> DecodePreallocQueue:
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        queue = _PreallocQueueStub()
         queue.local_prefill = local_prefill
         queue.num_reserved_decode_tokens = 0
         queue.retracted_queue = []
@@ -426,9 +446,20 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
         chunked.refresh_fill_ids()
         chunked.extend_end = 200
 
-        self.assertEqual(queue._allocatable_token_budgets(), 1000)
+        def pending_full_tokens() -> int:
+            pending, _ = queue._pending_reservations(
+                {},
+                count_retracted=True,
+                retractable_tokens=None,
+                retractable_window_tokens=None,
+                extra_reserved_reqs=0,
+                restore_tokens=0,
+            )
+            return pending
+
+        self.assertEqual(pending_full_tokens(), 0)
         queue.scheduler.chunked_req = chunked
-        self.assertEqual(queue._allocatable_token_budgets(), 600)
+        self.assertEqual(pending_full_tokens(), 400)
 
     def test_prealloc_counts_prebuilt_requests_only_with_local_prefill(self):
         for local_prefill, active in ((True, 1), (False, 0)):
@@ -472,6 +503,12 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
             get_chunked_req=lambda: None,
             get_waiting_storage_span=None,
             get_storage_metrics_collector=None,
+            get_received=None,
+            get_max_running_requests=lambda: 8,
+            get_disagg_prefill_bootstrap_queue=lambda: None,
+            get_total_prefill_steps=None,
+            get_gpu_cache_eviction_age_s=None,
+            get_prefetch_load_stats=None,
             get_disagg_decode_prealloc_queue=lambda: prealloc,
             pool_stats_observer=SimpleNamespace(
                 get_pool_stats=lambda: SimpleNamespace(

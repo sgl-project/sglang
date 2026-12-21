@@ -88,7 +88,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.timestep_preparation im
 )
 from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph as bcg,
 )
@@ -236,7 +236,7 @@ def test_synthetic_warmup_uses_the_same_grid_as_serving(
     Image.new("RGB", (64, 64)).save(image_path)
     qwen21_server_args.enable_breakable_cuda_graph = bcg
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=defaults,
     ):
         reqs = build_warmup_reqs(
@@ -258,7 +258,7 @@ def test_torch_compile_prewarm_keeps_the_warmup_size(qwen21_server_args, tmp_pat
     qwen21_server_args.enable_torch_compile = True
     qwen21_server_args.is_arg_explicitly_set = lambda name: False
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=QwenImage21SamplingParams(),
     ):
         reqs = build_warmup_reqs(
@@ -548,9 +548,22 @@ def test_reference_mode_cache_keys_pixels_and_vae_settings(monkeypatch):
             mode()
         assert vae.calls == 5
         monkeypatch.setattr(qwen_image21, "model_parallel_is_initialized", lambda: True)
-        monkeypatch.setattr(qwen_image21, "get_world_size", lambda: 2)
-        mode()
-        mode()
+        replica = SimpleNamespace(world_size=2, cpu_group=object())
+        monkeypatch.setattr(qwen_image21, "get_replica_group", lambda: replica)
+        local_hits = []
+        peer_hits = iter((True, True, False, True))
+
+        def vote(flag, *, op, group):
+            assert group is replica.cpu_group and op == torch.distributed.ReduceOp.MIN
+            local_hits.append(bool(flag.item()))
+            peer_hit = next(peer_hits)
+            flag.fill_(local_hits[-1] and peer_hit)
+
+        monkeypatch.setattr(torch.distributed, "all_reduce", vote)
+        cache.clear()
+        for _ in range(4):
+            assert torch.equal(mode(), changed + 1)
+        assert local_hits == [False, True, True, True]
         assert vae.calls == 7
 
 

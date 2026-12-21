@@ -31,6 +31,10 @@ from sglang.kernels.ops.layernorm.hy4_ihc import (
     hy4_ihc_post_pre_norm,
     ihc_fuses_out_norm,
 )
+from sglang.kernels.ops.layernorm.hy4_ihc_cluster import (
+    hy4_ihc_cluster_supported,
+    prepare_hy4_ihc_cluster,
+)
 from sglang.kernels.ops.layernorm.hy4_ihc_single_pass import (
     hy4_ihc_single_pass_supported,
     prepare_hy4_ihc_single_pass,
@@ -42,6 +46,8 @@ from sglang.srt.configs.hy_v4_flash import (
     parse_dfly_config,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.environ import envs
+from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.engram import EngramHasher
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
@@ -52,6 +58,10 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import RoutingMethodType
+from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8_utils import (
+    deepgemm_w8a8_block_fp8_linear_with_fallback,
+)
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -59,12 +69,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     get_embedding_tp_kwargs,
 )
 from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
     prepare_mm_inputs,
 )
 from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
-    MultimodalDataItem,
     MultimodalInputs,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -72,7 +80,6 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
@@ -81,10 +88,14 @@ from sglang.srt.models.hunyuan_v4 import (
     HYV4Attention,
     HYV4HCHeadLayer,
     HYV4HCLayer,
+    HYV4RotaryAdapter,
 )
-from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
+from sglang.srt.models.hunyuan_v4 import (
+    hyv4_mrope_rows_are_equal as _mrope_rows_are_equal,
+)
+from sglang.srt.models.hunyuan_v4_vl import HYV4VisionMixin, HYV4VisionTransformer
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_forward, get_parallel, get_spec
 from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
@@ -102,33 +113,8 @@ def _maybe_all_reduce(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
-def _mrope_rows_are_equal(forward_mode: ForwardMode) -> bool:
-    return (
-        forward_mode.is_decode()
-        or forward_mode.is_target_verify()
-        or forward_mode.is_draft_extend_v2()
-    )
-
-
-class _FlashMRotaryEmbedding(nn.Module):
-    def __init__(self, rope, mrope):
-        super().__init__()
-        self.rope = rope
-        self.mrope = mrope
-
-    @property
-    def cos_sin_cache(self):
-        return self.rope.cos_sin_cache
-
-    @property
-    def is_neox_style(self):
-        return self.rope.is_neox_style
-
-    def forward(self, positions, query, key):
-        if positions.ndim == 1:
-            return self.rope(positions, query, key)
-        query_out, key_out = self.mrope(positions, query.flatten(1), key.flatten(1))
-        return query_out.view_as(query), key_out.view_as(key)
+class _FlashMRotaryEmbedding(HYV4RotaryAdapter):
+    """Flash manages position deltas in the model's position store."""
 
 
 def _build_mrope(rope_dim, max_position, theta, section, interleaved, neox_style):
@@ -445,9 +431,6 @@ class FlashIndexPool(nn.Module):
         raw_buf[layout_clamp(out_loc, raw_buf.shape[0])] = keys
         ratio = self.ratio
         device = keys.device
-        if forward_batch.forward_mode.is_target_verify():
-            self._verify_pool_groups(forward_batch, layout, keys.shape[0])
-            return
         ends = forward_batch.seq_lens.to(torch.int64)
         starts = ends - forward_batch.extend_seq_lens.to(torch.int64)
         first_group = starts // ratio
@@ -476,26 +459,30 @@ class FlashIndexPool(nn.Module):
             first_positions = self.rope_store.buffer[member_slots[:, 0]]
         self._pool_groups(member_slots, first_positions, member_slots[:, 0])
 
-    def _verify_pool_groups(self, forward_batch, layout: "_RowLayout", rows: int):
-        ratio = self.ratio
-        bs = forward_batch.batch_size
-        width = rows // bs
-        device = layout.positions.device
-        starts = forward_batch.seq_lens[:bs].to(torch.int64)
-        groups = starts[:, None] // ratio + torch.arange(
-            width // ratio + 1, device=device
+    def _verify_update_cache(self, raw_key_proj, forward_batch, layout: "_RowLayout"):
+        """Target verify: one kernel normalizes and stores the block's raw keys
+        and pools the groups the block completes."""
+        raw_buf = self._raw_key_buffer(raw_key_proj.device)
+        buf, page_size = self._index_buffer()
+        rows = raw_key_proj.shape[0]
+        indexpool_kernels.indexpool_verify_update(
+            raw_key_proj,
+            self.token_key_norm.weight,
+            self.token_key_norm.eps,
+            forward_batch.out_cache_loc[:rows],
+            forward_batch.seq_lens[: forward_batch.batch_size],
+            layout.metadata.get_page_table_64(),
+            raw_buf,
+            *self._transposed_weights(),
+            self.intra_group_ape,
+            self.key_norm,
+            self.eps,
+            self.inv_freq,
+            buf,
+            page_size,
+            rope_xyz=self.rope_store.buffer if self.rope_store is not None else None,
+            mrope_section=self.mrope_section,
         )
-        live = (groups + 1) * ratio <= starts[:, None] + width
-        members = groups[..., None] * ratio + torch.arange(ratio, device=device)
-        first_rows = torch.arange(bs, device=device) * width
-        live &= (forward_batch.out_cache_loc[first_rows] != 0)[:, None]
-        member_slots = layout.slots(members, first_rows[:, None]).view(-1, ratio)
-        # Slot 0 is the pool's padding slot: no request reads it.
-        write_slots = torch.where(live.view(-1), member_slots[:, 0], 0)
-        first_positions = members[..., 0].reshape(-1)
-        if self.rope_store is not None:
-            first_positions = self.rope_store.buffer[member_slots[:, 0]]
-        self._pool_groups(member_slots, first_positions, write_slots)
 
     def _capture_dfly_topk(self, indices, forward_batch):
         mode = forward_batch.forward_mode
@@ -505,7 +492,11 @@ class FlashIndexPool(nn.Module):
         elif mode.is_extend():
             lens = forward_batch.extend_seq_lens.to(torch.int64)
             last = torch.cumsum(lens, 0) - 1
-            seeds = get_attn_backend().prepare_mtp_seed_indices(indices[last], mode)
+            seeds = (
+                get_attn_backend()
+                .resolve(mode)
+                .prepare_mtp_seed_indices(indices[last], mode)
+            )
             capture[: last.shape[0]].copy_(seeds)
 
     def _select(self, layout: "_RowLayout", q_fp8, weights, decode: bool):
@@ -617,6 +608,8 @@ class FlashIndexPool(nn.Module):
         raw_key_proj, head_weights = self._project_key_and_head_weights(x)
         if forward_batch.forward_mode.is_decode():
             self._decode_update_cache(raw_key_proj, forward_batch, layout)
+        elif forward_batch.forward_mode.is_target_verify():
+            self._verify_update_cache(raw_key_proj, forward_batch, layout)
         else:
             keys = self.token_key_norm(raw_key_proj)
             self._update_cache(keys, forward_batch, layout)
@@ -1057,6 +1050,24 @@ class FlashEngram(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _takes_fp8_group_pair(linear) -> bool:
+    """Whether `linear` runs DeepGEMM on fp8 activations with fp32 1x128 scales,
+    so an (fp8, column-major TMA-aligned scale) pair replaces its activation quant."""
+    method = linear.quant_method
+    return (
+        isinstance(method, Fp8LinearMethod)
+        and method.block_quant
+        and not method.use_marlin
+        and not method.use_mxfp8
+        and not method.block_fp8_as_mxfp8
+        and method.weight_block_size == [128, 128]
+        and method.w8a8_block_fp8_linear is deepgemm_w8a8_block_fp8_linear_with_fallback
+        and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        # The opt-in M <= 16 GEMV reads row-major scales.
+        and not envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()
+    )
+
+
 class HYV4FlashAttention(HYV4Attention):
     def __init__(
         self,
@@ -1110,6 +1121,7 @@ class HYV4FlashAttention(HYV4Attention):
             and (self.is_window_layer or not config.dsa_skip_attn_post_norm)
             else None
         )
+        self._gate_input = None
 
     def should_run_indexer(self, prev_topk_indices=None) -> bool:
         return True
@@ -1118,6 +1130,17 @@ class HYV4FlashAttention(HYV4Attention):
     def out_norm(self):
         return self.post_proj_norm
 
+    def prepare_attention_output_gate(self, hidden_states):
+        # The iHC kernel already quantized this activation for linear_gate.
+        pending = self._gate_input
+        if (
+            pending is not None
+            and pending[0] is hidden_states
+            and not get_forward().sp_active
+        ):
+            return self.linear_gate(pending[1])[0]
+        return super().prepare_attention_output_gate(hidden_states)
+
     def forward(
         self,
         positions,
@@ -1125,9 +1148,20 @@ class HYV4FlashAttention(HYV4Attention):
         forward_batch,
         zero_allocator,
         apply_out_norm=True,
+        gate_input_fp8=None,
         **kwargs,
     ):
-        out = super().forward(positions, hidden_states, forward_batch, zero_allocator)
+        """`gate_input_fp8`: `hidden_states` as the (fp8, scale) pair linear_gate
+        consumes, or None."""
+        self._gate_input = (
+            None if gate_input_fp8 is None else (hidden_states, gate_input_fp8)
+        )
+        try:
+            out = super().forward(
+                positions, hidden_states, forward_batch, zero_allocator
+            )
+        finally:
+            self._gate_input = None
         if isinstance(out, tuple):
             out = out[0]
         if apply_out_norm and self.post_proj_norm is not None and out.shape[0] > 0:
@@ -1273,10 +1307,12 @@ class HYV4FlashDecoderLayer(nn.Module):
         alt_stream,
         rope_store=None,
         ihc_single_pass=False,
+        ihc_cluster=False,
     ):
         super().__init__()
         self.layer_id = layer_id
         self.ihc_single_pass = ihc_single_pass
+        self.ihc_cluster = ihc_cluster
         self.self_attn = HYV4FlashAttention(
             config,
             layer_id,
@@ -1294,6 +1330,11 @@ class HYV4FlashDecoderLayer(nn.Module):
         self.hc_attn_layer = HYV4HCLayer(config, f"{prefix}.hc_attn_layer")
         self.hc_mlp_layer = HYV4HCLayer(config, f"{prefix}.hc_mlp_layer")
         self.engram_layer: Optional[FlashEngram] = None
+        # The attention iHC kernel also emits the fp8 input of linear_gate,
+        # which saves linear_gate's own activation-quant launch.
+        self.gate_input_fp8 = ihc_cluster and _takes_fp8_group_pair(
+            self.self_attn.linear_gate
+        )
 
     @staticmethod
     def _ihc_pre(
@@ -1304,6 +1345,8 @@ class HYV4FlashDecoderLayer(nn.Module):
         post=None,
         out_norm=None,
         single_pass=False,
+        cluster=False,
+        quant=False,
     ):
         """iHC pre and the block's input RMSNorm, with the previous block's
         output RMSNorm (`out_norm`) and iHC post folded in when given."""
@@ -1323,6 +1366,8 @@ class HYV4FlashDecoderLayer(nn.Module):
             out_norm.weight if out_norm is not None else None,
             out_norm.variance_epsilon if out_norm is not None else 0.0,
             single_pass=single_pass,
+            cluster=cluster,
+            quant=quant,
         )
 
     @staticmethod
@@ -1353,19 +1398,23 @@ class HYV4FlashDecoderLayer(nn.Module):
             residual = self.hc_attn_layer.prepare_input(hidden_states)
             if self.engram_layer is not None:
                 residual = self.engram_layer(residual, engram_hashes)
-            residual, x, post = self._ihc_pre(
+            residual, x, post, *x_fp8 = self._ihc_pre(
                 self.hc_attn_layer,
                 self.input_layernorm,
                 residual,
                 single_pass=self.ihc_single_pass,
+                cluster=self.ihc_cluster,
+                quant=self.gate_input_fp8,
             )
         else:
-            residual, x, post = self._ihc_pre(
+            residual, x, post, *x_fp8 = self._ihc_pre(
                 self.hc_attn_layer,
                 self.input_layernorm,
                 hidden_states,
                 *pending,
                 single_pass=self.ihc_single_pass,
+                cluster=self.ihc_cluster,
+                quant=self.gate_input_fp8,
             )
         context = get_attn_tp_context()
         context.set_attn_inputs(
@@ -1378,6 +1427,7 @@ class HYV4FlashDecoderLayer(nn.Module):
                 forward_batch,
                 zero_allocator,
                 apply_out_norm=not defer_norm,
+                gate_input_fp8=x_fp8[0] if x_fp8 else None,
             )
         finally:
             context.clear_attn_inputs()
@@ -1389,6 +1439,7 @@ class HYV4FlashDecoderLayer(nn.Module):
             post,
             self.self_attn.out_norm if defer_norm else None,
             single_pass=self.ihc_single_pass,
+            cluster=self.ihc_cluster,
         )
         x = self.mlp(x, forward_batch, apply_out_norm=not defer_norm)
         return residual, (x, post, self.mlp.out_norm if defer_norm else None)
@@ -1420,6 +1471,13 @@ class HYV4FlashModel(nn.Module):
             hidden_size=config.hidden_size,
             dtype=self.embed_tokens.weight.dtype,
         )
+        # The cluster kernel serves the small token counts in front of the
+        # single-pass Triton kernels, so it is enabled only together with them.
+        ihc_cluster = ihc_single_pass and hy4_ihc_cluster_supported(
+            hc_mult=config.hc_mult,
+            hidden_size=config.hidden_size,
+            dtype=self.embed_tokens.weight.dtype,
+        )
         self.rope_store = (
             _MRopePositionStore(config.mrope_section)
             if visual_token_ids is not None
@@ -1434,6 +1492,7 @@ class HYV4FlashModel(nn.Module):
                 self.alt_stream,
                 rope_store=self.rope_store,
                 ihc_single_pass=ihc_single_pass,
+                ihc_cluster=ihc_cluster,
             )
             for i in range(config.num_hidden_layers)
         )
@@ -1460,6 +1519,25 @@ class HYV4FlashModel(nn.Module):
                 self.engram_index[layer_number - 1] = index
         self.hc_head = HYV4HCHeadLayer(config, f"{prefix}.hc_head")
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
+        if ihc_cluster:
+            prepare_hy4_ihc_cluster(
+                hc_mult=config.hc_mult,
+                hidden_size=config.hidden_size,
+                device=torch.device("cuda", torch.cuda.current_device()),
+                variants=self._ihc_cluster_variants(),
+            )
+
+    def _ihc_cluster_variants(self) -> tuple[tuple[bool, bool, bool], ...]:
+        """(has_output, out_norm, quant) of every iHC call the layers make: the
+        attention call folds the previous layer's post unless it is the first
+        layer or an Engram layer; the MLP call always folds the attention's."""
+        variants = set()
+        for i, layer in enumerate(self.layers):
+            folds = i > 0 and layer.engram_layer is None
+            prev_norm = folds and self.layers[i - 1].mlp.out_norm is not None
+            variants.add((folds, prev_norm, layer.gate_input_fp8))
+            variants.add((True, layer.self_attn.out_norm is not None, False))
+        return tuple(sorted(variants))
 
     def forward(
         self, input_ids, positions, forward_batch, input_embeds=None, mm_pad_ids=None
@@ -1502,7 +1580,9 @@ _RENAMED_WEIGHTS = (
 )
 
 
-class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
+class HYV4FlashForConditionalGeneration(
+    HYV4VisionMixin, nn.Module, DeepseekV2WeightLoaderMixin
+):
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
 
     @classmethod
@@ -1608,19 +1688,7 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
                 "Hy4-Flash was loaded language_model_only; multimodal inputs are "
                 "not supported."
             )
-        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
-        return pattern.pad_input_tokens(input_ids, mm_inputs)
-
-    def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        return self._get_visual_feature(items, "image_grid_thw")
-
-    def get_video_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        return self._get_visual_feature(items, "video_grid_thw")
-
-    def _get_visual_feature(self, items, grid_key: str) -> torch.Tensor:
-        pixel_values = torch.cat([item.feature for item in items], dim=0)
-        grid_thw = torch.cat([getattr(item, grid_key) for item in items], dim=0)
-        return torch.cat(self.visual(pixel_values, grid_thw.tolist()), dim=0)
+        return super().pad_input_ids(input_ids, mm_inputs)
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

@@ -374,6 +374,9 @@ class Mxfp4FlashinferTrtllmMoEMethod:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """MXFP8 quant of the routed input, with the scale in the linear
         [tokens, hidden // 32] layout the routed MoE op requires."""
+        from sglang.srt.layers.quantization.batch_invariant_quant import (
+            use_flashinfer_bi_quantizers,
+        )
         from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
 
         x_quant, x_scale = flashinfer_mxfp8_quantize(
@@ -381,6 +384,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             False,
             alignment=hidden_size,
             backend=_MXFP8_QUANTIZE_BACKEND,
+            batch_invariant=use_flashinfer_bi_quantizers(hidden_states.device),
         )
         x_scale = x_scale.view(torch.float8_e4m3fn).reshape(
             *hidden_states.shape[:-1], -1
@@ -599,7 +603,10 @@ def maybe_fuse_routed_scale_and_shared_add(
         ),
     )
     if fused:
-        already_scaled = experts.should_fuse_routed_scaling_factor_in_topk
+        backend = experts.moe_runner_config.runner_backend
+        already_scaled = experts.should_fuse_routed_scaling_factor_in_topk or (
+            backend is not None and backend.is_lora()
+        )
         if shared is not None:
             alpha = 1.0 if already_scaled else routed_scaling_factor
             return shared.add_(routed, alpha=alpha)

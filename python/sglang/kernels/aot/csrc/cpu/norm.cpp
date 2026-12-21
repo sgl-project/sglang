@@ -57,11 +57,12 @@ struct NormParams {
 };
 
 enum class NormMode {
-  L2Norm,        // y = x / sqrt(mean(x^2) + eps)
-  RMSNorm,       // y = x * weight / sqrt(mean(x^2) + eps)
-  GemmaNorm,     // y = x * (weight + scale_shift) / sqrt(mean(x^2) + eps)
-  LayerNorm,     // y = (x - mean(x)) * weight / sqrt(var(x) + eps) + bias
-  RMSNormGated,  // y = x * weight / sqrt(mean(x^2) + eps) * SiLU(gate)
+  L2Norm,               // y = x / sqrt(mean(x^2) + eps)
+  RMSNorm,              // y = x * weight / sqrt(mean(x^2) + eps)
+  GemmaNorm,            // y = x * (weight + scale_shift) / sqrt(mean(x^2) + eps)
+  LayerNorm,            // y = (x - mean(x)) * weight / sqrt(var(x) + eps) + bias
+  RMSNormGated,         // y = x * weight / sqrt(mean(x^2) + eps) * SiLU(gate)
+  RMSNormGatedSigmoid,  // y = x * weight / sqrt(mean(x^2) + eps) * Sigmoid(gate)
 };
 
 struct NormTraitsBase {
@@ -142,7 +143,30 @@ struct NormTraits<NormMode::RMSNormGated> : NormTraitsBase {
     __m512 minus_gate = _mm512_xor_ps(_mm512_set1_ps(-0.f), gate);
     __m512 denom = _mm512_add_ps(_mm512_exp_u20_ps(minus_gate), _mm512_set1_ps(1.0f));
     // NOTE: avoid vdivps -> use reciprocal
-    __m512 sigmoid = _mm512_mul_ps(gate, _mm512_rcp14_ps(denom));
+    __m512 silu = _mm512_mul_ps(gate, _mm512_rcp14_ps(denom));
+    return _mm512_mul_ps(x, silu);
+  }
+#endif
+};
+
+template <>
+struct NormTraits<NormMode::RMSNormGatedSigmoid> : NormTraitsBase {
+  static constexpr bool has_weight = true;
+  static constexpr bool has_gate = true;
+
+  static inline float apply_gate(float x, float gate) {
+    return x / (1.f + std::exp(-gate));
+  }
+  static inline at::vec::Vectorized<float> apply_gate(at::vec::Vectorized<float> x, at::vec::Vectorized<float> gate) {
+    const auto one = at::vec::Vectorized<float>(1.f);
+    return x / (one + gate.neg().exp_u20());
+  }
+#if defined(CPU_CAPABILITY_AVX512)
+  static inline __m512 apply_gate(__m512 x, __m512 gate) {
+    __m512 minus_gate = _mm512_xor_ps(_mm512_set1_ps(-0.f), gate);
+    __m512 denom = _mm512_add_ps(_mm512_exp_u20_ps(minus_gate), _mm512_set1_ps(1.0f));
+    // NOTE: avoid vdivps -> use reciprocal
+    __m512 sigmoid = _mm512_rcp14_ps(denom);
     return _mm512_mul_ps(x, sigmoid);
   }
 #endif
@@ -444,10 +468,11 @@ void fused_add_norm4d_kernel_impl(
     const scalar_t* __restrict__ input,
     scalar_t* __restrict__ residual,
     const NormParams& p,
+    const NormParams& residual_params,
     bool output_uses_input_stride = false) {
   LAUNCH_PARALLEL_LOOP(
       const int64_t out_offset = output_uses_input_stride ? p.input_offset(b, h, t) : p.output_offset(b, h, t);
-      scalar_t* __restrict__ residual_ptr = residual + p.output_offset(b, h, t);
+      scalar_t* __restrict__ residual_ptr = residual + residual_params.input_offset(b, h, t);
       NormReduceGeneric<M, scalar_t, true, scalar_t, has_bias>::apply(
           out + out_offset, input + p.input_offset(b, h, t), nullptr, residual_ptr, p, p.D));
 }
@@ -824,7 +849,8 @@ layernorm_cpu(const at::Tensor& input, const at::Tensor& weight, const std::opti
 // input : {batch_size, hidden_size}
 // weight: {hidden_size}
 // gate: {batch_size, hidden_size}
-at::Tensor fused_rmsnorm_gated_cpu(at::Tensor& input, at::Tensor& weight, at::Tensor& gate, double eps) {
+at::Tensor fused_rmsnorm_gated_cpu(
+    at::Tensor& input, at::Tensor& weight, at::Tensor& gate, double eps, const std::string& activation) {
   const auto st = input.scalar_type();
   const int64_t batch_size = input.size(0);
   const int64_t hidden_size = input.size(-1);
@@ -832,13 +858,25 @@ at::Tensor fused_rmsnorm_gated_cpu(at::Tensor& input, at::Tensor& weight, at::Te
   CHECK_INPUT_SHAPE_DTYPE<false>(weight, {hidden_size}, st);
   CHECK_INPUT_SHAPE_DTYPE<false>(gate, {batch_size, hidden_size}, st);
 
+  const bool is_sigmoid = (activation == "sigmoid");
+  TORCH_CHECK(
+      is_sigmoid || activation == "silu" || activation == "swish",
+      "Unsupported activation for fused_rmsnorm_gated_cpu: ",
+      activation,
+      ". Expected 'silu', 'swish', or 'sigmoid'.");
+
   NormParams p{input, static_cast<float>(eps)};
   p.weight = weight.data_ptr();
 
   at::Tensor output = at::empty_like(input);
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "fused_rmsnorm_gated_kernel", [&] {
-    norm4d_kernel_impl<NormMode::RMSNormGated, scalar_t>(
-        output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), p, gate.data_ptr<scalar_t>());
+    if (is_sigmoid) {
+      norm4d_kernel_impl<NormMode::RMSNormGatedSigmoid, scalar_t>(
+          output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), p, gate.data_ptr<scalar_t>());
+    } else {
+      norm4d_kernel_impl<NormMode::RMSNormGated, scalar_t>(
+          output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), p, gate.data_ptr<scalar_t>());
+    }
   });
   return output;
 }
@@ -849,8 +887,7 @@ at::Tensor fused_rmsnorm_gated_cpu(at::Tensor& input, at::Tensor& weight, at::Te
 void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps) {
   const auto st = input.scalar_type();
   CHECK_INPUT_ND<2, 3>(input);
-  CHECK_EQ(input.sizes(), residual.sizes());
-  CHECK_EQ(st, residual.scalar_type());
+  CHECK_INPUT_SHAPE_DTYPE<true>(residual, input.sizes(), st);
   CHECK_INPUT_SHAPE_DTYPE<false>(weight, {input.size(-1)}, st);
 
   NormParams p{input, static_cast<float>(eps)};
@@ -862,6 +899,7 @@ void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& 
         input.data_ptr<scalar_t>(),
         residual.data_ptr<scalar_t>(),
         p,
+        NormParams{residual, p.eps},
         /*output_uses_input_stride=*/true);
   });
 }
@@ -872,8 +910,7 @@ void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& 
 void gemma_fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps) {
   const auto st = input.scalar_type();
   CHECK_INPUT_ND<2>(input);
-  CHECK_EQ(input.sizes(), residual.sizes());
-  CHECK_EQ(st, residual.scalar_type());
+  CHECK_INPUT_SHAPE_DTYPE<true>(residual, input.sizes(), st);
   CHECK_INPUT_SHAPE_DTYPE<false>(weight, {input.size(-1)}, st);
 
   NormParams p{input, static_cast<float>(eps)};
@@ -886,6 +923,7 @@ void gemma_fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Te
         input.data_ptr<scalar_t>(),
         residual.data_ptr<scalar_t>(),
         p,
+        NormParams{residual, p.eps},
         /*output_uses_input_stride=*/true);
   });
 }
@@ -939,8 +977,7 @@ at::Tensor fused_add_layernorm_cpu(
   const auto st = input.scalar_type();
   const int64_t hidden_size = input.size(-1);
   CHECK_INPUT_ND<2, 3>(input);
-  CHECK_EQ(input.sizes(), residual.sizes());
-  CHECK_EQ(st, residual.scalar_type());
+  CHECK_INPUT_SHAPE_DTYPE<true>(residual, input.sizes(), st);
   CHECK_INPUT_SHAPE_DTYPE<false>(weight, {hidden_size}, st);
   if (bias.has_value()) {
     CHECK_INPUT_SHAPE_DTYPE<false>(bias.value(), {hidden_size}, st);
@@ -954,7 +991,11 @@ at::Tensor fused_add_layernorm_cpu(
   AT_DISPATCH_REDUCED_FLOATING_TYPES(st, "fused_add_layernorm_kernel", [&] {
     AT_DISPATCH_BOOL(bias.has_value(), has_bias, [&] {
       fused_add_norm4d_kernel_impl<NormMode::LayerNorm, scalar_t, has_bias>(
-          output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), residual.data_ptr<scalar_t>(), p);
+          output.data_ptr<scalar_t>(),
+          input.data_ptr<scalar_t>(),
+          residual.data_ptr<scalar_t>(),
+          p,
+          NormParams{residual, p.eps});
     });
   });
   return output;

@@ -6831,6 +6831,12 @@ impl SamplingParams {
     pub fn no_stop_trim_or_default(&self) -> bool {
         self.no_stop_trim.clone().unwrap_or_else(|| false)
     }
+    /// The schema default when unset (protobuf arrival).
+    pub fn ignore_stop_in_reasoning_or_default(&self) -> bool {
+        self.ignore_stop_in_reasoning
+            .clone()
+            .unwrap_or_else(|| false)
+    }
     /// Protobuf arrival: unset defaulted fields become their schema
     /// defaults (JSON arrival already baked them at deserialization).
     pub fn apply_absent_defaults(&mut self) {
@@ -6875,6 +6881,9 @@ impl SamplingParams {
         }
         if self.no_stop_trim.is_none() {
             self.no_stop_trim = Some(false);
+        }
+        if self.ignore_stop_in_reasoning.is_none() {
+            self.ignore_stop_in_reasoning = Some(false);
         }
     }
 }
@@ -6977,6 +6986,12 @@ impl ::serde::Serialize for SamplingParams {
         if !self.choice.is_empty() {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "choice", &self.choice)?;
         }
+        if let Some(v) = &self.use_remaining_context {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "use_remaining_context", v)?;
+        }
+        if let Some(v) = &self.ignore_stop_in_reasoning {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "ignore_stop_in_reasoning", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7012,6 +7027,8 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
             "beam_width",
             "watermark",
             "choice",
+            "use_remaining_context",
+            "ignore_stop_in_reasoning",
         ];
         struct V;
         impl<'de> ::serde::de::Visitor<'de> for V {
@@ -7051,6 +7068,8 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
                 let mut f_beam_width = None;
                 let mut f_watermark = None;
                 let mut f_choice = None;
+                let mut f_use_remaining_context = None;
+                let mut f_ignore_stop_in_reasoning = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "max_new_tokens" => {
@@ -7272,6 +7291,24 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
                                     .unwrap_or_default(),
                             );
                         }
+                        "use_remaining_context" => {
+                            if f_use_remaining_context.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "use_remaining_context",
+                                ));
+                            }
+                            f_use_remaining_context = Some(map.next_value::<Option<bool>>()?);
+                        }
+                        "ignore_stop_in_reasoning" => {
+                            if f_ignore_stop_in_reasoning.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "ignore_stop_in_reasoning",
+                                ));
+                            }
+                            f_ignore_stop_in_reasoning = Some(Some(
+                                map.next_value::<Option<bool>>()?.unwrap_or_else(|| false),
+                            ));
+                        }
                         other => {
                             return Err(::serde::de::Error::unknown_field(other, FIELDS));
                         }
@@ -7307,6 +7344,9 @@ impl<'de> ::serde::Deserialize<'de> for SamplingParams {
                     beam_width: f_beam_width.flatten(),
                     watermark: f_watermark.flatten(),
                     choice: f_choice.unwrap_or_default(),
+                    use_remaining_context: f_use_remaining_context.flatten(),
+                    ignore_stop_in_reasoning: f_ignore_stop_in_reasoning
+                        .unwrap_or_else(|| Some(false)),
                 })
             }
         }
@@ -7533,6 +7573,17 @@ impl ::serde::Serialize for GenerateRequest {
         if let Some(v) = &self.modalities {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "modalities", v)?;
         }
+        if let Some(v) = &self.encoder_handoff {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "encoder_handoff",
+                &::serde_json::from_str::<::serde_json::Value>(v)
+                    .unwrap_or(::serde_json::Value::Null),
+            )?;
+        }
+        if let Some(v) = &self.initial_reasoning_state {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "initial_reasoning_state", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7588,6 +7639,8 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_routed_experts_start_len = None;
                 let mut f_return_sampling_mask = None;
                 let mut f_modalities = None;
+                let mut f_encoder_handoff = None;
+                let mut f_initial_reasoning_state = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -7872,6 +7925,24 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                             }
                             f_modalities = Some(map.next_value::<Option<OptionalStringList>>()?);
                         }
+                        "encoder_handoff" => {
+                            if f_encoder_handoff.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("encoder_handoff"));
+                            }
+                            f_encoder_handoff = Some(
+                                map.next_value::<Option<::serde_json::Value>>()?
+                                    .map(|v| v.to_string()),
+                            );
+                        }
+                        "initial_reasoning_state" => {
+                            if f_initial_reasoning_state.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "initial_reasoning_state",
+                                ));
+                            }
+                            f_initial_reasoning_state =
+                                Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -7917,6 +7988,8 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     routed_experts_start_len: f_routed_experts_start_len.unwrap_or_default(),
                     return_sampling_mask: f_return_sampling_mask.flatten(),
                     modalities: f_modalities.flatten(),
+                    encoder_handoff: f_encoder_handoff.flatten(),
+                    initial_reasoning_state: f_initial_reasoning_state.flatten(),
                 })
             }
         }
@@ -24560,6 +24633,11 @@ impl ::serde::Serialize for GetServerInfoResponse {
             &self.num_reserved_tokens,
         )?;
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "instance_id", &self.instance_id)?;
+        ::serde::ser::SerializeMap::serialize_entry(
+            &mut map,
+            "proto_version",
+            &self.proto_version,
+        )?;
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24592,6 +24670,7 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                 let mut f_skip_tokenizer_init = None;
                 let mut f_num_reserved_tokens = None;
                 let mut f_instance_id = None;
+                let mut f_proto_version = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "model_path" => {
@@ -24717,6 +24796,13 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                             f_instance_id =
                                 Some(map.next_value::<::prost::alloc::string::String>()?);
                         }
+                        "proto_version" => {
+                            if f_proto_version.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("proto_version"));
+                            }
+                            f_proto_version =
+                                Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -24740,6 +24826,7 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                     skip_tokenizer_init: f_skip_tokenizer_init.unwrap_or_default(),
                     num_reserved_tokens: f_num_reserved_tokens.unwrap_or_default(),
                     instance_id: f_instance_id.unwrap_or_default(),
+                    proto_version: f_proto_version.unwrap_or_default(),
                 })
             }
         }
@@ -24816,6 +24903,9 @@ impl ::serde::Serialize for DeploymentInfo {
                 &self.node_listeners,
             )?;
         }
+        if let Some(v) = &self.grpc_kv_events_block_size {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "grpc_kv_events_block_size", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24852,6 +24942,7 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                 let mut f_hicache_host_total_tokens = None;
                 let mut f_kv_event_sources = None;
                 let mut f_node_listeners = None;
+                let mut f_grpc_kv_events_block_size = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "disaggregation_bootstrap_port" => {
@@ -25002,6 +25093,14 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                                     .unwrap_or_default(),
                             );
                         }
+                        "grpc_kv_events_block_size" => {
+                            if f_grpc_kv_events_block_size.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "grpc_kv_events_block_size",
+                                ));
+                            }
+                            f_grpc_kv_events_block_size = Some(map.next_value::<Option<u32>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -25028,6 +25127,7 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                     hicache_host_total_tokens: f_hicache_host_total_tokens.flatten(),
                     kv_event_sources: f_kv_event_sources.unwrap_or_default(),
                     node_listeners: f_node_listeners.unwrap_or_default(),
+                    grpc_kv_events_block_size: f_grpc_kv_events_block_size.flatten(),
                 })
             }
         }
