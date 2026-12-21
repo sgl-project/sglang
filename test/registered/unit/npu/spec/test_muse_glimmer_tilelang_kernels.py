@@ -144,10 +144,14 @@ class TestMuseGlimmerDispatchAndFallback(unittest.TestCase):
             "fused_scale_softcap_to_fp32",
             "fused_bf16_argmax",
             "fused_bf16_topk16",
+            "fused_bf16_softcap_lse",
+            "fused_dflash_sparse_chain_accept",
             "fused_draft_split_qkv_qknorm_rope",
             "fused_draft_split_qkv_qknorm_rope_kvcache",
             "fused_dflash_conv_finish_add_rmsnorm",
             "fused_draft_kv_knorm_rope_store",
+            "fused_draft_kv_knorm_rope_store_all_layers",
+            "fused_dflash_selector_walk_and_confidence",
         }
         self.assertTrue(expected_symbols.issubset(set(tl_mod.__all__)))
 
@@ -218,6 +222,51 @@ class TestMuseGlimmerDispatchAndFallback(unittest.TestCase):
                             x, 0, pos, cs, wk, kc, vc, loc, 1, 128, 1e-6
                         )
                     )
+                    self.assertFalse(
+                        tl_mod.fused_draft_kv_knorm_rope_store_all_layers(
+                            x, pos, cs, wk.unsqueeze(0), [kc], [vc], loc, 1, 128, 1e-6
+                        )
+                    )
+                    self.assertFalse(
+                        tl_mod.fused_dflash_selector_walk_and_confidence(
+                            predecessor_codebook=x,
+                            successor_codebook=x,
+                            hidden_proj=x.unsqueeze(0),
+                            candidate_ids=loc.view(1, 4, 1),
+                            unary_logits=torch.zeros((1, 4, 1)),
+                            anchor_token_ids=pos[:1],
+                            uniforms=torch.zeros((1, 4)),
+                            temperatures=torch.ones((1,)),
+                            greedy_mask=torch.ones((1,), dtype=torch.bool),
+                            tokens_out=torch.zeros((1, 4), dtype=torch.int64),
+                            candidate_out=torch.zeros((1, 4, 1), dtype=torch.int64),
+                            q_out=torch.zeros((1, 4, 1)),
+                        )
+                    )
+                    self.assertIsNone(
+                        tl_mod.fused_bf16_softcap_lse(x, torch.ones((4,)), 64)
+                    )
+                    self.assertIsNone(
+                        tl_mod.fused_dflash_sparse_chain_accept(
+                            topk_vals=x,
+                            topk_ids=torch.zeros((4, 64), dtype=torch.int64),
+                            full_lse=None,
+                            candidates=torch.zeros((1, 4), dtype=torch.int64),
+                            candidate_ids=torch.zeros((1, 3, 2), dtype=torch.int64),
+                            q_rows=torch.zeros((1, 3, 2)),
+                            temperatures=torch.ones((1,)),
+                            top_ks=torch.ones((1,), dtype=torch.int32),
+                            top_ps=torch.ones((1,)),
+                            min_ps=torch.zeros((1,)),
+                            coins=torch.zeros((1, 3)),
+                            coins_final=torch.zeros((1,)),
+                            starts=torch.zeros((1,), dtype=torch.int32),
+                            vlens=torch.full((1,), 4, dtype=torch.int32),
+                            compact_mode=True,
+                            need_top_p=False,
+                            need_min_p=False,
+                        )
+                    )
             finally:
                 tl_mod.is_tilelang_available.cache_clear()
 
@@ -240,10 +289,15 @@ class TestMuseGlimmerDispatchAndFallback(unittest.TestCase):
                 logits, valid_vocab, logit_scale=logit_scale, softcap=softcap
             )
 
+        def _fake_lse(logits, temps, valid_vocab, logit_scale=None, softcap=None, row_max=None, *, impl):
+            recorded["lse_impl"] = impl
+            return torch.zeros((logits.shape[0],), dtype=torch.float32)
+
         fake_ops = types.SimpleNamespace(
             is_muse_glimmer_tilelang_available=lambda: True,
             fused_scale_softcap_to_fp32=_fake_softcap,
             fused_bf16_argmax=_fake_argmax,
+            fused_bf16_softcap_lse=_fake_lse,
         )
         x = torch.tensor([[21.125, 21.25] + [0.0] * 62], dtype=torch.bfloat16)
 
@@ -262,11 +316,36 @@ class TestMuseGlimmerDispatchAndFallback(unittest.TestCase):
                 ids = tl_mod.fused_bf16_argmax(
                     x, 64, logit_scale=_MUSE_LOGIT_SCALE, softcap=_MUSE_SOFTCAP
                 )
+                lse = tl_mod.fused_bf16_softcap_lse(x, torch.ones((1,)), 64)
+                # Missing newer op on older sgl_kernel_npu returns None cleanly.
+                self.assertIsNone(
+                    tl_mod.fused_dflash_sparse_chain_accept(
+                        topk_vals=x,
+                        topk_ids=torch.zeros((1, 64), dtype=torch.int64),
+                        full_lse=None,
+                        candidates=torch.zeros((1, 4), dtype=torch.int64),
+                        candidate_ids=torch.zeros((1, 3, 2), dtype=torch.int64),
+                        q_rows=torch.zeros((1, 3, 2)),
+                        temperatures=torch.ones((1,)),
+                        top_ks=torch.ones((1,), dtype=torch.int32),
+                        top_ps=torch.ones((1,)),
+                        min_ps=torch.zeros((1,)),
+                        coins=torch.zeros((1, 3)),
+                        coins_final=torch.zeros((1,)),
+                        starts=torch.zeros((1,), dtype=torch.int32),
+                        vlens=torch.full((1,), 4, dtype=torch.int32),
+                        compact_mode=True,
+                        need_top_p=False,
+                        need_min_p=False,
+                    )
+                )
         finally:
             tl_mod.is_tilelang_available.cache_clear()
 
         self.assertEqual(recorded["softcap_impl"], "tilelang")
         self.assertEqual(recorded["argmax_impl"], "tilelang")
+        self.assertEqual(recorded["lse_impl"], "tilelang")
+        self.assertEqual(tuple(lse.shape), (1,))
         self.assertEqual(mat.argmax(dim=-1).item(), 0)
         self.assertEqual(ids.item(), 0)
 
