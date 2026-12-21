@@ -374,8 +374,8 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         return state_page_indices(kv_indices_full)
 
     def _kv_suffix_pages_payload():
-        # Block scales and compressed QSA keys follow full KV pages.
-        # Send only the pages past the page-aligned decode prefix.
+        # Skip the page-aligned decode prefix. Block scales and compressed
+        # QSA keys pair with decode's destination pages by position.
         return state_page_indices(
             scheduler.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len

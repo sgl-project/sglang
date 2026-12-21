@@ -2328,8 +2328,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             return kv_to_page_indices(kv_indices_full, device_page_size)
 
         def _kv_suffix_pages_payload():
-            # Block scales and compressed QSA keys follow full KV pages.
-            # Skip even the prefix rows HiCache has not populated yet.
+            # Match prefill by skipping the entire prefix, including pages
+            # awaiting HiCache restore. Their req_to_token entries may be stale.
             return suffix_page_indices(
                 self.req_to_token_pool.req_to_token,
                 req.kv.req_pool_idx,
