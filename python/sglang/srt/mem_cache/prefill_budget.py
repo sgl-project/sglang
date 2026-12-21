@@ -280,6 +280,16 @@ class PrefillBudget:
             return 0
         return self._state.pending_request_slots(self.tree_cache.req_to_token_pool, req)
 
+    def request_slot_reserve(
+        self, req, *, extend_input_len: Optional[int] = None
+    ) -> int:
+        if extend_input_len is None:
+            extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        return self.allocator.request_slot_reserve(
+            has_req_pool_slot=req.kv.req_pool_idx is not None,
+            prefill_tokens=req.prefix_len + extend_input_len,
+        )
+
     def state_slots_with_load_back(self, req) -> int:
         """Charge the request and its current restore. The cache allocates
         copy-on-write slots only when it saves a checkpoint."""
@@ -316,8 +326,54 @@ class PrefillBudget:
         """None credits the whole prefix in every window."""
         return None
 
-    def prepare_dllm_block_for_pricing(self, req) -> None:
+    def prepare_block_for_pricing(self, req) -> None:
         """Apply any pre-allocation retirement before pricing a staged block."""
+
+    def block_limit(
+        self,
+        req,
+        *,
+        compute_tokens: int,
+        width: Optional[int],
+        aligned: bool,
+        reuses_kv: bool,
+    ) -> int:
+        """Price a grid-aligned block, a canvas, or a variable-length context."""
+        page = self.allocator.page_size
+        if reuses_kv or aligned:
+            assert width is not None
+            if compute_tokens < width:
+                return 0
+            if not reuses_kv and not self.can_fit_block(-(-width // page) * page):
+                return 0
+            return width
+
+        limit = min(compute_tokens, int(self.remaining_total))
+        if width is not None:
+            limit = min(limit, width)
+        if limit <= 0:
+            limit = compute_tokens
+        return min(limit, self.available_block_tokens() - page)
+
+    def can_scan_blocks(
+        self, req, *, compute_tokens: int, width: Optional[int], aligned: bool
+    ) -> bool:
+        # A retained grid-aligned block can run even without fresh capacity.
+        if aligned:
+            return compute_tokens > 0
+        return (
+            self.block_limit(
+                req,
+                compute_tokens=compute_tokens,
+                width=width,
+                aligned=False,
+                reuses_kv=False,
+            )
+            > 0
+        )
+
+    def block_decode_tokens(self, req, *, end: int) -> int:
+        return req.sampling_params.max_new_tokens
 
     def can_fit_block(self, need: int) -> bool:
         """Check an indivisible fresh block against fixed-pool capacity."""
@@ -935,7 +991,7 @@ class ChainPrefillBudget(PrefillBudget):
             for name, _ in self.windows
         }
 
-    def prepare_dllm_block_for_pricing(self, req) -> None:
+    def prepare_block_for_pricing(self, req) -> None:
         if (
             self.tree_cache.supports_swa()
             and not self.tree_cache.supports_prefix_sharing()
@@ -1100,6 +1156,42 @@ class ChainPrefillBudget(PrefillBudget):
             state_slots=0,
             now=now,
             granule=granule,
+        )
+
+    def block_limit(
+        self,
+        req,
+        *,
+        compute_tokens: int,
+        width: Optional[int],
+        aligned: bool,
+        reuses_kv: bool,
+    ) -> int:
+        limit = compute_tokens if width is None else min(compute_tokens, width)
+        if reuses_kv:
+            return max(0, limit)
+        block = dict(
+            prefix_tokens=req.prefix_len,
+            extra_tokens=self.request_slot_reserve(req),
+        )
+        limit = self.largest_block_tokens(
+            limit, granule=width if aligned else 1, **block
+        )
+        if limit <= 0:
+            return 0
+        if not aligned:
+            limit = min(limit, self.largest_block_tokens(limit, now=True, **block))
+        return limit
+
+    def can_scan_blocks(
+        self, req, *, compute_tokens: int, width: Optional[int], aligned: bool
+    ) -> bool:
+        # The next request prices its own demand, including its prefix.
+        return compute_tokens > 0
+
+    def block_decode_tokens(self, req, *, end: int) -> int:
+        return max(
+            0, len(req.origin_input_ids) + req.sampling_params.max_new_tokens - end
         )
 
     def largest_block_tokens(

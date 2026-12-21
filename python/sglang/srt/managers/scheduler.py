@@ -5740,7 +5740,6 @@ class Scheduler(
             max_running_requests=self.get_max_running_requests(),
             prefill_max_requests=get_schedule().prefill_max_requests,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
-            dllm_config=self.dllm_config,
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),

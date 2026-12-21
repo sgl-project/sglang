@@ -422,7 +422,6 @@ class Req(ReqDllmMixin):
         self.full_untruncated_fill_ids = array("q")
         # This round extends fill ids [prefix_len, extend_end).
         self.extend_end: Optional[int] = None
-        self.dllm_initialized: bool = False
 
         self.session = session
         # SessionParams.share_history, unless the turn left its session's key
@@ -1257,25 +1256,13 @@ class Req(ReqDllmMixin):
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
-        if (
-            self.dllm_config is not None
-            and self.dllm_config.requires_separate_context_encoding
-        ):
-            max_prefix_len = min(max_prefix_len, self.dllm_block_offset)
         if self.return_logprob and self.logprob_start_len >= 0:
             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
         if self.bidir_prefix_len >= 0:
             # Question tokens attend to each other; only the state block is reusable.
             max_prefix_len = min(max_prefix_len, self.bidir_prefix_len)
         if self.is_dllm():
-            # Appended masks and a partial prompt/output block are not reusable
-            # KV: bidirectional attention depends on the rest of that block.
-            # Bound the lookup by real tokens, even if another cached prompt
-            # happens to contain the same token IDs as our synthetic masks.
-            block_size = self.dllm_config.block_size
-            committed_len = len(self.origin_input_ids) + len(self.output_ids)
-            max_prefix_len = min(max_prefix_len, committed_len)
-            max_prefix_len = max_prefix_len // block_size * block_size
+            max_prefix_len = self.dllm_match_limit(max_prefix_len)
         return max(max_prefix_len, 0)
 
     def take_detokenize_header_due(self) -> bool:
