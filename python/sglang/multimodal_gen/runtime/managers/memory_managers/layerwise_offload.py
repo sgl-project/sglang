@@ -65,6 +65,10 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
+# Emptying the host cache also drops the pinned blocks component offload reuses
+# for per-request copies (re-pinning 14 GiB took ~5 s), so smaller releases skip it.
+HOST_PIN_RELEASE_MIN_BYTES = 1 << 30
+
 
 def compute_streamed_layers(
     *, num_layers: int, resident_layers: int, policy: str
@@ -213,19 +217,20 @@ def restore_host_resident_tables(
 def _install_host_gather_hooks(
     module: torch.nn.Module, device: torch.device | str
 ) -> None:
-    """Run this module's gather on the host, move only the result."""
+    """Run this module's gather beside its current weight, move only the result."""
 
-    def _inputs_to_host(_module, args, kwargs):
+    def _inputs_to_table(_module, args, kwargs):
         if not args or not torch.is_tensor(args[0]):
             return None
-        return (args[0].to("cpu"),) + args[1:], kwargs
+        # a residency promotion can move the table to the device later
+        return (args[0].to(_module.weight.device),) + args[1:], kwargs
 
     def _output_to_device(_module, _args, output):
         if not torch.is_tensor(output):
             return output
         return output.to(device, non_blocking=True)
 
-    module.register_forward_pre_hook(_inputs_to_host, with_kwargs=True)
+    module.register_forward_pre_hook(_inputs_to_table, with_kwargs=True)
     module.register_forward_hook(_output_to_device)
 
 
@@ -1141,6 +1146,10 @@ class LayerwiseOffloadManager:
         # the page cache decides what stays resident. Used when the copies would
         # not fit; see _plan_layer_hosting.
         self._mapped_cpu_weights: Dict[int, Dict[str, torch.Tensor]] = {}
+        # layer_idx -> names of those whose tensor an update allocated here; the
+        # others are a file mapping, which may be read-only, or a caller's
+        # tensor, and are replaced rather than written
+        self._owned_mapped_weights: Dict[int, Set[str]] = {}
         self._mapped_bytes = 0
         # mps keeps the original CPU tensor for each layer instead of building a
         # second flattened host copy
@@ -1249,7 +1258,7 @@ class LayerwiseOffloadManager:
             return
 
         if self._synchronous_mps:
-            self._named_parameters = dict(self.model.named_parameters())
+            self._named_parameters = {}
             self._named_buffers = dict(self.model.named_buffers())
             self._initialize_mps_cpu_weights()
             return
@@ -1429,20 +1438,23 @@ class LayerwiseOffloadManager:
         return hosting, pinned_bytes
 
     def _initialize_layer_weights(self) -> None:
-        self._named_parameters = dict(self.model.named_parameters())
+        self._named_parameters = {}
         self._named_buffers = dict(self.model.named_buffers())
 
         # 1. collect and group layer parameters by dtype. Keep buffers resident:
         # shared buffers such as RoPE caches may be referenced by many layers.
         layer_groups: Dict[int, Dict[torch.dtype, List[Tuple[str, torch.Tensor]]]] = {}
-        for name, tensor in self._named_parameters.items():
+        for name, tensor in self.model.named_parameters():
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None or layer_idx >= self.num_layers:
                 continue
-            # Prepared-kernel caches retain their weight tensors. A streamed
-            # parameter must opt out or every prefetched layer remains alive
-            # after its post-hook releases it.
-            setattr(tensor, "_sglang_layerwise_offloaded", True)
+            if layer_idx not in self._permanent_set:
+                # Prepared-kernel caches and FP8 weight promotion retain or
+                # replace weight tensors. Host-backed layers must opt out so
+                # released layers are freed and stay attached to the manager;
+                # permanent resident layers never leave the device.
+                setattr(tensor, "_sglang_layerwise_offloaded", True)
+                self._named_parameters[name] = tensor
             self._has_dtensor_weights = self._has_dtensor_weights or isinstance(
                 tensor, DTensor
             )
@@ -1532,6 +1544,7 @@ class LayerwiseOffloadManager:
             self._consolidated_cpu_weights[layer_idx] = {}
             self._strided_cpu_weights[layer_idx] = {}
             self._mapped_cpu_weights[layer_idx] = {}
+            self._owned_mapped_weights[layer_idx] = set()
             self._weight_metadata[layer_idx] = {}
 
             hosting = layer_hosting.get(layer_idx, "pinned")
@@ -1726,7 +1739,7 @@ class LayerwiseOffloadManager:
 
     @torch.compiler.disable
     def _initialize_mps_cpu_weights(self) -> None:
-        for name, tensor in self._named_parameters.items():
+        for name, tensor in self.model.named_parameters():
             layer_idx = self._match_layer_idx(name)
             if layer_idx is None or layer_idx >= self.num_layers:
                 continue
@@ -1739,6 +1752,7 @@ class LayerwiseOffloadManager:
                 self._permanent_parameter_names.add(name)
                 self._gpu_layers.add(layer_idx)
                 continue
+            self._named_parameters[name] = tensor
             local_tensor = self._to_local_tensor(tensor).detach()
             cpu_tensor = (
                 local_tensor
@@ -2518,6 +2532,7 @@ class LayerwiseOffloadManager:
         self._consolidated_cpu_weights.clear()
         self._strided_cpu_weights.clear()
         self._mapped_cpu_weights.clear()
+        self._owned_mapped_weights.clear()
         self._mps_cpu_weights.clear()
         self._weight_metadata.clear()
         self._prefetch_events.clear()
@@ -2665,25 +2680,22 @@ class LayerwiseOffloadManager:
             if not src.is_contiguous():
                 src = src.contiguous()
             if meta.get("mapped", False):
-                # mmap is read-only; own a new CPU buffer and reuse it later.
                 existing = self._mapped_cpu_weights[layer_idx].get(name)
-                owned = (
-                    existing is not None
-                    and existing.device.type == "cpu"
-                    and tuple(existing.shape) == tuple(meta["shape"])
-                    and existing.dtype == dtype
-                    and not self._mapped_regions.holds(existing)
-                )
-                if src.device.type == "cpu":
-                    host_weight = existing if owned else src
-                    if owned:
-                        existing.copy_(src)
-                elif owned:
+                owned = self._owned_mapped_weights.setdefault(layer_idx, set())
+                if name in owned and src.data_ptr() == existing.data_ptr():
+                    # the caller wrote this manager's own buffer in place
+                    host_weight = existing
+                elif src.device.type == "cpu":
+                    # kept as it is, as at load: a new checkpoint stays mapped
+                    host_weight = src
+                    owned.discard(name)
+                elif name in owned:
                     host_weight = existing
                     self._issue_host_copy(host_weight, src)
                 else:
                     host_weight = torch.empty(meta["shape"], dtype=dtype)
                     self._issue_host_copy(host_weight, src)
+                    owned.add(name)
                 self._mapped_cpu_weights[layer_idx][name] = host_weight
                 self._mapped_store_dirty = True
                 self._courier_inflight.discard(layer_idx)
@@ -2981,6 +2993,18 @@ class LayerwiseOffloadManager:
             return False
         meta_layer = self._weight_metadata.get(layer_idx)
         return bool(meta_layer and name in meta_layer)
+
+    def cpu_weight_is_writable(self, name: str) -> bool:
+        """True if ``name``'s CPU tensor is a buffer of this manager's own, which
+        an update may write in place and then pass to ``update_cpu_weights``.
+        A weight kept as a file mapping may be read-only, and the MPS store
+        keeps the tensors it is given, so an update replaces those instead."""
+        if self._synchronous_mps or not self.has_cpu_weight(name):
+            return False
+        layer_idx = self._match_layer_idx(name)
+        if not self._weight_metadata[layer_idx][name].get("mapped", False):
+            return True
+        return name in self._owned_mapped_weights.get(layer_idx, ())
 
     def iter_cpu_weights(self):
         """Yield (name, tensor) pairs from consolidated CPU buffers.
@@ -3704,11 +3728,81 @@ class LayerwiseOffloadableModuleMixin:
         if self.layerwise_offload_managers is None:
             return
         for manager in self.layerwise_offload_managers:
+            if manager.enabled:
+                # already armed; re-registering would double the forward hooks
+                continue
             if manager._configured:
                 manager.enabled = True
                 manager.sync_all_layers_to_cpu()
                 manager.release_all()
                 manager.register_forward_hooks()
+
+    def remove_layerwise_offload(self, *, to_cpu: bool = False) -> None:
+        """Return the module to ordinary component-managed placement.
+
+        HostPin allowances are returned first. With ``to_cpu`` the parameters
+        bind the existing host tensors instead of materializing every layer on
+        the device, which could OOM while undoing a lazily configured placement.
+        """
+        managers = list(self.layerwise_offload_managers or ())
+        if not managers:
+            return
+        for manager in managers:
+            manager.set_pinned_layers(())
+        if to_cpu:
+            parameters = dict(self.named_parameters())
+            with torch.inference_mode(False), torch.no_grad():
+                for manager in managers:
+                    if manager.enabled:
+                        manager.sync_all_layers_to_cpu()
+                        manager.release_all()
+                        manager.remove_forward_hooks()
+                        manager.enabled = False
+                    for name, host_tensor in manager.iter_cpu_weights():
+                        parameter = parameters.get(name)
+                        if parameter is None:
+                            raise RuntimeError(
+                                f"layerwise parameter {name!r} disappeared"
+                            )
+                        local_tensor = host_tensor.detach()
+                        parameter.data = (
+                            manager._wrap_for_target(parameter, local_tensor)
+                            if isinstance(parameter, DTensor)
+                            else local_tensor
+                        )
+                for name, host_tensor in self._parked_non_layer_weights.items():
+                    parameter = parameters.get(name)
+                    if parameter is not None:
+                        parameter.data = host_tensor
+            if current_platform.is_mps():
+                self.restore_mps_cpu_non_layer_weights()
+            self.to("cpu")
+        else:
+            self.restore_non_layer_weights()
+            self.disable_offload()
+        self.layerwise_offload_managers = []
+        self._parked_non_layer_weights.clear()
+        self._park_placeholders.clear()
+
+    def finalize_resident_layerwise_placement(self) -> None:
+        """Discard offload stores once a resident placement has passed validation."""
+        managers = list(self.layerwise_offload_managers or ())
+        if not managers:
+            return
+        if any(manager.enabled for manager in managers):
+            raise RuntimeError(
+                "cannot finalize a resident placement while offload is enabled"
+            )
+        released_pinned_bytes = sum(
+            manager.pinned_host_weight_bytes() for manager in managers
+        )
+        for manager in managers:
+            manager.release_host_stores()
+        self.layerwise_offload_managers = []
+        self._parked_non_layer_weights.clear()
+        self._park_placeholders.clear()
+        if released_pinned_bytes >= HOST_PIN_RELEASE_MIN_BYTES:
+            release_unused_pinned_memory()
 
 
 @contextmanager

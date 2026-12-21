@@ -56,12 +56,14 @@ from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     register_memory_region,
     trigger_transferring_weights_request,
 )
+from sglang.srt.multimodal.vision_geometry_cache import clear_vision_geometry_caches
 from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_parallel,
     get_server_args,
     get_spec,
+    is_pure_pd_decode,
 )
 from sglang.srt.utils import get_available_gpu_memory
 
@@ -375,12 +377,21 @@ def _initialize_model(
     return model
 
 
-def _should_skip_vision_weights(
-    model_config: ModelConfig, state_dict: Dict[str, torch.Tensor]
-) -> bool:
-    return model_config.is_lm_only and not any(
-        key.startswith("vision_tower.") for key in state_dict
-    )
+def _skipped_vision_weight_prefixes(
+    model: nn.Module,
+    model_config: ModelConfig,
+    state_dict: Dict[str, torch.Tensor],
+) -> tuple[str, ...]:
+    prefixes = getattr(type(model), "vision_weight_prefixes", None)
+    if prefixes is None:
+        prefixes = ("vision_tower.",) if model_config.is_lm_only else ()
+    if (
+        not prefixes
+        or not (model_config.is_lm_only or is_pure_pd_decode())
+        or any(key.startswith(prefixes) for key in state_dict)
+    ):
+        return ()
+    return prefixes
 
 
 def post_load_weights(model: nn.Module) -> None:
@@ -390,6 +401,7 @@ def post_load_weights(model: nn.Module) -> None:
     # `is_nextn=True`, so the loader doesn't need to know.
     if hasattr(model, "post_load_weights"):
         model.post_load_weights()
+    clear_vision_geometry_caches(model)
 
 
 def _modules_with_quant_method(model: nn.Module):
@@ -1091,7 +1103,7 @@ class DefaultModelLoader(BaseModelLoader):
         try:
             hf_config = AutoConfig.from_pretrained(
                 model_config.model_path,
-                trust_remote_code=True,
+                trust_remote_code=model_config.trust_remote_code,
                 local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
             )
         except (KeyError, ValueError):
@@ -1099,12 +1111,14 @@ class DefaultModelLoader(BaseModelLoader):
 
             hf_config = get_config(
                 model_config.model_path,
-                trust_remote_code=True,
+                trust_remote_code=model_config.trust_remote_code,
             )
         with init_empty_weights():
             torch_dtype = getattr(hf_config, "torch_dtype", torch.float16)
             model = AutoModelForCausalLM.from_config(
-                hf_config, torch_dtype=torch_dtype, trust_remote_code=True
+                hf_config,
+                torch_dtype=torch_dtype,
+                trust_remote_code=model_config.trust_remote_code,
             )
         max_memory = get_max_memory()
         inferred_device_map = infer_auto_device_map(model, max_memory=max_memory)
@@ -1132,7 +1146,7 @@ class DefaultModelLoader(BaseModelLoader):
             config=hf_config,
             device_map=device_map,
             **model_kwargs,
-            trust_remote_code=True,
+            trust_remote_code=model_config.trust_remote_code,
             local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
         )
         # Handle both legacy modelopt_quant and unified quantization flags
@@ -1887,11 +1901,15 @@ class ShardedStateLoader(BaseModelLoader):
                 f"pre-sharded checkpoints are currently supported!"
             )
         state_dict = self._filter_subtensors(model.state_dict())
-        skip_vision_weights = _should_skip_vision_weights(model_config, state_dict)
+        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
+            model, model_config, state_dict
+        )
         for path in filepaths:
             with safe_open(path, framework="pt") as f:
                 for key in f.keys():  # noqa: SIM118
-                    if skip_vision_weights and key.startswith("vision_tower."):
+                    if skipped_vision_prefixes and key.startswith(
+                        skipped_vision_prefixes
+                    ):
                         continue
                     tensor = f.get_tensor(key)
                     if key in padded_weights and tensor.shape != state_dict[key].shape:
@@ -3233,6 +3251,9 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         current_platform.empty_cache()
 
         param_dict = dict(model.named_parameters())
+        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
+            model, model_config, param_dict
+        )
         stacked_quant_state_dict: Dict[str, Dict[int, Any]] = {}
         model_type = model_config.hf_config.model_type
         for quant_param_name in quant_state_dict:
@@ -3266,6 +3287,13 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                 )
 
             if quant_param_name not in param_dict:
+                if skipped_vision_prefixes and (
+                    non_stacked_param_name.startswith(skipped_vision_prefixes)
+                    or non_stacked_param_name.removeprefix("model.").startswith(
+                        skipped_vision_prefixes
+                    )
+                ):
+                    continue
                 raise ValueError(
                     f"Parameter {quant_param_name} not found in the model."
                 )
@@ -3780,9 +3808,11 @@ class RemoteModelLoader(BaseModelLoader):
                 quant_method.process_weights_after_loading(module)
         weights_iterator = self._get_weights_iterator_kv(client)
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
-        skip_vision_weights = _should_skip_vision_weights(model_config, state_dict)
+        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
+            model, model_config, state_dict
+        )
         for key, tensor in weights_iterator:
-            if skip_vision_weights and key.startswith("vision_tower."):
+            if skipped_vision_prefixes and key.startswith(skipped_vision_prefixes):
                 continue
             # If loading with LoRA enabled, additional padding may
             # be added to certain parameters. We only load into a
@@ -4521,12 +4551,12 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 "Runai Model Streamer Loader does not support ModelOpt quantization yet"
             )
 
-        assert device_config.device_type in ("cuda", "cpu"), (
-            f"Runai Model Streamer only supports CUDA and CPU, "
+        assert device_config.device_type in ("cuda", "xpu", "cpu"), (
+            f"Runai Model Streamer only supports CUDA, XPU and CPU, "
             f"got {device_config.device_type}"
         )
 
-        if device_config.device_type == "cuda":
+        if device_config.device_type in ("cuda", "xpu"):
             self.target_device_str = (
                 device_config.device_type + ":" + str(device_config.gpu_id)
             )

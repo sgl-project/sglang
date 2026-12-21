@@ -735,6 +735,34 @@ class VmmReservation:
 
         self._mappings.append((address, size, None))
 
+    def unmap_range(self, offset: int, size: int) -> None:
+        """Unmap and release every mapping contained in ``[offset, offset + size)``."""
+        if self._closed:
+            raise RuntimeError("VmmReservation.unmap_range after close")
+        offset, size = int(offset), int(size)
+        if offset < 0 or size <= 0 or offset + size > self.size:
+            raise ValueError(
+                f"unmap range [{offset}, {offset + size}) is outside reservation "
+                f"[0, {self.size})"
+            )
+        start, end = self.base + offset, self.base + offset + size
+        drv = _get_cuda_driver()
+        kept = []
+        for address, map_size, handle in self._mappings:
+            map_end = address + map_size
+            if map_end <= start or address >= end:
+                kept.append((address, map_size, handle))
+                continue
+            if address < start or map_end > end:
+                raise ValueError(
+                    f"mapping [{address - self.base}, {map_end - self.base}) "
+                    f"partially overlaps unmap range [{offset}, {offset + size})"
+                )
+            check_drv(drv.cuMemUnmap(address, map_size), "cuMemUnmap(range)")
+            if handle is not None:
+                check_drv(drv.cuMemRelease(handle), "cuMemRelease(range)")
+        self._mappings = kept
+
     def close(self, *, release_handles: bool = True) -> None:
         """Unmap allocations, optionally release retained handles, and free VA."""
         if self._closed:
