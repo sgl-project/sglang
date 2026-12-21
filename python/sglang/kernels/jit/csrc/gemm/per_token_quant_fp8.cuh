@@ -93,15 +93,16 @@ __global__ void per_token_quant_fp8_cta_kernel(
   }
 
   __shared__ float reduction_smem[kPerTokenQuantWarpSize];
-  __shared__ float scale_smem;
+  __shared__ float scale_inv_smem;
   cta::reduce_max(max_value, reduction_smem);
   __syncthreads();
   if (threadIdx.x == 0) {
-    scale_smem = reduction_smem[0] / math::FP8_E4M3_MAX;
-    output_s[token_id] = scale_smem;
+    const float scale = reduction_smem[0] / math::FP8_E4M3_MAX;
+    output_s[token_id] = scale;
+    scale_inv_smem = scale == 0.0f ? 0.0f : 1.0f / scale;
   }
   __syncthreads();
-  const float scale_inv = 1.0f / scale_smem;
+  const float scale_inv = scale_inv_smem;
 
   for (uint32_t i = threadIdx.x; i < num_vecs; i += blockDim.x) {
     input_vec_t input_vec;

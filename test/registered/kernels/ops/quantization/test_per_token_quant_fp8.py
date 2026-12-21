@@ -54,15 +54,14 @@ def test_per_token_quant_fp8_is_bit_exact(dtype, dispatch, hidden_dim):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("dispatch", ["cta", "warp"])
 def test_per_token_quant_fp8_zero_rows_are_bit_exact(dtype, dispatch):
-    """Zero-scale behavior differs by legacy dispatch and must remain unchanged."""
+    """All-zero rows must produce zero FP8 codes and a zero scale on both paths."""
     num_tokens = 1 if dispatch == "cta" else _warp_dispatch_num_tokens()
     input = torch.zeros((num_tokens, 512), dtype=dtype, device="cuda")
 
-    actual_output, actual_scale = _run_impl(input, use_jit=True)
-    expected_output, expected_scale = _run_impl(input, use_jit=False)
+    output, scale = _run_impl(input, use_jit=True)
 
-    _assert_bitwise_equal(actual_scale, expected_scale)
-    _assert_bitwise_equal(actual_output, expected_output)
+    _assert_bitwise_equal(scale, torch.zeros_like(scale))
+    _assert_bitwise_equal(output, torch.zeros_like(output))
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
