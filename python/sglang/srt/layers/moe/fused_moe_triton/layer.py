@@ -453,6 +453,7 @@ class FusedMoE(torch.nn.Module):
         quant_method: Optional[FusedMoEMethodBase] = None,
         uses_expert_location: bool = True,
         allow_fp8_blockwise_tail: bool = False,
+        host_backed_weights: bool = False,
     ):
         super().__init__()
         if params_dtype is None:
@@ -508,6 +509,7 @@ class FusedMoE(torch.nn.Module):
         self._has_fused_shared = num_fused_shared_experts > 0
         # Set by the quant method when it repacks experts for MegaMoE.
         self._mega_moe_weights_built = False
+        self._mega_moe_sm90_mxfp4 = False
         self._mega_moe_nvfp4 = False
         self._mega_moe_trtllm_layout = False
         # Read at construction: the model's MoE choices carry the draft's own value.
@@ -577,6 +579,21 @@ class FusedMoE(torch.nn.Module):
         self.weight_load_method = None
         server_args = get_server_args()
         kt_config = create_kt_config_from_server_args(server_args, layer_id)
+        if host_backed_weights and (
+            kt_config is not None or get_exec().moe.enable_paged_experts
+        ):
+            raise ValueError(
+                f"Host-backed experts (rank={self.moe_ep_rank}, layer={layer_id}) "
+                "cannot be combined with paged experts or KT-EP."
+            )
+        a2a_backend = get_moe_a2a_backend()
+        if host_backed_weights and (
+            a2a_backend.is_megamoe() or a2a_backend.is_flashinfer_megamoe()
+        ):
+            raise ValueError(
+                f"Host-backed experts (rank={self.moe_ep_rank}, layer={layer_id}) "
+                f"cannot be combined with --moe-a2a-backend {a2a_backend.value!r}."
+            )
         if kt_config is not None:
             if self.quant_method is not None:
                 gpu_method = self.quant_method
@@ -647,6 +664,13 @@ class FusedMoE(torch.nn.Module):
         )
         self.supports_deferred_finalize = False
 
+        # Under torch.device("meta") (e.g. structural signatures), keep meta tensors
+        # without querying CUDA or allocating pinned host memory.
+        self._has_host_backed_weights = (
+            host_backed_weights and torch.get_default_device().type != "meta"
+        )
+        self._host_backed_weights: Dict[str, torch.Tensor] = {}
+
         self.quant_method.create_weights(
             layer=self,
             num_experts=self.num_local_experts,
@@ -661,6 +685,16 @@ class FusedMoE(torch.nn.Module):
             with_bias=with_bias,
             moe_intermediate_size=intermediate_size,
         )
+        if self._has_host_backed_weights and set(self._host_backed_weights) != {
+            "w13_weight",
+            "w2_weight",
+        }:
+            raise RuntimeError(
+                f"Host-backed experts (rank={self.moe_ep_rank}, "
+                f"layer={layer_id}): quant method "
+                f"{type(self.quant_method).__name__} did not allocate "
+                "host-backed w13_weight and w2_weight."
+            )
 
         _validate_gluon_quant_method(self, self.quant_method)
         self.quant_method.create_moe_runner(self, self.moe_runner_config)
@@ -1902,10 +1936,11 @@ class FusedMoE(torch.nn.Module):
             return forward_fuseep(self, hidden_states, topk_output)
         if is_in_tc_piecewise_cuda_graph():
             if TopKOutputChecker.format_is_bypassed(topk_output) and (
-                topk_output.expert_location_dispatch_info is not None
+                topk_output.needs_select_experts
                 or topk_output.num_token_non_padded is not None
             ):
-                # The opaque logits-only op cannot carry padding or placement metadata.
+                # The opaque logits-only op carries neither the padding bound nor the
+                # full TopK config that select_experts needs.
                 return self.forward_impl(
                     hidden_states, topk_output, pre_quant_input=pre_quant_input
                 )
