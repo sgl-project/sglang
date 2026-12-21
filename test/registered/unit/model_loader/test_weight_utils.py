@@ -125,8 +125,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_missing_shard_raises(self):
-        # Index lists two shards, only one on disk (interrupted download).
+    def _write_two_shard_index(self):
         _write_index(
             self.folder,
             {
@@ -134,6 +133,18 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
                 "w2": "model-00002-of-00002.safetensors",
             },
         )
+
+    def _filter_transformer(self, files, folder):
+        return filter_duplicate_safetensors_files(
+            hf_weights_files=files,
+            hf_folder=folder,
+            index_file=os.path.join(self.folder, INDEX_NAME),
+            allow_patterns=["transformer/*.safetensors"],
+        )
+
+    def test_missing_shard_raises(self):
+        # Index lists two shards, only one on disk (interrupted download).
+        self._write_two_shard_index()
         present = _touch(self.folder, "model-00001-of-00002.safetensors")
 
         with self.assertRaises(RuntimeError) as cm:
@@ -146,13 +157,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
 
     def test_complete_checkpoint_filters_non_indexed(self):
         # All indexed shards present; a non-indexed duplicate is still filtered out.
-        _write_index(
-            self.folder,
-            {
-                "w1": "model-00001-of-00002.safetensors",
-                "w2": "model-00002-of-00002.safetensors",
-            },
-        )
+        self._write_two_shard_index()
         shard1 = _touch(self.folder, "model-00001-of-00002.safetensors")
         shard2 = _touch(self.folder, "model-00002-of-00002.safetensors")
         extra = _touch(self.folder, "consolidated.safetensors")
@@ -182,12 +187,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
         for folder in (self.folder, "s3://bucket/model"):
             with self.subTest(folder=folder):
                 transformer = os.path.join(folder, shard)
-                result = filter_duplicate_safetensors_files(
-                    hf_weights_files=[transformer],
-                    hf_folder=folder,
-                    index_file=os.path.join(self.folder, INDEX_NAME),
-                    allow_patterns=["transformer/*.safetensors"],
-                )
+                result = self._filter_transformer([transformer], folder)
                 self.assertEqual(result, [transformer])
 
     def test_missing_shard_inside_allow_patterns_raises(self):
@@ -209,12 +209,7 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
                     RuntimeError, r"model-00002-of-00002\.safetensors"
                 ),
             ):
-                filter_duplicate_safetensors_files(
-                    hf_weights_files=[os.path.join(folder, shard)],
-                    hf_folder=folder,
-                    index_file=os.path.join(self.folder, INDEX_NAME),
-                    allow_patterns=["transformer/*.safetensors"],
-                )
+                self._filter_transformer([os.path.join(folder, shard)], folder)
 
     def test_local_index_allows_subset_of_existing_shards(self):
         _write_index(

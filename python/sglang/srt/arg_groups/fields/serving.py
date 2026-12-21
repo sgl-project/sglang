@@ -195,7 +195,7 @@ class Serving(msgspec.Struct):
     ] = None
     trust_request_chat_template: A[
         bool,
-        "Allow a request to override the server chat template via its chat_template_kwargs. Off by default for safety.",
+        "Allow a request to replace the server chat template via its chat_template_kwargs, on every route that renders one. The server then renders any Jinja template a client sends, so enable it only when every client is trusted. Off by default for safety.",
     ] = False
     hf_chat_template_name: A[
         Optional[str],
@@ -276,7 +276,7 @@ class Serving(msgspec.Struct):
     ] = None
     allow_auto_truncate: A[
         bool,
-        "Allow automatically truncating requests that exceed the maximum input length instead of returning an error.",
+        "Allow automatically truncating requests that exceed the maximum input length instead of returning an error. Not supported with PD disaggregation.",
     ] = False
 
     # -------------------------------------------------------------------------
