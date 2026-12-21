@@ -913,7 +913,11 @@ def triton_scaled_mm(
         elif next_power_of_2_M <= 128:
             tile_shape = (64, 128, 128)
         else:
-            tile_shape = (128, 128, 128)
+            # A 128x128 accumulator spills registers at 4 warps,
+            # and BLOCK_SIZE_K=128 still spills on row-major weights at 8 warps.
+            tile_shape = (128, 128, 64)
+            if num_warps is None:
+                num_warps = 8
         block_size_m, block_size_n, block_size_k = tile_shape
     # else: use the block_size_{m,n,k} the caller passed (e.g. a tuned config).
 
