@@ -26,6 +26,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor as logits_module
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.model_loader.utils import set_default_torch_dtype
@@ -1991,13 +1992,27 @@ EPLB_EXPERTS, EPLB_TOPK, EPLB_HIDDEN, EPLB_WORLD = 16, 8, 32, 8
 
 def _counting_gate(monkeypatch, rank):
     """An Inkling2Gate as InklingExpertPlacement leaves it on group rank `rank`, routed on CPU by route_topk's
-    counts contract (+1 per routed (row, expert); the kernel's own check is test_route_topk_counts_routed_rows)."""
+    counts contract (+1 per routed (row, expert); with count_rows, only the rows below it and only when it reaches
+    count_min_rows; the kernel's own checks are test_route_topk_counts_routed_rows and _only_real_rows)."""
 
-    def route_topk(partials, bias, topk, route_scale, global_scale, counts=None):
+    def route_topk(
+        partials,
+        bias,
+        topk,
+        route_scale,
+        global_scale,
+        counts=None,
+        count_rows=None,
+        count_min_rows=0,
+    ):
         logits = partials.sum(0)
         ids = (logits.sigmoid() + bias).topk(topk, dim=1).indices.to(torch.int32)
         if counts is not None:
-            counts += torch.bincount(ids.flatten(), minlength=counts.numel()).int()
+            live = ids
+            if count_rows is not None:
+                real = int(count_rows)
+                live = ids[:real] if real >= count_min_rows else ids[:0]
+            counts += torch.bincount(live.flatten(), minlength=counts.numel()).int()
         return logits, ids, torch.full(ids.shape, 1.0 / topk)
 
     monkeypatch.setattr(moe, "route_topk", route_topk)
@@ -2043,6 +2058,78 @@ def test_eplb_gate_counts_sequence_parallel_blocks(
     else:
         gate(x)
     assert int(gate.eplb_counts.sum()) == (rows * EPLB_TOPK if counted else 0)
+
+
+@contextmanager
+def _forward_with_real_rows(real):
+    """The forward context of a captured prefill graph: num_token_non_padded is the step's real row count (a device
+    scalar), or None where the forward carries none."""
+    bound = None if real is None else torch.tensor(real, dtype=torch.int32)
+    ctx = ForwardContext(attn_backend=None, moe_num_token_non_padded=lambda: bound)
+    with forward_context(ctx):
+        yield
+
+
+@pytest.mark.parametrize(
+    "bucket_extra, real_offset",
+    [
+        (0, 0),  # a full bucket at the minimum
+        (512, 108),  # real rows, then padding up to the next bucket
+        (512, 0),  # exactly the minimum, padded
+        (512, -1),  # one row under it: not counted
+        (0, -492),  # a smaller step in the minimum's own bucket: not counted
+        (512, None),  # a forward with no row bound counts every row
+    ],
+)
+def test_eplb_gate_counts_only_real_rows(monkeypatch, bucket_extra, real_offset):
+    """A captured prefill graph routes its whole bucket, padding rows included. The gate counts only the step's real
+    rows, and only when they reach COUNT_MIN_TOKENS: the router counts exactly what on_forward_end adds to the refit's
+    tokens, near the boundary and away from it."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    minimum = eplb.COUNT_MIN_TOKENS
+    bucket = minimum + bucket_extra
+    real = bucket if real_offset is None else minimum + real_offset
+    gate = _counting_gate(monkeypatch, rank=0)
+    with _forward_with_real_rows(None if real_offset is None else real):
+        gate(torch.randn(bucket, EPLB_HIDDEN))
+    counted = int(gate.eplb_counts.sum()) // EPLB_TOPK
+    assert counted == (real if real >= minimum else 0)
+
+    p = _placement_stub(monkeypatch)
+    p.started = True
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND, input_ids=torch.empty(real)
+    )
+    p.on_forward_end(batch)
+    assert p.tokens == counted
+
+
+def test_eplb_warm_counting_covers_the_real_rows_variant(monkeypatch):
+    """The warm-up runs the counting router for a forward that carries the step's real rows and one that does not,
+    at both row residues, so neither compiles on a request; the gate's counts are left as they were."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    gate = _counting_gate(monkeypatch, rank=3)
+    counts = gate.eplb_counts
+    route_topk, seen = moe.route_topk, []
+
+    def spy(partials, *args, **kwargs):
+        seen.append((partials.shape[1], kwargs.get("count_rows") is not None))
+        return route_topk(partials, *args, **kwargs)
+
+    monkeypatch.setattr(moe, "route_topk", spy)
+    placement = SimpleNamespace(moes=[SimpleNamespace(gate=gate)], device="cpu")
+    eplb.InklingExpertPlacement._warm_counting(placement)
+    minimum = eplb.COUNT_MIN_TOKENS
+    assert sorted(seen) == [
+        (minimum, False),
+        (minimum, True),
+        (minimum + 1, False),
+        (minimum + 1, True),
+    ]
+    assert gate.eplb_counts is counts and not gate.eplb_counting
+    assert int(counts.sum()) == 0
 
 
 def _eplb_model(encoder_only=False):

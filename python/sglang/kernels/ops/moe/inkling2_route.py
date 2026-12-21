@@ -36,6 +36,9 @@ def _route_topk(
     RENORM: tl.constexpr,
     Counts=None,
     COUNT: tl.constexpr = False,
+    CountRows=None,
+    COUNT_BOUND: tl.constexpr = False,
+    COUNT_MIN_ROWS: tl.constexpr = 0,
     USE_PDL: tl.constexpr = False,
 ):
     if USE_PDL:
@@ -49,8 +52,14 @@ def _route_topk(
         # routed rows per expert, for Inkling-2's dynamic expert placement (inkling2_eplb)
         tl.debug_barrier()
         slots = tl.arange(0, TOPK_POW2)
+        live = slots < TOPK
+        if COUNT_BOUND:
+            # The step's real rows, read on device: rows of a padded graph bucket past them are not traffic, and a
+            # step with fewer than COUNT_MIN_ROWS real rows is not counted at all.
+            real = tl.load(CountRows)
+            live = live & (tl.program_id(0) < real) & (real >= COUNT_MIN_ROWS)
         ids = tl.load(Ids + tl.program_id(0) * TOPK + slots, slots < TOPK, other=0)
-        tl.atomic_add(Counts + ids, 1, mask=slots < TOPK, sem="relaxed")
+        tl.atomic_add(Counts + ids, 1, mask=live, sem="relaxed")
 
 
 @triton.jit
@@ -127,16 +136,27 @@ def _logsigmoid_renorm8(logits, slots):
     return libdevice.exp(log_probs - (max_log_probs + libdevice.log(total)))
 
 
-def route_topk(partials, bias, topk, route_scale=None, global_scale=None, counts=None):
+def route_topk(
+    partials,
+    bias,
+    topk,
+    route_scale=None,
+    global_scale=None,
+    counts=None,
+    count_rows=None,
+    count_min_rows=0,
+):
     """Sum the router's split-K partials in group order, then sigmoid, bias, and
     stable top-k. With route_scale (top-8 only), also return the
     renorm_topk_logits_scaled weights. counts (int32, one per expert) gains 1 per
-    routed row."""
+    routed row; with count_rows (a device integer holding the step's real rows),
+    only rows below it count, and only when it is at least count_min_rows."""
     groups, m, n = partials.shape
     logits = torch.empty((m, n), device=partials.device, dtype=torch.float32)
     ids = torch.empty((m, topk), device=partials.device, dtype=torch.int32)
     fuse_renorm = route_scale is not None
     assert not fuse_renorm or topk == 8
+    bounded = counts is not None and count_rows is not None
     weights = (
         torch.empty((m, topk), device=partials.device, dtype=torch.float32)
         if fuse_renorm
@@ -161,6 +181,9 @@ def route_topk(partials, bias, topk, route_scale=None, global_scale=None, counts
             fuse_renorm,
             counts,
             counts is not None,
+            CountRows=count_rows if bounded else None,
+            COUNT_BOUND=bounded,
+            COUNT_MIN_ROWS=count_min_rows if bounded else 0,
             enable_fp_fusion=False,
             **({"USE_PDL": True, "launch_pdl": True} if PDL else {}),
         )
