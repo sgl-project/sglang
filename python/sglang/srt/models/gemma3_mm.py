@@ -191,7 +191,9 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
 
     def pad_input_ids(self, input_ids: array, image_inputs: MultimodalInputs) -> array:
         """Pad input IDs with image tokens."""
-        # Get special token IDs
+        # prepare_attn_masks builds bidirectional blocks for images that
+        # start in this forward. A later chunk cannot complete the block.
+        image_inputs.requires_atomic_image_spans = True
         im_start_id: int = image_inputs.im_start_id
         im_end_id: int = image_inputs.im_end_id
 

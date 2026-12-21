@@ -801,6 +801,9 @@ class MultimodalInputs:
     # LLaVA models: the start position of each padded image
     image_offsets: Optional[List[int]] = None
 
+    # Only models with bidirectional attention within an image opt in.
+    requires_atomic_image_spans: bool = False
+
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
         if self.mrope_position_delta_device_cache is None:
@@ -968,6 +971,7 @@ class MultimodalInputs:
         return image_tokens, audio_tokens, video_tokens
 
     def merge(self, other: MultimodalInputs):
+        self.requires_atomic_image_spans |= other.requires_atomic_image_spans
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
 
