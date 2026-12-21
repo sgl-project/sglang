@@ -601,6 +601,9 @@ _VALUE_TOOL = _tool(
         "untyped": {},
         "nullable_s": {"type": ["string", "null"]},
         "nullable_i": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        "false_or_str": {"anyOf": [False, {"type": "string"}]},
+        "str_or_false": {"oneOf": [{"type": "string"}, False]},
+        "true_or_str": {"anyOf": [True, {"type": "string"}]},
         "int_or_str": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
         "str_or_int": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
         "int_or_bool": {"anyOf": [{"type": "integer"}, {"type": "boolean"}]},
@@ -643,6 +646,9 @@ _VALUE_TOOL = _tool(
 
 # (parameter, raw value, decoded argument)
 VALUES = [
+    ("false_or_str", "42", "42"),
+    ("str_or_false", "true", "true"),
+    ("true_or_str", "42", 42),
     ("s", "null", "null"),
     ("s", "NULL", "NULL"),
     ("s", "True", "True"),

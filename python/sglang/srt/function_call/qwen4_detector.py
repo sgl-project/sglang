@@ -139,6 +139,9 @@ def _schema_types(
     the type. Every keyword of the schema narrows the result, so a ``$ref`` is
     read together with its siblings and ``allOf`` is the intersection of its
     branches. A reference that cannot be resolved constrains nothing."""
+    if schema is False:
+        # The false schema admits no types. None would allow any type in a union.
+        return frozenset()
     if not isinstance(schema, dict):
         return None
     constraints: list[Optional[frozenset[str]]] = []
