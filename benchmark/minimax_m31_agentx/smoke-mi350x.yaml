@@ -1,0 +1,81 @@
+schema: 2
+base:
+  name: minimax-m31-mi350x-v45-smoke
+  resources:
+    gpu_type: mi350x
+    gpus_per_node: 8
+  frontend:
+    type: sglang
+    enable_multiple_frontends: false
+  observability:
+    enabled: false
+    tachometer:
+      enabled: false
+  engine:
+    type: sglang
+    repo: '@recipe.repo'
+    ref: '@recipe.ref'
+  health_check:
+    max_attempts: 1440
+    interval_seconds: 5
+  roles:
+    agg:
+      nodes: 1
+      args:
+        served-model-name: amd/MiniMax-M3.1-Flash-Quark-MXFP4
+        trust-remote-code: true
+        language-model-only: true
+        reasoning-parser: minimax-m3
+        tool-call-parser: minimax-m3
+        speculative-algorithm: DSPARK
+        speculative-dspark-block-size: 7
+        speculative-use-block-verification: true
+        speculative-draft-kv-cache-dtype: fp8_e4m3
+        cuda-graph-backend-prefill: breakable
+        cuda-graph-max-bs-prefill: 2048
+        schedule-policy: uniboost
+        tokenizer-worker-num: 8
+        watchdog-timeout: 3600
+        enable-metrics: true
+        fp8-gemm-backend: aiter
+        tensor-parallel-size: 4
+        chunked-prefill-size: 32768
+        max-running-requests: 4
+        cuda-graph-max-bs-decode: 4
+        cuda-graph-bs-decode:
+        - 1
+        - 2
+        - 3
+        - 4
+        mem-fraction-static: 0.8
+        enable-hierarchical-cache: true
+        hicache-size: 32
+        hicache-write-policy: write_back
+        revision: f5eedd7748646371ac11d123f2aae0abd92be63c
+      env:
+        PYTHONNOUSERSITE: '1'
+        PYTHONUNBUFFERED: '1'
+        SGLANG_TIMEOUT_KEEP_ALIVE: '1800'
+        SGLANG_USE_AITER: '1'
+        SGLANG_SET_CPU_AFFINITY: '0'
+        TORCH_BLAS_PREFER_HIPBLASLT: '0'
+        RAYON_NUM_THREADS: '8'
+        HSA_USERPTR_FOR_PAGED_MEM: '0'
+        HSA_NO_SCRATCH_RECLAIM: '0'
+        DEBUG_HIP_DYNAMIC_QUEUES: '0'
+        DEBUG_HIP_IGNORE_STREAM_PRIORITY: '0'
+        SGLANG_ROCM_RUNTIME_RESERVE_GB: '10'
+        PYTORCH_HIP_ALLOC_CONF: garbage_collection_threshold:0.95
+        ROCM_QUICK_REDUCE_QUANTIZATION: NONE
+        SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS: '1'
+        HSA_DISABLE_COREDUMP_ON_EXCEPTION: '1'
+      workers: 1
+      gpus: 4
+  model:
+    path: hf:amd/MiniMax-M3.1-Flash-Quark-MXFP4
+    precision: fp4
+
+override_tp4:
+  roles:
+    agg:
+      gpus: 4
