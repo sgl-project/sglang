@@ -303,16 +303,11 @@ def get_default_config(
     return config
 
 
-# Triton (major, minor) families for which the gfx950 int4 W4A16 defaults below
-# are enabled. This is a family gate, not a list of builds: every 3.9 patch,
-# dev or fork build passes it. The defaults were measured on the ROCm build
-# 3.9.0+git0a6e13e6 only; they are not known to be optimal on other 3.9
-# builds. 3.8 and other families keep get_default_config (ROCM-33951).
+# gfx950 int4 defaults apply only to the measured Triton 3.9 family.
 _HIP_INT4_W4A16_TRITON_FAMILIES = ((3, 9),)
 
-# (E, top_k, (w1 N, w1 K), (w2 N, w2 K)), logical K, on which those defaults
-# were measured: Kimi-K2.5 / Kimi-K2.6 routed experts (hidden 7168, moe
-# intermediate 2048, 384 experts, top-8, int4 group 32) at TP4 and TP8.
+# Measured Kimi-K2.5/K2.6 group-32 shapes, with logical K:
+# (E, top_k, (w1 N, w1 K), (w2 N, w2 K)).
 _HIP_INT4_W4A16_MEASURED_SHAPES = frozenset(
     {
         (384, 8, (1024, 7168), (7168, 512)),  # TP4
@@ -326,13 +321,6 @@ def _parse_triton_major_minor(version: str) -> Optional[Tuple[int, int]]:
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-@functools.lru_cache(maxsize=1)
-def _is_gfx950() -> bool:
-    if not _is_hip:
-        return False
-    return torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950")
-
-
 def _hip_int4_w4a16_defaults_eligible(
     E: int,
     top_k: int,
@@ -342,12 +330,9 @@ def _hip_int4_w4a16_defaults_eligible(
     block_shape: Optional[List[int]],
     has_zp: Optional[bool],
 ) -> bool:
-    """Whether _get_hip_int4_w4a16_default_configs applies.
+    """Restrict untuned defaults to measured symmetric int4 shapes on gfx950.
 
-    Only the measured scope: HIP gfx950, a Triton 3.9-family build, grouped
-    int4 W4A16 with group size 32 and no zero points (symmetric, GPTQ-style),
-    one of the measured expert shapes, deterministic inference off. has_zp is
-    None when the caller does not know; that keeps the previous policy.
+    Unknown zero-point presence preserves the existing policy.
     """
     return (
         _is_hip
@@ -360,20 +345,16 @@ def _hip_int4_w4a16_defaults_eligible(
         and not get_exec().deterministic.enable_deterministic_inference
         and _parse_triton_major_minor(triton.__version__)
         in _HIP_INT4_W4A16_TRITON_FAMILIES
-        and _is_gfx950()
+        and _is_gfx95
     )
 
 
 def _get_hip_int4_w4a16_default_configs(
     M: int, E: int
 ) -> Tuple[Dict[str, int], Dict[str, int]]:
-    """Untuned (up, down) configs for int4 W4A16 group-32 MoE on gfx950.
+    """Return independent untuned up/down configs within the eligible scope.
 
-    Only for the scope _hip_int4_w4a16_defaults_eligible accepts, and only
-    when no tuned config file applies. With the packed-once int4 load, one
-    warp (and mostly one stage) beat the generic 4-warp/2-stage default at
-    every measured M. Both configs share BLOCK_SIZE_M, as the two GEMMs share
-    one moe_align_block_size sort. New dicts on every call.
+    Both GEMMs share the token sort, so their BLOCK_SIZE_M must match.
     """
     small = {
         "BLOCK_SIZE_M": 16,

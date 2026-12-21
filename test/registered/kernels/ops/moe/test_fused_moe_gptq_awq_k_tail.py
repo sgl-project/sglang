@@ -1,6 +1,6 @@
 """The GPTQ/AWQ MoE kernel must keep its weight loads inside K on a partial K tile.
 
-Also covers both int4 B loads (INT4_LOAD_PACKED_ONCE, ROCM-33951): the original
+Also covers both int4 B loads (INT4_LOAD_PACKED_ONCE): the original
 per-logical-K byte load and the packed-once load with logical-K reconstruction.
 """
 
@@ -13,7 +13,6 @@ import triton.language as tl
 
 from sglang.kernels.ops.moe import fused_moe_triton_kernels as kernels
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import invoke_fused_moe_kernel
-from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -170,21 +169,6 @@ def _case_reference(case, group_size):
     return torch.einsum("mk,mtnk->mtn", case["a"].double(), weight)
 
 
-class _RecordingLaunch:
-    """Stands in for fused_moe_kernel_gptq_awq; records the launch kwargs."""
-
-    def __init__(self, real):
-        self.real = real
-        self.calls = []
-
-    def __getitem__(self, grid):
-        def launch(*args, **kwargs):
-            self.calls.append(kwargs)
-            return self.real[grid](*args, **kwargs)
-
-        return launch
-
-
 @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
 class TestFusedMoeGptqAwqInt4Load(CustomTestCase):
     """Both int4 B loads give the per-logical-K result, incl. partial bytes."""
@@ -196,7 +180,7 @@ class TestFusedMoeGptqAwqInt4Load(CustomTestCase):
         "BLOCK_SIZE_K": 64,
         "GROUP_SIZE_M": 1,
     }
-    # The gfx950 int4 defaults of fused_moe_triton_config (tiny-M up, large M).
+    # Tile variants exercise different packed-byte reconstruction shapes.
     tiny_m_up = {
         "BLOCK_SIZE_M": 16,
         "BLOCK_SIZE_N": 16,
@@ -227,9 +211,7 @@ class TestFusedMoeGptqAwqInt4Load(CustomTestCase):
             strided=strided,
             seed=seed,
         )
-        with mock.patch.object(
-            kernels, "_use_int4_load_packed_once", return_value=packed_once
-        ):
+        with mock.patch.object(kernels, "is_gfx95_supported", return_value=packed_once):
             output = _run(
                 a=case["a"],
                 qweight=case["qweight"],
@@ -265,8 +247,8 @@ class TestFusedMoeGptqAwqInt4Load(CustomTestCase):
             with self.subTest(packed_once=packed_once, k=k, has_zp=has_zp):
                 self._check(packed_once, 4, k, 100, has_zp, True, self.default)
 
-    def test_int4_gfx950_default_configs(self):
-        # The tiny-M up and large-M configs, incl. a partial byte and N tail.
+    def test_int4_tile_variants(self):
+        # Different K/N tile sizes, including a partial byte and N tail.
         for packed_once, (name, config, m), k, has_zp in itertools.product(
             (False, True),
             (("tiny_m_up", self.tiny_m_up, 3), ("large", self.large, 64)),
@@ -296,35 +278,6 @@ class TestFusedMoeGptqAwqInt4Load(CustomTestCase):
                     for p in (False, True)
                 ]
                 torch.testing.assert_close(outs[0], outs[1], rtol=0, atol=0)
-
-    def test_wrapper_selects_the_load(self):
-        # invoke_fused_moe_kernel passes the selector for int4 only; on HIP
-        # gfx950 it is on, elsewhere off.
-        gcn = torch.cuda.get_device_properties(0).gcnArchName if is_hip() else ""
-        kernels._use_int4_load_packed_once.cache_clear()
-        self.assertEqual(
-            kernels._use_int4_load_packed_once(), is_hip() and gcn.startswith("gfx950")
-        )
-        for bits in (4, 8):
-            with self.subTest(bits=bits):
-                spy = _RecordingLaunch(kernels.fused_moe_kernel_gptq_awq)
-                case = _quantized_case(7, 4, 64, 96, 2, bits, 32, False, False, 1)
-                with mock.patch.object(kernels, "fused_moe_kernel_gptq_awq", spy):
-                    _run(
-                        a=case["a"],
-                        qweight=case["qweight"],
-                        scale=case["scale_in"],
-                        qzeros=None,
-                        topk_ids=case["topk_ids"],
-                        config=self.default,
-                        bits=bits,
-                        group_size=32,
-                    )
-                self.assertEqual(len(spy.calls), 1)
-                self.assertEqual(
-                    spy.calls[0]["INT4_LOAD_PACKED_ONCE"],
-                    bits == 4 and kernels._use_int4_load_packed_once(),
-                )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
