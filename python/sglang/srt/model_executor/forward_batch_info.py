@@ -1197,9 +1197,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if batch.mamba_track_seqlens_cpu is not None
                 else None
             ),
-            mamba_cow_src_indices=batch.mamba_cow_src_indices,
-            mamba_cow_dst_indices=batch.mamba_cow_dst_indices,
-            mamba_clear_indices=batch.mamba_clear_indices,
+            mamba_cow_src_indices=batch.pending_state_init.cow_sources,
+            mamba_cow_dst_indices=batch.pending_state_init.cow_destinations,
+            mamba_clear_indices=batch.pending_state_init.clear_indices,
             encoder_lens=batch.encoder_lens,
             encoder_out_cache_loc=batch.encoder_out_cache_loc,
             input_embeds=batch.input_embeds,

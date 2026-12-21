@@ -678,9 +678,10 @@ class TestRunningDecodeReservation(CustomTestCase):
                 result = adder.add_one_req(
                     waiting, has_chunked_req=False, truncation_align_size=None
                 )
+                self.assertEqual(result.admitted, should_admit)
                 self.assertEqual(bool(adder.can_run_list), should_admit)
                 if not should_admit:
-                    self.assertEqual(result, AddReqResult.NO_TOKEN)
+                    self.assertEqual(result.scan_verdict, AddReqResult.NO_TOKEN)
 
     def test_next_pass_reserves_running_window_growth(self):
         # The last pass admitted A, which now decodes. The tree owns A's prompt
@@ -723,7 +724,8 @@ class TestRunningDecodeReservation(CustomTestCase):
                 result = adder(allocator, cache, []).add_one_req(
                     running, has_chunked_req=False, truncation_align_size=None
                 )
-                self.assertEqual(result, AddReqResult.CONTINUE)
+                self.assertTrue(result.admitted)
+                self.assertEqual(result.scan_verdict, AddReqResult.CONTINUE)
                 # A's prefill ran: the tree took its prompt and A sampled a token.
                 self.assertIsNotNone(allocator.alloc(prompt))
                 running.kv.req_pool_idx = 0
@@ -735,9 +737,10 @@ class TestRunningDecodeReservation(CustomTestCase):
                 result = next_pass.add_one_req(
                     request("B"), has_chunked_req=False, truncation_align_size=None
                 )
+                self.assertEqual(result.admitted, should_admit)
                 self.assertEqual(bool(next_pass.can_run_list), should_admit)
                 if not should_admit:
-                    self.assertEqual(result, AddReqResult.NO_TOKEN)
+                    self.assertEqual(result.scan_verdict, AddReqResult.NO_TOKEN)
 
     def test_running_windows_cover_what_retirement_still_adds(self):
         # Each running reservation covers future retirement, with and without a
