@@ -9,7 +9,7 @@
 //! the fewest KV tokens the rank is expected to hold by the engine's load
 //! feed, or the worker's ranks in turn.
 
-use crate::config::DpRankPolicy;
+use crate::config::{AffinityConfig, DpRankPolicy};
 use crate::state::load_monitor::engine_reported_load::RankLoad;
 use crate::workers::Worker;
 use sha2::{Digest, Sha256};
@@ -59,6 +59,32 @@ pub fn expected_rank_tokens(worker: &Worker, loads: &[RankLoad]) -> Vec<(u32, u6
                 load.rank,
                 load.num_tokens.saturating_add(held.saturating_mul(per_req)),
             )
+        })
+        .collect()
+}
+
+/// Drops ranks whose cached prefix falls below `affinity`'s hit thresholds,
+/// using the same block-ratio token estimate as worker-level cache affinity.
+/// Ranks in `remembered` (media-memory placements) stay exempt from the
+/// absolute token floor while still respecting `min_match_ratio`.
+pub fn filter_prefix_depths(
+    depths: &[(u32, usize)],
+    remembered: &[u32],
+    query_blocks: usize,
+    input_tokens: u64,
+    affinity: &AffinityConfig,
+) -> Vec<(u32, usize)> {
+    if query_blocks == 0 {
+        return Vec::new();
+    }
+    let query_blocks = query_blocks as u64;
+    depths
+        .iter()
+        .copied()
+        .filter(|&(rank, depth)| {
+            let matched =
+                input_tokens.saturating_mul((depth as u64).min(query_blocks)) / query_blocks;
+            affinity.is_cache_hit(input_tokens, matched, remembered.contains(&rank))
         })
         .collect()
 }
@@ -156,6 +182,8 @@ mod tests {
             prefill_answers_alone: false,
             supports_pd_decode_image_sizes: false,
             mm_processor_fingerprint: None,
+            media_url_policy: None,
+            server_info_missing: false,
         };
         Worker::with_cb_config(spec, None, profile)
     }
@@ -290,5 +318,74 @@ mod tests {
         // its three queued requests count at the other rank's 1000 each.
         let loads = [reading(0, 0, 3, newer), reading(1, 5_000, 5, newer)];
         assert_eq!(expected_rank_tokens(&w, &loads), [(0, 3_000), (1, 10_000)]);
+    }
+    #[test]
+    fn short_shared_preamble_does_not_pin_rank_while_deep_continuation_does() {
+        let w = worker(4);
+        let affinity = AffinityConfig::default(); // min_matched_tokens = Some(1024)
+        let _busy = [0, 1, 3].map(|rank| w.dp_rank_guard(rank));
+
+        // 2/32 blocks of 2048 tokens = 128 tokens (< 1024): filtered out, so the
+        // busy rank holding the shared preamble does not magnetize new sessions.
+        let shallow = filter_prefix_depths(&[(0, 2)], &[], 32, 2_048, &affinity);
+        assert!(shallow.is_empty());
+        assert_eq!(
+            select_dp_rank(&w, None, &shallow, None, &[], LEAST),
+            Some(2)
+        );
+
+        // 32/40 blocks of 2560 tokens = 2048 tokens (>= 1024): multi-turn
+        // continuation still pins to its owning rank.
+        let deep = filter_prefix_depths(&[(0, 32)], &[], 40, 2_560, &affinity);
+        assert_eq!(deep, [(0, 32)]);
+        assert_eq!(select_dp_rank(&w, None, &deep, None, &[], LEAST), Some(0));
+
+        // With min_matched_tokens = 0, even a single-block hit still pins.
+        let zero_floor = AffinityConfig {
+            cache_affinity_min_matched_tokens: Some(0),
+            ..AffinityConfig::default()
+        };
+        assert_eq!(
+            filter_prefix_depths(&[(0, 1)], &[], 32, 2_048, &zero_floor),
+            [(0, 1)]
+        );
+    }
+
+    #[test]
+    fn filter_prefix_depths_matches_worker_thresholds_and_media_exemption() {
+        let default = AffinityConfig::default();
+
+        // Partial tail-block parity with worker-level cache affinity: 1026 tokens
+        // across 17 blocks (block_size = 64) estimates 16/17 -> 965 (< 1024), while
+        // 17/17 -> 1026 (>= 1024).
+        assert!(filter_prefix_depths(&[(0, 16)], &[], 17, 1_026, &default).is_empty());
+        assert_eq!(
+            filter_prefix_depths(&[(0, 17)], &[], 17, 1_026, &default),
+            [(0, 17)]
+        );
+
+        // Ratio floor drops matches above the token floor but below the ratio.
+        let with_ratio = AffinityConfig {
+            cache_affinity_min_match_ratio: Some(0.5),
+            ..default.clone()
+        };
+        assert!(filter_prefix_depths(&[(0, 20)], &[], 156, 10_000, &with_ratio).is_empty());
+        assert_eq!(
+            filter_prefix_depths(&[(0, 90)], &[], 94, 6_000, &with_ratio),
+            [(0, 90)]
+        );
+
+        // Remembered media placements bypass the 1024-token floor (4/5 of 160 = 128)
+        // while still respecting min_match_ratio (128 / 160 = 0.8 < 0.9).
+        let depths = [(0, 1), (1, 4)];
+        assert_eq!(
+            filter_prefix_depths(&depths, &[1], 5, 160, &default),
+            [(1, 4)]
+        );
+        let strict_ratio = AffinityConfig {
+            cache_affinity_min_match_ratio: Some(0.9),
+            ..default
+        };
+        assert!(filter_prefix_depths(&depths, &[1], 5, 160, &strict_ratio).is_empty());
     }
 }

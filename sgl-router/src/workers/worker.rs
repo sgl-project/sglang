@@ -59,6 +59,15 @@ pub struct EngineProfile {
     pub supports_pd_decode_image_sizes: bool,
     /// Multimodal preprocessing fingerprint reported by `/server_info`.
     pub mm_processor_fingerprint: Option<String>,
+    pub media_url_policy: Option<MediaUrlPolicy>,
+    pub server_info_missing: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct MediaUrlPolicy {
+    pub allowed_domains: Vec<String>,
+    pub allow_private: bool,
+    pub max_file_bytes: Option<u64>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -72,6 +81,8 @@ impl From<WireProtocol> for EngineProfile {
             prefill_answers_alone: false,
             supports_pd_decode_image_sizes: false,
             mm_processor_fingerprint: None,
+            media_url_policy: None,
+            server_info_missing: false,
         }
     }
 }
@@ -276,6 +287,8 @@ pub struct Worker {
     prefill_answers_alone: bool,
     supports_pd_decode_image_sizes: bool,
     mm_processor_fingerprint: Option<String>,
+    media_url_policy: Option<MediaUrlPolicy>,
+    server_info_missing: bool,
 }
 
 impl Worker {
@@ -300,6 +313,8 @@ impl Worker {
             prefill_answers_alone,
             supports_pd_decode_image_sizes,
             mm_processor_fingerprint,
+            media_url_policy,
+            server_info_missing,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -334,6 +349,8 @@ impl Worker {
             prefill_answers_alone,
             supports_pd_decode_image_sizes,
             mm_processor_fingerprint,
+            media_url_policy,
+            server_info_missing,
         }
     }
 
@@ -351,6 +368,14 @@ impl Worker {
 
     pub fn supports_inline_system(&self) -> bool {
         self.supports_inline_system
+    }
+
+    pub fn media_url_policy(&self) -> Option<&MediaUrlPolicy> {
+        self.media_url_policy.as_ref()
+    }
+
+    pub(crate) fn server_info_missing(&self) -> bool {
+        self.server_info_missing
     }
 
     /// Whether this prefill engine answers a request for at most one token by

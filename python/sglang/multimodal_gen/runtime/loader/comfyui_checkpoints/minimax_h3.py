@@ -7,10 +7,12 @@ the DiT's default HF weight loader must not run the grouped→concat reorder.
 """
 
 import os
+from collections.abc import Sequence
 
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTConfig
 from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints.spec import (
     ComfyUICheckpointSpec,
+    is_comfyui_single_file,
     register_comfyui_checkpoint,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -29,6 +31,21 @@ def _build_dit_config(server_args: ServerArgs) -> MiniMaxH3DiTConfig:
     if has_vsa_gate(getattr(server_args, "model_path", None)):
         dit_config.arch_config.has_gate_compress = True
     return dit_config
+
+
+def use_comfyui_qkv_layout_for_override(
+    arch_config, override_files: Sequence[str]
+) -> None:
+    """A single-file transformer override is a ComfyUI release in runtime QKV order.
+
+    ``--component-weights-paths.transformer`` keeps the HF pipeline, whose arch
+    config defaults to the grouped reorder; applying it to a ComfyUI file
+    scrambles every attention layer. ``override_files`` is the resolved weight
+    set, so Hub references and ``~`` paths are checked as the local files they
+    download or expand to.
+    """
+    if len(override_files) == 1 and is_comfyui_single_file(override_files[0]):
+        arch_config.qkv_checkpoint_grouped = False
 
 
 def has_vsa_gate(path: str | None) -> bool:
