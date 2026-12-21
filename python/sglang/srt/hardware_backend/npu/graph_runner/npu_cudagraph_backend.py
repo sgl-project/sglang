@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import numpy as np
 import torch
@@ -49,10 +50,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+@dataclass(eq=False)
+class _GraphSlot:
+    # Identity, not tensor equality, identifies an in-flight update.
+    graph: Any
+    output: Any
+    fence: Optional[Any] = None
+
+
+@dataclass
+class _GraphEntry:
+    slots: list[_GraphSlot]
+    cursor: int = 0
+
+    @property
+    def current_slot(self) -> _GraphSlot:
+        return self.slots[self.cursor]
+
+    def advance(self) -> None:
+        self.cursor = (self.cursor + 1) % len(self.slots)
+
+
 class NPUCudaGraphBackend(BaseGraphBackend):
-    """One torch.npu.NPUGraph per shape; attention metadata captured
-    inside the graph. replay_with_input_update substitutes fresh
-    seq_lens without re-recording."""
+    """Capture one NPUGraph per shape, or two for ping-pong host updates."""
 
     def __init__(
         self,
@@ -61,8 +81,11 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         enable_memory_saver: bool = False,
     ) -> None:
         self._decode_runner = cuda_graph_runner
-        self._graphs: Dict[Any, Any] = {}
-        self._outputs: Dict[Any, Any] = {}
+        self._pingpong_enabled = envs.SGLANG_NPU_GRAPH_PINGPONG.get()
+        self._async_update_enabled = (
+            self._pingpong_enabled and envs.SGLANG_NPU_GRAPH_ASYNC_UPDATE.get()
+        )
+        self._entries: dict[ShapeKey, _GraphEntry] = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
@@ -72,16 +95,18 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
         )
-        # Reuse one device-bound worker for graph input updates.
+        # Keep max_workers=1: torch_npu.NPUGraph.update() dispatches host tiling
+        # on a shared update_stream, so >1 concurrent update worker triggers ACL
+        # error 107033 (update stream busy).
         self._update_executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="npu-graph-update",
             initializer=self._device_module.set_device,
             initargs=(self._device_id,),
         )
-        # Event of the last replay; the next rebind waits on it so the device is
-        # done reading the host-side seq_lens array before we rewrite it.
+        # Preserve the original cross-shape fence for single-slot updates.
         self._rebind_fence = None
+        self._pending_updates: dict[_GraphSlot, Future] = {}
 
     @property
     def supports_shared_read_events(self) -> bool:
@@ -444,8 +469,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
-        graph = torch.npu.NPUGraph()
-
         graph_ctx: Callable[..., AbstractContextManager]
         if (
             self._memory_saver_adapter is not None
@@ -458,23 +481,60 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         else:
             graph_ctx = torch.npu.graph
 
-        with graph_ctx(
-            graph,
-            pool=self._pool,
-            stream=self._capture_stream,
-            auto_dispatch_capture=True,
-        ):
-            out = forward_fn()
-
-        self._graphs[shape_key] = graph
-        self._outputs[shape_key] = out
+        # Only host rebinding benefits from extra slots. Replays use the same
+        # stream and pool, but every slot keeps its own output alive.
+        count = 2 if self._pingpong_enabled and self._needs_host_update() else 1
+        slots = []
+        for i in range(count):
+            if i:
+                self._device_module.synchronize()
+                if post_warmup_hook is not None:
+                    post_warmup_hook()
+            graph = torch.npu.NPUGraph()
+            with graph_ctx(
+                graph,
+                pool=self._pool,
+                stream=self._capture_stream,
+                auto_dispatch_capture=True,
+            ):
+                out = forward_fn()
+            slots.append(_GraphSlot(graph, out))
+        self._entries[shape_key] = _GraphEntry(slots)
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
-        return shape_key in self._graphs
+        return shape_key in self._entries
 
     @contextmanager
     def replay_session(self):
         yield
+
+    def _needs_host_update(self, forward_batch: Optional[ForwardBatch] = None) -> bool:
+        runner = self._decode_runner
+        if runner is None:
+            return False
+        from sglang.srt.speculative import (
+            multi_layer_eagle_draft_extend_cuda_graph_runner as multi_layer,
+        )
+
+        # Multi-layer draft-extend always rebinds, even for DSA/V4. Only
+        # replay has a live batch whose CPU mirror can be validated.
+        if isinstance(runner, multi_layer.MultiLayerEagleDraftExtendCudaGraphRunner):
+            if forward_batch is not None and forward_batch.seq_lens_cpu is None:
+                raise ValueError(
+                    "Multi-layer draft-extend NPU graph replay requires current "
+                    "CPU sequence lengths."
+                )
+            return True
+
+        attn_backend = getattr(runner, "attn_backend", None)
+        full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
+        # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
+        if getattr(full_attn_backend, "use_quant_flash_attn", False):
+            return False
+        hf_config = runner.model_runner.model_config.hf_config
+        return getattr(attn_backend, "needs_cpu_seq_lens", True) and not (
+            is_deepseek_dsa(hf_config) or is_deepseek_v4(hf_config)
+        )
 
     def replay(
         self,
@@ -483,69 +543,42 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         **kwargs,
     ) -> Any:
         runner = self._decode_runner
-        if runner is not None:
-            from sglang.srt.speculative import (
-                multi_layer_eagle_draft_extend_cuda_graph_runner as multi_layer,
+        if self._needs_host_update(static_forward_batch):
+            # The EAGLE draft check must precede the decode fallback:
+            # EAGLEDraftCudaGraphRunner also subclasses
+            # DecodeCudaGraphRunner.
+            from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
+                EAGLEDraftCudaGraphRunner,
+            )
+            from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
+                EAGLEDraftExtendCudaGraphRunner,
             )
 
-            is_multi_layer_draft_extend = isinstance(
-                runner, multi_layer.MultiLayerEagleDraftExtendCudaGraphRunner
-            )
-            if (
-                is_multi_layer_draft_extend
-                and static_forward_batch.seq_lens_cpu is None
-            ):
-                # The shared runner propagates a missing live mirror as None.
-                # Its device buffer may include stale rows beyond this bucket.
-                raise ValueError(
-                    "Multi-layer draft-extend NPU graph replay requires current "
-                    "CPU sequence lengths."
+            if isinstance(runner, EAGLEDraftExtendCudaGraphRunner):
+                cpu_update_input = self._eagle_draft_extend_update_lengths(
+                    runner, static_forward_batch
                 )
-            hf_config = runner.model_runner.model_config.hf_config
-            attn_backend = getattr(runner, "attn_backend", None)
-            full_attn_backend = getattr(attn_backend, "full_attn_backend", attn_backend)
-            needs_cpu_seq_lens = getattr(attn_backend, "needs_cpu_seq_lens", True)
-            # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
-            if getattr(full_attn_backend, "use_quant_flash_attn", False):
-                needs_cpu_seq_lens = False
-            # The old multi-layer runner always updated Host lengths. Preserve
-            # that contract independently of the generic DSA/V4 opt-out.
-            if is_multi_layer_draft_extend or (
-                needs_cpu_seq_lens
-                and not (is_deepseek_dsa(hf_config) or is_deepseek_v4(hf_config))
-            ):
-                # The EAGLE draft check must precede the decode fallback:
-                # EAGLEDraftCudaGraphRunner also subclasses
-                # DecodeCudaGraphRunner.
-                from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
-                    EAGLEDraftCudaGraphRunner,
-                )
-                from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
-                    EAGLEDraftExtendCudaGraphRunner,
-                )
-
-                if isinstance(runner, EAGLEDraftExtendCudaGraphRunner):
-                    cpu_update_input = self._eagle_draft_extend_update_lengths(
-                        runner, static_forward_batch
-                    )
-                    return self.replay_with_input_update(
-                        shape_key, seq_lens=None, cpu_update_input=cpu_update_input
-                    )
-                if isinstance(runner, EAGLEDraftCudaGraphRunner):
-                    cpu_update_input = self._build_eagle_draft_update_payload(
-                        static_forward_batch
-                    )
-                    return self.replay_with_input_update(
-                        shape_key, seq_lens=None, cpu_update_input=cpu_update_input
-                    )
                 return self.replay_with_input_update(
-                    shape_key,
-                    seq_lens=self._decode_update_lengths(static_forward_batch),
-                    attr_name=self.get_update_attr_name(),
-                    attr_type=[],
+                    shape_key, seq_lens=None, cpu_update_input=cpu_update_input
                 )
-        self._graphs[shape_key].replay()
-        return self._outputs[shape_key]
+            if isinstance(runner, EAGLEDraftCudaGraphRunner):
+                cpu_update_input = self._build_eagle_draft_update_payload(
+                    static_forward_batch
+                )
+                return self.replay_with_input_update(
+                    shape_key, seq_lens=None, cpu_update_input=cpu_update_input
+                )
+            return self.replay_with_input_update(
+                shape_key,
+                seq_lens=self._decode_update_lengths(static_forward_batch),
+                attr_name=self.get_update_attr_name(),
+                attr_type=[],
+            )
+        if self._pending_updates:
+            self._check_completed_updates()
+        slot = self._entries[shape_key].current_slot
+        slot.graph.replay()
+        return slot.output
 
     def _eagle_draft_extend_update_lengths(self, runner, forward_batch):
         seq_lens = forward_batch.seq_lens_cpu.tolist() + [0] * (
@@ -567,6 +600,14 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             cpu_update_input.append({attr_name: seq_lens})
         return cpu_update_input
 
+    def _check_completed_updates(self) -> None:
+        # A shrinking batch may never revisit a shape. Retire completed
+        # updates across all shapes without waiting for unrelated slots.
+        for slot, future in list(self._pending_updates.items()):
+            if future.done():
+                del self._pending_updates[slot]
+                future.result()
+
     def replay_with_input_update(
         self,
         shape_key: ShapeKey,
@@ -586,33 +627,69 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         2. cpu_update_input: A list of {attr_name: seq_lens} dicts,
            one per speculative step.  Used by EAGLE draft runners.
         """
+        if self._pending_updates:
+            self._check_completed_updates()
         if cpu_update_input is None:
             if isinstance(attr_type, torch.Tensor):
                 seq_lens = torch.from_numpy(np.array(seq_lens).astype(np.int32))
             cpu_update_input = [{attr_name: seq_lens}]
 
-        graph = self._graphs[shape_key]
+        entry = self._entries[shape_key]
+        slot = entry.current_slot
+        pingpong = len(entry.slots) == 2
+        # Only reuse of the same slot may block on an outstanding host update.
+        # Its device fence is independent of whether the host future is done.
+        if pingpong:
+            previous = self._pending_updates.pop(slot, None)
+            if previous is not None:
+                previous.result()
+        fence = slot.fence if pingpong else self._rebind_fence
+        if fence is not None:
+            fence.synchronize()
 
-        if self._rebind_fence is not None:
-            self._rebind_fence.synchronize()
-
-        update_future = self._update_executor.submit(
-            graph.update, cpu_update_input=cpu_update_input
+        future = self._update_executor.submit(
+            slot.graph.update, cpu_update_input=cpu_update_input
         )
-        graph.replay()
-        update_future.result()
+        defer = pingpong and self._async_update_enabled
+        if defer:
+            self._pending_updates[slot] = future
+        slot.graph.replay()
+        if not defer:
+            future.result()
 
         fence = self._device_module.Event()
         fence.record()
-        self._rebind_fence = fence
-        return self._outputs[shape_key]
+        if pingpong:
+            slot.fence = fence
+            entry.advance()
+        else:
+            self._rebind_fence = fence
+        return slot.output
 
     def cleanup(self) -> None:
-        self._update_executor.shutdown(wait=True, cancel_futures=True)
+        first_error = None
+
+        def attempt(action):
+            nonlocal first_error
+            try:
+                action()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+
+        for future in self._pending_updates.values():
+            attempt(future.result)
+        self._pending_updates.clear()
+        attempt(lambda: self._update_executor.shutdown(wait=True, cancel_futures=True))
         if self._rebind_fence is not None:
-            self._rebind_fence.synchronize()
+            attempt(self._rebind_fence.synchronize)
             self._rebind_fence = None
-        self._graphs.clear()
-        self._outputs.clear()
+        for entry in self._entries.values():
+            for slot in entry.slots:
+                if slot.fence is not None:
+                    attempt(slot.fence.synchronize)
+        self._entries.clear()
         self._pool = None
         self._decode_runner = None
+        if first_error is not None:
+            raise first_error

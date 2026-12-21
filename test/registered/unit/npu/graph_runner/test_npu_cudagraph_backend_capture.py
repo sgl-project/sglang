@@ -29,8 +29,8 @@ class _Barrier:
 
 def _new_backend(*, is_draft_worker=False):
     backend = object.__new__(NPUCudaGraphBackend)
-    backend._graphs = {}
-    backend._outputs = {}
+    backend._entries = {}
+    backend._pingpong_enabled = False
     backend._pool = None
     backend._device_module = torch.npu
     backend._capture_stream = None
@@ -106,16 +106,15 @@ class TestCaptureOne(CustomTestCase):
         shape_key = (2,)
         backend.capture_one(shape_key, forward_fn)
 
-        self.assertIn(shape_key, backend._graphs)
-        self.assertIn(shape_key, backend._outputs)
+        entry = backend._entries[shape_key]
+        self.assertEqual(len(entry.slots), 1)
+        slot = entry.current_slot
         self.assertEqual(backend._tp_group.calls, 2)
-        # The warmup callbacks and the captured forward all wrote the same tensor.
+        # Replay must update the output retained by the captured slot.
         static_input.copy_(torch.tensor([3.0, 4.0], device="npu"))
-        backend._graphs[shape_key].replay()
+        slot.graph.replay()
         torch.npu.synchronize()
-        torch.testing.assert_close(
-            backend._outputs[shape_key].cpu(), torch.tensor([6.0, 8.0])
-        )
+        torch.testing.assert_close(slot.output.cpu(), torch.tensor([6.0, 8.0]))
 
     def test_invokes_post_warmup_hook_for_both_warmups(self):
         backend = _new_backend()
