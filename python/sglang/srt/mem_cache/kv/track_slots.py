@@ -50,14 +50,17 @@ def resolve_request_track_slots(
     track_positions: list[int] | None = None,
 ) -> RequestTrackSlots:
     """A verify plan can override a position only while its request owns a buffer."""
-    positions = []
-    active = []
-    for i, req in enumerate(reqs):
-        current = req.kv.mamba_next_track_idx
-        position = current if track_positions is None else track_positions[i]
-        positions.append(0 if position is None else position)
+    if track_positions is None:
+        current = [req.kv.mamba_next_track_idx for req in reqs]
+        active = [-1 if position is None else position for position in current]
+        positions = [0 if position is None else position for position in current]
+    else:
         # Under overlap a freed slot may already belong to another request.
-        active.append(-1 if current is None else position)
+        active = [
+            -1 if req.kv.mamba_next_track_idx is None else position
+            for req, position in zip(reqs, track_positions, strict=True)
+        ]
+        positions = list(track_positions)
     return RequestTrackSlots(
         positions, resolve_track_slots(pool, req_pool_indices, active)
     )
