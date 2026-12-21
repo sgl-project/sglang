@@ -95,6 +95,7 @@ from sglang.srt.utils.device import (
     async_d2h,
     async_h2d_tensor,
     is_cpu,
+    is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
     is_npu,
@@ -108,6 +109,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_is_gfx95 = is_hip() and is_gfx95_supported()
 _is_cpu = is_cpu()
 # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
 _use_aiter_lm_head = use_aiter() and is_gfx1250_supported()
@@ -659,9 +661,11 @@ class LogitsProcessor(nn.Module):
         skip_all_gather: bool = False,
         logit_scale: Optional[float] = None,
         return_full_logits: bool = False,
+        is_draft: bool = False,
     ):
         super().__init__()
         self.config = config
+        self.is_draft = is_draft
         self.vocab_size = config.vocab_size
         # Columns at [valid_vocab_size:] are padding, masked to -inf.
         self.valid_vocab_size: Optional[int] = None
@@ -733,6 +737,11 @@ class LogitsProcessor(nn.Module):
             and self.final_logit_softcapping <= 0
         ):
             self.final_logit_softcapping = None
+        # A draft's plain TP gather is all-gather + movedim copy + fp32 cast;
+        # _gather_softcap_fused does the last two in one pass. Validated on gfx950.
+        self.fuse_plain_gather_cast = (
+            self.is_draft and _is_gfx95 and not self.final_logit_softcapping
+        )
 
         self.return_full_logits = return_full_logits
         features = get_exec().features
@@ -1687,14 +1696,20 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
     ) -> bool:
+        softcap = bool(self.final_logit_softcapping)
+        plain_fused = (
+            self.fuse_plain_gather_cast
+            and not self.defer_verify_gather
+            and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        )
         return (
             self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
-            and bool(self.final_logit_softcapping)
+            and (softcap or plain_fused)
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
-            and logits.dtype == torch.float32
+            and (logits.dtype == torch.float32 or plain_fused)
             and logits.dim() == 2
             and logits.is_contiguous()
             and not self._can_use_tp_lm_head_all_to_all(
@@ -1802,7 +1817,9 @@ class LogitsProcessor(nn.Module):
             )
         assert output.dtype == torch.float32
         return self._mask_invalid_vocab_columns(
-            gathered_softcap_logits(gathered, self.final_logit_softcapping, output)
+            gathered_softcap_logits(
+                gathered, self.final_logit_softcapping or None, output
+            )
         )
 
     def lm_head_scratch_bytes(
