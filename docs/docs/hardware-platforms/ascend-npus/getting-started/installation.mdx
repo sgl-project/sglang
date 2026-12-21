@@ -43,7 +43,7 @@ The table describes the published B060 images. Each CANN version requires its ow
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric-Hybrid</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261127</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/`</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Triton</td>
@@ -93,7 +93,7 @@ The table describes the published B060 images. Each CANN version requires its ow
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric-Hybrid</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261127</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/`</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Triton</td>
@@ -129,6 +129,16 @@ used Python 3.12.15 and torch/torch-npu 2.13.0. From the kernel repository root,
 python3 setup.py --arch-version 2201 --ops all --artifact wheel --third-party ops_transformer -j8
 python3 -m pip install --no-deps --force-reinstall output/sgl_kernel_npu-*.whl
 ```
+
+Some torch/torch-npu 2.13.0 builds register conflicting Dynamo rules for seed functions after
+`transfer_to_npu`. Before serving, check the **runtime image** in a fresh process:
+
+```bash
+python3 -c 'import torch, torch_npu; from torch_npu.contrib import transfer_to_npu; from torch._dynamo import trace_rules as r; r.clear_lru_cache(); r.get_torch_obj_rule_map()'
+```
+
+If this raises `Duplicate torch object` for `manual_seed` or `manual_seed_all`, use a matching
+TorchNPU build with consistent rules for the aliased CUDA/NPU functions. Rebuilding the operator wheel does not fix it.
 
 If imports succeed but a native operator is missing or has the wrong signature,
 test the installed wheel on the target device before starting the server:
@@ -374,7 +384,7 @@ newer glibc than the host provides. See
 | Handled automatically by the runtime | Still set by the `docker run` command |
 |---|---|
 | NPU device nodes (`/dev/davinci*`, `/dev/davinci_manager`, `/dev/hisi_hdc`) for the ids in `ASCEND_VISIBLE_DEVICES` | The image tag |
-| Driver libraries (`/usr/local/Ascend/driver/lib64`, `/usr/local/Ascend/driver/include`) | The device ids in `ASCEND_VISIBLE_DEVICES`: `0-15` for a full A3 Series node (ids are DIE-level, see the [glossary](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware)), `0-7` for a full 950PR/DT Series node |
+| Driver libraries (`/usr/local/Ascend/driver/lib64`, `/usr/local/Ascend/driver/include`) | The device ids in `ASCEND_VISIBLE_DEVICES`: `0-15` for a full A3 Series node (ids identify dies, see the [glossary](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware)), `0-7` for a full 950PR/DT Series node |
 | `/usr/local/dcmi`, `/usr/local/bin/npu-smi`, `/var/queue_schedule` | Extra mounts such as `/usr/local/Ascend/driver`, `/usr/local/Ascend/firmware`, `/etc/ascend_install.info`, `/usr/local/sbin`, model weights, and the HF cache |
 
 `ASCEND_VISIBLE_DEVICES` accepts a single ID (`0`), a comma-separated list (`0,1`), an inclusive range (`0-15`),
@@ -398,6 +408,8 @@ Ensure sufficient disk space before pulling images. Each Docker image requires a
 We publish both **stable releases** and **daily builds**. Choose a stable release tag if you prefer a validated version, or a daily build tag if you need the latest development changes. Daily builds can be found at [quay.io/ascend/sglang](https://quay.io/ascend/sglang), e.g., `quay.io/ascend/sglang:main-cann9.2.0-a3` (A3 Series) and `quay.io/ascend/sglang:main-cann9.2.0-950` (950PR/DT Series).
 
 CANN 9.2.0 has no stable release yet, so use a validated build for now. The `cann9.2.0-<device>-B<NN>` tags (e.g., `cann9.2.0-a3-B060`, `cann9.2.0-950-B060`) are validated builds rather than stable releases; they stand in until a stable release is published. The exact component versions inside each build are listed in the [image dependency manifest](https://ascend.github.io/sglang/) — see for example the `cann9.2.0-950-B060` entry for the 950PR/DT Series.
+
+Starting with v1.0.1, SGLang's own NPU images are published to [`lmsysorg/sglang-npu`](https://hub.docker.com/r/lmsysorg/sglang-npu/tags) (stable) and [`lmsysorg/sglang-npu-nightly`](https://hub.docker.com/r/lmsysorg/sglang-npu-nightly/tags) (daily `main-cann<ver>-<device>`); earlier images, including the validated builds below, stay in `lmsysorg/sglang`. See [Docker image repositories](/docs/get-started/install#docker-image-repositories).
 
 {/* TODO: Interim explanation (CANN 9.2.0 has no stable release yet). Remove it and switch the tags below to the stable release once it is published. */}
 </Tip>
@@ -466,7 +478,7 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
 # ============================================================
 
 # Create a shortcut 'drun' to launch a privileged Docker container
-# ASCEND_VISIBLE_DEVICES=0-15 selects all 16 DIE devices of a full A3 Series node
+# ASCEND_VISIBLE_DEVICES=0-15 selects all 16 dies of a full A3 Series node
 alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
     --env ASCEND_VISIBLE_DEVICES=0-15 \
     --volume /usr/local/sbin:/usr/local/sbin --volume /usr/local/Ascend/driver:/usr/local/Ascend/driver \
@@ -491,7 +503,7 @@ drun --env "HF_TOKEN=<secret>" \
 # ============================================================
 
 # Create a shortcut 'drun' to launch a privileged Docker container
-# ASCEND_VISIBLE_DEVICES=0-7 selects all 8 devices of a full 950PR/DT Series node
+# ASCEND_VISIBLE_DEVICES=0-7 selects all 8 dies of a full 950PR/DT Series node
 # ASCEND_USE_FIA=1 is required on the 950PR/DT Series
 alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
     --env ASCEND_USE_FIA=1 \
@@ -777,7 +789,7 @@ python3 -m sglang.launch_server \
     --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
     --host 127.0.0.1 \
     --port 30000 \
-    --tp 4 \
+    --tp-size 4 \
     --device npu \
     --attention-backend ascend \
     --mm-attention-backend ascend_attn \
@@ -797,7 +809,7 @@ python3 -m sglang.launch_server \
     --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
     --host 127.0.0.1 \
     --port 30000 \
-    --tp 4 \
+    --tp-size 4 \
     --device npu \
     --attention-backend ascend \
     --mm-attention-backend ascend_attn \
@@ -888,7 +900,7 @@ The image URL in the example below references an external resource (`raw.githubu
 curl http://127.0.0.1:30000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "Qwen3-VL-30B-A3B-Instruct",
+    "model": "Qwen/Qwen3-VL-30B-A3B-Instruct",
     "messages": [{
       "role": "user",
       "content": [
