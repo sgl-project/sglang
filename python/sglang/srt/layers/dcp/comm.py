@@ -600,8 +600,7 @@ def init_dcp_push_combine(
     _PUSH_COMBINE_COMM = lease
     _PUSH_COMBINE_HEAD_DIM = head_dim
     logger.info(
-        f"DCP push-combine reduce enabled: head_dim={head_dim}, "
-        f"slot_bytes={slot_bytes}"
+        f"DCP push-combine reduce enabled: head_dim={head_dim}, slot_bytes={slot_bytes}"
     )
 
 

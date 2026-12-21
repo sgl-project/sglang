@@ -1420,8 +1420,7 @@ class DeepseekMLARocmForwardMixin:
             not self.use_deep_gemm_bmm
             and self.w_kc_qrep is not None
             and (
-                self.q_b_proj_qrep_weight is not None
-                or self.q_b_proj_qrep is not None
+                self.q_b_proj_qrep_weight is not None or self.q_b_proj_qrep is not None
             )
         )
 

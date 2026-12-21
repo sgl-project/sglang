@@ -74,7 +74,9 @@ def _push_combine_op(
     out: torch.Tensor,
     lse_base_e: bool,
 ) -> None:
-    _jit_module(world_size, v.shape[-1]).run(_COMMS.get(world_size), v, lse, out, lse_base_e)
+    _jit_module(world_size, v.shape[-1]).run(
+        _COMMS.get(world_size), v, lse, out, lse_base_e
+    )
 
 
 def dcp_push_combine(

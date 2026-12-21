@@ -74,7 +74,7 @@ for _mod, _fn in _TRITON_KERNELS:
 del _mod, _fn
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
-register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_OR_HIP)
 
 register_op(
     "attention.kda_qwen38_qsa_sm121",
