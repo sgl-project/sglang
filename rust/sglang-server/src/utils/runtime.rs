@@ -125,6 +125,18 @@ impl DrainEndGate {
 /// so process teardown can't deadlock on a worker that somehow failed to exit.
 const SHUTDOWN_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Upper bound for the automatically sized tokenizer pool. The Python default
+/// of one thread saturates on long prompts; four already keeps the busiest
+/// worker well below a core on the measured long-context workload.
+const AUTO_TOKENIZER_WORKERS: usize = 4;
+
+fn resolve_tokenizer_worker_num(configured: usize, frontend_cores: usize) -> usize {
+    if configured != 0 {
+        return configured;
+    }
+    frontend_cores.clamp(1, AUTO_TOKENIZER_WORKERS)
+}
+
 impl Runtime {
     /// The crash dump's requests (`None` without `--crash-dump-folder`).
     pub fn crash_dump_snapshot(&self) -> Option<Vec<u8>> {
@@ -414,6 +426,16 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         Some(fatal_failure_tx.clone()),
     ));
     let cpus = frontend_cpu_set(&cfg);
+    let frontend_cores = cpus
+        .as_ref()
+        .map(|set| set.count() as usize)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1)
+        });
+    let tokenizer_worker_num =
+        resolve_tokenizer_worker_num(cfg.server_args.tokenizer_worker_num, frontend_cores);
     // Validated before anything is spawned, so a bad bucket list fails startup
     // cleanly.
     let metrics = match &cfg.server_args.metrics {
@@ -551,7 +573,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         spawn_pool(
             tokenizer::TOKENIZER_POOL,
             cpus,
-            cfg.server_args.tokenizer_worker_num,
+            tokenizer_worker_num,
             &panics,
             &mut threads,
             |_i| {
@@ -802,6 +824,21 @@ mod tests {
     use crate::message::response::{BatchHeader, frame_decode_batch_cols};
     use sglang_api_types::api::v1 as proto;
     use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
+
+    #[test]
+    fn resolve_tokenizer_worker_num_honors_explicit_values() {
+        assert_eq!(resolve_tokenizer_worker_num(1, 16), 1);
+        assert_eq!(resolve_tokenizer_worker_num(8, 2), 8);
+    }
+
+    #[test]
+    fn resolve_tokenizer_worker_num_sizes_auto_from_frontend_cores() {
+        assert_eq!(resolve_tokenizer_worker_num(0, 0), 1);
+        assert_eq!(resolve_tokenizer_worker_num(0, 1), 1);
+        assert_eq!(resolve_tokenizer_worker_num(0, 3), 3);
+        assert_eq!(resolve_tokenizer_worker_num(0, 4), 4);
+        assert_eq!(resolve_tokenizer_worker_num(0, 32), 4);
+    }
 
     fn free_loopback_addrs() -> (std::net::SocketAddr, std::net::SocketAddr) {
         // Hold both probes at once so the OS cannot return the same ephemeral

@@ -64,6 +64,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _rust_tokenizer_worker_num(configured: int, server_args) -> int:
+    """Resolve the tokenizer worker count for the embedded Rust server.
+
+    The shared ``--tokenizer-worker-num`` flag defaults to 1 for the Python
+    frontend, where values above 1 spawn extra tokenizer processes. The Rust
+    frontend has a bounded thread pool instead and benefits from multiple
+    tokenizer threads by default. When the CLI did not set the flag, pass 0
+    so the Rust runtime can size that pool from its frontend CPU set. An
+    explicit value, including an explicit 1, is preserved.
+    """
+    if configured != 1:
+        return configured
+
+    launch_command = getattr(server_args, "_launch_command", None)
+    if not launch_command:
+        return configured
+
+    flag = "--tokenizer-worker-num"
+    if any(arg == flag or arg.startswith(f"{flag}=") for arg in launch_command):
+        return configured
+    return 0
+
+
 def _build_server_args(
     scheduler: Scheduler,
     *,
@@ -184,7 +207,9 @@ def _build_server_args(
         reasoning_parser=get_serving().reasoning_parser,
         stream_response_default_include_usage=get_serving().stream_response_default_include_usage,
         enable_cache_report=get_serving().enable_cache_report,
-        tokenizer_worker_num=get_serving().tokenizer_worker_num,
+        tokenizer_worker_num=_rust_tokenizer_worker_num(
+            get_serving().tokenizer_worker_num, scheduler.server_args
+        ),
         detokenizer_worker_num=get_serving().detokenizer_worker_num,
         tokenizer_backend=get_serving().tokenizer_backend,
         skip_tokenizer_init=get_serving().skip_tokenizer_init,

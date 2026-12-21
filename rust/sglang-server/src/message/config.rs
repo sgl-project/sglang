@@ -188,6 +188,8 @@ pub struct ServerArgs {
     /// tokens in `usage.prompt_tokens_details`.
     pub enable_cache_report: bool,
     /// Pinned tokenizer threads / detok shards (Python asserts both ≥ 1).
+    /// `tokenizer_worker_num == 0` selects an automatic pool size for the Rust
+    /// frontend when the shared CLI flag was left at its Python default.
     pub tokenizer_worker_num: usize,
     pub detokenizer_worker_num: usize,
     /// `--tokenizer-backend`: `huggingface` or `fastokens`.

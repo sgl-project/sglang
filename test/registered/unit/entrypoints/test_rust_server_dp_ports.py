@@ -122,6 +122,33 @@ def test_tokenizer_model_max_length_matches_python_tokenize(tokenizer, expected)
 
 
 @pytest.mark.parametrize(
+    "configured,launch_command,expected",
+    [
+        (4, None, 4),
+        (1, None, 1),
+        (1, ["sglang", "serve", "--model-path", "dummy"], 0),
+        (1, ["sglang", "serve", "--tokenizer-worker-num", "1"], 1),
+        (1, ["sglang", "serve", "--tokenizer-worker-num=1"], 1),
+    ],
+    ids=[
+        "explicit-multi-worker",
+        "programmatic-default",
+        "cli-default-auto",
+        "explicit-one-space",
+        "explicit-one-equals",
+    ],
+)
+def test_rust_tokenizer_worker_num_preserves_explicit_cli(
+    configured, launch_command, expected
+):
+    """Only an omitted CLI flag should enable Rust-sized auto workers."""
+    server_args = SimpleNamespace()
+    if launch_command is not None:
+        server_args._launch_command = launch_command
+    assert rust_config._rust_tokenizer_worker_num(configured, server_args) == expected
+
+
+@pytest.mark.parametrize(
     "nnodes,tp_size,attn_dp_size,ep_join_mode,ranks,expected",
     [
         (2, 4, 4, None, (0, 1, 2, 3), [0, 1, 0, 1]),
