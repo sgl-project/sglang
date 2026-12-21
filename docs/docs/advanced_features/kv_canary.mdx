@@ -1,0 +1,120 @@
+---
+title: "Debug KV cache errors with the KV canary"
+description: "Check cached token histories and bytes, interpret a violation, and choose a supported static KV pool."
+---
+
+Use the KV canary when a request may be reading another token's cached keys or values. It records a label for each token slot in a supported pool. When a request reuses a cached prefix, the canary checks the labels against the expected positions and prefix chain. Each label takes 32 bytes per slot in each checked pool, including separate labels for full attention and sliding windows. You can also ask it to fingerprint selected KV bytes.
+
+## Start with logging
+
+This example runs on one Linux host with one NVIDIA CUDA GPU. It uses the public Hugging Face model `Qwen/Qwen3-0.6B`, tensor parallelism 1 and data parallelism 1. Make sure the model is available locally or the server can download it.
+
+```bash
+python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen3-0.6B \
+  --tp 1 --dp 1 \
+  --kv-canary log \
+  --kv-canary-real-data partial \
+  --cuda-graph-backend-prefill disabled
+```
+
+Send requests with a shared prefix to exercise reuse. Check the worker logs for `kv_canary violation:` and `kv-canary: prefix error` reports. The quick-start disables prefill CUDA graphs as a conservative default (piecewise prefill graphs are refused by the gate because they cannot bracket all KV reads; full/breakable prefill graphs can still be enabled separately). The canary uses GPU memory for labels and workspaces and adds work to each forward. Measure the cost for your workload before enabling it on a busy server.
+
+| Option | Behavior |
+| --- | --- |
+| `--kv-canary none` | Default. Disables the canary. |
+| `--kv-canary log` | Logs violations and continues serving. |
+| `--kv-canary raise` | Raises a runtime error when the worker processes a violation. Use this for isolated reproduction and tests. |
+| `--kv-canary-real-data none` | Default. Checks labels without hashing KV bytes. |
+| `--kv-canary-real-data partial` | Fingerprints the first 16 bytes of the first segment of each selected source. Later segments are skipped. |
+| `--kv-canary-real-data all` | Fingerprints all bytes in the selected segments. Coverage depends on the pool and layer. |
+| `--kv-canary-sweep-interval N` | Checks cached rows after every N forward steps. Temporary memory grows with the number of cached slots. Requires the unified radix cache and an enabled canary. Zero disables sweeps by default. |
+
+For ordinary multi-head attention (MHA), fingerprints cover K from the first retained layer of each participating pool. Set `SGLANG_KV_CANARY_ENABLE_MHA_V=1` to include V where supported. Both this setting and the exact token check below default to off.
+
+## Check which tokens are in KV
+
+For a target request, the scheduler keeps a rolling 64-bit hash of the prompt and committed output IDs. Each token label stores the hash of all inputs **before** that token. The worker checks the cached boundary before and after the model runs, then returns the observed end position and hash to the scheduler. Each target band reports independently. A hash match is subject to collisions.
+
+For example, a prefill that consumes `A B C` and samples `D` must report the hash through `C`. The next decode consumes `D` and extends the hash through `D`. With speculative decoding, the scheduler selects the boundary of the retained inputs after acceptance and any stop condition. Draft rows keep their own local checks because their input sequence can differ.
+
+The ordinary result costs 16 bytes per active request per target band. Speculative verification retains additional candidate hashes until the scheduler knows the accepted length. The scheduler checks results when it processes the step. A response may already have started streaming when an error appears.
+
+Set `SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT=1` to identify individual wrong token IDs. Each manager copies the packed token history to the accelerator once per active outer step. Inner forwards share that snapshot. It also compares known draft inputs at their shifted positions. Multi-layer draft guesses marked unknown have no authoritative ID to compare. Leave this setting off to avoid the history transfer.
+
+## Estimate GPU memory
+
+Budget 32 bytes per physical slot in each band, including reserved slots. Each forward borrows attention’s physical slot IDs or page table. A shared prefix still needs checking for every request that uses it.
+
+For `L` request lanes, `W` write entries and `B` bands, the cached read checks use `48L + 16` bytes per band. The default target forward workspace includes those checks, prefix observations (`16L` per band; omitted on draft managers), the saved inputs and the per-band writes. Before allocator rounding, a target manager uses `32L + 16W + 8 + B × (80L + 8W + 28)` bytes. At 2,048 lanes and 8,192 write entries, budget 426,020 bytes for one band or 655,424 bytes for two.
+
+Add the following buffers when you enable the corresponding diagnostics.
+
+| Diagnostic | Extra workspace per manager |
+| --- | --- |
+| Exact token checks | 8 bytes per allocated request-table entry, including padding |
+| Write input assertions | `16W` bytes for the expected tokens and positions |
+| Canary info | `8L` bytes for the last written rows on the target |
+
+The cached read state depends only on the lane count. Write scratch must cover long prompts, mixed batches and padded prefill graphs. The planner accepts up to 4,096 lanes and 2,147,483,647 live cached references per launch.
+
+Budget separately for labels, graph buffers, results in flight, reporting and sweeps. A clipped draft reuses the packed IDs of each step. Each inner forward keeps a four-byte status value until the manager reports it.
+
+## Investigate a violation
+
+Start with the earliest report. Per-lane `kv-canary: prefix error` reports identify the rank, step, band, request and lane (`expected_end` and `observed_end`): compare the two ends first, as a mismatched digest at an equal length points to a different request's prefix. Delivery and drain errors (such as `missing N launched lanes at idle`, `duplicate step=...`, `changed lane count` or `unexpected result`) omit request and band fields and indicate lost observation coverage rather than proven KV corruption; trace launch, capture and scheduler drain. Cancelled work is counted separately. Embedding-only inputs have no authoritative token sequence. They count as unverifiable for the prefix comparison, even if the local label checks pass.
+
+A `malformed request indices or lengths` error means the worker skipped verification and label writes for that plan. Check the request indices, prefix lengths and total number of new tokens. A capacity overflow skips cached verification and logs a separate warning.
+
+For a slot violation, read `launch_tag` to identify the check, `fail_reason` to see what disagreed, and `slot_idx` and `position` to distinguish physical storage from the logical token position. Each manager stores detailed GPU violation records only up to `SGLANG_KV_CANARY_RING_CAPACITY` (default 1,024); once the buffer fills, new `kv_canary violation:` warnings stop even while violations continue (and a final stored row landing exactly at capacity can log `ring_overflow=False`). In `log` mode, save the earliest reports and watch the periodic `[canary] runner=... violations=...` cumulative counter (`SGLANG_KV_CANARY_STATS_PRINT_EVERY_N_STEPS`, default 100); CPU prefix errors use a separate logging path.
+
+| Example reason | What to inspect first |
+| --- | --- |
+| `verify_position` or `verify_chain_hash` | Check the request-to-slot map, prefix reuse and slot lifetime. A correct row can belong to a different prefix. |
+| `verify_real_kv_hash` | Check for an overwrite or a copy that changed the fingerprinted bytes after the label was recorded. |
+| `verify_row_unbound` or `write_row_unbound` | A required position had no usable slot. Check allocation, window eviction and the timing of table updates. |
+
+If an entry is missing or outside the usable range, the canary reports that row as unavailable. It skips the unsafe access and continues checking other rows.
+
+For example, if a violation first appears after a paused request resumes, compare its saved slots with its new slots. Check that the restore copied the corresponding labels as well as KV. In disaggregated serving, capture both workers' logs and compare the transfer settings. A violation identifies an inconsistency. You still need to locate which write, copy or mapping caused it.
+
+## Choose a supported configuration
+
+The canary checks static KV pools. Both the pool and each selected attention backend must provide the physical IDs needed for each selected cached token. Check the prefill and decode backends separately, including the draft worker. An unsupported path can fail at startup or when binding the actual attention metadata. No private prefix table is allocated to cover missing IDs.
+
+For ordinary full MHA on NVIDIA GPUs, use a complete packed list from Triton or FlashInfer, or an aligned page table from FA3, FA4 or TRT-LLM MHA. This release supports NVIDIA CUDA only. On ROCm, both `log` and `raise` refuse to start, including with AITER or explicit Triton. Leave `--kv-canary none` on ROCm. Torch native, CPU, XPU, NPU and MLU are unsupported.
+
+FlashInfer MHA cannot use a dequantization workspace with the canary because its indices point into temporary storage. Encoder-decoder cross-attention, multi-item scoring, diffusion models, prefill context parallelism and compact ragged verification are unsupported. FlashAttention modes that use a separate local or prefill-aware window table, anchor a window at the start or bypass the KV cache are also unsupported.
+
+The worker checks the selected prefill and decode routes, including the attention children of a hybrid backend and each draft step. A dispatcher without a stable physical input, such as two-batch overlap, cannot run with the canary.
+
+| Pool or feature | Coverage and limits |
+| --- | --- |
+| MHA and multi-head latent attention (MLA) | Checks token rows. MLA fingerprints use the stored latent row. TRT-LLM MLA prefill can omit the cached table and is refused. |
+| Sliding-window attention | Checks the full and retained window rows separately. Per-request rings and windows over MLA are unsupported. Triton window decode can drop a required cached token and is refused. |
+| Hybrid linear attention | Checks attention KV only. Recurrent state is outside coverage. Excludes pipeline parallelism and speculative decoding. |
+| HND and vectorized 5-D layouts | Use a single pipeline stage without speculative decoding or disaggregated serving. Vectorized 5-D supports K fingerprinting only. |
+| DeepSeek sparse attention (DSA) | Excludes pipeline parallelism, disaggregated serving and speculative decoding. Requires a dense address table before sparse selection and one index key per token. |
+| DeepSeek-V4 | Unsupported until the complete window is available before sparse selection. |
+| Disaggregated prefill and decode | Enable compatible labels on both peers. Pipeline parallel sizes must match. Different attention TP sizes require identical labels across ranks, such as identity-only labels. Use `cpu_tensor` for supported decode retraction. The host pool cannot carry labels. A pool with native block scales that the backup omits cannot resume safely on a decode worker. |
+| Speculative decoding | Use fixed-step EAGLE, EAGLE3 or STANDALONE with top-k 1 (`--speculative-adaptive` is unsupported). STANDALONE requires `--disable-radix-cache` because two matching prompts can differ at the next token used by the draft. Disaggregated serving supports fixed prefill and decode roles (live role switching excludes speculation) with single-layer EAGLE, where the draft supplies one full-attention label band matching the target's full band in label format and page size; draft window labels cannot be transferred. Multi-layer EAGLE excludes pipeline parallelism and disaggregation. Its optional token check requires whole prompts. A draft that selects a sink and recent tokens requires Triton or FlashInfer MHA draft decode. The canary checks those selected positions and consecutive chain links within each segment. It skips omitted tokens and the link across a gap. |
+
+Unified memory, HiCache, decode context parallelism above one, KV sharding and the NVIDIA megakernel are unsupported. The unified radix cache used for sweeps is a prefix index and can be used with static memory.
+
+## How overlapping forwards work
+
+The scheduler can reuse a request row as soon as all readers have finished with it. The attention backend prepares its physical token IDs or page table. The canary borrows that launch’s rows through `IterationIds` and saves the current write destinations. Once all consumers finish reading the shared inputs, `read_done` lets the scheduler update its mappings. The borrowed IDs and underlying KV must stay valid through both canary passes. A staged multi-layer draft moves that signal to the last draft read. A step with a scheduled post-forward sweep waits for that check too. If the runner cannot establish a safe early boundary, it waits for replay or the full forward to finish. Enabling the canary can therefore change how much work overlaps.
+
+For a CUDA graph, capture a buffer large enough for the bucket. The live boundaries of packed rows come from the current offsets. Capturing a slice sized for a short warmup can hide later entries even if the pointer stays the same.
+
+## Understand what a clean run means
+
+Before the model writes new KV, the canary checks the prefix and records the identity of new rows. After the model runs, it checks the prefix again and records fingerprints for new rows when hashing is enabled.
+
+A clean run cannot prove the model wrote a new row. If a write was omitted, the canary can fingerprint the old bytes left in that slot. A change to a new row **between the before and after checks** can also become part of the first fingerprint. Later checks can detect changes to covered bytes only after that fingerprint exists. Use an independent model-output comparison when you need to verify numerical correctness.
+
+A backend may read cached KV while preparing attention. If it reads a corrupted value and the correct value is restored before the first canary check, the run can look clean. The canary cannot tell you what every individual load returned.
+
+The canary checks the contents at the slots attention selects. The last cached slot supplies the prefix hash for new writes. A different slot with a matching token history and its own intact fingerprint can pass. For full attention, the KV writer and the canary normally both use `out_cache_loc`. If it points to the wrong usable slot, both can write there and the error can go undetected. The canary does not certify the allocator’s mapping or the output of an attention kernel.
+
+The device treats request row zero as padding. A real target request that becomes row zero loses its result. If the scheduler expects a verifiable result for that lane, it reports a protocol error. Cancelled requests and inputs supplied only as embeddings are accounted for separately. Draft workers do not have the target scheduler’s independent token history.
