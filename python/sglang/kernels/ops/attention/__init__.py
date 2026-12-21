@@ -595,3 +595,25 @@ register_op(
     KernelBackend.JIT,
     frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
+
+# ERNIE 5.5 low-latency decode attention.
+register_op(
+    "attention.hca_qkv_prep",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    target="sglang.kernels.ops.attention.ernie55.hca_qkv_prep:hca_qkv_prep",
+)
+for _fn in ("swapab_partial", "swapab_partial_mla"):
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_SM10X,
+        target=f"sglang.kernels.ops.attention.ernie55.swapab_attention:{_fn}",
+    )
+del _fn
+register_op(
+    "attention.swapab_combine_local",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_PLUS,
+    target="sglang.kernels.ops.attention.ernie55.swapab_attention:swapab_combine_local",
+)

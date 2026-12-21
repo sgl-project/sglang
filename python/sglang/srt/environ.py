@@ -2928,6 +2928,35 @@ class Envs:
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MIN_HITS = EnvInt(2)
     SGLANG_KIMI_K3_VIT_CUDA_GRAPH_MAX_SEQLEN = EnvInt(6144)
 
+    SGLANG_ERNIE55_LOW_LATENCY_DECODE = EnvBool(False)
+    SGLANG_ERNIE55_LOW_LATENCY_MAX_TOKENS = EnvInt(32)
+    """Token ceiling for ERNIE 5.5 low-latency decode seams (up to 32 for bs=4 x gamma=7 verify)."""
+    SGLANG_ERNIE55_LL_TC = EnvBool(True)
+    """Route tuned MXFP8 GEMMs (and M=17..32) through FlashInfer cute-dsl tcgen05 split-K MXFP8."""
+    SGLANG_ERNIE55_LL_TC_MIN_M = EnvInt(9)
+    """Minimum M row count for FlashInfer cute-dsl tcgen05 MXFP8 routing when <=16."""
+    SGLANG_ERNIE55_HCA_CMP_HIPRI = EnvBool(True)
+    """Run HCA compressor side stream at highest CUDA stream priority under low-latency decode."""
+    SGLANG_ERNIE55_HCA_CMP_SPLIT = EnvBool(False)
+    SGLANG_ERNIE55_HCA_GATE_AFTER_PUSH = EnvBool(False)
+    SGLANG_ERNIE55_HCA_PARTIAL_FAST = EnvBool(True)
+    """Enable SWA split ahead of PDL wait and direct TMEM epilogue in HCA swapAB partial."""
+    SGLANG_ERNIE55_HCA_COMBINE_HOIST = EnvBool(True)
+    """Hoist step metadata loads above PDL wait in HCA combine push."""
+    SGLANG_ERNIE55_HCA_COMBINE_POSTMIX_FUSED = EnvBool(True)
+    """Fuse inverse RoPE, VHA postmix, and group-32 SfAtom quant into HCA combine push poll."""
+    SGLANG_ERNIE55_SKINNY_LM_HEAD = EnvBool(True)
+    """Use one-launch Triton skinny BF16 GEMM for target lm_head."""
+    SGLANG_ERNIE55_SKINNY_LM_HEAD_MIN_M = EnvInt(6)
+    SGLANG_ERNIE55_DSA_PV_FIRST = EnvBool(True)
+    """Issue PV(i) before score(i+1) in DSA MLA split-KV partial."""
+    SGLANG_ERNIE55_DSA_Q_LANE_DEFAULT_PRIO = EnvBool(True)
+    """Keep DSA q-lane on a default-priority stream when HCA compressor lane uses high priority."""
+    SGLANG_ERNIE55_FUSED_MARKOV_BLOCK = EnvBool(True)
+    """Run all gamma greedy DSpark Markov draft steps in one persistent kernel over Lamport push."""
+    SGLANG_ERNIE55_FUSED_MARKOV_STEP = EnvBool(True)
+    """Fallback per-step fused DSpark Markov greedy draft kernel."""
+
     # ===================================================================
     # ERNIE 5.5
     # ===================================================================
