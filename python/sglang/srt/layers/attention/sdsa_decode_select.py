@@ -10,7 +10,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fused-glue Top-K selection for SDSA decode and target-verify rows.
+"""Fused-glue Top-K selection for SDSA decode and target-verify rows (BF16 or NVFP4 index keys).
 
 The generic path per layer launches one scorer group per row (each verify row re-reads its
 request's keys) and runs a generic Top-K whose cost scales with the full score width.
@@ -107,11 +107,12 @@ class SdsaDecodeSelect:
         if not index_q.is_contiguous() or index_q.shape[0] != num_rows:
             return False
         r = num_rows // batch
+        # BF16 keys, or NVFP4 keys packed two per byte (uint8, head dim 128 / 2).
+        bf16 = index_q.dtype == index_keys.dtype == torch.bfloat16
+        nvfp4 = index_q.dtype == index_keys.dtype == torch.uint8
         if not (
             1 <= r <= MAX_ROWS_PER_REQUEST
-            and index_q.dtype == torch.bfloat16
-            and index_keys.dtype == torch.bfloat16
-            and index_q.shape[-1] == 128
+            and (bf16 and index_q.shape[-1] == 128 or nvfp4 and index_q.shape[-1] == 64)
         ):
             return False
         if num_rows < FUSED_MIN_ROWS:
@@ -154,8 +155,19 @@ class SdsaDecodeSelect:
             cache = (key, self.prep(rpi, rows.context_lens, r))
         return cache
 
-    def select(self, index_q, index_keys, prep, r: int) -> torch.Tensor:
-        """Exact Top-K KV slots of every row: int32 ``[rows, top_k]``, -1 padded."""
+    def select(
+        self,
+        index_q,
+        index_keys,
+        prep,
+        r: int,
+        *,
+        query_scales=None,
+        key_scales=None,
+        positions: bool = False,
+    ) -> torch.Tensor:
+        """Exact Top-K of every row: int32 ``[rows, top_k]``, -1 padded. KV slots, or token
+        positions in the request when ``positions``. ``*_scales`` are for NVFP4 keys."""
         from flashinfer.sdsa import indexer_scores
         from flashinfer.topk import get_num_cached_for_topk, get_topk_module
 
@@ -186,6 +198,8 @@ class SdsaDecodeSelect:
                 group_lens[b0:b1],
                 requests=group_req[: b1 - b0],
                 scores=sc,
+                query_scales=None if query_scales is None else query_scales[s0:s1],
+                key_scales=key_scales,
             )
             for s in range(s0, s1, TOPK_CHUNK_ROWS):
                 e = min(s1, s + TOPK_CHUNK_ROWS)
@@ -201,4 +215,6 @@ class SdsaDecodeSelect:
                     NUM_CLUSTERS,
                     False,
                 )
+        if positions:
+            return flat
         return topk_page_table_transform_(flat, self.req_to_token, row_batch, 1)

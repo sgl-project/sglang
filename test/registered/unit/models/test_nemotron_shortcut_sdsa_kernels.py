@@ -238,6 +238,18 @@ class TestSdsaSparseAttention(CustomTestCase):
         self._check_decode_select(2, tol=5e-2)
         self._check_decode_select(3, tol=5e-2)
 
+    def test_decode_select_nvfp4_index_keys(self):
+        self._use_nvfp4_index()
+        self._check_decode_select(2)
+        self._check_decode_select(3)
+
+    def test_decode_select_nvfp4_kv_cache_and_index_keys(self):
+        # NVFP4 KV gathers by token position: the select emits positions.
+        self._use_nvfp4_index()
+        self._use_nvfp4_cache(launch_rows=32)
+        self._check_decode_select(2, tol=8e-2)
+        self._check_decode_select(3, tol=8e-2)
+
     def test_extend_rows_in_score_chunks(self):
         # Several causal rows per request; a tiny score budget forces one row
         # per chunk, so every chunk boundary is crossed.

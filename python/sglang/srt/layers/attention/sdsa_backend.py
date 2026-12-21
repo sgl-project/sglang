@@ -381,12 +381,12 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         return packed, query_scales
 
     def _decode_select_attention(
-        self, q, kv_cache, layer, forward_batch, index_q, index_keys, rows, out_dtype
+        self, q, layer, forward_batch, queries, keys, rows, out_dtype
     ):
         """Decode / verify rows: grouped scorer + cluster Top-K with the tables built once
         per forward. Returns None to use the generic path."""
-        from flashinfer.decode import trtllm_batch_decode_with_kv_cache
-
+        index_q, index_q_scales = queries
+        index_keys, index_key_scales = keys
         sel = self.decode_select
         if sel is None:
             from sglang.srt.layers.attention.sdsa_decode_select import SdsaDecodeSelect
@@ -406,25 +406,29 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.decode_select_prep = sel.get_prep(
             forward_batch, rows, r, self.decode_select_prep
         )
-        slots = sel.select(index_q, index_keys, self.decode_select_prep[1], r)
-        topk = self.index_topk
-        bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, 1.0)
-        o = trtllm_batch_decode_with_kv_cache(
-            query=q,
-            kv_cache=kv_cache,
-            workspace_buffer=self.workspace_buffer,
-            block_tables=torch.stack([slots, slots], dim=1),
-            seq_lens=rows.context_lens.clamp(max=topk),
-            max_seq_len=topk,
-            bmm1_scale=bmm1_scale,
-            bmm2_scale=bmm2_scale,
-            out_dtype=out_dtype,
-            kv_layout="HND",
-            backend="trtllm-gen",
-            uses_shared_paged_kv_idx=False,
-            sparse_top_k=topk,
+        prep = self.decode_select_prep[1]
+        selected = sel.select(
+            index_q,
+            index_keys,
+            prep,
+            r,
+            query_scales=index_q_scales,
+            key_scales=index_key_scales,
+            positions=self.kv_is_nvfp4,
         )
-        return o.reshape(num_rows, -1)
+        if self.kv_is_nvfp4:
+            return self._nvfp4_attention(
+                q,
+                layer,
+                launches=None,
+                selected=selected,
+                rows=rows,
+                page_table=prep[0],
+                out_dtype=out_dtype,
+            ).reshape(num_rows, -1)
+        return self._attention(
+            q, layer, selected=selected, rows=rows, out_dtype=out_dtype
+        ).reshape(num_rows, -1)
 
     def _sparse_attention(
         self,
@@ -452,18 +456,15 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 -1, SDSA_INDEX_PAGE, index_q.shape[-1]
             )
             index_key_scales = None
-        # The fused select serves BF16 index keys with a BF16 or FP8 cache here.
-        if rows is not self.extend_rows and not (
-            self.index_is_nvfp4 or self.kv_is_nvfp4
-        ):
-            k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
-            # One-token HND pages of the single KV head.
-            kv_cache = (
-                k_cache.view(-1, 1, 1, head_dim),
-                v_cache.view(-1, 1, 1, head_dim),
-            )
+        if rows is not self.extend_rows:
             fast = self._decode_select_attention(
-                q, kv_cache, layer, forward_batch, index_q, index_keys, rows, out_dtype
+                q,
+                layer,
+                forward_batch,
+                (index_q, index_q_scales),
+                (index_keys, index_key_scales),
+                rows,
+                out_dtype,
             )
             if fast is not None:
                 return fast
@@ -537,9 +538,19 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         )
 
     def _attention(
-        self, q, layer, *, scores, rows, batch_rows, page_table, out_dtype
+        self,
+        q,
+        layer,
+        *,
+        rows,
+        out_dtype,
+        scores=None,
+        batch_rows=None,
+        page_table=None,
+        selected=None,
     ) -> torch.Tensor:
-        """Token-sparse attention over the BF16 or FP8 cache's top-k slots."""
+        """Token-sparse attention over the BF16 or FP8 cache's top-k slots, from
+        ``scores`` or already ``selected``."""
         from flashinfer import top_k_page_table_transform
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
 
@@ -550,14 +561,16 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             k_cache.view(-1, 1, 1, head_dim),
             v_cache.view(-1, 1, 1, head_dim),
         )
-        slots = top_k_page_table_transform(
-            scores,
-            self.req_to_token,
-            rows.context_lens,
-            topk,
-            row_to_batch=batch_rows,
-            dsa_graph_safe=True,
-        )
+        slots = selected
+        if slots is None:
+            slots = top_k_page_table_transform(
+                scores,
+                self.req_to_token,
+                rows.context_lens,
+                topk,
+                row_to_batch=batch_rows,
+                dsa_graph_safe=True,
+            )
         bmm1_scale, bmm2_scale = self._get_bmm_scales(layer, 1.0)
         return trtllm_batch_decode_with_kv_cache(
             query=q,
@@ -581,30 +594,34 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         layer,
         *,
         launches: Optional[tuple[_UnionLaunch, ...]],
-        scores,
         rows,
-        batch_rows,
         page_table,
         out_dtype,
+        scores=None,
+        batch_rows=None,
+        selected=None,
     ) -> torch.Tensor:
         """Token-sparse attention over the NVFP4 cache: each launch of rows has
         its top-k K/V converted into FP8 one-token pages, then attends to them.
         ``launches`` groups extend rows by request to convert each key once;
-        None converts every row's top-k."""
+        None converts every row's top-k. ``selected`` is the top-k token positions
+        when already computed, else they come from ``scores``."""
         from flashinfer import top_k_page_table_transform
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
 
         num_rows, topk = q.shape[0], self.index_topk
-        positions = torch.empty(num_rows, topk, dtype=torch.int32, device=q.device)
-        top_k_page_table_transform(
-            scores,
-            self.req_to_token,
-            rows.context_lens,
-            topk,
-            row_to_batch=batch_rows,
-            dsa_graph_safe=True,
-            out_raw_indices=positions,
-        )
+        positions = selected
+        if positions is None:
+            positions = torch.empty(num_rows, topk, dtype=torch.int32, device=q.device)
+            top_k_page_table_transform(
+                scores,
+                self.req_to_token,
+                rows.context_lens,
+                topk,
+                row_to_batch=batch_rows,
+                dsa_graph_safe=True,
+                out_raw_indices=positions,
+            )
         k_fp4, v_fp4, k_sf, v_sf = _trtllm_native_nvfp4_kv_buffer(
             self.token_to_kv_pool, layer.layer_id
         )

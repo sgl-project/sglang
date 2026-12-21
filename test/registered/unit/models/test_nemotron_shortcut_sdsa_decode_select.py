@@ -77,6 +77,27 @@ class TestDecodeSelectGpu(CustomTestCase):
             # same set, except for ties at the cutoff / bf16 reduction order
             self.assertGreaterEqual(len(want & set(got)), kth - 4)
 
+    def test_positions_index_the_selected_slots(self):
+        torch.manual_seed(0)
+        lens, width = [3000, 9000, 2100, 20000], 20480
+        r2t, slots = _pool(6, width, lens, "cuda")
+        keys = torch.randn(slots, INDEX_DIM, device="cuda", dtype=torch.bfloat16)
+        sel = sds.SdsaDecodeSelect(r2t, width, TOPK, torch.device("cuda"), 1 << 30)
+        ctx = torch.tensor(lens, device="cuda", dtype=torch.int32)
+        q = torch.randn(len(lens), INDEX_DIM, device="cuda", dtype=torch.bfloat16)
+        prep = sel.prep(torch.arange(len(lens), device="cuda"), ctx, 1)
+        keys = keys.view(-1, PAGE, INDEX_DIM)
+        by_slot = sel.select(q, keys, prep, 1)
+        by_pos = sel.select(q, keys, prep, 1, positions=True)
+        rows = torch.arange(len(lens), device="cuda")[:, None]
+        want = r2t[rows, by_pos.clamp(min=0)]
+        for i in range(len(lens)):
+            # the order within a row is not fixed between launches; ties may differ
+            pos = {x for x, p in zip(want[i].tolist(), by_pos[i].tolist()) if p >= 0}
+            got = {x for x in by_slot[i].tolist() if x >= 0}
+            self.assertEqual(len(pos), len(got))
+            self.assertGreaterEqual(len(pos & got), len(got) - 4)
+
     def test_one_row_per_request(self):
         self._check(1)
 
