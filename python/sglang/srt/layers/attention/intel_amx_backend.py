@@ -29,6 +29,7 @@ class IntelAMXAttnBackend(AttentionBackend):
         # corresponding ForwardBatch fields.
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.max_kv_len = self.req_to_token_pool.row_width
+        self.max_context_len = model_runner.model_config.context_len
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.runner_ids = model_runner.runner_ids
         self.use_mla = model_runner.use_mla_backend
@@ -119,6 +120,14 @@ class IntelAMXAttnBackend(AttentionBackend):
         return seq_lens, extend_seq_lens, extend_start_loc, tree_mask
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        self._init_forward_metadata(forward_batch, use_cpu_graph_buffer=False)
+
+    def init_forward_metadata_replay_cpu_graph(self, forward_batch: ForwardBatch):
+        self._init_forward_metadata(forward_batch, use_cpu_graph_buffer=True)
+
+    def _init_forward_metadata(
+        self, forward_batch: ForwardBatch, *, use_cpu_graph_buffer: bool
+    ):
         """Init the metadata for a forward pass."""
 
         bs = forward_batch.batch_size
@@ -145,18 +154,27 @@ class IntelAMXAttnBackend(AttentionBackend):
             self.extend_metadata = self._build_extend_metadata(forward_batch)
         self.forward_metadata = (attn_logits, max_extend_len)
 
-        self._init_swa_forward_metadata(forward_batch.out_cache_loc)
+        self._init_swa_forward_metadata(
+            forward_batch.out_cache_loc,
+            use_cpu_graph_buffer=use_cpu_graph_buffer,
+        )
 
-    def _init_swa_forward_metadata(self, out_cache_loc: torch.Tensor | None) -> None:
+    def _init_swa_forward_metadata(
+        self,
+        out_cache_loc: torch.Tensor | None,
+        *,
+        use_cpu_graph_buffer: bool = False,
+    ) -> None:
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             translated = self.runner_ids.ids_in(
                 IdSpaceKind.SLIDING_WINDOW, out_cache_loc
             )
-            buffer = self._cpu_graph_swa_out_cache_loc
-            if buffer is None:
-                # Eager execution does not need a pointer-stable view.
+            if not use_cpu_graph_buffer:
                 self.swa_out_cache_loc = translated
                 return
+            self._ensure_cpu_graph_swa_out_cache_loc(translated.numel())
+            buffer = self._cpu_graph_swa_out_cache_loc
+            assert buffer is not None
             if translated.numel() > buffer.numel():
                 raise RuntimeError(
                     "SWA CPU graph write-location buffer is too small: "
@@ -212,8 +230,7 @@ class IntelAMXAttnBackend(AttentionBackend):
         max_extend_len = -1
         self.forward_metadata = (attn_logits, max_extend_len)
         self.extend_metadata = None
-        self._ensure_cpu_graph_swa_out_cache_loc(num_tokens)
-        self._init_swa_forward_metadata(out_cache_loc)
+        self._init_swa_forward_metadata(out_cache_loc, use_cpu_graph_buffer=True)
 
     def init_cpu_graph_state(self, max_bs: int, max_num_tokens: int):
         if not self.use_sliding_window_kv_pool:

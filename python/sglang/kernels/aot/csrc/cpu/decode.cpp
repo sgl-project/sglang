@@ -1879,6 +1879,7 @@ void decode_attention_cpu(
   int64_t max_mapping_size = 0;
   if (full_to_swa_mapping.has_value() && full_to_swa_mapping->defined()) {
     CHECK_CONTIGUOUS(full_to_swa_mapping.value());
+    CHECK_DIM(1, full_to_swa_mapping.value());
     CHECK_EQ(full_to_swa_mapping->scalar_type(), at::kLong);
     full_to_swa_mapping_ptr = full_to_swa_mapping->data_ptr<int64_t>();
     max_mapping_size = full_to_swa_mapping->numel();

@@ -178,6 +178,10 @@ class AttentionBackend(ABC):
         self.init_forward_metadata_out_graph(forward_batch)
         self.init_forward_metadata_in_graph(forward_batch)
 
+    def init_forward_metadata_replay_cpu_graph(self, forward_batch: ForwardBatch):
+        """Prepare per-iteration metadata before replaying a CPU compiled graph."""
+        self.init_forward_metadata(forward_batch)
+
     @property
     def requires_eager_metadata(self) -> bool:
         """Whether metadata preparation has host work required on every replay."""

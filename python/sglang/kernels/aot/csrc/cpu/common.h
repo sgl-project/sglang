@@ -477,9 +477,8 @@ inline const index_t* get_swa_indices(
 #pragma omp simd
   for (int64_t j = 0; j < n_size; ++j) {
     auto t_id = raw_ind[j];
-    index_t mapped =
-        (t_id >= 0 && t_id < max_mapping_size) ? static_cast<index_t>(full_to_swa_mapping[t_id]) : index_t(0);
-    swa_buf[j] = (mapped >= 0 && mapped < max_total_num_tokens) ? mapped : index_t(0);
+    int64_t mapped = (t_id >= 0 && t_id < max_mapping_size) ? full_to_swa_mapping[t_id] : 0;
+    swa_buf[j] = (mapped >= 0 && mapped < max_total_num_tokens) ? static_cast<index_t>(mapped) : index_t(0);
   }
   return swa_buf;
 }

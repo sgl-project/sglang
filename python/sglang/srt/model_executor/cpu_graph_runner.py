@@ -1784,7 +1784,9 @@ class CPUGraphRunner:
                 forward_batch,
                 include_extend_metadata=False,
             )
-            self.model_runner.attn_backend.init_forward_metadata(captured_forward_batch)
+            self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
+                captured_forward_batch
+            )
             return captured_forward_batch
 
         raw_num_token = raw_bs * self.captured_req_width
@@ -1841,7 +1843,9 @@ class CPUGraphRunner:
             include_extend_metadata=False,
         )
 
-        self.model_runner.attn_backend.init_forward_metadata(captured_forward_batch)
+        self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
+            captured_forward_batch
+        )
         return captured_forward_batch
 
     def execute(
@@ -2115,7 +2119,9 @@ class CPUGraphRunner:
             forward_batch=forward_batch,
         ):
             try:
-                self.model_runner.attn_backend.init_forward_metadata(forward_batch)
+                self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
+                    forward_batch
+                )
                 if self.enable_torch_compile and forward_batch.batch_size >= 2:
                     self._mark_dynamic_prefill_metadata()
                 with _disable_cpu_graph_custom_op_aliasing_check(), torch.no_grad():

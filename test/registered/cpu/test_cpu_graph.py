@@ -18,8 +18,10 @@ from sglang.srt.arg_groups.cuda_graph_hook import (
 )
 from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
 from sglang.srt.arg_groups.model_override_base import resolved_view
+from sglang.srt.layers.attention.intel_amx_backend import IntelAMXAttnBackend
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.rotary_embedding.utils import rotary_embedding_cpu
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.cpu_graph_runner import (
     CPUGraphRunner,
     _mark_dynamic,
@@ -172,6 +174,81 @@ class TestCPUGraph(CustomTestCase):
 
     def test_cpu_prefill_backend_defaults_to_disabled(self):
         self.assertEqual(default_prefill_backend(), Backend.DISABLED)
+
+    def test_intel_amx_swa_cpu_graph_buffer_isolated_from_eager(self):
+        layer_router = SimpleNamespace(
+            routes_to=lambda space: space == IdSpaceKind.SLIDING_WINDOW,
+            layer_ids=lambda: [0],
+        )
+        model_runner = SimpleNamespace(
+            device=torch.device("cpu"),
+            req_to_token_pool=SimpleNamespace(row_width=64, size=2),
+            token_to_kv_pool=SimpleNamespace(
+                layer_router=layer_router,
+                get_value_buffer=lambda layer_id: torch.empty((1, 4)),
+            ),
+            runner_ids=SimpleNamespace(ids_in=lambda space, locations: locations + 10),
+            use_mla_backend=False,
+            model_config=SimpleNamespace(context_len=64, num_attention_heads=2),
+        )
+        graph_config = SimpleNamespace(
+            prefill=SimpleNamespace(bs=[4]), decode=SimpleNamespace(bs=[4])
+        )
+        exec_state = SimpleNamespace(
+            graph=SimpleNamespace(cuda_graph_config=graph_config)
+        )
+
+        with (
+            patch(
+                "sglang.srt.layers.attention.intel_amx_backend.get_parallel",
+                return_value=SimpleNamespace(attn_tp_size=1),
+            ),
+            patch(
+                "sglang.srt.layers.attention.intel_amx_backend.get_spec",
+                return_value=SimpleNamespace(speculative_num_draft_tokens=0),
+            ),
+        ):
+            backend = IntelAMXAttnBackend(model_runner)
+
+        self.assertEqual(backend.max_context_len, 64)
+        with (
+            patch(
+                "sglang.srt.layers.attention.intel_amx_backend.get_schedule",
+                return_value=SimpleNamespace(max_prefill_tokens=32),
+            ),
+            patch(
+                "sglang.srt.layers.attention.intel_amx_backend.get_exec",
+                return_value=exec_state,
+            ),
+        ):
+            backend.init_cpu_graph_state(max_bs=1, max_num_tokens=4)
+
+        graph_buffer = backend._cpu_graph_swa_out_cache_loc
+        self.assertIsNotNone(graph_buffer)
+        self.assertEqual(graph_buffer.numel(), 64)
+        buffer_before_eager = graph_buffer.clone()
+
+        eager_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=1,
+            out_cache_loc=torch.arange(65),
+        )
+        backend.init_forward_metadata(eager_batch)
+        self.assertIs(backend._cpu_graph_swa_out_cache_loc, graph_buffer)
+        self.assertTrue(torch.equal(graph_buffer, buffer_before_eager))
+        self.assertTrue(
+            torch.equal(backend.swa_out_cache_loc, eager_batch.out_cache_loc + 10)
+        )
+
+        replay_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=1,
+            out_cache_loc=torch.tensor([3, 5]),
+        )
+        backend.init_forward_metadata_replay_cpu_graph(replay_batch)
+        self.assertIs(backend._cpu_graph_swa_out_cache_loc, graph_buffer)
+        self.assertEqual(backend.swa_out_cache_loc.data_ptr(), graph_buffer.data_ptr())
+        self.assertTrue(torch.equal(graph_buffer[:2], torch.tensor([13, 15])))
 
     def test_cpu_graph_boundary_patch_is_reentrant_and_restores(self):
         import msgspec.structs

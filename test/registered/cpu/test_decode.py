@@ -474,6 +474,61 @@ class TestDecodeAttention(CustomTestCase):
             B=2, H_Q=4, H_KV=2, D=64, D_V=64, seq_len=15, window_size=20
         )
 
+    def _run_single_token_decode_with_swa_mapping(
+        self, req_to_token: torch.Tensor, full_to_swa_mapping: torch.Tensor
+    ) -> torch.Tensor:
+        query = torch.zeros((1, 1, 1), dtype=torch.bfloat16)
+        k_buffer = torch.zeros((4, 1, 1), dtype=torch.bfloat16)
+        v_buffer = torch.tensor([3.0, 9.0, 0.0, 0.0], dtype=torch.bfloat16).view(
+            4, 1, 1
+        )
+        output = torch.empty((1, 1, 1), dtype=torch.bfloat16)
+        attn_logits = torch.empty((1, 1, 8, 2), dtype=torch.float32)
+        torch.ops.sgl_kernel.decode_attention_cpu(
+            query,
+            k_buffer,
+            v_buffer,
+            1.0,
+            1.0,
+            output,
+            None,
+            None,
+            torch.zeros((1,), dtype=torch.int64),
+            attn_logits,
+            req_to_token,
+            torch.zeros((1,), dtype=torch.int64),
+            torch.ones((1,), dtype=torch.int64),
+            1.0,
+            0.0,
+            False,
+            1,
+            None,
+            None,
+            full_to_swa_mapping,
+        )
+        return output
+
+    def test_decode_attention_swa_mapping_int32_index_clamps_before_narrowing(self):
+        req_to_token = torch.tensor([[7]], dtype=torch.int32)
+        full_to_swa_mapping = torch.zeros((8,), dtype=torch.int64)
+        full_to_swa_mapping[7] = (1 << 32) | 1
+
+        output = self._run_single_token_decode_with_swa_mapping(
+            req_to_token, full_to_swa_mapping
+        )
+
+        self.assertEqual(output.item(), 3.0)
+
+    def test_decode_attention_swa_mapping_requires_one_dimensional_mapping(self):
+        req_to_token = torch.tensor([[7]], dtype=torch.int32)
+        full_to_swa_mapping = torch.zeros((2, 4), dtype=torch.int64)
+        full_to_swa_mapping[1, 3] = 1
+
+        with self.assertRaisesRegex(RuntimeError, "must be a 1D tensor"):
+            self._run_single_token_decode_with_swa_mapping(
+                req_to_token, full_to_swa_mapping
+            )
+
     def test_grouped_decode_attention(self):
         self._test_grouped_decode_attention("cpu")
 
