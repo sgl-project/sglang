@@ -525,8 +525,9 @@ class EPLBManager:
 
         return True
 
+    @classmethod
     def _select_rebalance_layer_ids(
-        self,
+        cls,
         *,
         old_metadata: Optional[ExpertLocationMetadata],
         new_metadata: ExpertLocationMetadata,
@@ -555,14 +556,14 @@ class EPLBManager:
 
         raw_algo = get_exec().moe.eplb_algorithm
         if raw_algo in ("elasticity_aware", "elasticity_aware_hierarchical"):
-            active_ranks = self._active_ranks_for_algorithm(
+            active_ranks = cls._active_ranks_for_algorithm(
                 eplb_algorithms.EplbAlgorithm[raw_algo],
                 num_gpus=new_metadata.ep_size,
             )
         elif ElasticEPStateManager.instance() is not None:
             # Even when eplb_algorithm == "auto", consult live Elastic EP health
             # so fault-recovery layers are never skipped by balancedness hysteresis.
-            active_ranks = self._read_active_ranks_from_state(
+            active_ranks = cls._read_active_ranks_from_state(
                 num_gpus=new_metadata.ep_size
             )
         else:
@@ -602,7 +603,7 @@ class EPLBManager:
                 target_balancedness,
             )
         selected_ids = list(selection.selected_layer_ids)
-        return self._sync_selected_layer_ids(
+        return cls._sync_selected_layer_ids(
             selected_ids,
             candidate_layer_ids,
             device=new_metadata.physical_to_logical_map.device,
@@ -711,9 +712,7 @@ class EPLBManager:
             dist.broadcast(bcast_tensor, src=0)
             mask = bcast_tensor
 
-        return [
-            lid for lid, keep in zip(candidate_layer_ids, mask.tolist()) if keep
-        ]
+        return [lid for lid, keep in zip(candidate_layer_ids, mask.tolist()) if keep]
 
     def _compute_update_layer_ids_chunks(
         self, layer_ids: Optional[List[int]] = None

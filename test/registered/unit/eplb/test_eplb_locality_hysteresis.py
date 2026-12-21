@@ -766,8 +766,9 @@ class TestEPLBLocalityMatcherAndHysteresis(CustomTestCase):
             ),
             mock.patch(
                 "sglang.srt.elastic_ep.elastic_ep.cohort_vote_via_store",
-                side_effect=lambda ok, size, tag: vote_calls.append((ok, size, tag))
-                or True,
+                side_effect=lambda ok, size, tag: (
+                    vote_calls.append((ok, size, tag)) or True
+                ),
             ),
             mock.patch("torch.distributed.is_available", return_value=True),
             mock.patch("torch.distributed.is_initialized", return_value=True),
@@ -867,11 +868,12 @@ class TestEPLBLocalityMatcherAndHysteresis(CustomTestCase):
         fake_state = SimpleNamespace(
             active_ranks_cpu=torch.tensor([1, 1, 1, 0], dtype=torch.int32)
         )
-        mgr = EPLBManager.__new__(EPLBManager)
         with (
             mock.patch(
                 "sglang.srt.eplb.eplb_manager.get_exec",
-                return_value=SimpleNamespace(moe=SimpleNamespace(eplb_algorithm="auto")),
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(eplb_algorithm="auto")
+                ),
             ),
             mock.patch(
                 "sglang.srt.eplb.eplb_manager.envs.SGLANG_EPLB_LAYER_MIN_GAIN.get",
@@ -891,7 +893,7 @@ class TestEPLBLocalityMatcherAndHysteresis(CustomTestCase):
                 side_effect=lambda selected, cands, device: selected,
             ),
         ):
-            selected = mgr._select_rebalance_layer_ids(
+            selected = EPLBManager._select_rebalance_layer_ids(
                 old_metadata=old_meta,
                 new_metadata=new_meta,
                 logical_count=counts,
