@@ -61,10 +61,7 @@ pub struct ChatFormatter {
 
 /// Ids of the image placeholders `tokenizer` declares (see [`super::MEDIA_TOKENS`]).
 fn media_placeholders(tokenizer: &Tokenizer) -> Vec<u32> {
-    super::MEDIA_TOKENS
-        .iter()
-        .filter_map(|token| tokenizer.token_to_id(token).ok().flatten())
-        .collect()
+    super::media_token_ids_for(tokenizer)
 }
 
 impl ChatFormatter {

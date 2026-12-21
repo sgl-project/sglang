@@ -143,6 +143,40 @@ fn media_tag(source: &str) -> [u32; MEDIA_TAG_LEN] {
     tag
 }
 
+/// Resolve the image placeholder token IDs declared by `tokenizer` (see [`MEDIA_TOKENS`]).
+///
+/// Uses `token_to_id` when supported (HF, fastokens, tekken); for backends whose
+/// `token_to_id` is unsupported (e.g. `tiktoken` on Kimi-K3 / Kimi-K3.1), falls
+/// back to encoding each candidate as a control segment and accepting a single
+/// token ID registered in `special_token_ids`.
+pub(crate) fn media_token_ids_for(tokenizer: &Tokenizer) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut special_ids: Option<Vec<u32>> = None;
+    for &token in MEDIA_TOKENS {
+        let resolved = match tokenizer.token_to_id(token) {
+            Ok(Some(id)) => Some(id),
+            Ok(None) => None,
+            Err(_) => {
+                let specials = special_ids
+                    .get_or_insert_with(|| tokenizer.special_token_ids().unwrap_or_default());
+                match tokenizer.encode_segments(&[EncodeSegment::control(token)]) {
+                    Ok(enc) => match enc.token_ids() {
+                        &[id] if specials.contains(&id) => Some(id),
+                        _ => None,
+                    },
+                    Err(_) => None,
+                }
+            }
+        };
+        if let Some(id) = resolved {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
 /// Ids of [`MEDIA_TOKENS`] declared by a `tokenizer.json`.
 fn media_token_ids(tokenizer_json: &serde_json::Value) -> Vec<u32> {
     tokenizer_json["added_tokens"]
@@ -221,15 +255,9 @@ impl TokenizerRegistry {
             "tokenizer loaded");
         let files = adapter::ModelFiles::open(tokenizer_path);
         // Resolve media placeholder token IDs through the loaded tokenizer so
-        // both HuggingFace (`tokenizer.json`) and tiktoken (e.g. Kimi K3) models
-        // activate `--cache-media-affinity-ttl-ms`.
-        for token in MEDIA_TOKENS {
-            if let Ok(Some(id)) = t.token_to_id(token) {
-                if !me.media_token_ids.contains(&id) {
-                    me.media_token_ids.push(id);
-                }
-            }
-        }
+        // both HuggingFace (`tokenizer.json`) and tiktoken (e.g. Kimi K3 / K3.1)
+        // models activate `--cache-media-affinity-ttl-ms`.
+        me.media_token_ids = media_token_ids_for(&t);
         if let Ok(Some(json)) = files.json("tokenizer.json") {
             for id in media_token_ids(&json) {
                 if !me.media_token_ids.contains(&id) {
@@ -785,6 +813,85 @@ mod tests {
             {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}
         ]}]});
         assert!(formatter.encode(&tokenizer, &video_chat).is_err());
+    }
+
+    /// Tiktoken models (Kimi-K3 / Kimi-K3.1-Pro) have no `tokenizer.json` and
+    /// their `tiktoken` backend does not implement `token_to_id`; verify that
+    /// `TokenizerRegistry` still resolves `<|media_pad|>` and `ChatFormatter`
+    /// tags images for routing.
+    #[test]
+    fn kimi_k31_tiktoken_image_chat_encodes_and_resolves_media_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tiktoken.model");
+        // Build a minimal tiktoken vocab: single-byte tokens 0..256.
+        let mut lines = String::new();
+        for b in 0u8..=255 {
+            use std::fmt::Write;
+            // Base64 of single byte `b`
+            const B64: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let c0 = B64[(b >> 2) as usize] as char;
+            let c1 = B64[((b & 0x03) << 4) as usize] as char;
+            let _ = writeln!(lines, "{c0}{c1}== {b}");
+        }
+        std::fs::write(&tok, lines).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"kimi_k31","media_placeholder_token_id":163605}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({
+                "tokenizer_class": "TikTokenTokenizer",
+                "added_tokens_decoder": {
+                    "163584": {"content": "[BOS]", "special": true},
+                    "163585": {"content": "[EOS]", "special": true},
+                    "163586": {"content": "<|end_of_msg|>", "special": true},
+                    "163587": {"content": "<|open|>", "special": false},
+                    "163588": {"content": "<|close|>", "special": false},
+                    "163589": {"content": "<|sep|>", "special": false},
+                    "163605": {"content": "<|media_pad|>", "special": true}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut c = cfg();
+        c.model.id = "Kimi-K3.1-Pro".to_owned();
+        c.model.tokenizer_path = Some(tok.to_str().unwrap().to_owned());
+        let reg = TokenizerRegistry::load_from_config(&c).unwrap();
+        assert_eq!(reg.media_token_ids(), &[163605]);
+
+        let tokenizer = reg.get("Kimi-K3.1-Pro").unwrap();
+        let formatter = ChatFormatter::load("Kimi-K3.1-Pro", tok.to_str().unwrap())
+            .unwrap()
+            .expect("Kimi-K3.1 formatter");
+        let image_chat = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+        ]}]});
+        let other_chat = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/b.png"}}
+        ]}]});
+        let ids = formatter
+            .encode_for_routing(&tokenizer, &image_chat)
+            .expect("Kimi-K3.1 image chat renders for routing");
+        let other = formatter
+            .encode_for_routing(&tokenizer, &other_chat)
+            .expect("Kimi-K3.1 other image chat renders for routing");
+        let at = ids
+            .iter()
+            .position(|&id| id == 163605)
+            .expect("one <|media_pad|> placeholder");
+        assert_eq!(ids[at + 1], MEDIA_TAG_MARK, "placeholder must be tagged");
+        assert_eq!(other[..=at], ids[..=at]);
+        assert_ne!(
+            other[at + 1..at + 1 + MEDIA_TAG_LEN],
+            ids[at + 1..at + 1 + MEDIA_TAG_LEN]
+        );
     }
 
     #[test]
