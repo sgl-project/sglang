@@ -1433,8 +1433,8 @@ class AscendAttnBackend(AttentionBackend):
             or self.use_quant_flash_attn
             or (
                 forward_mode.is_decode()
-                and self.is_draft_worker
                 and self.use_dsa
+                and self.is_draft_worker
                 and self.kv_cache_dtype == torch.float8_e4m3fn
             )
         ):
