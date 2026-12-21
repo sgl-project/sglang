@@ -34,6 +34,10 @@ impl PowerOfTwoPolicy {
 }
 
 impl Policy for PowerOfTwoPolicy {
+    fn name(&self) -> &'static str {
+        "power_of_two"
+    }
+
     fn pick<'a>(
         &'a self,
         engines: &'a [Arc<Worker>],

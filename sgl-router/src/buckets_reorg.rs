@@ -224,6 +224,15 @@ impl Bucket {
                 .any(|group| group.policy.needs_request_tokens())
     }
 
+    /// Metric label for the policy on this bucket's plain or prefill group.
+    pub fn prefill_policy_name(&self) -> &'static str {
+        match &self.groups {
+            BucketGroups::Plain(group) | BucketGroups::Pd { prefill: group, .. } => {
+                group.policy.name()
+            }
+        }
+    }
+
     /// Readiness uses this bucket's actual membership and pairing constraints.
     pub fn has_ready_workers(&self, workers: &WorkerRegistry, model: &ModelId) -> bool {
         !self.ready_pools(workers, model).firsts.is_empty()

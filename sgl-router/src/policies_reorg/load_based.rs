@@ -163,6 +163,10 @@ impl LoadBasedPolicy {
 }
 
 impl Policy for LoadBasedPolicy {
+    fn name(&self) -> &'static str {
+        "load_based"
+    }
+
     fn supports(&self, stage: Stage) -> bool {
         matches!(stage, Stage::Plain | Stage::Prefill)
     }

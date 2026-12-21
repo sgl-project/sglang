@@ -289,6 +289,10 @@ impl CacheAwarePolicy {
 }
 
 impl Policy for CacheAwarePolicy {
+    fn name(&self) -> &'static str {
+        "cache_aware"
+    }
+
     fn supports(&self, stage: Stage) -> bool {
         stage != Stage::Decode
     }

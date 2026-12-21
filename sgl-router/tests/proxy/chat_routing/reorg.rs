@@ -1311,3 +1311,54 @@ async fn reorg_pd_decode_admission_rejection_exposes_stage_and_failure_metrics()
         );
     }
 }
+
+#[tokio::test]
+async fn reorg_policy_decision_metric_records_winning_bucket_override_policy() {
+    use sgl_router::policies_reorg::power_of_two::PowerOfTwoPolicy;
+    use sgl_router::state::kv_events::KvEventIndex;
+
+    let w1 = MockWorker::start(vec![]).await;
+    let state = KvEventIndex::new();
+    let mut ctx = Arc::try_unwrap(context(
+        &[("w1", Stage::Plain, &w1)],
+        vec![Bucket::new(
+            "override",
+            BucketGroups::Plain(EngineGroup::new(Arc::new(PowerOfTwoPolicy::new(
+                state.engine_reported_load(),
+            )))),
+        )],
+    ))
+    .unwrap_or_else(|_| panic!("context is not shared yet"));
+    // Model default differs from the winning bucket's plain/prefill group policy.
+    ctx.config.model.policy = PolicyKind::LoadBased;
+    let app = build_router(Arc::new(ctx));
+
+    let response = app.clone().oneshot(request(body("hi"))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+
+    let metrics_resp = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        crate::common::streaming::collect_body(metrics_resp.into_body())
+            .await
+            .to_vec(),
+    )
+    .unwrap();
+    let expected =
+        r#"sgl_router_policy_decisions_total{policy="power_of_two",reason="power_of_two"} 1"#;
+    assert!(
+        metrics_text.contains(expected),
+        "missing {expected}; got:
+{metrics_text}"
+    );
+    assert!(
+        !metrics_text.contains(r#"sgl_router_policy_decisions_total{policy="load_based""#),
+        "must not label winning bucket override with model default policy:
+{metrics_text}"
+    );
+}

@@ -75,6 +75,10 @@ impl SessionAwarePolicy {
 }
 
 impl Policy for SessionAwarePolicy {
+    fn name(&self) -> &'static str {
+        "session_aware"
+    }
+
     fn pick<'a>(
         &'a self,
         engines: &'a [Arc<Worker>],

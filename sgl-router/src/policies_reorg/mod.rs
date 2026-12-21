@@ -94,6 +94,11 @@ pub enum PickError {
 /// Implementations receive shared load, KV, and affinity handles at construction;
 /// they obtain their own observations rather than asking callers to supply them.
 pub trait Policy: Send + Sync + Debug {
+    /// Metric label identifying this policy (matches `PolicyKind` display names).
+    fn name(&self) -> &'static str {
+        "custom"
+    }
+
     /// Read required state locally and pass the selected engine's observations to admission.
     fn pick<'a>(
         &'a self,

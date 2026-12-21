@@ -89,10 +89,8 @@ pub(super) async fn select_workers(
     for bucket in buckets {
         match bucket.pick_engines(&ctx.registry, &bucket_request).await {
             Ok(picks) => {
-                ctx.metrics.record_policy_decision(
-                    &ctx.config.model.policy.to_string(),
-                    picks.prefill.reason,
-                );
+                ctx.metrics
+                    .record_policy_decision(bucket.prefill_policy_name(), picks.prefill.reason);
                 record_prefill_route(
                     ctx,
                     prefix.local_signal().as_deref(),
