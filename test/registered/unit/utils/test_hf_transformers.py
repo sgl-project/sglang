@@ -1142,8 +1142,10 @@ class TestGemma4AttentionOverrides(CustomTestCase):
             parsed = get_config(directory, trust_remote_code=False)
 
         self.assertEqual(parsed.head_dim, 256)
+        self.assertEqual(parsed.v_head_dim, 256)
         self.assertEqual(parsed.num_key_value_heads, 4)
         self.assertEqual(parsed.swa_head_dim, 128)
+        self.assertEqual(parsed.swa_v_head_dim, 128)
         self.assertEqual(parsed.swa_num_key_value_heads, 2)
         self.assertFalse(parsed.is_heterogeneous)
 

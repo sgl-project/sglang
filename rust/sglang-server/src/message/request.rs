@@ -104,7 +104,8 @@ fn is_set<T: OneOrManyItem>(
 /// with `enabled: false`, or a list of only those, as a batch sends one per
 /// prompt). `test_parity.py` classifies every field outside the schema,
 /// including the ones dropped by design.
-pub(crate) const REFUSED_BODY_FIELDS: [&str; 3] = [
+pub(crate) const REFUSED_BODY_FIELDS: [&str; 4] = [
+    "decision_layout",
     "token_ids_logprob_rows",
     "token_indices_to_pool",
     "watermark",
@@ -133,6 +134,19 @@ pub fn check_refused_body_fields(body: &serde_json::Value) -> Result<(), Error> 
 /// The 400 for a field Python acts on and this server does not.
 fn unsupported_field(field: &str) -> Error {
     Error::Validation(format!("{field} is not supported by the Rust server"))
+}
+
+/// Python `_admit_rids`: the scheduler reads this prefix as a health probe, so
+/// such a request is dropped while it is busy and never answered. Checked on
+/// the RAW string, before `from_client` appends its suffix after the prefix.
+fn reject_reserved_rid(rid: &str) -> Result<(), Error> {
+    use crate::message::ids::HEALTH_CHECK_RID_PREFIX;
+    if rid.starts_with(HEALTH_CHECK_RID_PREFIX) {
+        return Err(Error::Validation(format!(
+            "The rid must not start with the reserved prefix {HEALTH_CHECK_RID_PREFIX:?}."
+        )));
+    }
+    Ok(())
 }
 
 pub fn into_requests(
@@ -167,6 +181,7 @@ pub fn into_requests(
         routing_key,
         priority,
         require_reasoning,
+        initial_reasoning_state,
         max_thinking_tokens,
         kv_hints,
         extra_key,
@@ -196,6 +211,13 @@ pub fn into_requests(
         // accepts it.
         routed_experts_start_len: _,
     } = req;
+    if let Some(state) = initial_reasoning_state.as_deref()
+        && !matches!(state, "closed" | "open" | "self_opened")
+    {
+        return Err(Error::Validation(format!(
+            "invalid initial_reasoning_state {state:?}; expected 'closed', 'open', or 'self_opened'"
+        )));
+    }
     // Python's `SessionParams(**obj.session_params)`: an object with these
     // fields only, and never alongside the top-level `session_id`.
     let session_params = session_params
@@ -403,8 +425,12 @@ pub fn into_requests(
     };
     let rids: Vec<Rid> = match rid {
         None => (0..n).map(|_| Rid::default()).collect(),
-        Some(OneOrMany::One(r)) if !is_batch => vec![client_rid(&r)],
+        Some(OneOrMany::One(r)) if !is_batch => {
+            reject_reserved_rid(&r)?;
+            vec![client_rid(&r)]
+        }
         Some(OneOrMany::One(r)) => {
+            reject_reserved_rid(&r)?;
             check_broadcast_budget(r.len(), n, "rid")?;
             // Uniquify AFTER the `_{i}` split, so the split index stays part of
             // the rid the client gets back.
@@ -431,6 +457,9 @@ pub fn into_requests(
                         "duplicate request IDs detected within the request: {duplicates:?}"
                     )));
                 }
+            }
+            for r in &v {
+                reject_reserved_rid(r)?;
             }
             v.iter().map(|r| client_rid(r)).collect()
         }
@@ -603,11 +632,12 @@ pub fn into_requests(
                 routing_key: routing_key.clone(),
                 priority,
                 require_reasoning: require_reasoning.unwrap_or(false),
+                initial_reasoning_state: initial_reasoning_state.clone(),
                 prompt_token_ids: return_prompt_token_ids.then(PromptTokenIdsSlot::default),
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
                 mm_buffers: Vec::new(),
-                // Native `/generate` sets it from an HTTP layer's extension.
+                // Native `/generate` sets it from a request extension.
                 ext: None,
                 // Native `/generate` sets it from its header.
                 prefill_received_ts: None,
@@ -703,6 +733,32 @@ pub enum RequestKind {
     /// through the request's own sink with one `TokenIds` payload. It never
     /// reaches a detok shard, so it is not registered with one.
     Tokenize(TokenizeInput),
+    /// Internal service call: run a generate request's multimodal processing
+    /// and nothing after it. Walks a generate request's FSM (its ids given,
+    /// so `Tokenizing` is a no-op) through the MM pool and the final-id
+    /// checks to `Queued`, where intake answers it through its own sink with
+    /// one `Processed` (the expanded ids and the feature buffers) instead of
+    /// pushing it to the scheduler. It never reaches a detok shard, so it is
+    /// not registered with one.
+    ProcessMultimodal { request: Box<GenerateRequest> },
+}
+
+impl RequestKind {
+    /// The generate request of a `Generate` or a `ProcessMultimodal`.
+    pub fn generate(&self) -> Option<&GenerateRequest> {
+        match self {
+            Self::Generate(request) | Self::ProcessMultimodal { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// [`Self::generate`], mutably.
+    pub fn generate_mut(&mut self) -> Option<&mut GenerateRequest> {
+        match self {
+            Self::Generate(request) | Self::ProcessMultimodal { request, .. } => Some(request),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -843,6 +899,7 @@ pub struct GenerateRequest {
     pub routing_key: Option<String>,
     pub priority: Option<i64>,
     pub require_reasoning: bool,
+    pub initial_reasoning_state: Option<String>,
     /// Set when the request asked for its prompt ids
     /// (`return_prompt_token_ids`): where intake leaves the final ids, which
     /// its core call reports on every frame.
@@ -857,7 +914,7 @@ pub struct GenerateRequest {
     /// per-item metadata, already placed inline or in shm. Pushed to the scheduler channel
     /// with the request by [`take_buffers`](Self::take_buffers).
     pub mm_buffers: Vec<Buffer>,
-    /// An HTTP layer's data for the scheduler (see [`crate::GenerateExt`]),
+    /// A layer's or body hook's data for the scheduler (see [`crate::GenerateExt`]),
     /// sent as the `ext` buffer by [`take_buffers`](Self::take_buffers).
     pub ext: Option<crate::GenerateExt>,
     /// When this P/D decode's prefill received the request, in epoch
@@ -1071,6 +1128,127 @@ pub struct MmData {
     /// Cancelled by intake when the request is aborted while the MM pool
     /// holds it, so the processor can stop work nobody will read.
     pub cancellation: MmCancellation,
+    /// What this server attached on the way in; empty unless a processor
+    /// asked for it.
+    pub ingress: MmIngress,
+}
+
+/// A request's media context only this server sets: read by a processor,
+/// never decoded from a client's body.
+#[derive(Clone, Debug, Default)]
+pub struct MmIngress {
+    pub(crate) received_body: Option<ReceivedBody>,
+    pub(crate) context: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub(crate) request_end: Option<RequestEndToken>,
+}
+
+impl MmIngress {
+    /// The native `/generate` body as the client sent it, when the processor
+    /// asked for it ([`crate::MmProcessor::keeps_received_body`]).
+    pub fn received_body(&self) -> Option<&ReceivedBody> {
+        self.received_body.as_ref()
+    }
+
+    /// What a body hook attached for the processor ([`crate::MmRequestContext`]).
+    pub fn context(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
+        self.context.as_ref()
+    }
+
+    /// Fires once the request's call ends, when the processor offloads
+    /// ([`crate::MmProcessor::offload_limit`]).
+    pub fn request_end(&self) -> Option<&RequestEndToken> {
+        self.request_end.as_ref()
+    }
+}
+
+/// A request body's bytes as received, before any decompression, with the
+/// `x-body-compressed` header that names their encoding.
+#[derive(Clone, Debug)]
+pub struct ReceivedBody {
+    bytes: Bytes,
+    compression: Option<http::HeaderValue>,
+}
+
+impl ReceivedBody {
+    pub(crate) fn new(bytes: Bytes, compression: Option<http::HeaderValue>) -> Self {
+        Self { bytes, compression }
+    }
+
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    pub fn compression(&self) -> Option<&http::HeaderValue> {
+        self.compression.as_ref()
+    }
+}
+
+/// Fired when a request's call ends, however it ends (finished, failed, or
+/// dropped by its client), shared by its clones. Callbacks registered with
+/// [`Self::on_end`] run once, on the thread that fires (at once if it
+/// already has), so they must not block. A callback that panics is logged
+/// and does not stop the others: the call fires from its drop.
+#[derive(Clone, Default)]
+pub struct RequestEndToken(Arc<Mutex<RequestEndState>>);
+
+#[derive(Default)]
+struct RequestEndState {
+    ended: bool,
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl RequestEndToken {
+    /// Idempotent: the first call runs the callbacks.
+    pub(crate) fn fire(&self) {
+        let callbacks = {
+            let mut state = self.lock();
+            if state.ended {
+                return;
+            }
+            state.ended = true;
+            std::mem::take(&mut state.callbacks)
+        };
+        for callback in callbacks {
+            run_end_callback(callback);
+        }
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.lock().ended
+    }
+
+    pub fn on_end(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut state = self.lock();
+        if state.ended {
+            drop(state);
+            run_end_callback(Box::new(callback));
+        } else {
+            state.callbacks.push(Box::new(callback));
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RequestEndState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn run_end_callback(callback: Box<dyn FnOnce() + Send>) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)) {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        tracing::error!(panic = message, "a request-end callback panicked");
+    }
+}
+
+impl std::fmt::Debug for RequestEndToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestEndToken")
+            .field("ended", &self.is_ended())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A request's cancellation, shared by its clones. Callbacks registered with
@@ -1410,6 +1588,29 @@ mod tests {
         requests_with_policy(body, &GenerationPolicy::default())
     }
 
+    /// A request-end callback that panics, on the fire or registered after
+    /// it, leaves the others to run and the caller unaffected.
+    #[test]
+    fn request_end_callbacks_survive_a_panicking_one() {
+        let end = RequestEndToken::default();
+        let ran = Arc::new(AtomicU64::new(0));
+        end.on_end(|| panic!("first callback panicked"));
+        let counted = ran.clone();
+        end.on_end(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        end.fire();
+        assert!(end.is_ended());
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        end.on_end(|| panic!("late callback panicked"));
+        let counted = ran.clone();
+        end.on_end(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        end.fire();
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
+    }
+
     fn requests_with_policy(
         body: &str,
         policy: &GenerationPolicy,
@@ -1617,7 +1818,7 @@ mod tests {
     /// has not ported. `deny_unknown_fields` turned every one of them into a 400,
     /// so a client that worked against the Python server broke here — and the
     /// wire-compat fields (`image_data`, `return_routed_experts`) had to be
-    /// declared and dropped by hand just to let `bench_serving` through.
+    /// declared and dropped by hand just to let `server_traffic` through.
     /// FastAPI's pydantic dataclass drops extras, so ignoring them is the parity
     /// behavior; a typo being silently ignored is the same trade Python makes.
     /// `session_id` only names a radix-native session, which this server does
@@ -1762,12 +1963,12 @@ mod tests {
         );
     }
 
-    /// The native `bench_serving` payload (a `GenerateReqInput` superset) parses:
+    /// The native `server_traffic` payload (a `GenerateReqInput` superset) parses:
     /// its optional `lora_path` is null, `return_routed_experts` is
     /// accepted-but-ignored, and a null `image_data` means "no multimodal
     /// input", so `split` succeeds while the real fields survive.
     #[test]
-    fn accepts_bench_serving_payload() {
+    fn accepts_server_traffic_payload() {
         let (ps, is_batch) = requests(
             r#"{"text": "hi", "sampling_params": {"max_new_tokens": 8},
                 "stream": true, "lora_path": null, "return_logprob": false,
@@ -2036,6 +2237,26 @@ mod tests {
         let (ps, _) = requests(r#"{"text": ["a", "b"], "rid": "x"}"#).unwrap();
         assert_eq!(ps[0].rid.client_facing(), "x_0");
         assert_eq!(ps[1].rid.client_facing(), "x_1");
+    }
+
+    /// The scheduler treats a `HEALTH_CHECK` rid as a probe: dropped while busy,
+    /// run with the client's parameters when idle. A client may not send one,
+    /// alone, as a batch base, in a list, or on the paths that keep the rid bare.
+    #[test]
+    fn client_rids_with_the_health_check_prefix_are_rejected() {
+        for body in [
+            r#"{"text": "a", "rid": "HEALTH_CHECK_0"}"#,
+            r#"{"text": "a", "rid": "HEALTH_CHECK"}"#,
+            r#"{"text": ["a", "b"], "rid": "HEALTH_CHECK_x"}"#,
+            r#"{"text": ["a", "b"], "rid": ["x", "HEALTH_CHECK_1"]}"#,
+            r#"{"input_ids": [4], "rid": "HEALTH_CHECK_e",
+                "encoder_handoff": {"encoder_url": "http://e:30000"}}"#,
+        ] {
+            let err = requests(body).unwrap_err();
+            assert!(err.to_string().contains("reserved prefix"), "{body}: {err}");
+        }
+        let (ps, _) = requests(r#"{"text": "a", "rid": "xHEALTH_CHECK"}"#).unwrap();
+        assert_eq!(ps[0].rid.client_facing(), "xHEALTH_CHECK");
     }
 
     /// The collision this whole scheme exists to prevent: two CONCURRENT requests
