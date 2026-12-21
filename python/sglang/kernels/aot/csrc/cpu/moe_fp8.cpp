@@ -57,155 +57,158 @@ void fused_experts_fp8_kernel_impl(
 
   const int64_t B_tmp_size_per_thread = moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K);
 
-  parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-    int tid = get_thread_num();
-    scalar_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
-    scalar_t* __restrict__ B_thread = B_tmp + tid * B_tmp_size_per_thread;
-    alignas(64) float C0[BLOCK_M * BLOCK_N];
-    alignas(64) float C1[BLOCK_M * BLOCK_N];
+  AT_DISPATCH_BOOL(per_channel, is_per_channel, [&] {
+    constexpr FP8ScaleMode scale_mode = is_per_channel ? FP8ScaleMode::PerChannel : FP8ScaleMode::BlockWise;
 
-    loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, 2 * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-      const int64_t nb_upper = nb;
-      const int64_t nb_lower = nb + NB;
-      const int64_t n_size = BLOCK_N;
+    parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+      int tid = get_thread_num();
+      scalar_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
+      scalar_t* __restrict__ B_thread = B_tmp + tid * B_tmp_size_per_thread;
+      alignas(64) float C0[BLOCK_M * BLOCK_N];
+      alignas(64) float C1[BLOCK_M * BLOCK_N];
 
-      int32_t expert_id = expert_ids[mb];
-      const at::Float8_e4m3fn* __restrict__ B0 = packed_w1 + expert_id * stride_e + nb_upper * BLOCK_N * stride_n;
-      const at::Float8_e4m3fn* __restrict__ B1 = packed_w1 + expert_id * stride_e + nb_lower * BLOCK_N * stride_n;
-      const float* __restrict__ Bs0 = w1s + expert_id * scale_size_N * scale_size_K +
-                                      (per_channel ? nb_upper * BLOCK_N : nb_upper / blocks_n_per_group) * scale_size_K;
-      const float* __restrict__ Bs1 = w1s + expert_id * scale_size_N * scale_size_K +
-                                      (per_channel ? nb_lower * BLOCK_N : nb_lower / blocks_n_per_group) * scale_size_K;
-      const float* __restrict__ B0_bias = with_bias ? w1_bias + expert_id * 2 * N + nb_upper * BLOCK_N : nullptr;
-      const float* __restrict__ B1_bias = with_bias ? w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N : nullptr;
+      loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, 2 * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+        const int64_t nb_upper = nb;
+        const int64_t nb_lower = nb + NB;
+        const int64_t n_size = BLOCK_N;
 
-      int64_t m_size = offsets[mb + 1] - offsets[mb];
-      if (nb_offset == 0) {
-        const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
-        for (int64_t m = 0; m < m_size; ++m) {
-          int32_t index = A_ids[m] / topk;
-          copy_stub(A + m * K, input + index * K, K);
+        int32_t expert_id = expert_ids[mb];
+        const at::Float8_e4m3fn* __restrict__ B0 = packed_w1 + expert_id * stride_e + nb_upper * BLOCK_N * stride_n;
+        const at::Float8_e4m3fn* __restrict__ B1 = packed_w1 + expert_id * stride_e + nb_lower * BLOCK_N * stride_n;
+        const float* __restrict__ Bs0 =
+            w1s + expert_id * scale_size_N * scale_size_K +
+            (is_per_channel ? nb_upper * BLOCK_N : nb_upper / blocks_n_per_group) * scale_size_K;
+        const float* __restrict__ Bs1 =
+            w1s + expert_id * scale_size_N * scale_size_K +
+            (is_per_channel ? nb_lower * BLOCK_N : nb_lower / blocks_n_per_group) * scale_size_K;
+        const float* __restrict__ B0_bias = with_bias ? w1_bias + expert_id * 2 * N + nb_upper * BLOCK_N : nullptr;
+        const float* __restrict__ B1_bias = with_bias ? w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N : nullptr;
+
+        int64_t m_size = offsets[mb + 1] - offsets[mb];
+        if (nb_offset == 0) {
+          const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+          for (int64_t m = 0; m < m_size; ++m) {
+            int32_t index = A_ids[m] / topk;
+            copy_stub(A + m * K, input + index * K, K);
+          }
         }
-      }
 
-      int32_t pre_expert_id = mb == 0 ? -1 : expert_ids[mb - 1];
-      bool do_unpack = (mb == mb0) || (expert_id != pre_expert_id);
-      scalar_t* __restrict__ Btmp0 = B_thread + nb_offset * 2 * BLOCK_N * K;
-      scalar_t* __restrict__ Btmp1 = Btmp0 + BLOCK_N * K;
+        int32_t pre_expert_id = mb == 0 ? -1 : expert_ids[mb - 1];
+        bool do_unpack = (mb == mb0) || (expert_id != pre_expert_id);
+        scalar_t* __restrict__ Btmp0 = B_thread + nb_offset * 2 * BLOCK_N * K;
+        scalar_t* __restrict__ Btmp1 = Btmp0 + BLOCK_N * K;
 
-      tinygemm_kernel<scalar_t>(
-          A,
-          B0,
-          C0,
-          Btmp0,
-          nullptr,
-          B0_bias,
-          Bs0,
-          m_size,
-          n_size,
-          K,
-          K,
-          n_size,
-          BLOCK_N,
-          use_brgemm,
-          block_size_K,
-          per_channel,
-          do_unpack);
-      tinygemm_kernel<scalar_t>(
-          A,
-          B1,
-          C1,
-          Btmp1,
-          nullptr,
-          B1_bias,
-          Bs1,
-          m_size,
-          n_size,
-          K,
-          K,
-          n_size,
-          BLOCK_N,
-          use_brgemm,
-          block_size_K,
-          per_channel,
-          do_unpack);
+        tinygemm_kernel<scalar_t, float, scale_mode>(
+            A,
+            B0,
+            C0,
+            Btmp0,
+            nullptr,
+            B0_bias,
+            Bs0,
+            m_size,
+            n_size,
+            K,
+            K,
+            n_size,
+            BLOCK_N,
+            use_brgemm,
+            block_size_K,
+            do_unpack);
+        tinygemm_kernel<scalar_t, float, scale_mode>(
+            A,
+            B1,
+            C1,
+            Btmp1,
+            nullptr,
+            B1_bias,
+            Bs1,
+            m_size,
+            n_size,
+            K,
+            K,
+            n_size,
+            BLOCK_N,
+            use_brgemm,
+            block_size_K,
+            do_unpack);
 
-      apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
-    });
+        apply_moe_activation_tile(ic1 + offsets[mb] * N, C0, C1, m_size, N, nb, BLOCK_N, act_func, alpha, limit);
+      });
 
-    if (use_brgemm) {
-      at::native::cpublas::brgemm_release();
-    }
-  });
-
-  // stage 2: intermediate_cache2 = intermediate_cache1 @ w2
-  //   w2 : [E, K, N] as [E, OC, IC]
-  const int64_t OC = K;  // rename K as OC
-  const int64_t IC = N;  // rename N as IC
-  const int64_t MB2 = MB;
-  const int64_t NB2 = div_up(OC, BLOCK_N);
-  scale_size_N = div_up(K, block_size_N);
-  scale_size_K = per_channel ? 1 : div_up(N, block_size_K);
-  const int64_t packed_IC = get_row_size<at::Float8_e4m3fn>(IC);
-  const int64_t stride_e2 = OC * packed_IC;
-  const int64_t stride_oc = packed_IC;
-
-  // parallel on [MB2, NB2]
-  parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-    int tid = get_thread_num();
-    alignas(64) float C[BLOCK_M * BLOCK_N];
-
-    loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-      int64_t m_size = offsets[mb + 1] - offsets[mb];
-      int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
-
-      // A ptr from ic1 of [M * topk, N] in sorted order
-      // so as to avoid copy A to tmp buffer again
-      const scalar_t* __restrict__ A = ic1 + offsets[mb] * N;
-      const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
-
-      // B shape [IC, n_size] in vnni format
-      int32_t expert_id = expert_ids[mb];
-      const at::Float8_e4m3fn* __restrict__ B = packed_w2 + expert_id * stride_e2 + nb * BLOCK_N * stride_oc;
-      const float* __restrict__ Bs = w2s + expert_id * scale_size_N * scale_size_K +
-                                     (per_channel ? nb * BLOCK_N : nb / blocks_n_per_group) * scale_size_K;
-      const float* __restrict__ B_bias = with_bias ? w2_bias + expert_id * OC + nb * BLOCK_N : nullptr;
-
-      // do unpacking for the first row or a new expert
-      int32_t pre_expert_id = mb == 0 ? -1 : expert_ids[mb - 1];
-      bool do_unpack = (mb == mb0) || (expert_id != pre_expert_id);
-
-      tinygemm_kernel<scalar_t>(
-          /*   A            */ A,
-          /*   B            */ B,
-          /*   C            */ C,
-          /*   Btmp         */ B_tmp + tid * B_tmp_size_per_thread + nb_offset * BLOCK_N * IC,
-          /*   Ctmp         */ nullptr,
-          /*   Bbias        */ B_bias,
-          /*   scale        */ Bs,
-          /*   M            */ m_size,
-          /*   N            */ n_size,
-          /*   K            */ IC,
-          /*   lda          */ IC,
-          /*   ldb          */ n_size,
-          /*   ldc          */ BLOCK_N,
-          /*   brg          */ use_brgemm,
-          /*   block_size_K */ block_size_K,
-          /*   per_channel  */ per_channel,
-          /*   do_unpack    */ do_unpack);
-
-      // 2.b copy from C to ic2 in original order
-      //   and also mul topk_weights in float32
-      for (int64_t m = 0; m < m_size; ++m) {
-        int32_t index = A_ids[m];
-        float weight = topk_weights[index];
-        copy_mul_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, weight, n_size);
+      if (use_brgemm) {
+        at::native::cpublas::brgemm_release();
       }
     });
 
-    if (use_brgemm) {
-      at::native::cpublas::brgemm_release();
-    }
+    // stage 2: intermediate_cache2 = intermediate_cache1 @ w2
+    //   w2 : [E, K, N] as [E, OC, IC]
+    const int64_t OC = K;  // rename K as OC
+    const int64_t IC = N;  // rename N as IC
+    const int64_t MB2 = MB;
+    const int64_t NB2 = div_up(OC, BLOCK_N);
+    scale_size_N = div_up(K, block_size_N);
+    scale_size_K = is_per_channel ? 1 : div_up(N, block_size_K);
+    const int64_t packed_IC = get_row_size<at::Float8_e4m3fn>(IC);
+    const int64_t stride_e2 = OC * packed_IC;
+    const int64_t stride_oc = packed_IC;
+
+    // parallel on [MB2, NB2]
+    parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+      int tid = get_thread_num();
+      alignas(64) float C[BLOCK_M * BLOCK_N];
+
+      loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+        int64_t m_size = offsets[mb + 1] - offsets[mb];
+        int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
+
+        // A ptr from ic1 of [M * topk, N] in sorted order
+        // so as to avoid copy A to tmp buffer again
+        const scalar_t* __restrict__ A = ic1 + offsets[mb] * N;
+        const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+
+        // B shape [IC, n_size] in vnni format
+        int32_t expert_id = expert_ids[mb];
+        const at::Float8_e4m3fn* __restrict__ B = packed_w2 + expert_id * stride_e2 + nb * BLOCK_N * stride_oc;
+        const float* __restrict__ Bs = w2s + expert_id * scale_size_N * scale_size_K +
+                                       (is_per_channel ? nb * BLOCK_N : nb / blocks_n_per_group) * scale_size_K;
+        const float* __restrict__ B_bias = with_bias ? w2_bias + expert_id * OC + nb * BLOCK_N : nullptr;
+
+        // do unpacking for the first row or a new expert
+        int32_t pre_expert_id = mb == 0 ? -1 : expert_ids[mb - 1];
+        bool do_unpack = (mb == mb0) || (expert_id != pre_expert_id);
+
+        tinygemm_kernel<scalar_t, float, scale_mode>(
+            /*   A            */ A,
+            /*   B            */ B,
+            /*   C            */ C,
+            /*   Btmp         */ B_tmp + tid * B_tmp_size_per_thread + nb_offset * BLOCK_N * IC,
+            /*   Ctmp         */ nullptr,
+            /*   Bbias        */ B_bias,
+            /*   scale        */ Bs,
+            /*   M            */ m_size,
+            /*   N            */ n_size,
+            /*   K            */ IC,
+            /*   lda          */ IC,
+            /*   ldb          */ n_size,
+            /*   ldc          */ BLOCK_N,
+            /*   brg          */ use_brgemm,
+            /*   block_size_K */ block_size_K,
+            /*   do_unpack    */ do_unpack);
+
+        // 2.b copy from C to ic2 in original order
+        //   and also mul topk_weights in float32
+        for (int64_t m = 0; m < m_size; ++m) {
+          int32_t index = A_ids[m];
+          float weight = topk_weights[index];
+          copy_mul_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, weight, n_size);
+        }
+      });
+
+      if (use_brgemm) {
+        at::native::cpublas::brgemm_release();
+      }
+    });
   });
 
   // stage 3: out = intermediate_cache2.sum(dim=1)
@@ -321,7 +324,6 @@ void shared_expert_fp8_kernel_impl(
               /*   ldc          */ BLOCK_N,
               /*   brg          */ use_brgemm,
               /*   block_size_K */ block_size_K,
-              /*   per_channel  */ false,
               /*   do_unpack    */ do_unpack);
           tinygemm_kernel<scalar_t>(
               /*   A            */ input + mb * BLOCK_M * K,
@@ -339,7 +341,6 @@ void shared_expert_fp8_kernel_impl(
               /*   ldc          */ BLOCK_N,
               /*   brg          */ use_brgemm,
               /*   block_size_K */ block_size_K,
-              /*   per_channel  */ false,
               /*   do_unpack    */ do_unpack);
 
           apply_moe_activation_tile(ic + mb * BLOCK_M * N, C0, C1, m_size, N, nb, BLOCK_N, CPUActMethod::silu_and_mul);
@@ -389,7 +390,6 @@ void shared_expert_fp8_kernel_impl(
           /*   ldc          */ BLOCK_N,
           /*   brg          */ use_brgemm,
           /*   block_size_K */ block_size_K,
-          /*   per_channel  */ false,
           /*   do_unpack    */ do_unpack);
 
       // 2.b copy from C to output and add fused_experts_out

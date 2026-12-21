@@ -75,6 +75,30 @@ inline void copy_mul_stub(
 }
 
 template <bool has_bias>
+inline void mul_scale_stub(float* __restrict__ out, float scale, const float* __restrict__ bias, int64_t size) {
+  using fVec = at::vec::Vectorized<float>;
+  constexpr int kVecSize = fVec::size();
+  const fVec vscale(scale);
+
+  int64_t d = 0;
+#pragma GCC unroll 4
+  for (; d <= size - kVecSize; d += kVecSize) {
+    fVec res = fVec::loadu(out + d) * vscale;
+    if constexpr (has_bias) {
+      res = res + fVec::loadu(bias + d);
+    }
+    res.store(out + d);
+  }
+  for (; d < size; ++d) {
+    float value = out[d] * scale;
+    if constexpr (has_bias) {
+      value += bias[d];
+    }
+    out[d] = value;
+  }
+}
+
+template <bool has_bias>
 inline void
 mul_scale_stub(float* __restrict__ out, const float* __restrict__ scale, const float* __restrict__ bias, int64_t size) {
   using fVec = at::vec::Vectorized<float>;
@@ -190,7 +214,7 @@ inline void unpack_B(
 #endif
 }
 
-template <typename scalar_t, typename packed_t, typename param_t, bool has_bias, int BLOCK_M, int BLOCK_N>
+template <typename scalar_t, typename packed_t, FP8ScaleMode scale_mode, bool has_bias, int BLOCK_M, int BLOCK_N>
 struct tinygemm_kernel_nn {
   template <typename out_t>
   static inline void apply(
@@ -198,35 +222,19 @@ struct tinygemm_kernel_nn {
       const packed_t* __restrict__ B,
       out_t* __restrict__ C,
       const float* __restrict__ bias,
-      const param_t* __restrict__ scale,
+      const float* __restrict__ scale,
       int64_t K,
       int64_t lda,
       int64_t ldb,
       int64_t ldc,
-      int64_t block_size_K,
-      bool per_channel) {
+      int64_t block_size_K) {
     TORCH_CHECK(false, "tinygemm_kernel_nn: scalar path not implemented!");
   }
 };
 
-template <typename scalar_t, typename packed_t, bool has_bias, int BLOCK_M, int BLOCK_N>
-struct tinygemm_kernel_nn2 {
-  static inline void apply(
-      const scalar_t* __restrict__ A,
-      const packed_t* __restrict__ B,
-      scalar_t* __restrict__ C,
-      const float* __restrict__ bias,
-      float scale,
-      int64_t K,
-      int64_t lda,
-      int64_t ldb,
-      int64_t ldc) {
-    TORCH_CHECK(false, "tinygemm_kernel_nn: scalar path not implemented!");
-  }
-};
 #if defined(CPU_CAPABILITY_AVX512)
-template <bool has_bias, int BLOCK_M, int BLOCK_N>
-struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOCK_M, BLOCK_N> {
+template <FP8ScaleMode scale_mode, bool has_bias, int BLOCK_M, int BLOCK_N>
+struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias, BLOCK_M, BLOCK_N> {
   template <typename out_t>
   static inline void apply(
       const at::BFloat16* __restrict__ A,
@@ -238,8 +246,7 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
       int64_t lda,
       int64_t ldb,
       int64_t ldc,
-      int64_t block_size_K,
-      bool per_channel) {
+      int64_t block_size_K) {
     constexpr int ROWS = BLOCK_M;
     constexpr int COLS = BLOCK_N / 16;
 
@@ -292,39 +299,36 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
       vsum[i] = _mm512_dpbf16_ps(vsum[i], va, vb[col]);
     };
 
-    if (per_channel) {
-      // one scale value per output column, constant across all of K: run a
-      // single accumulation pass over the full K range, then apply a
-      // per-column scale vector (instead of a per-K-block scalar) once.
-      Unroll<ROWS * COLS>{}([&](auto i) { vsum[i] = _mm512_setzero_ps(); });
-      const int64_t K2 = K >> 1;
-      for (int64_t k = 0; k < K2; ++k) {
-        Unroll<ROWS * COLS>{}(compute, k);
-      }
-      auto apply_scale = [&](auto i) {
-        constexpr int col = i % COLS;
-        __m512 vscale = _mm512_mul_ps(_mm512_loadu_ps(scale + col * 16), vexp);
-        vc[i] = _mm512_fmadd_ps(vsum[i], vscale, vc[i]);
-      };
-      Unroll<ROWS * COLS>{}(apply_scale);
-    } else {
+    if constexpr (scale_mode == FP8ScaleMode::BlockWise) {
       const int64_t KB = div_up(K, (int64_t)BLOCK_K);
       constexpr int64_t BLOCK_K2 = BLOCK_K >> 1;
       for (int64_t kb = 0; kb < KB; ++kb) {
         int64_t kb_start = kb * BLOCK_K2;
         int64_t kb_end = std::min(K >> 1, kb_start + BLOCK_K2);
-        // 1. load scale vector
         __m512 vscale = _mm512_mul_ps(_mm512_set1_ps(scale[kb]), vexp);
         if constexpr (PREFETCH_SIZE_KB > 0) {
           _mm_prefetch(scale + kb + PREFETCH_SIZE_KB, _MM_HINT_T0);
         }
-        // 2. zero vsum for each block
         Unroll<ROWS * COLS>{}([&](auto i) { vsum[i] = _mm512_setzero_ps(); });
-        // 3. accumulate across each block
         for (int k = kb_start; k < kb_end; ++k) {
           Unroll<ROWS * COLS>{}(compute, k);
         }
-        // 4. apply scale
+        Unroll<ROWS * COLS>{}([&](auto i) { vc[i] = _mm512_fmadd_ps(vsum[i], vscale, vc[i]); });
+      }
+    } else {
+      Unroll<ROWS * COLS>{}([&](auto i) { vsum[i] = _mm512_setzero_ps(); });
+      const int64_t K2 = K >> 1;
+      for (int64_t k = 0; k < K2; ++k) {
+        Unroll<ROWS * COLS>{}(compute, k);
+      }
+      if constexpr (scale_mode == FP8ScaleMode::PerChannel) {
+        Unroll<ROWS * COLS>{}([&](auto i) {
+          constexpr int col = i % COLS;
+          __m512 vscale = _mm512_mul_ps(_mm512_loadu_ps(scale + col * 16), vexp);
+          vc[i] = _mm512_fmadd_ps(vsum[i], vscale, vc[i]);
+        });
+      } else {
+        const __m512 vscale = _mm512_mul_ps(_mm512_set1_ps(scale[0]), vexp);
         Unroll<ROWS * COLS>{}([&](auto i) { vc[i] = _mm512_fmadd_ps(vsum[i], vscale, vc[i]); });
       }
     }
@@ -335,7 +339,7 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
       if constexpr (std::is_same_v<out_t, float>) {
         _mm512_storeu_ps(C + row * ldc + col * 16, vc[row * COLS + col]);
       } else {
-        // for COLS = 2,4 use 512bit store
+        // for COLS = 2, 4 use 512bit store
         if constexpr (col % 2 == 0) {
           _mm512_storeu_si512(
               reinterpret_cast<__m512i*>((C + row * ldc + col * 16)),
@@ -346,128 +350,22 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
     Unroll<ROWS * COLS>{}(storec);
   }
 };
-
-template <bool has_bias, int BLOCK_M, int BLOCK_N>
-struct tinygemm_kernel_nn2<at::BFloat16, at::Float8_e4m3fn, has_bias, BLOCK_M, BLOCK_N> {
-  static inline void apply(
-      const at::BFloat16* __restrict__ A,
-      const at::Float8_e4m3fn* __restrict__ B,
-      at::BFloat16* __restrict__ C,
-      const float* __restrict__ bias,
-      const float scale,
-      int64_t K,
-      int64_t lda,
-      int64_t ldb,
-      int64_t ldc) {
-    constexpr int ROWS = BLOCK_M;
-    constexpr int COLS = BLOCK_N / 16;
-
-    const int64_t KB = div_up(K, (int64_t)BLOCK_K);
-
-    // prefetch distance
-    constexpr int PREFETCH_SIZE_K = 64;
-
-    __m512bh va;
-    __m512bh vb[COLS];
-    __m512 vc[ROWS * COLS];
-    __m512 vsum[ROWS * COLS];
-
-    const __m512 vscale = _mm512_set1_ps(scale);
-
-    auto loadc = [&](auto i) {
-      constexpr int col = i % COLS;
-      if constexpr (has_bias) {
-        vc[i] = _mm512_loadu_ps(bias + col * 16);
-      } else {
-        vc[i] = _mm512_setzero_ps();
-      }
-    };
-    Unroll<ROWS * COLS>{}(loadc);
-
-    const int64_t lda2 = lda >> 1;
-    const int64_t ldb2 = ldb;  // ldb * 2 >> 1;
-    const float* a_ptr = reinterpret_cast<const float*>(A);
-    const uint16_t* b_ptr = reinterpret_cast<const uint16_t*>(B);
-
-    auto compute = [&](auto i, int k) {
-      constexpr int row = i / COLS;
-      constexpr int col = i % COLS;
-
-      if constexpr (col == 0) {
-        va = (__m512bh)(_mm512_set1_ps(a_ptr[row * lda2 + k]));
-        if constexpr (PREFETCH_SIZE_K > 0) {
-          _mm_prefetch(a_ptr + row * lda2 + k + PREFETCH_SIZE_K, _MM_HINT_T0);
-        }
-      }
-      if constexpr (row == 0) {
-        if constexpr (col % 2 == 0) {
-          __m512i b8 = _mm512_loadu_si512(b_ptr + k * ldb2 + col * 16);
-          if constexpr (PREFETCH_SIZE_K > 0) {
-            _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2 + col * 16, _MM_HINT_T0);
-          }
-          vb[col + 0] = CVT_FP8_TO_BF16(_mm512_extracti32x8_epi32(b8, 0));
-          vb[col + 1] = CVT_FP8_TO_BF16(_mm512_extracti32x8_epi32(b8, 1));
-        }
-      }
-      vsum[i] = _mm512_dpbf16_ps(vsum[i], va, vb[col]);
-    };
-
-    constexpr int64_t BLOCK_K2 = BLOCK_K >> 1;
-    for (int64_t kb = 0; kb < KB; ++kb) {
-      int64_t kb_start = kb * BLOCK_K2;
-      int64_t kb_end = std::min(K >> 1, kb_start + BLOCK_K2);
-      // 1. zero vsum for each block
-      Unroll<ROWS * COLS>{}([&](auto i) { vsum[i] = _mm512_setzero_ps(); });
-      // 2. accumulate across each block
-      for (int k = kb_start; k < kb_end; ++k) {
-        Unroll<ROWS * COLS>{}(compute, k);
-      }
-      // 3. apply scale
-      Unroll<ROWS * COLS>{}([&](auto i) { vc[i] = _mm512_fmadd_ps(vsum[i], vscale, vc[i]); });
-    }
-
-    auto storec = [&](auto i) {
-      constexpr int row = i / COLS;
-      constexpr int col = i % COLS;
-      // for COLS = 2, 4 use 512bit store
-      if constexpr (col % 2 == 0) {
-        _mm512_storeu_si512(
-            reinterpret_cast<__m512i*>((C + row * ldc + col * 16)),
-            (__m512i)(_mm512_cvtne2ps_pbh(vc[row * COLS + col + 1], vc[row * COLS + col])));
-      }
-    };
-    Unroll<ROWS * COLS>{}(storec);
-  }
-};
 #endif
 
-#define LAUNCH_TINYGEMM_KERNEL_NN(MB_SIZE, NB_SIZE)                                   \
-  tinygemm_kernel_nn<scalar_t, packed_t, param_t, has_bias, MB_SIZE, NB_SIZE>::apply( \
-      A + mb_start * lda,                                                             \
-      B + nb_start * 2,                                                               \
-      C + mb_start * ldc + nb_start,                                                  \
-      has_bias ? bias + nb_start : nullptr,                                           \
-      scale,                                                                          \
-      K,                                                                              \
-      lda,                                                                            \
-      ldb,                                                                            \
-      ldc,                                                                            \
-      block_size_K,                                                                   \
-      per_channel);
+#define LAUNCH_TINYGEMM_KERNEL_NN(MB_SIZE, NB_SIZE)                                      \
+  tinygemm_kernel_nn<scalar_t, packed_t, scale_mode, has_bias, MB_SIZE, NB_SIZE>::apply( \
+      A + mb_start * lda,                                                                \
+      B + nb_start * 2,                                                                  \
+      C + mb_start * ldc + nb_start,                                                     \
+      has_bias ? bias + nb_start : nullptr,                                              \
+      scale,                                                                             \
+      K,                                                                                 \
+      lda,                                                                               \
+      ldb,                                                                               \
+      ldc,                                                                               \
+      block_size_K);
 
-#define LAUNCH_TINYGEMM_KERNEL_NN2(MB_SIZE, NB_SIZE)                          \
-  tinygemm_kernel_nn2<scalar_t, packed_t, has_bias, MB_SIZE, NB_SIZE>::apply( \
-      A + mb_start * lda,                                                     \
-      B + nb_start * 2,                                                       \
-      C + mb_start * ldc + nb_start,                                          \
-      has_bias ? bias + nb_start : nullptr,                                   \
-      scale,                                                                  \
-      K,                                                                      \
-      lda,                                                                    \
-      ldb,                                                                    \
-      ldc);
-
-template <typename scalar_t, typename packed_t, typename param_t, bool has_bias>
+template <typename scalar_t, typename packed_t, FP8ScaleMode scale_mode, bool has_bias>
 struct brgemm {
   template <typename out_t>
   static inline void apply(
@@ -477,7 +375,7 @@ struct brgemm {
       scalar_t* __restrict__ Btmp,
       float* __restrict__ Ctmp,
       const float* __restrict__ bias,
-      const param_t* __restrict__ scale,
+      const float* __restrict__ scale,
       int M,
       int N,
       int K,
@@ -489,48 +387,8 @@ struct brgemm {
   }
 };
 
-template <typename scalar_t, typename packed_t, bool has_bias>
-struct brgemm2 {
-  static inline void apply(
-      const scalar_t* __restrict__ A,
-      const packed_t* __restrict__ B,
-      scalar_t* __restrict__ C,
-      scalar_t* __restrict__ Btmp,
-      float* __restrict__ Ctmp,
-      const float* __restrict__ bias,
-      const float scale,
-      int M,
-      int N,
-      int K,
-      int lda,
-      int ldb,
-      int ldc,
-      bool do_unpack = true) {
-    TORCH_CHECK(false, "struct brgemm2: primary template not implemented!");
-  }
-
-  template <typename scale_t, typename out_t>
-  static inline void apply(
-      const scalar_t* __restrict__ A,
-      const packed_t* __restrict__ B,
-      out_t* __restrict__ C,
-      scalar_t* __restrict__ Btmp,
-      float* __restrict__ Ctmp,
-      const float* __restrict__ bias,
-      const scale_t* __restrict__ scale,
-      int M,
-      int N,
-      int K,
-      int lda,
-      int ldb,
-      int ldc,
-      bool do_unpack = true) {
-    TORCH_CHECK(false, "struct brgemm2: per-channel path not implemented!");
-  }
-};
-
-template <bool has_bias>
-struct brgemm<at::BFloat16, at::Float8_e4m3fn, float, has_bias> {
+template <FP8ScaleMode scale_mode, bool has_bias>
+struct brgemm<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias> {
   template <typename out_t>
   static inline void apply(
       const at::BFloat16* __restrict__ A,
@@ -548,121 +406,60 @@ struct brgemm<at::BFloat16, at::Float8_e4m3fn, float, has_bias> {
       int ldc,
       bool do_unpack = true) {
     constexpr int BLOCK_N = block_size_n();
-
-    // [K, BLOCK_N] -> [K / 2, BLOCK_N * 2]
     const int ldb_tmp = BLOCK_N;
 
     if (do_unpack) {
-      for (int k = 0; k < K; k += BLOCK_K) {
-        int kb_size = std::min(BLOCK_K, K - k);
-
-        int idx = k >> 7;  // k / BLOCK_K where BLOCK_K = 128
-        unpack_B(Btmp + k * ldb_tmp, B + k * ldb, N, kb_size, ldb, ldb_tmp, scale[idx]);
+      if constexpr (scale_mode == FP8ScaleMode::BlockWise) {
+        for (int k = 0; k < K; k += BLOCK_K) {
+          int kb_size = std::min(BLOCK_K, K - k);
+          int idx = k >> 7;  // k / BLOCK_K where BLOCK_K = 128
+          unpack_B(Btmp + k * ldb_tmp, B + k * ldb, N, kb_size, ldb, ldb_tmp, scale[idx]);
+        }
+      } else {
+        unpack_B(Btmp, B, N, K, ldb, ldb_tmp);
       }
     }
 
     if constexpr (std::is_same_v<out_t, float>) {
       at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, ldc, /* add_C */ false, A, Btmp, C);
-      if constexpr (has_bias) {
-        for (int m = 0; m < M; ++m) {
-          add_bias_stub(C + m * ldc, bias, N);
-        }
-      }
-    } else {
-      at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
-
-      // copy from Ctmp to C
       for (int m = 0; m < M; ++m) {
-        if constexpr (has_bias) {
-          copy_add_stub(C + m * ldc, Ctmp + m * BLOCK_N, bias, N);
+        if constexpr (scale_mode == FP8ScaleMode::BlockWise) {
+          if constexpr (has_bias) {
+            add_bias_stub(C + m * ldc, bias, N);
+          }
+        } else if constexpr (scale_mode == FP8ScaleMode::PerChannel) {
+          mul_scale_stub<has_bias>(C + m * ldc, scale, bias, N);
         } else {
-          copy_stub(C + m * ldc, Ctmp + m * BLOCK_N, N);
+          mul_scale_stub<has_bias>(C + m * ldc, scale[0], bias, N);
+        }
+      }
+    } else {
+      at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
+      for (int m = 0; m < M; ++m) {
+        if constexpr (scale_mode == FP8ScaleMode::BlockWise) {
+          if constexpr (has_bias) {
+            copy_add_stub(C + m * ldc, Ctmp + m * BLOCK_N, bias, N);
+          } else {
+            copy_stub(C + m * ldc, Ctmp + m * BLOCK_N, N);
+          }
+        } else if constexpr (scale_mode == FP8ScaleMode::PerChannel) {
+          copy_mul_stub<at::BFloat16, has_bias>(C + m * ldc, Ctmp + m * BLOCK_N, scale, bias, N);
+        } else {
+          copy_mul_stub<at::BFloat16, has_bias>(C + m * ldc, Ctmp + m * BLOCK_N, scale[0], bias, N);
         }
       }
     }
   }
 };
 
-template <bool has_bias>
-struct brgemm2<at::BFloat16, at::Float8_e4m3fn, has_bias> {
-  static inline void apply(
-      const at::BFloat16* __restrict__ A,
-      const at::Float8_e4m3fn* __restrict__ B,
-      at::BFloat16* __restrict__ C,
-      at::BFloat16* __restrict__ Btmp,
-      float* __restrict__ Ctmp,
-      const float* __restrict__ bias,
-      const float scale,
-      int M,
-      int N,
-      int K,
-      int lda,
-      int ldb,
-      int ldc,
-      bool do_unpack = true) {
-    constexpr int BLOCK_N = block_size_n();
-
-    // [K, BLOCK_N] -> [K / 2, BLOCK_N * 2]
-    const int ldb_tmp = block_size_n();
-
-    if (do_unpack) {
-      unpack_B(Btmp, B, N, K, ldb, ldb_tmp);
-    }
-
-    at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
-
-    // copy from Ctmp to C and mul scale
-    for (int m = 0; m < M; ++m) {
-      copy_mul_stub<at::BFloat16, has_bias>(C + m * ldc, Ctmp + m * BLOCK_N, scale, bias, N);
-    }
-  }
-
-  template <typename out_t>
-  static inline void apply(
-      const at::BFloat16* __restrict__ A,
-      const at::Float8_e4m3fn* __restrict__ B,
-      out_t* __restrict__ C,
-      at::BFloat16* __restrict__ Btmp,
-      float* __restrict__ Ctmp,
-      const float* __restrict__ bias,
-      const float* __restrict__ scale,
-      int M,
-      int N,
-      int K,
-      int lda,
-      int ldb,
-      int ldc,
-      bool do_unpack = true) {
-    constexpr int BLOCK_N = block_size_n();
-    const int ldb_tmp = BLOCK_N;
-
-    if (do_unpack) {
-      unpack_B(Btmp, B, N, K, ldb, ldb_tmp);
-    }
-
-    if constexpr (std::is_same_v<out_t, float>) {
-      at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, ldc, /* add_C */ false, A, Btmp, C);
-      for (int m = 0; m < M; ++m) {
-        mul_scale_stub<has_bias>(C + m * ldc, scale, bias, N);
-      }
-    } else {
-      at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
-
-      for (int m = 0; m < M; ++m) {
-        copy_mul_stub<at::BFloat16, has_bias>(C + m * ldc, Ctmp + m * BLOCK_N, scale, bias, N);
-      }
-    }
-  }
-};
-
-template <typename scalar_t, typename packed_t, typename param_t, bool has_bias, typename out_t>
+template <typename scalar_t, typename packed_t, FP8ScaleMode scale_mode, bool has_bias, typename out_t>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
     const packed_t* __restrict__ B,
     out_t* __restrict__ C,
     scalar_t* __restrict__ Btmp,
     float* __restrict__ Ctmp,
-    const param_t* __restrict__ scale,
+    const float* __restrict__ scale,
     const float* __restrict__ bias,
     int64_t M,
     int64_t N,
@@ -672,15 +469,10 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg,
     int64_t block_size_K,
-    bool per_channel,
     bool do_unpack = true) {
   if (brg) {
-    if (per_channel) {
-      brgemm2<scalar_t, packed_t, has_bias>::apply(A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, do_unpack);
-    } else {
-      brgemm<scalar_t, packed_t, param_t, has_bias>::apply(
-          A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, do_unpack);
-    }
+    brgemm<scalar_t, packed_t, scale_mode, has_bias>::apply(
+        A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, do_unpack);
     return;
   }
 
@@ -710,276 +502,19 @@ void tinygemm_kernel(
           LAUNCH_TINYGEMM_KERNEL_NN(4, 32);
           break;
         default:
-          TORCH_CHECK(false, "Unexpected block size, ", mb_size, "x", "nb_size");
-      }
-    }
-  }
-}
-
-template <typename scalar_t, typename packed_t, bool has_bias>
-void tinygemm_kernel2(
-    const scalar_t* __restrict__ A,
-    const packed_t* __restrict__ B,
-    scalar_t* __restrict__ C,
-    scalar_t* __restrict__ Btmp,
-    float* __restrict__ Ctmp,
-    const float scale,
-    const float* __restrict__ bias,
-    int64_t M,
-    int64_t N,
-    int64_t K,
-    int64_t lda,
-    int64_t ldb,
-    int64_t ldc,
-    bool brg,
-    bool do_unpack = true) {
-  if (brg) {
-    brgemm2<scalar_t, packed_t, has_bias>::apply(A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, do_unpack);
-    return;
-  }
-
-  // pattern: 1-8-8
-  if (M == 1) {
-    constexpr int64_t BLOCK_N = 128;
-    const int64_t NB = div_up(N, BLOCK_N);
-    int64_t mb_start = 0;
-
-    for (int64_t nb = 0; nb < NB; ++nb) {
-      int64_t nb_start = nb * BLOCK_N;
-      int64_t nb_size = std::min(BLOCK_N, N - nb_start);
-
-      switch (nb_size >> 4) {
-        case 2:
-          LAUNCH_TINYGEMM_KERNEL_NN2(1, 32);
-          break;
-        case 4:
-          LAUNCH_TINYGEMM_KERNEL_NN2(1, 64);
-          break;
-        case 6:
-          LAUNCH_TINYGEMM_KERNEL_NN2(1, 96);
-          break;
-        case 8:
-          LAUNCH_TINYGEMM_KERNEL_NN2(1, 128);
-          break;
-        default:
-          TORCH_CHECK(false, "Unexpected block size, 1x", nb_size);
-      }
-    }
-    return;
-  }
-
-  // pattern: 1-4-16
-  constexpr int64_t BLOCK_M = 4;
-  constexpr int64_t BLOCK_N = 64;
-  const int64_t MB = div_up(M, BLOCK_M);
-  const int64_t NB = div_up(N, BLOCK_N);
-  for (int64_t mb = 0; mb < MB; ++mb) {
-    int64_t mb_start = mb * BLOCK_M;
-    int64_t mb_size = std::min(BLOCK_M, M - mb_start);
-    for (int64_t nb = 0; nb < NB; ++nb) {
-      int64_t nb_start = nb * BLOCK_N;
-      int64_t nb_size = std::min(BLOCK_N, N - nb_start);
-
-      switch (mb_size << 4 | nb_size >> 4) {
-        // mb_size = 1
-        case 0x12:
-          LAUNCH_TINYGEMM_KERNEL_NN2(1, 32);
-          break;
-        case 0x14:
-          LAUNCH_TINYGEMM_KERNEL_NN2(1, 64);
-          break;
-        // mb_size = 2
-        case 0x22:
-          LAUNCH_TINYGEMM_KERNEL_NN2(2, 32);
-          break;
-        case 0x24:
-          LAUNCH_TINYGEMM_KERNEL_NN2(2, 64);
-          break;
-        // mb_size = 3
-        case 0x32:
-          LAUNCH_TINYGEMM_KERNEL_NN2(3, 32);
-          break;
-        case 0x34:
-          LAUNCH_TINYGEMM_KERNEL_NN2(3, 64);
-          break;
-        // mb_size = 4
-        case 0x42:
-          LAUNCH_TINYGEMM_KERNEL_NN2(4, 32);
-          break;
-        case 0x44:
-          LAUNCH_TINYGEMM_KERNEL_NN2(4, 64);
-          break;
-        default:
           TORCH_CHECK(false, "Unexpected block size, ", mb_size, "x", nb_size);
       }
     }
   }
 }
 
-#if defined(CPU_CAPABILITY_AVX512)
-constexpr int64_t PREFILL_TILE = 64;
-constexpr int64_t PREFILL_MIN_ROWS = 16 * PREFILL_TILE;
-
-struct Fp8PrefillBlocking {
-  int64_t cols;
-  int64_t depth;
-  int64_t row_groups;
-  int64_t col_groups;
-};
-
-std::optional<Fp8PrefillBlocking> fp8_prefill_blocking(int64_t rows, int64_t cols, int64_t depth, int64_t threads) {
-  constexpr int64_t PACK_N = block_size_n();
-  if (cols < 2 * PACK_N || depth < 8 * TILE_K || cols % PACK_N || depth % TILE_K) {
-    return std::nullopt;
-  }
-
-  const int64_t half_l2_bytes = get_cache_blocks<char>(1);
-  const int64_t l2_bytes = 2 * half_l2_bytes;
-  const int64_t row_tiles = div_up(rows, PREFILL_TILE);
-  const bool long_depth = depth * (PREFILL_TILE + 4 * PACK_N) * static_cast<int64_t>(sizeof(at::BFloat16)) > l2_bytes;
-  const int64_t panel_cols = cols < 4 * PACK_N || (long_depth && row_tiles <= threads) ? 2 * PACK_N : 4 * PACK_N;
-  const int64_t col_tiles = div_up(cols, panel_cols);
-  if (!long_depth && (rows < 2 * PREFILL_MIN_ROWS || row_tiles * col_tiles < 4 * threads)) {
-    return std::nullopt;
-  }
-  const int64_t depth_stride_bytes = (PREFILL_TILE + panel_cols) * sizeof(at::BFloat16);
-  const int64_t reuse_groups = div_up<int64_t>(row_tiles, 8);
-  const int64_t target_groups =
-      row_tiles < threads
-          ? reuse_groups
-          : std::max<int64_t>(reuse_groups, std::ceil(std::sqrt(static_cast<double>(row_tiles) * threads / col_tiles)));
-  const int64_t max_groups = std::min(row_tiles, threads);
-  int64_t best_tiles = row_tiles * col_tiles;
-  for (int64_t groups = 1; groups <= max_groups; ++groups) {
-    const int64_t col_groups = std::min(col_tiles, threads / groups);
-    best_tiles = std::min(best_tiles, div_up(row_tiles, groups) * div_up(col_tiles, col_groups));
-  }
-
-  std::optional<Fp8PrefillBlocking> blocking;
-  int64_t best_score = std::numeric_limits<int64_t>::max();
-  for (int64_t groups = 1; groups <= max_groups; ++groups) {
-    const int64_t col_groups = std::min(col_tiles, threads / groups);
-    const int64_t max_row_tiles = div_up(row_tiles, groups);
-    const int64_t max_tiles = max_row_tiles * div_up(col_tiles, col_groups);
-    if (max_tiles * 10 > best_tiles * 11) {
-      continue;
-    }
-    const int64_t accum_bytes = max_row_tiles * PREFILL_TILE * panel_cols * sizeof(float);
-    const int64_t max_depth_tiles =
-        std::min(half_l2_bytes, l2_bytes * 3 / 4 - accum_bytes) / depth_stride_bytes / TILE_K;
-    if (max_depth_tiles <= 0) {
-      continue;
-    }
-    const int64_t depth_tiles = depth / TILE_K;
-    const int64_t panel_depth = div_up(depth_tiles, div_up(depth_tiles, max_depth_tiles)) * TILE_K;
-    const int64_t score = long_depth ? groups : std::abs(groups - target_groups) * 4 + threads - groups * col_groups;
-    if (score < best_score) {
-      best_score = score;
-      blocking = Fp8PrefillBlocking{panel_cols, panel_depth, groups, col_groups};
-    }
-  }
-  return blocking;
-}
-
-std::pair<int64_t, int64_t> prefill_tile_range(int64_t tiles, int64_t groups, int64_t index) {
-  const int64_t extra = tiles % groups;
-  const int64_t begin = index * (tiles / groups) + std::min(index, extra);
-  return {begin, begin + tiles / groups + (index < extra)};
-}
-
-void unpack_prefill_panel(
-    at::BFloat16* panel, const at::Float8_e4m3fn* weight, int64_t width, int64_t K, int64_t kb, int64_t depth) {
-  constexpr int64_t PACK_N = block_size_n();
-  for (int64_t column = 0; column < width; column += PACK_N) {
-    unpack_B(panel + column * 2, weight + column * K + kb * PACK_N, PACK_N, depth, PACK_N, width);
-  }
-}
-
-void fp8_prefill_per_channel(
-    const at::Tensor& input,
-    const at::Tensor& weight,
-    const at::Tensor& scales,
-    const float* bias,
-    at::Tensor& output,
-    Fp8PrefillBlocking blocking) {
-  const int64_t M = input.size(0);
-  const int64_t N = weight.size(0);
-  const int64_t K = weight.size(1);
-  const int64_t lda = input.stride(0);
-  const auto [tile_cols, tile_depth, row_groups, col_groups] = blocking;
-  const int64_t row_tiles = div_up(M, PREFILL_TILE);
-  const int64_t col_tiles = div_up(N, tile_cols);
-  const int64_t tasks = row_groups * col_groups;
-  const int64_t accum_rows = div_up(row_tiles, row_groups) * PREFILL_TILE;
-  auto panels = at::empty({tasks, tile_depth * tile_cols}, input.options());
-  auto accumulators = at::empty({tasks, accum_rows * tile_cols}, input.options().dtype(at::kFloat));
-  const auto* A = input.data_ptr<at::BFloat16>();
-  const auto* B = weight.data_ptr<at::Float8_e4m3fn>();
-  const auto* scale = scales.data_ptr<float>();
-  auto* C = output.data_ptr<at::BFloat16>();
-  auto* panels_ptr = panels.data_ptr<at::BFloat16>();
-  auto* accumulators_ptr = accumulators.data_ptr<float>();
-
-  auto compute = [&](auto has_bias_tag, int64_t task) {
-    constexpr bool has_bias = decltype(has_bias_tag)::value;
-    const auto [row_first, row_last] = prefill_tile_range(row_tiles, row_groups, task / col_groups);
-    const auto [col_first, col_last] = prefill_tile_range(col_tiles, col_groups, task % col_groups);
-    auto* panel = panels_ptr + task * tile_depth * tile_cols;
-    auto* acc = accumulators_ptr + task * accum_rows * tile_cols;
-    for (int64_t col_tile = col_first; col_tile < col_last; ++col_tile) {
-      const int64_t col = col_tile * tile_cols;
-      const int64_t width = std::min(tile_cols, N - col);
-      for (int64_t kb = 0; kb < K; kb += tile_depth) {
-        const int64_t depth = std::min(tile_depth, K - kb);
-        unpack_prefill_panel(panel, B + col * K, width, K, kb, depth);
-        for (int64_t row_tile = row_first; row_tile < row_last; ++row_tile) {
-          const int64_t row = row_tile * PREFILL_TILE;
-          const int64_t height = std::min(PREFILL_TILE, M - row);
-          auto* partial = acc + (row_tile - row_first) * PREFILL_TILE * tile_cols;
-          at::native::cpublas::brgemm(
-              height, width, depth, lda, width, tile_cols, kb != 0, A + row * lda + kb, panel, partial);
-          if (kb + depth == K) {
-            for (int64_t offset = 0; offset < height; ++offset) {
-              copy_mul_stub<at::BFloat16, has_bias>(
-                  C + (row + offset) * N + col,
-                  partial + offset * tile_cols,
-                  scale + col,
-                  has_bias ? bias + col : nullptr,
-                  width);
-            }
-          }
-        }
-      }
-    }
-  };
-
-#if defined(_OPENMP)
-#pragma omp parallel num_threads(tasks)
-#endif
-  {
-    const int64_t tid = get_thread_num();
-#if defined(_OPENMP)
-    const int64_t team_size = omp_get_num_threads();
-#else
-    const int64_t team_size = 1;
-#endif
-    AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
-      for (int64_t task = tid; task < tasks; task += team_size) {
-        compute(std::bool_constant<has_bias>{}, task);
-      }
-    });
-    at::native::cpublas::brgemm_release();
-  }
-}
-#endif
-
 // NB: fp8 scaled mm kernel implementation
-template <typename scalar_t, typename packed_t, typename param_t, typename func_t>
+template <typename scalar_t, typename packed_t, FP8ScaleMode scale_mode, typename func_t>
 void fp8_scaled_mm_kernel_impl(
     scalar_t* __restrict__ out,
     const scalar_t* __restrict__ mat1,
     const packed_t* __restrict__ mat2,
-    const param_t* __restrict__ scales2,
+    const float* __restrict__ scales2,
     const float* __restrict__ bias,
     scalar_t* __restrict__ buffer,
     int64_t M,
@@ -987,10 +522,8 @@ void fp8_scaled_mm_kernel_impl(
     int64_t K,
     int64_t mat1_strideM,
     int64_t out_strideM,
-    int64_t block_size_N,
     int64_t block_size_K,
     int64_t buffer_size_per_thread,
-    bool per_channel,
     const func_t& scale_offset_per_block) {
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
@@ -1010,7 +543,7 @@ void fp8_scaled_mm_kernel_impl(
           alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
 
           loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-            const param_t* scale_ptr = scales2 + scale_offset_per_block(nb);
+            const float* scale_ptr = scales2 + scale_offset_per_block(nb);
 
             int64_t mb_start = mb * BLOCK_M;
             int64_t mb_size = std::min(M - mb_start, BLOCK_M);
@@ -1020,7 +553,7 @@ void fp8_scaled_mm_kernel_impl(
             // only do unpacking for the first row
             bool do_unpack = (mb == mb0);
 
-            tinygemm_kernel<scalar_t, packed_t, param_t, has_bias>(
+            tinygemm_kernel<scalar_t, packed_t, scale_mode, has_bias>(
                 /*   A            */ mat1 + mb_start * mat1_strideM,
                 /*   B            */ mat2 + nb_start * packed_K,  // nb * BLOCK_N * K
                 /*   C            */ out + mb_start * out_strideM + nb_start,
@@ -1036,7 +569,6 @@ void fp8_scaled_mm_kernel_impl(
                 /*   ldc          */ out_strideM,
                 /*   brg          */ use_brgemm,
                 /*   block_size_K */ block_size_K,
-                /*   per_channel  */ per_channel,
                 /*   do_unpack    */ do_unpack);
           });
 
@@ -1044,82 +576,15 @@ void fp8_scaled_mm_kernel_impl(
             at::native::cpublas::brgemm_release();
           }
         },
-        /*m_scale=*/0,
-        /*n_scale=*/use_brgemm ? 2 : 0);
-  });
-}
-
-template <typename scalar_t, typename packed_t>
-void fp8_per_tensor_scaled_mm_kernel_impl(
-    scalar_t* __restrict__ out,
-    const scalar_t* __restrict__ mat1,
-    const packed_t* __restrict__ mat2,
-    const float scale2,
-    const float* __restrict__ bias,
-    scalar_t* __restrict__ buffer,
-    int64_t M,
-    int64_t N,
-    int64_t K,
-    int64_t mat1_strideM,
-    int64_t out_strideM,
-    int64_t buffer_size_per_thread) {
-  constexpr int64_t BLOCK_M = block_size_m();
-  constexpr int64_t BLOCK_N = block_size_n();
-  const int64_t MB = div_up(M, BLOCK_M);
-  const int64_t NB = div_up(N, BLOCK_N);
-
-  const bool use_brgemm = can_use_brgemm<packed_t>(M);
-  const int64_t packed_K = get_row_size<packed_t>(K);
-
-  // parallel on [MB, NB]
-  AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
-    parallel_2d(
-        MB,
-        NB,
-        [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-          int tid = get_thread_num();
-          scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
-          alignas(64) float Ctmp[BLOCK_M * BLOCK_N];
-
-          loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-            int64_t mb_start = mb * BLOCK_M;
-            int64_t mb_size = std::min(M - mb_start, BLOCK_M);
-            int64_t nb_start = nb * BLOCK_N;
-            int64_t nb_size = std::min(N - nb_start, BLOCK_N);
-
-            // only do unpacking for the first row
-            bool do_unpack = (mb == mb0);
-
-            tinygemm_kernel2<scalar_t, packed_t, has_bias>(
-                /*   A         */ mat1 + mb_start * mat1_strideM,
-                /*   B         */ mat2 + nb_start * packed_K,
-                /*   C         */ out + mb_start * out_strideM + nb_start,
-                /*   Btmp      */ Btmp + nb_offset * BLOCK_N * K,
-                /*   Ctmp      */ Ctmp,
-                /*   scale     */ scale2,
-                /*   bias      */ has_bias ? bias + nb_start : nullptr,
-                /*   M         */ mb_size,
-                /*   N         */ nb_size,
-                /*   K         */ K,
-                /*   lda       */ mat1_strideM,
-                /*   ldb       */ nb_size,
-                /*   ldc       */ out_strideM,
-                /*   brg       */ use_brgemm,
-                /*   do_unpack */ do_unpack);
-          });
-          if (use_brgemm) {
-            at::native::cpublas::brgemm_release();
-          }
-        },
-        /*m_scale=*/0,
-        /*n_scale=*/use_brgemm ? 2 : 0);
+        /*m_scale=*/use_brgemm ? 1 : 0,
+        /*n_scale=*/use_brgemm ? 4 : 0);
   });
 }
 
 }  // anonymous namespace
 
 // tinygemm interface
-template <typename scalar_t, typename out_t>
+template <typename scalar_t, typename out_t, FP8ScaleMode scale_mode>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
     const at::Float8_e4m3fn* __restrict__ B,
@@ -1136,86 +601,43 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg,
     int64_t block_size_K,
-    bool per_channel,
     bool do_unpack) {
   if (Bbias != nullptr) {
-    tinygemm_kernel<scalar_t, at::Float8_e4m3fn, float, true>(
-        A, B, C, Btmp, Ctmp, scale, Bbias, M, N, K, lda, ldb, ldc, brg, block_size_K, per_channel, do_unpack);
+    tinygemm_kernel<scalar_t, at::Float8_e4m3fn, scale_mode, true>(
+        A, B, C, Btmp, Ctmp, scale, Bbias, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack);
     return;
   }
-  tinygemm_kernel<scalar_t, at::Float8_e4m3fn, float, false>(
-      A, B, C, Btmp, Ctmp, scale, nullptr, M, N, K, lda, ldb, ldc, brg, block_size_K, per_channel, do_unpack);
+  tinygemm_kernel<scalar_t, at::Float8_e4m3fn, scale_mode, false>(
+      A, B, C, Btmp, Ctmp, scale, nullptr, M, N, K, lda, ldb, ldc, brg, block_size_K, do_unpack);
 }
 
-// tinygemm interface: per tensor quantization
-template <typename scalar_t>
-void tinygemm_kernel(
-    const scalar_t* __restrict__ A,
-    const at::Float8_e4m3fn* __restrict__ B,
-    scalar_t* __restrict__ C,
-    scalar_t* __restrict__ Btmp,
-    float* __restrict__ Ctmp,
-    const float* __restrict__ bias,
-    const float scale2,
-    int64_t M,
-    int64_t N,
-    int64_t K,
-    int64_t lda,
-    int64_t ldb,
-    int64_t ldc,
-    bool brg,
-    bool do_unpack) {
-  AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
-    tinygemm_kernel2<scalar_t, at::Float8_e4m3fn, has_bias>(
-        A, B, C, Btmp, Ctmp, scale2, bias, M, N, K, lda, ldb, ldc, brg, do_unpack);
-  });
-}
-
-#define INSTANTIATE_TINYGEMM_TEMPLATE(TYPE_A, TYPE_OUT, TYPE_B, TYPE_S) \
-  template void tinygemm_kernel<TYPE_A, TYPE_OUT>(                      \
-      const TYPE_A* __restrict__ A,                                     \
-      const TYPE_B* __restrict__ B,                                     \
-      TYPE_OUT* __restrict__ C,                                         \
-      TYPE_A* __restrict__ Btmp,                                        \
-      float* __restrict__ Ctmp,                                         \
-      const float* __restrict__ Bbias,                                  \
-      const TYPE_S* __restrict__ scale,                                 \
-      int64_t M,                                                        \
-      int64_t N,                                                        \
-      int64_t K,                                                        \
-      int64_t lda,                                                      \
-      int64_t ldb,                                                      \
-      int64_t ldc,                                                      \
-      bool brg,                                                         \
-      int64_t block_size_K,                                             \
-      bool per_channel,                                                 \
+#define INSTANTIATE_TINYGEMM_TEMPLATE(TYPE_A, TYPE_OUT, SCALE_MODE) \
+  template void tinygemm_kernel<TYPE_A, TYPE_OUT, SCALE_MODE>(      \
+      const TYPE_A* __restrict__ A,                                 \
+      const at::Float8_e4m3fn* __restrict__ B,                      \
+      TYPE_OUT* __restrict__ C,                                     \
+      TYPE_A* __restrict__ Btmp,                                    \
+      float* __restrict__ Ctmp,                                     \
+      const float* __restrict__ Bbias,                              \
+      const float* __restrict__ scale,                              \
+      int64_t M,                                                    \
+      int64_t N,                                                    \
+      int64_t K,                                                    \
+      int64_t lda,                                                  \
+      int64_t ldb,                                                  \
+      int64_t ldc,                                                  \
+      bool brg,                                                     \
+      int64_t block_size_K,                                         \
       bool do_unpack)
 
-INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, at::BFloat16, at::Float8_e4m3fn, float);
-INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, float, at::Float8_e4m3fn, float);
-INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, at::Half, at::Float8_e4m3fn, float);
-INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, float, at::Float8_e4m3fn, float);
-
-#define INSTANTIATE_TINYGEMM_TEMPLATE_PER_TENSOR(TYPE) \
-  template void tinygemm_kernel<TYPE>(                 \
-      const TYPE* __restrict__ A,                      \
-      const at::Float8_e4m3fn* __restrict__ B,         \
-      TYPE* __restrict__ C,                            \
-      TYPE* __restrict__ Btmp,                         \
-      float* __restrict__ Ctmp,                        \
-      const float* __restrict__ bias,                  \
-      float scale,                                     \
-      int64_t M,                                       \
-      int64_t N,                                       \
-      int64_t K,                                       \
-      int64_t lda,                                     \
-      int64_t ldb,                                     \
-      int64_t ldc,                                     \
-      bool brg,                                        \
-      bool do_unpack)
-
-INSTANTIATE_TINYGEMM_TEMPLATE_PER_TENSOR(at::BFloat16);
-INSTANTIATE_TINYGEMM_TEMPLATE_PER_TENSOR(at::Half);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, at::BFloat16, FP8ScaleMode::BlockWise);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, at::BFloat16, FP8ScaleMode::PerTensor);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, float, FP8ScaleMode::BlockWise);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::BFloat16, float, FP8ScaleMode::PerChannel);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, at::Half, FP8ScaleMode::BlockWise);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, at::Half, FP8ScaleMode::PerTensor);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, float, FP8ScaleMode::BlockWise);
+INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, float, FP8ScaleMode::PerChannel);
 
 at::Tensor fp8_scaled_mm_cpu(
     at::Tensor& mat1,
@@ -1261,7 +683,6 @@ at::Tensor fp8_scaled_mm_cpu(
   TORCH_CHECK(st == at::kBFloat16 || st == at::kHalf, "fp8_scaled_mm_cpu: expect A to be bfloat16 or half.");
   TORCH_CHECK(st == out_dtype, "fp8_scaled_mm_cpu: expect A has same dtype with out_dtype.");
   TORCH_CHECK(mat2.scalar_type() == at::kFloat8_e4m3fn, "fp8_scaled_mm_cpu: expect mat2 to be fp8_e4m3.");
-  TORCH_CHECK(scales2.scalar_type() == at::kFloat, "fp8_scaled_mm_cpu: expect scales to be float32.");
   auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
 
   const float* bias_ptr = nullptr;
@@ -1270,15 +691,6 @@ at::Tensor fp8_scaled_mm_cpu(
     bias_ptr = bias.value().data_ptr<float>();
   }
 
-#if defined(CPU_CAPABILITY_AVX512)
-  if (per_channel && st == at::kBFloat16 && M >= PREFILL_MIN_ROWS) {
-    if (auto blocking = fp8_prefill_blocking(M, N, K, at::get_num_threads())) {
-      fp8_prefill_per_channel(mat1, packed_w, scales2, bias_ptr, out, *blocking);
-      return out;
-    }
-  }
-#endif
-
   const bool use_brgemm = can_use_brgemm<at::Float8_e4m3fn>(M);
   int num_threads = at::get_num_threads();
   int64_t size_per_thread = static_cast<int64_t>(get_cache_blocks<at::Float8_e4m3fn>(BLOCK_N * K)) * BLOCK_N * K;
@@ -1286,33 +698,33 @@ at::Tensor fp8_scaled_mm_cpu(
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_scaled_mm_kernel_impl", [&] {
     cpu::Workspace ws;
     scalar_t* buffer = use_brgemm ? ws.alloc<scalar_t>(num_threads * size_per_thread) : nullptr;
-    // used for lambda computing scale offset for each block
-    //   fp8 block gemm sale shape: [N/128, K/128]
-    //   for each block: [1, K/128]
-    // per-channel: scale shape is [N, 1] (scale_size_K == 1), one entry per
-    // output row, so the offset for a BLOCK_N-wide tile is just its starting row.
     const int64_t scale_size_K = div_up(K, block_size_K);
     const int64_t blocks_n_per_group = per_channel ? 1 : block_size_N / BLOCK_N;
 
-    fp8_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn, float>(
-        out.data_ptr<scalar_t>(),
-        mat1.data_ptr<scalar_t>(),
-        packed_w.data_ptr<at::Float8_e4m3fn>(),
-        scales2.data_ptr<float>(),
-        bias_ptr,
-        buffer,
-        M,
-        N,
-        K,
-        mat1.stride(0),
-        out.stride(0),
-        block_size_N,
-        block_size_K,
-        size_per_thread,
-        per_channel,
-        [&](int64_t nb) {
-          return per_channel ? nb * BLOCK_N * scale_size_K : (nb / blocks_n_per_group) * scale_size_K;
-        });
+    AT_DISPATCH_BOOL(per_channel, is_per_channel, [&] {
+      constexpr FP8ScaleMode scale_mode = is_per_channel ? FP8ScaleMode::PerChannel : FP8ScaleMode::BlockWise;
+      fp8_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn, scale_mode>(
+          out.data_ptr<scalar_t>(),
+          mat1.data_ptr<scalar_t>(),
+          packed_w.data_ptr<at::Float8_e4m3fn>(),
+          scales2.data_ptr<float>(),
+          bias_ptr,
+          buffer,
+          M,
+          N,
+          K,
+          mat1.stride(0),
+          out.stride(0),
+          block_size_K,
+          size_per_thread,
+          [&](int64_t nb) {
+            if constexpr (is_per_channel) {
+              return nb * BLOCK_N;
+            } else {
+              return (nb / blocks_n_per_group) * scale_size_K;
+            }
+          });
+    });
   });
 
   return out;
@@ -1340,7 +752,6 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
   CHECK_DIM(2, mat2);
 
   const auto st = mat1.scalar_type();
-  // only the bf16 micro-kernels are implemented
   TORCH_CHECK(st == at::kBFloat16 || st == at::kHalf, "fp8_per_tensor_scaled_mm_cpu: expect A to be bfloat16 or half.");
   TORCH_CHECK(st == out_dtype, "fp8_per_tensor_scaled_mm_cpu: expect A has same dtype with out_dtype.");
   TORCH_CHECK(mat2.scalar_type() == at::kFloat8_e4m3fn, "fp8_per_tensor_scaled_mm_cpu: expect mat2 to be fp8_e4m3.");
@@ -1349,6 +760,7 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
 
   auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
   constexpr int64_t BLOCK_N = block_size_n();
+  const bool use_brgemm = can_use_brgemm<at::Float8_e4m3fn>(M);
   int num_threads = at::get_num_threads();
   int64_t size_per_thread = static_cast<int64_t>(get_cache_blocks<at::Float8_e4m3fn>(BLOCK_N * K)) * BLOCK_N * K;
   const float* bias_ptr = nullptr;
@@ -1360,12 +772,12 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
   const float scale_val = scales2.item<float>();
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_per_tensor_scaled_mm_kernel_impl", [&] {
     cpu::Workspace ws;
-    scalar_t* buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
-    fp8_per_tensor_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn>(
+    scalar_t* buffer = use_brgemm ? ws.alloc<scalar_t>(num_threads * size_per_thread) : nullptr;
+    fp8_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn, FP8ScaleMode::PerTensor>(
         out.data_ptr<scalar_t>(),
         mat1.data_ptr<scalar_t>(),
         packed_w.data_ptr<at::Float8_e4m3fn>(),
-        scale_val,
+        &scale_val,
         bias_ptr,
         buffer,
         M,
@@ -1373,7 +785,9 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
         K,
         mat1.stride(0),
         out.stride(0),
-        size_per_thread);
+        BLOCK_K,
+        size_per_thread,
+        [](int64_t) { return int64_t(0); });
   });
 
   return out;
