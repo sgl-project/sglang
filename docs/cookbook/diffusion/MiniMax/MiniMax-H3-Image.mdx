@@ -4,13 +4,14 @@ description: "Run native six-step MiniMax-H3-Image generation and image editing 
 tag: NEW
 modalities: [image]
 use_cases: [image-generation]
+capabilities: [t2i, image-editing]
+highlights: ["multiple references", "6-step PDD", "BF16"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><a href="/cookbook/browse/by-modality?tag=i2i">I2I</a><a href="/cookbook/browse/by-modality?tag=image-editing">Image Editing</a><span>multiple references</span><span>6-step PDD</span><span>BF16</span></div>
+
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/MiniMaxAI/minimax-h3-image.jsx";
-
-<DiffusionModelTags tags={["text to image", "image editing", "multiple references", "6-step PDD", "BF16"]} />
 
 ## 1. Quick start
 

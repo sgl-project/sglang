@@ -2,8 +2,10 @@
 title: Qwen3.8-Flash-Next
 description: "Deploy Qwen3.8-Flash-Next with SGLang — day-0 recipes for Qwen's 176B-parameter (6B active) GDN + QSA hybrid Mixture-of-Experts preview of the Qwen4 architecture, on NVIDIA and AMD."
 modalities: [text]
-capabilities: [vlm, mllm, vqa, video-understanding]
+capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 
@@ -77,6 +79,7 @@ Agentic workloads reuse long prompt prefixes across turns. Select hardware, chec
 - **Router.** Choose SGLang or Dynamo where available.
 - **KV offload.** Keep KV on the GPU or offload it to host RAM with HiCache or to an external store with Mooncake. Mooncake requires `--enable-unified-cache-external-linker` support.
 - **Container image.** Use the listed image; some flags are build-specific.
+- **Coding agents.** Add `--enable-strict-thinking` when serving Codex or another agent over `/v1/responses` or `/v1/chat/completions`. Without it, the model can emit `<|im_end|>` partway through its reasoning, typically just before it would quote a control marker such as `</think>` (for example while reading code or review comments about chat templates). The reasoning never closes, the response completes with no answer or tool call, and the agent sits idle until the user types again. The flag blocks `<|im_end|>`, `<|endoftext|>` and the tool-call tokens until reasoning closes; the reasoning parser that `auto` selects for this checkpoint supplies that list. It needs a grammar backend that filters tokens (`xgrammar`, the default). On a Codex request that reproduced the stall, it took stalls from 9 of 16 replays to 0 of 16, with single-stream decode unchanged (measured on two Intel GPUs with NEXTN MTP; not yet measured on the cells below).
 
 import { AgentX } from "/src/snippets/_agentx.jsx";
 import { agentx } from "/src/snippets/agentx/Qwen/qwen3.8-flash-next.jsx";

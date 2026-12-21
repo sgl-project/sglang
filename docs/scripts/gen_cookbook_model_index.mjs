@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Writes docs/src/snippets/cookbook/model-index.jsx, the list of Cookbook model pages
-// that the Model Directory pages (By Modality, By Use Case) filter with <ModelDirectory>.
+// Generates the Cookbook directory index and each recipe's tag links from the same data.
 //
 //   node docs/scripts/gen_cookbook_model_index.mjs           # rewrite, exit 1 if it changed
 //   node docs/scripts/gen_cookbook_model_index.mjs --check   # report only
@@ -13,7 +12,8 @@
 //
 //   modalities: [video, audio]   # required: what the model outputs
 //   use_cases: [robotics]        # optional
-//   capabilities: [world-model]  # optional searchable tags within a use case
+//   capabilities: [world-model]  # optional searchable tags
+//   highlights: ["720p"]         # optional recipe details, not filters
 // Tag the served interface, not its internal encoders. The VLM / MLLM preset
 // includes recipes declaring either family; neither implies VQA or video input.
 //
@@ -58,11 +58,18 @@ const CAPABILITIES = {
   vqa: ["VQA", "visual question answering"],
   "video-understanding": ["Video Understanding"],
   dllm: ["dLLM", "diffusion language model", "diffusion language models", "diffusion LLM", "diffusion LLMs"],
+  moe: ["MoE", "mixture of experts", "mixture of experts model"],
+  reasoning: ["Reasoning", "thinking"],
+  "tool-calling": ["Tool Calling", "function calling", "tool use"],
   t2i: ["T2I", "text-to-image"],
   i2i: ["I2I", "image-to-image"],
   "image-editing": ["Image Editing", "reference-image editing"],
   t2v: ["T2V", "text-to-video"],
   i2v: ["I2V", "image-to-video"],
+  avatar: ["Avatar", "speech-driven avatar", "talking head"],
+  "video-editing": ["Video Editing", "reference-guided editing"],
+  "character-animation": ["Character Animation"],
+  "image-to-3d": ["Image to 3D", "image-to-mesh"],
   vla: ["VLA", "vision-language-action"],
   wam: ["WAM", "world action model"],
   "world-model": ["World Model", "world simulation"],
@@ -72,6 +79,8 @@ const CAPABILITIES = {
 };
 const BADGE_CAPABILITIES = { dVLA: "vla", WAM: "wam" };
 const DERIVED_USE_CASES = { "vlm-mllm": ["vlm", "mllm"], dllm: ["dllm"] };
+// Show specific tasks, not umbrella presets like "VLM / MLLM" alongside "VLM".
+const TASKS = ["embeddings", "reranking", "decision-making"];
 // <ModelDirectory> mode prop -> frontmatter field.
 const DIRECTORY_MODES = { modalities: "modalities", "use-cases": "use_cases" };
 const ROLE_SECTIONS = {
@@ -101,6 +110,8 @@ const scalar = (raw) => {
 
 const flowList = (raw) => {
   const trimmed = raw.trim();
+  const parts = [];
+  let start = 1;
   let quote = null;
   let close = -1;
   for (let i = 1; i < trimmed.length; i += 1) {
@@ -111,6 +122,9 @@ const flowList = (raw) => {
       else if (ch === quote) quote = null;
     } else if (ch === '"' || ch === "'") {
       quote = ch;
+    } else if (ch === ",") {
+      parts.push(scalar(trimmed.slice(start, i)));
+      start = i + 1;
     } else if (ch === "#" && /\s/.test(trimmed[i - 1])) {
       break;
     } else if (ch === "]") {
@@ -119,11 +133,9 @@ const flowList = (raw) => {
     }
   }
   if (close === -1 || !/^(?:\s+#.*)?$/.test(trimmed.slice(close + 1))) return scalar(trimmed);
-  const inner = trimmed.slice(1, close).trim();
-  if (!inner) return [];
-  const parts = inner.split(",");
-  if (parts.length > 1 && !parts[parts.length - 1].trim()) parts.pop();
-  return parts.map(scalar);
+  const last = trimmed.slice(start, close).trim();
+  if (last) parts.push(scalar(last));
+  return parts;
 };
 
 const stripQuotedComment = (raw) => {
@@ -366,29 +378,25 @@ const stripNonRenderedMdx = (source) => {
 };
 
 // ------------------------------------------------------------------------ build
-// Read only literal recipe badges, not model names, prose or code examples.
-// Dynamic JSX badges can declare capabilities in frontmatter instead.
-const mediaTerms = new Map(["t2i", "i2i", "image-editing", "t2v", "i2v"].flatMap(
-  (tag) => CAPABILITIES[tag].map((term) => [term.toLowerCase().replaceAll("-", " "), tag]),
-));
-const mediaCapabilities = (where, source, fail) => {
-  const badges = /<DiffusionModelTags\s+(?:[^>]*?\s+)?tags\s*=\s*\{\s*(\[[^\]]*\])\s*\}(?:\s+[^>]*)?\s*\/?>/.exec(
-    stripNonRenderedMdx(source),
-  );
-  if (!badges) return [];
-  let labels;
-  try {
-    labels = JSON.parse(badges[1]);
-  } catch {
-    fail(where, "<DiffusionModelTags tags={[...]}> must use double-quoted JSON strings without trailing commas");
-    return [];
-  }
-  if (!Array.isArray(labels) || !labels.every((s) => typeof s === "string")) {
-    fail(where, "<DiffusionModelTags tags={[...]}> must be a JSON string array");
-    return [];
-  }
-  return labels.flatMap((s) => s.split(" / "))
-    .map((s) => mediaTerms.get(s.toLowerCase().replaceAll("-", " "))).filter(Boolean);
+// Render ordinary MDX links so recipes do not load the entire directory or
+// depend on client-side hydration. Only the generated row is rewritten.
+const tagRow = (model, highlights) => {
+  const directory = "/cookbook/browse/by-modality";
+  const links = [
+    ...model.modalities.map((id) => `<a href="${directory}#${id}">${VOCABULARY.modalities[id]}</a>`),
+    ...(model.capabilities || []).map((id) => `<a href="${directory}?tag=${id}">${CAPABILITIES[id][0]}</a>`),
+    ...model.use_cases.filter((id) => TASKS.includes(id)).map((id) => `<a href="${directory}?tag=${id}">${VOCABULARY.use_cases[id]}</a>`),
+  ];
+  const details = highlights.map((label) => `<span>${label}</span>`);
+  return `<div className="not-prose sgc-recipe-tags">${[...links, ...details].join("")}</div>`;
+};
+
+export const withTagRow = (source, row) => {
+  const nl = source.includes("\r\n") ? "\r\n" : "\n";
+  const frontmatter = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(source)[0];
+  const body = source.slice(frontmatter.length).replace(/^(?:\r?\n)*/, "");
+  const content = body.replace(/^<div className="not-prose sgc-recipe-tags">(?:\s*<(?:a|span)\b[^>]*>[^<]*<\/(?:a|span)>)*\s*<\/div>(?:\r?\n)*/, "");
+  return [frontmatter.trimEnd(), row, content].join(nl + nl);
 };
 
 export const buildIndex = (docsDir = DOCS) => {
@@ -426,6 +434,7 @@ export const buildIndex = (docsDir = DOCS) => {
   };
 
   const models = [];
+  const updates = new Map();
   for (const { page, section, vendor } of sidebar) {
     const where = `${page}.mdx`;
     const path = join(docsDir, `${page}.mdx`);
@@ -442,7 +451,6 @@ export const buildIndex = (docsDir = DOCS) => {
     const description = data.description || data.metatags?.description || "";
     const capabilities = tagList(where, data, "capabilities", false, CAPABILITIES);
     if (Object.hasOwn(BADGE_CAPABILITIES, data.tag)) capabilities.push(BADGE_CAPABILITIES[data.tag]);
-    if (source.includes("<DiffusionModelTags")) capabilities.push(...mediaCapabilities(where, source, fail));
     if (capabilities.includes("image-editing")) capabilities.push("i2i");
     const orderedCapabilities = Object.keys(CAPABILITIES).filter((tag) => capabilities.includes(tag));
     const useCases = new Set(tagList(where, data, "use_cases", false));
@@ -451,7 +459,7 @@ export const buildIndex = (docsDir = DOCS) => {
     }
     const orderedUseCases = Object.keys(VOCABULARY.use_cases).filter((tag) => useCases.has(tag));
     if (!data.title) fail(where, "missing `title`");
-    models.push({
+    const model = {
       title: data.title || page,
       href: `/${page}`,
       section,
@@ -460,7 +468,18 @@ export const buildIndex = (docsDir = DOCS) => {
       use_cases: orderedUseCases,
       ...(orderedCapabilities.length ? { capabilities: orderedCapabilities } : {}),
       description: typeof description === "string" ? description : "",
-    });
+    };
+    models.push(model);
+    const highlights = data.highlights ?? [];
+    if (!Array.isArray(highlights) || highlights.some((s) => !s.trim() || /[<>{}]/.test(s))) {
+      fail(where, "`highlights` must be a list of plain-text labels");
+      continue;
+    }
+    const updated = withTagRow(source, tagRow(model, highlights));
+    if (updated.indexOf("sgc-recipe-tags") !== updated.lastIndexOf("sgc-recipe-tags")) {
+      fail(where, "duplicate or misplaced generated tag row; remove the extra row and regenerate");
+    }
+    if (source !== updated) updates.set(where, updated);
   }
 
   // Tags on a page the directory pages never list would silently do nothing.
@@ -538,43 +557,44 @@ export const buildIndex = (docsDir = DOCS) => {
 
   const source = [
     "// Generated by docs/scripts/gen_cookbook_model_index.mjs from the Cookbook sidebar in",
-    "// docs.json and the `modalities` / `use_cases` frontmatter of each model page. Do not",
+    "// docs.json and each model's modalities, use_cases, and capabilities. Do not",
     "// edit: change the page's frontmatter and rerun the script (the pre-commit hook does).",
     "// Single `export const` literal: Mintlify re-evaluates it at hydration.",
     "",
     "export const cookbookModelIndex = {",
-    `  vocabulary: ${JSON.stringify({ ...VOCABULARY, capabilities: CAPABILITIES })},`,
+    `  vocabulary: ${JSON.stringify({ ...VOCABULARY, capabilities: CAPABILITIES, tasks: TASKS })},`,
     "  models: [",
     ...models.map((model) => `    ${JSON.stringify(model)},`),
     "  ],",
     "};",
     "",
   ].join("\n");
-  return { source, models, failures };
+  return { source, models, failures, updates };
 };
 
 // ------------------------------------------------------------------------- main
 const main = () => {
   const check = process.argv.includes("--check");
-  const { source, models, failures } = buildIndex();
+  const { source, models, failures, updates } = buildIndex();
   if (failures.length) {
     console.error(`cookbook model index: FAIL (${failures.length})`);
     for (const failure of failures) console.error(`  - ${failure}`);
     process.exit(1);
   }
   const output = join(DOCS, OUTPUT);
-  if (existsSync(output) && readFileSync(output, "utf8") === source) {
+  if (!existsSync(output) || readFileSync(output, "utf8") !== source) updates.set(OUTPUT, source);
+  if (!updates.size) {
     console.log(`cookbook model index: ${models.length} model pages, up to date`);
     return;
   }
   if (check) {
-    console.error(`docs/${OUTPUT} is out of date; run node docs/scripts/gen_cookbook_model_index.mjs`);
+    console.error(`${[...updates.keys()].join(", ")} out of date; run node docs/scripts/gen_cookbook_model_index.mjs`);
     process.exit(1);
   }
   mkdirSync(dirname(output), { recursive: true });
-  writeFileSync(output, source);
+  for (const [path, content] of updates) writeFileSync(join(DOCS, path), content);
   // pre-commit only notices edits to tracked files, so a new file would pass unless this fails.
-  console.log(`cookbook model index: wrote docs/${OUTPUT} (${models.length} model pages)`);
+  console.log(`cookbook model index: updated ${updates.size} files (${models.length} model pages)`);
   process.exit(1);
 };
 
