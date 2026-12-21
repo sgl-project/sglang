@@ -172,6 +172,31 @@ class _Forward:
         return fresh
 
 
+def _post_verify_slot(graphs, batch, verify_input):
+    with patch.object(eagle_post_verify_graphs, "mambaish_config", return_value=True):
+        inputs = eagle_post_verify_graphs._post_verify_inputs(
+            batch, verify_input, graphs._verify_state_slots(batch)
+        )
+    slot = SimpleNamespace(
+        staged={name: t.clone() for name, t in inputs.items()},
+        forward_mode=batch.forward_mode,
+        tree_cache=batch.tree_cache,
+        tokens_per_request=_DRAFT_TOKENS,
+    )
+    return slot
+
+
+def _update_mamba_state(f, slots):
+    f.hybrid.update_mamba_state_after_mtp_verify(
+        last_correct_step_indices=torch.tensor([1, 0, -1]),
+        mamba_track_indices=None,
+        mamba_steps_to_track=None,
+        model=None,
+        req_pool_indices=torch.tensor([1, 2, 0]),
+        state_slots=slots,
+    )
+
+
 class TestLateReadsUseTheForwardSlots(CustomTestCase):
     def tearDown(self):
         reset_context()
@@ -473,18 +498,7 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                 retrieve_next_token=torch.zeros((2, 2), dtype=torch.int64),
                 retrieve_next_sibling=torch.zeros((2, 2), dtype=torch.int64),
             )
-            with patch.object(
-                eagle_post_verify_graphs, "mambaish_config", return_value=True
-            ):
-                inputs = eagle_post_verify_graphs._post_verify_inputs(
-                    batch, verify_input, graphs._verify_state_slots(batch)
-                )
-            slot = SimpleNamespace(
-                staged={name: t.clone() for name, t in inputs.items()},
-                forward_mode=batch.forward_mode,
-                tree_cache=batch.tree_cache,
-                tokens_per_request=_DRAFT_TOKENS,
-            )
+            slot = _post_verify_slot(graphs, batch, verify_input)
             f.reuse_rows()
             steps = (torch.tensor([1, 0]), torch.tensor([0, -1]))
             outputs = (None, torch.tensor([2, 1]), torch.tensor([[0, 1], [2, -1]]))
@@ -584,7 +598,7 @@ def _scatter_sources():
     seen = []
 
     def single(kind):
-        def scatter(dst, src, dst_indices, steps, src_indices=None):
+        def scatter(dst, src, dst_indices, steps, src_indices=None, raw_indices=False):
             seen.append((kind, src_indices))
 
         return scatter
@@ -907,14 +921,7 @@ class TestVerifyScratchSource(CustomTestCase):
             patch.object(HybridLinearAttnBackend, "_update_ple_state_after_mtp_verify"),
             _scatter_sources() as seen,
         ):
-            f.hybrid.update_mamba_state_after_mtp_verify(
-                last_correct_step_indices=torch.tensor([1, 0, -1]),
-                mamba_track_indices=None,
-                mamba_steps_to_track=None,
-                model=None,
-                req_pool_indices=torch.tensor([1, 2, 0]),
-                state_slots=slots,
-            )
+            _update_mamba_state(f, slots)
         self._assert_sources(seen, [7, 4, _PADDING_UNIT])
 
     def test_post_verify_commit(self):
@@ -932,18 +939,7 @@ class TestVerifyScratchSource(CustomTestCase):
             retrieve_next_token=torch.zeros((3, 2), dtype=torch.int64),
             retrieve_next_sibling=torch.zeros((3, 2), dtype=torch.int64),
         )
-        with patch.object(
-            eagle_post_verify_graphs, "mambaish_config", return_value=True
-        ):
-            inputs = eagle_post_verify_graphs._post_verify_inputs(
-                batch, verify_input, graphs._verify_state_slots(batch)
-            )
-        slot = SimpleNamespace(
-            staged={name: t.clone() for name, t in inputs.items()},
-            forward_mode=batch.forward_mode,
-            tree_cache=batch.tree_cache,
-            tokens_per_request=_DRAFT_TOKENS,
-        )
+        slot = _post_verify_slot(graphs, batch, verify_input)
         self._move_after_the_forward(f)
         _replay_verify_graph(f, (2,))
         self.assertEqual(f.backend.forward_metadata.request_units[0].item(), 4)
@@ -1030,14 +1026,7 @@ class TestVerifyScratchSource(CustomTestCase):
                         HybridLinearAttnBackend, "_update_ple_state_after_mtp_verify"
                     ),
                 ):
-                    f.hybrid.update_mamba_state_after_mtp_verify(
-                        last_correct_step_indices=torch.tensor([1, 0, -1]),
-                        mamba_track_indices=None,
-                        mamba_steps_to_track=None,
-                        model=None,
-                        req_pool_indices=torch.tensor([1, 2, 0]),
-                        state_slots=slots,
-                    )
+                    _update_mamba_state(f, slots)
                 kwargs = commit.call_args.kwargs
                 self.assertEqual(
                     kwargs["src_indices_raw"].tolist(), [7, 4, _PADDING_UNIT]

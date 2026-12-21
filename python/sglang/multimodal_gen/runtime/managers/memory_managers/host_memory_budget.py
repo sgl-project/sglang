@@ -14,6 +14,7 @@ the cap is read directly from whichever cgroup version is mounted.
 """
 
 import os
+import threading
 import weakref
 from collections.abc import Iterable
 
@@ -298,6 +299,12 @@ class HostPinBudget:
         # next joint solve must still see the original node capacity.
         self.planning_capacity_bytes = max(0, self.available_bytes - self.reserve_bytes)
         self.committed_bytes = 0
+        # Dropping a store can run its release finalizer on the same thread.
+        self._lock = threading.RLock()
+
+    def transaction(self):
+        """Keep released quota available for rollback until the switch ends."""
+        return self._lock
 
     @classmethod
     def for_local_worker(cls, local_worker_count: int) -> "HostPinBudget":
@@ -314,7 +321,10 @@ class HostPinBudget:
 
     @property
     def spendable_bytes(self) -> int:
-        return max(0, self.available_bytes - self.reserve_bytes - self.committed_bytes)
+        with self._lock:
+            return max(
+                0, self.available_bytes - self.reserve_bytes - self.committed_bytes
+            )
 
     def set_spendable_capacity(self, capacity_bytes: int) -> tuple[int, int]:
         """Replace this worker's quota and return its previous budget state.
@@ -326,13 +336,15 @@ class HostPinBudget:
         """
         if capacity_bytes < 0:
             raise ValueError("host pin capacity must be non-negative")
-        previous = (self.available_bytes, self.reserve_bytes)
-        self.available_bytes = capacity_bytes
-        self.reserve_bytes = 0
-        return previous
+        with self._lock:
+            previous = (self.available_bytes, self.reserve_bytes)
+            self.available_bytes = capacity_bytes
+            self.reserve_bytes = 0
+            return previous
 
     def restore_capacity(self, state: tuple[int, int]) -> None:
-        self.available_bytes, self.reserve_bytes = state
+        with self._lock:
+            self.available_bytes, self.reserve_bytes = state
 
     def request(self, *, component_name: str, weight_bytes: int) -> bool:
         """Whether `component_name` may pin `weight_bytes`, and book it if so.
@@ -344,9 +356,10 @@ class HostPinBudget:
         """
         if weight_bytes <= 0:
             return True
-        if weight_bytes <= self.spendable_bytes:
-            self.committed_bytes += weight_bytes
-            return True
+        with self._lock:
+            if weight_bytes <= self.spendable_bytes:
+                self.committed_bytes += weight_bytes
+                return True
         logger.info(
             "Host pin budget: %s stays pageable (%.2f GB of weights, %.2f GB "
             "spendable of %.2f GB available). Its host-to-device copies fall "
@@ -364,11 +377,12 @@ class HostPinBudget:
         """Return an allowance when its pinned storage is no longer owned."""
         if weight_bytes <= 0:
             return
-        if weight_bytes > self.committed_bytes:
-            raise ValueError(
-                "cannot release more pinned-host memory than was committed"
-            )
-        self.committed_bytes -= weight_bytes
+        with self._lock:
+            if weight_bytes > self.committed_bytes:
+                raise ValueError(
+                    "cannot release more pinned-host memory than was committed"
+                )
+            self.committed_bytes -= weight_bytes
 
     def track_storage(self, storage: torch.UntypedStorage) -> None:
         """Tie an already booked allowance to the storage's last owner."""

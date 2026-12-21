@@ -16,11 +16,9 @@ import torch.nn.functional as F
 
 import sglang.kernels.ops.sampling.topk as topk_ops
 from sglang.kernels.ops.speculative.dspark import dspark_accept
-from sglang.srt.layers.sampler import top_k_top_p_min_p_filter_sorted_probs_torch
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dflash_utils import (
     _adjust_top_p_for_top_k,
     _dflash_top_p_renorm_prob,
@@ -29,6 +27,10 @@ from sglang.srt.speculative.dflash_utils import (
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=45, stage="base-b", runner_config="1-gpu-small")
+from sglang.test.verify_probs_utils import (
+    _random_logits,
+    _sampler_min_p,
+)
 
 _DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 _DRAFT_TOKEN_NUM = 8
@@ -92,11 +94,6 @@ def _reference(next_token_logits, sampling_info, draft_token_num, bs, max_top_k,
         top_probs = _dflash_top_p_renorm_prob(top_probs, top_ps.squeeze(-1))
     probs = torch.zeros_like(scaled).scatter_(1, top_ids, top_probs)
     return probs.view(bs, draft_token_num, -1)
-
-
-def _random_logits(device, rows, vocab, seed):
-    g = torch.Generator(device=device).manual_seed(seed)
-    return 4.0 * torch.randn((rows, vocab), generator=g, device=device)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -223,79 +220,6 @@ def test_torch_fallback(device, monkeypatch):
     kwargs = _case(device, logits, top_ks, need_top_p=need_top_p, seed=12)
     got = build_speculative_verify_target_probs(**kwargs)
     torch.testing.assert_close(got, _reference(**kwargs), rtol=0, atol=0)
-
-
-def _sampler_min_p(probs, min_ps):
-    """The sampler's min-p over already truncated probabilities, renormalized."""
-    probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
-    top_k_top_p_min_p_filter_sorted_probs_torch(
-        probs_sort,
-        top_ks=torch.full_like(min_ps, probs.shape[-1], dtype=torch.int64),
-        # Above 1: top-p cuts nothing, even where the cumulative sum rounds past 1.
-        top_ps=torch.full_like(min_ps, 2.0),
-        min_ps=min_ps,
-        need_min_p_sampling=True,
-    )
-    filtered = torch.zeros_like(probs).scatter_(1, probs_idx, probs_sort)
-    return filtered / filtered.sum(dim=-1, keepdim=True)
-
-
-def test_eagle_dense_verify_applies_min_p():
-    bs, width, vocab = 2, 3, 16
-    probs = torch.softmax(_random_logits("cpu", bs * width, vocab, seed=31), dim=-1)
-    info = SimpleNamespace(
-        facts=SamplingFacts(need_min_p=True),
-        min_ps=torch.tensor([0.2, 0.0]),
-        temperatures=torch.ones((bs, 1)),
-        sampling_seeds=None,
-        penalties=None,
-        logit_bias=None,
-    )
-    verify_input = SimpleNamespace(
-        draft_token_num=width,
-        max_tree_depth=width,
-        tree_topk=1,
-        draft_token=torch.zeros(bs * width, dtype=torch.int64),
-        retrieve_index=torch.arange(bs * width).view(bs, width),
-        retrieve_next_token=torch.tensor([[1, 2, -1]] * bs),
-        retrieve_next_sibling=torch.full((bs, width), -1),
-        draft_probs=None,
-    )
-    batch = SimpleNamespace(
-        device="cpu",
-        seq_lens=torch.tensor([4, 4]),
-        sampling_info=info,
-        forward_mode=SimpleNamespace(is_idle=lambda: False),
-    )
-    logits_output = SimpleNamespace(
-        next_token_logits=probs.log(), next_token_logits_layout=None
-    )
-
-    class _Stop(Exception):
-        pass
-
-    seen = []
-
-    def sample(*, target_probs, **_):
-        seen.append(target_probs.view(bs * width, vocab))
-        raise _Stop
-
-    with (
-        patch.object(eagle_utils, "_is_cpu", False),
-        patch.object(eagle_utils, "tree_speculative_sampling_target_only", sample),
-        pytest.raises(_Stop),
-    ):
-        eagle_utils.eagle_sample(
-            verify_input,
-            batch,
-            logits_output,
-            logits_output.next_token_logits,
-            info,
-            watermark=False,
-        )
-    want = _sampler_min_p(probs, torch.repeat_interleave(info.min_ps, width))
-    assert torch.equal(seen[0] > 0, want > 0)
-    torch.testing.assert_close(seen[0], want)
 
 
 def test_dspark_accept_min_p_does_not_depend_on_the_batch():
