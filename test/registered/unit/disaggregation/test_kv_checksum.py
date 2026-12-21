@@ -650,6 +650,8 @@ class TestStateEntryRows(unittest.TestCase):
             StateType.SWA: (np.array([7, 8]), [7, 8]),
             StateType.BLOCK_SCALE_SWA: (np.array([7, 8]), [7, 8]),
             StateType.BLOCK_SCALE: (np.array([4, 5]), [4, 5]),
+            StateType.KV_CANARY: (np.array([4, 5]), [4, 5]),
+            StateType.KV_CANARY_SWA: (np.array([7, 8]), [7, 8]),
             StateType.DSA: (np.array([11, 3]), [11, 3]),
             StateType.MINIMAX_INDEX_K: (np.array([1]), [1]),
             StateType.MINIMAX_DENSE_KV: (np.array([1, 0]), [1, 0]),
@@ -1103,6 +1105,33 @@ class TestKvChecksumComputerOnTheHost(unittest.TestCase):
             torch.randint(0, 256, (_ROWS * n,), dtype=torch.uint8, generator=self.gen)
             for n in item_lens
         ]
+
+    def test_canary_labels_follow_the_payload_of_their_band(self):
+        pages, window = torch.tensor([1, 2]), torch.tensor([27])
+        for types, payloads in (
+            ([StateType.KV_CANARY], [pages]),
+            ([StateType.BLOCK_SCALE, StateType.KV_CANARY], [pages, pages]),
+            (
+                [StateType.SWA, StateType.KV_CANARY, StateType.KV_CANARY_SWA],
+                [window, pages, window],
+            ),
+        ):
+            with self.subTest(types=types):
+                kv = self._buffers([64])
+                labels = self._buffers([32] * len(types))
+                computer = _host_computer(
+                    kv,
+                    [64],
+                    [[x.data_ptr()] for x in labels],
+                    [[32]] * len(types),
+                    types,
+                )
+                expected = _ref_strided_adler32(
+                    kv + labels, [pages, *payloads], [64] + [32] * len(types)
+                )
+                self.assertEqual(
+                    _host_items_digest(computer, pages, payloads), expected
+                )
 
     def test_each_state_entry_reads_its_own_buffers_at_its_own_rows(self):
         kv_lens, entry_lens = [8192, 48], [[4100], [2048, 6144]]
