@@ -213,8 +213,14 @@ class BaseReasoningFormatDetector:
         # The text is considered to be in a reasoning block.
         think_start_text = self.think_start_token + self.think_start_self_label
         processed_text = text
-        while processed_text.startswith(think_start_text):
-            processed_text = processed_text[len(think_start_text) :]
+        # Skip indentation when matching the opening markers, but preserve
+        # it in the payload just as streaming does.
+        start = re.match(r"\s*", text).end()
+        end = start
+        while think_start_text and text.startswith(think_start_text, end):
+            end += len(think_start_text)
+        if end > start:
+            processed_text = text[:start] + text[end:]
 
         end_idx = processed_text.find(self.think_end_token)
         if self._in_reasoning or self.think_end_token not in self.previous_content:

@@ -811,6 +811,24 @@ class TestReasoningParser(CustomTestCase):
         self.assertEqual(reasoning, "\nLet me think\n")
         self.assertEqual(normal, "\n\nThe answer is 42.\n")
 
+    def test_parse_non_stream_indented_start_preserves_whitespace(self):
+        text = "\n  <think>\n  Step 1\n  </think>\n  Answer."
+        expected = ("\n  \n  Step 1\n  ", "\n  Answer.")
+        self.assertEqual(ReasoningParser("qwen3").parse_non_stream(text), expected)
+        self.assertEqual(ReasoningParser("qwen3").parse_stream_chunk(text), expected)
+
+    def test_parse_non_stream_indented_repeated_start_when_truncated(self):
+        self.assertEqual(
+            ReasoningParser("qwen3").parse_non_stream("\t<think><think> unfinished"),
+            ("\t unfinished", ""),
+        )
+
+    def test_parse_non_stream_preserves_literal_start_after_prose(self):
+        self.assertEqual(
+            ReasoningParser("qwen3").parse_non_stream("  Quote <think> here</think>ok"),
+            ("  Quote <think> here", "ok"),
+        )
+
     def test_parse_non_stream_strips_repeated_leading_start_tokens(self):
         """Repeated leading start tokens are markers, not reasoning payload."""
         parser = ReasoningParser("qwen3")
