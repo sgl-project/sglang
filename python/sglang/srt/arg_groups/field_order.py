@@ -619,6 +619,9 @@ POSITIONAL_FIELD_ORDER = (
     "mm_decode_slots",
     "gc_freeze_after_batches",
     "gc_freeze_every_batches",
+    "speculative_token_map_size",
+    "speculative_token_map_record",
+    "speculative_token_map_record_path",
     "moe_topk_norm_calibration",
     "moe_k_train",
 )
