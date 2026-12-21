@@ -85,6 +85,7 @@ class AutoKVSizingInputs(msgspec.Struct, frozen=True, kw_only=True):
     architectures: tuple[str, ...]
     speculative_algorithm: Any
     enable_kv_cache_sharding: bool
+    kv_canary: str
     enable_memory_saver: bool
     prefill_only_disable_kv_cache: bool
     mla_enabled: bool
@@ -128,6 +129,7 @@ def _inputs_from(server_args: Any) -> AutoKVSizingInputs:
             cfg.speculative_algorithm
         ),
         enable_kv_cache_sharding=cfg.enable_kv_cache_sharding,
+        kv_canary=cfg.kv_canary,
         enable_memory_saver=cfg.enable_memory_saver,
         prefill_only_disable_kv_cache=cfg.prefill_only_disable_kv_cache,
         mla_enabled=use_mla_backend(server_args),
@@ -184,6 +186,10 @@ def _static_capability_miss(inputs: AutoKVSizingInputs) -> Optional[str]:
         return "post-capture sizing needs CUDA VMM"
     if inputs.enable_kv_cache_sharding:
         return "KV cache sharding runs prefill eagerly"
+    # Labels and workspaces share the pre-capture pool budget. Even a
+    # forced probe must not run after those fixed allocations are bound.
+    if inputs.kv_canary != "none":
+        return "KV canary requires pre-capture sizing"
     if inputs.enable_memory_saver:
         return "the memory saver owns the KV allocation"
     if inputs.prefill_only_disable_kv_cache:

@@ -13,7 +13,6 @@ from sglang.test.ci.ci_register import (
 )
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
-    DEFAULT_DEVICE_MODULE,
     make_forward_batch,
 )
 from sglang.test.test_utils import CustomTestCase
@@ -28,15 +27,30 @@ def _make_static_plan_input(*, bs_capacity: int, device) -> PlanInput:
         req_pool_indices=torch.zeros(bs_capacity, dtype=torch.int64, device=device),
         prefix_lens=torch.zeros(bs_capacity, dtype=torch.int64, device=device),
         extend_seq_lens=torch.zeros(bs_capacity, dtype=torch.int64, device=device),
-        req_to_verify_expected_tokens_valid_lens=torch.zeros(
-            bs_capacity, dtype=torch.int64, device=device
-        ),
+        history_offsets=torch.zeros(bs_capacity + 1, dtype=torch.int64, device=device),
     )
 
 
 class TestSelfUnitPlanInput(CustomTestCase):
     def setUp(self):
         self.device = DEFAULT_DEVICE
+
+    def test_padded_idle_has_no_writes(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        plan = PlanInput.allocate(bs_capacity=2, device=self.device)
+        plan.extend_seq_lens.fill_(1)
+        plan.prefix_lens.fill_(7)
+        plan.fill_from_forward_batch(
+            forward_batch=SimpleNamespace(
+                forward_mode=ForwardMode.IDLE,
+                spec_info=None,
+                req_pool_indices=torch.zeros(1, device=self.device, dtype=torch.int64),
+                positions=torch.ones(8, device=self.device, dtype=torch.int64),
+            )
+        )
+        self.assertEqual(plan.prefix_lens.tolist(), [0, 0])
+        self.assertEqual(plan.extend_seq_lens.tolist(), [0, 0])
 
     def test_plan_input_fill_from_forward_batch_extend(self):
         """Verify extend batches populate per-forward plan inputs."""
@@ -115,8 +129,35 @@ class TestSelfUnitPlanInput(CustomTestCase):
         self.assertEqual(plan.prefix_lens[:3].tolist(), [3, 6, 0])
         self.assertEqual(plan.extend_seq_lens[:3].tolist(), [1, 1, 1])
 
-    def test_plan_input_mirrors_req_all_ids_lens(self):
-        """req_to_verify_expected_tokens_valid_lens copies forward_batch.req_all_ids_lens for active rows."""
+    def test_decode_snapshot_matches_plan_with_tail_padding(self):
+        from sglang.srt.kv_canary.runner.kernel_launcher import forward_inputs
+
+        plan = PlanInput.allocate(bs_capacity=257, device=self.device)
+        saved = torch.empty((2, 5), dtype=torch.int64, device=self.device)
+        for dtype in (torch.int32, torch.int64):
+            fb = make_forward_batch(self.device, is_extend=False)
+            fb.input_ids = torch.tensor([7, 8], dtype=dtype, device=self.device)
+            fb.positions = fb.positions.to(dtype)
+            expected = PlanInput.allocate(bs_capacity=257, device=self.device)
+            expected.fill_from_forward_batch(forward_batch=fb)
+            for x in (plan.req_pool_indices, plan.prefix_lens, plan.extend_seq_lens):
+                x.fill_(-777)
+            plan.history_offsets.fill_(11)
+            snapshot = forward_inputs(fb, saved, plan)
+            fb.positions.zero_()
+            fb.input_ids.zero_()
+            fb.req_pool_indices.zero_()
+            self.assertEqual(snapshot.input_ids.tolist(), [7, 8])
+            self.assertEqual(
+                snapshot.positions.tolist(), expected.prefix_lens[:2].tolist()
+            )
+            for key in ("prefix_lens", "extend_seq_lens", "req_pool_indices"):
+                self.assertTrue(torch.equal(getattr(plan, key), getattr(expected, key)))
+            self.assertTrue(torch.all(plan.history_offsets == 11))
+
+    def test_replay_fill_preserves_live_history(self):
+        plan = _make_static_plan_input(bs_capacity=4, device=self.device)
+        plan.history_offsets.copy_(torch.tensor([0, 7, 16, 16, 16], device=self.device))
         fb = make_forward_batch(
             self.device,
             req_pool_indices=torch.tensor(
@@ -125,17 +166,8 @@ class TestSelfUnitPlanInput(CustomTestCase):
             seq_lens=torch.tensor([10, 12], dtype=torch.int32, device=self.device),
             is_extend=False,
         )
-        fb.req_all_ids_lens = torch.tensor([7, 9], dtype=torch.int64, pin_memory=True)
-        plan = _make_static_plan_input(bs_capacity=4, device=self.device)
         plan.fill_from_forward_batch(forward_batch=fb)
-        DEFAULT_DEVICE_MODULE.synchronize()
-        self.assertEqual(
-            plan.req_to_verify_expected_tokens_valid_lens[:2].tolist(), [7, 9]
-        )
-        # Padding tail stays at zero so the plan kernel reads "no in-range positions" for it.
-        self.assertEqual(
-            plan.req_to_verify_expected_tokens_valid_lens[2:].tolist(), [0, 0]
-        )
+        self.assertEqual(plan.history_offsets.tolist(), [0, 7, 16, 16, 16])
 
     def test_plan_input_padding_dummy_sentinel(self):
         """Verify padding sentinel rows remain valid plan input entries."""

@@ -253,13 +253,13 @@ def write_slot_fields(
     slot_idx: int,
     token: int,
     position: int,
-    prev_hash: int,
+    prefix_hash: int,
     real_kv_hash: int,
 ) -> None:
     view = canary_buf.view(torch.int64)
     view[slot_idx, 0] = token
     view[slot_idx, 1] = position
-    view[slot_idx, 2] = prev_hash
+    view[slot_idx, 2] = prefix_hash
     view[slot_idx, 3] = real_kv_hash
 
 
@@ -269,7 +269,7 @@ def stamp_pair(
     slot_idx: int,
     token: int,
     position: int,
-    prev_hash: int,
+    prefix_hash: int,
     real_kv_hash: int = 0,
 ) -> None:
     """Stamp the same slot fields into both (cuda, ref) canary buffers."""
@@ -279,7 +279,7 @@ def stamp_pair(
             slot_idx=slot_idx,
             token=token,
             position=position,
-            prev_hash=prev_hash,
+            prefix_hash=prefix_hash,
             real_kv_hash=real_kv_hash,
         )
 
@@ -302,24 +302,24 @@ def stamp_clean_chain(
 ) -> list[int]:
     n = len(tokens)
     real_kv_hashes = real_kv_hashes if real_kv_hashes is not None else [0] * n
-    running_prev_hash = splitmix64(consts.CANARY_CHAIN_ANCHOR)
-    stored_prev_hashes: list[int] = []
+    running_prefix_hash = splitmix64(consts.CANARY_CHAIN_ANCHOR)
+    stored_prefix_hashes: list[int] = []
     for slot_idx, token, position, real_kv_hash in zip(
         slot_indices, tokens, positions, real_kv_hashes
     ):
-        signed_prev = to_signed_int64(running_prev_hash)
+        signed_prev = to_signed_int64(running_prefix_hash)
         for buf in (cuda_buf, ref_buf):
             write_slot_fields(
                 canary_buf=buf,
                 slot_idx=slot_idx,
                 token=token,
                 position=position,
-                prev_hash=signed_prev,
+                prefix_hash=signed_prev,
                 real_kv_hash=to_signed_int64(real_kv_hash),
             )
-        stored_prev_hashes.append(signed_prev)
-        running_prev_hash = splitmix64_mix3(running_prev_hash, token, position)
-    return stored_prev_hashes
+        stored_prefix_hashes.append(signed_prev)
+        running_prefix_hash = splitmix64_mix3(running_prefix_hash, token, position)
+    return stored_prefix_hashes
 
 
 def assert_canary_state_equal(

@@ -8,7 +8,12 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.pd_fixture import CanaryPDFixture
 
 register_cuda_ci(est_time=165, stage="extra-a", runner_config="2-gpu-large")
-register_amd_ci(est_time=300, stage="extra-a", runner_config="2-gpu-large-amd")
+register_amd_ci(
+    est_time=300,
+    stage="extra-a",
+    runner_config="2-gpu-large-amd",
+    disabled="Static KV canary excludes ROCm in the first release (#57766)",
+)
 
 
 class _PDPerturbBase(CanaryPDFixture):
@@ -71,6 +76,13 @@ class TestPDPerturbSwaFull(_PDPerturbBase):
 class TestPDPerturbSwaSwa(_PDPerturbBase):
     model_mode = "swa"
     target_group = TargetGroupKind.SWA
+
+
+class TestPDPerturbEagle(_PDPerturbBase):
+    """The prefill's target and draft each flip a byte in rows they sealed."""
+
+    model_mode = "eagle_mock"
+    target_group = TargetGroupKind.FULL
 
 
 if __name__ == "__main__":

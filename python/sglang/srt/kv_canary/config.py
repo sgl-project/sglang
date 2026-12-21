@@ -17,6 +17,13 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 
+HOST_POOL_INCOMPATIBILITY = (
+    "--disaggregation-decode-retraction-backup host_pool does not preserve KV canary labels. "
+    "Use --disaggregation-decode-retraction-backup cpu_tensor and disable "
+    "host receive (--disaggregation-decode-host-receive-threshold 1), "
+    "or disable --kv-canary."
+)
+
 
 class CanaryMode(str, Enum):
     NONE = "none"
@@ -52,9 +59,8 @@ class CanaryConfig:
             violations propagate to host as RuntimeError after the next D2H pump.
         ring_capacity: Violation ring capacity (rows in ViolationLog.violation_ring). Sized generously;
             overflow only drops detail beyond row N, the monotonic counter still grows.
-        sweep_interval: 0 disables sweep entirely; positive N means every N-th forward step the runner
-            additionally walks all radix-tree-held slots (overlap with per-forward HEAD/TAIL is harmless
-            redundancy) and verifies them.
+        sweep_interval: 0 disables sweeps. Every N forward steps, a positive interval
+            checks the rows held by the radix cache after the forward.
         real_kv_hash_mode: RealKvHashMode (NONE / PARTIAL / ALL). Uniform across head/tail/sweep launches;
             PARTIAL (first 16B, hard cap) is cheap enough for production defaults.
         enable_write_input_assert: bool. True = launch_canary_write_kernel additionally compares
@@ -68,6 +74,8 @@ class CanaryConfig:
             Independent of ``enable_write_input_assert``.
         stats_print_every_n_steps: 0 disables periodic stats logging; positive N prints
             "canary protected N tokens, ran M sweep passes, K violations so far" every N forward steps.
+        fold_v_into_fingerprint: bool. True = a label's fingerprint covers the row's V bytes as well as
+            its K bytes (SGLANG_KV_CANARY_ENABLE_MHA_V); False = K only.
     """
 
     mode: CanaryMode
@@ -78,6 +86,7 @@ class CanaryConfig:
     enable_verify_token_assert: bool
     enable_info: bool = False
     stats_print_every_n_steps: int
+    fold_v_into_fingerprint: bool = False
 
     @classmethod
     def from_env(cls) -> CanaryConfig:
@@ -125,4 +134,5 @@ class CanaryConfig:
             enable_verify_token_assert=envs.SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT.get(),
             enable_info=enable_info,
             stats_print_every_n_steps=envs.SGLANG_KV_CANARY_STATS_PRINT_EVERY_N_STEPS.get(),
+            fold_v_into_fingerprint=envs.SGLANG_KV_CANARY_ENABLE_MHA_V.get(),
         )
