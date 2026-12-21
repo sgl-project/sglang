@@ -696,9 +696,12 @@ class Envs:
     # DSpark static verify: the verify graph scatters new seq lens and the bonus into
     # the FutureMap's slots; the host skips those scatters for folded accepts.
     SGLANG_OPT_DSV41_DSPARK_POST_FOLD = EnvBool(_nv_mega_default)
-    # DSpark target verify: a pre-planned replay skips re-copying input_ids / positions
-    # the plan-time load already copied from the same tensors.
+    # Only idle DP ranks pre-plan DSpark target verify. On replay, skip copying
+    # input_ids and positions again when the plan loaded the same tensors.
     SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(_nv_mega_default)
+    # DSpark: reuse host scratch buffers for match-expected simulated acceptance draws
+    # instead of allocating per-step CPU tensors.
+    SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN = EnvBool(_nv_mega_default)
     # GQA DSpark draft attention on ROCm gfx950 (triton draft backend): run the windowed
     # verify on the FlyDSL split kernel of vLLM's KIMI_K3_FLYDSL_SWA_GQA backend.
     SGLANG_OPT_DSPARK_DRAFT_FLYDSL_ATTN = EnvBool(False)
@@ -1691,6 +1694,9 @@ class Envs:
     SGLANG_TORCH_DYNAMIC_SHAPE = EnvBool(False)
     # torch.compile backend for CPU graphs (defaults to "inductor"; "eager" or "aot_eager" for debugging)
     SGLANG_CPU_GRAPH_COMPILE_BACKEND = EnvStr("inductor")
+    # Skip Dynamo guard re-evaluation when replaying static captured CPU decode graphs.
+    # UNSAFE: requires replay inputs (shape, dtype, stride, control flow) to match capture exactly.
+    SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE = EnvBool(False)
     SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE = EnvInt(256)
 
     # ===================================================================
