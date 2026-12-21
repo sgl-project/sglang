@@ -86,7 +86,12 @@ except ImportError:
 
 from huggingface_hub import HfApi, hf_hub_download
 from torch import nn
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    PretrainedConfig,
+)
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
@@ -382,18 +387,62 @@ def _initialize_model(
     return model
 
 
+def _checkpoint_has_vision_tower(
+    model: nn.Module, model_config: ModelConfig, *, is_lm_only: bool
+) -> bool:
+    if getattr(model, "_is_multimodal", True) is False:
+        return False
+    hf_config = getattr(model_config, "hf_config", None) or getattr(
+        model, "config", None
+    )
+    if hf_config is not None:
+        thinker_config = getattr(hf_config, "thinker_config", None)
+        if any(
+            getattr(cfg, attr, None) is not None
+            for cfg in (hf_config, thinker_config)
+            if cfg is not None
+            for attr in ("vision_config", "audio_config", "sound_config")
+        ):
+            return True
+        if (
+            getattr(hf_config, "model_type", None) == "deepseek_v41"
+            and getattr(hf_config, "vision_n_layers", 0) > 0
+        ):
+            return True
+        if (
+            isinstance(hf_config, PretrainedConfig)
+            or hasattr(hf_config, "vision_config")
+            or hasattr(hf_config, "vision_n_layers")
+            or hasattr(hf_config, "model_type")
+        ):
+            return False
+    is_multimodal = getattr(model_config, "is_multimodal", None)
+    if is_multimodal is not None and not is_lm_only:
+        return bool(is_multimodal)
+    return True
+
+
 def _skipped_vision_weight_prefixes(
     model: nn.Module,
     model_config: ModelConfig,
     state_dict: Dict[str, torch.Tensor],
 ) -> tuple[str, ...]:
     is_lm_only = getattr(model_config, "is_lm_only", False)
+    hf_config = getattr(model_config, "hf_config", None) or getattr(
+        model, "config", None
+    )
+    if getattr(hf_config, "encoder_only", False):
+        return ()
+    is_language_only = bool(getattr(hf_config, "language_only", False))
     prefixes = getattr(type(model), "vision_weight_prefixes", None)
     if prefixes is None:
         prefixes = ("vision_tower.",) if is_lm_only else ()
     if (
         not prefixes
-        or not (is_lm_only or is_pure_pd_decode())
+        or not (is_lm_only or is_language_only or is_pure_pd_decode())
+        or not _checkpoint_has_vision_tower(
+            model, model_config, is_lm_only=is_lm_only or is_language_only
+        )
         or any(key.startswith(prefixes) for key in state_dict)
     ):
         return ()
@@ -3668,10 +3717,11 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             if skipped_vision:
                 raise RuntimeError(
                     "Cannot load vision-tower-skipped model via NCCL without seed "
-                    f"/server_info endpoint on {tp_rank=}."
+                    f"/weights_checker endpoint on {tp_rank=}."
                 )
             return
 
+        local_digest = compute_nccl_param_names_digest(model)
         tp_group = (
             get_parallel().tp_group
             if model_parallel_is_initialized()
@@ -3684,22 +3734,26 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                 if tp_group.rank_in_group == 0
                 else None
             )
-            seed_result = tp_group.all_gather_object(fetched)[0]
+            gathered = tp_group.all_gather_object(
+                (fetched, local_digest, skipped_vision)
+            )
+            seed_result = gathered[0][0]
+            client_digests = tuple(item[1] for item in gathered)
+            any_skipped_vision = any(item[2] for item in gathered)
         else:
             seed_result = get_remote_instance_nccl_param_names_digest(
                 seed_ip, seed_port
             )
+            client_digests = (local_digest,)
+            any_skipped_vision = skipped_vision
 
         error = check_remote_instance_nccl_param_names_digest(
-            client_digest=compute_nccl_param_names_digest(model),
+            client_digests=client_digests,
             seed_result=seed_result,
-            client_skipped_vision=skipped_vision,
+            client_skipped_vision=any_skipped_vision,
             seed_url=NetworkAddress(seed_ip, seed_port).to_url(),
             tp_rank=tp_rank,
         )
-        if tp_group is not None:
-            errors = [e for e in tp_group.all_gather_object(error) if e is not None]
-            error = errors[0] if errors else None
         if error is not None:
             raise RuntimeError(error)
 

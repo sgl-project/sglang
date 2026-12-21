@@ -7,9 +7,6 @@ from typing import Any, Callable, Optional
 import torch
 import torch.distributed as dist
 
-from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
-    compute_nccl_param_names_digest,
-)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import init_custom_process_group
@@ -27,21 +24,6 @@ class WeightExporter:
     get_model_path: Callable[[], str]
     get_model: Callable[[], Any]
     _weights_send_group: dict = field(default_factory=dict)
-    _nccl_param_names_digest: Optional[str] = None
-    _nccl_param_names_digest_model_id: Optional[int] = None
-
-    def nccl_param_names_digest(self) -> Optional[str]:
-        model = self.get_model()
-        if model is None:
-            return None
-        model_id = id(model)
-        if (
-            self._nccl_param_names_digest is None
-            or self._nccl_param_names_digest_model_id != model_id
-        ):
-            self._nccl_param_names_digest = compute_nccl_param_names_digest(model)
-            self._nccl_param_names_digest_model_id = model_id
-        return self._nccl_param_names_digest
 
     def _weight_export_unsupported_reason(self) -> Optional[str]:
         for module in self.get_model().modules():

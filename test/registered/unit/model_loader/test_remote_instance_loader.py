@@ -1,29 +1,33 @@
 """Unit tests for RemoteInstanceModelLoader construction - no server, no weights."""
 
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 import sglang.srt.model_loader.loader as loader_mod
+from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-from sglang.srt.managers.scheduler_components.internal_state import (
-    SchedulerInternalStateController,
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    _merge_checksum_payloads,
 )
-from sglang.srt.model_executor.model_runner_components.weight_exporter import (
-    WeightExporter,
-)
+from sglang.srt.model_executor.weight_checker import WeightChecker
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     NCCL_PARAM_NAMES_DIGEST_KEY,
     RemoteInstanceWeightLoaderBackend,
+    SeedParamDigestResult,
     compute_nccl_param_names_digest,
+    get_remote_instance_nccl_param_names_digest,
 )
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.auth import AUTH_LEVELS, AuthLevel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -90,6 +94,50 @@ class _DummyVLM(nn.Module):
             self.post_remote_instance_nccl_recv_tensor = lambda *_: None
 
 
+def _tp_sharded_moe(tp_rank: int) -> nn.Module:
+    model = nn.Module()
+    model.experts = nn.ModuleList(
+        [nn.Linear(4, 4, bias=False) if i // 4 == tp_rank else None for i in range(8)]
+    )
+    return model
+
+
+def _weights_checker_payload(
+    digests: tuple[str, ...], *, pp_size: int = 1, dp_size: int = 1
+) -> dict:
+    tp_size = len(digests)
+    return {
+        "success": True,
+        "message": "Success.",
+        "ranks": [
+            {
+                "checksums": {NCCL_PARAM_NAMES_DIGEST_KEY: d},
+                "per_gpu_checksum": d,
+                "parallelism_info": [
+                    {
+                        "role": "target",
+                        "tp_rank": tp_rank,
+                        "tp_size": tp_size,
+                        "dp_rank": 0,
+                        "dp_size": dp_size,
+                        "pp_rank": 0,
+                        "pp_size": pp_size,
+                        "rank": tp_rank,
+                        "size": tp_size,
+                    }
+                ],
+            }
+            for tp_rank, d in enumerate(digests)
+        ],
+    }
+
+
+_LEGACY_SEED_PAYLOAD = {
+    "success": False,
+    "message": f"Unsupported action={NCCL_PARAM_NAMES_DIGEST_KEY!r}",
+}
+
+
 class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
     def tearDown(self):
         reset_context()
@@ -98,9 +146,12 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
     def _run_precheck(
         self,
         client_model: nn.Module,
-        server_info_payload: dict,
+        response_payload: dict,
         *,
         status_code: int = 200,
+        model_config: SimpleNamespace | None = None,
+        tp_rank: int = 0,
+        send_ports: list[int] | None = None,
     ) -> list[str]:
         events: list[str] = []
         loader = loader_mod.RemoteInstanceModelLoader(
@@ -109,8 +160,10 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
                 remote_instance_weight_loader_backend=RemoteInstanceWeightLoaderBackend.NCCL,
                 remote_instance_weight_loader_seed_instance_ip="127.0.0.1",
                 remote_instance_weight_loader_seed_instance_service_port=30000,
-                remote_instance_weight_loader_send_weights_group_ports=[29500],
-                tp_rank=0,
+                remote_instance_weight_loader_send_weights_group_ports=(
+                    send_ports or [29500]
+                ),
+                tp_rank=tp_rank,
             )
         )
 
@@ -118,13 +171,12 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
             events.append("build_group")
             raise _StopAtBuildGroup
 
-        fake_client = SimpleNamespace(build_group=_stop)
         fake_resp = SimpleNamespace(
-            status_code=status_code, json=lambda: server_info_payload
+            status_code=status_code, json=lambda: response_payload
         )
         with (
             patch(
-                "sglang.srt.model_loader.remote_instance_weight_loader_utils.requests.get",
+                "sglang.srt.model_loader.remote_instance_weight_loader_utils.requests.post",
                 return_value=fake_resp,
             ),
             patch.object(
@@ -136,9 +188,10 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
             try:
                 loader.load_model_from_remote_instance_by_nccl(
                     client_model,
-                    fake_client,
-                    SimpleNamespace(dtype=torch.float32, is_lm_only=False),
-                    SimpleNamespace(gpu_id=0),
+                    SimpleNamespace(build_group=_stop),
+                    model_config
+                    or SimpleNamespace(dtype=torch.float32, is_lm_only=False),
+                    SimpleNamespace(gpu_id=tp_rank),
                 )
             except _StopAtBuildGroup:
                 pass
@@ -148,7 +201,6 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
         return events
 
     def test_nccl_param_digest_matrix_before_build_group(self):
-        key = NCCL_PARAM_NAMES_DIGEST_KEY
         full_d = compute_nccl_param_names_digest(_DummyVLM(skip_vision=False))
         skip_d = compute_nccl_param_names_digest(_DummyVLM(skip_vision=True))
         qkvr_full = compute_nccl_param_names_digest(
@@ -158,14 +210,13 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
             _DummyVLM(skip_vision=True, attn_attr="kvqr")
         )
 
-        def check(mode, skip_vision, state, ok, *, pp=1, attn="qkv", status=200):
+        def check(mode, skip_vision, payload, ok, *, pp=1, attn="qkv", status=200):
             reset_context()
             publish(
                 ServerArgs(model_path="dummy", disaggregation_mode=mode, pp_size=pp),
                 role="test",
             )
             model = _DummyVLM(skip_vision=skip_vision, attn_attr=attn)
-            payload = {"internal_states": [state]}
             if ok:
                 self.assertIn(
                     "build_group",
@@ -175,44 +226,188 @@ class TestRemoteInstanceNcclParamDigestGuard(CustomTestCase):
                 with self.assertRaises(RuntimeError):
                     self._run_precheck(model, payload, status_code=status)
 
-        check("decode", True, {}, False)
-        check("decode", True, {key: full_d}, False)
-        check("prefill", False, {key: skip_d}, False)
-        check("prefill", False, {}, False, status=401)
-        check("prefill", False, {key: full_d}, False, pp=2)
-        check("prefill", False, {"pp_size": 2, key: full_d}, False)
-        check("prefill", False, {key: kvqr_skip}, False, attn="kvqr")
-        check("decode", True, {key: skip_d}, True)
-        check("prefill", False, {}, True)
-        check("prefill", False, {key: qkvr_full}, True, attn="kvqr")
-
-    def test_exporter_caches_digest_and_internal_state_publishes_it(self):
-        model = _DummyVLM(skip_vision=True)
-        exporter = WeightExporter(
-            tp_rank=0,
-            tp_size=1,
-            gpu_id=0,
-            get_model_path=lambda: "",
-            get_model=lambda: model,
+        check("decode", True, _LEGACY_SEED_PAYLOAD, False, status=400)
+        check("decode", True, _weights_checker_payload((full_d,)), False)
+        check("prefill", False, _weights_checker_payload((skip_d,)), False)
+        check("prefill", False, {"error": "Unauthorized"}, False, status=401)
+        check("prefill", False, {"error": "Forbidden"}, False, status=403)
+        check(
+            "prefill", False, {"success": False, "message": "boom"}, False, status=400
         )
-        with patch(
-            "sglang.srt.model_executor.model_runner_components.weight_exporter.compute_nccl_param_names_digest",
-            wraps=compute_nccl_param_names_digest,
-        ) as spy:
-            d1 = exporter.nccl_param_names_digest()
-            self.assertEqual(d1, exporter.nccl_param_names_digest())
-            self.assertEqual(spy.call_count, 1)
+        check("prefill", False, _weights_checker_payload((full_d,)), False, pp=2)
+        check("prefill", False, _weights_checker_payload((full_d,), pp_size=2), False)
+        check("prefill", False, _weights_checker_payload((full_d,), dp_size=2), False)
+        check("prefill", False, _weights_checker_payload((full_d, full_d)), False)
+        check(
+            "prefill", False, _weights_checker_payload((kvqr_skip,)), False, attn="kvqr"
+        )
+        check("decode", True, _weights_checker_payload((skip_d,)), True)
+        check("prefill", False, _LEGACY_SEED_PAYLOAD, True, status=400)
+        check(
+            "prefill", False, _weights_checker_payload((qkvr_full,)), True, attn="kvqr"
+        )
 
-        state = {}
-        SchedulerInternalStateController(
-            scheduler=SimpleNamespace(
-                tp_worker=SimpleNamespace(
-                    nccl_param_names_digest=exporter.nccl_param_names_digest
+    def test_tp_sharded_expert_param_names_match_and_mismatch(self):
+        client_models = [_tp_sharded_moe(0), _tp_sharded_moe(1)]
+        d0, d1 = [compute_nccl_param_names_digest(m) for m in client_models]
+        self.assertNotEqual(d0, d1)
+
+        def verify_rank(rank: int, seed_digests: tuple[str, str]):
+            payload = _weights_checker_payload(seed_digests)
+            seed_res = SeedParamDigestResult(seed_digests=seed_digests)
+            peer_items = [
+                (seed_res if i == 0 else None, [d0, d1][i], False) for i in (0, 1)
+            ]
+            fake_tp_group = SimpleNamespace(
+                world_size=2,
+                rank_in_group=rank,
+                all_gather_object=lambda obj: [
+                    obj if i == rank else peer_items[i] for i in (0, 1)
+                ],
+            )
+            reset_context()
+            publish(ServerArgs(model_path="dummy", tp_size=2), role="test")
+            with (
+                patch.object(
+                    loader_mod, "model_parallel_is_initialized", return_value=True
+                ),
+                get_parallel().override(
+                    tp_group=fake_tp_group,
+                    pp_group=SimpleNamespace(world_size=1),
+                    tp_rank=rank,
+                ),
+            ):
+                return self._run_precheck(
+                    client_models[rank],
+                    payload,
+                    tp_rank=rank,
+                    send_ports=[29500, 29501],
                 )
+
+        for rank in (0, 1):
+            self.assertIn("build_group", verify_rank(rank, (d0, d1)))
+        other_d = compute_nccl_param_names_digest(_DummyVLM(skip_vision=True))
+        for rank in (0, 1):
+            with self.assertRaisesRegex(RuntimeError, "tp_rank=1"):
+                verify_rank(rank, (d0, other_d))
+
+    def test_vision_tower_checkpoint_and_language_only_gates(self):
+        for hf_cfg, expect_skipped in (
+            (PretrainedConfig(model_type="deepseek_v4", vision_n_layers=0), False),
+            (PretrainedConfig(model_type="deepseek_v41", vision_n_layers=0), False),
+            (PretrainedConfig(model_type="deepseek_v41", vision_n_layers=2), True),
+            (
+                PretrainedConfig(vision_config={"hidden_size": 4}, language_only=True),
+                True,
             ),
-            record_step_time=False,
-        )._add_weight_export(state)
-        self.assertEqual(state[NCCL_PARAM_NAMES_DIGEST_KEY], d1)
+            (
+                PretrainedConfig(vision_config={"hidden_size": 4}, encoder_only=True),
+                False,
+            ),
+        ):
+            reset_context()
+            publish(
+                ServerArgs(model_path="dummy", disaggregation_mode="decode"),
+                role="test",
+            )
+            model = _DummyVLM(skip_vision=True)
+            model_cfg = SimpleNamespace(
+                dtype=torch.float32,
+                is_lm_only=False,
+                hf_config=hf_cfg,
+                revision=None,
+            )
+            if not expect_skipped:
+                self.assertIn(
+                    "build_group",
+                    self._run_precheck(
+                        model,
+                        _LEGACY_SEED_PAYLOAD,
+                        status_code=400,
+                        model_config=model_cfg,
+                    ),
+                )
+            else:
+                with self.assertRaisesRegex(RuntimeError, "vision-tower-skipped"):
+                    self._run_precheck(
+                        model,
+                        _LEGACY_SEED_PAYLOAD,
+                        status_code=400,
+                        model_config=model_cfg,
+                    )
+
+        # Qwen3-VL --language-only --disaggregation-mode decode --load-format sharded_state
+        reset_context()
+        publish(
+            ServerArgs(model_path="dummy", disaggregation_mode="decode"), role="test"
+        )
+        full_ckpt = _DummyVLM(skip_vision=False)
+        decode_model = _DummyVLM(skip_vision=True)
+        sharded_cfg = SimpleNamespace(
+            dtype=torch.float32,
+            is_lm_only=False,
+            revision=None,
+            hf_config=PretrainedConfig(
+                vision_config={"hidden_size": 4}, language_only=True
+            ),
+        )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(loader_mod, "_checkpoint_shard_rank", return_value=0),
+            patch.object(loader_mod, "_initialize_model", return_value=decode_model),
+            patch.object(loader_mod, "_get_quantization_config", return_value=None),
+        ):
+            loader_mod.ShardedStateLoader.save_model(full_ckpt, directory)
+            sharded_cfg.model_path = directory
+            loader_mod.ShardedStateLoader(
+                LoadConfig(load_format=LoadFormat.SHARDED_STATE)
+            ).load_model(model_config=sharded_cfg, device_config=DeviceConfig("cpu"))
+
+    def test_admin_auth_headers_and_checker_digest_cache(self):
+        self.assertEqual(AUTH_LEVELS["/weights_checker"], AuthLevel.ADMIN_FORCE)
+        seed_model = _DummyVLM(skip_vision=False)
+        with published_topology():
+            checker = WeightChecker(get_model=lambda: seed_model)
+            with patch(
+                "sglang.srt.model_executor.weight_checker.compute_nccl_param_names_digest",
+                wraps=compute_nccl_param_names_digest,
+            ) as spy:
+                rank_payload = checker.handle(
+                    NCCL_PARAM_NAMES_DIGEST_KEY, role="target"
+                )
+                self.assertEqual(
+                    rank_payload,
+                    checker.handle(NCCL_PARAM_NAMES_DIGEST_KEY, role="target"),
+                )
+                self.assertEqual(spy.call_count, 1)
+
+        seed_body = {
+            "success": True,
+            "message": "Success.",
+            "ranks": [_merge_checksum_payloads([("target", rank_payload)])],
+        }
+        for client_api_key in (None, "client-serving-key"):
+            reset_context()
+            publish(
+                ServerArgs(
+                    model_path="dummy",
+                    api_key=client_api_key,
+                    admin_api_key="shared-admin-key",
+                ),
+                role="test",
+            )
+            with patch(
+                "sglang.srt.model_loader.remote_instance_weight_loader_utils.requests.post",
+                return_value=SimpleNamespace(status_code=200, json=lambda: seed_body),
+            ) as mock_post:
+                res = get_remote_instance_nccl_param_names_digest("127.0.0.1", 30000)
+                self.assertEqual(
+                    res.seed_digests, (compute_nccl_param_names_digest(seed_model),)
+                )
+                self.assertEqual(
+                    mock_post.call_args.kwargs["headers"],
+                    {"Authorization": "Bearer shared-admin-key"},
+                )
 
 
 if __name__ == "__main__":
