@@ -90,15 +90,18 @@ pub(super) fn has_bigint(body: &[u8]) -> bool {
     if !std::str::from_utf8(body).is_ok_and(sglang_processor::has_bigint_literal) {
         return false;
     }
-    // These opaque metadata fields are only logged (from the original bytes).
-    // Falling back to Dynamo over them would lose sampling and cache settings.
     let Ok(fields) = serde_json::from_slice::<BTreeMap<String, &serde_json::value::RawValue>>(body)
     else {
         return true;
     };
     fields.into_iter().any(|(name, raw)| {
-        !matches!(name.as_str(), "extra" | "metadata")
-            && sglang_processor::has_bigint_literal(raw.get())
+        // Opaque metadata is logged from the original bytes. Floating-point
+        // sampling fields accept integer spellings and validate their own range.
+        match name.as_str() {
+            "extra" | "metadata" | "logit_bias" | "temperature" | "top_p" | "min_p"
+            | "frequency_penalty" | "presence_penalty" | "repetition_penalty" => false,
+            _ => sglang_processor::has_bigint_literal(raw.get()),
+        }
     })
 }
 

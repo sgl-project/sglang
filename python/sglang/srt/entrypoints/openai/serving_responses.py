@@ -3171,18 +3171,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         require_reasoning: bool,
         tool_adapter=None,
     ) -> AsyncGenerator[str, None]:
-        def serialize(payload: dict) -> str:
-            return f"event: {payload['type']}\ndata: {dumps_json(payload).decode()}\n\n"
-
-        pending: list[dict] = []
-        can_call_tools = (
-            bool(self._response_tools_to_chat_tools(request))
-            and request.effective_tool_choice() != "none"
-        )
         response_id = request.request_id
         stream_owner = await self._claim_response_id(request)
         try:
-            async for payload in self._responses_stream_generator_non_harmony(
+            async for frames in self._responses_stream_generator_non_harmony(
                 request,
                 sampling_params,
                 result_generator,
@@ -3194,31 +3186,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tool_adapter=tool_adapter,
                 stream_owner=stream_owner,
             ):
-                if not payload:
-                    continue
-                if not can_call_tools:
-                    yield serialize(payload)
-                    continue
-                event_type = payload["type"]
-                item_type = payload.get("item", {}).get("type")
-                opens_item = event_type == "response.output_item.added"
-                if pending or (opens_item and item_type == "message"):
-                    pending.append(payload)
-                    tool_follows = opens_item and item_type in CLIENT_CALL_ITEMS
-                    terminal = event_type in (
-                        "response.completed",
-                        "response.incomplete",
-                        "response.failed",
-                    )
-                    if tool_follows or terminal:
-                        phase = "commentary" if tool_follows else "final_answer"
-                        for buffered in pending:
-                            if buffered.get("item", {}).get("type") == "message":
-                                buffered["item"]["phase"] = phase
-                            yield serialize(buffered)
-                        pending.clear()
-                else:
-                    yield serialize(payload)
+                for frame in frames:
+                    yield frame
         finally:
             self._release_response_claim(response_id, stream_owner)
 
@@ -3235,8 +3204,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         require_reasoning: bool,
         tool_adapter=None,
         stream_owner: object | None = None,
-    ) -> AsyncGenerator[dict | None, None]:
-        """Stream a /v1/responses response as OpenAI event payloads for
+    ) -> AsyncGenerator[list[str], None]:
+        """Stream a /v1/responses response as batches of SSE frames for
         non-harmony models. Each engine chunk is run through the reasoning
         and function-call parsers; leftover text becomes
         ``response.output_text.delta``.
@@ -3249,10 +3218,18 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_adapter.event if tool_adapter and tool_adapter.builtins else None
         )
 
+        chat_tools = self._response_tools_to_chat_tools(request)
+        tool_choice = request.effective_tool_choice()
+        can_call_tools = bool(chat_tools) and tool_choice != "none"
+        pending: list[str | dict] = []
+
+        def serialize(payload: dict) -> str:
+            return f"event: {payload['type']}\ndata: {dumps_json(payload).decode()}\n\n"
+
         def _send_event(event):
-            nonlocal sequence_number
+            nonlocal sequence_number, pending
             if hasattr(event, "sequence_number"):
-                event.sequence_number = sequence_number
+                event.sequence_number = sequence_number + len(pending)
             payload = event.model_dump()
             if isinstance(getattr(event, "item", None), ResponseOutputMessage):
                 payload["item"] = event.item.model_dump()
@@ -3260,32 +3237,43 @@ class OpenAIServingResponses(OpenAIServingChat):
                 # An event the adapter suppresses takes no sequence number.
                 payload = translate_event(payload)
                 if payload is None:
-                    return None
-            sequence_number += 1
-            return payload
+                    return []
 
-        initial_response = ResponsesResponse.from_request(
-            request,
-            sampling_params,
-            model_name=model_name,
-            created_time=created_time,
-            output=[],
-            status="in_progress",
-            usage=None,
-        )
-        for event_type in ("response.created", "response.in_progress"):
-            yield _send_event(
-                ResponsesLifecycleEvent(type=event_type, response=initial_response)
-            )
+            # Only message items need their phase patched. Encode deltas
+            # immediately so a malformed one fails inside the stream handler.
+            frames = []
+            if can_call_tools:
+                opens_item = payload["type"] == "response.output_item.added"
+                item_type = payload.get("item", {}).get("type")
+                if pending or (opens_item and item_type == "message"):
+                    tool_follows = opens_item and item_type in CLIENT_CALL_ITEMS
+                    terminal = payload["type"] in (
+                        "response.completed",
+                        "response.incomplete",
+                        "response.failed",
+                    )
+                    if not (tool_follows or terminal):
+                        pending.append(
+                            payload if item_type == "message" else serialize(payload)
+                        )
+                        return frames
+                    phase = "commentary" if tool_follows else "final_answer"
+                    buffered, pending = pending, []
+                    for item in buffered:
+                        if isinstance(item, dict):
+                            item["item"]["phase"] = phase
+                            item = serialize(item)
+                        frames.append(item)
+            frames.append(serialize(payload))
+            sequence_number += len(frames)
+            return frames
 
-        chat_tools = self._response_tools_to_chat_tools(request)
         custom_names = self._custom_tool_names(request)
         namespace_names = (
             namespace_function_names(request.tools)
             if self.tool_call_parser == "muse"
             else {}
         )
-        tool_choice = request.effective_tool_choice()
         required_json = self._uses_required_tool_json(request, chat_tools)
         client_tool_search = self._client_tool_search(request)
         encoding_output = self._encoding_output()
@@ -3657,6 +3645,20 @@ class OpenAIServingResponses(OpenAIServingChat):
         if step_segments is not None:
             result_generator = _iter_segments(result_generator)
         try:
+            initial_response = ResponsesResponse.from_request(
+                request,
+                sampling_params,
+                model_name=model_name,
+                created_time=created_time,
+                output=[],
+                status="in_progress",
+                usage=None,
+            )
+            for event_type in ("response.created", "response.in_progress"):
+                yield _send_event(
+                    ResponsesLifecycleEvent(type=event_type, response=initial_response)
+                )
+
             async for ctx in result_generator:
                 if isinstance(ctx, dict):
                     chunk = ctx
@@ -4045,6 +4047,50 @@ class OpenAIServingResponses(OpenAIServingChat):
                         yield ev
                     for ev in _emit_tool_calls(opening):
                         yield ev
+            for ev in _close_reasoning_item():
+                yield ev
+            for ev in _close_message_item():
+                yield ev
+            for tool_index in list(tool_call_states):
+                for ev in _close_tool_call_state(tool_index):
+                    yield ev
+
+            final_output_items = list(emitted_items)
+
+            usage = UsageInfo(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens_meta or (prompt_tokens + completion_tokens),
+                reasoning_tokens=reasoning_tokens_meta,
+            )
+            if self.enable_prompt_tokens_details and cached_tokens:
+                usage.prompt_tokens_details = PromptTokenUsageInfo(
+                    cached_tokens=cached_tokens
+                )
+            request_metadata.final_usage_info = usage
+
+            final_response = self._build_response(
+                request,
+                sampling_params,
+                tool_adapter=tool_adapter,
+                model_name=model_name,
+                created_time=created_time,
+                output=final_output_items,
+                status=self._status_from_finish_reason(finish_reason),
+                usage=usage,
+            )
+            final_response.error = (
+                self._error_from_finish_reason(finish_reason) or final_response.error
+            )
+            frames = _send_event(
+                ResponsesLifecycleEvent(
+                    type=f"response.{final_response.status}", response=final_response
+                )
+            )
+            await self._store_claimed_response(
+                request, final_response, stream_owner, history=final_response.output
+            )
+            yield frames
         except Exception as e:
             logger.exception(
                 "Error while streaming /v1/responses %s", request.request_id
@@ -4070,52 +4116,6 @@ class OpenAIServingResponses(OpenAIServingChat):
             yield _send_event(
                 ResponsesLifecycleEvent(type="response.failed", response=failed)
             )
-            return
-
-        for ev in _close_reasoning_item():
-            yield ev
-        for ev in _close_message_item():
-            yield ev
-        for tool_index in list(tool_call_states):
-            for ev in _close_tool_call_state(tool_index):
-                yield ev
-
-        final_output_items = list(emitted_items)
-
-        usage = UsageInfo(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens_meta or (prompt_tokens + completion_tokens),
-            reasoning_tokens=reasoning_tokens_meta,
-        )
-        if self.enable_prompt_tokens_details and cached_tokens:
-            usage.prompt_tokens_details = PromptTokenUsageInfo(
-                cached_tokens=cached_tokens
-            )
-        request_metadata.final_usage_info = usage
-
-        final_response = self._build_response(
-            request,
-            sampling_params,
-            tool_adapter=tool_adapter,
-            model_name=model_name,
-            created_time=created_time,
-            output=final_output_items,
-            status=self._status_from_finish_reason(finish_reason),
-            usage=usage,
-        )
-        final_response.error = (
-            self._error_from_finish_reason(finish_reason) or final_response.error
-        )
-        await self._store_claimed_response(
-            request, final_response, stream_owner, history=final_response.output
-        )
-
-        yield _send_event(
-            ResponsesLifecycleEvent(
-                type=f"response.{final_response.status}", response=final_response
-            )
-        )
 
     async def _generate_with_builtin_tools(
         self,

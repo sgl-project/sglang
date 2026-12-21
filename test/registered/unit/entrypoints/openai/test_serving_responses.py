@@ -1520,6 +1520,25 @@ def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, statu
     }
 
 
+def test_stream_encoding_failure_is_emitted_and_stored(response_serving):
+    serving = response_serving(enabled=True)
+    serving.tool_call_parser = "deepseekv31"
+    request = ResponsesRequest(
+        model="x",
+        input="hi",
+        tools=[{"type": "custom", "name": "emit"}],
+        store=True,
+        stream=True,
+    )
+    text = (
+        "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>emit<｜tool▁sep｜>"
+        r'{"input":"\udc00"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>'
+    )
+    events = StreamFixture(serving, request).run([engine_chunk(text, finish=True)])
+    assert event_types(events)[-1] == "response.failed"
+    assert serving.response_store[request.request_id].status == "failed"
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_response_store_persistence_and_continuation(response_serving, stream, enabled):

@@ -1382,6 +1382,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logit_bias_accepts_integer_literals_in_float_range() {
+        let app = lowered_state(|rid| chunk(rid, "ok", true));
+        let body = r#"{"model":"model","messages":[{"role":"user","content":"hi"}],
+            "logit_bias":{"0":-100000000000000000000}}"#;
+        let request = axum::http::Request::post("/v1/chat/completions")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(oneshot(app, request).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn chat_and_tokenize_refuse_lossy_tool_arguments() {
         let app = lowered_state(|rid| chunk(rid, "ok", true));
         let args = r#"{"id":18446744073709551617}"#;
