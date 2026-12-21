@@ -158,6 +158,9 @@ class SchedulerInternalStateController:
             sparse_verify_ct = draft_worker.sparse_verify_ct
             if sparse_verify_ct is not None:
                 state["dflash_sparse_verify_ct"] = sparse_verify_ct
+            shard_topk_ct = draft_worker.shard_topk_ct
+            if shard_topk_ct is not None:
+                state["dflash_shard_topk_ct"] = shard_topk_ct
 
     def _add_lora(self, state: Dict[str, Any]) -> None:
         if not get_lora().enable_lora:

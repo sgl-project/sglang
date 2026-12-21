@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import TYPE_CHECKING, Dict, Optional
 
@@ -50,6 +51,15 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
         from sglang.kernels.ops.attention.verify_mla_draft import verify_mla_draft_fwd
 
         backend.verify_mla_draft_fwd = torch.compiler.disable(verify_mla_draft_fwd)
+    if get_exec().kernel.enable_amd_monokernel:
+        from sglang.kernels.plugin_kernels.amd.spec import StepMetadata
+        from sglang.srt.kernel_plugins.amd.binding import is_metadata_unread
+
+        backend.paged_kv_indices_unread = functools.partial(
+            is_metadata_unread,
+            model=model_runner.model,
+            metadata=StepMetadata.PAGED_KV_INDICES,
+        )
     if algorithm.is_dflash() and backend.use_mla and backend.dcp_size > 1:
         backend.mla_dcp_window_verify = MlaDcpWindowVerify(backend)
         # Each layer applies its own window there, so the backend builds no

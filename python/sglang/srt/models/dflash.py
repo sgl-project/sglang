@@ -2302,10 +2302,12 @@ class CandidateSelector(nn.Module):
         uniforms: torch.Tensor,
         temperatures: torch.Tensor,
         greedy_mask: torch.Tensor,
+        out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
-        serves greedy and sampling batches alike."""
+        serves greedy and sampling batches alike. The tokens and q are written
+        into ``out`` when it is given."""
         if scores.is_cuda:
             return selector_walk_triton(
                 candidate_ids=candidate_ids,
@@ -2313,6 +2315,7 @@ class CandidateSelector(nn.Module):
                 uniforms=uniforms,
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
+                out=out,
             )
         top_k = self.top_k
         temps = temperatures.view(-1, 1)
@@ -2353,7 +2356,11 @@ class CandidateSelector(nn.Module):
         q_rows = torch.where(
             greedy_mask[:, None, None], F.one_hot(path_indices, top_k).float(), q_rows
         )
-        return tokens, q_rows
+        if out is None:
+            return tokens, q_rows
+        out[0].copy_(tokens)
+        out[1].copy_(q_rows)
+        return out
 
 
 def _check_hot_token_ids(

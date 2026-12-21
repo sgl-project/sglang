@@ -103,6 +103,18 @@ def _case_accept_sampling(tc):
         accept_index=accept_index, predicts=predicts, correct_len=correct_len
     )
     tc._eq(got, ref)
+    # The chain-verify buffers are int32. One row, then every column with a
+    # second program's masked tail.
+    for bs in (1, 257):
+        kw = dict(
+            accept_index=_ri(0, bs * t, (bs, t), torch.int32),
+            predicts=_ri(0, VOCAB, (bs * t,), torch.int32),
+            correct_len=(torch.arange(bs, device=DEVICE) % t).to(torch.int32),
+        )
+        tc._eq(
+            dspark_accept.gather_two_level_bonus_triton(**kw),
+            dspark_accept._gather_two_level_bonus_torch(**kw),
+        )
 
 
 def _case_accept_sampling_row_split(tc):
@@ -164,6 +176,9 @@ def _case_accept_sampling_row_split(tc):
                     torch.manual_seed(5)
                     ref = tuple(x.clone() for x in dspark_accept.accept_sampling(**kw))
                     ref_next = torch.rand(1, device=DEVICE)
+                    # The Triton entry point differs in the bonus gather alone.
+                    torch.manual_seed(5)
+                    tc._eq(dspark_accept.accept_sampling_triton(**kw), ref)
                     # A one-rank group runs the split's own coin draws and packing.
                     one_rank = types.SimpleNamespace(
                         world_size=1,

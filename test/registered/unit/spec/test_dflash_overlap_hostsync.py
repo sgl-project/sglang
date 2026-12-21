@@ -3,17 +3,20 @@ kernel bit-exactness, vocab-parallel draft sampler select, host seq-lens
 upper bound, hybrid needs_cpu_seq_lens delegation, filter_batch host
 keep-list."""
 
+import types
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
 from sglang.srt.runtime_context import get_context
+from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
 
 _HAS_CUDA = torch.cuda.is_available()
 
@@ -239,6 +242,125 @@ class TestRebuildCompactDraftReqToToken(CustomTestCase):
                     bool((draft_b[req_idx[i], total:] == -1).all()),
                     "kernel wrote past the verify block",
                 )
+
+    def _worker_rebuild(self, *, on_hip, window, page, draft, target, full_to_swa):
+        """The worker's compact rebuild as it runs on or off HIP, with the launches
+        of its one-launch kernel and of the row kernel counted."""
+        from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+        DFlashWorkerV2 = worker_mod.DFlashWorkerV2
+        worker = SimpleNamespace(
+            device=draft.device,
+            draft_window_size=window,
+            _draft_compact_page_size=page,
+            _use_triton_compact_rebuild=True,
+            draft_model_runner=SimpleNamespace(
+                req_to_token_pool=SimpleNamespace(req_to_token=draft)
+            ),
+            model_runner=SimpleNamespace(
+                req_to_token_pool=SimpleNamespace(req_to_token=target)
+            ),
+            _draft_kv_full_to_swa_mapping=lambda: full_to_swa,
+        )
+        worker._compute_compact_draft_seq_lens = types.MethodType(
+            DFlashWorkerV2._compute_compact_draft_seq_lens, worker
+        )
+        worker._rebuild_compact_draft_cache = types.MethodType(
+            DFlashWorkerV2._rebuild_compact_draft_cache, worker
+        )
+        rebuild = types.MethodType(
+            DFlashWorkerV2._compute_and_rebuild_compact_draft_cache, worker
+        )
+
+        def run(**kwargs):
+            one_launch = worker_mod.compute_and_rebuild_compact_draft_req_to_token_func
+            rows_only = worker_mod.rebuild_compact_draft_req_to_token_func
+            with (
+                mock.patch.object(worker_mod, "_is_hip", on_hip),
+                mock.patch.object(
+                    worker_mod,
+                    "compute_and_rebuild_compact_draft_req_to_token_func",
+                    wraps=one_launch,
+                ) as one_launch_spy,
+                mock.patch.object(
+                    worker_mod,
+                    "rebuild_compact_draft_req_to_token_func",
+                    wraps=rows_only,
+                ) as rows_only_spy,
+            ):
+                lens = rebuild(**kwargs)
+            return lens, (one_launch_spy.call_count, rows_only_spy.call_count)
+
+        return run
+
+    @unittest.skipUnless(is_hip(), "the one-launch rebuild is gated to HIP")
+    def test_one_launch_rebuild_matches_lens_then_rows(self):
+        """The worker's one-launch rebuild returns the lengths and writes the rows
+        of the lengths-then-rows path, bit for bit, batch sizes 1 and 2 included."""
+        device = torch.device("cuda")
+        for bs, window, page, block, lens_dtype in [
+            (1, 2048, 16, 8, torch.int64),
+            (2, 2048, 16, 8, torch.int64),
+            # The longest row needs the page term of the grid bound: 263 + 8 columns.
+            (2, 248, 16, 8, torch.int64),
+            (7, 512, 64, 16, torch.int32),
+            (64, 128, 1, 8, torch.int64),
+        ]:
+            # Either side of the window and of the page that aligns its start.
+            edges = [1, window - 1, window, window + 1, window + page - 1]
+            edges += [window + page, window + page + 1, 3 * window + 5]
+            g = torch.Generator(device=device).manual_seed(bs)
+            pool_rows, width = 4 * bs, 4 * window
+            target = torch.randint(
+                0, 2**20, (pool_rows, width), generator=g, device=device
+            ).to(torch.int32)
+            verify_2d = torch.randint(
+                0, 2**20, (bs, block), generator=g, device=device
+            ).to(torch.int64)
+            swa_ids = torch.randint(0, 2**20, (2**20,), generator=g, device=device).to(
+                torch.int32
+            )
+            req_idx = torch.randperm(pool_rows, generator=g, device=device)[:bs]
+            for shift in range(len(edges) if bs <= 2 else 1):
+                seq = torch.tensor(
+                    [edges[(shift + i) % len(edges)] for i in range(bs)],
+                    dtype=lens_dtype,
+                    device=device,
+                )
+                for full_to_swa in (None, swa_ids):
+                    case = (
+                        f"{bs=} {page=} {seq.tolist()=} swa={full_to_swa is not None}"
+                    )
+                    rows, lens = [], []
+                    for on_hip in (False, True):
+                        draft = torch.full(
+                            (pool_rows, window + page + block + 8),
+                            -1,
+                            dtype=torch.int32,
+                            device=device,
+                        )
+                        rebuild = self._worker_rebuild(
+                            on_hip=on_hip,
+                            window=window,
+                            page=page,
+                            draft=draft,
+                            target=target,
+                            full_to_swa=full_to_swa,
+                        )
+                        got, launches = rebuild(
+                            req_pool_indices=req_idx,
+                            prefix_lens=seq,
+                            verify_out_cache_loc_2d=verify_2d,
+                            bs=bs,
+                            block_size=block,
+                        )
+                        # Only HIP takes the one-launch kernel.
+                        self.assertEqual(launches, (1, 0) if on_hip else (0, 1), case)
+                        lens.append(got)
+                        rows.append(draft)
+                    self.assertEqual(lens[1].dtype, lens[0].dtype, case)
+                    self.assertTrue(torch.equal(lens[1], lens[0]), case)
+                    self.assertTrue(torch.equal(rows[1], rows[0]), case)
 
 
 class TestHybridNeedsCpuSeqLens(CustomTestCase):

@@ -50,6 +50,22 @@ for _mod, _fn in _TRITON_KERNELS:
     register_op(f"speculative.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+# HIP only: checked bitwise there against the lengths plus the row rebuild,
+# which other devices keep.
+register_op(
+    "speculative.compute_and_rebuild_compact_draft_req_to_token_func",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="cache_locs",
+)
+# HIP only: its one caller is gated to gfx95, and it was checked bitwise there.
+register_op(
+    "speculative.pack_softcapped_shard_topk",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="dflash_sparse_verify",
+)
+
 register_op("speculative.simulated_accept", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op("speculative.dflash_simulated_accept", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("speculative.div_argmax", KernelBackend.TRITON, module="row_argmax")

@@ -1,9 +1,12 @@
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
+from sglang.kernels.plugin_kernels.amd.spec import ShapeKey, StepMetadata
+from sglang.srt.layers.attention import triton_draft_hip
 from sglang.srt.layers.attention.triton_backend import (
     ForwardMetadata,
     TritonAttnBackend,
@@ -163,6 +166,139 @@ def test_graph_capture_and_padded_replay_use_bonus_token_width(
     )
 
     _assert_verify_width(backend, batch_size)
+
+
+def _monokernel_draft_backend(
+    batch_size, *, served_batch_size, unread, monokernel=True
+):
+    """A draft backend as triton_draft_hip configures it at construction, for a
+    model whose monokernel forward serves one verify key."""
+    backend = _make_backend(batch_size)
+    backend.use_mla = False
+    model = torch.nn.Module()
+    served = ShapeKey(
+        forward_mode="target_verify",
+        batch_size=served_batch_size,
+        tokens_per_request=7,
+    )
+    # what _install_forward leaves on the model
+    model._monokernel_unread_metadata = (frozenset({served}), frozenset({unread}))
+    algorithm = SimpleNamespace(is_dflash_family=lambda: True, is_dflash=lambda: True)
+    execution = SimpleNamespace(
+        kernel=SimpleNamespace(enable_amd_monokernel=monokernel)
+    )
+    with patch.object(triton_draft_hip, "get_exec", lambda: execution):
+        triton_draft_hip.init_draft_backend(
+            backend, SimpleNamespace(spec_algorithm=algorithm, model=model)
+        )
+    return backend
+
+
+@pytest.mark.parametrize(
+    ("served_batch_size", "unread", "monokernel", "rebuilt"),
+    (
+        (2, StepMetadata.PAGED_KV_INDICES, True, False),
+        # Another graph key, another metadata, or no monokernel: the standard
+        # forward reads them.
+        (1, StepMetadata.PAGED_KV_INDICES, True, True),
+        (2, StepMetadata.VERIFY_SIDE_TABLES, True, True),
+        (2, StepMetadata.PAGED_KV_INDICES, False, True),
+    ),
+)
+def test_replay_rebuilds_the_paged_indices_unless_a_monokernel_never_reads_them(
+    served_batch_size, unread, monokernel, rebuilt
+):
+    batch_size = 2
+    backend = _monokernel_draft_backend(
+        batch_size,
+        served_batch_size=served_batch_size,
+        unread=unread,
+        monokernel=monokernel,
+    )
+
+    # Capture builds them for every forward.
+    backend.init_forward_metadata_out_graph(
+        _make_forward_batch(batch_size, None), in_capture=True
+    )
+    _assert_verify_width(backend, batch_size)
+
+    backend.qo_indptr.fill_(-1)
+    backend.init_forward_metadata_out_graph(
+        _make_forward_batch(batch_size, _BonusTokenVerifyInput()), in_capture=False
+    )
+    if rebuilt:
+        _assert_verify_width(backend, batch_size)
+    else:
+        assert backend.qo_indptr.tolist() == [-1] * (batch_size + 1)
+
+
+def test_replay_that_keeps_the_paged_indices_still_refills_the_window_write_ids():
+    """The window write ids are the stores' targets, not the read-side tables a
+    forward declares unread: every replay refills them."""
+    batch_size = 2
+    backend = _monokernel_draft_backend(
+        batch_size, served_batch_size=batch_size, unread=StepMetadata.PAGED_KV_INDICES
+    )
+    forward_batch = _make_forward_batch(batch_size, _BonusTokenVerifyInput())
+    rows = forward_batch.out_cache_loc.shape[0]
+    backend.window_write_sub_pools = ("swa",)
+    backend.cuda_graph_window_out_cache_loc = {
+        "swa": torch.full((rows + 2,), -1, dtype=torch.int64)
+    }
+    backend.runner_ids.write_ids = lambda fb, name: fb.out_cache_loc + 1000
+    backend.qo_indptr.fill_(-1)
+
+    backend.init_forward_metadata_out_graph(forward_batch, in_capture=False)
+
+    assert backend.qo_indptr.tolist() == [-1] * (batch_size + 1)
+    assert backend.cuda_graph_window_out_cache_loc["swa"].tolist() == (
+        [1000] * rows + [0, 0]
+    )
+
+
+@pytest.mark.parametrize(
+    ("served_batch_size", "capturing", "dropped"),
+    ((2, True, True), (2, False, False), (1, True, False)),
+)
+def test_capture_of_a_graph_whose_replays_keep_the_paged_indices_drops_them(
+    served_batch_size, capturing, dropped
+):
+    """A captured layer that reads the paged indices of such a graph would read
+    another step's on replay; the capturing run hands it none, so it fails then.
+    The warm-up runs before it, and every other graph, keep them."""
+    batch_size = 2
+    backend = _monokernel_draft_backend(
+        batch_size,
+        served_batch_size=served_batch_size,
+        unread=StepMetadata.PAGED_KV_INDICES,
+    )
+    forward_batch = _make_forward_batch(batch_size, None)
+    backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
+    write_ids = torch.arange(batch_size * 7)
+    backend.forward_metadata.windows = {
+        "swa": WindowRail(
+            kv_indptr=backend.kv_indptr,
+            kv_indices=backend.cuda_graph_kv_indices,
+            out_cache_loc=write_ids,
+        )
+    }
+    with patch.object(torch.cuda, "is_current_stream_capturing", lambda: capturing):
+        backend.init_forward_metadata_in_graph(forward_batch)
+    metadata = backend.forward_metadata
+    rail = metadata.windows["swa"]
+    # Every table a replay of the graph does not rebuild, full and window rail.
+    for table in (
+        metadata.kv_indptr,
+        metadata.kv_indices,
+        metadata.qo_indptr,
+        metadata.mask_indptr,
+        rail.kv_indptr,
+        rail.kv_indices,
+    ):
+        assert (table is None) == dropped
+    # The window write ids stay: every replay refills them.
+    assert rail.out_cache_loc is write_ids
+    assert metadata.swa_out_cache_loc is write_ids
 
 
 class _DraftExtendInput(SpecInput):

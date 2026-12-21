@@ -16,6 +16,7 @@ from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative import dflash_utils
 from sglang.srt.speculative.dflash_sparse_verify import DFlashSparseVerify
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kernels.dflash_shard_topk import SimulatedTpGroup
 
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
@@ -28,23 +29,6 @@ BLOCK = 8
 SELECTOR_TOP_K = 16
 SOFTCAP = 20.0
 GRAPH_BUCKET_BS = 4
-
-
-class _SimulatedTpGroup:
-    """The tp_group surface the support reads, for ``world`` ranks simulated on one
-    GPU; the all-gather is rank-major, as NCCL's all_gather_into_tensor."""
-
-    def __init__(self, world, rank, packed):
-        self.world_size = world
-        self.rank_in_group = rank
-        self._packed = packed
-
-    def all_gather_into_tensor(self, output, input):
-        self._packed[self.rank_in_group] = input.clone()
-        if len(self._packed) == self.world_size:
-            output.copy_(torch.cat([self._packed[r] for r in range(self.world_size)]))
-        else:
-            output.zero_()
 
 
 def _sparse_verify(world):
@@ -128,7 +112,7 @@ def _support_on_every_rank(*, raw, world, sampling_info, draft_input):
     for _ in range(2):
         supports = [
             sparse_verify.support(
-                tp_group=_SimulatedTpGroup(world, rank, packed),
+                tp_group=SimulatedTpGroup(world, rank, packed),
                 logits_shard=shards[rank],
                 max_top_k=draft_input.max_top_k,
             )

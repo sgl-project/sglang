@@ -20,6 +20,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative.dflash_utils import (
+    TargetTopK,
     _adjust_top_p_for_top_k,
     _dflash_top_p_renorm_prob,
     build_speculative_verify_target_probs,
@@ -128,6 +129,51 @@ def test_matches_full_vocab_temperature(device, need_top_p, vocab, top_ks):
         assert torch.all(got[i].max(-1).values == 1)
 
 
+class _CountedTopKs(SimpleNamespace):
+    """A sampling info that counts the reads of its rows' top_ks."""
+
+    @property
+    def top_ks(self):
+        self.top_k_reads += 1
+        return self.row_top_ks
+
+
+def _count_top_k_reads(kwargs):
+    fields = dict(vars(kwargs["sampling_info"]))
+    counted = _CountedTopKs(row_top_ks=fields.pop("top_ks"), top_k_reads=0, **fields)
+    kwargs["sampling_info"] = counted
+    return counted
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_uniform_top_k_reads_no_per_row_top_ks(device):
+    """Rows that share one top-k, passed as max_top_k, need no per-row mask, so
+    the rows' top_ks are not read."""
+    top_ks = [20] * 4
+    logits = _random_logits(device, len(top_ks) * _DRAFT_TOKEN_NUM, 1000, seed=13)
+    kwargs = _case(device, logits, top_ks, need_top_p=False, seed=14)
+    want = _reference(**kwargs)
+    info = _count_top_k_reads(kwargs)
+    got = build_speculative_verify_target_probs(**kwargs)
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    assert info.top_k_reads == 0
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_largest_top_k_is_found_from_the_rows(device):
+    """Without a max_top_k from the caller the rows' own top_ks give it, and each
+    row is still masked to its own k, from one read of them."""
+    top_ks = [1, 20, 7, 64]
+    logits = _random_logits(device, len(top_ks) * _DRAFT_TOKEN_NUM, 1000, seed=15)
+    kwargs = _case(device, logits, top_ks, need_top_p=False, seed=16)
+    want = _reference(**kwargs)
+    kwargs["max_top_k"] = None
+    info = _count_top_k_reads(kwargs)
+    got = build_speculative_verify_target_probs(**kwargs)
+    torch.testing.assert_close(got, want, rtol=0, atol=0)
+    assert info.top_k_reads == 1
+
+
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("need_top_p", [False, True])
 @pytest.mark.parametrize("top_ks", [[20] * 4, [1, 20, 2049, 5]])
@@ -212,6 +258,25 @@ def test_ties_created_by_the_temperature(device):
 
 
 @pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("top_k", [64, 20])
+def test_given_top_k_replaces_the_selection_on_the_logits(device, top_k):
+    """A verify left on its vocab shards has each row's 64 largest logits and no more:
+    they must give the same probabilities, a smaller top_k from their first columns."""
+    top_ks = [top_k] * 2
+    vocab = 1000
+    logits = _random_logits(device, len(top_ks) * _DRAFT_TOKEN_NUM, vocab, seed=17)
+    kwargs = _case(device, logits, top_ks, need_top_p=False, seed=18)
+    want = build_speculative_verify_target_probs(**kwargs)
+    top_logits, top_ids = torch.topk(logits, 64, dim=-1)
+    kwargs["next_token_logits"] = None
+    got = build_speculative_verify_target_probs(
+        target_topk=TargetTopK(logits=top_logits, ids=top_ids, vocab_size=vocab),
+        **kwargs,
+    )
+    assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("device", _DEVICES)
 def test_torch_fallback(device, monkeypatch):
     monkeypatch.setattr(topk_ops, "_flashinfer_top_k", None)
     need_top_p = device != "cpu"
@@ -271,6 +336,60 @@ def test_dspark_accept_min_p_does_not_depend_on_the_batch():
     for got in (alone, batched):
         assert torch.equal(got > 0, want > 0)
         torch.testing.assert_close(got, want)
+
+
+@pytest.mark.parametrize(
+    "accept", [dspark_accept.accept_sampling, dspark_accept.accept_sampling_triton]
+)
+def test_dspark_accept_hands_a_given_top_k_to_the_target_probs(accept):
+    """An accept given a top-k and no logits builds the same target probabilities,
+    through the torch entry and through the Triton one a GPU worker calls."""
+    # The accept picks its kernels by platform, not by tensor device.
+    device = _DEVICES[-1]
+    bs, width, vocab = 2, 3, 512
+    logits = _random_logits(device, bs * width, vocab, seed=43)
+    top_logits, top_ids = torch.topk(logits, 64, dim=-1)
+
+    class _Stop(Exception):
+        pass
+
+    def verify_target_probs(**target):
+        info = SimpleNamespace(
+            temperatures=torch.full((bs, 1), 0.7, device=device),
+            top_ks=torch.full((bs,), 64, dtype=torch.int32, device=device),
+            top_ps=torch.ones(bs, device=device),
+            min_ps=torch.zeros(bs, device=device),
+            facts=SamplingFacts(need_top_k=True),
+            sampling_seeds=None,
+            request_filtered_rows=None,
+        )
+        seen = []
+
+        def sample(*, target_probs, **_):
+            seen.append(target_probs)
+            raise _Stop
+
+        with (
+            patch.object(dspark_accept, "chain_speculative_sampling_triton", sample),
+            pytest.raises(_Stop),
+        ):
+            accept(
+                candidates=torch.zeros((bs, width), dtype=torch.int64, device=device),
+                draft_probs=torch.zeros((bs, width - 1, vocab), device=device),
+                sampling_info=info,
+                draft_input=SimpleNamespace(max_top_k=64, uniform_top_k_value=64),
+                gamma=width - 1,
+                verify_num_draft_tokens=width,
+                **target,
+            )
+        return seen[0]
+
+    want = verify_target_probs(target_logits=logits)
+    got = verify_target_probs(
+        target_logits=None,
+        target_topk=TargetTopK(logits=top_logits, ids=top_ids, vocab_size=vocab),
+    )
+    assert torch.equal(got, want)
 
 
 if __name__ == "__main__":

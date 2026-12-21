@@ -11,7 +11,7 @@ import inspect
 import logging
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 import triton
@@ -29,6 +29,8 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
+from sglang.kernels.plugin_kernels.amd.spec import StepMetadata
+from sglang.srt.kernel_plugins.amd.binding import is_metadata_unread
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     resolve_window_id_space,
@@ -828,6 +830,12 @@ def _unified_extend_q(q: torch.Tensor, num_heads: int, head_dim: int) -> torch.T
     return q.contiguous().view(-1, num_heads, head_dim)
 
 
+def _bind_verify_side_tables_unread(model: torch.nn.Module) -> Callable[..., bool]:
+    return functools.partial(
+        is_metadata_unread, model=model, metadata=StepMetadata.VERIFY_SIDE_TABLES
+    )
+
+
 class AiterAttnBackend(AttentionBackend):
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
@@ -849,6 +857,9 @@ class AiterAttnBackend(AttentionBackend):
     muse_extend_fly_gfx1250: bool = False
     _muse_ck_block_prefill: bool = False
     use_muse_verify: bool = False
+    # Whether a step's forward never reads the unified verify's side tables;
+    # None without a monokernel.
+    _verify_side_tables_unread: Optional[Callable[..., bool]] = None
 
     def __init__(
         self,
@@ -858,6 +869,10 @@ class AiterAttnBackend(AttentionBackend):
         topk: int = 1,
     ):
         super().__init__()
+        if get_exec().kernel.enable_amd_monokernel:
+            self._verify_side_tables_unread = _bind_verify_side_tables_unread(
+                model_runner.model
+            )
         # Lazy import to avoid the initialization of cuda context
         from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
 
@@ -1830,22 +1845,26 @@ class AiterAttnBackend(AttentionBackend):
         draft_num: int,
         page_table_dest: Optional[torch.Tensor] = None,
         swa_page_table_dest: Optional[torch.Tensor] = None,
+        page_tables_only: bool = False,
     ):
         """Build the 2D block page_table + qo_indptr for EAGLE target_verify
         through unified_attention. Assumes the new draft K/V have already been
         written by set_kv_buffer, so req_to_token[rp, :seq_lens[i]+draft_num]
         covers both the prefix and the freshly committed draft tokens. Returns
-        (page_table, qo_indptr, max_q_len=draft_num).
+        (page_table, qo_indptr, max_q_len=draft_num); qo_indptr is None, and
+        its buffer untouched, with ``page_tables_only``.
         """
         device = seq_lens.device
-        qo_indptr = self.qo_indptr[: bs + 1]
-        qo_indptr[: bs + 1] = torch.arange(
-            0,
-            (1 + bs) * draft_num,
-            step=draft_num,
-            dtype=torch.int32,
-            device=device,
-        )
+        qo_indptr = None
+        if not page_tables_only:
+            qo_indptr = self.qo_indptr[: bs + 1]
+            qo_indptr[: bs + 1] = torch.arange(
+                0,
+                (1 + bs) * draft_num,
+                step=draft_num,
+                dtype=torch.int32,
+                device=device,
+            )
 
         page_size = self.page_size
         max_blocks = self.max_num_pages
@@ -3102,6 +3121,10 @@ class AiterAttnBackend(AttentionBackend):
             if forward_batch.forward_mode.is_target_verify()
             else None
         )
+        # A capture builds every table: its warm-up may run the model's own layers.
+        page_tables_only = not in_capture and self._verify_reads_page_tables_only(
+            forward_batch
+        )
         self._apply_cuda_graph_metadata(
             bs=forward_batch.batch_size,
             req_pool_indices=forward_batch.req_pool_indices,
@@ -3111,6 +3134,7 @@ class AiterAttnBackend(AttentionBackend):
             spec_info=forward_batch.spec_info,
             seq_lens_cpu=seq_lens_cpu,
             verify_tokens_per_req=verify_tokens_per_req,
+            verify_page_tables_only=page_tables_only,
         )
         if in_capture and forward_batch.forward_mode.is_decode():
             self.forward_metadata.decode_num_partitions = (
@@ -3119,7 +3143,11 @@ class AiterAttnBackend(AttentionBackend):
 
         # Refill the SWA write-target buffer from the live out_cache_loc and
         # bind it onto the metadata before replay (_apply rebuilds it each call).
-        if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
+        if (
+            not page_tables_only
+            and self.use_sliding_window_kv_pool
+            and forward_batch.out_cache_loc is not None
+        ):
             n = forward_batch.out_cache_loc.shape[0]
             self.cuda_graph_swa_out_cache_loc[n:].zero_()
             if in_capture:
@@ -3131,6 +3159,26 @@ class AiterAttnBackend(AttentionBackend):
             self.forward_metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[
                 :n
             ]
+
+    def _verify_reads_page_tables_only(self, forward_batch: ForwardBatch) -> bool:
+        """A unified verify whose forward reads its page tables and no side table."""
+        unread = self._verify_side_tables_unread
+        return (
+            unread is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and self._use_unified_verify
+            and unread(forward_batch=forward_batch)
+        )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        # This graph's replays leave the side tables as an earlier step wrote them:
+        # a captured layer that reads them must fail here, at capture.
+        if self._verify_reads_page_tables_only(forward_batch) and (
+            torch.cuda.is_current_stream_capturing()
+        ):
+            metadata = self.forward_metadata
+            metadata.qo_indptr = metadata.swa_out_cache_loc = None
+            metadata.verify_seqlen_k = metadata.verify_seqlen_k_i32 = None
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init auxiliary variables for aiter attention backend."""
@@ -4123,6 +4171,7 @@ class AiterAttnBackend(AttentionBackend):
         spec_info: Optional[SpecInput],
         seq_lens_cpu: Optional[torch.Tensor],
         verify_tokens_per_req: Optional[int],
+        verify_page_tables_only: bool = False,
     ):
         num_kv_splits = None
         # num_kv_splits_indptr = None
@@ -4332,19 +4381,21 @@ class AiterAttnBackend(AttentionBackend):
         elif forward_mode.is_target_verify():
             bs = len(req_pool_indices)
             assert verify_tokens_per_req is not None
-            # MLA uses a fixed draft length (num_draft_tokens); the non-MLA
-            # unified path derives it per batch from input_ids.
-            tokens_per_req = (
-                self.num_draft_tokens if self.use_mla else verify_tokens_per_req
-            )
             qo_indptr = self.qo_indptr[: bs + 1]
-            qo_indptr[: bs + 1] = torch.arange(
-                0,
-                (1 + bs) * tokens_per_req,
-                step=tokens_per_req,
-                dtype=torch.int32,
-                device=self.device,
-            )
+            # The unified verify's builder below fills it, at the same stride.
+            if not self._use_unified_verify:
+                # MLA uses a fixed draft length (num_draft_tokens);
+                # the non-MLA path derives it per batch from input_ids.
+                tokens_per_req = (
+                    self.num_draft_tokens if self.use_mla else verify_tokens_per_req
+                )
+                qo_indptr[: bs + 1] = torch.arange(
+                    0,
+                    (1 + bs) * tokens_per_req,
+                    step=tokens_per_req,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
             if self.use_mla:
                 use_asm_cprr_verify = self._asm_cprr_supports_verify_shape(
                     self.num_draft_tokens
@@ -4522,12 +4573,13 @@ class AiterAttnBackend(AttentionBackend):
                             verify_tokens_per_req,
                             page_table_dest=page_table,
                             swa_page_table_dest=swa_page_table,
+                            page_tables_only=verify_page_tables_only,
                         )
                     )
 
                     max_kv_len_unified = self.max_num_pages * self.page_size
                     verify_seqlen_k = verify_seqlen_k_i32 = None
-                    if self.use_muse_verify:
+                    if self.use_muse_verify and not verify_page_tables_only:
                         verify_seqlen_k = self.cuda_graph_verify_seqlen_k[:bs]
                         torch.add(
                             seq_lens[:bs], verify_tokens_per_req, out=verify_seqlen_k

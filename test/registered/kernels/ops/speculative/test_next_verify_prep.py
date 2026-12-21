@@ -425,6 +425,53 @@ def test_dflash_commit_block_graph(block_size, bs, accept):
             torch.testing.assert_close(a, e, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("bs, rows_dtype", [(1, torch.int64), (7, torch.int32)])
+def test_dflash_commit_block_relays_seq_lens_and_bonus(bs, rows_dtype):
+    """Handed relay buffers, the commit also writes each request's new length and
+    bonus at its row of them, as FutureMap.publish and stash scatter them, and
+    its other outputs stay the same."""
+    from sglang.kernels.ops.speculative.dflash import dflash_commit_block
+
+    block_size, pool_rows = 8, 32
+    gen = torch.Generator(device="cuda").manual_seed(bs)
+
+    def draw(*shape, high=1 << 40, dtype=torch.int64):
+        return torch.randint(0, high, shape, device="cuda", generator=gen, dtype=dtype)
+
+    commit = dict(
+        candidates=draw(bs, block_size),
+        num_correct_drafts=draw(bs, high=block_size, dtype=torch.int32),
+        bonus_tokens=draw(bs),
+        prefix_lens=draw(bs),
+    )
+
+    def outputs():
+        return dict(
+            out_tokens=torch.full((bs, block_size), -7, device="cuda"),
+            num_accept_tokens_out=torch.full(
+                (bs,), -7, device="cuda", dtype=torch.int32
+            ),
+            new_seq_lens_out=torch.full((bs,), -7, device="cuda"),
+        )
+
+    # Request i sits at row 31 - 3 * i; the other rows belong to other requests.
+    rows = (pool_rows - 1 - 3 * torch.arange(bs, device="cuda")).to(rows_dtype)
+    seq_lens = torch.full((pool_rows,), -7, device="cuda")
+    tokens = torch.full((pool_rows,), -7, device="cuda")
+    plain, relayed = outputs(), outputs()
+    dflash_commit_block(**commit, **plain)
+    dflash_commit_block(**commit, **relayed, relay=(rows, seq_lens, tokens))
+
+    for name, tensor in plain.items():
+        torch.testing.assert_close(relayed[name], tensor, rtol=0, atol=0)
+    scattered_seq_lens = torch.full((pool_rows,), -7, device="cuda")
+    scattered_seq_lens[rows.long()] = plain["new_seq_lens_out"]
+    scattered_tokens = torch.full((pool_rows,), -7, device="cuda")
+    scattered_tokens[rows.long()] = commit["bonus_tokens"]
+    torch.testing.assert_close(seq_lens, scattered_seq_lens, rtol=0, atol=0)
+    torch.testing.assert_close(tokens, scattered_tokens, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "operation",
     ["cache", "commit", "commit_basic", "inputs", "lengths", "layout", "tree"],

@@ -23,6 +23,7 @@ lightweight stand-in (with the real precedence helper bound) so no model or
 server is constructed.
 """
 
+import contextlib
 import os
 import tempfile
 import unittest
@@ -31,6 +32,9 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
@@ -398,6 +402,68 @@ class TestSkipPrefilledInputs(CustomTestCase):
         r._prefilled_inputs = (other.input_ids, other.positions)
         r._copy_replay_inputs(self._batch())
         self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
+
+
+class TestReadDonePublication(CustomTestCase):
+    """A replay records its read-done event for the scheduler's WAR barrier alone:
+    nothing waits on it with the barrier off, and with the barrier on a missing
+    event widens the wait to the whole forward."""
+
+    def _replay(self, *, declared, barrier, backend_publishes=True):
+        order = []
+        output = LogitsProcessorOutput(next_token_logits=torch.zeros((2, 4)))
+        fake_self = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                device_timer=None, shared_read_done_event=None
+            ),
+            attn_backend=SimpleNamespace(shared_read_ends=lambda mode: declared),
+            backend=SimpleNamespace(
+                supports_shared_read_events=backend_publishes,
+                replay_session=contextlib.nullcontext,
+                prepare_replay=lambda fb: True,
+                replay=lambda key, fb: order.append("replay") or output,
+            ),
+            _war_barrier_enabled=barrier,
+            device_module=SimpleNamespace(
+                Event=lambda: SimpleNamespace(record=lambda: order.append("event"))
+            ),
+            model_context=contextlib.nullcontext,
+            # no external event, as off CUDA: in-replay reads end after the replay
+            in_graph_metadata_prep_done=None,
+            _replay_graph_key=None,
+            _process_output_after_replay=lambda output, fb: output,
+            is_dllm=False,
+            raw_num_token=2,
+        )
+        fake_self._resolve_shared_read_ends = (
+            DecodeCudaGraphRunner._resolve_shared_read_ends.__get__(fake_self)
+        )
+        fake_self._publish_read_done = DecodeCudaGraphRunner._publish_read_done.__get__(
+            fake_self
+        )
+        DecodeCudaGraphRunner.execute(
+            fake_self, SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        )
+        return order, fake_self.model_runner.shared_read_done_event
+
+    def test_event_is_recorded_only_for_an_enabled_barrier(self):
+        for declared, with_barrier in (
+            (SharedReadEnds.PRE_REPLAY, ["event", "replay"]),
+            (SharedReadEnds.IN_REPLAY, ["replay", "event"]),
+            (SharedReadEnds.POST_REPLAY, ["replay", "event"]),
+        ):
+            with self.subTest(declared=declared):
+                order, published = self._replay(declared=declared, barrier=True)
+                self.assertEqual(order, with_barrier)
+                self.assertIsNotNone(published)
+                order, published = self._replay(declared=declared, barrier=False)
+                self.assertEqual(order, ["replay"])
+                self.assertIsNone(published)
+                order, published = self._replay(
+                    declared=declared, barrier=True, backend_publishes=False
+                )
+                self.assertEqual(order, ["replay"])
+                self.assertIsNone(published)
 
 
 class TestSubclassSeams(CustomTestCase):

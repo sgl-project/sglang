@@ -214,6 +214,9 @@ class TritonAttnBackend(AttentionBackend):
     draft_bf16_dot: bool = False
     # Set for the monokernel's DFLASH MLA draft by triton_draft_hip.init_draft_backend.
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
+    # Whether the forward that runs a step never reads the paged KV indices;
+    # set for a monokernel's draft by triton_draft_hip.init_draft_backend.
+    paged_kv_indices_unread: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
     # A ROCm GQA DSpark draft's KV ring; None reads the window from pool slots.
@@ -1065,6 +1068,25 @@ class TritonAttnBackend(AttentionBackend):
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         # A captured forward starts: its first anchored layer records the window.
         self._anchor_window_fill = None
+        # This graph's replays leave the paged indices as an earlier step wrote them:
+        # a captured layer that reads them must fail here, at capture.
+        if self._replay_keeps_paged_kv_indices(forward_batch) and (
+            torch.cuda.is_current_stream_capturing()
+        ):
+            metadata = self.forward_metadata
+            metadata.kv_indptr = metadata.kv_indices = metadata.qo_indptr = None
+            metadata.custom_mask = metadata.mask_indptr = None
+            # A rail keeps its write ids: every replay refills those.
+            metadata.windows = {
+                name: WindowRail(
+                    kv_indptr=None, kv_indices=None, out_cache_loc=rail.out_cache_loc
+                )
+                for name, rail in metadata.windows.items()
+            }
+
+    def _replay_keeps_paged_kv_indices(self, forward_batch: ForwardBatch) -> bool:
+        unread = self.paged_kv_indices_unread
+        return unread is not None and unread(forward_batch=forward_batch)
 
     def _init_forward_metadata_out_graph(self, forward_batch, in_capture):
         if _is_hip and forward_batch.forward_mode in (
@@ -1133,14 +1155,15 @@ class TritonAttnBackend(AttentionBackend):
                 ),
             )
         else:
-            self._apply_cuda_graph_metadata(
-                plan=forward_batch.iteration_ids,
-                bs=bs,
-                req_pool_indices=req_pool_indices,
-                seq_lens=seq_lens,
-                forward_mode=forward_mode,
-                spec_info=spec_info,
-            )
+            if not self._replay_keeps_paged_kv_indices(forward_batch):
+                self._apply_cuda_graph_metadata(
+                    plan=forward_batch.iteration_ids,
+                    bs=bs,
+                    req_pool_indices=req_pool_indices,
+                    seq_lens=seq_lens,
+                    forward_mode=forward_mode,
+                    spec_info=spec_info,
+                )
             # Metadata view is reused from capture; the write loc is the
             # runner's slot, so only the window write ids need refilling.
             self._fill_cuda_graph_window_out_cache_locs(forward_batch)

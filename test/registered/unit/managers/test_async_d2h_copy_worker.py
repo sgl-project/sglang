@@ -21,6 +21,7 @@ from sglang.srt.managers.async_d2h_copy_worker import AsyncD2HCopyWorker, HostCo
 from sglang.srt.utils.device import (
     async_d2h,
     is_confidential_compute,
+    is_hip,
     is_pin_memory_available,
 )
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -225,6 +226,53 @@ class TestSchedulerReadbackRouting(CustomTestCase):
                         (host.device.type, host.is_pinned()), ("cpu", not cc)
                     )
                     self.assertTrue(torch.equal(host, torch.full_like(host, value)))
+
+    @unittest.skipUnless(is_hip(), "only HIP reads a result back on the forward stream")
+    def test_forward_stream_readback_lands_in_the_pinned_ring(self):
+        """HIP reads a result back on the forward stream itself, into the
+        scheduler's ring: the step after the ring's last slot lands where the
+        first did, instead of in pinned memory allocated for it."""
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.utils import GenerationBatchResult, PinnedSmallD2HRing
+
+        forward_stream = torch.cuda.Stream()
+        scheduler = SimpleNamespace(
+            device_module=torch.cuda,
+            forward_stream=forward_stream,
+            _d2h_pinned_ring=PinnedSmallD2HRing(),
+        )
+        batch = SimpleNamespace(return_logprob=False, return_hidden_states=False)
+        # Kept alive, so a host block released by an earlier step cannot be reused.
+        results = []
+        for step in range(PinnedSmallD2HRing._RING_SIZE + 1):
+            with torch.cuda.stream(forward_stream):
+                result = GenerationBatchResult(
+                    logits_output=SimpleNamespace(
+                        hidden_states=None,
+                        sampling_mask_output=None,
+                        auxiliary_device_output=None,
+                    ),
+                    next_token_ids=_late_source(step),
+                    accept_lens=_late_source(step, numel=1),
+                    copy_done=torch.cuda.Event(),
+                )
+                Scheduler._copy_result_on_forward_stream(
+                    scheduler, batch_result=result, batch=batch
+                )
+            result.copy_done.synchronize()
+            self.assertEqual(result.next_token_ids.tolist(), [step] * 4)
+            self.assertEqual(result.accept_lens.tolist(), [step])
+            results.append(result)
+        first, wrapped = results[0], results[-1]
+        self.assertEqual(
+            wrapped.next_token_ids.data_ptr(), first.next_token_ids.data_ptr()
+        )
+        self.assertEqual(wrapped.accept_lens.data_ptr(), first.accept_lens.data_ptr())
+        # Off the forward stream the copies would not be ordered behind the forward.
+        with self.assertRaises(AssertionError):
+            Scheduler._copy_result_on_forward_stream(
+                scheduler, batch_result=first, batch=batch
+            )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "PinnedSmallD2HRing requires CUDA")

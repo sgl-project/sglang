@@ -16,6 +16,7 @@ from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.environ import envs
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
+    TargetTopK,
     _dflash_top_p_renorm_prob,
     _get_or_create_chain_verify_buffers,
     build_speculative_verify_target_probs,
@@ -48,7 +49,7 @@ else:
 def accept_sampling(
     *,
     candidates: torch.Tensor,
-    target_logits: torch.Tensor,
+    target_logits: Optional[torch.Tensor],
     draft_probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
@@ -59,6 +60,7 @@ def accept_sampling(
     split_group=None,
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_final: Optional[torch.Tensor] = None,
+    target_topk: Optional[TargetTopK] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _dispatch_accept_sampling(
         gather_bonus=_gather_two_level_bonus_torch,
@@ -74,13 +76,14 @@ def accept_sampling(
         split_group=split_group,
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
+        target_topk=target_topk,
     )
 
 
 def accept_sampling_triton(
     *,
     candidates: torch.Tensor,
-    target_logits: torch.Tensor,
+    target_logits: Optional[torch.Tensor],
     draft_probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
@@ -91,6 +94,7 @@ def accept_sampling_triton(
     split_group=None,
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_final: Optional[torch.Tensor] = None,
+    target_topk: Optional[TargetTopK] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _dispatch_accept_sampling(
         gather_bonus=gather_two_level_bonus_triton,
@@ -106,6 +110,7 @@ def accept_sampling_triton(
         split_group=split_group,
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
+        target_topk=target_topk,
     )
 
 
@@ -178,7 +183,7 @@ def _prepare_uniform_samples(
 def _accept_sampling_core(
     *,
     candidates: torch.Tensor,
-    target_logits: torch.Tensor,
+    target_logits: Optional[torch.Tensor],
     draft_probs: torch.Tensor,
     sampling_info: SamplingBatchInfo | _RequestSlice,
     draft_input: DFlashDraftInputV2,
@@ -188,10 +193,13 @@ def _accept_sampling_core(
     block_verification: bool,
     uniform_samples: Optional[torch.Tensor],
     uniform_samples_final: Optional[torch.Tensor],
+    target_topk: Optional[TargetTopK] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
     assert sampling_info.temperatures is not None
+    # A given top-k replaces the logits, which only the top-k branch does without.
+    assert target_topk is None or sampling_info.facts.need_top_k
     plain = not sampling_info.facts.truncates
     if (
         _SPLIT_ACCEPT
@@ -271,6 +279,7 @@ def _accept_sampling_core(
             bs=bs,
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
+            target_topk=target_topk,
         )
     (
         retrieve_index,
@@ -329,7 +338,7 @@ def _dispatch_accept_sampling(
     *,
     gather_bonus,
     candidates: torch.Tensor,
-    target_logits: torch.Tensor,
+    target_logits: Optional[torch.Tensor],
     draft_probs: torch.Tensor,
     sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
@@ -340,8 +349,10 @@ def _dispatch_accept_sampling(
     split_group,
     uniform_samples: Optional[torch.Tensor],
     uniform_samples_final: Optional[torch.Tensor],
+    target_topk: Optional[TargetTopK],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if _split_eligible(
+    # A top-k batch never splits (_split_eligible), and has no logits to count.
+    if target_topk is None and _split_eligible(
         group=split_group,
         sampling_info=sampling_info,
         num_logits=target_logits.numel(),
@@ -375,6 +386,7 @@ def _dispatch_accept_sampling(
         block_verification=block_verification,
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
+        target_topk=target_topk,
     )
 
 

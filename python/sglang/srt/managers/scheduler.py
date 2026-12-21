@@ -395,7 +395,6 @@ from sglang.srt.managers.utils import (
     allocate_distinct_stream,
     get_preserve_last_token_id,
     is_health_check_generate_req,
-    is_war_barrier_enabled,
     make_abort_req,
     validate_input_length,
 )
@@ -422,6 +421,9 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.window_retirement import protect_prefill_windows
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
+from sglang.srt.model_executor.runner_utils.shared_read_event import (
+    is_war_barrier_enabled,
+)
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
@@ -6730,11 +6732,8 @@ class Scheduler(
                         batch_result.copy_done = self._next_copy_done_event()
                         self._relay_forward_payload(batch, future_indices, batch_result)
                         if _is_hip:
-                            # Cross-stream sync costs more than the tiny D2H it
-                            # overlaps.
-                            batch_result.copy_to_cpu(
-                                return_logprob=batch.return_logprob,
-                                return_hidden_states=batch.return_hidden_states,
+                            self._copy_result_on_forward_stream(
+                                batch_result=batch_result, batch=batch
                             )
                         else:
                             self._copy_result_to_cpu(batch_result, batch)
@@ -7066,6 +7065,24 @@ class Scheduler(
         result.copy_to_cpu(
             return_logprob=batch.return_logprob,
             return_hidden_states=batch.return_hidden_states,
+        )
+
+    def _copy_result_on_forward_stream(
+        self, batch_result: GenerationBatchResult, batch: ScheduleBatch
+    ) -> None:
+        """Issue the result readback on forward_stream, right behind the forward.
+
+        On HIP a cross-stream sync costs more than the tiny D2H it would overlap.
+        The small tensors land in the pinned ring: a host tensor allocated every
+        step records an event on forward_stream when it is released.
+        """
+        # The copies below are issued on the current stream.
+        assert self.device_module.current_stream() == self.forward_stream
+        batch_result.copy_to_cpu(
+            return_logprob=batch.return_logprob,
+            return_hidden_states=batch.return_hidden_states,
+            pinned_ring=self._d2h_pinned_ring,
+            copy_stream=self.forward_stream,
         )
 
     def _copy_result_to_cpu(

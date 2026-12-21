@@ -45,9 +45,19 @@ class Feature(enum.Enum):
 
 
 class StepMetadata(enum.Enum):
-    """Per-step attention metadata a backend can skip building."""
+    """Per-step attention metadata a backend can skip building.
+
+    A spec lists a member in ``unread_metadata`` only when no path of its forward,
+    a fallback to the model's own layers included, reads it at a key it serves.
+    A graph replay of such a key leaves the tables as an earlier step wrote them,
+    and its capture gets none of them.
+    """
 
     LOW_RATIO_DECODE_SCHEDULE = "the aiter decode schedule of each low-ratio indexer"
+    PAGED_KV_INDICES = "the paged attention's KV indices, indptrs and masks"
+    VERIFY_SIDE_TABLES = (
+        "the unified verify's query indptr, key lengths and SWA write slots"
+    )
 
 
 class DeviceLimits(msgspec.Struct, frozen=True):

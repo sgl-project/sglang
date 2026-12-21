@@ -105,6 +105,14 @@ def _assert_nonneg_and_invalidate(
     buf[indices] = -1
 
 
+def _assert_rows_hold(
+    *, buf: torch.Tensor, indices: torch.Tensor, values: torch.Tensor
+) -> None:
+    # Kept eager: on torch 2.11 ROCm (gfx950) a failed torch._assert_async fires,
+    # and the same assert inside a torch.compile'd function passed silently.
+    torch._assert_async((buf[indices] == values).all())
+
+
 class FutureRelayBuffers:
     """Seq-lens / bonus buffers a static verify graph scatters into; captured before
     the FutureMap exists, which adopts them (SGLANG_OPT_DSV41_DSPARK_POST_FOLD, or a
@@ -326,6 +334,7 @@ class FutureMap:
     _pregathered_bonus: Optional[tuple[torch.Tensor, torch.Tensor]] = None
     _bonus_before_publish: bool = False
     _logged_fused_relay_gather: bool = False
+    _checks_commit_relay: bool = False
 
     def __init__(
         self,
@@ -410,6 +419,9 @@ class FutureMap:
         # before publish_ready: a gather behind that event reads them.
         self._bonus_before_publish = False
         self._logged_fused_relay_gather = False
+        # Debug: a skipped scatter of DFLASH's commit relay checks its rows;
+        # DSpark's rows are written by its graph, and its tests stage them freely.
+        self._checks_commit_relay = _DEBUG_ASSERT and spec_algo.is_dflash()
         if (
             _offered_relay is not None
             and _offered_relay.new_seq_lens.shape[0] == self.req_pool_size
@@ -828,6 +840,10 @@ class FutureMap:
         relay = self._relay
         if relay is not None and new_seq_lens is relay.published_seq_lens:
             relay.published_seq_lens = None
+            if self._checks_commit_relay:
+                _assert_rows_hold(
+                    buf=self.new_seq_lens_buf, indices=indices, values=new_seq_lens
+                )
         else:
             self.new_seq_lens_buf[indices] = new_seq_lens.to(
                 self.new_seq_lens_buf.dtype
@@ -870,6 +886,12 @@ class FutureMap:
         )
         if self._bonus_before_publish:
             relay.published_bonus = None
+            if self._checks_commit_relay:
+                _assert_rows_hold(
+                    buf=self.output_tokens_buf,
+                    indices=indices,
+                    values=payload.bonus_tokens,
+                )
         else:
             self.output_tokens_buf[indices] = payload.bonus_tokens.to(
                 self.output_tokens_buf.dtype

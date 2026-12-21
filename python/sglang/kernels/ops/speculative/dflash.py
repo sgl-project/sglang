@@ -204,6 +204,9 @@ def _dflash_commit_block_kernel(
     out_tokens_ptr,
     num_accept_tokens_out_ptr,
     new_seq_lens_out_ptr,
+    relay_rows_ptr,  # [bs] each request's row of the two relay buffers
+    relay_seq_lens_ptr,  # int64, by request row
+    relay_tokens_ptr,  # int64, by request row
     candidates_row_stride,
     candidates_col_stride,
     num_correct_stride,
@@ -212,8 +215,10 @@ def _dflash_commit_block_kernel(
     out_tokens_row_stride,
     num_accept_stride,
     new_seq_lens_stride,
+    relay_rows_stride,
     block_size,
     BLOCK: tl.constexpr,
+    RELAY: tl.constexpr,  # False: the three relay pointers are never read
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
@@ -223,6 +228,10 @@ def _dflash_commit_block_kernel(
     prefix_len = tl.load(prefix_lens_ptr + row * prefix_lens_stride)
     tl.store(num_accept_tokens_out_ptr + row * num_accept_stride, num_accept)
     tl.store(new_seq_lens_out_ptr + row * new_seq_lens_stride, prefix_len + num_accept)
+    if RELAY:
+        relay_row = tl.load(relay_rows_ptr + row * relay_rows_stride).to(tl.int64)
+        tl.store(relay_seq_lens_ptr + relay_row, prefix_len + num_accept)
+        tl.store(relay_tokens_ptr + relay_row, bonus_token)
 
     drafts = tl.load(
         candidates_ptr
@@ -246,17 +255,29 @@ def dflash_commit_block(
     out_tokens: torch.Tensor,
     num_accept_tokens_out: torch.Tensor,
     new_seq_lens_out: torch.Tensor,
+    relay: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> None:
     """The committed block of an accept decided elsewhere, in one launch:
     ``out_tokens`` [bs, block_size] int64 gets ``candidates[:, 1:]`` with a zero
     last column and the bonus at ``num_correct_drafts``;
     ``num_accept_tokens_out = int32(num_correct_drafts) + 1``;
     ``new_seq_lens_out = prefix_lens + num_accept_tokens_out``.
-    Any batch and block size; inputs may be strided; no host sync."""
+    Any batch and block size; inputs may be strided; no host sync.
+
+    ``relay`` = (rows [bs], seq_lens, tokens), the last two int64 and contiguous:
+    also ``seq_lens[rows] = new_seq_lens_out`` and ``tokens[rows] = bonus_tokens``,
+    the two scatters ``FutureMap.publish`` and ``FutureMap.stash`` launch."""
     batch_size, block_size = candidates.shape
     # Triton rejects an empty grid.
     if batch_size == 0:
         return
+    if relay is None:
+        relay_rows = relay_seq_lens = relay_tokens = new_seq_lens_out
+    else:
+        relay_rows, relay_seq_lens, relay_tokens = relay
+        assert relay_rows.shape == (batch_size,)
+        assert relay_seq_lens.dtype == torch.int64 and relay_seq_lens.is_contiguous()
+        assert relay_tokens.dtype == torch.int64 and relay_tokens.is_contiguous()
     block = triton.next_power_of_2(block_size)
     _dflash_commit_block_kernel[(batch_size,)](
         candidates,
@@ -266,6 +287,9 @@ def dflash_commit_block(
         out_tokens,
         num_accept_tokens_out,
         new_seq_lens_out,
+        relay_rows,
+        relay_seq_lens,
+        relay_tokens,
         candidates.stride(0),
         candidates.stride(1),
         num_correct_drafts.stride(0),
@@ -274,8 +298,10 @@ def dflash_commit_block(
         out_tokens.stride(0),
         num_accept_tokens_out.stride(0),
         new_seq_lens_out.stride(0),
+        relay_rows.stride(0),
         block_size,
         BLOCK=block,
+        RELAY=relay is not None,
         num_warps=_pick_num_warps(block),
     )
 
@@ -528,12 +554,21 @@ def selector_walk_triton(
     uniforms,
     temperatures,
     greedy_mask,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ):
+    """Tokens [batch, slots] int64 and q rows [batch, slots, top_k] fp32 of the
+    walk; written into ``out``, a contiguous pair of those, when it is given."""
     batch, slots, top_k = candidate_ids.shape
-    tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
-    q_rows = torch.empty(
-        (batch, slots, top_k), dtype=torch.float32, device=scores.device
-    )
+    if out is None:
+        tokens = torch.empty((batch, slots), dtype=torch.int64, device=scores.device)
+        q_rows = torch.empty(
+            (batch, slots, top_k), dtype=torch.float32, device=scores.device
+        )
+    else:
+        tokens, q_rows = out
+        assert tokens.shape == (batch, slots) and tokens.dtype == torch.int64
+        assert q_rows.shape == (batch, slots, top_k) and q_rows.dtype == torch.float32
+        assert tokens.is_contiguous() and q_rows.is_contiguous()
     _selector_walk_kernel[(batch,)](
         scores.contiguous(),
         candidate_ids.contiguous(),

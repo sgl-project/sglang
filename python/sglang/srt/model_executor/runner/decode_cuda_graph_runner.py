@@ -130,7 +130,10 @@ from sglang.srt.model_executor.runner_utils.deepep_adapter import (
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
-from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
+from sglang.srt.model_executor.runner_utils.shared_read_event import (
+    is_war_barrier_enabled,
+    make_external_event,
+)
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
 from sglang.srt.utils import empty_context, get_available_gpu_memory
@@ -309,6 +312,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     private_input_ids = False
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
     dp_real_rows: Optional[torch.Tensor] = None
+    # Whether the scheduler's WAR barrier, the read-done event's only waiter,
+    # is on: read in __init__; a runner built without it records the event.
+    _war_barrier_enabled = True
 
     def __init__(
         self,
@@ -548,6 +554,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         # Select device capabilities before allocating static inputs.
         self.backend = resolve_decode_backend(self)
+        self._war_barrier_enabled = is_war_barrier_enabled()
 
         # --- buffers ---------------------------------------------------
         logits_buffer_rows = self._next_token_logits_buffer_capacity_rows(
@@ -2162,7 +2169,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.device_timer, forward_batch.forward_mode.name.lower()
         )
         shared_read_ends = SharedReadEnds.UNKNOWN
-        if self.backend.supports_shared_read_events:
+        if self.backend.supports_shared_read_events and self._war_barrier_enabled:
             shared_read_ends = self._resolve_shared_read_ends(
                 self.attn_backend, forward_batch.forward_mode
             )

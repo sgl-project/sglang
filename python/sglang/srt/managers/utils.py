@@ -10,7 +10,6 @@ import msgspec
 import torch
 
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
-from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
@@ -22,7 +21,6 @@ from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.runtime_context import (
-    get_memory,
     get_serving,
     get_spec,
     max_speculative_num_draft_tokens,
@@ -30,7 +28,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.state_capturer.base import TopkCaptureOutput
 from sglang.srt.utils.device import async_d2h as _async_d2h
-from sglang.srt.utils.device import is_cuda, is_pin_memory_available
+from sglang.srt.utils.device import is_pin_memory_available
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
@@ -77,16 +75,6 @@ def allocate_distinct_stream(device_module, avoid_streams):
         if stream.cuda_stream not in avoid:
             return stream
     raise RuntimeError("Unable to allocate a distinct stream")
-
-
-def is_war_barrier_enabled() -> bool:
-    # On by default on CUDA. Unified memory frees ids and rewrites request rows on the
-    # schedule stream at once, so it needs the barrier on every device.
-    return (
-        is_cuda()
-        or get_memory().enable_unified_memory
-        or envs.SGLANG_ENABLE_WAR_BARRIER.get()
-    )
 
 
 def _async_d2h_rows(rows: List[Any]) -> List[Any]:

@@ -5,11 +5,22 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.runtime_context import get_memory
 from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
+
+
+def is_war_barrier_enabled() -> bool:
+    # On by default on CUDA. Unified memory frees ids and rewrites request rows on the
+    # schedule stream at once, so it needs the barrier on every device.
+    return (
+        is_cuda()
+        or get_memory().enable_unified_memory
+        or envs.SGLANG_ENABLE_WAR_BARRIER.get()
+    )
 
 
 def make_external_event(device_module) -> Optional[torch.cuda.Event]:
