@@ -808,6 +808,11 @@ def test_rubin_mx_uses_sm107_kernel_and_preserves_encoded_weights(
 ):
     adapter = _load_megamoe_module(monkeypatch)
     monkeypatch.setattr(adapter, "get_device_sm", lambda: 107)
+    # This test is about the SM107 config; the fake configs below do not take
+    # the persistent-finalize kwargs.
+    adapter.envs.SGLANG_FLASHINFER_MEGAMOE_TOPK_REDUCE_PERSISTENT = (
+        types.SimpleNamespace(get=lambda: False)
+    )
     packed_fp4 = weight_format == "mxfp4"
     scale_byte = torch.full((1, 128, 4), 124, dtype=torch.uint8)
     scale = (
