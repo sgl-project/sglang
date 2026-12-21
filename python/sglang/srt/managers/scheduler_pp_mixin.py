@@ -170,8 +170,9 @@ def _pp_verify_may_cross_track(fwd_batch: ScheduleBatch) -> bool:
     if fwd_batch.mamba_track_indices is None:
         return False
     grid = mamba_track_grid(fwd_batch.tree_cache.page_size)
-    reach = get_spec().speculative_num_draft_tokens
-    return bool(((fwd_batch.seq_lens_cpu % grid) + reach >= grid).any())
+    near = grid - get_spec().speculative_num_draft_tokens
+    # Host ints, stopping at the first row in reach of a boundary.
+    return any(n % grid >= near for n in fwd_batch.seq_lens_cpu.tolist())
 
 
 def _pp_exchange_outputs_before_forward(

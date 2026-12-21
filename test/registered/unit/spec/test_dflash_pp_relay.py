@@ -424,6 +424,18 @@ class TestTargetRelaysAuxHiddenStates(CustomTestCase):
                     # Only the last stage returns the captures with its output.
                     self.assertEqual(model.capture_aux_hidden_states, last)
 
+    def test_a_decoder_without_pipeline_stages_relays_nothing(self):
+        # Llama 4's decoder holds every layer and has no start_layer.
+        model = SimpleNamespace(
+            pp_group=SimpleNamespace(is_last_rank=True),
+            model=SimpleNamespace(),
+            config=SimpleNamespace(hidden_size=8),
+        )
+        LlamaForCausalLM.set_dflash_layers_to_capture(model, [1, 8])
+        self.assertEqual(model.model.layers_to_capture, [2, 9])
+        self.assertEqual(LlamaForCausalLM.get_pp_proxy_dspark_hidden_size(model), 0)
+        self.assertTrue(model.capture_aux_hidden_states)
+
     def test_captures_ride_the_proxy_from_stage_to_stage(self):
         captures = [torch.full((3, 2), float(layer)) for layer in range(3)]
         for collector in (AuxHiddenStateList, lambda: AuxHiddenStatePacker(3)):

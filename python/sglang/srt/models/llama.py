@@ -927,7 +927,8 @@ class LlamaForCausalLM(nn.Module, RelaysDFlashCaptures):
         self.pp_proxy_dspark_hidden_size = pp_relayed_aux_hidden_size(
             self.config.hidden_size,
             self.model.layers_to_capture,
-            self.model.start_layer,
+            # A subclass's decoder without pipeline stages holds every layer.
+            getattr(self.model, "start_layer", 0),
         )
 
 

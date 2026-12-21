@@ -277,6 +277,12 @@ def _load_embedding_param(
     key, loaded = load_embedding_tensor(
         folder, weight_files, use_safetensors=use_safetensors
     )
+    if not loaded.is_floating_point() or loaded.shape[-1] != param.shape[-1]:
+        raise ValueError(
+            f"Cannot load {what} from checkpoint key {key}: it is stored as "
+            f"{loaded.dtype} {tuple(loaded.shape)}, not a plain table of width "
+            f"{param.shape[-1]}. A quantized embedding is not supported here."
+        )
     weight_loader = getattr(param, "weight_loader", default_weight_loader)
     weight_loader(param, loaded)
     logger.info(

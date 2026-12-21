@@ -141,15 +141,13 @@ class DFlashDraftInputV2(SpecInput):
         def needs_cpu_alloc(buf: Optional[torch.Tensor]) -> bool:
             return buf is None or buf.numel() < bs
 
-        target = torch.device(device)
-
         def needs_gpu_alloc(buf: Optional[torch.Tensor]) -> bool:
+            if buf is None or buf.numel() < bs:
+                return True
             # "cuda" names the current device, which a buffer reports by index.
-            return (
-                buf is None
-                or buf.numel() < bs
-                or buf.device.type != target.type
-                or (target.index is not None and buf.device.index != target.index)
+            target = torch.device(device)
+            return buf.device.type != target.type or (
+                target.index is not None and buf.device.index != target.index
             )
 
         def grown_capacity(buf: Optional[torch.Tensor]) -> int:
