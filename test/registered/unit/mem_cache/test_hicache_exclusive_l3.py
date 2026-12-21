@@ -25,6 +25,7 @@ import sglang.srt.mem_cache.storage.victim_l3.store as victim_l3_store
 import sglang.test.kits.unified_radix_cache.fixtures as _fixtures
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache import exclusive_l3
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -40,6 +41,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.l2_transfer import TransferCompletion
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.storage.victim_l3.index import BLOCK_BYTES
 from sglang.srt.mem_cache.storage.victim_l3.registry import (
     LenderInfo,
@@ -50,6 +52,7 @@ from sglang.srt.mem_cache.storage.victim_l3.transport import VictimTransport
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
@@ -210,8 +213,13 @@ def _build_cache(
     max_inflight_tokens: int = 1 << 20,
     storage_backend: str | None = "file",
     storage_extra_config: dict | None = None,
+    cfg: CacheConfig = _CFG,
+    state_host_ratio: float | None = None,
 ):
-    """A FULL-only cache on ``tree_core_backend`` with the ``storage_backend`` L3,
+    """A ``cfg`` cache on ``tree_core_backend``
+    (FULL-only by default; with Mamba,
+    a host state pool of ``state_host_ratio`` times the device one when given),
+    with the ``storage_backend`` L3,
     the file backend in ``storage_dir`` by default (none if it is None),
     a staged L2 engine, mocked metrics and spied storage writes.
     ``storage_extra_config`` is merged into the backend's extra config.
@@ -219,7 +227,7 @@ def _build_cache(
     import sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler as assembler
 
     with mock.patch.object(_fixtures, "get_device", return_value="cpu"):
-        cache, allocator, _ = build_fixture(_CFG)
+        cache, allocator, _ = build_fixture(cfg)
     if tree_core_backend == "rust":
         # The production binding: the inspection build needs cargo.
         params = dataclasses.replace(cache.cache_init_params, tree_core_backend="rust")
@@ -241,6 +249,20 @@ def _build_cache(
     cleanup.enter_context(
         mock.patch.object(assembler, "get_mha_host_pool_cls", side_effect=unpinned_cls)
     )
+    if cfg.has_mamba:
+        mamba_host_cls = assembler.MambaPoolHost
+
+        def unpinned_mamba_host(buffer_info, ratio, *args, **kwargs):
+            if state_host_ratio is not None:
+                ratio = state_host_ratio
+            kwargs["pin_memory"] = False
+            return mamba_host_cls(buffer_info, ratio, *args, **kwargs)
+
+        cleanup.enter_context(
+            mock.patch.object(
+                assembler, "MambaPoolHost", side_effect=unpinned_mamba_host
+            )
+        )
     cleanup.enter_context(
         get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0, pp_size=1)
     )
@@ -818,6 +840,78 @@ class TestExclusiveL3PythonCore(_ExclusiveL3Suite, CustomTestCase):
 
 
 class TestExclusiveL3RustCore(_ExclusiveL3Suite, CustomTestCase):
+    tree_core_backend = "rust"
+
+
+_HYBRID_CFG = CacheConfig(
+    page_size=_PAGE,
+    components=(ComponentType.FULL, ComponentType.MAMBA),
+    kv_size=_DEVICE_SEQS * _SEQ,
+    max_context_len=256,
+    mamba_cache_size=256,
+    max_num_reqs=128,
+    enable_mamba_extra_buffer=True,
+)
+
+
+class _HybridStatePoolSuite:
+    """FULL + Mamba: the host state pool fills first;
+    host KV stays below the write watermark.
+    Host-evicting a host-only node's state takes the node off host,
+    so exclusive L3 has to write the node first,
+    and the write's host lock must not leave it newest in the host state LRU."""
+
+    tree_core_backend: str
+
+    def test_state_pool_pressure_writes_nodes_before_they_leave_host(self):
+        cleanup = contextlib.ExitStack()
+        self.addCleanup(cleanup.close)
+        storage_dir = tempfile.mkdtemp(prefix="hicache-exclusive-l3-hybrid-")
+        self.addCleanup(shutil.rmtree, storage_dir, ignore_errors=True)
+        cache, allocator, writes = _build_cache(
+            cleanup,
+            tree_core_backend=self.tree_core_backend,
+            storage_dir=storage_dir,
+            watermark=exclusive_l3.WATERMARK,
+            cfg=_HYBRID_CFG,
+            # About 13 host state slots against about 16 sequences of host KV.
+            state_host_ratio=0.05,
+        )
+        tracker = cache._exclusive_l3
+        self.assertIsNotNone(tracker)
+        req_to_token_pool = cache.cache_init_params.req_to_token_pool
+        host_kv = cache.cache_controller.mem_pool_host
+        for i in range(40):
+            tokens = _seq(i)
+            short = len(tokens) - allocator.available_size()
+            if short > 0:
+                cache.evict(EvictParams(num_tokens=short))
+            req = Req(
+                rid=f"hybrid-{i}",
+                origin_input_text="",
+                origin_input_ids=array("q"),
+                sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
+            )
+            acquire_rows(req_to_token_pool, req_to_token_pool.state, [req])
+            params = InsertParams(
+                key=RadixKey(array("q", tokens)), value=allocator.alloc(len(tokens))
+            )
+            params.mamba_value = req.kv.mamba_pool_idx.unsqueeze(0)
+            cache.insert(params)
+            _tick_until(cache, lambda: not cache.ongoing_backup)
+        # Host KV stays below the write watermark the whole time.
+        self.assertLess(
+            host_kv.logical_size - host_kv.available_size(), tracker.start_used_tokens
+        )
+        self.assertGreater(writes.call_count, 0)
+        self.assertEqual(tracker.counters.dropped_unstored_tokens, 0)
+
+
+class TestExclusiveL3HybridStatePool(_HybridStatePoolSuite, CustomTestCase):
+    tree_core_backend = "python"
+
+
+class TestExclusiveL3HybridStatePoolRustCore(_HybridStatePoolSuite, CustomTestCase):
     tree_core_backend = "rust"
 
 

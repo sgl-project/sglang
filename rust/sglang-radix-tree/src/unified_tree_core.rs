@@ -1880,6 +1880,23 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(self.arena.node(node_id).evicted())
     }
 
+    /// Rank the node least recently used in every host LRU listing it.
+    pub fn reset_host_lru_oldest(&mut self, node_id: NodeId) -> Result<(), NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        let component_types: Vec<ComponentType> = self
+            .components
+            .iter()
+            .map(|component| component.component_type())
+            .collect();
+        for component_type in component_types {
+            let host_lru = self.host_lru_list_mut(component_type);
+            if host_lru.in_list(Some(node_id)) {
+                host_lru.reset_node_lru(node_id);
+            }
+        }
+        Ok(())
+    }
+
     /// Concatenate FULL device values from ``from_node`` up to (exclusive)
     /// ``until_node``, in root order; empty tensor if the path is empty.
     pub fn collect_full_device_indices(

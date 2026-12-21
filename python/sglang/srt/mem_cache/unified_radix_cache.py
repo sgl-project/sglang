@@ -4956,15 +4956,22 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             self._backup_requested_tokens.pop(operation.id, None)
             entry = self.ongoing_backup.pop(operation.id, None)
-            if self._exclusive_l3 is not None and requested_tokens is not None:
-                self._settle_exclusive_l3_write(
+            exclusive_write = (
+                self._exclusive_l3 is not None
+                and requested_tokens is not None
+                and self._settle_exclusive_l3_write(
                     operation,
                     requested_tokens=requested_tokens,
                     agreed_tokens=agreed_tokens,
                 )
+            )
             if entry is not None:
                 node_id, lock_params = entry
                 self.dec_host_lock_ref(node_id, lock_params)
+                if exclusive_write:
+                    # Mamba and SWA host LRUs relist a released node as newest;
+                    # rank the written node oldest so host eviction takes it first.
+                    self.tree_core.reset_host_lru_oldest(node_id)
         if short:
             logger.warning(
                 "HiCache storage backup operation %d wrote %d of %d tokens; the "
@@ -5015,11 +5022,12 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _settle_exclusive_l3_write(
         self, operation, *, requested_tokens: int, agreed_tokens: int
-    ) -> None:
+    ) -> bool:
+        """Settle an acked write; return whether exclusive L3 issued it."""
         tracker = self._exclusive_l3
         node_id = tracker.on_write_ack(operation.id, agreed_tokens)
         if node_id is None:
-            return
+            return False
         kv_written = self._kv_written_tokens(operation, requested_tokens)
         tracker.record_write_outcome(
             requested=requested_tokens,
@@ -5032,6 +5040,7 @@ class UnifiedRadixCache(BasePrefixCache):
         (path,) = self.tree_core.collect_path_info([node_id])
         if len(path) > 1 and path[-2].full_value_len is None:
             tracker.queue_next(path[-2].node_id)
+        return True
 
     def _write_oldest_host_pages_to_l3(self) -> None:
         """Exclusive L3: write the oldest host-only nodes ahead of their host
@@ -5040,6 +5049,19 @@ class UnifiedRadixCache(BasePrefixCache):
         tracker.compact_queue(keep=self._is_host_only)
         host_pool = self.cache_controller.mem_pool_host
         used_tokens = host_pool.logical_size - host_pool.available_size()
+        state_pool = (
+            self.host_pool_group.get_pool(PoolName.MAMBA)
+            if self.slot_id(TREE_STATE) is not None
+            else None
+        )
+        if state_pool is not None and state_pool.size > 0:
+            # Host-evicting a host-only node's state takes the node off host,
+            # so the state pool's fill also starts the writes,
+            # scaled onto the KV pool's tokens.
+            state_used = state_pool.size - state_pool.available_size()
+            used_tokens = max(
+                used_tokens, state_used * host_pool.logical_size // state_pool.size
+            )
         while tracker.wants_write(used_tokens=used_tokens):
             node_id = tracker.pop_oldest()
             if tracker.has_write_in_flight(node_id) or not self._is_host_only(node_id):

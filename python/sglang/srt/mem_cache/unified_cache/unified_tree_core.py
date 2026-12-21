@@ -341,6 +341,15 @@ class UnifiedLRUList:
         self._remove_node(node)
         self._add_node(node)
 
+    def reset_node_lru(self, node: UnifiedTreeNode):
+        """Move a member to the least-recently-used end of its partition."""
+        assert node.id in self.cache
+        self._remove_node(node)
+        if self.mid is not None and self._is_referenced(node):
+            self._add_node_after(self.mid.lru_prev[self._pt], node)
+        else:
+            self._add_node_after(self.tail.lru_prev[self._pt], node)
+
     def cursor_begin(self):
         if self.cursor.lru_prev[self._pt] is not None:
             self._remove_node(self.cursor)
@@ -1262,6 +1271,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def is_full_device_evicted(self, node_id: NodeId) -> bool:
         """Whether the node's FULL device value has been evicted."""
         return self.node_by_id(node_id).evicted
+
+    def reset_host_lru_oldest(self, node_id: NodeId) -> None:
+        """Rank the node least recently used in every host LRU listing it."""
+        node = self.node_by_id(node_id)
+        for host_lru in self.host_lru_lists.values():
+            if host_lru.in_list(node):
+                host_lru.reset_node_lru(node)
 
     def collect_full_device_indices(
         self, from_node_id: NodeId, until_node_id: NodeId

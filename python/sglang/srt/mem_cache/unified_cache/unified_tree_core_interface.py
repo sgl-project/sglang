@@ -607,6 +607,11 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
+    def reset_host_lru_oldest(self, node_id: NodeId) -> None:
+        """Rank the node least recently used in every host LRU listing it."""
+        ...
+
+    @abstractmethod
     def collect_full_device_indices(
         self, from_node_id: NodeId, until_node_id: NodeId
     ) -> torch.Tensor:
