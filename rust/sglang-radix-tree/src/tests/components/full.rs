@@ -2291,6 +2291,47 @@ fn finalize_is_noop_without_full_host_values() {
 }
 
 #[test]
+fn finalize_counts_device_only_full_nodes_under_write_back() {
+    let mut tc = core();
+    let root = tc.arena.root();
+    // Simulate write_back: prefix node holds Full KV only on device (no host
+    // backup yet), while descendant holds Full KV on host (e.g., behind a
+    // host-only Mamba checkpoint where last_device_node stops at root).
+    let n1 = tc
+        .arena
+        .alloc_child(
+            root,
+            /* key = */ vec![1, 2, 3],
+            /* priority = */ 0,
+            /* extra_key = */ None,
+        )
+        .unwrap();
+    let n2 = tc
+        .arena
+        .alloc_child(
+            n1,
+            /* key = */ vec![4, 5],
+            /* priority = */ 0,
+            /* extra_key = */ None,
+        )
+        .unwrap();
+    tc.arena
+        .set_device_value(n1, FULL, Tensor::from_slice(&[10i64, 11, 12]));
+    tc.arena
+        .set_host_value(n2, FULL, Tensor::from_slice(&[20i64, 21]));
+    let out = finalize(
+        &tc,
+        MatchResult {
+            last_device_node_id: tc.arena.node(root).id,
+            best_match_node_id: tc.arena.node(n2).id,
+            host_hit_length: 0,
+            ..tc.empty_match_result()
+        },
+    );
+    assert_eq!(out.host_hit_length, 5);
+}
+
+#[test]
 fn finalize_walks_a_salted_chain_up_to_the_root() {
     let mut tc = core();
     let lora = tc.arena.root();

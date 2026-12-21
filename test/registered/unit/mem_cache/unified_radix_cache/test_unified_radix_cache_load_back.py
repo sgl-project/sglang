@@ -1518,6 +1518,66 @@ class TestInflightAnchorStillLoads(CustomTestCase):
                 self.assertIsNone(loaded)
                 self.assertEqual(len(loads), int(not evicted and not window_hit))
 
+    def test_full_finalize_counts_device_only_nodes_under_write_back(self):
+        """Under write_back, nodes between last_device_node and best_match_node
+        can still hold Full KV only on device (no host backup yet) when an
+        auxiliary component (e.g. Mamba) stops the device match early.
+        finalize_match_result_in_tree_core must count their device value length
+        so device_prefix_len + host_hit_length equals the full matched prefix."""
+        from types import SimpleNamespace
+
+        from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+        from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
+
+        ct = ComponentType.FULL
+        root = SimpleNamespace(parent=None, component_data={})
+        # 0..192: device-only Full KV (write_back has not backed it up to host).
+        n_dev = SimpleNamespace(
+            parent=root,
+            component_data={
+                ct: SimpleNamespace(value=torch.arange(192), host_value=None)
+            },
+        )
+        # 192..256: host-only Full KV (evicted from device, backed up to host).
+        n_host = SimpleNamespace(
+            parent=n_dev,
+            component_data={
+                ct: SimpleNamespace(value=None, host_value=torch.arange(64))
+            },
+        )
+        comp = FullComponent.__new__(FullComponent)
+        comp.component_type = ct
+        comp.tree_core = SimpleNamespace(root_node=root)
+
+        result = MatchResult(
+            device_prefix_len=0,
+            last_device_node=root,
+            last_host_node=n_host,
+            best_match_node=n_host,
+            host_hit_length=0,
+        )
+        out = comp.finalize_match_result_in_tree_core(result, None, [], 0)
+        self.assertEqual(out.host_hit_length, 256)
+
+        # Nodes with neither host nor device Full values remain a no-op.
+        n_empty = SimpleNamespace(
+            parent=root,
+            component_data={ct: SimpleNamespace(value=None, host_value=None)},
+        )
+        out_empty = comp.finalize_match_result_in_tree_core(
+            MatchResult(
+                device_prefix_len=0,
+                last_device_node=root,
+                last_host_node=n_empty,
+                best_match_node=n_empty,
+                host_hit_length=4,
+            ),
+            None,
+            [],
+            0,
+        )
+        self.assertEqual(out_empty.host_hit_length, 4)
+
 
 define_config_test_classes(UnifiedRadixCacheLoadBackSuite, globals())
 
