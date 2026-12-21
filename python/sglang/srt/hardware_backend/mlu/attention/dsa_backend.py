@@ -67,6 +67,7 @@ class MLUDSAForwardMetadata(ForwardMetadata, kw_only=True):
     slot_mapping: torch.Tensor | None = None
     extend_lens_cpu: list[int] = msgspec.field(default_factory=list)
     query_len_sum: int = 0
+    min_prefill_context_len: int = 0
     request_rows: torch.Tensor | None = None
     page_table_row_offsets: torch.Tensor | None = None
     row_starts: torch.Tensor | None = None
@@ -306,9 +307,11 @@ class MLUDSAIndexerMetadata(
             indices = torch_mlu_ops.indexer_top_k(
                 logits, topk, seq_lens=lengths, next_n=1
             )
-        invalid = indices < 0
+        # TMO only pads rows with fewer than topk visible keys.
+        needs_mask = ks is None or self.attn_metadata.min_prefill_context_len < topk
+        invalid = indices < 0 if needs_mask else None
         # TMO allocates indices here, so reuse their storage for in-page offsets.
-        columns = indices.clamp_min_(0)
+        columns = indices.clamp_min_(0) if needs_mask else indices
         # Keep the 64-token fast path; other layouts use their actual page size.
         table = self.get_page_table_64()
         row_offsets = self.attn_metadata.page_table_row_offsets[row_slice]
@@ -322,7 +325,7 @@ class MLUDSAIndexerMetadata(
         page_ids = page_columns.add_(row_offsets[:, None])
         pages = table.reshape(-1).index_select(0, page_ids.reshape(-1)).view_as(indices)
         slots = pages.mul_(page_size).add_(offsets)
-        return slots.masked_fill_(invalid, -1)
+        return slots if invalid is None else slots.masked_fill_(invalid, -1)
 
 
 class MLUDSABackend(MLUMLABackend):
@@ -379,6 +382,10 @@ class MLUDSABackend(MLUMLABackend):
         seq_lens = metadata.seq_lens
         if mode.is_extend_without_speculative():
             metadata.query_len_sum = sum(forward_batch.extend_seq_lens_cpu)
+            # Each request's first query sees its cached prefix and itself.
+            metadata.min_prefill_context_len = (
+                min(forward_batch.extend_prefix_lens_cpu, default=-1) + 1
+            )
             lengths = forward_batch.extend_seq_lens
             request_rows = torch.repeat_interleave(
                 torch.arange(
