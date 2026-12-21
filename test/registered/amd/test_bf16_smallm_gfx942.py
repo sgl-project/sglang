@@ -51,6 +51,31 @@ class TestBf16SmallMGfx942(CustomTestCase):
                         torch.equal(out, F.linear(x, w)), f"{n=} {k=} {m=} {kind}"
                     )
 
+    def test_reordered_error_not_larger(self):
+        on = mock.patch.object(
+            B.envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED, "get", return_value=True
+        )
+        for (n, k), fast in B.REORDERED.items():
+            table = B.SHAPES[(n, k)]
+            w = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
+            for m in range(1, len(table) + 1):
+                for kind in ("randn", "range"):
+                    x = _x(m, k, kind)
+                    with on:
+                        out = B.try_bf16_smallm_linear(x, w)
+                    ref = F.linear(x, w)
+                    if m > len(fast):
+                        self.assertTrue(torch.equal(out, ref), f"{n=} {k=} {m=}")
+                        continue
+                    exact = x.double() @ w.double().t()
+                    for err in (
+                        lambda y: (y.double() - exact).norm() / exact.norm(),
+                        lambda y: (y.double() - exact).abs().mean(),
+                    ):
+                        self.assertLessEqual(
+                            err(out), err(ref) * 1.001, f"{n=} {k=} {m=} {kind}"
+                        )
+
     def test_layer_takes_kernel(self):
         layer = _layer((torch.randn(4096, 2048, device="cuda") * 0.02).bfloat16())
         method = unquant.UnquantizedLinearMethod()
