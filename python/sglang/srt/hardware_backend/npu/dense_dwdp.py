@@ -3,17 +3,9 @@
 import torch
 
 from sglang.srt.distributed.utils import all_gather_single
-from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
-    NPUMXFP8LinearMethod,
-    NPUW8A8Int8DynamicLinearMethod,
-)
 from sglang.srt.layers.communication.dense_dwdp.manager import DwdpWeights
 from sglang.srt.layers.communication.dense_dwdp.store import ShardStore
-from sglang.srt.layers.linear import MergedColumnParallelLinear
-from sglang.srt.layers.parameter import (
-    ChannelQuantScaleParameter,
-    GroupQuantScaleParameter,
-)
+from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimLinearMethod
 from sglang.srt.layers.quantization.modelslim.schemes.modelslim_mxfp8 import (
     ModelSlimMXFP8Scheme,
 )
@@ -51,7 +43,6 @@ class NpuShardStore(ShardStore):
             else:
                 # TP-compatible down_proj stores columns per rank. HCCL
                 # concatenates rows, so restore [rows, rank, cols] locally.
-                assert piece.param == 1 and len(layout.specs) == 2
                 gate_up = self.param_view(u, 0).view(src.dtype)
                 tmp = gate_up.view(-1)[: dst.numel()].view(n * piece.rows, piece.cols)
                 all_gather_single(tmp, src, group=self.group)
@@ -60,65 +51,53 @@ class NpuShardStore(ShardStore):
                 )
 
 
-def _tp_gate_up_scales(layer, tp, values):
-    # Gate and up are sharded independently along their output channels.
-    group = tp.tp_group
-    blocks = values.view(
-        len(layer.output_sizes), group.world_size, -1, *values.shape[1:]
-    )
-    return blocks[:, group.rank_in_group].flatten(0, 1)
+def _materialize_scales(proj, device, *, source=None):
+    """Keep the ModelSlim parameter types and loaders when leaving meta."""
+    for name in ("weight_scale", "weight_offset"):
+        meta = getattr(proj, name, None)
+        if meta is None:
+            continue
+        full = getattr(source, name) if source is not None else None
+        if full is not None and full.shape == meta.shape:
+            # Per-channel down-projection scales are replicated across TP.
+            setattr(proj, name, torch.nn.Parameter(full.data, requires_grad=False))
+            continue
+        dims = {"output_dim": meta.output_dim}
+        if hasattr(meta, "input_dim"):
+            dims["input_dim"] = meta.input_dim
+        param = type(meta)(
+            data=torch.empty_like(meta, device=device),
+            weight_loader=meta.weight_loader,
+            **dims,
+        )
+        setattr(proj, name, param)
+        if full is not None:
+            param.weight_loader(param, full.data)
 
 
-class _DwdpMXFP8Kernel(NPUMXFP8LinearMethod):
-    def __init__(self, tp_proj):
-        super().__init__()
+class _DwdpModelSlimLinearMethod(ModelSlimLinearMethod):
+    def __init__(self, config, tp_proj):
+        super().__init__(config)
         self.tp_proj = tp_proj
 
     def process_weights_after_loading(self, layer):
-        tp = self.tp_proj
-        if tp is not None:
-            scales = layer.weight_scale.data
-            if isinstance(layer, MergedColumnParallelLinear):
-                scales = _tp_gate_up_scales(layer, tp, scales)
-            else:
-                # down_proj shards the input axis, one scale per 32 weights.
-                width = tp.weight_scale.shape[1]
-                scales = scales.narrow(
-                    1, tp.tp_group.rank_in_group * width, width
-                ).contiguous()
-            tp.weight_scale = torch.nn.Parameter(scales, requires_grad=False)
-            tp.scheme.process_weights_after_loading(tp)
-        # The offline kernel pairs block scales and transposes the weights
-        # as views, preserving both the rotating slot and the TP shard.
-        super().process_weights_after_loading(layer)
+        # The unregistered TP MLP gets no load pass. Its regular loaders split
+        # fused gate/up rows and down-projection blocks before MXFP8 repacking.
+        if self.tp_proj is not None:
+            _materialize_scales(self.tp_proj, layer.weight.device, source=layer)
+            self._prepare(self.tp_proj)
+        self._prepare(layer)
 
-
-class _DwdpW8A8Kernel(NPUW8A8Int8DynamicLinearMethod):
-    """Preserve the rotating slot and the non-SP TP view when preparing INT8."""
-
-    def __init__(self, tp_proj):
-        super().__init__()
-        self.tp_proj = tp_proj
-
-    def process_weights_after_loading(self, layer):
-        # The regular contiguous transpose and NZ cast would detach the
-        # parameter from its slot before the first gather. Use an ND view.
+    def _prepare(self, layer):
+        if isinstance(layer.scheme, ModelSlimMXFP8Scheme):
+            super().process_weights_after_loading(layer)
+            return
+        # INT8's usual contiguous transpose and NZ cast would detach the
+        # weight from the rotating slot or TP shard. Keep an ND view.
         layer.weight.data = layer.weight.data.t()
-        tp = self.tp_proj
-        if tp is not None:
-            # The TP MLP is deliberately not a registered submodule. Its
-            # parameters are views and get no independent load/post-load pass.
-            tp.weight.data = tp.weight.data.t()
-        for name in ("weight_scale", "weight_offset"):
-            param = getattr(layer, name, None)
-            if param is None:
-                continue
-            param.data = param.data.flatten()
-            if tp is not None:
-                values = param.data
-                if isinstance(layer, MergedColumnParallelLinear):
-                    values = _tp_gate_up_scales(layer, tp, values)
-                setattr(tp, name, torch.nn.Parameter(values, requires_grad=False))
+        layer.weight_scale.data = layer.weight_scale.data.flatten()
+        if hasattr(layer, "weight_offset"):
+            layer.weight_offset.data = layer.weight_offset.data.flatten()
 
 
 class NpuDwdpWeights(DwdpWeights):
@@ -145,34 +124,11 @@ class NpuDwdpWeights(DwdpWeights):
             tp_out_proj=tp_out_proj,
         )
         for proj, tp in ((in_proj, tp_in_proj), (out_proj, tp_out_proj)):
-            if isinstance(getattr(proj, "scheme", None), ModelSlimMXFP8Scheme):
-                if getattr(tp, "mxfp8_tp_padding", None):
-                    raise ValueError(
-                        "MXFP8 DWDP requires block-aligned TP weight shards"
-                    )
-                scale = proj.weight_scale
-                proj.weight_scale = GroupQuantScaleParameter(
-                    data=torch.empty_like(scale, device=self._device),
-                    input_dim=scale.input_dim,
-                    output_dim=scale.output_dim,
-                    weight_loader=scale.weight_loader,
-                )
-                proj.scheme.kernel = _DwdpMXFP8Kernel(tp)
+            if not isinstance(proj.quant_method, ModelSlimLinearMethod):
                 continue
-            if not isinstance(getattr(proj, "scheme", None), ModelSlimW8A8Int8):
-                continue
-            # Both MLPs were built on meta. Only the full per-channel vectors
-            # are loaded from the checkpoint, using their normal loaders.
-            for name in ("weight_scale", "weight_offset"):
-                param = getattr(proj, name, None)
-                if param is not None:
-                    setattr(
-                        proj,
-                        name,
-                        ChannelQuantScaleParameter(
-                            data=torch.empty_like(param, device=self._device),
-                            output_dim=param.output_dim,
-                            weight_loader=param.weight_loader,
-                        ),
-                    )
-            proj.scheme.kernel = _DwdpW8A8Kernel(tp)
+            if getattr(tp, "mxfp8_tp_padding", None):
+                raise ValueError("MXFP8 DWDP requires block-aligned TP weight shards")
+            _materialize_scales(proj, self._device)
+            proj.quant_method = _DwdpModelSlimLinearMethod(
+                proj.quant_method.quantization_config, tp
+            )

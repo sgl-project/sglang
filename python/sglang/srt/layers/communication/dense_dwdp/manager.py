@@ -90,14 +90,13 @@ class DwdpWeights:
         kind: str,
         *,
         dtype: Optional[torch.dtype] = None,
+        tp_split: bool = False,
     ) -> Optional[int]:
         """Return ``row_blocks`` (``>= 1`` for 1D row-sharded, ``0`` for 2D
         column-sharded), or ``None`` if ``proj`` cannot be DWDP-sharded."""
         if kind not in ("col", "row", "replicated"):
             raise ValueError(f"Unknown DWDP projection kind: {kind!r}")
-        if proj is None:
-            return None
-        if not self._supports_projection(proj):
+        if proj is None or not self._supports_projection(proj):
             return None
         w = proj.weight
         if not isinstance(w, torch.Tensor) or w.ndim != 2:
@@ -113,9 +112,8 @@ class DwdpWeights:
                 blocks = 1
             return blocks if w.shape[0] % (blocks * self._group_size) == 0 else None
         if kind == "row":
-            # Row-shard out_proj when rows divide group_size so every gather op
-            # is 1D contiguous (avoids strided cuMemcpy2DAsync).
-            if w.shape[0] % self._group_size == 0:
+            # The TP view needs columns. Otherwise prefer contiguous row gathers.
+            if not tp_split and w.shape[0] % self._group_size == 0:
                 return 1
             return 0 if w.shape[1] % self._group_size == 0 else None
         return 1 if w.shape[0] % self._group_size == 0 else None
@@ -215,18 +213,12 @@ class DwdpWeights:
     ) -> None:
         entries: List[Tuple[str, object, int]] = []
         for kind, proj in (("col", in_proj), ("row", out_proj)):
-            if not self._supports_projection(proj):
-                raise ValueError(
-                    f"Unsupported dense DWDP quantization: layer "
-                    f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
-                )
-            blocks = self._proj_blocks(proj, kind)
-            if blocks is not None and kind == "row" and tp_in_proj is not None:
-                blocks = 0 if proj.weight.shape[1] % self._group_size == 0 else None
+            blocks = self._proj_blocks(proj, kind, tp_split=tp_in_proj is not None)
             if blocks is None:
+                method = getattr(proj, "quant_method", None)
                 raise ValueError(
                     f"DWDP {self.name}: layer {layer_idx} {kind} projection "
-                    f"cannot be sharded across {self._group_size} ranks"
+                    f"({type(method).__name__}) cannot be sharded across {self._group_size} ranks"
                 )
             entries.append((kind, proj, blocks))
         self._bind_entries(layer_idx, owner=owner, entries=entries)
