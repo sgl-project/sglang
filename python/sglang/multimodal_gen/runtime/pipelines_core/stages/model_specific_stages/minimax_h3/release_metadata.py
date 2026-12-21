@@ -8,7 +8,6 @@ import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.sample.minimax_h3 import MiniMaxH3SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import QUALITY_LEVELS
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
@@ -296,19 +295,6 @@ class MiniMaxH3PartitionAdmissionStage(PipelineStage):
         min_steps = MiniMaxH3SamplingParams.min_num_inference_steps
         if batch.num_inference_steps < min_steps:
             raise ValueError(f"MiniMax H3 requires num_inference_steps >= {min_steps}")
-        gpu_plans = envs.SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS
-        if (
-            server_args.minimax_h3_adaln_online
-            and batch.num_inference_steps > gpu_plans
-        ):
-            # Fail here, before the encode stages spend GPU time on a request
-            # whose AdaLN rebuild is guaranteed to overflow the slab.
-            raise ValueError(
-                f"num_inference_steps={batch.num_inference_steps} needs up to "
-                f"{batch.num_inference_steps} AdaLN plans but the online "
-                f"slab holds {gpu_plans}; raise "
-                "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS"
-            )
         quality = getattr(batch.sampling_params, "quality", "lossless")
         if quality not in QUALITY_LEVELS:
             raise ValueError(
