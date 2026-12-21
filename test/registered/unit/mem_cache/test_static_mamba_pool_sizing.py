@@ -2,6 +2,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.mem_cache.allocation_sizing import fit_mamba_requests
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -67,8 +69,15 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         extra_row_bytes=0,
         reserved_kv_bytes=32,
     ):
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload import (
+            config as sparse_config,
+        )
         from sglang.srt.mem_cache import kv_cache_configurator as kcc
         from sglang.srt.model_executor import pool_configurator as pc
+        from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
+            SpecAuxHiddenStateConfig,
+        )
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         schedule = SimpleNamespace(
             max_running_requests=requested,
@@ -81,22 +90,16 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         def override(_source, **updates):
             vars(schedule).update(updates)
 
-        configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
-        configurator.mambaish_config = SimpleNamespace(
+        hybrid = SimpleNamespace(
+            full_attention_layer_ids=[0],
             mamba2_cache_params=SimpleNamespace(
                 layers=[1],
                 mamba_cache_per_req=32,
                 is_mamba2_ssd=False,
                 replayssm_ring_bytes_per_req=lambda *, record_len: replay_row_bytes,
-            )
+            ),
         )
-        configurator.hybrid_gdn_config = configurator.mambaish_config
-        configurator.hybrid_kda_config = None
-        configurator.extra_mamba_cache_bytes_per_req = 0
-        configurator.extra_mamba_cache_bytes_per_request_row = extra_row_bytes
-        configurator.allocate_intermediate_ssm = True
-        configurator.model_config = SimpleNamespace(context_len=context_len)
-        configurator.server_args = SimpleNamespace(
+        server_args = SimpleNamespace(
             mamba_full_memory_ratio=explicit_ratio,
             _resolved_overrides=(
                 [("model", {"mamba_full_memory_ratio": model_ratio})]
@@ -104,19 +107,48 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 else []
             ),
         )
-        configurator.spec_algorithm = SimpleNamespace(is_none=lambda: not speculative)
-        configurator.attn_dp_size = attn_dp_size
-        configurator.pp_size = 1
-        configurator.is_draft_worker = False
-        configurator.is_hybrid_swa = False
-        configurator.page_size = 4
-        configurator.post_capture_kv_active = post_capture
-        configurator.post_capture_mamba_active = post_capture
+        with (
+            patch.object(kcc, "mambaish_config", return_value=hybrid),
+            patch.object(kcc, "hybrid_gdn_config", return_value=hybrid),
+            patch.object(kcc, "hybrid_kda_config", return_value=None),
+            patch.object(kcc, "make_page_shard_spec", return_value=None),
+        ):
+            configurator = kcc.KVCacheConfigurator(
+                device="cpu",
+                gpu_id=0,
+                attn_dp_size=attn_dp_size,
+                pp_size=1,
+                pp_group=None,
+                model=None,
+                model_config=SimpleNamespace(context_len=context_len, hf_config={}),
+                server_args=server_args,
+                kv_cache_dtype=torch.bfloat16,
+                model_dtype=torch.bfloat16,
+                page_size=4,
+                sliding_window_size=None,
+                spec_algorithm=(
+                    SpeculativeAlgorithm.EAGLE
+                    if speculative
+                    else SpeculativeAlgorithm.NONE
+                ),
+                is_draft_worker=False,
+                post_capture_kv_active=post_capture,
+                spec_aux_config=SpecAuxHiddenStateConfig(),
+                is_hybrid_swa=False,
+                is_hybrid_swa_compress=False,
+                use_mla_backend=False,
+                layer_info=SimpleNamespace(
+                    start_layer=0, end_layer=2, draft_owns_its_depth=False
+                ),
+                forward_stream=None,
+                req_to_token_pool=None,
+                sampling_params_pool=None,
+                token_to_kv_pool_allocator=None,
+                memory_pool_config=None,
+                extra_mamba_cache_bytes_per_request_row=extra_row_bytes,
+            )
 
-        pool = pc.DefaultPoolConfigurator.__new__(pc.DefaultPoolConfigurator)
-        pool._cell_size = cell_size
-        pool._fixed_overhead_bytes = fixed_overhead
-        pool._fused_sparse_kv = sparse
+        parallel = SimpleNamespace(attn_dcp_size=dcp_size)
         disagg = SimpleNamespace(disaggregation_mode=mode, enable_pd_role_switch=False)
         toggles = SimpleNamespace(
             mamba=SimpleNamespace(
@@ -130,17 +162,15 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 kcc, "get_context", return_value=SimpleNamespace(override=override)
             ),
             patch.object(kcc, "get_schedule", return_value=schedule),
-            patch.object(
-                kcc,
-                "get_parallel",
-                return_value=SimpleNamespace(attn_dcp_size=dcp_size),
-            ),
+            patch.object(kcc, "get_parallel", return_value=parallel),
             patch.object(kcc, "get_disagg", return_value=disagg),
             patch.object(kcc, "get_exec", return_value=toggles),
             patch.object(
                 kcc,
                 "get_memory",
-                return_value=SimpleNamespace(disable_radix_cache=disable_radix),
+                return_value=SimpleNamespace(
+                    disable_radix_cache=disable_radix, enable_unified_memory=False
+                ),
             ),
             patch.object(
                 kcc,
@@ -151,7 +181,21 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
             patch.object(kcc, "get_decode_ahead", return_value=decode_ahead),
             patch.object(kcc, "pp_spec_stable_rows_enabled", return_value=False),
             patch.object(kcc, "_pd_prefill_skips_mamba_spec_state", return_value=False),
-            patch.object(pc, "create_memory_pool_configurator", return_value=pool),
+            patch.multiple(
+                pc,
+                get_parallel=lambda: parallel,
+                get_schedule=lambda: schedule,
+                mambaish_config=lambda _: hybrid,
+            ),
+            patch.object(
+                pc.DefaultPoolConfigurator, "_compute_cell_size", return_value=cell_size
+            ),
+            patch.object(
+                pc, "compute_page_shard_scratch_bytes", return_value=fixed_overhead
+            ),
+            patch.object(
+                sparse_config, "is_fused_sparse_kv_offload_enabled", return_value=sparse
+            ),
             patch.object(
                 kcc.KVCacheConfigurator, "fused_entry_bytes", return_value=None
             ),
@@ -164,6 +208,9 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
                 return_value=False,
             ),
         ):
+            configurator.post_capture_mamba_active = (
+                configurator._mamba_sized_after_capture()
+            )
             remaining_gib = configurator._handle_max_mamba_cache(
                 7648 / (1 << 30), reserved_kv_bytes=reserved_kv_bytes
             )
