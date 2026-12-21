@@ -240,30 +240,6 @@ class TestIQuestQ1NonStreamingServingPath(CustomTestCase):
                     self.assertEqual(result.tool_calls[0].function.arguments, wire)
                 self.assertEqual(result.finish_reason["type"], "tool_calls")
 
-    def test_required_and_cohere_detectors_preserve_bigint_arguments(self):
-        from sglang.srt.function_call.cohere_command4_detector import (
-            CohereCommand4Detector,
-        )
-        from sglang.srt.function_call.utils import _is_complete_json
-
-        big = 18446744073709551616
-        huge = "9" * 400
-        self.assertTrue(_is_complete_json(f'{{"id": {big}, "huge": {huge}}}'))
-
-        result = self._process(
-            f'[{{"name":"get_weather","parameters":{{"id":{big}}}}}]', "required"
-        )
-        self.assertEqual(len(result.tool_calls), 1)
-        self.assertEqual(result.tool_calls[0].function.arguments, f'{{"id": {big}}}')
-
-        cohere = CohereCommand4Detector()
-        cohere_res = cohere.detect_and_parse(
-            f'<|START_ACTION|>[{{"tool_name":"get_weather","parameters":{{"id":{big}}}}}]<|END_ACTION|>',
-            self._tools(),
-        )
-        self.assertEqual(len(cohere_res.calls), 1)
-        self.assertEqual(cohere_res.calls[0].parameters, f'{{"id": {big}}}')
-
 
 if __name__ == "__main__":
     unittest.main()

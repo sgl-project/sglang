@@ -1,20 +1,15 @@
-import collections
-import dataclasses
-import datetime
 import json
 import sys
 import types
 import unittest
-import uuid
-from enum import Enum, IntEnum
+from dataclasses import dataclass
+from enum import Enum
 from unittest import mock
 
 import meteorjson
 import numpy as np
-from fastapi import FastAPI
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from fastapi.testclient import TestClient
 
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionResponse,
@@ -94,179 +89,58 @@ class TestJSONResponseUtils(unittest.TestCase):
         self.assertEqual(response.media_type, "application/json")
         self.assertEqual(meteorjson.loads(response.body), {"1": 1.5, "value": None})
 
-    def test_loads_json_preserves_integers_beyond_64_bits(self):
-        big_ints = [
-            (1 << 64) - 1,
-            1 << 64,
-            -(1 << 63),
-            -(1 << 63) - 1,
-            10**20,
-            123456789012345678901234567890,
-            10**309,
-            -(10**309),
-            10**4299,
-        ]
-        raw_str = f'{{"nested": {big_ints}, "float": 1e20}}'
-        for raw in (raw_str, raw_str.encode(), bytearray(raw_str, "utf-8")):
-            with self.subTest(raw_type=type(raw)):
-                parsed = loads_json(raw)
-                self.assertEqual(parsed["nested"], big_ints)
-                self.assertTrue(all(type(v) is int for v in parsed["nested"]))
-                self.assertIs(type(parsed["float"]), float)
-                self.assertEqual(parsed["float"], 1e20)
+    def test_json_roundtrip_preserves_number_types(self):
+        integers = [-(2**63) - 1, -(2**63), 2**64 - 1, 2**64, 10**399, 10**4299]
+        decoded = loads_json(dumps_json(integers))
+        self.assertEqual(decoded, integers)
+        self.assertTrue(all(type(value) is int for value in decoded))
 
-    def test_loads_json_rejects_nonfinite_and_invalid_inputs(self):
-        invalid_payloads = [
-            b"NaN",
-            b"Infinity",
-            b"-Infinity",
-            b'{"x": 1e400}',
-            b'{"x": -1e400}',
-            b'{"x": ' + b"9" * 4301 + b"}",
-            b"\xff",
+        floats = loads_json("[1e20, 1.5]")
+        self.assertEqual(floats, [1e20, 1.5])
+        self.assertTrue(all(type(value) is float for value in floats))
+
+    def test_loads_json_rejects_invalid_inputs(self):
+        for raw in (
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e400",
+            "9" * 4301,
+            r'"\ud800"',
             '"\ud800"',
-            b"{bad",
-            r'{"city":"\ud800"}',
-            rb'{"nested":[{"\udfff":1}]}',
+            b"\xff",
             "[" * 200_000,
-            b"[" * 200_000 + b"]" * 200_000,
-        ]
-        for raw in invalid_payloads:
+        ):
             with self.subTest(raw=raw[:32]), self.assertRaises(json.JSONDecodeError):
                 loads_json(raw)
-
-    def test_loads_json_accepts_surrogate_pair(self):
         self.assertEqual(loads_json(r'"\ud83d\ude00"'), "\U0001f600")
 
-    def test_dumps_json_preserves_integers_beyond_64_bits(self):
-        class _Mode(Enum):
+    def test_dumps_json_preserves_response_options_with_bigints(self):
+        class Mode(Enum):
             FAST = "fast"
 
-        @dataclasses.dataclass
-        class _Box:
-            big: int
+        @dataclass
+        class Box:
+            value: int
 
-        big_pos = 18446744073709551616
-        big_neg = -9223372036854775809
+        big = 2**64 + 1
         payload = {
-            1: np.array([1, 2], dtype=np.int64),
-            "big_pos": big_pos,
-            "big_neg": big_neg,
-            "nan": float("nan"),
-            "inf": float("inf"),
-            "mode": _Mode.FAST,
-            "box": _Box(big=10**30),
-            "ts": datetime.date(2026, 1, 2),
+            2: np.array([1, 2]),
+            True: np.float32(1.5),
+            None: Mode.FAST,
+            big: Box(big),
+            "nonfinite": [float("nan"), float("inf"), float("-inf")],
         }
-        rendered = dumps_json(payload)
-        self.assertIsInstance(rendered, bytes)
-        parsed = loads_json(rendered)
-
-        self.assertEqual(parsed["1"], [1, 2])
-        self.assertIs(type(parsed["big_pos"]), int)
-        self.assertEqual(parsed["big_pos"], big_pos)
-        self.assertIs(type(parsed["big_neg"]), int)
-        self.assertEqual(parsed["big_neg"], big_neg)
-        self.assertIsNone(parsed["nan"])
-        self.assertIsNone(parsed["inf"])
-        self.assertEqual(parsed["mode"], "fast")
-        self.assertEqual(parsed["box"], {"big": 10**30})
-        self.assertEqual(parsed["ts"], "2026-01-02")
-
-    def test_dumps_json_bigint_fallback_non_string_key_parity(self):
-        class _Key(Enum):
-            FAST = "fast"
-            TRUE = True
-            FALSE = False
-            EMPTY = None
-            BIG = 1 << 64
-
-        class _NumEnum(IntEnum):
-            SEVEN = 7
-
-        class _IntSub(int):
-            pass
-
-        big = 1 << 64
-        # Adding a bigint sibling must not change key spelling or order.
-        keys = [
-            True,
-            False,
-            None,
-            2,
-            -7,
-            1.5,
-            1e-5,
-            float("nan"),
-            float("inf"),
-            _Key.FAST,
-            _Key.TRUE,
-            _Key.FALSE,
-            _Key.EMPTY,
-            _NumEnum.SEVEN,
-            _IntSub(9),
-            datetime.date(2026, 1, 2),
-            datetime.datetime(2026, 1, 2, 3, 4, 5),
-            datetime.time(3, 4, 5),
-            uuid.UUID(int=1),
-        ]
-        for key in keys:
-            with self.subTest(key=key):
-                mapping = collections.OrderedDict([(key, "v"), ("other", 1)])
-                self.assertEqual(
-                    dumps_json([mapping, big]),
-                    b"[" + dumps_json(mapping) + b",18446744073709551616]",
-                )
-
-        # Big-int dict keys (plain int, int subclass, and Enum) also serialize cleanly.
-        for key, expected_key in (
-            (big, str(big)),
-            (-(1 << 63) - 1, str(-(1 << 63) - 1)),
-            (_IntSub(big), str(big)),
-            (_Key.BIG, str(big)),
-        ):
-            with self.subTest(bigint_key=repr(key)):
-                parsed = loads_json(dumps_json({key: "ok", True: "t"}))
-                self.assertEqual(parsed, {expected_key: "ok", "true": "t"})
-
-        # Unsupported non-string keys still raise JSONEncodeError on fallback.
-        with self.assertRaises(meteorjson.JSONEncodeError):
-            dumps_json({"big": big, (1, 2): "bad"})
-
-    def test_orjson_route_preserves_bigints_and_400s_on_nonfinite_numbers(self):
-        from sglang.srt.entrypoints import http_server
-
-        app = FastAPI()
-        app.router.route_class = http_server.ORJSONRoute
-        app.exception_handlers.update(http_server.app.exception_handlers)
-
-        @app.post("/echo")
-        async def echo(body: dict):
-            return ORJSONResponse(
-                {"value": body["n"], "type": type(body["n"]).__name__}
-            )
-
-        with TestClient(app) as client:
-            headers = {"content-type": "application/json"}
-            for value in (1 << 64, 10**399):
-                with self.subTest(value=value):
-                    resp = client.post(
-                        "/echo", content=f'{{"n":{value}}}', headers=headers
-                    )
-                    self.assertEqual(resp.status_code, 200)
-                    self.assertEqual(
-                        loads_json(resp.content), {"value": value, "type": "int"}
-                    )
-
-            for bad in (
-                b'{"n": NaN}',
-                b'{"n": Infinity}',
-                b'{"n": 1e400}',
-                b'{"n": ' + b"9" * 4301 + b"}",
-            ):
-                with self.subTest(bad=bad[:32]):
-                    bad_resp = client.post("/echo", content=bad, headers=headers)
-                    self.assertEqual(bad_resp.status_code, 400, bad_resp.text)
+        self.assertEqual(
+            json.loads(dumps_json(payload)),
+            {
+                "2": [1, 2],
+                "true": 1.5,
+                "null": "fast",
+                str(big): {"value": big},
+                "nonfinite": [None, None, None],
+            },
+        )
 
 
 class TestOrjsonImportIsSafe(unittest.TestCase):

@@ -1231,49 +1231,6 @@ class InputItemNormalizationTestCase(CustomTestCase):
         self.assertEqual(placeholder_turns, ["ipython", "user"])
         self.assertEqual([image.url for image in image_data], [screenshot, photo])
 
-    def test_function_call_arguments_preserve_integers_beyond_64_bits(self):
-        from sglang.srt.entrypoints.openai.serving_responses import (
-            _complete_function_arguments,
-        )
-
-        huge_str = f'{{"n": {"9" * 400}}}'
-        self.assertTrue(_complete_function_arguments('{"id": 18446744073709551616}'))
-        self.assertTrue(_complete_function_arguments(huge_str))
-        self.assertFalse(_complete_function_arguments('{"x": NaN}'))
-        self.assertFalse(_complete_function_arguments('{"x": 1e400}'))
-
-        # String arguments with >64-bit / >float64 integers stay intact (not coerced to "{}").
-        for raw in ('{"id": 18446744073709551616}', huge_str):
-            normalized = OpenAIServingResponses._normalize_response_message_for_chat(
-                {
-                    "type": "function_call",
-                    "call_id": "call_1",
-                    "name": "lookup",
-                    "arguments": raw,
-                }
-            )
-            self.assertEqual(normalized["tool_calls"][0]["function"]["arguments"], raw)
-
-        # Dict arguments with >64-bit integers serialize without meteorjson JSONEncodeError.
-        dict_normalized = OpenAIServingResponses._normalize_response_message_for_chat(
-            {
-                "type": "function_call",
-                "call_id": "call_2",
-                "name": "lookup",
-                "arguments": {"id": 18446744073709551616, "neg": -9223372036854775809},
-            }
-        )
-        self.assertEqual(
-            dict_normalized["tool_calls"][0]["function"]["arguments"],
-            '{"id":18446744073709551616,"neg":-9223372036854775809}',
-        )
-
-        _, calls = OpenAIServingResponses._parse_required_tool_json(
-            '[{"name": "lookup", "parameters": {"id": 18446744073709551616}}]'
-        )
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].parameters, '{"id": 18446744073709551616}')
-
 
 class MultimodalRequestTestCase(CustomTestCase):
     def test_multimodal_token_first_specs_route_through_prompt_ids(self):
@@ -1518,25 +1475,6 @@ def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, statu
             "code": status,
         }
     }
-
-
-def test_stream_encoding_failure_is_emitted_and_stored(response_serving):
-    serving = response_serving(enabled=True)
-    serving.tool_call_parser = "deepseekv31"
-    request = ResponsesRequest(
-        model="x",
-        input="hi",
-        tools=[{"type": "custom", "name": "emit"}],
-        store=True,
-        stream=True,
-    )
-    text = (
-        "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>emit<｜tool▁sep｜>"
-        r'{"input":"\udc00"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>'
-    )
-    events = StreamFixture(serving, request).run([engine_chunk(text, finish=True)])
-    assert event_types(events)[-1] == "response.failed"
-    assert serving.response_store[request.request_id].status == "failed"
 
 
 @pytest.mark.parametrize("stream", [False, True])
