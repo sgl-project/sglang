@@ -147,6 +147,7 @@ from sglang.srt.layers.offloader import (
 from sglang.srt.layers.sampler import create_sampler
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.managers.auxiliary_output import DeviceForwardOutput
 from sglang.srt.managers.req_types import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache import kv_cache_dtype
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -384,6 +385,7 @@ class ModelRunnerOutput:
     routed_experts_output: Optional[TopkCaptureOutput] = None
     indexer_topk_output: Optional[TopkCaptureOutput] = None
     kv_weight_version_record: Optional[KvWeightVersionRecord] = None
+    forward_auxiliary_output: Optional[DeviceForwardOutput] = None
 
 
 def resolve_draft_attention_backend(
