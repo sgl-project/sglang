@@ -9,7 +9,7 @@ from sglang.srt.layers.attention.dsa.utils import (
     INDEXER_K_CACHE_PRESHUFFLE_TILE,
     aiter_can_use_preshuffle_paged_mqa,
 )
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import is_cuda, is_gfx942_supported, is_hip
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -1008,6 +1008,7 @@ def kpool_softmax_rotate_write_cache(
         HEAD_DIM=slot_k.shape[2],
         S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * pool.index_head_dim,
         ROUND_SCALE=round_scale,
+        CLEAR_NEGATIVE_ZERO=is_gfx942_supported(),
         HAS_WRITE_MASK=has_write_mask,
         RETURN_COMPRESSED=return_compressed,
         WRITE_CACHE=write_cache,
@@ -1104,6 +1105,7 @@ def kpool_decode_update_and_maybe_write_cache(
         BLOCK_TABLE_COLS=block_tables.shape[1],
         S_OFFSET_NBYTES_IN_PAGE=pool.index_page_size * pool.index_head_dim,
         ROUND_SCALE=round_scale,
+        CLEAR_NEGATIVE_ZERO=is_gfx942_supported(),
         BLOCK_D=triton.next_power_of_2(tail_k.shape[2]),
         INDEX_PAGE_SIZE=pool.index_page_size,
     )
@@ -1132,6 +1134,18 @@ def _hadamard128(x):
 
 
 @triton.jit
+def _kpool_key_for_store(quantized, CLEAR_NEGATIVE_ZERO: tl.constexpr):
+    key = quantized.to(tl.float8e4nv)
+    if CLEAR_NEGATIVE_ZERO:
+        # The gfx942 paged scorer reads OCP E4M3 keys as FNUZ, where 0x80 is NaN.
+        # Check the encoded byte so negatives that round to zero are cleared too.
+        bits = key.to(tl.uint8, bitcast=True)
+        bits = tl.where(bits == 0x80, tl.zeros_like(bits), bits)
+        key = bits.to(tl.float8e4nv, bitcast=True)
+    return key
+
+
+@triton.jit
 def _kpool_softmax_rotate_write_cache_kernel(
     buf_fp8_ptr,
     buf_fp32_ptr,
@@ -1154,6 +1168,7 @@ def _kpool_softmax_rotate_write_cache_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    CLEAR_NEGATIVE_ZERO: tl.constexpr,
     HAS_WRITE_MASK: tl.constexpr,
     RETURN_COMPRESSED: tl.constexpr,
     WRITE_CACHE: tl.constexpr,
@@ -1223,6 +1238,7 @@ def _kpool_softmax_rotate_write_cache_kernel(
 
     quantized = x / scale
     quantized = tl.minimum(tl.maximum(quantized, fp8_min), fp8_max)
+    quantized = _kpool_key_for_store(quantized, CLEAR_NEGATIVE_ZERO)
 
     if WRITE_CACHE:
         loc = tl.load(loc_ptr + row, mask=do_write, other=0)
@@ -1286,6 +1302,7 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    CLEAR_NEGATIVE_ZERO: tl.constexpr,
     BLOCK_D: tl.constexpr,
     INDEX_PAGE_SIZE: tl.constexpr,
 ):
@@ -1385,6 +1402,7 @@ def _kpool_decode_update_and_maybe_write_cache_kernel(
 
         quantized = x / scale
         quantized = tl.minimum(tl.maximum(quantized, fp8_min), fp8_max)
+        quantized = _kpool_key_for_store(quantized, CLEAR_NEGATIVE_ZERO)
 
         pool_id = safe_pos // POOL_SIZE
         pool_page_group = pool_id // INDEX_PAGE_SIZE
@@ -1465,6 +1483,7 @@ def _kpool_assemble_softmax_rotate_write_cache_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    CLEAR_NEGATIVE_ZERO: tl.constexpr,
     HAS_WRITE_MASK: tl.constexpr,
     BLOCK_D: tl.constexpr,
     INDEX_PAGE_SIZE: tl.constexpr,
@@ -1507,6 +1526,7 @@ def _kpool_assemble_softmax_rotate_write_cache_kernel(
         m = new_m
 
     quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE)
+    quantized = _kpool_key_for_store(quantized, CLEAR_NEGATIVE_ZERO)
 
     loc = tl.load(loc_ptr + row)
     loc_page_index = loc // INDEX_PAGE_SIZE
@@ -1590,6 +1610,7 @@ def kpool_assemble_softmax_rotate_write_cache(
         HEAD_DIM=INDEX_HEAD_DIM,
         S_OFFSET_NBYTES_IN_PAGE=index_page_size * INDEX_HEAD_DIM,
         ROUND_SCALE=round_scale,
+        CLEAR_NEGATIVE_ZERO=is_gfx942_supported(),
         HAS_WRITE_MASK=has_write_mask,
         BLOCK_D=triton.next_power_of_2(INDEX_HEAD_DIM),
         INDEX_PAGE_SIZE=index_page_size,
@@ -1745,6 +1766,7 @@ def _kpool_write_tail_and_maybe_compress_kernel(
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
     ROUND_SCALE: tl.constexpr,
+    CLEAR_NEGATIVE_ZERO: tl.constexpr,
     HAS_EFFECTIVE_N: tl.constexpr,
     MAX_CLOSED_POOLS: tl.constexpr,
     KEY_LN: tl.constexpr,
@@ -1841,6 +1863,7 @@ def _kpool_write_tail_and_maybe_compress_kernel(
                 m = new_m
 
             quantized, scale = _hadamard_quantize_fp8(acc, denom, ROUND_SCALE)
+            quantized = _kpool_key_for_store(quantized, CLEAR_NEGATIVE_ZERO)
             loc = tl.load(write_loc_ptr + b * write_loc_stride_0 + p)
             loc_page_index = loc // INDEX_PAGE_SIZE
             loc_token_offset_in_page = loc % INDEX_PAGE_SIZE
@@ -1988,6 +2011,7 @@ def kpool_write_tail_and_maybe_compress(
         PRESHUFFLE_TILE=_preshuffle_tile(),
         S_OFFSET_NBYTES_IN_PAGE=index_page_size * pool.index_head_dim,
         ROUND_SCALE=round_scale,
+        CLEAR_NEGATIVE_ZERO=is_gfx942_supported(),
         HAS_EFFECTIVE_N=effective_n_per_batch is not None,
         MAX_CLOSED_POOLS=max_closed_pools,
         KEY_LN=key_norm is not None,
