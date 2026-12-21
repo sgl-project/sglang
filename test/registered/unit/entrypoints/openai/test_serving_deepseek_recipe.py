@@ -253,6 +253,51 @@ class TestHandlerRequestSemantics(CustomTestCase):
             chat._process_messages(request, False).prompt_ids, reference.prompt_ids
         )
 
+    def test_thinking_parts_render_as_reasoning_content(self):
+        """The request schema accepts prior reasoning as content parts; recipe's does
+        not, so an unfolded part fails the whole request."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        call = {
+            "id": "c",
+            "type": "function",
+            "function": {"name": "f", "arguments": "{}"},
+        }
+        tool = {
+            "type": "function",
+            "function": {"name": "f", "parameters": {"type": "object"}},
+        }
+        text = {"type": "text", "text": "Checking."}
+
+        def prompt(assistant):
+            request = ChatCompletionRequest(
+                messages=[
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [call], **assistant},
+                    {"role": "tool", "tool_call_id": "c", "content": "ok"},
+                ],
+                tools=[tool],
+                chat_template_kwargs={"thinking": True},
+            )
+            return self.tokenizer.decode(
+                chat._process_messages(request, False).prompt_ids
+            )
+
+        reference = prompt({"content": "Checking.", "reasoning_content": "Hmm"})
+        self.assertIn("<think>Hmm</think>Checking.", reference)
+        for part in (
+            {"type": "thinking", "thinking": "Hmm"},
+            {"type": "reasoning", "text": "Hmm"},
+        ):
+            with self.subTest(part["type"]):
+                self.assertEqual(prompt({"content": [part, text]}), reference)
+        explicit = {
+            "content": [{"type": "thinking", "thinking": "other"}, text],
+            "reasoning_content": "Hmm",
+        }
+        self.assertEqual(prompt(explicit), reference)
+
     def test_logprob_bytes_are_the_token_bytes(self):
         """The vocabulary is byte-level even though its first ids are special tokens,
         also behind fastokens' backend, whose decoder carries no type, and when the
