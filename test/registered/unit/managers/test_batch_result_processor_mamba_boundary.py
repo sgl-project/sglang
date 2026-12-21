@@ -40,6 +40,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_exec
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.verify_progress import VerifyProgress
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 
@@ -244,7 +245,7 @@ class TestMambaDecodeTrackingPolicy(unittest.TestCase):
             mamba_track_interval=TRACK_INTERVAL,
             _mamba_cache_chunk_size=TRACK_INTERVAL,
         ):
-            settle_decode_tracking(batch.tree_cache, req, launched, _make_result(), 0)
+            settle_decode_tracking(batch.tree_cache, req, launched, 0, verify=None)
         self.assertEqual(req.kv.mamba_last_track_seqlen, TRACK_INTERVAL)
         self.assertEqual(req.kv.mamba_last_track_idx, 0)
         self.assertEqual(req.kv.mamba_next_track_idx, 1)
@@ -324,7 +325,13 @@ class TestMambaPrevTrackSeqlen(unittest.TestCase):
             for depth in (TRACK_INTERVAL, 2 * TRACK_INTERVAL):
                 batch.decode_tracking = DecodeTracking((req.kv.mamba_next_track_idx,))
                 req.output_ids = [3] * (depth + 1 - len(req.origin_input_ids))
-                settle_decode_tracking(processor.tree_cache, req, batch, result, 0)
+                settle_decode_tracking(
+                    processor.tree_cache,
+                    req,
+                    batch,
+                    0,
+                    verify=VerifyProgress.from_result(req, result, 0),
+                )
                 if depth == TRACK_INTERVAL:
                     self.assertIsNone(req.kv.mamba_prev_track_seqlen)
                     self.assertEqual(req.kv.mamba_next_track_idx, 1)
@@ -450,9 +457,7 @@ class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
 
     def test_spec_crossing_plans_no_write_and_drops_the_checkpoint(self):
         req, batch = self._make_lazy_batch(took=False)
-        batch.decode_tracking = plan_verify_tracking(
-            batch, TRACK_INTERVAL, max_draft_tokens=2
-        )
+        batch.decode_tracking = plan_verify_tracking(batch, TRACK_INTERVAL, max_span=2)
         self.assertEqual(batch.decode_tracking.positions, (-1,))
 
         batch.spec_algorithm = SimpleNamespace(is_none=lambda: False)
@@ -464,7 +469,13 @@ class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
             mamba_track_interval=TRACK_INTERVAL,
             _mamba_cache_chunk_size=TRACK_INTERVAL,
         ):
-            settle_decode_tracking(_make_processor().tree_cache, req, batch, result, 0)
+            settle_decode_tracking(
+                _make_processor().tree_cache,
+                req,
+                batch,
+                0,
+                verify=VerifyProgress.from_result(req, result, 0),
+            )
         self.assertEqual(req.kv.mamba_ping_pong_track_buffer.tolist(), [10, -1])
         self.assertEqual(req.kv.mamba_next_track_idx, 0)
         self.assertEqual(req.kv.mamba_last_track_idx, 0)
@@ -494,7 +505,7 @@ class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
                 )
                 if spec:
                     batch.decode_tracking = plan_verify_tracking(
-                        batch, TRACK_INTERVAL, max_draft_tokens=2
+                        batch, TRACK_INTERVAL, max_span=2
                     )
                     self.assertEqual(batch.decode_tracking.positions, (1,))
                 else:

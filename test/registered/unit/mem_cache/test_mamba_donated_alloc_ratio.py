@@ -37,6 +37,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
     UnifiedTreeNode,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.verify_progress import VerifyProgress
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
 from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
@@ -1132,19 +1133,23 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             storage=None, state=SimpleNamespace(tracks_decode_state=True)
         )
         lazy_sb.decode_tracking = plan_verify_tracking(
-            lazy_sb, mamba_track_interval=64, max_draft_tokens=4
+            lazy_sb, mamba_track_interval=64, max_span=4
         )
         self.assertEqual(lazy_sb.decode_tracking.positions, (-1,))
         req_causal.kv.set_row_len(126)
         self.assertTrue(
             verify_can_cross_boundary(
-                req=req_causal, mamba_track_interval=64, max_draft_tokens=4
+                req=req_causal, mamba_track_interval=64, max_span=4
             )
         )
         lazy_sb.spec_algorithm = SimpleNamespace(is_none=lambda: False)
         with patch("sglang.srt.mem_cache.decode_tracking._verify_boundary") as crossing:
             settle_decode_tracking(
-                SimpleNamespace(page_size=1), req_sq, lazy_sb, SimpleNamespace(), 0
+                SimpleNamespace(page_size=1),
+                req_sq,
+                lazy_sb,
+                0,
+                verify=VerifyProgress(start=126, end=130, fully_committed=True),
             )
             crossing.assert_not_called()
 

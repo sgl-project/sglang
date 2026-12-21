@@ -476,6 +476,7 @@ from sglang.srt.speculative.spec_sampling_mask import (
     validate_spec_sampling_mask_request,
 )
 from sglang.srt.speculative.uno_validation import validate_uno_request
+from sglang.srt.speculative.verify_progress import max_decode_span
 from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
 from sglang.srt.utils import (
@@ -2684,7 +2685,9 @@ class Scheduler(
             if last_batch_is_extend:
                 return True
 
-        if decode_tracking_needs_sync(last_batch):
+        if decode_tracking_needs_sync(
+            last_batch, max_span=max_decode_span(last_batch.spec_algorithm)
+        ):
             return True
 
         # No sampling barrier hands the next sample this result's FSM or tokens.

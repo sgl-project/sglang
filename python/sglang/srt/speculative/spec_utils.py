@@ -53,6 +53,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
 )
+from sglang.srt.speculative.verify_progress import max_decode_span
 from sglang.srt.utils import (
     is_cuda,
     is_npu,
@@ -1402,7 +1403,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
     """eagle/ngram share a stateless free function; dflash keeps stateful
     prep on its draft input -- the dispatcher routes.
     """
-    prepare_verify_tracking(batch)
+    prepare_verify_tracking(batch, max_span=max_decode_span(batch.spec_algorithm))
     if batch.spec_algorithm.uses_block_verify():
         batch.spec_info.prepare_for_decode(batch)
     elif batch.spec_algorithm.is_uno():

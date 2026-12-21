@@ -47,6 +47,7 @@ from sglang.srt.sampling.sampling_params import (
     SamplingParams,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.verify_progress import VerifyProgress
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import (
     make_inflight_steps,
@@ -530,6 +531,28 @@ class TestReasoningTokenAccounting(CustomTestCase):
         self.assertFalse(req._is_reasoning_over)
 
 
+class TestVerifyProgress(CustomTestCase):
+    def test_verify_range_excludes_the_root_and_grammar_suffix(self):
+        # Two correct drafts, the bonus token and a clean root before verify.
+        for retained, expected in (
+            (0, (2, 2, False)),
+            (1, (3, 3, False)),
+            (2, (3, 4, False)),
+            (4, (3, 6, True)),
+        ):
+            with self.subTest(retained=retained):
+                req = _make_req(1)
+                req.output_ids = [4, 5, 6, 7][:retained]
+                result = _make_result(3, [4], [4, 5, 6, 7])
+                result.num_correct_drafts_per_req_cpu = [2]
+                result.num_non_draft_tokens_per_req = 2
+                result.output_ids = [req.output_ids]
+                self.assertEqual(
+                    VerifyProgress.from_result(req, result, 0),
+                    VerifyProgress(*expected),
+                )
+
+
 class TestFinishedMambaSpecCheckpoint(CustomTestCase):
     def test_finished_checkpoint_boundaries(self):
         processor = replace(
@@ -571,7 +594,11 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                 else:
                     result.output_ids = [retained]
                 self.assertEqual(
-                    can_publish_finished_state(processor.tree_cache, req, result, 0),
+                    can_publish_finished_state(
+                        processor.tree_cache,
+                        req,
+                        VerifyProgress.from_result(req, result, 0),
+                    ),
                     expected,
                 )
 

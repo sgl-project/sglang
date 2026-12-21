@@ -611,6 +611,32 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                     Scheduler.should_process_last_batch_early(sched, batch), early
                 )
 
+    def test_overlap_uses_the_largest_possible_verify(self):
+        sched = SimpleNamespace(require_mlp_sync=False, is_mixed_chunk=False)
+        batch = ScheduleBatch(
+            reqs=[],
+            tree_cache=SimpleNamespace(page_size=64),
+            spec_algorithm=SpeculativeAlgorithm.EAGLE,
+        )
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer",
+            mamba_track_interval=64,
+            _mamba_cache_chunk_size=64,
+            speculative_algorithm="EAGLE",
+            speculative_num_draft_tokens=4,
+        ):
+            for bound, early in ((32, False), (33, True), (None, True)):
+                with (
+                    self.subTest(bound=bound),
+                    patch(
+                        "sglang.srt.speculative.verify_progress.max_speculative_num_draft_tokens",
+                        return_value=bound,
+                    ),
+                ):
+                    self.assertEqual(
+                        Scheduler.should_process_last_batch_early(sched, batch), early
+                    )
+
     def test_consecutive_verify_crossings_preserve_the_stop_checkpoint(self):
         """A later verify must not overwrite a pending write or move its key."""
         for strategy in ("extra_buffer", "extra_buffer_lazy"):
