@@ -60,10 +60,23 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
             raise NotImplementedError(
                 f"MXFP8 KV host pool supports only the page_first layout, got {layout!r}."
             )
-        if draft_buffer_infos:
+        draft_buffer_infos = tuple(draft_buffer_infos)
+        if draft_buffer_infos and (
+            buffer_info.scales is None
+            or buffer_info.scales.layout != KVScaleLayout.NVFP4_NATIVE
+            or any(draft.scales is not None for draft in draft_buffer_infos)
+        ):
             raise NotImplementedError(
-                "MXFP8 KV host pool does not pack MTP draft KV layers."
+                "Draft KV layers are supported only as unscaled rows beside a "
+                "native NVFP4 target."
             )
+        # Draft rows keep their own width and dtype, so they live in a second
+        # host pool with the same page ids instead of the target's buffer.
+        self.draft_host: MHATokenToKVPoolHost | None = None
+        self.draft_bytes_per_token = sum(
+            d.head_num * (d.head_dim + d.v_head_dim) * d.dtype.itemsize
+            for d in draft_buffer_infos
+        )
         # Both layouts keep one page of scales per row on axis 0.
         page_rows = buffer_info.scales is not None and buffer_info.scales.layout in (
             KVScaleLayout.MXFP8_INTERLEAVED,
@@ -114,11 +127,29 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
                 "(io_backend='kernel', page_first layout, CUDA or HIP)."
             )
         self._init_scale_buffers(k_scales, v_scales)
+        if draft_buffer_infos:
+            self.draft_host = MHATokenToKVPoolHost(
+                draft_buffer_infos[0],
+                host_to_device_ratio,
+                0,
+                page_size,
+                layout,
+                pin_memory,
+                device,
+                allocator_type,
+                device_capacity_tokens=device_capacity_tokens,
+                start_layer=start_layer,
+                end_layer=end_layer,
+                draft_buffer_infos=draft_buffer_infos[1:],
+                pool_label=f"{pool_label}_draft",
+                host_token_capacity=self.size,
+                io_backend=io_backend,
+            )
 
     def get_size_per_token(self):
         payload = super().get_size_per_token()
         scales = (self.k_sf_page_bytes + self.v_sf_page_bytes) // self.page_size
-        return payload + scales * self.layer_num
+        return payload + scales * self.layer_num + self.draft_bytes_per_token
 
     def get_mapping_lengths(self) -> list[int]:
         return [
@@ -207,6 +238,10 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
                 dst=dst,
                 page_size=1,
             )
+        if self.draft_host is not None:
+            self.draft_host.backup_from_device_all_layer(
+                device_pool, host_indices, device_indices, io_backend
+            )
 
     def load_to_device_per_layer(
         self,
@@ -218,16 +253,27 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
         *,
         is_draft: bool = False,
     ):
+        if is_draft:
+            # Draft layer ids follow the target layers.
+            if self.draft_host is None:
+                raise NotImplementedError("This KV host pool has no draft layers.")
+            self.draft_host.load_to_device_per_layer(
+                device_pool,
+                host_indices,
+                device_indices,
+                layer_id - self.target_layer_num,
+                io_backend,
+                is_draft=True,
+            )
+            return
         super().load_to_device_per_layer(
             device_pool,
             host_indices,
             device_indices,
             layer_id,
             io_backend,
-            is_draft=is_draft,
+            is_draft=False,
         )
-        if is_draft:
-            raise NotImplementedError("MXFP8 KV host pool has no draft layers.")
         if io_backend != "kernel":
             raise NotImplementedError(
                 f"MXFP8 KV host pool supports only io_backend='kernel', got {io_backend!r}."
@@ -258,6 +304,8 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
             )
 
     def destroy(self):
+        if self.draft_host is not None:
+            self.draft_host.destroy()
         for buf in (self.k_scale_host, self.v_scale_host):
             if buf is not None and self.pin_memory and (_is_cuda or _is_hip):
                 _cuda_host_unregister(buf)
@@ -282,7 +330,8 @@ class MHATokenToKVPoolMXFP8Host(MHATokenToKVPoolHost):
         raise self._storage_pages_unsupported()
 
     def get_hybrid_pool_buffer(self):
-        return [self.kv_buffer, self.k_scale_host, self.v_scale_host]
+        draft = self.draft_host.get_hybrid_pool_buffer() if self.draft_host else []
+        return [self.kv_buffer, self.k_scale_host, self.v_scale_host, *draft]
 
     def get_page_buffer_meta(self, indices):
         """A page's K and V storage objects, each its payload followed by the

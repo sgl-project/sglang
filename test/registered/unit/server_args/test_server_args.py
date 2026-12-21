@@ -2038,7 +2038,10 @@ class TestKV4Compatibility(unittest.TestCase):
             "sglang.srt.arg_groups.kv_cache_hook._is_sdsa_hybrid", return_value=True
         ):
             handle_kv4_compatibility(args)
-            args = self._make_nvfp4_hicache_args(speculative_algorithm="NEXTN")
+            handle_kv4_compatibility(
+                self._make_nvfp4_hicache_args(speculative_algorithm="NEXTN")
+            )
+            args = self._make_nvfp4_hicache_args(pp_size=2)
             with self.assertRaisesRegex(ValueError, "hierarchical KV cache"):
                 handle_kv4_compatibility(args)
 

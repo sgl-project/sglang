@@ -409,11 +409,14 @@ def handle_kv4_compatibility(server_args: Any) -> None:
             and cfg.hicache_io_backend == "kernel"
             and cfg.hicache_storage_backend is None
             and not uses_mixed_nvfp4
-            and speculative_algorithm in (None, "NGRAM")
             and cfg.pp_size == 1
             and not model_config_of(server_args).is_hybrid_swa
             and (
-                mambaish_config(model_config_of(server_args)) is None
+                (
+                    speculative_algorithm in (None, "NGRAM")
+                    and mambaish_config(model_config_of(server_args)) is None
+                )
+                # The SDSA hybrid keeps its draft KV in a second host pool.
                 or _is_sdsa_hybrid(model_config_of(server_args))
             )
         )
@@ -424,8 +427,8 @@ def handle_kv4_compatibility(server_args: Any) -> None:
             raise ValueError(
                 "SM100 native NVFP4 with trtllm_mha supports hierarchical KV cache "
                 "only with --hicache-mem-layout page_first, --hicache-io-backend "
-                "kernel, no storage backend, no draft model, no pipeline "
-                "parallelism and a non-hybrid or SDSA hybrid model, and does not "
+                "kernel, no storage backend, no draft model (except for the SDSA hybrid), "
+                "no pipeline parallelism and a non-hybrid or SDSA hybrid model, and does not "
                 "support LMCache."
             )
 

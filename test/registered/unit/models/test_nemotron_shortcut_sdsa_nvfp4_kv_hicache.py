@@ -13,6 +13,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.host_pool_config import (
     prepare_host_pool_config,
 )
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host.mha import get_mha_host_pool_cls
 from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
 from sglang.srt.runtime_context import publish, reset_context
@@ -36,7 +37,8 @@ def _tokens(pages):
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
     reason="native NVFP4 KV requires SM100",
 )
-def test_sdsa_nvfp4_kv_pages_roundtrip():
+@pytest.mark.parametrize("with_draft", [False, True])
+def test_sdsa_nvfp4_kv_pages_roundtrip(with_draft):
     publish(ServerArgs(model_path="dummy"), role="test")
     try:
         method = NVFP4KVCacheMethod(
@@ -59,11 +61,28 @@ def test_sdsa_nvfp4_kv_pages_roundtrip():
             sdsa_index_dtype="nvfp4",
             quant_method=method,
         )
+        drafts = (
+            (
+                MHATokenToKVPool(
+                    size=PAGE * 8,
+                    page_size=PAGE,
+                    dtype=torch.float8_e4m3fn,
+                    head_num=1,
+                    head_dim=128,
+                    layer_num=1,
+                    device="cuda",
+                    enable_memory_saver=False,
+                ),
+            )
+            if with_draft
+            else ()
+        )
         config = prepare_host_pool_config(
             root=pool,
             full_layer_mapping={0: 0, 3: 1, 7: 2},
             transfer_layer_id_max=8,
             transfer_page_size=PAGE,
+            packed_draft_device_pools=drafts,
         )
         assert [c.pool_name for c in config.sidecars] == [
             PoolName.INDEXER,
@@ -81,6 +100,9 @@ def test_sdsa_nvfp4_kv_pages_roundtrip():
             device_capacity_tokens=full.size,
             start_layer=full.start_layer,
             end_layer=full.end_layer,
+            draft_buffer_infos=tuple(
+                d.get_device_pool_infos()[0].buffer_info for d in drafts
+            ),
         )
         bufs = [
             b.view(torch.uint8)
@@ -93,6 +115,9 @@ def test_sdsa_nvfp4_kv_pages_roundtrip():
             for b in group
         ]
         rows = [PAGE] * (2 * len(LAYERS)) + [1] * (2 * len(LAYERS))
+        for d in drafts:
+            bufs += [d.k_buffer[0].view(torch.uint8), d.v_buffer[0].view(torch.uint8)]
+            rows += [PAGE, PAGE]
         torch.manual_seed(0)
         for b in bufs:
             b.copy_(torch.randint(0, 256, b.shape, dtype=torch.uint8, device="cuda"))
@@ -107,6 +132,15 @@ def test_sdsa_nvfp4_kv_pages_roundtrip():
         for layer in range(len(LAYERS)):
             host.load_to_device_per_layer(
                 full, _tokens(host_pages), _tokens(dev_pages), layer, "kernel"
+            )
+        for depth in range(len(drafts)):
+            host.load_to_device_per_layer(
+                full,
+                _tokens(host_pages),
+                _tokens(dev_pages),
+                len(LAYERS) + depth,
+                "kernel",
+                is_draft=True,
             )
         torch.cuda.synchronize()
         for b, r, w in zip(bufs, rows, want):
