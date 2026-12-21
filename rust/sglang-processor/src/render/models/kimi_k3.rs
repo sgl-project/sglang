@@ -76,7 +76,7 @@ pub(crate) fn render(
         ));
     }
     let thinking = kwargs.get("thinking").is_none_or(py_truthy);
-    let thinking_effort = resolve_effort(is_k31, &kwargs, effort.as_ref(), thinking)?;
+    let thinking_effort = resolve_effort(is_k31, &kwargs, effort.as_ref())?;
     let mut tools = match request["tools"].as_array() {
         Some(tools) if !tools.is_empty() => Some(
             tools
@@ -149,6 +149,15 @@ pub(crate) fn render(
         format.insert("json_schema".into(), json!({ "schema": schema }));
     }
 
+    let mut encoder_args = HashMap::from([("thinking".into(), thinking.into())]);
+    match thinking_effort {
+        Some(level) => {
+            encoder_args.insert("thinking_effort".into(), level.into());
+        }
+        None => {
+            encoder_args.insert("emit_default_thinking_effort".into(), false.into());
+        }
+    }
     let encoder_input = KimiRequest {
         messages,
         tools,
@@ -158,10 +167,7 @@ pub(crate) fn render(
             .filter(|choice| matches!(choice.as_str(), Some("required" | "none")))
             .cloned(),
         response_format,
-        args: HashMap::from([
-            ("thinking".into(), thinking.into()),
-            ("thinking_effort".into(), thinking_effort.into()),
-        ]),
+        args: encoder_args,
     };
     if (encoder_input.messages.iter())
         .chain(&encoder_input.tools)
@@ -286,8 +292,7 @@ fn resolve_effort(
     is_k31: bool,
     kwargs: &HashMap<String, Value>,
     effort: Option<&Value>,
-    thinking: bool,
-) -> Result<&'static str, RenderError> {
+) -> Result<Option<&'static str>, RenderError> {
     let levels: &[&'static str] = if is_k31 {
         &THINKING_EFFORTS_K31
     } else {
@@ -295,28 +300,27 @@ fn resolve_effort(
     };
     if let Some(explicit) = kwargs.get("thinking_effort") {
         return match explicit {
-            // Dynamo always renders an effort message when thinking is on.
-            Value::Null if !thinking => Ok("max"),
-            Value::Null => Err(RenderError::Declined("Kimi K3 null thinking_effort".into())),
+            Value::Null => Ok(None),
             value => levels
                 .iter()
                 .copied()
                 .find(|level| value == *level)
+                .map(Some)
                 .ok_or_else(|| {
                     format!("invalid chat_template_kwargs.thinking_effort {value}").into()
                 }),
         };
     }
     if kwargs.get("thinking") == Some(&Value::Bool(false)) {
-        return Ok("max");
+        return Ok(Some("max"));
     }
     match effort {
-        None => Ok("max"),
+        None => Ok(Some("max")),
         Some(value) => match value.as_str() {
-            Some("minimal" | "low") => Ok("low"),
-            Some("medium") if is_k31 => Ok("medium"),
-            Some("medium" | "high") => Ok("high"),
-            Some("none" | "xhigh" | "ultra" | "max") => Ok("max"),
+            Some("minimal" | "low") => Ok(Some("low")),
+            Some("medium") if is_k31 => Ok(Some("medium")),
+            Some("medium" | "high") => Ok(Some("high")),
+            Some("none" | "xhigh" | "ultra" | "max") => Ok(Some("max")),
             _ => Err(format!("unsupported Kimi K3 reasoning_effort {value}").into()),
         },
     }
@@ -1006,12 +1010,12 @@ mod tests {
     #[test]
     fn kimi_k31_supports_medium_effort() {
         assert_eq!(
-            resolve_effort(false, &HashMap::new(), Some(&json!("medium")), true).unwrap(),
-            "high"
+            resolve_effort(false, &HashMap::new(), Some(&json!("medium"))).unwrap(),
+            Some("high")
         );
         assert_eq!(
-            resolve_effort(true, &HashMap::new(), Some(&json!("medium")), true).unwrap(),
-            "medium"
+            resolve_effort(true, &HashMap::new(), Some(&json!("medium"))).unwrap(),
+            Some("medium")
         );
 
         let req = json!({
@@ -1350,20 +1354,20 @@ mod tests {
         // Exact `Bool(false)` overrides effort to `"max"`, whereas falsy `0`/`null` do not.
         let bool_false = HashMap::from([("thinking".to_owned(), json!(false))]);
         assert_eq!(
-            resolve_effort(false, &bool_false, Some(&low), false).unwrap(),
-            "max"
+            resolve_effort(false, &bool_false, Some(&low)).unwrap(),
+            Some("max")
         );
         for falsy in [json!(0), Value::Null] {
             let map = HashMap::from([("thinking".to_owned(), falsy)]);
             assert_eq!(
-                resolve_effort(false, &map, Some(&low), true).unwrap(),
-                "low"
+                resolve_effort(false, &map, Some(&low)).unwrap(),
+                Some("low")
             );
         }
         // Numeric reasoning_effort (`0.5`) is unsupported by Kimi K3.
         let numeric = json!(0.5);
         assert!(matches!(
-            resolve_effort(true, &HashMap::new(), Some(&numeric), true),
+            resolve_effort(true, &HashMap::new(), Some(&numeric)),
             Err(RenderError::Failed(ref msg)) if msg.contains("unsupported Kimi K3 reasoning_effort")
         ));
 
@@ -1404,5 +1408,55 @@ mod tests {
             .unwrap();
         assert_eq!(cont_c, "Hel");
         assert!(!prompt_c.as_str().contains("Hel"), "{}", prompt_c.as_str());
+    }
+
+    #[test]
+    fn null_thinking_effort_omits_default_effort_message() {
+        let req = json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "chat_template_kwargs": {"thinking_effort": null},
+        });
+        let prepared = render(false, &req, &HashMap::new(), ChatInput::Chat).unwrap();
+        let prompt = prepared.prompt.as_str();
+        assert!(!prompt.contains("thinking_effort="), "{prompt}");
+        assert!(prompt.ends_with("<|open|>think<|sep|>"), "{prompt}");
+
+        let off = json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "chat_template_kwargs": {"thinking": false, "thinking_effort": null},
+        });
+        let prepared_off = render(false, &off, &HashMap::new(), ChatInput::Chat).unwrap();
+        let prompt_off = prepared_off.prompt.as_str();
+        assert!(!prompt_off.contains("thinking_effort="), "{prompt_off}");
+        assert!(
+            prompt_off.ends_with("<|open|>response<|sep|>"),
+            "{prompt_off}"
+        );
+
+        // Kimi-K3.1: explicit `thinking_effort: null` overrides `reasoning_effort: "medium"`.
+        let k31_req = json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "reasoning_effort": "medium",
+            "chat_template_kwargs": {"thinking_effort": null},
+        });
+        let k31_prepared = render(true, &k31_req, &HashMap::new(), ChatInput::Chat).unwrap();
+        let k31_prompt = k31_prepared.prompt.as_str();
+        assert!(!k31_prompt.contains("thinking_effort="), "{k31_prompt}");
+        assert!(k31_prompt.ends_with("<|open|>think<|sep|>"), "{k31_prompt}");
+
+        // Server `defaults: {"thinking_effort": null}` omits `thinking_effort=` on both K3 and K3.1.
+        let default_null = HashMap::from([("thinking_effort".into(), json!(null))]);
+        let plain = json!({"messages": [{"role": "user", "content": "Hello"}]});
+        for k31 in [false, true] {
+            let prompt = render(k31, &plain, &default_null, ChatInput::Chat)
+                .unwrap()
+                .prompt
+                .into_text();
+            assert!(!prompt.contains("thinking_effort="), "k31={k31}: {prompt}");
+            assert!(
+                prompt.ends_with("<|open|>think<|sep|>"),
+                "k31={k31}: {prompt}"
+            );
+        }
     }
 }

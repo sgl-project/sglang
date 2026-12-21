@@ -10,8 +10,8 @@ use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
-    has_negative_zero, join_text_parts, prepare_model_jinja_args, render_model_jinja,
-    template_tools,
+    has_negative_zero, has_negative_zero_or_huge_int_float, join_text_parts,
+    prepare_model_jinja_args, render_model_jinja, template_tools,
 };
 use crate::render::RenderError;
 use crate::render::template::ChatInput;
@@ -47,6 +47,10 @@ pub(crate) fn render(
     let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
+    let has_unrepresentable_number = messages
+        .iter()
+        .chain(tools.iter().flatten())
+        .any(has_negative_zero_or_huge_int_float);
     let mut messages = messages
         .iter()
         .map(template_message)
@@ -58,22 +62,8 @@ pub(crate) fn render(
         return Err("no messages to render".into());
     }
     messages.iter_mut().for_each(join_text_parts);
-    if messages
-        .iter()
-        .chain(tools.iter().flatten())
-        .any(has_negative_zero)
-    {
-        return Err(RenderError::Declined("-0".into()));
-    }
-    // The template strips assistant content, and Python also strips U+001C..U+001F;
-    // drop once dynamo-renderer includes ai-dynamo/frontend-crates#395.
-    if messages
-        .iter()
-        .any(|m| m["role"] == "assistant" && has_python_only_space(&m["content"]))
-    {
-        return Err(RenderError::Declined(
-            "U+001C..U+001F in assistant content".into(),
-        ));
+    if has_unrepresentable_number || messages.iter().any(has_negative_zero) {
+        return Err(RenderError::Declined("-0 or >64-bit integer".into()));
     }
     let prompt = render_model_jinja(
         formatter,
@@ -129,16 +119,6 @@ pub(crate) fn normalize_tool_content(message: &mut Value) {
             .filter_map(|part| part["text"].as_str())
             .collect();
         message["content"] = texts.join(" ").into();
-    }
-}
-
-/// Whether `value` holds a character Python counts as whitespace and Rust does not.
-fn has_python_only_space(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.chars().any(|c| ('\u{1c}'..='\u{1f}').contains(&c)),
-        Value::Array(items) => items.iter().any(has_python_only_space),
-        Value::Object(fields) => fields.values().any(has_python_only_space),
-        _ => false,
     }
 }
 

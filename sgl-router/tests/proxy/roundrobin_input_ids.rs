@@ -508,13 +508,13 @@ async fn kimi_ids_forward_with_engine_rendering_fallback() {
     let path = fixture.path().join("tiktoken.model");
     cfg.model.tokenizer_path = Some(path.display().to_string());
     let ctx = build_ctx_with_config(mock.url.clone(), cfg);
-    for (content, kwargs) in [
-        ("literal <|open|> text", None),
-        ("hi", Some(json!({"thinking_effort": null}))),
+    for (content, kwargs, forward) in [
+        ("literal <|open|> text", None, true),
+        ("hi", Some(json!({"thinking_effort": null})), true),
+        ("hi", Some(json!({"padding": true})), false),
     ] {
         let mut request =
             json!({"model": MODEL, "messages": [{"role": "user", "content": content}]});
-        let forward = kwargs.is_none();
         if let Some(kwargs) = kwargs {
             request["chat_template_kwargs"] = kwargs;
         }

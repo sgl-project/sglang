@@ -223,6 +223,26 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
     }
 }
 
+/// Whether `value` from the raw request body holds a number `serde_json` cannot
+/// match with Python's Pydantic model: `-0` (parsed as `-0.0` where Python reads
+/// `0`) or an `f64` outside `i64::MIN..=u64::MAX` (where `serde_json` coerces
+/// >64-bit JSON integers to floats, while Python keeps arbitrary-precision `int`).
+pub(super) fn has_negative_zero_or_huge_int_float(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => {
+            number.is_f64()
+                && number.as_f64().is_some_and(|f| {
+                    (f == 0.0 && f.is_sign_negative())
+                        || f <= -9_223_372_036_854_775_808.0
+                        || f >= 18_446_744_073_709_551_616.0
+                })
+        }
+        Value::Array(items) => items.iter().any(has_negative_zero_or_huge_int_float),
+        Value::Object(fields) => fields.values().any(has_negative_zero_or_huge_int_float),
+        _ => false,
+    }
+}
+
 /// Whether `value` holds a number Dynamo's serde_json prints unlike Python's
 /// `json.dumps`: floats in exponent notation (`1e-06`, `1e+16`), integers
 /// beyond 64 bits, and negative zero, which serde_json also reads from `-0`.
@@ -341,9 +361,15 @@ impl OAIChatLikeRequest for BorrowedTemplateRequest<'_> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use std::collections::HashMap;
 
-    use super::{has_negative_zero, prints_unlike_python, template_tools, valid_documents};
+    use serde_json::{Value, json};
+
+    use super::{
+        has_negative_zero, has_negative_zero_or_huge_int_float, prints_unlike_python,
+        template_tools, valid_documents,
+    };
+    use crate::render::{ChatFormatter, TemplateError};
 
     #[test]
     fn template_tools_respects_tool_fields_flag_and_tool_choice() {
@@ -428,6 +454,110 @@ mod tests {
                 prints_unlike_python(&prints_diff),
                 "expected Python-divergent formatting: {prints_diff}"
             );
+        }
+    }
+
+    #[test]
+    fn huge_int_float_guard_catches_out_of_64bit_range_without_rejecting_normal_floats() {
+        for declined in [
+            "-0",
+            "-0.0",
+            r#"{"default": 123456789012345678901234567890}"#,
+            r#"{"default": 18446744073709551616}"#,
+            r#"{"default": -9223372036854775809}"#,
+            "[18446744073709551616]",
+            "[1, [-9223372036854775809]]",
+            "-9223372036854775808.0",
+            "18446744073709551615.0",
+            "1e20",
+        ] {
+            let value: Value = serde_json::from_str(declined).unwrap();
+            assert!(
+                has_negative_zero_or_huge_int_float(&value),
+                "expected decline for {declined}"
+            );
+        }
+        for accepted in [
+            "0",
+            "0.0",
+            "1e-06",
+            "1e+16",
+            "1e+18",
+            "-9223372036854774784.0",
+            "-9223372036854775808",
+            "18446744073709551615",
+            r#"{"arguments": "{\"x\": 123456789012345678901234567890}"}"#,
+        ] {
+            let value: Value = serde_json::from_str(accepted).unwrap();
+            assert!(
+                !has_negative_zero_or_huge_int_float(&value),
+                "expected accept for {accepted}"
+            );
+            assert!(!has_negative_zero(&value));
+        }
+    }
+
+    #[test]
+    fn all_four_model_renderers_decline_over_64bit_integers_and_accept_u64_max() {
+        let formatters = [
+            (
+                "glm53",
+                ChatFormatter::from_tokenizer_config(&json!({
+                    "chat_template": "{# [gMASK]<sop> Reasoning Effort: <tool_call> <arg_key> <arg_value> #}{{ messages[0].content }}"
+                }))
+                .unwrap(),
+            ),
+            (
+                "minimax_m3",
+                ChatFormatter::from_tokenizer_config_with_type(
+                    &json!({"chat_template": "{{ messages[0].content }}"}),
+                    Some("minimax_m3_vl"),
+                )
+                .unwrap(),
+            ),
+            (
+                "qwen38",
+                ChatFormatter::from_tokenizer_config(&json!({
+                    "chat_template": "{# <|im_start|> <function= <parameter= preserve_thinking Reasoning effort is set to #}{{ messages[0].content }}"
+                }))
+                .unwrap(),
+            ),
+            (
+                "step3p5",
+                ChatFormatter::from_tokenizer_config(&json!({
+                    "chat_template": "{# <|im_start|>tool_response <im_patch> <function= <parameter= image #}{{ messages[0].content }}"
+                }))
+                .unwrap(),
+            ),
+        ];
+        assert!(matches!(formatters[0].1, ChatFormatter::Glm53 { .. }));
+        assert!(matches!(formatters[1].1, ChatFormatter::MiniMaxM3 { .. }));
+        assert!(matches!(formatters[2].1, ChatFormatter::Qwen38 { .. }));
+        assert!(matches!(formatters[3].1, ChatFormatter::Step3p5 { .. }));
+
+        let defaults = HashMap::new();
+        for (name, formatter) in &formatters {
+            for huge in ["18446744073709551616", "-9223372036854775809"] {
+                let req: Value = serde_json::from_str(&format!(
+                    r#"{{"messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"f","parameters":{{"type":"object","properties":{{"n":{{"type":"integer","default":{huge}}}}}}}}}}}]}}"#
+                ))
+                .unwrap();
+                assert!(
+                    matches!(
+                        formatter.render_request(req, &defaults),
+                        Err(TemplateError::NeedsRenderFallback { ref message })
+                            if message == "-0 or >64-bit integer"
+                    ),
+                    "{name} must decline >64-bit integer {huge}"
+                );
+            }
+
+            let u64_max: Value = serde_json::from_str(
+                r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"n":{"type":"integer","default":18446744073709551615}}}}}]}"#,
+            )
+            .unwrap();
+            let (prompt, _) = formatter.render_request(u64_max, &defaults).unwrap();
+            assert_eq!(prompt.into_text(), "hi", "{name} should accept u64::MAX");
         }
     }
 }
