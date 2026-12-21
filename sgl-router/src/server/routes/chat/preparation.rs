@@ -825,15 +825,24 @@ impl PreparedRequest {
         metrics: &MetricsRegistry,
         bootstrap: Option<&BootstrapFields>,
         engine_rid: Option<&str>,
+        allow_image_input_ids: bool,
     ) -> Result<Bytes, ApiError> {
         if self.body.is_empty() {
             return Ok(self.body.clone());
         }
-        let input_ids = self
-            .image_input_ids
-            .as_deref()
-            .or_else(|| self.tokens.as_ref().map(|tokens| tokens.ids.as_slice()))
-            .filter(|_| self.input_ids_forwarding == Some(InputIdsForwarding::Forwarded));
+        let forwarding = match self.input_ids_forwarding {
+            Some(InputIdsForwarding::Forwarded)
+                if self.image_input_ids.is_some() && !allow_image_input_ids =>
+            {
+                Some(InputIdsForwarding::IneligibleMultimodal)
+            }
+            other => other,
+        };
+        let input_ids = match &self.image_input_ids {
+            Some(ids) => allow_image_input_ids.then_some(ids.as_slice()),
+            None => self.tokens.as_ref().map(|tokens| tokens.ids.as_slice()),
+        }
+        .filter(|_| forwarding == Some(InputIdsForwarding::Forwarded));
         // The first attempt consumes the cached parse; a retry re-parses `body`.
         let body = build_outgoing_body(
             self.engine_body
@@ -847,7 +856,7 @@ impl PreparedRequest {
         )?;
         // Book only after the outgoing body exists; a request rejected here
         // (an f64-overflow literal re-parsed for PD bootstrap) was never dispatched.
-        if let (Some(forwarding), false) = (self.input_ids_forwarding, self.forwarding_booked) {
+        if let (Some(forwarding), false) = (forwarding, self.forwarding_booked) {
             self.forwarding_booked = true;
             metrics.record_input_ids_forwarding(&self.model.0, forwarding);
             if forwarding == InputIdsForwarding::TokenizeFailed {
@@ -2723,7 +2732,7 @@ mod tests {
         ] {
             let sent: Value = serde_json::from_slice(
                 &request
-                    .outgoing_body(&metrics, bootstrap, Some(rid))
+                    .outgoing_body(&metrics, bootstrap, Some(rid), true)
                     .unwrap(),
             )
             .unwrap();
@@ -2779,7 +2788,7 @@ mod tests {
             assert_eq!(prepared.input_ids_forwarding, Some(expected), "{case}");
             let sent: Value = serde_json::from_slice(
                 &prepared
-                    .outgoing_body(&MetricsRegistry::new(), None, None)
+                    .outgoing_body(&MetricsRegistry::new(), None, None, true)
                     .unwrap(),
             )
             .unwrap();

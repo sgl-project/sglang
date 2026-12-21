@@ -84,6 +84,10 @@ pub struct ServerInfo {
     /// Whether the engine's chat template renders a system message after the
     /// first; `false` when `/server_info` predates the field or did not answer.
     pub supports_inline_system: bool,
+    /// Whether the engine accepts router-forwarded `input_ids` alongside image
+    /// chat messages; `false` when `/server_info` predates the field or did not
+    /// answer.
+    pub supports_image_input_ids: bool,
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
@@ -222,6 +226,7 @@ impl WorkerIntrospector {
                         == Some("prefill_complete")
             }),
             supports_inline_system: parsed.supports_inline_system,
+            supports_image_input_ids: parsed.supports_image_input_ids,
             prefill_answers_alone: parsed.prefill_answers_alone,
             media_url_policy: parsed.allow_private_media_hosts.map(|allow_private| {
                 crate::workers::worker::MediaUrlPolicy {
@@ -462,6 +467,10 @@ struct ServerInfoBody {
     /// `/v1/messages` acts on; only its HTTP `/server_info` reports it.
     #[serde(default)]
     supports_inline_system: bool,
+    /// `OpenAIServingChat.supports_image_input_ids`: true only when the engine
+    /// accepts pre-tokenized `input_ids` alongside image chat messages.
+    #[serde(default)]
+    supports_image_input_ids: bool,
     /// Set by engines that answer a hostless one-token PD prefill request.
     #[serde(default)]
     prefill_answers_alone: bool,
@@ -918,6 +927,19 @@ mod tests {
             let (url, _shutdown) = spawn_fake_worker(body).await;
             let info = fast_introspector().fetch(&url).await;
             assert_eq!(info.supports_inline_system, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_supports_image_input_ids() {
+        for (body, want) in [
+            (json!({"supports_image_input_ids": true}), true),
+            (json!({"supports_image_input_ids": false}), false),
+            (json!({}), false),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.supports_image_input_ids, want);
         }
     }
 

@@ -226,6 +226,26 @@ class TestJinjaInputIdsImages(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "input_ids with image content"):
             self._process(chat, BODY, input_ids=[1, 2, 3])
 
+    def test_supports_image_input_ids_property(self):
+        from sglang.srt.multimodal.modality import Modality
+
+        capable = _serving(self, mm_processor=_expands(Modality.IMAGE))
+        self.assertTrue(capable.supports_image_input_ids)
+
+        no_mm = _serving(self, mm_processor=None)
+        self.assertFalse(no_mm.supports_image_input_ids)
+
+        no_image = _serving(self, mm_processor=_expands(Modality.VIDEO))
+        self.assertFalse(no_image.supports_image_input_ids)
+
+        non_jinja = _serving(self, mm_processor=_expands(Modality.IMAGE))
+        non_jinja.template_manager.chat_template_name = "chatml"
+        self.assertFalse(non_jinja.supports_image_input_ids)
+
+        encoding_spec = _serving(self, mm_processor=_expands(Modality.IMAGE))
+        encoding_spec.chat_encoding_spec = "kimi_k3"
+        self.assertFalse(encoding_spec.supports_image_input_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

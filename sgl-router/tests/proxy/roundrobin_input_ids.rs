@@ -653,16 +653,21 @@ fn image_chat() -> Value {
 #[tokio::test]
 async fn image_chat_forwards_input_ids_unless_switched_off() {
     let chat = image_chat();
-    for (disable_ids, disable_image_ids, outcome) in [
-        (false, false, "forwarded"),
-        (false, true, "ineligible_multimodal"),
-        (true, false, "disabled"),
+    for (disable_ids, disable_image_ids, worker_supports, outcome) in [
+        (false, false, true, "forwarded"),
+        (false, false, false, "ineligible_multimodal"),
+        (false, true, true, "ineligible_multimodal"),
+        (true, false, true, "disabled"),
     ] {
         let (_dir, mut cfg) = minimax_image_config();
         cfg.model.disable_input_ids_forwarding = disable_ids;
         cfg.model.disable_media_input_ids_forwarding = disable_image_ids;
         let mock = MockWorker::start(vec![]).await;
-        let ctx = build_ctx_with_profile(mock.url.clone(), cfg, WireProtocol::default().into());
+        let profile = EngineProfile {
+            supports_image_input_ids: worker_supports,
+            ..WireProtocol::default().into()
+        };
+        let ctx = build_ctx_with_profile(mock.url.clone(), cfg, profile);
         let image = ctx.preprocessor.tokenizers().media_token_ids()[0];
         let ids = ctx
             .preprocessor
@@ -704,40 +709,55 @@ async fn captured_eventually(mock: &MockWorker) -> Value {
 
 #[tokio::test]
 async fn pd_prefill_and_decode_get_the_same_image_chat_body() {
-    let prefill = MockWorker::start(vec![]).await;
-    let decode = MockWorker::start(vec![]).await;
-    let (_dir, cfg) = minimax_image_config();
-    let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
-    let registry = Arc::new(WorkerRegistry::default());
-    for (id, url, mode, bootstrap_port) in [
-        ("p1", &prefill.url, WorkerMode::Prefill, Some(8997)),
-        ("d1", &decode.url, WorkerMode::Decode, None),
+    for (prefill_supports, decode_supports, expect_ids) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
     ] {
-        let spec = WorkerSpec {
-            id: WorkerId(id.into()),
-            url: url.clone(),
-            mode,
-            model_ids: vec![ModelId(MODEL.into())],
-            bootstrap_port,
-            ..Default::default()
-        };
-        registry
-            .add_with_cb(spec, None, EngineProfile::from(WireProtocol::default()))
+        let prefill = MockWorker::start(vec![]).await;
+        let decode = MockWorker::start(vec![]).await;
+        let (_dir, cfg) = minimax_image_config();
+        let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
+        let registry = Arc::new(WorkerRegistry::default());
+        for (id, url, mode, bootstrap_port, supports_image_input_ids) in [
+            ("p1", &prefill.url, WorkerMode::Prefill, Some(8997), prefill_supports),
+            ("d1", &decode.url, WorkerMode::Decode, None, decode_supports),
+        ] {
+            let spec = WorkerSpec {
+                id: WorkerId(id.into()),
+                url: url.clone(),
+                mode,
+                model_ids: vec![ModelId(MODEL.into())],
+                bootstrap_port,
+                ..Default::default()
+            };
+            let profile = EngineProfile {
+                supports_image_input_ids,
+                ..WireProtocol::default().into()
+            };
+            registry.add_with_cb(spec, None, profile).unwrap();
+        }
+        let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
+        let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
+        let ctx = Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies));
+        let chat = image_chat();
+        let ids = ctx
+            .preprocessor
+            .tokenizers()
+            .encode_chat(MODEL, &chat)
             .unwrap();
+        assert_eq!(send(Arc::clone(&ctx), chat.clone()).await, StatusCode::OK);
+        let prefill_body = captured_eventually(&prefill).await;
+        let decode_body = captured_eventually(&decode).await;
+        assert_eq!(prefill_body, decode_body);
+        assert_eq!(prefill_body["messages"], chat["messages"]);
+        if expect_ids {
+            assert_eq!(prefill_body["input_ids"], json!(ids));
+        } else {
+            assert!(
+                prefill_body.get("input_ids").is_none(),
+                "must not inject image input_ids when P/D support is ({prefill_supports}, {decode_supports}): {prefill_body}"
+            );
+        }
     }
-    let policies = Arc::new(build_registry_with_defaults(&cfg).unwrap());
-    let proxy = Arc::new(Proxy::new(Duration::from_secs(5)).unwrap());
-    let ctx = Arc::new(AppContext::new(cfg, tokenizers, proxy, registry, policies));
-    let chat = image_chat();
-    let ids = ctx
-        .preprocessor
-        .tokenizers()
-        .encode_chat(MODEL, &chat)
-        .unwrap();
-    assert_eq!(send(Arc::clone(&ctx), chat.clone()).await, StatusCode::OK);
-    let prefill_body = captured_eventually(&prefill).await;
-    let decode_body = captured_eventually(&decode).await;
-    assert_eq!(prefill_body, decode_body);
-    assert_eq!(prefill_body["messages"], chat["messages"]);
-    assert_eq!(prefill_body["input_ids"], json!(ids));
 }

@@ -37,6 +37,7 @@ fn config(mm_prefetch: MmPrefetchConfig) -> Config {
             id: "tiny".into(),
             tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
             disable_input_ids_forwarding: false,
+            disable_media_input_ids_forwarding: false,
             tokenizer: Default::default(),
             policy: PolicyKind::RoundRobin,
             decode_policy: Default::default(),
@@ -114,6 +115,7 @@ fn build_ctx_with_config(
     for (i, spec) in specs.into_iter().enumerate() {
         let profile = EngineProfile {
             media_url_policy: policies[i.min(policies.len() - 1)].clone(),
+            supports_image_input_ids: true,
             ..WireProtocol::default().into()
         };
         registry.add_with_cb(spec, None, profile).unwrap();

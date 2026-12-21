@@ -295,10 +295,14 @@ async fn dispatch_once<T: Transport>(
     };
     let decode_worker = pd.as_ref().map(|(decode, _)| decode.as_ref());
     request.keep_prefetch_for(std::iter::once(prefill.as_ref()).chain(decode_worker));
+    let allow_image_input_ids = std::iter::once(prefill.as_ref())
+        .chain(decode_worker)
+        .all(|worker| worker.supports_image_input_ids());
     let body = request.outgoing_body(
         &ctx.metrics,
         pd.as_ref().map(|(_, bootstrap)| bootstrap),
         engine_rid.as_deref(),
+        allow_image_input_ids,
     )?;
     let prefill_leg = Leg::new(
         dp_aware,

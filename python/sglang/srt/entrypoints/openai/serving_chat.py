@@ -4233,6 +4233,12 @@ class OpenAIServingChat(OpenAIServingBase):
             return frozenset()
         return mm_processor.input_ids_modalities
 
+    @property
+    def supports_image_input_ids(self) -> bool:
+        return Modality.IMAGE in self._input_ids_modalities(
+            self.tokenizer_manager.model_config.is_multimodal
+        )
+
     def _input_ids_media(
         self, request: ChatCompletionRequest, is_multimodal: bool
     ) -> tuple[list | None, list | None, list | None]:

@@ -262,6 +262,7 @@ fn router_ctx_with(
             dp_ranks: 2,
             grpc_port,
             supports_inline_system: false,
+            supports_image_input_ids: false,
             prefill_answers_alone: false,
             media_url_policy: None,
             server_info_missing: false,
