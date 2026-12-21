@@ -3,6 +3,7 @@ the target-verify sparse-attention input pack."""
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
 
 _is_gfx95 = is_gfx95_supported()
 
+logger = logging.getLogger(__name__)
+
 # Not a correctness bound: the pack is exact for any row count. This is the
 # largest verify batch it was measured at: 96 requests of 6 draft tokens.
 # Measured on MI355X under CUDA-graph replay, in the layout target verify hands
@@ -39,6 +42,10 @@ _is_gfx95 = is_gfx95_supported()
 _VERIFY_INPUT_PACK_MAX_ROWS = 576
 # TileLang reads the index table in blocks of this many columns, see _forward_tilelang.
 _TILELANG_INDEX_BLOCK = 64
+# Row counts whose first packed call was logged. A packed call runs in Python
+# once per captured graph and per eager step, so the log holds one line per
+# verify batch size the server captured.
+_logged_pack_rows: set[int] = set()
 
 
 def sharded_index_k_ctx_lens(
@@ -223,7 +230,7 @@ def pack_tilelang_verify_inputs(
         == cast_table.device
     ):
         return None
-    return dsa_verify_input_pack(
+    packed = dsa_verify_input_pack(
         q_nope,
         topk_indices,
         page_table,
@@ -232,3 +239,13 @@ def pack_tilelang_verify_inputs(
         kv_cache.dtype,
         index_block=_TILELANG_INDEX_BLOCK,
     )
+    if rows not in _logged_pack_rows:
+        _logged_pack_rows.add(rows)
+        logger.info(
+            "DSA verify input pack: rows=%d topk=%d padded_topk=%d, "
+            "page table and FP8 query of TileLang target verify in one launch",
+            rows,
+            topk_indices.shape[1],
+            packed[1].shape[1],
+        )
+    return packed
