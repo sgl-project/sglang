@@ -10,7 +10,6 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
-from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import get_platform
@@ -43,6 +42,8 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         return
     arch = model.hf_config.architectures[0]
     if arch not in _SUPPORTED_MODELS:
+        from sglang.srt.configs.hybrid_arch import mambaish_config
+
         if mambaish_config(model) is not None:
             raise ValueError(
                 f"Linear-attention prefill CP is not integrated with {arch}."

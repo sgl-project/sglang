@@ -23,7 +23,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from sglang.srt.layers.pooler import EmbeddingPoolerOutput
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 
 # Question types in the order of the head's type embedding.
 QUESTION_TYPES = ("noul", "choice", "score")
@@ -475,6 +478,8 @@ class JointSchemaPooler(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, forward_batch
     ) -> EmbeddingPoolerOutput:
+        from sglang.srt.layers.pooler import EmbeddingPoolerOutput
+
         if (
             forward_batch.decision_layouts is None
             or forward_batch.extend_seq_lens_cpu is None

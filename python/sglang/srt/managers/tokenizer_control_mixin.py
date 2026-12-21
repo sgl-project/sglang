@@ -9,7 +9,8 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
-import fastapi
+if TYPE_CHECKING:
+    import fastapi
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.lora.lora_registry import LoRARef

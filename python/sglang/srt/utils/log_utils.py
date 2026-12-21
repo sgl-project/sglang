@@ -262,10 +262,10 @@ def configure_logger(server_args, prefix: str = ""):
     if parent_process() is not None:
         logging.getLogger("huggingface_hub.utils._http").setLevel(logging.ERROR)
 
-    if is_flashinfer_available():
-        from flashinfer.jit.core import logger as flashinfer_logger
-
-        flashinfer_logger.setLevel(logging.ERROR)
+    # Configure flashinfer JIT logger by name without eagerly importing
+    # flashinfer.jit.core (~3.8s / 920 modules including cutlass & cute_dsl).
+    logging.getLogger("flashinfer.jit").setLevel(logging.ERROR)
+    logging.getLogger("flashinfer.jit.core").setLevel(logging.ERROR)
 
 
 @functools.lru_cache(None)

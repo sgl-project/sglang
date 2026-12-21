@@ -8,9 +8,6 @@ from sglang.srt.connector.base_connector import (
     BaseFileConnector,
     BaseKVConnector,
 )
-from sglang.srt.connector.redis import RedisConnector
-from sglang.srt.connector.remote_instance import RemoteInstanceConnector
-from sglang.srt.connector.s3 import S3Connector
 from sglang.srt.utils import parse_connector_type
 
 logger = logging.getLogger(__name__)
@@ -36,10 +33,16 @@ def _is_azure_blob_url(url: str, connector_type: str) -> bool:
 def create_remote_connector(url, device=None, **kwargs) -> BaseConnector:
     connector_type = parse_connector_type(url)
     if connector_type == "redis":
+        from sglang.srt.connector.redis import RedisConnector
+
         return RedisConnector(url)
     elif connector_type == "s3":
+        from sglang.srt.connector.s3 import S3Connector
+
         return S3Connector(url)
     elif connector_type == "instance":
+        from sglang.srt.connector.remote_instance import RemoteInstanceConnector
+
         return RemoteInstanceConnector(url, device)
     elif _is_azure_blob_url(url, connector_type):
         # Imported lazily so the optional ``blobfile`` dependency is only
@@ -56,10 +59,34 @@ def get_connector_type(client: BaseConnector) -> ConnectorType:
         return ConnectorType.KV
     if isinstance(client, BaseFileConnector):
         return ConnectorType.FS
+    from sglang.srt.connector.remote_instance import RemoteInstanceConnector
+
     if isinstance(client, RemoteInstanceConnector):
         return ConnectorType.INSTANCE
 
     raise ValueError(f"Invalid connector type: {client}")
+
+
+_LAZY_CONNECTORS = {
+    "RedisConnector": ("sglang.srt.connector.redis", "RedisConnector"),
+    "RemoteInstanceConnector": (
+        "sglang.srt.connector.remote_instance",
+        "RemoteInstanceConnector",
+    ),
+    "S3Connector": ("sglang.srt.connector.s3", "S3Connector"),
+}
+
+
+def __getattr__(name: str):
+    spec = _LAZY_CONNECTORS.get(name)
+    if spec is not None:
+        import importlib
+
+        mod_name, attr_name = spec
+        val = getattr(importlib.import_module(mod_name), attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [

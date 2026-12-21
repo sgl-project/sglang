@@ -17,17 +17,11 @@ import json
 from pathlib import Path
 from typing import Optional
 
-from transformers import (
-    AutoImageProcessor,
-    AutoProcessor,
-    AutoTokenizer,
-    PreTrainedTokenizerBase,
-)
+from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from transformers.utils import cached_file
 
 from sglang.srt.configs.jina_ocr import JinaOCRConfig, is_jina_ocr_config
 from sglang.srt.configs.mistral_large_5 import MISTRAL_LARGE_5_MODEL_TYPE
-from sglang.srt.multimodal.customized_mm_processor_utils import _CUSTOMIZED_MM_PROCESSOR
 from sglang.srt.utils import logger
 
 from .common import (
@@ -109,6 +103,8 @@ def _apply_image_processor_backend(
     image_processor_kwargs = dict(kwargs)
     image_processor_kwargs.pop("backend", None)
     image_processor_kwargs.pop("use_fast", None)
+    from transformers import AutoImageProcessor
+
     processor.image_processor = AutoImageProcessor.from_pretrained(
         tokenizer_name,
         *args,
@@ -323,7 +319,9 @@ def _get_glm5_next_processor(
         image_kwargs["backend"] = image_processor_backend
     return Glm5NextProcessor(
         tokenizer=tokenizer,
-        image_processor=AutoImageProcessor.from_pretrained(
+        image_processor=__import__(
+            "transformers", fromlist=["AutoImageProcessor"]
+        ).AutoImageProcessor.from_pretrained(
             model_name, *args, **image_kwargs
         ),
         video_processor=AutoVideoProcessor.from_pretrained(
@@ -469,6 +467,11 @@ def _get_processor(
                 **kwargs,
             )
         else:
+            from transformers import AutoProcessor
+            from sglang.srt.multimodal.customized_mm_processor_utils import (
+                _CUSTOMIZED_MM_PROCESSOR,
+            )
+
             if config.model_type in _CUSTOMIZED_MM_PROCESSOR:
                 processor = _CUSTOMIZED_MM_PROCESSOR[config.model_type].from_pretrained(
                     tokenizer_name,
@@ -478,7 +481,9 @@ def _get_processor(
                     **kwargs,
                 )
             else:
-                processor = AutoProcessor.from_pretrained(
+                from transformers import AutoProcessor
+
+            processor = AutoProcessor.from_pretrained(
                     tokenizer_name,
                     *args,
                     trust_remote_code=trust_remote_code,

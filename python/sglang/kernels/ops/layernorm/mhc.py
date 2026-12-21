@@ -1986,8 +1986,30 @@ def _mhc_post_torch(
     return out.type_as(x)
 
 
+def _lazy_dynamo_disable(fn):
+    import functools as _ft
+    import sys as _sys
+
+    _real = None
+
+    @_ft.wraps(fn)
+    def _wrapper(*args, **kwargs):
+        nonlocal _real
+        if "torch._dynamo" in _sys.modules:
+            if _real is None:
+                _real = torch._dynamo.disable(fn)
+            return _real(*args, **kwargs)
+        return fn(*args, **kwargs)
+
+    _wrapper._torchdynamo_disable = True
+    _wrapper._torchdynamo_disable_recursive = True
+    _wrapper._torchdynamo_orig_callable = fn
+    _wrapper._torchdynamo_wrapper_id = id(_wrapper)
+    return _wrapper
+
+
 # CPU ops register fake implementations for torch.compile; keep dispatch traceable on CPU.
-_dynamo_disable = (lambda fn: fn) if _is_cpu else torch._dynamo.disable
+_dynamo_disable = (lambda fn: fn) if _is_cpu else _lazy_dynamo_disable
 
 
 @_dynamo_disable

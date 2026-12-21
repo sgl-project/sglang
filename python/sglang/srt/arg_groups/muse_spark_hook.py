@@ -9,7 +9,6 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.connector import ConnectorType, parse_connector_type
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers import get_config
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -49,6 +48,8 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
     config_kwargs = {}
     if cfg.decrypted_config_file and cfg.decrypted_config_file.strip():
         config_kwargs["_configuration_file"] = cfg.decrypted_config_file.strip()
+    from sglang.srt.hf_transformers import get_config
+
     hf_config = get_config(
         cfg.model_path,
         trust_remote_code=cfg.trust_remote_code,
@@ -137,6 +138,8 @@ def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
             and cfg.ep_size == cfg.tp_size
         )
     if cfg.speculative_algorithm == "DFLASH" and cfg.speculative_draft_model_path:
+        from sglang.srt.hf_transformers import get_config
+
         draft_config = get_config(
             cfg.speculative_draft_model_path,
             trust_remote_code=cfg.trust_remote_code,

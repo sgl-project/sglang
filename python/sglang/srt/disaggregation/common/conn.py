@@ -26,7 +26,15 @@ import numpy.typing as npt
 import requests
 import torch.distributed as dist
 import zmq
-from aiohttp import web
+class _LazyAiohttpWeb:
+    def __getattr__(self, name: str):
+        from aiohttp import web as _real_web
+
+        globals()["web"] = _real_web
+        return getattr(_real_web, name)
+
+
+web = _LazyAiohttpWeb()
 
 from sglang.srt.disaggregation.base.conn import (
     BaseKVBootstrapServer,

@@ -1,6 +1,9 @@
-from typing import Dict, Type
+from __future__ import annotations
 
-from transformers import PretrainedConfig, ProcessorMixin
+from typing import TYPE_CHECKING, Dict, Type
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig, ProcessorMixin
 
 # Useful for registering a custom processor different from Hugging Face's default.
 _CUSTOMIZED_MM_PROCESSOR: Dict[str, Type[ProcessorMixin]] = dict()

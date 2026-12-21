@@ -39,7 +39,6 @@ import numpy as np
 import torch
 from PIL import Image
 
-from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
     DP_ENCODER_RANK_KEY,
@@ -567,6 +566,10 @@ def run_dp_sharded_vision_model(
     vision_embeddings = vision_model(image_input_per_rank)
     # Ensure tensor is contiguous before all_gather
     vision_embeddings = vision_embeddings.last_hidden_state.contiguous()
+    from sglang.srt.distributed.communication_op import (
+        tensor_model_parallel_all_gather,
+    )
+
     vision_embeddings = tensor_model_parallel_all_gather(vision_embeddings, dim=0)
     vision_embeddings = vision_embeddings[:num_chunks, ...]
     return vision_embeddings

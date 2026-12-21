@@ -95,7 +95,6 @@ def spec_relay_bypass_enabled(
     )
 
 
-@torch.compile(dynamic=True, disable=_is_npu)
 def _assert_nonneg_and_invalidate(
     values: torch.Tensor, buf: torch.Tensor, indices: torch.Tensor
 ) -> None:
@@ -103,6 +102,12 @@ def _assert_nonneg_and_invalidate(
     Compiled so the reduction + assert + scatter run as one kernel launch."""
     torch._assert_async((values >= 0).all())
     buf[indices] = -1
+
+
+if _DEBUG_ASSERT and not _is_npu:
+    _assert_nonneg_and_invalidate = torch.compile(dynamic=True)(
+        _assert_nonneg_and_invalidate
+    )
 
 
 class FutureRelayBuffers:

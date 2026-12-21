@@ -58,8 +58,8 @@ def apply_all_hf_patches():
     _patch_rope_parameters_validation()
     _patch_layer_types_validation()
     _patch_removed_symbols()
-    _patch_image_processor_kwargs()
-    _patch_image_process_cuda_tensor()
+    _install_lazy_image_processor_patches()
+    _patch_transformers_auto_docstring()
 
     # v5 general patches
     _ensure_is_torch_fx_available_compat()
@@ -535,3 +535,100 @@ def patch_is_base_mistral_in_ci():
 
         PreTrainedTokenizerFast._patch_mistral_regex = _noop_patch_mistral_regex
         logger.info("CI: patched _patch_mistral_regex to skip HF API calls")
+
+
+_lazy_image_patches_installed = False
+
+
+def _install_lazy_image_processor_patches():
+    """Defer image-processor patches until transformers image modules are imported.
+
+    Importing ``transformers.image_processing_utils`` / ``image_processing_backends``
+    eagerly pulls in ``torchvision`` (~450-650 ms on CPU, heavier with CUDA) even on
+    text-only LLM startups.  A lightweight ``MetaPathFinder`` post-import hook applies
+    the exact same patches the first time either module is imported.
+    """
+    import importlib.abc
+    import importlib.util
+    import sys
+
+    global _lazy_image_patches_installed
+    if _lazy_image_patches_installed:
+        return
+    _lazy_image_patches_installed = True
+
+    targets = {
+        "transformers.image_processing_utils": _patch_image_processor_kwargs,
+        "transformers.image_processing_backends": _patch_image_process_cuda_tensor,
+    }
+    pending = {}
+    for mod_name, fn in targets.items():
+        if mod_name in sys.modules:
+            fn()
+        else:
+            pending[mod_name] = fn
+    if not pending:
+        return
+
+    class _PostImportPatchFinder(importlib.abc.MetaPathFinder):
+        def __init__(self):
+            self._busy = False
+
+        def find_spec(self, fullname, path, target=None):
+            if self._busy or fullname not in pending:
+                return None
+            self._busy = True
+            try:
+                spec = importlib.util.find_spec(fullname)
+            finally:
+                self._busy = False
+            if spec is None or spec.loader is None:
+                return None
+            orig_loader = spec.loader
+
+            class _WrappedLoader(importlib.abc.Loader):
+                def create_module(self, s):
+                    if hasattr(orig_loader, "create_module"):
+                        return orig_loader.create_module(s)
+                    return None
+
+                def exec_module(self, module):
+                    orig_loader.exec_module(module)
+                    fn = pending.pop(fullname, None)
+                    if fn is not None:
+                        fn()
+                    if not pending and finder in sys.meta_path:
+                        sys.meta_path.remove(finder)
+
+            spec.loader = _WrappedLoader()
+            return spec
+
+    finder = _PostImportPatchFinder()
+    sys.meta_path.insert(0, finder)
+
+
+def _patch_transformers_auto_docstring():
+    """Skip transformers v5 @auto_docstring reflection during SGLang serving.
+
+    ``auto_docstring`` only formats ``cls.__doc__``/``func.__doc__`` yet triggers
+    an eager import of ``transformers.models.auto.modeling_auto`` -> ``generation``
+    -> ``distributed.fsdp`` -> ``torch.distributed.tensor`` -> ``sympy`` +
+    ``torch._dynamo`` (~3.1s per process).  Opt out with
+    ``SGLANG_DISABLE_HF_AUTO_DOCSTRING=0``.
+    """
+    if os.environ.get("SGLANG_DISABLE_HF_AUTO_DOCSTRING", "1") == "0":
+        return
+
+    def _noop_auto_docstring(obj=None, *, custom_intro=None, custom_args=None, checkpoint=None):
+        if obj is not None:
+            return obj
+        return lambda target: target
+
+    try:
+        import transformers.utils as _tu
+        _tu.auto_docstring = _noop_auto_docstring
+    except Exception:
+        pass
+    _ad = sys.modules.get("transformers.utils.auto_docstring")
+    if _ad is not None:
+        _ad.auto_docstring = _noop_auto_docstring

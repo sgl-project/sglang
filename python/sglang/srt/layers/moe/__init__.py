@@ -1,4 +1,3 @@
-from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
 from sglang.srt.layers.moe.utils import (
     AscendOpsConfig,
     DeepEPMode,
@@ -64,3 +63,25 @@ __all__ = [
     "get_deepep_config",
     "get_moe_ascend_ops_config",
 ]
+
+
+_LAZY_MOE_EXPORTS = {
+    "MoeRunner": ("sglang.srt.layers.moe.moe_runner", "MoeRunner"),
+    "MoeRunnerConfig": ("sglang.srt.layers.moe.moe_runner", "MoeRunnerConfig"),
+}
+
+
+def __getattr__(name: str):
+    spec = _LAZY_MOE_EXPORTS.get(name)
+    if spec is not None:
+        import importlib
+
+        mod_name, attr = spec
+        value = getattr(importlib.import_module(mod_name), attr)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

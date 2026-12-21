@@ -165,7 +165,6 @@ from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
-from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
@@ -261,7 +260,6 @@ from sglang.srt.managers.mm_schedule import (
     release_held_video_tail,
 )
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids, join_padded_mm_turn
-from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
     FutureMap,
     RelayPayload,
@@ -1078,6 +1076,11 @@ class Scheduler(
             and not get_disagg().language_model_only
         ):
             try:
+                from sglang.srt.managers.multimodal_processor import (
+                    get_mm_processor,
+                    import_processors,
+                )
+
                 import_processors("sglang.srt.multimodal.processors")
                 register_token_space_models()
                 self._mm_processor = get_mm_processor(
@@ -2066,6 +2069,10 @@ class Scheduler(
             "zmq_to_scheduler",
             "mooncake",
         ]:
+            from sglang.srt.disaggregation.encoder.receiver import (
+                create_mm_receiver,
+            )
+
             self.mm_receiver = create_mm_receiver(
                 self.server_args,
                 dtype=self.model_config.dtype,
@@ -3305,6 +3312,10 @@ class Scheduler(
 
     def init_lora_overlap_loader(self) -> None:
         if self.enable_lora_overlap_loading:
+            from sglang.srt.lora.lora_overlap_loader import (
+                LoRAOverlapLoader,
+            )
+
             self.lora_overlap_loader = LoRAOverlapLoader(
                 self.tp_worker.model_runner.lora_manager
             )

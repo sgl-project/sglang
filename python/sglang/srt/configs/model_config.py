@@ -1578,8 +1578,6 @@ class ModelConfig:
         self.hf_config.context_len = self.context_len
 
     def _derive_model_shapes(self):
-        from sglang.srt.configs.dots3 import Dots3Config
-
         is_dflash_mla_draft = False
         if getattr(self.hf_config, "dflash_config", None):
             from sglang.srt.speculative.dflash_utils import (
@@ -1671,7 +1669,7 @@ class ModelConfig:
             self.qk_nope_head_dim = self.hf_text_config.qk_nope_head_dim
             self.qk_rope_head_dim = self.hf_text_config.qk_rope_head_dim
             self.v_head_dim = self.hf_text_config.v_head_dim
-            if isinstance(self.hf_text_config, Dots3Config):
+            if _is_dots3_config(self.hf_text_config):
                 self.swa_kv_lora_rank = self.hf_text_config.swa_kv_lora_rank
                 self.swa_qk_rope_head_dim = self.hf_text_config.swa_qk_rope_head_dim
             else:

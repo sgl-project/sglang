@@ -188,7 +188,14 @@ def precompile_rmsnorm(
     return RMSNormDispatch(modules[0], modules[-1], threshold)
 
 
-@torch.compiler.assume_constant_result
+def _assume_constant_result(fn):
+    # Equivalent to torch._dynamo.decorators.assume_constant_result without
+    # eagerly importing torch._dynamo / torch._inductor / sympy (~2.7 s).
+    fn._dynamo_marked_constant = True
+    return fn
+
+
+@_assume_constant_result
 @cache_once
 def can_use_fused_inplace_qknorm(head_dim: int, dtype: torch.dtype) -> bool:
     if head_dim not in [64, 128, 256, 512, 1024]:
