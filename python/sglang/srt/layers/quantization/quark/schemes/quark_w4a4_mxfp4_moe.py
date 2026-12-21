@@ -1154,7 +1154,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
         if _use_triton_w4a16:
-            return self._apply_triton_w4a16(layer, dispatch_output)
+            return self._apply_triton_w4a16(dispatch_output)
 
         from sglang.srt.layers.moe.moe_runner.aiter import (
             AiterMoeQuantInfo,
@@ -1282,7 +1282,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         torch.cuda.empty_cache()
 
     def _apply_triton_w4a16(
-        self, layer: torch.nn.Module, dispatch_output: StandardDispatchOutput
+        self, dispatch_output: StandardDispatchOutput
     ) -> CombineInput:
         from sgl_kernel import silu_and_mul
         from triton_kernels.matmul import matmul

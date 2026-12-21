@@ -2093,9 +2093,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     def _paged_take(
         self,
         prefix_lens: torch.Tensor,
-        prefix_lens_cpu: torch.Tensor,
         seq_lens: torch.Tensor,
-        seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
         extend_num_tokens: int,
         num_new_pages: int,
@@ -2154,9 +2152,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 num_owner_pages=num_new_pages,
                 owner_take=self._paged_take(
                     prefix_lens,
-                    prefix_lens_cpu,
                     seq_lens,
-                    seq_lens_cpu,
                     last_loc,
                     extend_num_tokens,
                     num_new_pages,
@@ -2227,9 +2223,7 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                 num_owner_pages=num_new_pages,
                 owner_take=self._paged_take(
                     prefix_lens,
-                    prefix_lens_cpu,
                     seq_lens,
-                    seq_lens_cpu,
                     last_loc,
                     extend_num_tokens,
                     num_new_pages,

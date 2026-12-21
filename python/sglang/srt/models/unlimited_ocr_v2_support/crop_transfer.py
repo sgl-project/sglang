@@ -308,7 +308,6 @@ class UnlimitedOcrCropTransfer:
 
     def _resolve_prepared(
         self,
-        key: tuple[int, torch.dtype],
         source: torch.Tensor,
         entry: Optional[CropEntry],
         dtype: torch.dtype,
@@ -425,7 +424,7 @@ class UnlimitedOcrCropTransfer:
                         prepared = prepared_by_key.get(key)
                         if prepared is None:
                             prepared = self._resolve_prepared(
-                                key, source, taken.get(key), dtype
+                                source, taken.get(key), dtype
                             )
                         buffers.append(prepared)
                         prepared_by_key[key] = prepared

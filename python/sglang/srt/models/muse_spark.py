@@ -870,7 +870,7 @@ class MuseSpark1xMoE(nn.Module):
             self.side_stream = torch.cuda.Stream()
         return self.side_stream
 
-    def _fuse_ag_norm_quant(self, hidden_states: torch.Tensor) -> bool:
+    def _fuse_ag_norm_quant(self) -> bool:
         """The gathered rows feed the static-scale NVFP4 experts through the pre-expert norm."""
         return (
             self.nvfp4_checkpoint
@@ -1088,7 +1088,7 @@ class MuseSpark1xMoE(nn.Module):
                     comm, hidden_states, self.pre_expert_proj.weight, pooler=True
                 )
             ):
-                if self._fuse_ag_norm_quant(hidden_states):
+                if self._fuse_ag_norm_quant():
                     fp4, sf = gemm_ag_norm_fp4_quant(
                         comm,
                         hidden_states,

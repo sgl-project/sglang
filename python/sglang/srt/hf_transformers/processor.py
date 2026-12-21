@@ -262,7 +262,7 @@ def _is_phi4mm_audio_processor_type_error(error: TypeError) -> bool:
     )
 
 
-def _get_minimax_m31_processor(model_path, config, revision):
+def _get_minimax_m31_processor(model_path, revision):
     from transformers import MiniMaxM3VLProcessor
 
     from sglang.srt.multimodal.processors.minimax_m31_media import (
@@ -458,7 +458,7 @@ def _get_processor(
 
     try:
         if config.model_type == "minimax_m3_vl":
-            processor = _get_minimax_m31_processor(tokenizer_name, config, revision)
+            processor = _get_minimax_m31_processor(tokenizer_name, revision)
         elif "InternVL3_5" in tokenizer_name:
             processor = AutoTokenizer.from_pretrained(
                 tokenizer_name,
