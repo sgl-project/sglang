@@ -210,6 +210,7 @@ class TestPrefillAdder(CustomTestCase):
         req.input_embeds = None
         # Not decoded yet: it holds no window rows its decode retires.
         req.decode_batch_idx = 0
+        req.eviction_request = None
         req.last_node = MagicMock()
         return req
 
@@ -2689,6 +2690,7 @@ class TestPrefillAdder(CustomTestCase):
             finished_reason=FINISH_LENGTH(length=0),
             finished_len=0,
             swa_branching_seqlen=None,
+            eviction_request=None,
         )
         turn.detach_kv = lambda: setattr(turn, "kv", ReqKvInfo())
         self.assertIsNotNone(storage.requests.alloc([turn]))
@@ -2710,7 +2712,11 @@ class TestPrefillAdder(CustomTestCase):
         # BUG REGRESSION. Matching the session's next turn, before admission,
         # must not mark the row in use, or the continuation and turn deadlock.
         next_turn = SimpleNamespace(
-            session=turn.session, kv=ReqKvInfo(), to_finish=None, shares_history=False
+            session=turn.session,
+            kv=ReqKvInfo(),
+            to_finish=None,
+            shares_history=False,
+            eviction_request=None,
         )
         self.assertIsNotNone(
             session.try_match_prefix(SimpleNamespace(req=next_turn, key=list(range(4))))

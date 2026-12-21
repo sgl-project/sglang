@@ -64,6 +64,7 @@ def _waiting_req():
     return SimpleNamespace(
         owner_list=None,
         beam_group=None,
+        session=None,
         token_indices_to_pool=None,
         bidir_prefix_len=-1,
         input_embeds=None,
