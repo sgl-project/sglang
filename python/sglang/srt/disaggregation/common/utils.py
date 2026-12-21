@@ -199,6 +199,8 @@ def contiguous_runs(
             f"got {src.size} and {dst.size}"
         )
     brk = np.flatnonzero((np.diff(src) != 1) | (np.diff(dst) != 1)) + 1
+    if not brk.size:
+        return src[:1], dst[:1], np.array([src.size], dtype=np.int64)
     starts = np.concatenate(([0], brk))
     lengths = np.diff(np.concatenate((starts, [src.size])))
     return src[starts], dst[starts], lengths
