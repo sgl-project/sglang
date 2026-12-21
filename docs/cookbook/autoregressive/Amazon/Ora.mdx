@@ -50,7 +50,7 @@ uv pip install --prerelease=allow sglang
 The selector opens on **B200 · NVFP4 · Low Latency (Single Robot)** (`Amazon-FAR/Ora-NVFP4` on 1× B200). Choose your GPU platform, checkpoint quantization, serving strategy, and optional overlays:
 
 - **Low Latency (Single Robot)** — lowest single-robot action and reasoning latency (6–28 Hz control loop on B200). Enable the **Streaming Session → Streaming + KV Eviction** overlay when running multi-step stateful episodes with selective full-attention KV eviction.
-- **High Throughput (Multi-Robot)** — concurrent multi-robot serving on 1 GPU (4–6+ robots on >= 80 GB GPUs) with `--enable-streaming-session --disable-overlap-schedule --mamba-radix-cache-strategy extra_buffer` enabled by default.
+- **High Throughput (Multi-Robot)** — concurrent multi-robot serving on 1 GPU (4–6+ robots on ≥ 80 GB GPUs) with `--enable-streaming-session --disable-overlap-schedule --mamba-radix-cache-strategy extra_buffer` enabled by default.
 - **Speculative Decoding → DFlash2** — pairs each target checkpoint with its matching block drafter (`Amazon-FAR/Ora-DFlash2-{NVFP4,FP8,BF16}`, `block_size=16`), accelerating both 5-token action chunks and 64-token reasoning turns on B200 and RTX PRO 6000 Blackwell.
 
 A **Verified** badge means that exact platform and command passed live serving, accuracy parity, and latency gates on that hardware (B200 SM 10.0 and RTX PRO 6000 Blackwell SM 12.0). **Not Verified** means the command is an architecture-matched starting point that has not yet been benchmarked on that GPU.
@@ -209,7 +209,7 @@ All six target GPUs run single-GPU (`TP=1`). Choose the checkpoint precision and
       <td style={{padding: "10px 12px"}}>SM 10.0 · 192 GB</td>
       <td style={{padding: "10px 12px"}}><strong>NVFP4</strong>, FP8, BF16 + DFlash2</td>
       <td style={{padding: "10px 12px"}}><code>trtllm_mha</code>, <code>cutedsl</code> GDN, <code>fa4</code> ViT</td>
-      <td style={{padding: "10px 12px"}}>Single-robot 27.8 Hz; 6 concurrent robots at 6.41 Hz</td>
+      <td style={{padding: "10px 12px"}}>Single-robot 27.8 Hz; 6 robots @ 6 Hz (<code>real</code>) / 8 stations @ 6 Hz (<code>abc-sim</code>)</td>
       <td style={{padding: "10px 12px"}}>Verified</td>
     </tr>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
@@ -217,7 +217,7 @@ All six target GPUs run single-GPU (`TP=1`). Choose the checkpoint precision and
       <td style={{padding: "10px 12px"}}>SM 12.0 · 96 GB</td>
       <td style={{padding: "10px 12px"}}><strong>NVFP4</strong>, FP8, BF16 + DFlash2</td>
       <td style={{padding: "10px 12px"}}><code>flashinfer</code> attn, <code>triton</code> GDN, <code>fa4</code> ViT, <code>cuda_vmm</code>, <code>flashinfer_cutedsl</code> FP4</td>
-      <td style={{padding: "10px 12px"}}>Single-robot 78.1 ms (12.8 Hz); 2 concurrent 6 Hz robots</td>
+      <td style={{padding: "10px 12px"}}>Single-robot 78.1 ms (12.8 Hz); 2 robots @ 6 Hz (<code>real</code>) / 3 stations @ 6 Hz (<code>abc-sim</code>)</td>
       <td style={{padding: "10px 12px"}}>Verified</td>
     </tr>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
@@ -584,14 +584,196 @@ decode latency (cuda): 0.898 ms   # H2D + decode + D2H p50 (0.880 ms on-device, 
 
 </Accordion>
 
+### 3.3 Real-robot YAM box deployment and deterministic session isolation
+
+In [`amazon-far/Ora`](https://github.com/amazon-far/Ora), real-robot control splits across two hosts: a GPU host serves the model using the `real` camera preset (`540×960` top + `2× 360×640` wrists), while the YAM control box (wired to the bimanual arms over CAN adapters and three RealSense cameras) runs the real station and web UI (`http://127.0.0.1:8770`) over an SSH tunnel. Hold the arms and keep the grippers clear whenever starting or stopping the station.
+
+On the **YAM box** (one-time setup that binds CAN adapters and RealSense camera serial numbers into `playground.env`):
+
+```bash Command
+scripts/playground_setup.sh --real
+```
+
+On the **GPU host** (from an `amazon-far/Ora` checkout; `--precision` accepts `fp8`, `mixed` for NVFP4/FP8 on Blackwell, or `bf16`; omit `--setup` on subsequent runs):
+
+```bash Command
+scripts/playground.sh --setup --preset real --engine sglang --precision mixed \
+  --gpus 0 --stations 0 --no-prewarm
+```
+
+On the **YAM box**, open the WebSocket tunnel in one terminal and launch the real station in a second terminal:
+
+```bash Command
+# Terminal 1 (YAM box): forward the model WebSocket port
+ssh -N -L 18371:127.0.0.1:18371 <gpu-node>
+
+# Terminal 2 (YAM box): launch the real station and UI (http://127.0.0.1:8770)
+scripts/playground.sh --preset real --station-adapter yam_real --model ws://127.0.0.1:18371
+```
+
+For standalone multi-robot fleets without the playground web UI, `amazon-far/Ora`'s `serving/sglang/run.sh ... --yam-ports 8202-8207` starts one HTTP bridge per robot (`GET /health`, `POST /reset`, `POST /act`), converting camera observations into policy inputs and returning five 14-joint targets at 30 Hz over a Unix socket to the shared SGLang engine.
+
+#### Verifying deterministic multi-client session isolation
+
+To confirm zero cross-robot leakage of Gated DeltaNet recurrent states, full-attention KV caches, or M-RoPE positions under concurrent serving, launch SGLang with batch-invariant deterministic settings (`--enable-deterministic-inference --enable-streaming-session --disable-overlap-schedule --mamba-radix-cache-strategy no_buffer --mamba-ssm-dtype float32 --page-size 1 --attention-backend flashinfer --linear-attn-backend triton --random-seed 970`, or `--deterministic` on `amazon-far/Ora`'s WebSocket server) and run `isolation_test.py` to compare every client's solo transcript against its concurrent transcript:
+
+```bash Command
+PYTHONPATH="$PWD:$PWD/serving/sglang" envs/sglang/.venv/bin/python \
+  serving/sglang/scripts/isolation_test.py ws://127.0.0.1:18060 --clients 4
+```
+
+Native SGLang passes deterministic solo-vs-concurrent isolation with **100.00% bit-exact parity** on both B200 (`1,770 / 1,770` tokens across `Ora-BF16`, `Ora-FP8`, and `Ora-NVFP4` at `C=4` and `C=6`) and RTX PRO 6000 Blackwell (`376 / 376` tokens on `Ora-NVFP4` at `C=4`), even when clients in the same batch mix eviction with deferred `<think>` retention (see [Section 4.6](#4-6-accuracy-parity-deterministic-session-isolation-and-multi-cycle-memory-soak)).
+
+### 3.4 Headless ABC simulation, tabletop reasoning, and browser playground (`abc-rigor`)
+
+Ora evaluates closed-loop 30 Hz MuJoCo control via its `ora/external/abc-rigor` submodule using the `abc-sim` camera preset (`3× 450×600` JPEG q85, 798 visual tokens). Run the commands below from an `amazon-far/Ora` checkout on an x86-64 Linux GPU host with CUDA 13:
+
+```bash Command
+git clone --branch main https://github.com/amazon-far/Ora.git
+cd Ora
+export UV_CACHE_DIR="$PWD/.cache/uv"
+export TMPDIR=/tmp
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export ABC_MJB_CACHE="$PWD/.cache/abc-scenes"
+```
+
+1. **Single-trial smoke test (`put_plastic_bottles_in_bin`, seed 0):** Choose `precision=fp8`, `bf16`, or `mixed` (NVFP4/FP8 on Blackwell), set up the station, and score one trial (`outputs/abc/$precision/put_plastic_bottles_in_bin/seed-000.json`):
+
+```bash Command
+precision=fp8
+scripts/playground_setup.sh --sglang --precision "$precision"
+PYTHONPATH="$PWD" envs/abc-sim/.venv/bin/python -c \
+  'from ora.playground.stations.backgrounds import catalog, ensure_package; catalog(ensure_package())'
+scripts/playground.sh --prefix abc --precision "$precision" --no-view --no-prewarm \
+  --gpus 0 --station-gpus 0 --stations 1 --max-clients 1 \
+  --station-port 8800 --port 8780
+
+PYTHONPATH="$PWD:$PWD/ora/external/abc-rigor" envs/abc-sim/.venv/bin/python \
+  -m ora.playground.suite "outputs/abc/$precision" --model 18371 --stations 8800 \
+  --tasks '^put_plastic_bottles_in_bin$' --seeds 0
+```
+
+2. **Full 29-task × 20-seed ABC suite (580 trials) and 8-GPU B200 scaling (96 stations):** Published post-RL references are **72.6%** (421/580, up from 45.3% pre-RL) in BF16 and **69.0%** (400/580) in FP8.
+
+```bash Command
+# Single-GPU full 580-trial suite (reuses the running station above):
+PYTHONPATH="$PWD:$PWD/ora/external/abc-rigor" envs/abc-sim/.venv/bin/python \
+  -m ora.playground.suite "outputs/abc/$precision" --model 18371 --stations 8800
+
+# 8× B200 parallel evaluation (12 stations/GPU = 96 concurrent stations):
+scripts/playground.sh --stop --prefix abc
+gpus=0,1,2,3,4,5,6,7
+scripts/playground.sh --prefix abc --precision "$precision" --no-view --no-prewarm \
+  --gpus "$gpus" --station-gpus "$gpus" --stations 96 --max-clients 12 \
+  --station-port 8800 --port 8780
+PYTHONPATH="$PWD:$PWD/ora/external/abc-rigor" envs/abc-sim/.venv/bin/python \
+  -m ora.playground.suite "outputs/abc/$precision" --model 18371 --stations 8800-8990:2
+```
+
+3. **Tabletop reasoning suites (75 tasks × 20 seeds = 1,500 trials):** Pass `--suite v1`, `--suite games_v4`, or `--suite puzzles_v1` to `ora.playground.suite` using a separate output directory per suite (published post-RL reference: **36.2%**, 543/1,500, 49/75 tasks solved, up from 10.5% pre-RL; combined 104 tasks: **46.3%**). Stop the simulation servers with `scripts/playground.sh --stop --prefix abc` before switching precision or running LMMS benchmarks.
+
+4. **Interactive browser simulation playground:** Runs the model server, MuJoCo station(s), and web UI on one GPU host (`ssh -N -L 18770:127.0.0.1:8770 <gpu-node>`, then open `http://127.0.0.1:18770`):
+
+```bash Command
+# Single-GPU single-station playground (omit --setup on later runs):
+scripts/playground.sh --setup --gpus 0 --stations 1
+
+# Multi-GPU multi-visitor deployment (4 GPUs, 16 stations, 4 stations/GPU):
+scripts/playground.sh --stop
+scripts/playground.sh --precision mixed --gpus 0,1,2,3 --stations 16 \
+  --station-gpus 0,1,2,3 --max-clients 16 --sim-clock lockstep
+```
+
+In `amazon-far/Ora`'s legacy overlay, Blackwell hosts had to enable `PLAYGROUND_ENGINE_PROFILE=fast` and still keep the NVFP4 drafter's tail and append CUDA graphs disabled because they faulted under concurrent load. Native SGLang ([sglang#59852](https://github.com/sgl-project/sglang/pull/59852)) supersedes `PLAYGROUND_ENGINE_PROFILE=fast` out of the box and runs concurrent `Ora-NVFP4 + Ora-DFlash2-NVFP4` with all CUDA graphs enabled and zero CUDA illegal memory access (IMA) faults up to `C=12` on B200 and `C=6` on RTX PRO 6000 Blackwell.
+
+### 3.5 General VLM benchmarks (`lmms-eval`) and training / RL note
+
+Ora evaluates general vision-language and spatial reasoning across **9 benchmarks (15,923 examples across 22 splits, thinking off)**: ERQA, RoboSpatial-Home, EmbSpatial-Bench, BLINK, CV-Bench, RealWorldQA, MMMU val, MMBench EN dev, and OCRBench (published BF16 macro average: **65.5%** post-RL vs. **70.3%** `Qwen/Qwen3.5-9B` base and **64.2%** pre-RL).
+
+Because Ora appends 4,098 action and control tokens (`248077..252174`) after Qwen3.5's 248,077-token base vocabulary, text-only VLM evaluations mask logits at index `>= 248077` so replies stay strictly within the text vocabulary. Launch SGLang with `--enable-custom-logit-processor` (using any Deployment recipe above without `--enable-streaming-session`) and pass `OraTextLogitProcessor` to `/v1/chat/completions`. Unlike `amazon-far/Ora`'s legacy single-request wrapper (`max_running_requests=1`, `concurrency=1`), native SGLang serves batched concurrent requests (`num_concurrent=16..32`) directly over `/v1/chat/completions`.
+
+<Accordion title="Mask action tokens on /v1/chat/completions with OraTextLogitProcessor (Python)">
+
+```python Example
+import base64
+from pathlib import Path
+import requests
+from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
+
+BASE_URL = "http://localhost:30000"
+TEXT_VOCABULARY_SIZE = 248077  # Mask <|action_0..4095|>, <|robot_task_done|>, <|action_mask|>
+
+
+class OraTextLogitProcessor(CustomLogitProcessor):
+    """Restrict generation to Ora's 248,077-token text vocabulary."""
+
+    supports_uncommitted_output_ids = True
+
+    def __call__(self, logits, custom_param_list=None):
+        if not custom_param_list:
+            return logits
+        for row, params in enumerate(custom_param_list):
+            cutoff = (params or {}).get("text_vocabulary_size")
+            if cutoff is not None:
+                logits[row, ..., cutoff:] = -float("inf")
+        return logits
+
+
+image_b64 = base64.b64encode(Path("scene.jpg").read_bytes()).decode("ascii")
+
+payload = {
+    "model": "Amazon-FAR/Ora-BF16",
+    "messages": [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
+                },
+                {"type": "text", "text": "Which object is closest to the left gripper?"},
+            ],
+        }
+    ],
+    "max_tokens": 128,
+    "chat_template_kwargs": {"enable_thinking": False},
+    "custom_logit_processor": OraTextLogitProcessor.to_str(),
+    "custom_params": {"text_vocabulary_size": TEXT_VOCABULARY_SIZE},
+}
+
+resp = requests.post(f"{BASE_URL}/v1/chat/completions", json=payload, timeout=60)
+resp.raise_for_status()
+print(resp.json()["choices"][0]["message"]["content"])
+```
+
+</Accordion>
+
+To run `amazon-far/Ora`'s official LMMS harness (`--precision` accepts `bf16`, `fp8`, or `mixed`):
+
+```bash Command
+# One-example ERQA smoke test (add --setup on first run):
+CUDA_VISIBLE_DEVICES=0 bash scripts/eval/run_ora_lmms_eval.sh \
+  --setup --backend sglang --precision bf16 --startup-timeout 2400 \
+  --tasks erqa --limit 1 --output-dir outputs/lmms/sglang-bf16-erqa
+
+# Full 9-benchmark suite (15,923 examples across 22 splits):
+CUDA_VISIBLE_DEVICES=0 bash scripts/eval/run_ora_lmms_eval.sh \
+  --backend sglang --precision bf16 --startup-timeout 2400 \
+  --output-dir outputs/lmms/sglang-bf16
+```
+
+**Training and on-policy RL (Miles):** Training and RL scripts in `amazon-far/Ora` are currently marked *Coming soon*. Native SGLang ([sglang#59852](https://github.com/sgl-project/sglang/pull/59852)) already provides the multi-session selective KV eviction and gapped M-RoPE rollout backend natively without Ora's 110 KB SGLang patch or 18-file runtime overlay.
+
 ## 4. Benchmarks
 
-Measurements below ran on two verified Blackwell platforms using the exact recipes in the Deployment panel above against held-out real 3-camera YAM observations (`base_0_rgb 960×540` + `2× wrist 640×360` JPEG q85, 950 visual tokens + ~119 text/state tokens = ~1,069 prefill tokens; 5-token action chunks and 64-token reasoning turns at `131,072` context):
+Measurements below ran on two verified Blackwell platforms using the recipes in the Deployment panel above against held-out 3-camera YAM observations in both official camera presets: **`real`** (`base_0_rgb 540×960` + `2× wrist 360×640` JPEG q85, 950 visual tokens / ~1,069 prefill tokens) and **`abc-sim`** (`3× 450×600` JPEG q85 → `3× (1,28,38)`, 798 visual tokens / ~915–917 prefill tokens), evaluating 5-token action chunks and 64-token reasoning turns at `131,072` context:
 
 - **NVIDIA B200 (SM 10.0, 192 GB):** 183,359 MiB HBM3e, CUDA 13.4, PyTorch 2.15.0, FlashInfer 0.7.7, Triton 3.9.0.
 - **NVIDIA RTX PRO 6000 Blackwell (SM 12.0, 96 GB):** 97,887 MiB GDDR7, CUDA 13.0, PyTorch 2.14.1, FlashInfer 0.7.7 (`sm120f`), `sglang-kernel 0.4.12`, Triton 3.8.0.
 
-### Single-robot latency (B200 SM100, batch 1)
+### 4.1 Single-robot latency (real and abc-sim) vs. TensorRT-LLM and legacy SGLang
+
+#### B200 (SM100) — `real` preset (batch 1)
 
 Measured over 35 steady-state action turns and 12 reasoning turns. Published B200 TensorRT-LLM BF16 + DFlash2 numbers (`ora-omni.github.io`) are shown for reference.
 
@@ -692,7 +874,90 @@ Measured over 35 steady-state action turns and 12 reasoning turns. Published B20
   </tbody>
 </table>
 
-### Single-robot latency and 131K-context VRAM (RTX PRO 6000 Blackwell SM120)
+#### B200 (SM100) — `abc-sim` preset (batch 1)
+
+Single-station (`C=1`) latency on the `abc-sim` camera geometry (`3× 450×600` JPEG q85, 798 visual tokens, mean 914.6 prefill tokens; 35 action turns and 12 64-token `<think>` turns after warmup). Resizing 16:9 YAM frames to 4:3 `abc-sim` probes slightly lowers speculative acceptance (`tau` `5.06–5.48` vs. `6.58–6.98` on native 16:9 `real` frames).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "28%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "8%"}} />
+    <col style={{width: "12%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Configuration (1× B200, <code>abc-sim</code>)</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p99</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Reasoning decode p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Reasoning E2E p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>tau</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Peak VRAM</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-BF16</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>47.33 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>55.31 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>183.06 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>218.12 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>151,545 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-BF16 + Ora-DFlash2-BF16</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>43.04 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>54.64 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>64.68 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>100.19 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>5.48</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>153,699 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>43.20 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>44.60 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>176.01 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>208.63 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>151,301 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-FP8 + Ora-DFlash2-FP8</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>39.67 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>49.66 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>58.76 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>92.95 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>5.40</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>153,765 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>41.13 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>44.89 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>151.01 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>182.69 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>151,423 MiB</td>
+    </tr>
+    <tr>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-NVFP4 + Ora-DFlash2-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>38.57 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>54.80 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>60.52 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>94.09 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>5.06</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>154,115 MiB</td>
+    </tr>
+  </tbody>
+</table>
+
+#### RTX PRO 6000 Blackwell (SM120) — `real` preset and 131K-context VRAM
 
 Measured with `SGLANG_VIT_ENABLE_CUDA_GRAPH=1`, `SGLANG_VLM_CACHE_SIZE_MB=0`, `--attention-backend flashinfer`, `--linear-attn-prefill-backend triton`, `--linear-attn-decode-backend triton`, `--mm-attention-backend fa4`, `--mm-preprocessing-device cuda`, `--mm-feature-transport cuda_vmm`, `--mm-preprocess-cache-size-mb 0`, `--context-length 131072`, `--max-total-tokens 131072`, `--max-running-requests 8`, `--cuda-graph-max-bs-decode 8`, `--disable-radix-cache`, and `--fp4-gemm-backend flashinfer_cutedsl` (NVFP4).
 
@@ -816,173 +1081,962 @@ SGLang beats Ora's published RTX PRO 6000 TensorRT-LLM reference (`135 ms` / `41
 
 Standalone `Ora-NVFP4` (`82.67–83.84 ms` E2E, `77.23 ms` model-only, `20.4–21.3 GB` VRAM) and `Ora-FP8` (`106.92–108.67 ms` E2E, `22.4–23.3 GB` VRAM) beat TRT-LLM's `97 ms` / `135 ms` even without speculative decoding, keeping action-turn latency below budget when discrete action tokens see low speculative acceptance. With `Ora-DFlash2-NVFP4`, GPU model time drops to `66.60 ms` (`1.46×` faster than TRT-LLM's `97 ms` `graph_ms`), reasoning decode accelerates `3.41×` (`418.6 → 123.8 ms`), and total 131K-context VRAM (`27.6 GB`) remains below both TRT-LLM (`30 GB`) and the 32 GB RTX 5090 ceiling.
 
-### Multi-robot concurrent streaming (1× B200, selective KV eviction)
+#### RTX PRO 6000 Blackwell (SM120) — `abc-sim` preset vs. Ora SGLang `fast` profile
 
-Measured using the **High Throughput (Multi-Robot)** recipe (`--enable-streaming-session --disable-overlap-schedule --mamba-radix-cache-strategy extra_buffer`, `attention_eviction=True`, `evict_attention_to=0`, 16 steps/robot). `Ora-NVFP4` sustains 6 concurrent robots at 6.41 Hz/robot (`38.46` aggregate steps/s) with even p99 (`158.93 ms`) below the 166.7 ms 6 Hz real-time budget.
+Head-to-head single-station (`C=1`) comparison on the `abc-sim` camera preset (`3× 450×600` JPEG q85, 798 visual tokens, 917 prefill tokens; 35 action turns and 12 64-token `<think>` turns) against Ora's published RTX PRO 6000 SGLang `fast` profile (`125 ms`, `docs/launch-sim-playground.md`). Native SGLang `Ora-NVFP4 + Ora-DFlash2-NVFP4` reaches **`72.72 ms`** standalone and **`81.09 ms`** under streaming KV eviction (**1.54×–1.72× faster** than Ora's published `125 ms` `fast` reference).
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
-    <col style={{width: "16%"}} />
-    <col style={{width: "12%"}} />
-    <col style={{width: "15%"}} />
-    <col style={{width: "15%"}} />
-    <col style={{width: "15%"}} />
-    <col style={{width: "14%"}} />
+    <col style={{width: "28%"}} />
     <col style={{width: "13%"}} />
-  </colgroup>
-  <thead>
-    <tr style={{borderBottom: "2px solid #d55816"}}>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Checkpoint</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Robots (C)</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p50</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p99</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Aggregate steps/s</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Per-robot Hz</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>6 Hz budget</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
-      <td style={{padding: "10px 12px"}}><code>Ora-BF16</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>1 / 2 / 4</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>53.5 / 87.4 / 136.6 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>54.6 / 90.9 / 137.7 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>18.7 / 22.7 / 28.5</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>18.7 / 11.3 / 7.12</td>
-      <td style={{padding: "10px 12px"}}>Pass (4 robots)</td>
-    </tr>
-    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
-      <td style={{padding: "10px 12px"}}><code>Ora-BF16</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>6</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>183.49 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>191.56 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>32.06</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>5.34 Hz</td>
-      <td style={{padding: "10px 12px"}}>Over budget</td>
-    </tr>
-    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
-      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>1 / 2 / 4</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>49.9 / 80.5 / 121.4 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>50.8 / 88.8 / 123.5 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>19.9 / 24.6 / 31.9</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>19.9 / 12.3 / 7.97</td>
-      <td style={{padding: "10px 12px"}}>Pass (4 robots)</td>
-    </tr>
-    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
-      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>6</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>165.36 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>171.93 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>35.75</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>5.96 Hz</td>
-      <td style={{padding: "10px 12px"}}>p50 only</td>
-    </tr>
-    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
-      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>1 / 2 / 4</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>46.5 / 74.4 / 112.5 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>47.3 / 84.6 / 114.6 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>21.3 / 26.4 / 34.3</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>21.3 / 13.2 / 8.56</td>
-      <td style={{padding: "10px 12px"}}>Pass (4 robots)</td>
-    </tr>
-    <tr>
-      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-NVFP4</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>6</td>
-      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>152.48 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>158.93 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>38.46</td>
-      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>6.41 Hz</td>
-      <td style={{padding: "10px 12px", fontWeight: 600}}>Pass (p99)</td>
-    </tr>
-  </tbody>
-</table>
-
-### Multi-robot concurrency (1× RTX PRO 6000 Blackwell SM120)
-
-Measured over 10 concurrent waves per level (`real` 3-camera preset, 5-token action turns). On a single workstation GPU, both `Ora-NVFP4` and `Ora-FP8` run 2 concurrent robots within the 6 Hz (`<= 166.7 ms`) budget, and 4-robot `Ora-NVFP4` (`201.69 ms` p50, `19.46 steps/s`) beats Ora's published H200 SGLang FP8 4-robot latency (`224 ms` p50).
-
-<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
-  <colgroup>
-    <col style={{width: "16%"}} />
+    <col style={{width: "11%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "8%"}} />
     <col style={{width: "12%"}} />
-    <col style={{width: "14%"}} />
-    <col style={{width: "14%"}} />
-    <col style={{width: "16%"}} />
-    <col style={{width: "14%"}} />
-    <col style={{width: "14%"}} />
   </colgroup>
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Checkpoint</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Robots (C)</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Configuration (1× RTX PRO 6000, <code>abc-sim</code>)</th>
       <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p50</th>
       <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Action p99</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Aggregate steps/s</th>
-      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Within 6 Hz</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Reasoning decode p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Reasoning E2E p50</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>tau</th>
       <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Peak VRAM</th>
     </tr>
   </thead>
   <tbody>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
-      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>1</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>82.67 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>83.23 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>12.08</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>100.0%</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>19.85 GiB</td>
+      <td style={{padding: "10px 12px"}}><em>Ref: Ora RTX PRO 6000 SGLang <code>fast</code> (published)</em></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}><em>125.0 ms</em></td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
     </tr>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
-      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-NVFP4</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>2</td>
-      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>129.19 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>245.15 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>14.11</td>
-      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>90.0%</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>19.85 GiB</td>
+      <td style={{padding: "10px 12px"}}><code>Ora-BF16</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>118.35 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>120.05 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>704.97 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>779.21 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>27.68 GiB</td>
     </tr>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
-      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>4</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>201.69 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>205.75 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>19.46</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>~5.0 Hz/robot</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>19.85 GiB</td>
+      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>100.21 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>101.17 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>686.85 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>743.63 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>21.21 GiB</td>
     </tr>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
-      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>1</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>106.92 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>107.89 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>9.34</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>100.0%</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>21.74 GiB</td>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-FP8 + Ora-DFlash2-FP8</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>86.28 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>110.40 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>196.68 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>267.37 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>5.12</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>28.77 GiB</td>
     </tr>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
-      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>2</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>161.91 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>166.71 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>12.19</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>95.0%</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>21.74 GiB</td>
+      <td style={{padding: "10px 12px"}}><code>Ora-NVFP4</code> (plain)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>78.40 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>80.58 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>425.77 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>477.98 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>—</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>19.56 GiB</td>
     </tr>
     <tr>
-      <td style={{padding: "10px 12px"}}><code>Ora-FP8</code></td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>4</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>242.33 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>247.96 ms</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>16.23</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>~4.1 Hz/robot</td>
-      <td style={{textAlign: "right", padding: "10px 12px"}}>21.74 GiB</td>
+      <td style={{padding: "10px 12px", fontWeight: 600}}><code>Ora-NVFP4 + Ora-DFlash2-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>72.72 ms (81.1 ms evict)</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>90.61 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>143.17 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>200.72 ms</td>
+      <td style={{textAlign: "right", padding: "10px 12px"}}>5.12</td>
+      <td style={{textAlign: "right", padding: "10px 12px", fontWeight: 600}}>27.00 GiB</td>
     </tr>
   </tbody>
 </table>
 
-### Accuracy parity, selective eviction fidelity, and 50-step memory soak
+<Note>
+**Published NVIDIA H200 upstream reference (not yet verified on native SGLang; H200 remains Not Verified in the Deployment selector):** In `amazon-far/Ora`, TensorRT-LLM FP8 (`131K` ctx, `real` preset) reports **57 ms** action median and **40 GB** VRAM, while Ora's legacy patched SGLang (`0.5.23+miles.de700e69`, `16K` ctx, FP8, `real`) reports plain action p50 of **126 / 163 / 190 / 224 / 290 ms** for **1 / 2 / 3 / 4 / 6** robots, legacy DFlash2 action p50 of **165 / 205 / 344 ms** for **1 / 2 / 6** robots (reflecting an older `+36–40 ms` action-turn overhead removed in native SGLang), and reasoning latency dropping from **589 ms → 254 ms** (`6.07` average accepted tokens).
+</Note>
+
+### 4.2 Multi-robot shared-GPU scaling (B200 and RTX PRO 6000)
+
+All concurrency sweeps below run closed-loop 100%-duty-cycle streaming eviction (`StreamingSession(streaming=True, attention_eviction=True, evict_attention_to=0)`, explicit gapped M-RoPE, 2 warmup + 16 measured 5-token action steps per robot, verified `max_cached_tokens == 0` and **0 errors / 0 CUDA IMA** across every row — including concurrent `Ora-NVFP4 + Ora-DFlash2-NVFP4` and `Ora-FP8 + Ora-DFlash2-FP8` with all drafter CUDA graphs enabled).
+
+#### 1× B200 (SM100) — `real` preset (`C = 1..16`, 950 visual tokens / ~1,069 prefill tokens)
+
+On `real`, `Ora-NVFP4` sustains **6 concurrent robots at `6.60 Hz/robot` (`39.59 steps/s`, `141.40 ms` p50)** and scales to **`50.18 steps/s`** at `C=16` (`Ora-FP8`: `38.23 steps/s` / `6.37 Hz/bot` at `C=6`, `45.08 steps/s` at `C=16`; `Ora-BF16`: `39.57 steps/s` at `C=16`; peak VRAM `151,187–158,259 MiB`).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "28%"}} />
+    <col style={{width: "7%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "13%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "9px 10px", fontWeight: 700}}>Configuration (1× B200, <code>real</code>)</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>C</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Action p50</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Action p99</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Agg steps/s</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Hz / bot</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>% ≤ 166.7 ms</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>47.18 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>48.01 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>18.99</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>18.99</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>2</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>71.51 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>87.04 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>26.80</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>13.40</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>4</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>109.48 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>139.68 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>35.13</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>8.78</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>6</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>141.40 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>201.36 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>39.59</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>6.60</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>78.1%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>176.87 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>216.48 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>43.90</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>5.49</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>12.5%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>12</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>243.41 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>274.19 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>48.01</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4.00</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>2.6%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>16</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>313.64 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>351.49 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>50.18</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>3.14</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>0.4%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-NVFP4 + DFlash2-NVFP4</code> (0 IMA)</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>48.96 / 76.12 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>60.26 / 94.83 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>17.99 / 25.01</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>17.99 / 12.51</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% / 100.0%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-NVFP4 + DFlash2-NVFP4</code> (0 IMA)</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>110.63 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>179.15 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>33.27</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8.32</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>96.9%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-NVFP4 + DFlash2-NVFP4</code> (0 IMA)</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>6 / 8</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>147.16 / 178.04 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>251.52 / 308.72 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>35.77 / 42.24</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>5.96 / 5.28</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>68.8% / 36.7%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>50.71 / 75.94 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>52.40 / 102.39 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>17.61 / 24.36</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>17.61 / 12.18</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% / 100.0%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4 / 6</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>117.88 / 150.78 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>147.62 / 187.11 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>32.31 / 38.23</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8.08 / 6.37</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% / 81.2%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8 / 12 / 16</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>193.08 / 264.66 / 343.86</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>227.15 / 297.03 / 399.09</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>39.91 / 44.78 / 45.08</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4.99 / 3.73 / 2.82</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>6.2% / 0.5% / 0.0%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-FP8 + DFlash2-FP8</code> (0 IMA)</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>49.93 / 76.24 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>72.79 / 101.19 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>16.86 / 23.83</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>16.86 / 11.91</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% / 100.0%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-FP8 + DFlash2-FP8</code> (0 IMA)</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4 / 6 / 8</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>123.40 / 152.67 / 185.01</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>168.17 / 242.95 / 343.48</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>30.93 / 34.67 / 38.68</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>7.73 / 5.78 / 4.83</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>96.9% / 64.6% / 26.6%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-BF16</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2 / 4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>53.41 / 83.17 / 130.90</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>56.76 / 88.33 / 171.38</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>16.84 / 23.55 / 29.59</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>16.84 / 11.77 / 7.40</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% / 100.0% / 96.9%</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px"}}><code>Ora-BF16</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>6 / 8 / 12 / 16</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>172.77 / 216.13 / 306.12 / 398.28</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>206.31 / 283.03 / 436.75 / 475.81</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>33.96 / 35.98 / 37.77 / 39.57</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>5.66 / 4.50 / 3.15 / 2.47</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>25.0% / 0.8% / 0.5% / 0.0%</td>
+    </tr>
+  </tbody>
+</table>
+
+#### 1× B200 (SM100) — `abc-sim` preset (`C = 1..16`, 798 visual tokens / ~917 prefill tokens)
+
+On `abc-sim`, `Ora-NVFP4` sustains **8 concurrent stations at `6.08 Hz/station` (`48.61 steps/s`, `157.25 ms` p50)**, delivers **`52.95 steps/s` at `C=12`** (matching Ora's 12 stations/B200 headless evaluation layout = 96 stations across 8 GPUs), and peaks at **`56.40 steps/s`** at `C=16`. Concurrent `Ora-NVFP4 + Ora-DFlash2-NVFP4` runs cleanly through `C=12` (`50.22 steps/s`) with **0 CUDA IMA** (peak VRAM `155,753–161,675 MiB`).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "28%"}} />
+    <col style={{width: "8%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "11%"}} />
+    <col style={{width: "12%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "9px 10px", fontWeight: 700}}>Configuration (1× B200, <code>abc-sim</code>)</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>C</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Action p50 (ms)</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Action p99 (ms)</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Agg steps/s</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Hz / stn</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>% ≤ 166.7 ms</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2 / 4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>44.67 / 66.23 / 105.08</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>45.72 / 86.14 / 128.46</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>19.95 / 28.08 / 36.84</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>19.95 / 14.04 / 9.21</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% / 100.0% / 100.0%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>6 / 8</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>130.84 / 157.25</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>193.93 / 193.45</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>43.94 / 48.61</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>7.32 / 6.08</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>95.8% / 68.8%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}><code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>12 / 16</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>219.25 / 278.69</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>277.57 / 320.25</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>52.95 / 56.40</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4.41 / 3.52</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>3.6% / 1.6%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-NVFP4 + DFlash2-NVFP4</code> (0 IMA)</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>44.75 / 96.91</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>57.14 / 174.67</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>18.74 / 36.97</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>18.74 / 9.24</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% / 96.9%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-NVFP4 + DFlash2-NVFP4</code> (0 IMA)</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>6 / 8 / 12</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>133.66 / 155.59 / 201.56</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>212.21 / 294.85 / 389.52</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>41.76 / 43.67 / 50.22</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>6.96 / 5.46 / 4.18</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>86.5% / 64.8% / 20.3%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2 / 4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>47.82 / 69.93 / 109.08</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>51.04 / 94.33 / 250.15</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>18.45 / 26.35 / 32.97</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>18.45 / 13.18 / 8.24</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% / 100.0% / 95.3%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>6 / 8 / 12 / 16</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>138.47 / 168.10 / 237.60 / 299.85</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>178.91 / 205.27 / 296.84 / 345.92</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>41.51 / 45.30 / 49.13 / 52.13</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>6.92 / 5.66 / 4.09 / 3.26</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>92.7% / 35.9% / 2.6% / 1.2%</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>Ora-BF16</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2 / 4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>50.35 / 76.17 / 118.78</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>51.70 / 102.39 / 149.27</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>17.90 / 24.60 / 32.07</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>17.90 / 12.30 / 8.02</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% / 100.0% / 100.0%</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px"}}><code>Ora-BF16</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>6 / 8 / 12 / 16</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>154.62 / 198.00 / 270.84 / 355.05</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>186.05 / 397.97 / 315.40 / 403.45</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>37.89 / 37.33 / 43.48 / 44.58</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>6.32 / 4.67 / 3.62 / 2.79</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>81.2% / 3.1% / 0.5% / 0.0%</td>
+    </tr>
+  </tbody>
+</table>
+
+#### 1× RTX PRO 6000 Blackwell (SM120) — `abc-sim` and `real` presets (`C = 1..8`)
+
+Closed-loop 100%-duty-cycle streaming eviction (`0 ms` client think/render gap; all drafter CUDA graphs ON with **0 CUDA IMA** through `C=6`; peak VRAM stays `< 39 GiB`, under 41% of the 96 GB GPU). On `abc-sim` at `C=4`, zero-think-time saturation reaches **`203.33–204.79 ms` p50 (`19.55 steps/s`)**, which beats Ora's published H200 legacy SGLang FP8 4-robot latency (`224 ms`). In Ora's interactive `sim-clock lockstep` playground (`~170 ms` at 4 stations/GPU), MuJoCo physics and 3-camera rendering introduce inter-step gaps that lower simultaneous GPU queue depth to `~2.5–3.0`, matching our synchronized `C=3` measurement of **`160.73 ms`** in Section 4.3 below.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "30%"}} />
+    <col style={{width: "7%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "13%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "9px 10px", fontWeight: 700}}>Configuration (1× RTX PRO 6000)</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>C</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Action p50</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Action p99</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Agg steps/s</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>% ≤ 166.7 ms</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Peak VRAM</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>abc-sim</code> · <code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>87.19 / 138.88 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>92.64 / 140.10 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>11.42 / 14.39</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0% / 100.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>34,234 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}><code>abc-sim</code> · <code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>4 / 6 / 8</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>204.79 / 277.48 / 358.63</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>227.25 / 289.00 / 360.73</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>19.55 / 21.40 / 22.31</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>0.0% / 0.0% / 0.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>35,182–38,022 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>abc-sim</code> · <code>Ora-NVFP4 + DFlash2</code> (0 IMA)</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>81.09 / 138.47 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>95.92 / 196.45 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>11.94 / 13.78</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% / 96.9%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>29,622–30,124 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>abc-sim</code> · <code>Ora-NVFP4 + DFlash2</code> (0 IMA)</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4 / 6</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>203.33 / 284.81 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>337.81 / 484.58 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>18.95 / 20.56</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>9.4% / 1.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>30,706–32,720 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>abc-sim</code> · <code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2 / 4 / 6</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>108.55 / 163.39 / 234.15 / 319.48</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>109.53 / 168.88 / 236.85 / 321.38</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>9.21 / 12.21 / 17.05 / 18.77</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100% / 93.8% / 0% / 0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>35,032–36,718 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}><code>real</code> · <code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>1 / 2</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>92.00 / 147.91 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>92.86 / 155.13 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>10.87 / 13.48</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0% / 100.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>34,280–34,692 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>real</code> · <code>Ora-NVFP4</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4 / 6 / 8</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>225.90 / 314.36 / 399.42</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>229.82 / 315.54 / 436.39</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>17.67 / 19.10 / 19.90</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>0.0% / 0.0% / 0.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>35,488–38,852 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>real</code> · <code>Ora-NVFP4 + DFlash2</code> (0 IMA)</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>85.83 / 144.65 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>99.56 / 205.81 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>11.16 / 13.35</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% / 93.8%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>29,640–30,154 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}><code>real</code> · <code>Ora-NVFP4 + DFlash2</code> (0 IMA)</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4 / 6</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>222.96 / 318.64 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>386.17 / 575.80 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>17.15 / 17.96</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>3.1% / 2.1%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>31,026–33,298 MiB</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px"}}><code>real</code> · <code>Ora-FP8</code></td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1 / 2 / 4 / 6</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>114.14 / 174.44 / 263.65 / 363.54</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>114.98 / 180.07 / 264.87 / 366.74</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8.76 / 11.50 / 15.17 / 16.48</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100% / 6.2% / 0% / 0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>35,078–37,422 MiB</td>
+    </tr>
+  </tbody>
+</table>
+
+### 4.3 6 Hz real-time pacing SLA: staggered vs. synchronized micro-batching
+
+Under exact 6.0 Hz (`166.7 ms` period) wall-clock pacing, both B200 and RTX PRO 6000 exhibit a sharp **micro-batching phase transition** controlled by single-robot prefill time (`T_prefill`):
+
+- **Underloaded (`166.7 / C > T_prefill`) — phase-staggered arrivals win:** Offsetting robot `i` by `i × 166.7 / C` ms avoids prefill collisions, cutting median latency **1.86×** on B200 `C=4` (`55.37` vs. `103.17 ms`) and by **-42.5 ms / -42.7 ms** on RTX PRO 6000 `C=2` (`99.95` vs. `142.47 ms` `real`; `94.24` vs. `136.90 ms` `abc-sim`), with **100.0% SLA**.
+- **Near saturation (`166.7 / C ≤ T_prefill`) — synchronized lockstep micro-batching flips to win:** Uniform staggering forces back-to-back unbatched `bs=1` prefills that continually preempt decode, whereas firing all `C` robots together amortizes all `C` camera prefills into one joint GPU batch — restoring **100.0% SLA** at **B200 `real` `C=6`** (`127.08 ms` p50 / `155.21 ms` p99 / `161.65 ms` max, `6.02 Hz/bot` vs. `68.9%` staggered) and **RTX PRO 6000 `abc-sim` `C=3`** (`160.73 ms` p50 / `165.04 ms` p99 / `165.79 ms` max, `75/75` vs. `33.3%` staggered).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "30%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "16%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "9px 10px", fontWeight: 700}}>GPU · Preset · Config · C</th>
+      <th style={{textAlign: "left", padding: "9px 10px", fontWeight: 700}}>Arrival</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Service p50</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Service p99</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Deadline p99</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>6 Hz SLA (≤ 166.7 ms)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>B200 · <code>real</code> · <code>Ora-NVFP4</code> · C=4</td>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>Staggered</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>55.37 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>57.60 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>57.94 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0% svc / 100.0% dl</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>real</code> · <code>Ora-NVFP4</code> · C=4</td>
+      <td style={{padding: "8px 10px"}}>Synchronized</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>103.17 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>123.23 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>143.43 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% svc / 100.0% dl</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>real</code> · <code>Ora-NVFP4</code> · C=6</td>
+      <td style={{padding: "8px 10px"}}>Staggered</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>161.18 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>186.21 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>210.67 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>68.9% svc / 51.7% dl</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>B200 · <code>real</code> · <code>Ora-NVFP4</code> · C=6</td>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>Synchronized</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>127.08 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>155.21 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>176.47 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0% svc / 98.3% dl</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>real</code> · <code>Ora-NVFP4</code> · C=8</td>
+      <td style={{padding: "8px 10px"}}>Stag / Sync</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>176.89 / 176.70</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>206.75 / 211.07</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>574.50 / 536.80</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4.2% / 7.5% svc (over)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>real</code> · <code>+DFlash2</code> · C=4</td>
+      <td style={{padding: "8px 10px"}}>Stag / Sync</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>59.44 / 105.84</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>142.12 / 136.67</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>326.32 / 140.47</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>99.2% / 100.0% svc</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>real</code> · <code>+DFlash2</code> · C=6</td>
+      <td style={{padding: "8px 10px"}}>Stag / Sync</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>143.57 / 129.87</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>235.45 / 201.67</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>448.64 / 288.72</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>75.6% / 91.1% svc</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>RTX PRO 6000 · <code>real</code> · C=2</td>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>Staggered</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>99.95 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>154.99 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>155.61 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0% dl (50/50)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · <code>real</code> · C=2</td>
+      <td style={{padding: "8px 10px"}}>Synchronized</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>142.47 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>145.83 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>145.93 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% dl (50/50)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · <code>real</code> · C=3 / 4</td>
+      <td style={{padding: "8px 10px"}}>Synchronized</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>182.10 / 228.40</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>183.34 / 233.02</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>556.21 / 1,700.41</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>0.0% / 0.0% dl (over)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>RTX PRO 6000 · <code>abc-sim</code> · C=2</td>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>Staggered</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>94.24 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>95.30 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>95.25 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0% dl (50/50)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · <code>abc-sim</code> · C=2</td>
+      <td style={{padding: "8px 10px"}}>Synchronized</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>136.90 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>140.14 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>140.47 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.0% dl (50/50)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · <code>abc-sim</code> · C=3</td>
+      <td style={{padding: "8px 10px"}}>Staggered</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>162.61 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>197.17 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>257.36 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>33.3% dl (phase thrash)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>RTX PRO 6000 · <code>abc-sim</code> · C=3</td>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>Synchronized</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>160.73 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>165.04 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>166.14 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0% dl (75/75)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · <code>abc-sim</code> · C=4</td>
+      <td style={{padding: "8px 10px"}}>Stag / Sync</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>196.60 / 196.61</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>216.84 / 197.85</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>940.69 / 916.53</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>3.0% / 0.0% dl (over)</td>
+    </tr>
+  </tbody>
+</table>
+
+*Legend: `svc` = service SLA (`t_done - t_submit ≤ 166.7 ms`); `dl` = deadline SLA (`t_done - t_scheduled ≤ 166.7 ms`). B200 runs 30 paced steps/robot (at `C=6` synchronized, service max is `161.65 ms` and achieved rate is `6.02 Hz/bot`); RTX PRO 6000 runs 25 paced steps/robot on `Ora-NVFP4` plain (`real` `C=3` staggered is `5.3%` dl and `C=4` staggered is `1.0%` dl).*
+
+### 4.4 Mixed 6 Hz action and retained `<think>` head-of-line interference
+
+In realistic multi-robot episodes (`real` preset), robots issue 6 Hz action chunks alongside periodic retained 64-token `<think>` reasoning turns (~3.5% on B200, matching Ora's paper rate of `4.4` plans per 100 action chunks; every 4th turn on Robot 0 on RTX PRO 6000). Under SGLang's prefill-first continuous batching, incoming sibling 3-camera prefills cleanly preempt plain 1-token decode steps so sibling action turns keep **99.4%–100.0% SLA**, while stretching the thinking robot's 64-token E2E across sibling prefills. Adding `Ora-DFlash2` compresses reasoning E2E by **1.33×–2.69×** (and cuts the count of overlapping sibling turns by ~28–33% on B200).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "30%"}} />
+    <col style={{width: "22%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "18%"}} />
+    <col style={{width: "8%"}} />
+    <col style={{width: "9%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "9px 10px", fontWeight: 700}}>GPU · Config · C &amp; Pacing</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Co-tenant Action during <code>&lt;think&gt;</code> p50 / p99</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Co-tenant SLA</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Reasoning 64t E2E p50 / p99</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>tau</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Rsn speedup</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>Ora-NVFP4</code> Plain · C=4 stag</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>56.88 / 105.11 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>471.98 / 475.20 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>—</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1.00×</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>B200 · <code>Ora-NVFP4 + DFlash2</code> · C=4 stag</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>79.34 / 124.37 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>354.93 / 679.13 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4.01</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>1.33×</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>Ora-FP8</code> Plain · C=4 stag</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>59.99 / 122.90 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>525.64 / 554.54 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>—</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1.00×</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>B200 · <code>Ora-FP8 + DFlash2</code> · C=4 stag</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>93.72 / 147.92 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>261.16 / 302.22 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4.45</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>2.01×</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>B200 · <code>Ora-NVFP4</code> Plain · C=6 sync</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>115.65 / 159.90 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>99.4%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1,029.42 / 1,126.44</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>—</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1.00×</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>Ora-NVFP4 + DFlash2</code> · C=6 sync</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>144.40 / 212.65 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>81.2%</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>467.19 / 1,637.00</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>3.41</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>2.20×</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>B200 · <code>Ora-FP8</code> Plain · C=6 sync</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>121.90 / 154.49 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1,186.80 / 1,250.99</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>—</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1.00×</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>Ora-FP8 + DFlash2</code> · C=6 sync</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>157.83 / 222.10 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>59.4%</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>560.85 / 1,668.76</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>3.68</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>2.12×</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>RTX PRO 6000 · <code>Ora-NVFP4</code> Plain · C=2</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.22 / 142.28 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>100.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>846.90 / 849.61 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>—</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1.00×</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · <code>Ora-NVFP4 + DFlash2</code> · C=2</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>116.41 / 225.59 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>88.9% (90.2% all)</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>315.11 / 1,215.78</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>3.82</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>2.69×</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · <code>Ora-NVFP4</code> Plain · C=4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>194.50 / 246.67 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>0.0%</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1,623.76 / 1,722.80</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>—</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1.00×</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · <code>Ora-NVFP4 + DFlash2</code> · C=4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>220.90 / 372.19 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>11.7% (10.4% all)</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>648.59 / 1,226.53</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>5.45</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>2.50×</td>
+    </tr>
+  </tbody>
+</table>
+
+- **Operator rule:** Enable **DFlash2** when running below saturation (**B200 `C ≤ 4`**, where co-tenant action SLA stays **100.0%** while reasoning runs **1.33×–2.01×** faster) or whenever fast `<think>` turnaround matters most. Use **Plain** near saturation (**B200 `C = 6` synchronized** or **RTX PRO 6000 `C = 2` staggered**) when strict sibling action p99 ≤ 166.7 ms takes priority over reasoning latency (because heavier `bs×16` speculative verify steps reduce sibling tail headroom).
+- **Zero DFlash2 + eviction regression:** Controlled B200 `C=1` diagnostics confirm `evict_attention_to=0` and `+16` gapped M-RoPE preserve speculative acceptance (`tau = 5.82` at step 1, `4.00–4.57` at step 15 within a coherent episode; `tau` drops to `2.13` only if synthetic probes jump across 15 unrelated rooms inside one session's GDN state).
+
+### 4.5 Retained full-attention KV context scaling (1K to 32K per robot)
+
+Measured on `Ora-NVFP4` (`real` preset) where each robot holds a unique retained full-attention KV prefix of exact length `L` (verified `cached_tokens == L` on 100% of measured steps; zero cross-robot radix sharing) while evicting each ~1,069-token 3-camera action step back to `L`. Because Ora has only 8 full-attention layers out of 32 (3:1 GDN hybrid), scaling retained per-robot KV **32× (`1K → 32K`)** adds only **`+4.82 ms`** at B200 `C=1`, **`+15.14 ms`** at B200 `C=4` (**100.0% ≤ 166.7 ms** at `4 × 32K = 131,072` resident KV tokens, `+258 MiB` VRAM), and **`+22.5 ms`** (`~0.71 ms / 1K KV`) at RTX PRO 6000 `C=1` (`< 38.9 GiB` VRAM even at `4 × 32K = 128K` resident KV tokens).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "24%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "13%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "9px 10px", fontWeight: 700}}>GPU · Concurrency</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>KV / bot (L)</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Total KV (C×L)</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Action p50 / p99</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Δ p50 vs 1K</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Agg steps/s</th>
+      <th style={{textAlign: "right", padding: "9px 10px", fontWeight: 700}}>Peak VRAM</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>Ora-NVFP4</code> · C=1</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1,024</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1,024</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>47.12 / 48.77 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>baseline</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>18.95</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>159,299 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>Ora-NVFP4</code> · C=1</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8,192</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8,192</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>48.58 / 49.43 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>+1.46 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>18.55</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>159,299 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>Ora-NVFP4</code> · C=1</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>16,384</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>16,384</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>49.71 / 51.01 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>+2.59 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>18.20</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>160,195 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>B200 · <code>Ora-NVFP4</code> · C=1</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>32,768</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>32,768</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>51.94 / 52.72 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>+4.82 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>17.34</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>160,195 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>Ora-NVFP4</code> · C=4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1,024</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4,096</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>112.85 / 141.06 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>baseline</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>33.64</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>160,195 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>Ora-NVFP4</code> · C=4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8,192</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>32,768</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>117.78 / 141.20 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>+4.93 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>33.22</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>160,453 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>B200 · <code>Ora-NVFP4</code> · C=4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>16,384</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>65,536</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>119.40 / 149.03 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>+6.55 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>32.40</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>160,453 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>B200 · <code>Ora-NVFP4</code> · C=4</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>32,768</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>131,072</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>127.99 / 158.47 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>+15.14 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>30.51</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>160,453 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · C=1</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1,024</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1,024</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>90.81 / 91.38 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>baseline</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>11.00</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>37,556 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · C=1</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8,192</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8,192</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>95.11 / 95.46 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>+4.3 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>10.52</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>38,904 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · C=1</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>16,384</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>16,384</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>100.93 / 101.23 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>+10.1 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>9.91</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>38,904 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>RTX PRO 6000 · C=1</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>32,768</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>32,768</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>113.34 / 113.94 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>+22.5 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8.82</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>38,904 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · C=4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>1,024</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>4,096</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>227.25 / 228.29 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>baseline</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>17.63</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>38,454 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · C=4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>8,192</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>32,768</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>246.37 / 248.25 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>+19.1 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>16.24</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>38,904 MiB</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "8px 10px"}}>RTX PRO 6000 · C=4</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>16,384</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>65,536</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>269.26 / 270.47 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>+42.0 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>14.86</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>38,904 MiB</td>
+    </tr>
+    <tr>
+      <td style={{padding: "8px 10px", fontWeight: 600}}>RTX PRO 6000 · C=4</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>32,768</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>131,072</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>316.78 / 347.91 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px", fontWeight: 600}}>+89.5 ms</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>12.54</td>
+      <td style={{textAlign: "right", padding: "8px 10px"}}>38,794 MiB</td>
+    </tr>
+  </tbody>
+</table>
+
+*RTX PRO 6000 measurements used `--max-total-tokens 163840 --mem-fraction-static 0.50` (`4 × 32,768 = 131,072` = `128K` resident tokens in `< 38.9 GiB` VRAM).*
+
+### 4.6 Accuracy parity, deterministic session isolation, and multi-cycle memory soak
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
@@ -1013,6 +2067,10 @@ Measured over 10 concurrent waves per level (`real` 3-camera preset, 5-token act
       <td style={{padding: "10px 12px"}}>61.71% greedy top-1 (253/410), 89.76% BF16-in-top-5 (368/410), matching published 61% / 87% fidelity; 16/16 valid routes, 64/64 valid action continuations, 0 garbage</td>
     </tr>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>Published calibration baselines (<code>amazon-far/Ora</code>)</td>
+      <td style={{padding: "10px 12px"}}>Policy NVFP4 vs. BF16 (82 probes, 410 action tokens): 61% greedy, 87% top-5, 0.09 mean KL; DFlash2 FP8 vs. BF16 (2,310 slots): 86.58% greedy, 99.61% top-5, 0.0328 KL; DFlash2 NVFP4 vs. BF16: 68.57% greedy, 95.89% top-5, 0.2200 KL</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
       <td style={{padding: "10px 12px", fontWeight: 600}}>B200 <code>Ora-DFlash2-BF16</code> lossless parity</td>
       <td style={{padding: "10px 12px"}}>15/15 (100.0%) exact 16-token greedy match; target <code>embed_tokens[248077]</code> (<code>&lt;|action_0|&gt;</code>) preserved bit-exact (top-1 logprob <code>-2.0532429218292236</code>)</td>
     </tr>
@@ -1021,12 +2079,20 @@ Measured over 10 concurrent waves per level (`real` 3-camera preset, 5-token act
       <td style={{padding: "10px 12px"}}>16/16 (100.0%) exact greedy match against eager 4D selective full-attention + continuous PyTorch GDN + gapped M-RoPE for both partial eviction (<code>evict_to=15</code>, mean <code>|Δlogp|=0.0254</code>) and total eviction (<code>evict_to=0</code>, mean <code>|Δlogp|=0.0301</code>)</td>
     </tr>
     <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
-      <td style={{padding: "10px 12px", fontWeight: 600}}>B200 50-step 3-camera eviction soak</td>
-      <td style={{padding: "10px 12px"}}>Latency drift +0.97 ms (<code>Ora-NVFP4</code>) / +2.45 ms (<code>Ora-BF16</code>) vs. +90.15 ms un-evicted; host <code>RssAnon</code> delta +0.35–0.80 MiB; GPU VRAM delta +4–8 MiB</td>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>B200 deterministic session isolation (<code>C=4</code> &amp; <code>C=6</code>)</td>
+      <td style={{padding: "10px 12px"}}><strong>1,770 / 1,770 (100.00%)</strong> bit-exact solo-vs-concurrent token parity (0 diffs, exact <code>cached_tokens</code>) across <code>Ora-BF16</code>, <code>Ora-FP8</code>, and <code>Ora-NVFP4</code> at <code>C=4</code> (236/236, 32/32 steps each) and <code>C=6</code> (354/354, 48/48 steps each) with <code>--enable-deterministic-inference</code> and mixed eviction / deferred <code>&lt;think&gt;</code> (<code>248068</code>) retention</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>SM120 deterministic session isolation (<code>C=4</code>)</td>
+      <td style={{padding: "10px 12px"}}><strong>376 / 376 (100.0%)</strong> tokens and <strong>32 / 32 (100.0%)</strong> turns bit-exact solo-vs-concurrent on <code>Ora-NVFP4</code> with <code>--enable-deterministic-inference</code> (2 retained 32-token <code>&lt;think&gt;</code> turns + 6 evicted action turns per client); default fast mode has 0 cross-session bleed (97.6% token match, expected FP4 batch tie-breaks only)</td>
+    </tr>
+    <tr style={{borderBottom: "1px solid var(--border-color, #e5e7eb)"}}>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>B200 50-step eviction soak &amp; 3-cycle session churn</td>
+      <td style={{padding: "10px 12px"}}>50-step soak drift +0.97 ms (<code>Ora-NVFP4</code>) / +2.45 ms (<code>Ora-BF16</code>) vs. +90.15 ms un-evicted (host <code>RssAnon</code> +0.35–0.80 MiB, VRAM +4–8 MiB). 3-cycle <code>C=4 × 20</code>-step open/evict/<code>close_session</code> churn on <code>Ora-NVFP4</code>: <strong>RssAnon +0.02 MiB</strong> (6,052.39 → 6,052.41 MiB), <strong>VRAM +0 MiB</strong> (160,453 MiB), KV capacity unchanged (2,259,584 tokens), action p50 flat (109.79 → 110.79 → 110.31 ms)</td>
     </tr>
     <tr>
-      <td style={{padding: "10px 12px", fontWeight: 600}}>SM120 50-step 3-camera eviction soak</td>
-      <td style={{padding: "10px 12px"}}>Latency drift -1.71 ms (<code>Ora-NVFP4</code>, 91.45 → 89.74 ms) / -1.53 ms (<code>Ora-FP8</code>, 116.25 → 114.72 ms), <code>cached_tokens</code> locked at 1,074; GPU VRAM delta +2 MiB; scheduler <code>VmRSS</code> delta +37.4 MiB (vs. +791–833 MiB un-evicted); 10-step <code>Ora-NVFP4 + Ora-DFlash2-NVFP4</code> soak +0.00 ms drift (0 aborts)</td>
+      <td style={{padding: "10px 12px", fontWeight: 600}}>SM120 50-step eviction soak &amp; 3-cycle session churn</td>
+      <td style={{padding: "10px 12px"}}>50-step soak drift -1.71 ms (<code>Ora-NVFP4</code>, 91.45 → 89.74 ms) / -1.53 ms (<code>Ora-FP8</code>, 116.25 → 114.72 ms), VRAM +2 MiB, scheduler <code>VmRSS</code> +37.4 MiB (vs. +791–833 MiB un-evicted); 10-step <code>Ora-NVFP4 + DFlash2-NVFP4</code> +0.00 ms drift (0 aborts). 3-cycle <code>C=4</code> open/run/<code>close_session</code> churn on <code>Ora-NVFP4</code>: <strong>VRAM +0.0 MiB</strong> (22,814 MiB det / 35,180 MiB default), <strong>scheduler RssAnon +0.0 MiB</strong> and process-tree <code>VmRSS</code> +0.0 MiB across cycles 1→3</td>
     </tr>
   </tbody>
 </table>
