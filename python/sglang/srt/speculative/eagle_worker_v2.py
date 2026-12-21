@@ -1139,22 +1139,30 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         first = draft_probs_list[0]
         bs = first.shape[0]
         shape = (len(draft_probs_list), first.shape[-1])
-        capturing = torch.cuda.is_current_stream_capturing()
         out = self._draft_probs_out
         if out is None or out.shape[1:] != shape or out.dtype != first.dtype:
-            # Sized from the decode graph rather than max_running_requests: nothing
-            # above the cap reads it, and this is an fp32 [bs, steps, vocab] buffer
-            # taken after the KV pool was sized.
-            graph_config = get_exec().graph.cuda_graph_config
-            max_bs = 0 if graph_config is None else graph_config.decode.max_bs
+            max_bs = self._draft_probs_max_bs()
             # Allocating inside a capture would place the buffer in that graph's pool.
-            if max_bs == 0 or capturing:
+            if max_bs == 0 or torch.cuda.is_current_stream_capturing():
                 return torch.stack(draft_probs_list, dim=1)
             out = torch.empty((max_bs, *shape), dtype=first.dtype, device=first.device)
             self._draft_probs_out = out
-        if not capturing or bs > out.shape[0]:
+        if bs > out.shape[0] or not torch.cuda.is_current_stream_capturing():
             return torch.stack(draft_probs_list, dim=1)
         return torch.stack(draft_probs_list, dim=1, out=out[:bs])
+
+    def _draft_probs_max_bs(self) -> int:
+        """Rows the shared draft-probs buffer needs, or 0 when nothing writes there.
+
+        Only a captured decode graph takes it, so the decode graph's largest batch
+        bounds it -- not max_running_requests, which it used to inherit from the
+        topk=1 preallocs. Reads nothing before those exist, so a worker built
+        without them stays off this path.
+        """
+        if self._topk1_parents_prealloc is None:
+            return 0
+        graph_config = get_exec().graph.cuda_graph_config
+        return 0 if graph_config is None else graph_config.decode.max_bs
 
     def _draft_forward_idle(
         self, forward_batch: ForwardBatch, spec_info: EagleDraftInput
