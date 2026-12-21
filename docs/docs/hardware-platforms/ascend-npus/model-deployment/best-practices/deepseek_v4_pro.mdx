@@ -7,20 +7,20 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for DeepSeek-V4-Pro on the Ascend NPU.
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 ### Low Latency
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| DeepSeek-V4-Pro | A3 Series Products | 16 | PD Mixed | 128k+1k (90% prefix cache hit rate) | 20ms | W4A8 INT8 | [Optimal Configuration](#deepseek-v4-pro-w4a8-16p-in128k-out1k-prefix90-20ms) |
+| DeepSeek-V4-Pro | A3 Series Products | 16 | PD Mixed | 128k+1k (90% prefix cache hit rate) | 20ms | W4A8 INT8 | [Optimal Configuration](#deepseek-v4-pro-w4a8-16cards-in128k-out1k-prefix90-20ms) |
 
 ## Optimal Configuration
 
 <a id="multi-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### DeepSeek-V4-Pro W4A8 16P IN128K OUT1K PREFIX90 20ms
+### DeepSeek-V4-Pro W4A8 16Cards IN128K OUT1K PREFIX90 20ms
 
 **Model**: DeepSeek-V4-Pro
 
@@ -146,7 +146,7 @@ done
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
+We tested it based on the `generated-shared-prefix` dataset with 90% cache hit:
 `--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.

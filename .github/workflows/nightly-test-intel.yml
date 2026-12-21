@@ -71,12 +71,12 @@ jobs:
           # Bridges the up-to-24h window between merge and nightly image rebuild.
           dest=$(docker exec ci_sglang_xpu /opt/venv/bin/python3 -c \
                  "import sglang, os; print(os.path.dirname(sglang.__file__))")
-          for f in ci/ci_utils.py xpu/simple_eval_gsm8k_xpu_mixin.py; do
+          for f in ci/ci_utils.py xpu/simple_eval_gsm8k_xpu_mixin.py gsm8k_utils.py hicache_xpu_common.py; do
             docker exec ci_sglang_xpu cp \
               "/sglang-checkout/python/sglang/test/$f" "$dest/test/$f"
           done
           docker exec ci_sglang_xpu /opt/venv/bin/python3 -c \
-            "import sglang.test.ci.ci_utils; print('overlay ok')"
+            "import sglang.test.ci.ci_utils, sglang.test.hicache_xpu_common; print('overlay ok')"
 
       - name: HF login + install run_suite extras
         timeout-minutes: 10
@@ -170,12 +170,12 @@ jobs:
           # Bridges the up-to-24h window between merge and nightly image rebuild.
           dest=$(docker exec ci_sglang_xpu /opt/venv/bin/python3 -c \
                  "import sglang, os; print(os.path.dirname(sglang.__file__))")
-          for f in ci/ci_utils.py xpu/simple_eval_gsm8k_xpu_mixin.py; do
+          for f in ci/ci_utils.py xpu/simple_eval_gsm8k_xpu_mixin.py gsm8k_utils.py hicache_xpu_common.py; do
             docker exec ci_sglang_xpu cp \
               "/sglang-checkout/python/sglang/test/$f" "$dest/test/$f"
           done
           docker exec ci_sglang_xpu /opt/venv/bin/python3 -c \
-            "import sglang.test.ci.ci_utils; print('overlay ok')"
+            "import sglang.test.ci.ci_utils, sglang.test.hicache_xpu_common; print('overlay ok')"
 
       - name: HF login + install run_suite extras
         timeout-minutes: 10
@@ -258,12 +258,12 @@ jobs:
           # Bridges the up-to-24h window between merge and nightly image rebuild.
           dest=$(docker exec ci_sglang_xpu /opt/venv/bin/python3 -c \
                  "import sglang, os; print(os.path.dirname(sglang.__file__))")
-          for f in ci/ci_utils.py xpu/simple_eval_gsm8k_xpu_mixin.py; do
+          for f in ci/ci_utils.py xpu/simple_eval_gsm8k_xpu_mixin.py gsm8k_utils.py hicache_xpu_common.py; do
             docker exec ci_sglang_xpu cp \
               "/sglang-checkout/python/sglang/test/$f" "$dest/test/$f"
           done
           docker exec ci_sglang_xpu /opt/venv/bin/python3 -c \
-            "import sglang.test.ci.ci_utils; print('overlay ok')"
+            "import sglang.test.ci.ci_utils, sglang.test.hicache_xpu_common; print('overlay ok')"
 
       - name: HF login + install run_suite extras
         timeout-minutes: 10

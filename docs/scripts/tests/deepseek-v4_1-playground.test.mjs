@@ -32,7 +32,7 @@ const rendererStart = playgroundSource.indexOf("  const renderCommandLines =");
 const rendererEnd = playgroundSource.indexOf("\n  // ===", rendererStart);
 assert.ok(rendererStart >= 0 && rendererEnd > rendererStart, "Could not locate renderCommandLines");
 const rendererSource = playgroundSource.slice(rendererStart, rendererEnd);
-const renderCommandLines = new Function(
+const createRenderCommandLines = (cfg) => new Function(
   "config",
   "resolveModelName",
   "interpolate",
@@ -43,21 +43,22 @@ const renderCommandLines = new Function(
   "findFlagArg",
   "resolveRouter",
   "matchConstraint",
-  `${rendererSource}\nreturn renderCommandLines;`,
+  `${rendererSource}\nreturn renderCommandLines`,
 )(
-  config,
-  (selection) => config.modelNames[`${selection.variant}|${selection.quant}`] || "test-model",
+  cfg,
+  (selection) => cfg.modelNames?.[`${selection.variant}|${selection.quant}`] || "test-model",
   (text, values, modelName) => text
     .replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => values[key] ?? `{{${key}}}`)
     .replaceAll("{{MODEL_NAME}}", modelName),
   (nodes) => Number.parseInt(nodes, 10) || 1,
   ["--attn-dp-size", "--attention-data-parallel-size"],
   {},
-  config.playgroundFeatures || {},
+  cfg.playgroundFeatures || {},
   () => null,
   () => null,
   () => true,
 );
+const renderCommandLines = createRenderCommandLines(config);
 
 const selection = {
   hw: "a5",
@@ -83,6 +84,34 @@ const envValues = {
   PORT: "30000",
   HF_TOKEN: "test-token",
 };
+
+for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
+  test(`Flash-1214 ${hw} uses the local checkpoint for static DSpark`, () => {
+    const sel = { ...selection, hw, variant: "flash-1214", quant };
+    const recipe = config.cells.find(({ match }) =>
+      Object.entries(sel).every(([key, value]) => match[key] === value),
+    );
+    assert.ok(recipe);
+    const inputs = Object.fromEntries(Object.entries(config.placeholders)
+      .filter(([, spec]) => !spec.showWhen || spec.showWhen(sel))
+      .map(([key, spec]) => [key, spec.default]));
+    const command = renderCommandLines(recipe, recipe.flags, recipe.env, sel, inputs, null, "python");
+    assert.doesNotMatch(command, /1017|\{\{/);
+    assert.ok(command.includes("--model-path /path/to/DeepSeek-V4.1-Flash-1214"));
+    assert.ok(command.includes(`--tp-size ${tp}`));
+    assert.ok(command.includes(`--attn-dp-size ${tp}`));
+    assert.ok(command.includes("--speculative-algorithm DSPARK"));
+    assert.ok(command.includes("SGLANG_RAGGED_VERIFY_MODE=static"));
+    assert.ok(command.includes("--served-model-name dsv41"));
+    assert.ok(command.includes("--port 8001"));
+    assert.ok(config.curl(sel).includes(":8001/v1/chat/completions"));
+    assert.ok(config.curl(sel).includes('"model": "dsv41"'));
+    if (hw === "a3") {
+      assert.ok(command.includes("--speculative-draft-model-path " + inputs.A3_1214_MODEL_PATH));
+      assert.ok(command.includes("--speculative-draft-model-quantization modelslim"));
+    }
+  });
+}
 
 test("A5 Playground Python mode uses the configured setup and launch hooks", () => {
   const command = renderCommandLines(cell, cell.flags, cell.env, selection, envValues, null, "python");
@@ -271,4 +300,54 @@ test("Vera Rubin recipe uses the Hugging Face checkpoint and model context defau
     assert.ok(rendered.includes("--model-path deepseek-ai/DeepSeek-V4.1-Flash-1017"));
     assert.ok(!rendered.includes("--context-length"));
   }
+});
+
+test("Playground Docker mode emits HF_TOKEN only when declared in config.placeholders", () => {
+  const nemotronSource = readFileSync(
+    new URL("src/snippets/configs/nvidia/nemotron-3.5-decision.jsx", root),
+    "utf8",
+  );
+  const nemotronConfig = new Function(`return (${nemotronSource
+    .slice(nemotronSource.indexOf("export const config =") + "export const config =".length)
+    .trim()
+    .replace(/;\s*$/, "")})`)();
+  const nemotronCell = nemotronConfig.cells[0];
+  const noPlaceholdersConfig = { ...nemotronConfig, placeholders: undefined };
+  const gatedConfig = {
+    ...nemotronConfig,
+    placeholders: {
+      ...nemotronConfig.placeholders,
+      HF_TOKEN: { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
+    },
+  };
+  for (const cfg of [nemotronConfig, noPlaceholdersConfig]) {
+    const publicRender = createRenderCommandLines(cfg);
+    for (const values of [
+      { HOST_IP: "0.0.0.0", PORT: "30000" },
+      { HOST_IP: "0.0.0.0", PORT: "30000", HF_TOKEN: "saved-token" },
+    ]) {
+      const cmd = publicRender(
+        nemotronCell,
+        nemotronCell.flags,
+        nemotronCell.env || [],
+        nemotronCell.match,
+        values,
+        null,
+        "docker",
+      );
+      assert.doesNotMatch(cmd, /HF_TOKEN/);
+      assert.ok(cmd.includes("-v ~/.cache/huggingface:/root/.cache/huggingface"));
+    }
+  }
+  const gatedRender = createRenderCommandLines(gatedConfig);
+  const gatedCmd = gatedRender(
+    nemotronCell,
+    nemotronCell.flags,
+    nemotronCell.env || [],
+    nemotronCell.match,
+    { HOST_IP: "0.0.0.0", PORT: "30000", HF_TOKEN: "test-token" },
+    null,
+    "docker",
+  );
+  assert.ok(gatedCmd.includes('--env "HF_TOKEN=test-token"'));
 });
