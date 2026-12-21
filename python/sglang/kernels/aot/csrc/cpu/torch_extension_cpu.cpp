@@ -70,7 +70,8 @@ std::tuple<at::Tensor, at::Tensor> fused_scale_residual_norm_scale_shift_cpu(
     double eps);
 
 // qwen3_next_rmsnorm_gated
-at::Tensor fused_rmsnorm_gated_cpu(at::Tensor& input, at::Tensor& weight, at::Tensor& gate, double eps);
+at::Tensor fused_rmsnorm_gated_cpu(
+    at::Tensor& input, at::Tensor& weight, at::Tensor& gate, double eps, const std::string& activation);
 
 // fused_add_rmsnorm
 void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps);
@@ -253,7 +254,15 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
     int64_t topk_group,
     int64_t num_fused_shared_experts,
     std::optional<double> routed_scaling_factor,
-    std::optional<at::Tensor> num_token_non_padded);
+    std::optional<at::Tensor> num_token_non_padded,
+    double shared_expert_weight);
+
+std::tuple<at::Tensor, at::Tensor> topk_sqrtsoftplus_cpu(
+    const at::Tensor& hidden_states,
+    const at::Tensor& gating_output,
+    int64_t topk,
+    bool renormalize,
+    const std::optional<at::Tensor>& correction_bias);
 
 // attention
 void decode_attention_cpu(
@@ -743,7 +752,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("layernorm_cpu", torch::kCPU, &layernorm_cpu);
   m.def("l2norm_cpu(Tensor input, float eps) -> Tensor");
   m.impl("l2norm_cpu", torch::kCPU, &l2norm_cpu);
-  m.def("fused_rmsnorm_gated_cpu(Tensor input, Tensor weight, Tensor gate, float eps) -> Tensor");
+  m.def(
+      "fused_rmsnorm_gated_cpu(Tensor input, Tensor weight, Tensor gate, float eps, str activation=\"silu\") -> "
+      "Tensor");
   m.impl("fused_rmsnorm_gated_cpu", torch::kCPU, &fused_rmsnorm_gated_cpu);
   m.def("fused_add_rmsnorm_cpu(Tensor(a!) input, Tensor(a!) residual, Tensor weight, float eps) -> ()");
   m.impl("fused_add_rmsnorm_cpu", torch::kCPU, &fused_add_rmsnorm_cpu);
@@ -893,8 +904,13 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "biased_grouped_topk_cpu(Tensor hidden_states, Tensor gating_output, Tensor correction_bias, int topk, bool "
       "renormalize, int num_expert_group, int topk_group, int num_fused_shared_experts, float? routed_scaling_factor, "
-      "Tensor? num_token_non_padded) -> (Tensor, Tensor)");
+      "Tensor? num_token_non_padded, float shared_expert_weight=1.0) -> (Tensor, Tensor)");
   m.impl("biased_grouped_topk_cpu", torch::kCPU, &biased_grouped_topk_cpu);
+
+  m.def(
+      "topk_sqrtsoftplus_cpu(Tensor hidden_states, Tensor gating_output, int topk, bool renormalize, "
+      "Tensor? correction_bias=None) -> (Tensor, Tensor)");
+  m.impl("topk_sqrtsoftplus_cpu", torch::kCPU, &topk_sqrtsoftplus_cpu);
 
   // decode
   m.def(
