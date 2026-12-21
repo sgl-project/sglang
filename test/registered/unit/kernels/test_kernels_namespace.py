@@ -74,6 +74,9 @@ def test_platform_detection_distinguishes_musa_cuda_alias(
     )
     if musa_available is not None:
         torch.musa = SimpleNamespace(is_available=lambda: musa_available)
+    # detect(use_cache=False) still publishes its result. Restore the real
+    # platform so a later JIT launch cannot pick the simulated toolchain.
+    monkeypatch.setattr("sglang.kernels.spec._DETECTED_PLATFORM", None)
     monkeypatch.setitem(sys.modules, "torch", torch)
     assert PlatformInfo.detect(use_cache=False).device_type == expected_device
 
@@ -281,10 +284,9 @@ def test_reclassified_public_entry_points_are_inventoried():
         "moe.shared_expert_gate",
         "memory.adler32",
         "memory.row_compact",
-        "kv_canary.plan.api",
+        "kv_canary.plan.offsets_kernel",
         "kv_canary.write",
         "kv_canary.verify",
-        "kv_canary.scatter_req_token_ids",
         "mm.process.resize",
         "speculative.row_argmax",
         "speculative.domino_rollout_fused",

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -8,14 +8,14 @@ from sglang.kernels.ops.kv_canary.verify import VerifyPlan
 from sglang.srt.kv_canary.radix_cache_walker import walk_radix_cache_for_canary
 
 if TYPE_CHECKING:
+    from sglang.srt.kv_canary.storage.api import CanaryBand
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 
 def build_verify_plan_radix_sweep(
     *,
     radix_cache: BasePrefixCache,
-    swa_window_size: int,
-    full_to_swa_index_mapping: Optional[torch.Tensor],
+    band: CanaryBand,
     unlocked_only: bool = False,
 ) -> VerifyPlan:
     """Build a sweep VerifyPlan directly from the radix-cache walker.
@@ -34,16 +34,14 @@ def build_verify_plan_radix_sweep(
     positions = walk_result.positions.to(device)
     prev_slot_indices = walk_result.prev_slot_indices.to(device)
 
-    if swa_window_size > 0:
-        assert full_to_swa_index_mapping is not None, (
-            "full_to_swa_index_mapping is required when SWA is enabled"
-        )
-        slot_indices = _swa_translate(
-            indices=slot_indices, lut=full_to_swa_index_mapping
-        )
-        prev_slot_indices = _swa_translate(
-            indices=prev_slot_indices, lut=full_to_swa_index_mapping
-        )
+    # The walker's -1 root is the only predecessor without a slot. Invalid
+    # IDs remain unbound so the verifier reports them before touching labels.
+    slot_indices = band.resolve_rows(slot_indices, allow_evicted=True)
+    prev_slot_indices = torch.where(
+        prev_slot_indices == -1,
+        -1,
+        band.resolve_rows(prev_slot_indices, allow_evicted=True),
+    )
 
     num_valid = int(slot_indices.shape[0])
     verify_plan = VerifyPlan.allocate(verify_capacity=max(1, num_valid), device=device)
@@ -55,20 +53,3 @@ def build_verify_plan_radix_sweep(
     verify_plan.enable.fill_(1)
 
     return verify_plan
-
-
-def _swa_translate(
-    *,
-    indices: torch.Tensor,
-    lut: torch.Tensor,
-) -> torch.Tensor:
-    # 0 is both SWAKVPool's evicted-sentinel and the kernel's kTokenToKvSlotPadding,
-    # so evicted indices propagate as the canonical "no real slot" value and the
-    # verify kernel handles them.
-    if indices.numel() == 0:
-        return indices
-    lut_dev = lut.to(indices.device).to(torch.int64)
-    anchor_mask = indices < 0
-    safe = torch.where(anchor_mask, torch.zeros_like(indices), indices).to(torch.int64)
-    looked_up = lut_dev[safe]
-    return torch.where(anchor_mask, indices.to(torch.int64), looked_up)
