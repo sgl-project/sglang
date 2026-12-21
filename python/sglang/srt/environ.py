@@ -1000,6 +1000,11 @@ class Envs:
     # Tool calling and native web search
     # ===================================================================
     SGLANG_FORWARD_UNKNOWN_TOOLS = EnvBool(False)
+    # Tools whose call arguments the qwen4 parser streams while they are generated
+    # (comma-separated names, "*" for every tool). Unset: each call is sent whole
+    # once complete, as before. A streamed call that is then cut off or fails to
+    # decode has already sent its name and some arguments.
+    SGLANG_QWEN4_STREAM_TOOL_ARGS = EnvStr("")
     # Native web search, off until an operator selects a provider ("epochal" or
     # "exa") or sets a vendor key. Vendor credentials keep their upstream name
     # (not renamed to SGLANG_*) and are secret so they are never exported.
