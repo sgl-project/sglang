@@ -13,6 +13,7 @@ register_npu_ci(est_time=1, suite="extra-a-test-npu")
 import sglang.srt.layers.quantization  # noqa: F401
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu import utils
+from sglang.srt.hardware_backend.npu.moe.activation import BaseActivation
 from sglang.srt.hardware_backend.npu.quantization import moe_methods
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig, ascend
 from sglang.srt.layers.moe.utils import AscendOpsConfig, MoeA2ABackend, MoeRunnerBackend
@@ -122,8 +123,8 @@ class TestInt8MoEFusion(unittest.TestCase):
 
     def _make_runner(self):
         runner = ascend.AscendRunnerCore(self.config)
-        runner.activation = Mock()
-        runner.activation._apply_activation.return_value = self.qact, self.qscale
+        runner.activation = Mock(spec=BaseActivation)
+        runner.activation.apply.return_value = self.qact, self.qscale
         return runner
 
     def test_fused_runner_passes_compensation_and_preserves_gmm2_metadata(self):
@@ -157,7 +158,7 @@ class TestInt8MoEFusion(unittest.TestCase):
                 self.assertIs(out.hidden_states, self.w2.apply.return_value)
         self.loader.assert_called_once_with(require_w4a8=True)
         self.w13.apply.assert_not_called()
-        runner.activation._apply_activation.assert_not_called()
+        runner.activation.apply.assert_not_called()
 
     def _use_w8a8_weights(self):
         method = moe_methods.NPUW8A8Int8MoEMethod
@@ -206,7 +207,7 @@ class TestInt8MoEFusion(unittest.TestCase):
                 self.assertIs(args[2], counts)
                 self.assertIs(kwargs["pertoken_scale"], self.qscale)
                 self.assertEqual(kwargs["group_list_type"], 1)
-                runner.activation._apply_activation.assert_not_called()
+                runner.activation.apply.assert_not_called()
         self.w13.apply.assert_not_called()
 
     def _assert_rejected_before_gmm2(self, runner_input, reason="(?i)swiglu_quant"):
@@ -351,6 +352,12 @@ class TestInt8MoEFusion(unittest.TestCase):
         runner.run(runner_input, self.info, {})
         self.loader.assert_not_called()
         self.w13.apply.assert_called_once()
+
+        runner.activation.apply.assert_called_once_with(
+            self.w13.apply.return_value,
+            group_list=runner_input.expert_tokens,
+            group_list_type=runner_input.group_list_type,
+        )
 
     def test_w4a8_rejects_unsupported_bias(self):
         runner_input = ascend.AscendRunnerInput(
