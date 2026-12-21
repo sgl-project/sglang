@@ -228,6 +228,7 @@ class TestFoundryAdapter(CustomTestCase):
             adapter = activate_foundry(_sa("save"))
             api.calls.clear()
             _drive(adapter)
+            adapter.deactivate(step="step", reason="reason")
         methods = {
             name
             for name, value in vars(FoundryAdapter).items()
@@ -316,6 +317,62 @@ class TestFoundryAdapter(CustomTestCase):
                 self.assertEqual(
                     after, ["configure_subprocess"] if step in before_spawn else []
                 )
+
+    def test_save_with_autotune_cache_reuse_off_falls_back_natively(self):
+        """SAVE captures with stored FlashInfer tactics, and with reuse off no earlier
+        start left any: SGLang declines before Foundry's generic empty-store hint,
+        naming the setting that fixes it. LOAD and reuse on are unchanged."""
+        from sglang.srt.model_executor.runner import flashinfer_autotune as autotune
+
+        root = "/cache/flashinfer/autotune/managed/key"
+        for mode, reuse, declined in (
+            ("save", False, True),
+            ("load", False, False),
+            ("save", True, False),
+        ):
+            with self.subTest(mode=mode, reuse=reuse):
+                api = _fake_api()
+                loops = []
+                with (
+                    _installed(api),
+                    autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(reuse),
+                    mock.patch.object(
+                        autotune, "should_run_flashinfer_autotune", return_value=True
+                    ),
+                    mock.patch.object(
+                        autotune, "_process_managed_cache_root", return_value=root
+                    ),
+                ):
+                    adapter = activate_foundry(_sa(mode))
+                    tactics = autotune.flashinfer_tactics_cache_for_persistence(
+                        SimpleNamespace(is_draft_worker=False)
+                    )
+                    with adapter.capture_scope(
+                        phase="decode", model=object(), flashinfer_tactics=tactics
+                    ):
+                        loops.append(1)
+                    # A second runner (the draft's, prefill's) finds persistence off.
+                    again = autotune.flashinfer_tactics_cache_for_persistence(
+                        SimpleNamespace(is_draft_worker=True)
+                    )
+                self.assertEqual(loops, [1])
+                self.assertEqual(adapter.enabled, not declined)
+                names = [name for name, _, _ in api.calls]
+                deactivations = [
+                    kw for name, _, kw in api.calls if name == "deactivate"
+                ]
+                if declined:
+                    self.assertEqual((tactics, again), (None, None))
+                    self.assertNotIn("capture_scope", names)
+                    self.assertEqual(len(deactivations), 1)
+                    self.assertIn(
+                        "SGLANG_FLASHINFER_AUTOTUNE_CACHE=1",
+                        deactivations[0]["reason"],
+                    )
+                else:
+                    self.assertEqual((tactics, again), (root, root))
+                    self.assertIn("capture_scope", names)
+                    self.assertEqual(deactivations, [])
 
     def test_pin_line_per_field_foundry_changed(self):
         """Foundry declares the graph pins without a log line of its own."""

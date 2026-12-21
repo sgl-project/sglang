@@ -18,15 +18,15 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     StartProfileReq,
     StopProfileReq,
 )
-from sglang.multimodal_gen.runtime.pipelines_core import Req
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.scheduler_client import (
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     _CONTROL_REQ_TYPES,
     AsyncSchedulerClient,
     SchedulerClient,
     _merge_fanout_results,
     _select_replica,
 )
+from sglang.multimodal_gen.runtime.pipelines_core import Req
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
