@@ -71,13 +71,15 @@ jobs:
       - name: Overlay in-tree sglang test helpers onto image site-packages
         run: |
           # Bridges the up-to-24h window between merge and nightly image rebuild.
-          dest=$(docker exec ci_sglang_xpu /opt/venv/bin/python3 -c \
+          # Run python outside /sgl-workspace: with the editable install, the
+          # repo checkout there (no __init__.py) shadows sglang as a namespace pkg.
+          dest=$(docker exec -w /tmp ci_sglang_xpu /opt/venv/bin/python3 -c \
                  "import sglang, os; print(os.path.dirname(sglang.__file__))")
           for f in ci/ci_utils.py hicache_xpu_common.py; do
             docker exec ci_sglang_xpu cp \
               "/sglang-checkout/python/sglang/test/$f" "$dest/test/$f"
           done
-          docker exec ci_sglang_xpu /opt/venv/bin/python3 -c \
+          docker exec -w /tmp ci_sglang_xpu /opt/venv/bin/python3 -c \
             "import sglang.test.ci.ci_utils, sglang.test.hicache_xpu_common; print('overlay ok')"
 
       - name: HF login + install run_suite extras
