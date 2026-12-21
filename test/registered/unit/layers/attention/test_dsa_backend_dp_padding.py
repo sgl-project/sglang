@@ -119,6 +119,27 @@ class TestDSABackendDPPadding(CustomTestCase):
         output = _restore_live_rows(torch.ones(5, 1, 2, 2), plan)
         self.assertEqual(output.shape, (2, 1, 2, 2))
 
+    def test_fa3_dcp_offsets_cover_physical_query_rows(self):
+        """An empty local shard still needs both query bounds for zero-KV fixup.
+
+        A padded query can outgrow the metadata. Conversely a prefill graph
+        can narrow the query to fewer rows than the metadata covers.
+        """
+        backend = SimpleNamespace(
+            get_device_int32_arange=lambda n: torch.arange(n, dtype=torch.int32),
+        )
+        counts = torch.tensor([2, 0, 1, 0], dtype=torch.int32)
+        for metadata_rows in (3, 4, 6):
+            with self.subTest(metadata_rows=metadata_rows):
+                metadata = SimpleNamespace(
+                    dsa_cu_seqlens_q=torch.arange(metadata_rows + 1, dtype=torch.int32),
+                )
+                cu_q, cu_k = DeepseekSparseAttnBackend._fa3_cu_seqlens(
+                    backend, metadata, counts, dcp_partial=True
+                )
+                self.assertEqual(cu_q.tolist(), [0, 1, 2, 3, 4])
+                self.assertEqual(cu_k.tolist(), [0, 2, 2, 3, 3])
+
     def test_sparse_prefill_restores_tp_padding(self):
         """Sparse prefill must preserve real rows and zero-pad to the TP extent."""
         for implementation in ("tilelang", "triton"):

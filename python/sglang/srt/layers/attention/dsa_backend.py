@@ -3156,22 +3156,6 @@ class DeepseekSparseAttnBackend(
                     page_table_1
                 ).to(torch.int32)
 
-        topk_lengths = metadata.dsa_cache_seqlens_int32
-        dcp_partial = self._uses_bf16_dcp_attention(dsa_impl) and (
-            forward_batch.forward_mode.is_extend()
-            or forward_batch.forward_mode.is_target_verify()
-        )
-        if dcp_partial:
-            page_table_1, topk_lengths = localize_dcp_page_table(
-                self._dcp_page_table_cache,
-                metadata=metadata,
-                layer_id=layer.layer_id,
-                topk_indices=shared_topk_indices,
-                page_table=page_table_1,
-                dcp_size=self.attn_dcp_size,
-                dcp_rank=self.attn_dcp_rank,
-            )
-
         if dsa_impl == "tilelang":
             if q_rope is not None:
                 # Cat-skip, as in forward_decode: q_rope=None means the caller
@@ -3387,25 +3371,14 @@ class DeepseekSparseAttnBackend(
                 and forward_batch.forward_mode.is_target_verify(),
             )
         elif dsa_impl == "fa3":
-            cu_seqlens_q, cu_seqlens_k = self._fa3_cu_seqlens(
-                metadata, topk_lengths, dcp_partial
-            )
-            return self._forward_fa3(
-                dsa_index_kpool=self.dsa_index_kpool,
-                num_splits=self.num_splits,
+            return self._forward_fa3_paged(
+                layer=layer,
+                forward_mode=forward_batch.forward_mode,
+                q_nope=q_nope,
                 q_rope=q_rope,
                 kv_cache=kv_cache,
-                v_head_dim=layer.v_head_dim,
-                q_nope=q_nope,
                 page_table=page_table_1,
-                cache_seqlens=topk_lengths,
-                cu_seqlens_q=cu_seqlens_q,
-                cu_seqlens_k=cu_seqlens_k,
-                max_seqlen_q=metadata.dsa_max_seqlen_q,
-                sm_scale=layer.scaling,
-                logit_cap=layer.logit_cap,
-                page_size=1,
-                return_lse=dcp_partial,
+                topk_indices=shared_topk_indices,
             )
         elif dsa_impl == "aiter":
             if q_rope is not None:
@@ -3542,19 +3515,6 @@ class DeepseekSparseAttnBackend(
                 page_size=1,
             )
 
-        topk_lengths = metadata.dsa_cache_seqlens_int32
-        dcp_partial = self._uses_bf16_dcp_attention(dsa_impl)
-        if dcp_partial:
-            page_table_1, topk_lengths = localize_dcp_page_table(
-                self._dcp_page_table_cache,
-                metadata=metadata,
-                layer_id=layer.layer_id,
-                topk_indices=shared_topk_indices,
-                page_table=page_table_1,
-                dcp_size=self.attn_dcp_size,
-                dcp_rank=self.attn_dcp_rank,
-            )
-
         if dsa_impl == "flashmla_sparse":
             if self._use_triton_sink_decode(q_nope, kv_cache, page_table_1, attn_sink):
                 return self._forward_triton_sink_decode(
@@ -3645,25 +3605,14 @@ class DeepseekSparseAttnBackend(
                 sm_scale=layer.scaling,
             )
         elif dsa_impl == "fa3":
-            cu_seqlens_q, cu_seqlens_k = self._fa3_cu_seqlens(
-                metadata, topk_lengths, dcp_partial
-            )
-            return self._forward_fa3(
-                dsa_index_kpool=self.dsa_index_kpool,
-                num_splits=self.num_splits,
+            return self._forward_fa3_paged(
+                layer=layer,
+                forward_mode=forward_batch.forward_mode,
+                q_nope=q_nope,
                 q_rope=q_rope,
                 kv_cache=kv_cache,
-                v_head_dim=layer.v_head_dim,
-                q_nope=q_nope,
                 page_table=page_table_1,
-                cache_seqlens=topk_lengths,
-                cu_seqlens_q=cu_seqlens_q,
-                cu_seqlens_k=cu_seqlens_k,
-                max_seqlen_q=metadata.dsa_max_seqlen_q,
-                sm_scale=layer.scaling,
-                logit_cap=layer.logit_cap,
-                page_size=1,
-                return_lse=dcp_partial,
+                topk_indices=shared_topk_indices,
             )
         elif dsa_impl == "aiter":
             if q_all is None or not _is_hip:
@@ -3689,24 +3638,67 @@ class DeepseekSparseAttnBackend(
         else:
             assert False, f"Unsupported {dsa_impl = }"
 
-    def _uses_bf16_dcp_attention(self, backend: str) -> bool:
+    def _forward_fa3_paged(
+        self,
+        *,
+        layer: RadixAttention,
+        forward_mode: ForwardMode,
+        q_nope: torch.Tensor,
+        q_rope: torch.Tensor,
+        kv_cache: torch.Tensor,
+        page_table: torch.Tensor,
+        topk_indices: Optional[torch.Tensor],
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        metadata = self.forward_metadata
         # Replicated NextN drafts have a runner-local DCP size of one.
-        return (
+        dcp_partial = (
             self.attn_dcp_size > 1
             and not self.dsa_shards_index_k
             and self.device_sm_major == 9
-            and backend == "fa3"
+            and (forward_mode.is_decode() or forward_mode.is_extend())
+        )
+        if dcp_partial:
+            page_table, topk_lengths = localize_dcp_page_table(
+                self._dcp_page_table_cache,
+                metadata=metadata,
+                layer_id=layer.layer_id,
+                topk_indices=topk_indices,
+                page_table=page_table,
+                dcp_size=self.attn_dcp_size,
+                dcp_rank=self.attn_dcp_rank,
+            )
+        else:
+            topk_lengths = metadata.dsa_cache_seqlens_int32
+
+        cu_q, cu_k = self._fa3_cu_seqlens(metadata, topk_lengths, dcp_partial)
+        return self._forward_fa3(
+            dsa_index_kpool=self.dsa_index_kpool,
+            num_splits=self.num_splits,
+            q_rope=q_rope,
+            kv_cache=kv_cache,
+            v_head_dim=layer.v_head_dim,
+            q_nope=q_nope,
+            page_table=page_table,
+            cache_seqlens=topk_lengths,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=metadata.dsa_max_seqlen_q,
+            sm_scale=layer.scaling,
+            logit_cap=layer.logit_cap,
+            page_size=1,
+            return_lse=dcp_partial,
         )
 
-    @staticmethod
     def _fa3_cu_seqlens(
-        metadata: DSAMetadata, topk_lengths: torch.Tensor, dcp_partial: bool
+        self, metadata: DSAMetadata, topk_lengths: torch.Tensor, dcp_partial: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not dcp_partial:
             return metadata.dsa_cu_seqlens_q, metadata.dsa_cu_seqlens_k
-        # The localized table's rank-local counts replace the global lengths.
+        # Each physical top-k row represents one query. Padding can add rows
+        # beyond the planned metadata, and the graph bridge can remove them.
+        # Even an empty KV row needs both query bounds for zero-KV fixup.
         return (
-            metadata.dsa_cu_seqlens_q[: topk_lengths.shape[0] + 1],
+            self.get_device_int32_arange(topk_lengths.shape[0] + 1),
             compute_cu_seqlens(topk_lengths),
         )
 
