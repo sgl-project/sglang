@@ -854,7 +854,11 @@ impl PreparedRequest {
                     unexpanded_image_placeholders,
                 } => {
                     if unexpanded_image_placeholders == est.image_count {
-                        (tokens.prompt_token_count, unexpanded_image_placeholders, true)
+                        (
+                            tokens.prompt_token_count,
+                            unexpanded_image_placeholders,
+                            true,
+                        )
                     } else {
                         return;
                     }
@@ -880,10 +884,16 @@ impl PreparedRequest {
             .saturating_add(est.estimated_tokens)
             .max(1);
         // Preserve confirmed exact visual tokens as a lower bound for bucket
-        // selection even when another image in the same request is heuristic.
-        let bucket_tokens = if text_is_exact && est.exact_image_count > 0 {
+        // selection even when text fell back to heuristic or another image is
+        // heuristic.
+        let bucket_tokens = if est.exact_image_count > 0 {
+            let subtract = if text_is_exact {
+                placeholders_to_subtract.min(est.exact_image_count)
+            } else {
+                0
+            };
             base_text_tokens
-                .saturating_sub(placeholders_to_subtract.min(est.exact_image_count))
+                .saturating_sub(subtract)
                 .saturating_add(est.exact_tokens)
                 .max(1)
         } else {
@@ -3594,7 +3604,10 @@ mod tests {
         });
         assert_eq!(req.input_token_count, 18 + 2594 + unknown);
         assert_eq!(req.sequence_token_count, 20 - 1 + 2594);
-        assert_eq!(req.expected_peak_sequence_tokens, Some((19 + 2594 + 100) as u64));
+        assert_eq!(
+            req.expected_peak_sequence_tokens,
+            Some((19 + 2594 + 100) as u64)
+        );
 
         // Refined exact computation after prefetch resolves dimensions (200 + 800 = 1000):
         // idempotently promotes both load accounting AND bucket lengths to the exact total.
@@ -3631,7 +3644,35 @@ mod tests {
             all_exact: true,
         });
         assert_eq!(text_only.input_token_count, 5 + 48);
-        assert_eq!(text_only.sequence_token_count, 5);
+        // Confirmed exact visual tokens are preserved as bucket lower bound even
+        // when text tokenization fell back to heuristic.
+        assert_eq!(text_only.sequence_token_count, 5 + 48);
+
+        // Adjacent unexpanded image placeholders (`[101, 10, 10, 102]`) count as
+        // 2 placeholders and expand properly when `image_count == 2`.
+        assert_eq!(
+            crate::tokenizer::prompt::count_unexpanded_placeholders(&[101, 10, 10, 102], &[10]),
+            2
+        );
+        let mut adjacent_caller =
+            PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[4]);
+        adjacent_caller.tokens = Some(RequestTokens {
+            ids: vec![101, 10, 10, 102],
+            prompt_token_count: 4,
+            rendered_from_chat: false,
+            source: TokenSource::CallerInputIds {
+                unexpanded_image_placeholders: 2,
+            },
+        });
+        adjacent_caller.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 2,
+            estimated_tokens: 404,
+            exact_image_count: 2,
+            exact_tokens: 404,
+            all_exact: true,
+        });
+        assert_eq!(adjacent_caller.input_token_count, 406);
+        assert_eq!(adjacent_caller.sequence_token_count, 406);
 
         // Case 1b: caller-supplied `input_ids` without unexpanded placeholders
         // (e.g. already expanded or text-only) skips visual token addition.

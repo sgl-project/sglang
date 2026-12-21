@@ -11,7 +11,9 @@ pub enum TokenSource {
     /// Caller supplied `input_ids` directly. `unexpanded_image_placeholders`
     /// is non-zero when `ids` contains isolated single image placeholder tokens
     /// (not yet expanded into contiguous runs of visual tokens).
-    CallerInputIds { unexpanded_image_placeholders: usize },
+    CallerInputIds {
+        unexpanded_image_placeholders: usize,
+    },
     /// Router rendered the full chat template (with `image_placeholders` media
     /// placeholder tokens; 0 for text-only chats).
     RenderedChat { image_placeholders: usize },
@@ -179,27 +181,15 @@ pub(crate) fn extract_prompt_text_from_value(v: &serde_json::Value) -> Option<St
     None
 }
 
-/// Count isolated single image placeholder tokens in caller-supplied `ids`.
+/// Count image placeholder tokens in caller-supplied `ids`.
 ///
-/// Returns `0` when `media_token_ids` is empty, when no placeholder appears, or
-/// when any placeholder appears in a contiguous run of length > 1 (indicating
-/// the caller already expanded the visual token sequence).
+/// The caller compares this total against the request's image count: when they
+/// match (`count == image_count`), each image is represented by a single
+/// unexpanded placeholder (including adjacent images such as `[IMG, IMG]`);
+/// already-expanded sequences have `count >> image_count` and are left untouched.
 pub(crate) fn count_unexpanded_placeholders(ids: &[u32], media_token_ids: &[u32]) -> usize {
     if media_token_ids.is_empty() {
         return 0;
     }
-    let mut count = 0usize;
-    let mut run = 0usize;
-    for &id in ids {
-        if media_token_ids.contains(&id) {
-            run += 1;
-            if run > 1 {
-                return 0;
-            }
-            count += 1;
-        } else {
-            run = 0;
-        }
-    }
-    count
+    ids.iter().filter(|id| media_token_ids.contains(id)).count()
 }
