@@ -6,13 +6,15 @@
 #   - MLA output gate (mla_use_output_gate)
 #   - Full-rank KDA gate (use_full_rank_gate)
 
+import contextlib
+import functools
 import logging
 import re
 from array import array
 from collections.abc import Iterable
 from functools import cached_property
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -97,7 +99,7 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
-    filter_moe_weight_param_global_expert,
+    get_local_expert_weights,
     get_moe_a2a_backend,
     get_moe_runner_backend,
 )
@@ -151,6 +153,7 @@ from sglang.srt.multimodal.kimi_k3_image_processing import (
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_forward,
     get_model,
@@ -162,7 +165,7 @@ from sglang.srt.runtime_context import (
     linear_attn_tp_size,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_sail
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu, is_sail
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import BumpAllocator, LazyValue, get_bool_env_var
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
@@ -569,34 +572,11 @@ def _uses_latent_moe(config: KimiLinearConfig) -> bool:
 
 
 def _uses_ep_a2a() -> bool:
-    """Whether the MoE all-to-all backend is an EP a2a one, which moves each
-    row to its experts directly: the MoE region then consumes whatever rows
-    this rank holds (SP-MoE shard or DP-local batch), with no DP gather and
-    no TP reduce anywhere in it."""
-    _a2a_backend = get_moe_a2a_backend()
-    return (
-        _a2a_backend.is_megamoe()
-        or _a2a_backend.is_flashinfer_megamoe()
-        or _a2a_backend.is_deepep()
-        or _a2a_backend.is_ascend_ops()
-        or _a2a_backend.is_mooncake()
-        or _a2a_backend.is_ascend_fuseep()
-        or _a2a_backend.is_mori()
-    )
-
-
-def _shared_experts_tp_size() -> Optional[int]:
-    parallel = get_parallel()
-    if (
-        parallel.shared_experts_tp_size is None
-        and parallel.enable_shared_experts_attn_tp
-    ):
-        return parallel.attn_tp_size
-    return parallel.shared_experts_tp_size
+    return get_moe_a2a_backend().is_ep_a2a()
 
 
 def _replicates_shared_experts() -> bool:
-    return _uses_ep_a2a() and _shared_experts_tp_size() in (None, 1)
+    return _uses_ep_a2a() and get_parallel().shared_experts_tp_size in (None, 1)
 
 
 class KimiK3MoE(nn.Module):
@@ -614,17 +594,13 @@ class KimiK3MoE(nn.Module):
     ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
-        # K3 allocates one weight slot per logical expert, so EPLB relocates
-        # experts but cannot add replicas.
-        if get_exec().moe.ep_num_redundant_experts:
-            raise ValueError("Kimi-K3 does not support redundant experts.")
+        num_physical_experts = (
+            config.num_experts + get_exec().moe.ep_num_redundant_experts
+        )
         if get_moe_a2a_backend().is_megamoe() and not _is_hip:
             from sglang.srt.layers.moe.mega_moe import check_mega_moe_num_experts
 
-            check_mega_moe_num_experts(
-                getattr(config, "n_routed_experts", config.num_experts),
-                get_parallel().moe_ep_size,
-            )
+            check_mega_moe_num_experts(num_physical_experts, get_parallel().moe_ep_size)
         hidden_size = config.hidden_size
         moe_intermediate_size = config.moe_intermediate_size
         moe_renormalize = config.moe_renormalize
@@ -673,7 +649,7 @@ class KimiK3MoE(nn.Module):
         # Routed experts (operate in moe_hidden_size space)
         # gate_up_interleaved=False: K3 loads per-expert w1/w3 into non-interleaved layout
         self.experts = get_moe_impl_class(moe_quant_config)(
-            num_experts=getattr(config, "n_routed_experts", config.num_experts),
+            num_experts=num_physical_experts,
             top_k=config.num_experts_per_token,
             hidden_size=self.moe_hidden_size,
             intermediate_size=config.moe_intermediate_size,
@@ -693,6 +669,9 @@ class KimiK3MoE(nn.Module):
             prefix=add_prefix("experts", prefix),
         )
 
+        # The layer's resolved runner: under --moe-runner-backend auto the global
+        # flag stays "auto" while NVFP4 layers resolve to flashinfer_trtllm.
+        runner_backend = self.experts.runner_backend
         self.topk = TopK(
             top_k=config.num_experts_per_token,
             layer_id=self.layer_idx,
@@ -712,9 +691,10 @@ class KimiK3MoE(nn.Module):
                 if quant_config is None
                 or (
                     config.hidden_act == "situ"
+                    and runner_backend is not None
                     and (
-                        get_moe_runner_backend().is_flashinfer_mxfp4()
-                        or get_moe_runner_backend().is_flashinfer_trtllm()
+                        runner_backend.is_flashinfer_mxfp4()
+                        or runner_backend.is_flashinfer_trtllm()
                     )
                 )
                 # mega pre-dispatch consumes raw topk_ids/topk_weights
@@ -724,7 +704,7 @@ class KimiK3MoE(nn.Module):
             ),
         )
         self.topk.bind_runner_backend(
-            self.experts.runner_backend,
+            runner_backend,
             routing_method_type=self.experts.routing_method_type,
         )
 
@@ -762,9 +742,8 @@ class KimiK3MoE(nn.Module):
         # rank a token shard: either replicate the weights, or gather within
         # the shared-expert TP subgroup and reduce-scatter back to those rows.
         parallel = get_parallel()
-        requested_shared_tp = parallel.shared_experts_tp_size
-        shared_tp = _shared_experts_tp_size()
-        if requested_shared_tp is not None and not self._ep_a2a:
+        shared_tp = parallel.shared_experts_tp_size
+        if shared_tp is not None and not self._ep_a2a:
             raise ValueError("Independent shared-expert TP requires an EP a2a backend.")
         self._shared_experts_tp1 = _replicates_shared_experts()
         self._shared_experts_tp_comm = (
@@ -775,16 +754,10 @@ class KimiK3MoE(nn.Module):
         if self._shared_experts_tp1:
             shared_experts_parallel_group = "replicated"
         elif self._shared_experts_tp_comm:
-            group = (
-                parallel.shared_experts_tp_group
-                if requested_shared_tp is not None
-                else parallel.attn_tp_group
-            )
+            group = parallel.shared_experts_tp_group
             assert group.world_size == shared_tp
             self._shared_experts_tp_group = group
-            shared_experts_parallel_group = (
-                "shared_experts_tp" if requested_shared_tp is not None else "attn_tp"
-            )
+            shared_experts_parallel_group = "shared_experts_tp"
         else:
             # The full TP group, which _reduce_shared sums over, whatever the
             # dense MLP's sharding.
@@ -796,7 +769,10 @@ class KimiK3MoE(nn.Module):
                     f"Shared-expert intermediate size ({shared_intermediate_size}) "
                     f"must be divisible by shared-expert TP size ({shared_tp})."
                 )
-            self.shared_experts = KimiK3MLP(
+            dwdp_shared = dense_dwdp is not None and dense_dwdp.shared is not None
+            self._dwdp_pure_tp = dwdp_shared and dense_dwdp.tp_only
+            self._dwdp_tp_split = dwdp_shared and dense_dwdp.tp_split
+            mlp_args = dict(
                 hidden_size=config.hidden_size,
                 intermediate_size=shared_intermediate_size,
                 hidden_act=config.hidden_act,
@@ -804,17 +780,34 @@ class KimiK3MoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
                 activation_situ_beta=config.activation_situ_beta,
                 activation_situ_linear_beta=config.activation_situ_linear_beta,
-                parallel_group=shared_experts_parallel_group,
             )
-            if dense_dwdp is not None and dense_dwdp.shared is not None:
+            with torch.device("meta") if dwdp_shared else contextlib.nullcontext():
+                self.shared_experts = KimiK3MLP(
+                    **mlp_args, parallel_group=shared_experts_parallel_group
+                )
+                tp_mlp = (
+                    KimiK3MLP(**mlp_args, parallel_group="tp")
+                    if self._dwdp_tp_split
+                    else None
+                )
+            if dwdp_shared:
                 dense_dwdp.shared.bind_pair(
                     layer_idx,
                     owner=self.shared_experts,
                     in_proj=self.shared_experts.gate_up_proj,
                     out_proj=self.shared_experts.down_proj,
+                    tp_in_proj=tp_mlp.gate_up_proj if tp_mlp is not None else None,
+                    tp_out_proj=tp_mlp.down_proj if tp_mlp is not None else None,
                 )
+            if self._dwdp_tp_split:
+                self._shared_experts_tp_group = get_parallel().tp_group
+            object.__setattr__(self, "_shared_experts_tp_mlp", tp_mlp)
         else:
             self.shared_experts = None
+            self._dwdp_pure_tp = False
+            self._dwdp_tp_split = False
+        object.__setattr__(self, "_shared_mlp", self.shared_experts)
+        self._shared_serial = False
 
         # SBO (single batch overlap): shared experts are bf16 + tp1-replicated
         # (~264 MB/layer/rank), the routed path is a2a-latency bound in decode
@@ -928,14 +921,7 @@ class KimiK3MoE(nn.Module):
         self._hip = KimiK3MoEHip(self) if _is_gfx95 else None
 
     def get_moe_weights(self):
-        return [
-            x.data
-            for name, x in self.experts.named_parameters()
-            if name not in ["correction_bias"]
-            and filter_moe_weight_param_global_expert(
-                name, x, self.experts.num_local_experts
-            )
-        ]
+        return get_local_expert_weights(self)
 
     def _merge_front_weights(self) -> None:
         """Merge shared gate_up + router gate + latent down_proj weights.
@@ -1412,13 +1398,26 @@ class KimiK3MoE(nn.Module):
         self._shared_experts_tp_group.reduce_scatter_tensor(output, shared_output)
         return output
 
+    def _select_shared_pass(self, sp_rows: bool) -> None:
+        if self._dwdp_pure_tp:
+            self._shared_serial = sp_rows
+        if not self._dwdp_tp_split:
+            return
+        self._shared_experts_tp1 = sp_rows
+        self._shared_experts_tp_comm = not sp_rows
+        object.__setattr__(
+            self,
+            "_shared_mlp",
+            self.shared_experts if sp_rows else self._shared_experts_tp_mlp,
+        )
+
     def _forward_shared_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Run TP-sharded shared experts while DeepEP tokens stay scattered."""
         if not self._shared_experts_tp_comm:
-            return self.shared_experts(hidden_states)
+            return self._shared_mlp(hidden_states)
 
         gathered_hidden_states = self._gather_shared_expert_inputs(hidden_states)
-        gathered_shared_output = self.shared_experts(gathered_hidden_states)
+        gathered_shared_output = self._shared_mlp(gathered_hidden_states)
         return self._reduce_scatter_shared_experts(
             gathered_shared_output, hidden_states
         )
@@ -1472,6 +1471,7 @@ class KimiK3MoE(nn.Module):
         group = self._shared_experts_tp_group
         shared_on_stream = (
             self._shared_experts_stream is not None
+            and self._shared_experts_tp_comm
             and hidden_states.is_contiguous()
             and k3_sp_collective.push_covers(
                 hidden_states.shape[0] * group.world_size, hidden_states.device, group
@@ -1496,7 +1496,7 @@ class KimiK3MoE(nn.Module):
                 with torch.cuda.stream(shared_stream):
                     shared_input = k3_sp_collective.all_gather(hidden_states)
                     shared_gather_event = shared_stream.record_event()
-                    shared_output = self.shared_experts(shared_input)
+                    shared_output = self._shared_mlp(shared_input)
                 return
             if fine_grained_overlap:
                 # Fork before the routed front so HCCL's completion wait is
@@ -1507,7 +1507,7 @@ class KimiK3MoE(nn.Module):
                     shared_input = self._gather_shared_expert_inputs(hidden_states)
                     shared_input.record_stream(self.alt_stream)
                 return
-            if self._sbo_shared_overlap:
+            if self._sbo_shared_overlap and not self._shared_serial:
                 current_stream = torch.cuda.current_stream()
                 # Keep HCCL collectives on the current stream. The alternate
                 # stream only executes the shared-expert MLP.
@@ -1516,7 +1516,7 @@ class KimiK3MoE(nn.Module):
                     shared_input = self._gather_shared_expert_inputs(hidden_states)
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
-                    shared_output = self.shared_experts(shared_input)
+                    shared_output = self._shared_mlp(shared_input)
                     shared_event = self.alt_stream.record_event()
             else:
                 shared_output = self._forward_shared_experts(hidden_states)
@@ -1564,7 +1564,7 @@ class KimiK3MoE(nn.Module):
                 # gate, TopK and latent down projection finish on current.
                 self.alt_stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(self.alt_stream):
-                    shared_output = self.shared_experts(shared_input)
+                    shared_output = self._shared_mlp(shared_input)
                     shared_compute_event = self.alt_stream.record_event()
 
             def post_dispatch(dispatcher, dispatch_output):
@@ -2032,6 +2032,7 @@ class KimiK3MoE(nn.Module):
                     hidden_states,
                     prefix_sum=prefix_sum,
                     valid_token_count=valid_token_count,
+                    sp_rows=True,
                 )
             full = k3_sp_collective.sp_all_gather(
                 hidden_states,
@@ -2083,6 +2084,7 @@ class KimiK3MoE(nn.Module):
         prefix_sum: Optional[torch.Tensor] = None,
         cp_shard_rows: bool = False,
         valid_token_count: Optional[torch.Tensor] = None,
+        sp_rows: bool = False,
     ) -> torch.Tensor:
         """A latent MoE, which writes the next stream itself, takes the pending
         prefix_sum: folded into the 3-way JIT tail add when covered, plain adds
@@ -2098,6 +2100,7 @@ class KimiK3MoE(nn.Module):
         hidden_states = hidden_states.view(-1, hidden_size)
         if get_forward().sp_active:
             return self._forward_sp_rows(hidden_states, prefix_sum, valid_token_count)
+        self._select_shared_pass(sp_rows)
         if cp_shard_rows:
             return self._forward_cp_shard_rows(hidden_states)
         if hidden_states.shape[0] > 0 and self._eligible_for_fused_front:
@@ -2452,7 +2455,7 @@ class KimiK3DeltaAttention(nn.Module):
         self._kda_hip_fused_decode_ready = False
         if sp_moe:
             _route_sp_o_proj_output(self.o_proj)
-        self._dense_dwdp = dense_dwdp is not None
+        self._dense_dwdp = dense_dwdp is not None and dense_dwdp.kda is not None
         if self._dense_dwdp:
             if not self.use_full_rank_gate or self.head_group != "attn_tp":
                 raise ValueError(
@@ -3543,13 +3546,18 @@ class KimiK3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        after_gather: Optional[Callable[[], None]] = None,
     ) -> torch.Tensor:
         if not get_forward().sp_active:
+            if after_gather is not None:
+                after_gather()
             return self._attend(hidden_states, positions, forward_batch, zero_allocator)
         # Attention takes every row, and its output is a TP-partial sum.
         rows = k3_sp_collective.sp_all_gather(
             hidden_states, layernorm_sp.sp_num_tokens(), buffer=self._sp_gather_buffer
         )
+        if after_gather is not None:
+            after_gather()
         with get_forward().scoped(sp_active=False):
             partial = self._attend(rows, positions, forward_batch, zero_allocator)
         return k3_sp_collective.sp_reduce_scatter(partial)
@@ -3604,17 +3612,33 @@ class KimiK3DecoderLayer(nn.Module):
         zero_allocator: BumpAllocator,
         capture_gathered: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
-        if self._dense_dwdp is not None:
-            self._dense_dwdp.on_layer_start(self.layer_idx)
+        dwdp = self._dense_dwdp
+        num_tokens = positions.shape[0]
+        if (
+            dwdp is not None
+            and dwdp.tp_split
+            and not layernorm_sp.runs_sp(forward_batch.forward_mode, num_tokens)
+        ):
+            dwdp = None
+        after_gather = None
+        if dwdp is not None:
+            if dwdp.tp_only:
+                after_gather = functools.partial(dwdp.on_layer_start, self.layer_idx)
+            else:
+                dwdp.on_layer_start(self.layer_idx)
         hidden_states = self.attn_boundary.prepare(
             hidden_states, forward_batch, capture_gathered=capture_gathered
         )
         hidden_states = self._run_self_attn(
-            hidden_states, positions, forward_batch, zero_allocator
+            hidden_states,
+            positions,
+            forward_batch,
+            zero_allocator,
+            after_gather=after_gather,
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        if self._dense_dwdp is not None:
-            self._dense_dwdp.on_attn_end(self.layer_idx)
+        if dwdp is not None and dwdp.waits_for_issued(num_tokens):
+            dwdp.on_attn_end(self.layer_idx)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
@@ -3735,7 +3759,11 @@ class KimiK3LinearModel(nn.Module):
         else:
             self.norm = PPMissingLayer()
         self.dense_dwdp = None
-        dwdp_size = get_parallel().dense_dwdp_size
+        parallel = get_parallel()
+        tp_only = parallel.shared_experts_dwdp_size is not None
+        dwdp_size = (
+            parallel.shared_experts_dwdp_size if tp_only else parallel.dense_dwdp_size
+        )
         if dwdp_size is not None:
             num_layers = config.num_hidden_layers
             shard_shared = (
@@ -3744,13 +3772,22 @@ class KimiK3LinearModel(nn.Module):
             moe_layers = [l for l in range(num_layers) if _is_moe_layer(config, l)]
             self.dense_dwdp = DenseDwdp(
                 group_size=dwdp_size,
-                kda_layers=[l for l in config.linear_layer_ids if l < num_layers],
-                mla_layers=[
-                    l for l in config.full_attention_layer_ids if l < num_layers
-                ],
+                kda_layers=(
+                    []
+                    if tp_only
+                    else [l for l in config.linear_layer_ids if l < num_layers]
+                ),
+                mla_layers=(
+                    []
+                    if tp_only
+                    else [l for l in config.full_attention_layer_ids if l < num_layers]
+                ),
                 shared_expert_layers=moe_layers if shard_shared else (),
-                latent_layers=moe_layers if _uses_latent_moe(config) else (),
+                latent_layers=(
+                    moe_layers if _uses_latent_moe(config) and not tp_only else ()
+                ),
                 dummy_load=get_model().load_format == "dummy",
+                tp_only=tp_only,
             )
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
@@ -4656,6 +4693,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 quant_config,
                 prefix=language_prefix,
             )
+        self._situ_routed_moe_layers = self._find_situ_routed_moe_layers()
 
     @property
     def model(self):
@@ -4678,6 +4716,60 @@ class KimiK3ForConditionalGeneration(nn.Module):
             logger.info("Precompiled dynamic-token fused K3 vision RoPE kernel")
         if self.vision_tower.precompile_attention_backend():
             logger.info("Precompiled Kimi-K3 vision FA4 kernel")
+
+    def _find_situ_routed_moe_layers(self) -> list[FusedMoE]:
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+        return [
+            module
+            for module in self.modules()
+            if isinstance(module, FusedMoE)
+            and isinstance(module.quant_method, Mxfp4MoEMethod)
+            and module.quant_method.runs_trtllm_situ_routed()
+            and module.num_local_experts > 0
+        ]
+
+    def wants_prefill_autotune(self) -> bool:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            situ_routed_moe_autotune_skipped,
+        )
+
+        # Config and layer structure are identical across a TP group,
+        # so its ranks agree here; a split decision would hang the collective tuning.
+        return (
+            # Decode's warmup already covers its batch sizes.
+            get_disagg().disaggregation_mode == "prefill"
+            # Without an a2a backend or DP attention,
+            # a forward's MoE rows are this rank's prefill chunk,
+            # which the tuned token ceiling bounds.
+            and get_moe_a2a_backend().is_none()
+            and not is_dp_attention_enabled()
+            and not situ_routed_moe_autotune_skipped()
+            and bool(self._situ_routed_moe_layers)
+        )
+
+    @torch.inference_mode()
+    def autotune_prefill_kernels(self, num_tokens: int, *, dtype: torch.dtype) -> int:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            tune_situ_routed_moe,
+        )
+
+        if not self._situ_routed_moe_layers:
+            return 0
+        # All SiTU routed-MoE layers share one tactic key, so one layer covers them.
+        layer = self._situ_routed_moe_layers[0]
+        tuned = tune_situ_routed_moe(
+            layer.quant_method.trtllm_gen_quant_info(layer),
+            num_tokens=num_tokens,
+            top_k=layer.top_k,
+        )
+        if tuned:
+            logger.info(
+                "FlashInfer prefill autotune: SiTU routed MoE at M=%d (%d layers).",
+                num_tokens,
+                len(self._situ_routed_moe_layers),
+            )
+        return int(tuned)
 
     def get_input_embeddings(self):
         if self.language_model is None:
@@ -4829,22 +4921,42 @@ class KimiK3ForConditionalGeneration(nn.Module):
                     global_indices = [image_indices[index] for index in indices]
                     first_config = group_configs[0]
                     if backend == "gpu":
-                        from sglang.srt.multimodal.processors.kimi_k25 import (
-                            _gpu_preprocess_images,
-                        )
+                        features = [item.feature for item in group_items]
+                        resize_configs = [
+                            config.resize_config for config in group_configs
+                        ]
+                        if is_cuda():
+                            from sglang.srt.multimodal.processors.kimi_k25 import (
+                                _gpu_preprocess_images,
+                            )
 
-                        pixel_values, produced_grids = _gpu_preprocess_images(
-                            [item.feature for item in group_items],
-                            [config.resize_config for config in group_configs],
-                            image_mean=first_config.image_mean,
-                            image_std=first_config.image_std,
-                            patch_size=self.vision_tower.patch_size,
-                            device=device,
-                            to_hwc=k3_source_hwc,
-                            composite=lambda rgba: composite_transparent_bg(
-                                rgba, first_config.transparent_bg_config
-                            ),
-                        )
+                            pixel_values, produced_grids = _gpu_preprocess_images(
+                                features,
+                                resize_configs,
+                                image_mean=first_config.image_mean,
+                                image_std=first_config.image_std,
+                                patch_size=self.vision_tower.patch_size,
+                                device=device,
+                                to_hwc=k3_source_hwc,
+                                composite=lambda rgba: composite_transparent_bg(
+                                    rgba, first_config.transparent_bg_config
+                                ),
+                            )
+                        else:
+                            # mm.resize_rgb runs on NVIDIA CUDA only.
+                            from sglang.srt.multimodal.kimi_float_image_preprocess import (
+                                preprocess_k3_images,
+                            )
+
+                            pixel_values, produced_grids = preprocess_k3_images(
+                                features,
+                                resize_configs,
+                                image_mean=first_config.image_mean,
+                                image_std=first_config.image_std,
+                                patch_size=self.vision_tower.patch_size,
+                                transparent_bg_config=first_config.transparent_bg_config,
+                                device=device,
+                            )
                         expected_grids = grid_thws_host[global_indices]
                         if not torch.equal(produced_grids.cpu(), expected_grids):
                             raise ValueError(
@@ -4895,11 +5007,13 @@ class KimiK3ForConditionalGeneration(nn.Module):
             )
 
         if self.use_data_parallel:
-            from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+            from sglang.srt.multimodal.mm_utils import (
+                run_dp_sharded_vision_model_on_items,
+            )
 
-            image_embeds = run_dp_sharded_mrope_vision_model(
+            image_embeds = run_dp_sharded_vision_model_on_items(
+                items,
                 self.vision_tower,
-                None,
                 grid_thw_list,
                 rope_type="rope_2d",
                 # K3's tower pools the temporal dimension away: a t>1 grid
