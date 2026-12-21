@@ -42,17 +42,6 @@ def _supports_softplus_schema() -> bool:
     return "float? lower_bound" in schema
 
 
-def _require_softplus_schema() -> None:
-    if not _supports_softplus_schema():
-        raise ImportError(
-            "Kimi Linear softplus requires the vllm-project/FlashKDA ABI with "
-            "'float? lower_bound' and int32 cu_seqlens; the legacy "
-            "MoonshotAI/FlashKDA double-lower_bound ABI is incompatible. Install:\n"
-            "    pip install git+https://github.com/vllm-project/FlashKDA.git@"
-            f"{_FLASHKDA_SOFTPLUS_COMMIT}"
-        )
-
-
 def _triton_fallback(
     q,
     k,
@@ -108,7 +97,8 @@ class FlashKDAKernel(LinearAttnKernelBase):
     """FlashKDA fully-fused CUTLASS KDA prefill backend.
 
     Bounded-gate KDA supports the legacy MoonshotAI package and the stable
-    vllm-project ABI. Kimi Linear softplus requires the latter and is limited to
+    vllm-project ABI. Kimi Linear softplus uses the latter when available and
+    falls back to Triton for a legacy ABI. The fused softplus path is limited to
     single-sequence SM90 H=16, K=V=128, BF16 inputs with an FP32 state pool.
     Speculative, tracked, graph-capture, and ineligible shapes use Triton.
     """
@@ -308,9 +298,22 @@ class FlashKDAKernel(LinearAttnKernelBase):
     ) -> torch.Tensor:
         _load_flash_kda()
         softplus = lower_bound is None
-        if softplus:
-            _require_softplus_schema()
         stable_abi = _supports_softplus_schema()
+        if softplus and not stable_abi:
+            return _triton_fallback(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states,
+                cache_indices,
+                query_start_loc,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                lower_bound=lower_bound,
+                beta_is_raw=beta_is_raw,
+            )
 
         # Input shapes (varlen, B == 1, matching chunk_kda's contract):
         #   q, k = [1, packed_seq, H, K]   v = [1, packed_seq, HV, V]
