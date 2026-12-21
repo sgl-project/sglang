@@ -62,6 +62,10 @@ logger = logging.getLogger(__name__)
 # delimiter follows every existing tokenizer/session/disaggregation path
 # without changing the public SamplingParams wire layout.
 REQUEST_REASONING_END_TOKEN_IDS_KEY = "__sglang_reasoning_end_token_ids"
+# custom_params key the engine sets on speculative verify and overlap decode
+# rows (see custom_logit_processor.output_ids_with_uncommitted). Clients must
+# not send it.
+UNCOMMITTED_OUTPUT_IDS_KEY = "__uncommitted_output_ids__"
 MAX_REQUEST_REASONING_END_TOKEN_IDS = 32
 
 
@@ -253,11 +257,13 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     skip_special_tokens: bool = True
     spaces_between_special_tokens: bool = True
     no_stop_trim: bool = False
+    ignore_stop_in_reasoning: bool = False
     stream_interval: Optional[int] = None
     logit_bias: Optional[Dict[str, float]] = None
     sampling_seed: Optional[int] = None
     custom_params: Optional[Dict[str, CustomParamValue]] = None
     watermark: Optional[WatermarkRequestConfig] = None
+    stop_token_ids_only: bool = False
 
     # --- Internal fields (populated by __post_init__ or normalize(), not API-facing) ---
     stop_strs: Optional[Union[str, List[str]]] = None  # from stop
@@ -301,6 +307,13 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         )
         self.n = self.n if self.n is not None else 1
         self.ignore_eos = self.ignore_eos if self.ignore_eos is not None else False
+        self.stop_token_ids_only = (
+            self.stop_token_ids_only if self.stop_token_ids_only is not None else False
+        )
+        if self.stop_token_ids_only and (self.ignore_eos or not self.stop_token_ids):
+            raise ValueError(
+                "stop_token_ids_only requires explicit stop_token_ids and ignore_eos=False."
+            )
         self.skip_special_tokens = (
             self.skip_special_tokens if self.skip_special_tokens is not None else True
         )
@@ -311,6 +324,11 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         )
         self.no_stop_trim = (
             self.no_stop_trim if self.no_stop_trim is not None else False
+        )
+        self.ignore_stop_in_reasoning = (
+            self.ignore_stop_in_reasoning
+            if self.ignore_stop_in_reasoning is not None
+            else False
         )
         self.watermark = normalize_watermark_request(self.watermark)
 
@@ -325,8 +343,10 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             # top_k = 1 means greedy sampling
             self.temperature = 1.0
             self.top_k = 1
-        if self.top_k == -1:
-            self.top_k = TOP_K_ALL  # whole vocabulary
+        if self.top_k == -1 or self.top_k > TOP_K_ALL:
+            # Whole vocabulary. Any top_k above the vocab size means the same
+            # thing, and the sampling table stores top_k as int32.
+            self.top_k = TOP_K_ALL
 
     def verify(self, vocab_size):
         validate_n(self.n)
@@ -403,6 +423,15 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                     f"{self.sampling_seed}."
                 )
         validate_custom_params(self.custom_params)
+
+        if (
+            isinstance(self.custom_params, dict)
+            and UNCOMMITTED_OUTPUT_IDS_KEY in self.custom_params
+        ):
+            raise ValueError(
+                f"custom_params key {UNCOMMITTED_OUTPUT_IDS_KEY!r} is reserved for "
+                "the engine."
+            )
 
         get_request_reasoning_end_token_ids(
             self.custom_params,

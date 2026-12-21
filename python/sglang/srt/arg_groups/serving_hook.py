@@ -403,6 +403,19 @@ def handle_environment_variables(server_args: Any):
 
 def handle_other_validations(server_args: Any):
     cfg = resolving_view(server_args)
+    if cfg.speculative_token_map_record:
+        # Rejected before any child process starts: each tokenizer worker would
+        # record only its own requests, and the record needs the tokenizer.
+        if cfg.tokenizer_worker_num > 1:
+            raise ValueError(
+                "--speculative-token-map-record needs a single tokenizer worker "
+                f"(got --tokenizer-worker-num {cfg.tokenizer_worker_num})."
+            )
+        if cfg.skip_tokenizer_init:
+            raise ValueError(
+                "--speculative-token-map-record needs the tokenizer; drop "
+                "--skip-tokenizer-init for the profiling run."
+            )
     if cfg.default_chat_template_kwargs is not None and not isinstance(
         cfg.default_chat_template_kwargs, dict
     ):
@@ -582,6 +595,10 @@ def handle_missing_default_values(server_args: Any):
     if cfg.mm_process_config is None:
         declare_resolution(
             server_args, "_handle_missing_default_values", mm_process_config={}
+        )
+    if cfg.moe_a2a_backend is None:
+        declare_resolution(
+            server_args, "_handle_missing_default_values", moe_a2a_backend="none"
         )
 
     # Handle ModelScope model downloads

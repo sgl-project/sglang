@@ -60,6 +60,7 @@ from sglang.srt.layers.quantization.marlin_utils_fp4 import (
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     prepare_fp8_layer_for_marlin,
 )
+from sglang.srt.layers.quantization.row_fp8_weights import is_row_fp8_checkpoint
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.utils import (
     convert_to_channelwise,
@@ -1669,6 +1670,8 @@ class ModelOptFp4Config(ModelOptQuantConfig):
     - BF16/FP16/FP8 MoE + per-token FP32 activation scales: use `nvfp4_online`.
     """
 
+    needs_hf_config_for_sidecar = True
+
     def __init__(
         self,
         is_checkpoint_nvfp4_serialized: bool = False,
@@ -1678,6 +1681,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
         packed_modules_mapping: Optional[Dict[str, List[str]]] = None,
         use_per_token_activation: Optional[bool] = None,
         is_awq: bool = False,
+        excluded_linear_fp8_config: Optional[Fp8Config] = None,
     ) -> None:
         super().__init__(kv_cache_quant_algo, exclude_modules, packed_modules_mapping)
         self.is_checkpoint_nvfp4_serialized = is_checkpoint_nvfp4_serialized
@@ -1685,6 +1689,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             logger.info("Detected nvfp4 checkpoint.")
         self.is_awq = is_awq
         self.group_size = group_size
+        self.excluded_linear_fp8_config = excluded_linear_fp8_config
         if not is_checkpoint_nvfp4_serialized:
             if use_per_token_activation:
                 raise ValueError(
@@ -1869,6 +1874,12 @@ class ModelOptFp4Config(ModelOptQuantConfig):
                 "NVFP4 quantization requires group_size and exclude_modules "
                 "specified in the quantization config"
             )
+        excluded_linear_fp8_config = (
+            Fp8Config(is_checkpoint_fp8_serialized=False, activation_scheme="dynamic")
+            if is_checkpoint_nvfp4_serialized
+            and is_row_fp8_checkpoint(config.get("hf_config"))
+            else None
+        )
         quant_config = cls(
             is_checkpoint_nvfp4_serialized,
             kv_cache_quant_algo,
@@ -1877,6 +1888,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             config.get("packed_modules_mapping"),
             is_awq="AWQ" in quant_method,
             use_per_token_activation=(False if quant_method == "W4A16_NVFP4" else None),
+            excluded_linear_fp8_config=excluded_linear_fp8_config,
         )
         quant_config.is_w4a16 = quant_method == "W4A16_NVFP4"
         return quant_config
@@ -1895,6 +1907,24 @@ class ModelOptFp4Config(ModelOptQuantConfig):
                     return None
                 return ModelOptNvFp4FusedMoEMethod(self)
             return None
+
+        # Hybrid NVFP4-MLP + per-row FP8 attention/GDN checkpoints store
+        # excluded decoder projections as per-row FP8 and run them via native
+        # dynamic per-channel FP8 while keeping lm_head and vision BF16.
+        if (
+            self.excluded_linear_fp8_config is not None
+            and isinstance(layer, LinearBase)
+            and (
+                is_layer_skipped(
+                    prefix,
+                    self.exclude_modules,
+                    self.packed_modules_mapping or {},
+                )
+                or self.is_layer_excluded(prefix)
+            )
+            and (".self_attn." in prefix or ".linear_attn." in prefix)
+        ):
+            return Fp8LinearMethod(self.excluded_linear_fp8_config)
 
         return self._get_quant_method(
             layer,
@@ -1941,6 +1971,31 @@ class HybridFp8NvFp4Config(Fp8Config):
                     return super().get_quant_method(layer, prefix)
 
                 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+                # TRT-LLM's MXFP4 MoE ships SM100 cubins only. Ask this worker's
+                # GPU; the platform flags describe device 0.
+                capability = _worker_device_capability() if is_cuda() else (0, 0)
+                if capability[0] in (9, 12):
+                    from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+                        Mxfp4FlashinferCutlassMoEMethod,
+                    )
+                    from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
+                        Mxfp4MarlinMoEMethod,
+                    )
+
+                    # CUTLASS needs 128-aligned widths (e.g. not 576 at TP4 without
+                    # EP); Marlin pads its tiles. FusedMoE pads TRT-LLM-configured
+                    # widths to 128 before create_weights.
+                    width = layer.intermediate_size_per_partition
+                    if layer.use_flashinfer_trtllm_moe:
+                        width = round_up(width, 128)
+                    if width % 128 != 0:
+                        return Mxfp4MarlinMoEMethod(Fp8MoEMethod(self), prefix=prefix)
+
+                    return Mxfp4FlashinferCutlassMoEMethod(
+                        Fp8MoEMethod(self), prefix=prefix
+                    )
+
                 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                     Mxfp4FlashinferTrtllmMoEMethod,
                 )
