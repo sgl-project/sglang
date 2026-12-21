@@ -2354,6 +2354,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "Prefill CUDA graph replay was admitted without a fitting bucket"
                 )
         self.raw_num_tokens = num_tokens
+        self.padded_num_tokens = static_num_tokens
 
         if self.max_context_size is not None:
             batch_max_context_len = self._batch_max_context_len(forward_batch)

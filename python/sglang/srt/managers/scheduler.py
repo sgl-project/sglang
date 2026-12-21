@@ -605,6 +605,7 @@ class Scheduler(
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
+    step_trace = None
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
     # Class-level default so stub schedulers built via __new__ skip the GC freeze.
     gc_controller: Optional[GCController] = None
@@ -918,9 +919,26 @@ class Scheduler(
         self.init_internal_state()
 
         self.init_rank_consensus_checker()
+        self.init_step_trace()
 
         self.is_initializing = False
         self.init_startup_timing_summary()
+
+    def init_step_trace(self):
+        if path := get_observability().engine_step_trace:
+            from sglang.srt.debug_utils.engine_step_trace import StepTrace, trace_config
+
+            parallel = get_parallel()
+            if (
+                parallel.max_world_size != 1
+                or parallel.dp_size != 1
+                or not self.spec_algorithm.is_none()
+                or not self.is_generation
+            ):
+                raise ValueError(
+                    "Step tracing requires single-GPU, non-speculative generation"
+                )
+            self.step_trace = StepTrace(path, trace_config(self))
 
     def init_startup_timing_begin(self) -> None:
         self.scheduler_startup_begin = time.perf_counter()
@@ -2471,6 +2489,8 @@ class Scheduler(
         return result_dict
 
     def release_host_resources(self) -> None:
+        if self.step_trace is not None:
+            self.step_trace.close()
         self.request_receiver.close()
         if self.uocr_runtime is not None:
             self.uocr_runtime.close()
@@ -3956,6 +3976,8 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        if self.step_trace is not None:
+            self.step_trace.request(recv_req)
         with ExitStack() as mm_cleanup:
             if isinstance(
                 recv_req.mm_inputs, (MultimodalInputs, MultimodalProcessorOutput)
@@ -6433,6 +6455,8 @@ class Scheduler(
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
         launch = self._on_step_launch(batch)
+        if self.step_trace is not None:
+            self.step_trace.start(batch)
 
         if self.forward_sleep_time is not None:
             logger.info(f"Scheduler.run_batch sleep {self.forward_sleep_time}s")
@@ -6963,6 +6987,8 @@ class Scheduler(
             self.batch_result_processor.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():
             self.batch_result_processor.process_batch_result_idle(batch, result)
+        if self.step_trace is not None:
+            self.step_trace.finish(batch, result.graph_size)
         self._on_step_processed(batch, result)
 
         # Submit this batch's queued host backups before the next scheduler step.
