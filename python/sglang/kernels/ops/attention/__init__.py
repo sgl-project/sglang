@@ -183,6 +183,13 @@ for _mod, _fn in (
 del _mod, _fn
 
 
+register_op(
+    "attention.native_bf16_rope",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="rotary_triton",
+)
+
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn, _backend, _caps in [
     ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, spec.CUDA_ONLY),
