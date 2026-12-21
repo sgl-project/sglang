@@ -30,18 +30,18 @@ def _check(logits: torch.Tensor) -> None:
     torch.testing.assert_close(got.cpu(), _reference(logits))
 
 
-@pytest.mark.parametrize("rows", [1, 3, 108, 257, 512])
-@pytest.mark.parametrize("vocab", [16384, 32000, 129280, 151936])
+@pytest.mark.parametrize("rows", [64, 108, 257, 512])
+@pytest.mark.parametrize("vocab", [128000, 128256, 129280, 151936])
 def test_matches_first_max(rows, vocab) -> None:
     _check(torch.randn(rows, vocab, device="cuda"))
 
 
 def test_padded_rows() -> None:
-    _check(torch.randn(17, 151936, device="cuda")[:, :129280])
+    _check(torch.randn(64, 151936, device="cuda")[:, :129280])
 
 
 def test_ties_take_lowest_index_across_slices() -> None:
-    logits = torch.zeros(4, 129280, device="cuda")
+    logits = torch.zeros(64, 129280, device="cuda")
     logits[:, 5000] = 1.0
     logits[:, 9000] = 1.0
     logits[:, 100000] = 1.0
@@ -49,7 +49,7 @@ def test_ties_take_lowest_index_across_slices() -> None:
 
 
 def test_nan_never_wins() -> None:
-    logits = torch.randn(8, 129280, device="cuda")
+    logits = torch.randn(64, 129280, device="cuda")
     logits[:, 7] = float("nan")
     logits[3] = float("nan")
     logits[3, 4242] = -1.0
@@ -58,23 +58,24 @@ def test_nan_never_wins() -> None:
 
 
 def test_masked_and_all_neg_inf_rows() -> None:
-    logits = torch.full((6, 129280), float("-inf"), device="cuda")
-    live = torch.arange(5, device="cuda") * 20011 + 5
-    logits[torch.arange(5, device="cuda"), live] = 1.0
+    logits = torch.full((64, 129280), float("-inf"), device="cuda")
+    live = torch.arange(63, device="cuda") * 2011 + 5
+    logits[torch.arange(63, device="cuda"), live] = 1.0
     got = sampling_argmax(logits).cpu()
-    torch.testing.assert_close(got[:5], live.cpu())
-    assert got[5].item() == 0
+    torch.testing.assert_close(got[:63], live.cpu())
+    assert got[63].item() == 0
 
 
 @pytest.mark.parametrize(
     "logits",
     [
         torch.randn(0, 129280),
-        torch.randn(8, 16383),
-        torch.randn(8, 129280, dtype=torch.bfloat16),
-        torch.randn(129280, 8).t(),
+        torch.randn(63, 129280),
+        torch.randn(64, 127999),
+        torch.randn(64, 129280, dtype=torch.bfloat16),
+        torch.randn(129280, 64).t(),
     ],
-    ids=["no-rows", "narrow", "bf16", "strided"],
+    ids=["no-rows", "few-rows", "narrow", "bf16", "strided"],
 )
 def test_other_inputs_keep_torch_argmax(logits) -> None:
     logits = logits.cuda()

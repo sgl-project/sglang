@@ -160,9 +160,12 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
     return torch.argmax(logits, dim=-1)
 
 
-# torch.argmax reduces a row in one workgroup, so a few hundred rows this wide
-# leave most CUs idle; narrower rows gain nothing from the split.
-_ROCM_SPLIT_ARGMAX_MIN_VOCAB = 16384
+# torch.argmax reduces a row in one workgroup, so wide rows leave most CUs idle.
+# Outside a CUDA graph the split costs two Triton launches, about 26 us of host
+# time on MI355X; torch.argmax reliably takes longer only from 64 rows of
+# 128000 or more.
+_ROCM_SPLIT_ARGMAX_MIN_VOCAB = 128000
+_ROCM_SPLIT_ARGMAX_MIN_ROWS = 64
 
 
 def _can_rocm_split_argmax(logits: torch.Tensor) -> bool:
@@ -174,7 +177,7 @@ def _can_rocm_split_argmax(logits: torch.Tensor) -> bool:
         logits.is_cuda
         and is_gfx95_supported()
         and logits.ndim == 2
-        and logits.shape[0] > 0
+        and logits.shape[0] >= _ROCM_SPLIT_ARGMAX_MIN_ROWS
         and logits.shape[1] >= _ROCM_SPLIT_ARGMAX_MIN_VOCAB
         and logits.stride(1) == 1
         and logits.dtype == torch.float32
