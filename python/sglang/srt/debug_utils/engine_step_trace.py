@@ -17,7 +17,7 @@ class StepTrace:
     def close(self):
         self.file.close()
 
-    def _write(self, **record):
+    def _write(self, record):
         if self.file.closed:
             return
         try:
@@ -31,10 +31,12 @@ class StepTrace:
     def request(self, req):
         if req.input_ids is not None and req.mm_inputs is None:
             self._write(
-                rid=req.rid,
-                input_ids=list(req.input_ids),
-                sampling_params=msgspec.structs.asdict(req.sampling_params),
-                return_logprob=req.return_logprob,
+                {
+                    "rid": req.rid,
+                    "input_ids": list(req.input_ids),
+                    "sampling_params": msgspec.structs.asdict(req.sampling_params),
+                    "return_logprob": req.return_logprob,
+                }
             )
 
     @staticmethod
@@ -52,11 +54,14 @@ class StepTrace:
         for req, length in zip(batch.reqs, lengths):
             i = length - len(req.origin_input_ids)
             tokens.append(req.output_ids[i] if 0 <= i < len(req.output_ids) else None)
-        self._write(
-            step=batch.forward_iter,
-            mode=batch.forward_mode.name,
-            rids=[req.rid for req in batch.reqs],
-            seq_lens=lengths,
-            tokens=tokens,
-            graph_size=graph_size,
-        )
+        record = {
+            "step": batch.forward_iter,
+            "mode": batch.forward_mode.name,
+            "rids": [req.rid for req in batch.reqs],
+            "seq_lens": lengths,
+            "tokens": tokens,
+            "graph_size": graph_size,
+        }
+        if batch.forward_mode.name == "EXTEND":
+            record["prefix_lens"] = batch.prefix_lens
+        self._write(record)

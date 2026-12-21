@@ -514,8 +514,7 @@ class TreeCacheNamespace(SimpleNamespace):
         pass
 
 
-@torch.no_grad
-def extend(reqs, model_runner):
+def prepare_extend_batch(reqs, model_runner):
     # Create dummy tree_cache for benchmarks (no prefix caching, just allocation)
     dummy_tree_cache = TreeCacheNamespace(
         page_size=get_schedule().page_size,
@@ -542,27 +541,36 @@ def extend(reqs, model_runner):
         )
         batch.prefill_input_ids_cpu = None
 
-    forward_batch = ForwardBatch.init_new(
+    return batch, ForwardBatch.init_new(
         batch,
         model_runner,
         return_hidden_states_before_norm=False,
     )
+
+
+@torch.no_grad
+def extend(reqs, model_runner):
+    batch, forward_batch = prepare_extend_batch(reqs, model_runner)
     logits_output = model_runner.forward(forward_batch).logits_output
     next_token_ids = model_runner.sample(logits_output, forward_batch)
     return next_token_ids, logits_output.next_token_logits, batch
 
 
-@torch.no_grad
-def decode(input_token_ids, batch, model_runner):
+def prepare_decode_batch(input_token_ids, batch, model_runner):
     batch.input_ids = input_token_ids.to(torch.int64)
     batch.prepare_for_decode()
     _set_sampling_launch_state(batch, model_runner)
     _maybe_prepare_mlp_sync_batch(batch, model_runner)
-    forward_batch = ForwardBatch.init_new(
+    return ForwardBatch.init_new(
         batch,
         model_runner,
         return_hidden_states_before_norm=False,
     )
+
+
+@torch.no_grad
+def decode(input_token_ids, batch, model_runner):
+    forward_batch = prepare_decode_batch(input_token_ids, batch, model_runner)
     logits_output = model_runner.forward(forward_batch).logits_output
     next_token_ids = model_runner.sample(logits_output, forward_batch)
     return next_token_ids, logits_output.next_token_logits
@@ -710,7 +718,7 @@ def _save_profile_trace_results(profiler, profile_activities, filename):
     print(profiler.key_averages(group_by_input_shape=True).table(sort_by=sort_by))
 
 
-def _load_rank_model(server_args, port_args, gpu_id, tp_rank, set_cpu_affinity):
+def load_rank_model(server_args, port_args, gpu_id, tp_rank, set_cpu_affinity):
     """This rank's model runner, tokenizer and printer, its process set up."""
     # `main` runs a test inline for tp_size == 1 and spawns it per rank otherwise;
     # a spawned child arrives with nothing published.
@@ -743,7 +751,7 @@ def correctness_test(
     gpu_id,
     tp_rank,
 ):
-    model_runner, tokenizer, rank_print = _load_rank_model(
+    model_runner, tokenizer, rank_print = load_rank_model(
         server_args, port_args, gpu_id, tp_rank, set_cpu_affinity=False
     )
 
@@ -951,7 +959,7 @@ def latency_test(
     tp_rank,
 ):
     cfg = resolving_view(server_args)
-    model_runner, tokenizer, rank_print = _load_rank_model(
+    model_runner, tokenizer, rank_print = load_rank_model(
         server_args,
         port_args,
         gpu_id,
