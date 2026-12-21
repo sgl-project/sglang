@@ -558,6 +558,44 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             return False
         return query.shape[-1] == 64 and query.shape[1] == 1024 and query.shape[0] >= 4
 
+    @property
+    def supports_asymmetric_varlen(self) -> bool:
+        return self.fa_impl.supports_asymmetric_varlen
+
+    def forward_varlen(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        cu_seqlens_host: tuple[int, ...] | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        max_seqlen_k: int | None = None,
+        cu_seqlens_k_host: tuple[int, ...] | None = None,
+    ) -> torch.Tensor:
+        if cu_seqlens_k is not None:
+            return self.fa_impl.forward_varlen(
+                query,
+                key,
+                value,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                cu_seqlens_host=cu_seqlens_host,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_k=max_seqlen_k,
+                cu_seqlens_k_host=cu_seqlens_k_host,
+            )
+        return super().forward_varlen(
+            query,
+            key,
+            value,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            cu_seqlens_host=cu_seqlens_host,
+        )
+
     def forward_into(
         self,
         query: torch.Tensor,

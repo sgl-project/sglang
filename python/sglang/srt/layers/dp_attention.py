@@ -581,7 +581,7 @@ def multimodal_encoder_runs_here() -> bool:
     Adaptive dispatch is the exception on the first of those: it keeps the
     requests it does not send to the encoder, and forwards the tower for them.
     """
-    from sglang.srt.runtime_context import get_disagg
+    from sglang.srt.runtime_context import get_disagg, is_pure_pd_decode
 
     disagg = get_disagg()
     offloaded_to_an_encoder_instance = (
@@ -590,7 +590,7 @@ def multimodal_encoder_runs_here() -> bool:
     return not (
         offloaded_to_an_encoder_instance
         or disagg.language_model_only
-        or disagg.disaggregation_mode == "decode"
+        or is_pure_pd_decode()
     )
 
 
