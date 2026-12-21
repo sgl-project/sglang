@@ -120,6 +120,41 @@ PIPELINED_ATTENTION_BACKENDS = (
     AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
 )
 
+# The aiter dense kernels run one work-group per head and 256-row query tile,
+# one per CU and round. A partly filled round costs this share of a full one
+# plus its fill times the rest (AITER's fit for MI355X).
+_AITER_TILE_ROWS = 256
+_AITER_PARTIAL_ROUND_FLOOR = 0.4
+
+
+def _aiter_attention_rounds(work_groups: int, cus: int) -> float:
+    rounds, tail = divmod(work_groups, cus)
+    if tail:
+        rounds += (
+            _AITER_PARTIAL_ROUND_FLOOR + (1 - _AITER_PARTIAL_ROUND_FLOOR) * tail / cus
+        )
+    return rounds
+
+
+@functools.lru_cache(maxsize=64)
+def _rocm_auto_pipeline_groups(seq_len: int, local_heads: int, cus: int) -> int:
+    """Head groups of the pipelined Ulysses exchange when the setting leaves
+    the choice, for ``seq_len`` gathered tokens, ``local_heads`` heads per rank
+    and ``cus`` compute units: 2 where the two halves of a rank's heads attend
+    in no more rounds than all of them at once, else 1.
+
+    The overlap of the exchanges with attention then costs no attention time.
+    A call below one full round exchanges too little to gain from it.
+    """
+    if local_heads % 2:
+        return 1
+    tiles = -(-seq_len // _AITER_TILE_ROWS)
+    if local_heads * tiles < cus:
+        return 1
+    whole = _aiter_attention_rounds(local_heads * tiles, cus)
+    halves = 2 * _aiter_attention_rounds(local_heads // 2 * tiles, cus)
+    return 2 if halves <= 1.02 * whole else 1
+
 
 def supports_pipelined_attention(
     backend: AttentionBackendEnum, impl: AttentionImpl, device: torch.device
@@ -1904,8 +1939,10 @@ class USPAttention(nn.Module):
     ) -> torch.Tensor | None:
         """ROCm: overlap the Ulysses exchanges with attention over head groups.
 
-        Opt-in with SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS=<n> (n > 1; the
-        default auto value keeps the plain exchange on ROCm). The packed q/k/v
+        SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS=<n> forces n > 1 groups; its
+        auto value takes two groups for the aiter backend when the halves of
+        the heads attend in no more rounds than all of them (see
+        ``_rocm_auto_pipeline_groups``). The packed q/k/v
         exchange of every head group is queued up front on the collective
         stream, and group g's output exchange runs while group g + 1 attends.
         Heads attend independently, so the result equals the sequential path's.
@@ -1914,7 +1951,7 @@ class USPAttention(nn.Module):
         """
         groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
         if (
-            groups <= 1
+            groups in (0, 1)
             or not current_platform.is_rocm()
             or not q.is_cuda
             or q.shape[0] != 1
@@ -1923,6 +1960,16 @@ class USPAttention(nn.Module):
         ):
             return None
         world_size = get_ulysses_parallel_world_size()
+        if groups < 0:
+            if self.backend != AttentionBackendEnum.AITER or q.shape[2] % world_size:
+                return None
+            groups = _rocm_auto_pipeline_groups(
+                q.shape[1] * world_size,
+                q.shape[2] // world_size,
+                torch.cuda.get_device_properties(q.device).multi_processor_count,
+            )
+            if groups <= 1:
+                return None
         if q.shape[2] % (world_size * groups) != 0:
             return None
         out = ulysses_head_group_pipelined_attention(
