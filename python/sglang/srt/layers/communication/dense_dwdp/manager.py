@@ -44,6 +44,14 @@ _ONLINE_UPDATE_ERROR = (
 class DwdpWeights:
     """One DWDP weight family: per layer, a set of dense projections gathered into rotating slots."""
 
+    store_cls = ShardStore
+
+    @staticmethod
+    def _supports_projection(proj) -> bool:
+        return not isinstance(proj, LinearBase) or isinstance(
+            proj.quant_method, UnquantizedLinearMethod
+        )
+
     def __init__(
         self,
         name: str,
@@ -89,9 +97,7 @@ class DwdpWeights:
             raise ValueError(f"Unknown DWDP projection kind: {kind!r}")
         if proj is None:
             return None
-        if isinstance(proj, LinearBase) and not isinstance(
-            proj.quant_method, UnquantizedLinearMethod
-        ):
+        if not self._supports_projection(proj):
             return None
         w = proj.weight
         if not isinstance(w, torch.Tensor) or w.ndim != 2:
@@ -209,11 +215,9 @@ class DwdpWeights:
     ) -> None:
         entries: List[Tuple[str, object, int]] = []
         for kind, proj in (("col", in_proj), ("row", out_proj)):
-            if isinstance(proj, LinearBase) and not isinstance(
-                proj.quant_method, UnquantizedLinearMethod
-            ):
+            if not self._supports_projection(proj):
                 raise ValueError(
-                    f"Dense DWDP shards unquantized weights only: layer "
+                    f"Unsupported dense DWDP quantization: layer "
                     f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
                 )
             blocks = self._proj_blocks(proj, kind)
@@ -255,7 +259,7 @@ class DwdpWeights:
         )
         first_w = entries[0][1].weight
         if self._store is None:
-            self._store = ShardStore(
+            self._store = self.store_cls(
                 unit_layers=self.layers,
                 slot_numel=layout.slot_numel,
                 num_slots=NUM_SLOTS,
@@ -444,17 +448,27 @@ class DenseDwdp:
                 tp_group.rank_in_group,
             )
         self._wait_min_tokens = _PURE_TP_WAIT_MIN_TOKENS if tp_only else 0
+        shared_cls = DwdpWeights
+        backend = "gloo"
+        if tp_group.device.type == "npu":
+            if not tp_only:
+                raise ValueError("NPU DWDP supports --shared-experts-dwdp-size only")
+            from sglang.srt.hardware_backend.npu.dense_dwdp import NpuDwdpWeights
+
+            shared_cls = NpuDwdpWeights
+            # Keep weight gathers off the TP activation communicator.
+            backend = "hccl"
         # Every rank creates every subgroup, in the same order (torch.distributed contract).
-        groups = [dist.new_group(m, backend="gloo") for m in group_members]
+        groups = [dist.new_group(m, backend=backend) for m in group_members]
         common = dict(
             group=groups[my_group],
             group_rank=group_rank,
             group_size=group_size,
-            device=torch.device("cuda", torch.cuda.current_device()),
+            device=tp_group.device,
             dummy_load=dummy_load,
         )
         self.shared = (
-            DwdpWeights("shared experts", shared_expert_layers, **common)
+            shared_cls("shared experts", shared_expert_layers, **common)
             if shared_expert_layers
             else None
         )
