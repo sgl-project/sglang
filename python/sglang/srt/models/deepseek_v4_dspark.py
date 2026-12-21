@@ -23,6 +23,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     CommitKvProj,
     can_fuse_commit_kv_norm_mxfp8,
 )
+from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
@@ -516,6 +517,77 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
             # Keep the bias in BF16; the step add upcasts it to FP32.
             return F.linear(latent.to(weight_local.dtype), weight_local), state
         return F.linear(latent.float(), weight_local), state
+
+    def try_sample_step(
+        self,
+        prev_tokens: torch.Tensor,
+        *,
+        base_logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        key: int,
+        offset: torch.Tensor,
+        step: int,
+        logits_out: Optional[torch.Tensor],
+        sharded_accept: bool,
+    ) -> Optional[torch.Tensor]:
+        if not (
+            self._is_dsv41
+            and _is_gfx1250_supported
+            and self._opt_markov_w2_bf16
+            and self.markov_rank == 256
+            and base_logits.is_cuda
+        ):
+            return None
+
+        sampled = logits_out is not None
+        shard = self.vocab_shard
+        if sampled:
+            if not (sharded_accept and shard is not None):
+                return None
+            fuse = envs.SGLANG_DSPARK_OPT_GFX1250_SAMPLED_MARKOV_FUSED.get()
+            use_w2 = envs.SGLANG_DSPARK_OPT_GFX1250_SAMPLED_MARKOV_W2.get()
+        else:
+            fuse = envs.SGLANG_DSPARK_OPT_GFX1250_GREEDY_MARKOV.get()
+            use_w2 = False
+        if not (fuse or use_w2) or not 0 < prev_tokens.shape[0] <= (
+            64 if sampled else 16
+        ):
+            return None
+
+        from sglang.kernels.ops.speculative.dspark.markov_sample_gfx1250 import (
+            try_w2_bias,
+            try_w2_select,
+        )
+
+        weight = self.markov_w2.weight
+        if self._tp_shard is not None:
+            weight = weight[
+                self._tp_shard.org_vocab_start : self._tp_shard.org_vocab_end
+            ]
+        latent = self.get_prev_embeddings(prev_tokens).to(weight.dtype)
+        sampling = dict(
+            base_logits=base_logits,
+            temperatures=temperatures,
+            key=key,
+            offset=offset,
+            step=step,
+            vocab_start=0 if shard is None else shard.start,
+            gather=None if shard is None else shard.gather.gather_stacked,
+            logits_out=logits_out,
+            softcap=self.step_softcap,
+            vocab_limit=self.step_vocab_limit,
+        )
+        if fuse:
+            tokens = try_w2_select(latent, weight, **sampling)
+            if tokens is not None:
+                return tokens
+        if use_w2:
+            bias = try_w2_bias(latent, weight)
+            if bias is not None:
+                return MarkovSampleStep.execute(
+                    bias=bias, step_dtype=torch.float32, **sampling
+                )
+        return None
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
         # The bias is FP32 or upcast into an FP32 add, sharded or not.
