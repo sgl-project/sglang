@@ -1362,7 +1362,6 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
         import torch
 
         from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
-        from sglang.srt.managers.io_struct import ActiveRanksOutput
         from sglang.srt.managers.scheduler import Scheduler
         from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
@@ -1561,6 +1560,205 @@ class TestElasticEPCapabilitiesContract(CustomTestCase):
             [True, False, True, True, False, False, False, False],
         )
         self.assertEqual(published, [fake_runner])
+
+    def test_idle_scale_success_and_failure_emit_scale_before_fresh_active_ranks(self):
+        """Pending ElasticScaleUpdateReq must precede ActiveRanksOutput and clear dedup cache."""
+        import torch
+
+        from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+        from sglang.srt.managers.io_struct import (
+            ActiveRanksOutput,
+            ElasticScaleUpdateReq,
+        )
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        sent = []
+        fake_runner = SimpleNamespace(
+            _pending_elastic_scale_update=None,
+            forward_pass_id=0,
+            maybe_retire_ep_ranks=lambda **kw: None,
+            maybe_recapture_elastic_graphs=lambda: None,
+        )
+        fake_scheduler = SimpleNamespace(
+            attn_dp_enabled=True,
+            ipc_channels=SimpleNamespace(
+                send_to_tokenizer=SimpleNamespace(send_output=sent.append)
+            ),
+            tp_worker=SimpleNamespace(model_runner=fake_runner),
+            is_fully_idle=lambda **kw: True,
+        )
+        fake_scheduler._publish_pending_elastic_scale = (
+            lambda mr: Scheduler._publish_pending_elastic_scale(fake_scheduler, mr)
+        )
+        fake_scheduler._maybe_report_active_ranks = (
+            lambda **kw: Scheduler._maybe_report_active_ranks(fake_scheduler, **kw)
+        )
+
+        fake_state = SimpleNamespace(
+            active_ranks_cpu=torch.tensor([1, 1, 1, 1, 0, 0, 0, 0], dtype=torch.int32)
+        )
+        parallel = SimpleNamespace(
+            max_world_size=8,
+            max_ep_size=8,
+            elastic_ep_initial_size=4,
+            tp_size=4,
+            dp_size=1,
+            attn_tp_size=1,
+            attn_cp_size=1,
+            pp_size=1,
+            load_balance_method="round_robin",
+            attn_dp_enabled=True,
+        )
+        moe_cfg = SimpleNamespace(
+            elastic_ep_backend="mooncake",
+            moe_a2a_backend="nixl",
+            elastic_ep_retiree_lifecycle="external",
+            elastic_ep_reuse_cuda_graph=True,
+        )
+        modules = {
+            "mooncake": SimpleNamespace(),
+            "mooncake.pg": SimpleNamespace(deactivate_ranks=lambda *args: None),
+        }
+
+        dispatched = []
+
+        class _IdleMgr:
+            forward_elastic_scale_update = TokenizerManager.forward_elastic_scale_update
+            update_active_ranks = TokenizerManager.update_active_ranks
+            get_elastic_ep_capabilities = TokenizerManager.get_elastic_ep_capabilities
+            _elastic_ep_size = TokenizerManager._elastic_ep_size
+            _clear_staged_scale = TokenizerManager._clear_staged_scale
+
+            def __init__(self):
+                self.elastic_instance_id = "inst-idle-scale"
+                self.elastic_worker_count = 4
+                self.attn_replica_size = 1
+                self.elastic_active_mask = None
+                self.elastic_active_mask_source = ACTIVE_MASK_SOURCE_UNINITIALIZED
+                self.elastic_active_mask_version = 0
+                self.elastic_active_mask_updated_at = None
+                self.elastic_pending_ep_size = None
+                self.elastic_scale_phase = "idle"
+                self.elastic_last_error = None
+                self.elastic_retired_ranks = []
+                self.elastic_pending_stages = []
+                self.elastic_staged_from = None
+
+            def _elastic_launch_ep(self):
+                return 4
+
+            def _dispatch_to_scheduler(self, obj):
+                dispatched.append(obj)
+
+            def _clear_elastic_draining(self):
+                pass
+
+            def _open_elastic_shrink_gate(self):
+                pass
+
+            def update_control_communicator_fan_out(self, count):
+                pass
+
+        fake_mgr = _IdleMgr()
+
+        def _drain_into_tokenizer():
+            while sent:
+                msg = sent.pop(0)
+                if isinstance(msg, ElasticScaleUpdateReq):
+                    fake_mgr.forward_elastic_scale_update(msg)
+                elif isinstance(msg, ActiveRanksOutput):
+                    fake_mgr.update_active_ranks(msg)
+
+        with (
+            patch.dict(sys.modules, modules),
+            patch(
+                "sglang.srt.managers.scheduler.get_exec",
+                return_value=SimpleNamespace(moe=moe_cfg),
+            ),
+            patch(
+                "sglang.srt.managers.scheduler.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.elastic_ep.topology.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_exec",
+                return_value=SimpleNamespace(moe=moe_cfg),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=SimpleNamespace(tokenizer_worker_num=1),
+            ),
+            patch.object(ElasticEPStateManager, "instance", return_value=fake_state),
+            patch.object(
+                ElasticEPStateManager, "get_scale_phase", return_value="idle"
+            ),
+            patch.object(
+                ElasticEPStateManager, "settle_warmup", return_value=None
+            ),
+        ):
+            # 1. Initial idle tick populates observed_physical [0, 1, 2, 3].
+            Scheduler.tick_elastic_scale(fake_scheduler)
+            self.assertEqual(len(sent), 1)
+            self.assertIsInstance(sent[0], ActiveRanksOutput)
+            _drain_into_tokenizer()
+            caps0 = TokenizerManager.get_elastic_ep_capabilities(fake_mgr)
+            self.assertTrue(caps0["mask_valid"])
+            self.assertEqual(caps0["active_ranks"], [0, 1, 2, 3])
+
+            # 2. Failed idle scale leaves physical_status UNCHANGED ([1,1,1,1,0,0,0,0]).
+            # Scheduler MUST emit ElasticScaleUpdateReq FIRST and then re-emit
+            # ActiveRanksOutput (clearing dedup cache) so TokenizerManager recovers
+            # from stale -> observed_physical while still idle!
+            fake_runner._pending_elastic_scale_update = ElasticScaleUpdateReq(
+                effective_ep_size=4, success=False, error="aborted"
+            )
+            Scheduler.tick_elastic_scale(fake_scheduler)
+            self.assertEqual(len(sent), 2)
+            self.assertIsInstance(sent[0], ElasticScaleUpdateReq)
+            self.assertIsInstance(sent[1], ActiveRanksOutput)
+            _drain_into_tokenizer()
+            caps_after_fail = TokenizerManager.get_elastic_ep_capabilities(fake_mgr)
+            self.assertTrue(caps_after_fail["mask_valid"])
+            self.assertEqual(
+                caps_after_fail["status_source"], ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL
+            )
+            self.assertEqual(caps_after_fail["active_ranks"], [0, 1, 2, 3])
+
+            # 3. Successful idle scale-up 4 -> 6: ElasticScaleUpdateReq precedes
+            # ActiveRanksOutput so TokenizerManager settles directly at observed_physical.
+            fake_state.active_ranks_cpu = torch.tensor(
+                [1, 1, 1, 1, 1, 1, 0, 0], dtype=torch.int32
+            )
+            fake_runner._pending_elastic_scale_update = ElasticScaleUpdateReq(
+                effective_ep_size=6,
+                success=True,
+                slot_offset=4,
+                slot_count=2,
+                direction="grow",
+            )
+            Scheduler.tick_elastic_scale(fake_scheduler)
+            self.assertEqual(len(sent), 2)
+            self.assertIsInstance(sent[0], ElasticScaleUpdateReq)
+            self.assertIsInstance(sent[1], ActiveRanksOutput)
+            _drain_into_tokenizer()
+            caps_after_grow = TokenizerManager.get_elastic_ep_capabilities(fake_mgr)
+            self.assertTrue(caps_after_grow["mask_valid"])
+            self.assertEqual(
+                caps_after_grow["status_source"], ACTIVE_MASK_SOURCE_OBSERVED_PHYSICAL
+            )
+            self.assertEqual(caps_after_grow["active_ranks"], [0, 1, 2, 3, 4, 5])
 
 
 if __name__ == "__main__":

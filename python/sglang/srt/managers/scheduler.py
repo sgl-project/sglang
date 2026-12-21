@@ -6549,6 +6549,15 @@ class Scheduler(
             # Independent non-DP-attention replicas have separate WORLD groups
             # that cannot be merged into one TokenizerManager active-rank mask.
             return
+        scale_published = False
+        if self.attn_dp_enabled:
+            # Publish any pending scale notice BEFORE ActiveRanksOutput so
+            # TokenizerManager processes ElasticScaleUpdateReq first and then
+            # observes the fresh physical heartbeat (avoiding getting trapped
+            # in inferred_scale/stale when idle).
+            scale_published = bool(
+                self._publish_pending_elastic_scale(self.tp_worker.model_runner)
+            )
         from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
         from sglang.srt.elastic_ep.topology import (
             attn_replica_size,
@@ -6560,6 +6569,7 @@ class Scheduler(
             physical_status = [bool(v) for v in inst.active_ranks_cpu.tolist()]
             if (
                 only_if_changed
+                and not scale_published
                 and getattr(self, "_last_reported_elastic_physical_status", None)
                 == physical_status
             ):
@@ -6582,18 +6592,20 @@ class Scheduler(
             logger.debug("[Elastic EP] active rank state is unavailable")
             return
 
-        if self.attn_dp_enabled:
-            self._publish_pending_elastic_scale(self.tp_worker.model_runner)
-
-    def _publish_pending_elastic_scale(self, model_runner) -> None:
+    def _publish_pending_elastic_scale(self, model_runner) -> bool:
         """Send a finished scale's completion notice once the cohort can serve it."""
         from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
 
         pending = model_runner._pending_elastic_scale_update
         if pending is None or ElasticEPStateManager.get_scale_phase() == "warming_up":
-            return
+            return False
         self.ipc_channels.send_to_tokenizer.send_output(pending)
         model_runner._pending_elastic_scale_update = None
+        # Force the next ActiveRanksOutput even when physical_status is unchanged
+        # (e.g. failed scale or idle completion) so TokenizerManager transitions
+        # from inferred_scale/stale back to observed_physical.
+        self._last_reported_elastic_physical_status = None
+        return True
 
     def _relay_forward_payload(
         self,
@@ -6923,12 +6935,12 @@ class Scheduler(
 
         # Same event loop as forward(), so forward_pass_id > 0 means one has returned.
         ElasticEPStateManager.settle_warmup(served=model_runner.forward_pass_id > 0)
-        # Report initial / changed physical health before the first inference batch and
-        # across idle scale/fault transitions so /elastic_ep_capabilities never stalls
-        # in an uninitialized or stale state while the server is idle.
-        self._maybe_report_active_ranks(only_if_changed=True)
-        # The only drain on an idle cohort; settle_warmup's deadline releases it there.
+        # Publish pending scale notices BEFORE reporting active ranks so
+        # TokenizerManager processes ElasticScaleUpdateReq first and then
+        # immediately upgrades inferred_scale/stale back to observed_physical,
+        # even while idle and even when a failed scale left physical_status unchanged.
         self._publish_pending_elastic_scale(model_runner)
+        self._maybe_report_active_ranks(only_if_changed=True)
 
     @scheduler_stage_method(SCHEDULER_STAGE_IDLE)
     def on_idle(self):
