@@ -34,6 +34,7 @@ from sglang.srt.models.inkling_common.inkling2_moe import (
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.device import is_gfx95_supported, is_hip
+from sglang.srt.utils.log_utils import print_warning_once
 
 logger = logging.getLogger(__name__)
 
@@ -411,22 +412,36 @@ def uses_fused_front(experts, gate, x) -> bool:
     return x.shape[0] in (state.front2k or ())
 
 
-_COMBINE_BF16_AR = os.environ.get("SGLANG_INKLING2_MOE_COMBINE_BF16_AR", "0") == "1"
+# SGLANG_OPT_USE_INKLING2_BF16_EP_COMBINE covers BF16_COMBINE_MIN_ROWS to BF16_COMBINE_MIN_TOKENS rows: batches of up to
+# 32 rows (decode) keep the FP32 all-reduce, and above BF16_COMBINE_MIN_TOKENS the combine is bf16 already.
+BF16_COMBINE_MIN_ROWS = 33
 
 
-def _try_bf16_combine(group, out):
-    """Use the custom BF16 EP path where the upcast-capable backend is available."""
+def _bf16_combine(group, out):
+    """The EP combine of out (bf16) on the group's custom all-reduce, which group.all_reduce(out) runs for it where it
+    takes the rows: AITER's kernels sum the ranks' bf16 rows in FP32 in rank order and round once to bf16, the FP32
+    all-reduce's sums rounded to bf16, at half the bytes and without the casts. None where the group would run
+    something else on out (another backend first, no custom all-reduce, or one that declines these rows); the caller
+    then keeps the FP32 all-reduce, and the flag says so once."""
+    if torch.compiler.is_compiling():
+        return None
     ca = group.ca_comm
     if (
-        out.dtype != torch.bfloat16
-        or ca is None
-        or not hasattr(ca, "custom_all_reduce_upcast")
-        or group.pymscclpp_comm is not None
+        group.pymscclpp_comm is not None
         or getattr(group, "_fi_workspace_hint", None) is not None
-        or torch.compiler.is_compiling()
     ):
-        return None
-    return ca.custom_all_reduce(out)
+        why = "the group's all-reduce runs on another backend"
+    elif ca is None or ca.disabled:
+        why = "the group has no custom all-reduce"
+    else:
+        reduced = ca.custom_all_reduce(out)
+        if reduced is not None:
+            return reduced
+        why = f"its custom all-reduce ({type(ca).__name__}) declines the rows"
+    print_warning_once(
+        f"SGLANG_OPT_USE_INKLING2_BF16_EP_COMBINE is on, but {why}; the EP combine keeps the FP32 all-reduce"
+    )
+    return None
 
 
 def _reduce(experts, out, tokens, combine, dtype):
@@ -434,12 +449,13 @@ def _reduce(experts, out, tokens, combine, dtype):
         group = get_parallel().moe_ep_group
         if tokens <= BF16_COMBINE_MIN_TOKENS:
             if (
-                _COMBINE_BF16_AR
-                and combine
-                and dtype == torch.bfloat16
+                combine
+                and out.dtype == dtype == torch.bfloat16
+                and tokens >= BF16_COMBINE_MIN_ROWS
+                and envs.SGLANG_OPT_USE_INKLING2_BF16_EP_COMBINE.get()
                 and is_gfx95_supported()
             ):
-                reduced = _try_bf16_combine(group, out)
+                reduced = _bf16_combine(group, out)
                 if reduced is not None:
                     return reduced
             out = out.float()
