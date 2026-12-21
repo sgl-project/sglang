@@ -1017,6 +1017,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        zigzag_reduce=None,
     ):
         """
         Forward pass with three parts:
@@ -1141,7 +1143,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out.shape[-2] * core_attn_out.shape[-1],
         )
 
-        output, _ = self.out_proj(core_attn_out)
+        output_tensor = None
+        if zigzag_reduce is not None:
+            output_tensor = zigzag_reduce.projection_buffer(
+                self.out_proj, core_attn_out, forward_batch
+            )
+        output, _ = self.out_proj(core_attn_out, output_tensor=output_tensor)
         return output
 
 

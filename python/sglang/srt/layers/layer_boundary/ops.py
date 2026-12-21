@@ -63,7 +63,7 @@ from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
 from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
 from sglang.srt.layers.moe.utils import sum_post_experts_output
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_resources
 
 
 def tp_reduce_scatter(
@@ -201,6 +201,14 @@ def cp_take_back_in_token_order(
 ):
     """The whole sequence in token order back to this rank's CP shard,
     completing the sum it owes over ``group`` first."""
+    if group is SumGroup.TP and hidden_states.is_cuda:
+        workspace = get_resources().zigzag_reduce
+        # Only a projection written directly into this slot can use peer reads.
+        if (
+            workspace is not None
+            and hidden_states.data_ptr() == workspace.local.data_ptr()
+        ):
+            return workspace.reduce(forward_batch), residual
     if group is not None:
         hidden_states = _sum_group(group).all_reduce(hidden_states)
     return cp_shard_hidden_states(hidden_states, forward_batch), residual

@@ -712,6 +712,8 @@ class Resources(_FlagGroupBase):
     trace_level: Any = None
     # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
     attn_tp_push_comm: Any = None
+    # Shared by token-order GDN projections and their CP exit move.
+    zigzag_reduce: Any = None
 
 
 class LoRABatchLayout(Enum):

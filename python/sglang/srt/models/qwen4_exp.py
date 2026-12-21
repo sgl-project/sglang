@@ -121,6 +121,8 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_parallel,
+    get_resources,
+    get_schedule,
     linear_attn_parallel_group,
 )
 from sglang.srt.utils import (
@@ -2151,7 +2153,12 @@ class Qwen4ExpLinearDecoderLayer(
                     output_is_tp_partial=True,
                 )
             else:
-                hidden_states = self.linear_attn(hidden_states, forward_batch)
+                workspace = None
+                if _shards_rows_over_cp(forward_batch) and not get_is_capture_mode():
+                    workspace = get_resources().zigzag_reduce
+                hidden_states = self.linear_attn(
+                    hidden_states, forward_batch, zigzag_reduce=workspace
+                )
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         return self._run_ffn_stage(hidden_states, forward_batch)
@@ -2422,6 +2429,21 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         super().__init__(config, quant_config, prefix, is_nextn)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
+        parallel = get_parallel()
+        if (
+            _is_cuda
+            and not is_nextn
+            and parallel.enable_cp_tp_group_sharing
+            and parallel.tp_size == parallel.attn_cp_size == 2
+            and torch.cuda.get_device_capability()[0] == 9
+        ):
+            from sglang.srt.layers.cp.zigzag_reduce import ZigzagReduce
+
+            get_resources().zigzag_reduce = ZigzagReduce.create(
+                parallel.tp_group,
+                config.hidden_size,
+                get_schedule().chunked_prefill_size,
+            )
         self.has_ple = any(
             self.layers[layer_id].ple is not None
             for layer_id in range(self.start_layer, self.end_layer)
