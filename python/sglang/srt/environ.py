@@ -384,6 +384,9 @@ class Envs:
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
     SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
+    # QSA prefill top-k on SM107: FlashInfer's fused indexer for calls it
+    # measured faster on; off, or without it installed, the TileLang path runs.
+    SGLANG_ENABLE_QSA_FLASHINFER_PREFILL_TOPK = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

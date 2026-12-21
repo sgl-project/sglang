@@ -36,6 +36,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_pending_ring_slots,
     build_rope_position_matrix,
     compressed_decode_view,
+    prefill_longest_request_rows,
 )
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
@@ -839,6 +840,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         speculative_paged = self._is_speculative_paged_mode(forward_batch.forward_mode)
         prefill_sequence_lengths_cpu = None
+        longest_request_rows = None
         if speculative_paged:
             logical_positions = forward_batch.positions
             if logical_positions.ndim == 2:
@@ -909,6 +911,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 if forward_batch.seq_lens_cpu is not None:
                     prefill_sequence_lengths_cpu = tuple(
                         forward_batch.seq_lens_cpu[:batch_size].tolist()
+                    )
+                    longest_request_rows = prefill_longest_request_rows(
+                        prefill_sequence_lengths_cpu,
+                        forward_batch.extend_seq_lens_cpu,
+                        token_to_batch_idx.numel(),
+                        self.compress_ratio,
                     )
         decode_page_table = None
         decode_lengths = None
@@ -1019,6 +1027,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 and decode_logical_positions is not None
             ),
             prefill_sequence_lengths_cpu=prefill_sequence_lengths_cpu,
+            prefill_longest_request_rows=longest_request_rows,
             prefill_tp_layout=prefill_tp_layout,
         )
         return QwenSparseAttnMetadata(

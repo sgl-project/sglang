@@ -660,6 +660,7 @@ def test_qsa_indexer_ignores_dp_attention_token_padding():
             decode_logical_positions=None,
             pending_ring_slots=None,
             prefill_tp_layout=None,
+            prefill_longest_request_rows=None,
             get_token_to_batch_idx=lambda: mapping,
             prefill_max_row_keys=lambda *_: None,
             get_prefill_mqa_inputs=lambda layer_id, logical_positions, query_sequence_ids=None: (
@@ -1124,6 +1125,7 @@ class _DispatchMetadata:
     decode_logical_positions = None
     pending_ring_slots = None
     prefill_tp_layout = None
+    prefill_longest_request_rows = None
     # Consumed by the real _pending_ring_slots helper the dispatch indexer
     # borrows: one token row owned by request slot 1.
     token_to_batch_idx = torch.zeros(2, dtype=torch.int32)

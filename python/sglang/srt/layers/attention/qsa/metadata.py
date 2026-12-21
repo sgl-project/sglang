@@ -6,7 +6,7 @@ contains only fields and transforms consumed by the indexer.
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 import msgspec
 import torch
@@ -16,6 +16,25 @@ from sglang.srt.layers.attention.qsa.kernel import (
     qsa_fast_topk,
 )
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
+
+
+def prefill_longest_request_rows(
+    sequence_lengths: Optional[Sequence[int]],
+    extend_lengths: Optional[Sequence[int]],
+    rows: int,
+    compress_ratio: int,
+) -> Optional[int]:
+    """New-row count of the request with the most compressed blocks, from the
+    host lengths of the batch's requests; None when they are missing or do not
+    add up to ``rows``."""
+    if not sequence_lengths or extend_lengths is None:
+        return None
+    extend_lengths = extend_lengths[: len(sequence_lengths)]
+    if len(extend_lengths) != len(sequence_lengths) or sum(extend_lengths) != rows:
+        return None
+    blocks = [int(length) // compress_ratio for length in sequence_lengths]
+    longest = max(blocks)
+    return max(int(n) for b, n in zip(blocks, extend_lengths) if b == longest)
 
 
 def build_qsa_row_ranges(
@@ -97,6 +116,9 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     defer_block_expansion: bool = False
     # Host copy of the extend sequence_lengths; lets prefill MQA skip a device sync.
     prefill_sequence_lengths_cpu: Optional[Tuple[int, ...]] = None
+    # Extend rows of the request with the most compressed blocks, from host
+    # lengths (see prefill_longest_request_rows); None when they are unknown.
+    prefill_longest_request_rows: Optional[int] = None
     prefill_tp_layout: Optional[QSAPrefillTPLayout] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:

@@ -17,6 +17,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
     torch_expand_qsa_block_indices,
 )
+from sglang.srt.layers.attention.qsa.metadata import prefill_longest_request_rows
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.runtime_context import publish, reset_context
@@ -394,6 +395,8 @@ def test_select_prefill_tokens_relative_matches_absolute(
         lengths, rows_per_block, device, torch.bfloat16, seed=5, empty_rows=True
     )
     indexer = SimpleNamespace(token_topk=2048, compress_ratio=RATIO, block_topk=512)
+    # This case compares the two in-tree scoring layouts; keep the FlashInfer route out.
+    monkeypatch.setattr(qsa_indexer_module, "_flashinfer_prefill_topk_fn", lambda: None)
     # Shrink the logits budget so the relative path runs as several row chunks,
     # with chunk boundaries inside requests, as large batches do.
     monkeypatch.setattr(
@@ -433,6 +436,215 @@ def test_select_prefill_tokens_relative_matches_absolute(
             blocks = blocks[blocks < length]
             picked.append(scores[row, start + blocks].sort().values)
         assert torch.equal(picked[0], picked[1]), row
+        longer_than_topk += length > indexer.block_topk
+    assert longer_than_topk > 0, "no row exercises the top-k cut"
+
+
+def _flashinfer_route_case(device, dtype=torch.bfloat16):
+    """1050 rows over one 1200-block request: inside the FlashInfer route's gate."""
+    q, k, starts, ends, width = _packed_prefill_case([1200], 525, device, dtype, seed=9)
+    seq_lens = ((ends - starts) * RATIO).to(torch.int32)
+    positions = (seq_lens - 1).long()
+    return (q, k, starts, ends, positions, seq_lens), width
+
+
+def _patch_flashinfer_route(monkeypatch, fn):
+    from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_module
+
+    monkeypatch.setattr(qsa_indexer_module, "_flashinfer_prefill_topk_failed", False)
+    monkeypatch.setattr(qsa_indexer_module, "_flashinfer_prefill_topk_logged", set())
+    monkeypatch.setattr(qsa_indexer_module, "_is_sm107", lambda device_index: True)
+    monkeypatch.setattr(qsa_indexer_module, "_flashinfer_prefill_topk_fn", lambda: fn)
+    return qsa_indexer_module
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_select_prefill_tokens_flashinfer_route_gate(monkeypatch, dtype):
+    """The FlashInfer prefill top-k serves only expanded BF16 or fp8 calls inside
+    its measured gate, and never in deterministic mode, when switched off or
+    not installed."""
+    from sglang.srt.batch_invariant_ops import (
+        disable_batch_invariant_mode,
+        enable_batch_invariant_mode,
+    )
+    from sglang.srt.environ import envs
+
+    calls = []
+
+    def fake(*inputs, out, longest_request_rows=None):
+        calls.append(inputs[-1])
+        return out.fill_(-7)
+
+    module = _patch_flashinfer_route(monkeypatch, fake)
+    indexer = SimpleNamespace(token_topk=2048, compress_ratio=RATIO, block_topk=512)
+    inputs, width = _flashinfer_route_case(torch.device("cuda"), dtype)
+    rows = inputs[0].shape[0]
+    known = dict(max_row_keys=width, longest_request_rows=rows)
+    select = QSAIndexer.select_prefill_tokens
+
+    routed = select(indexer, *inputs, **known)
+    assert calls == [width] and bool((routed == -7).all())
+    # q and keys of different dtypes are never routed.
+    assert not module._use_flashinfer_prefill_topk(
+        inputs[0], inputs[1].float(), width, rows, config=(512, 2048, RATIO)
+    )
+
+    few_rows = tuple(t if i == 1 else t[:100] for i, t in enumerate(inputs))
+    not_routed = [
+        lambda: select(indexer, *inputs),
+        lambda: select(indexer, *inputs, max_row_keys=width),
+        lambda: select(
+            indexer, *few_rows, max_row_keys=width, longest_request_rows=100
+        ),
+        lambda: select(indexer, *inputs, **known, defer_expansion=True),
+    ]
+    for call in not_routed:
+        assert not bool((call() == -7).all())
+    assert not module._use_flashinfer_prefill_topk(
+        inputs[0], inputs[1], width, rows, config=(256, 1024, RATIO)
+    )
+    with envs.SGLANG_ENABLE_QSA_FLASHINFER_PREFILL_TOPK.override(False):
+        assert not bool((select(indexer, *inputs, **known) == -7).all())
+    # Deterministic inference: whether a call is in the gate depends on the
+    # batch, so the in-tree selection serves every call.
+    in_gate = (inputs[0], inputs[1], width, rows)
+    assert module._use_flashinfer_prefill_topk(*in_gate, config=(512, 2048, RATIO))
+    enable_batch_invariant_mode()
+    try:
+        assert not module._use_flashinfer_prefill_topk(
+            *in_gate, config=(512, 2048, RATIO)
+        )
+        assert not module._use_flashinfer_prefill_topk(
+            inputs[0], inputs[1], 300, config=(512, 2048, RATIO)
+        )
+    finally:
+        disable_batch_invariant_mode()
+    monkeypatch.setattr(module, "_flashinfer_prefill_topk_fn", lambda: None)
+    assert not bool((select(indexer, *inputs, **known) == -7).all())
+    assert len(calls) == 1
+
+    # A short context is routed at any row count.
+    monkeypatch.setattr(module, "_flashinfer_prefill_topk_fn", lambda: fake)
+    short_inputs, short_width = (
+        _packed_prefill_case([300], 20, torch.device("cuda"), dtype, seed=9)[:4],
+        300,
+    )
+    seq_lens = ((short_inputs[3] - short_inputs[2]) * RATIO).to(torch.int32)
+    select(indexer, *short_inputs, (seq_lens - 1).long(), seq_lens, max_row_keys=300)
+    assert calls == [width, short_width]
+
+    # A long context is routed on the host row count of its longest request,
+    # whatever the other requests of the batch bring; fp8 inputs need 1024 such
+    # rows instead of 512.
+    config = (512, 2048, RATIO)
+
+    def gate(rows, num_keys, width, longest_request_rows=None):
+        q = torch.empty(rows, 4, 128, device="cuda", dtype=dtype)
+        keys = torch.empty(num_keys, 1, 128, device="cuda", dtype=dtype)
+        return module._use_flashinfer_prefill_topk(
+            q, keys, width, longest_request_rows, config=config
+        )
+
+    fp8 = dtype == torch.float8_e4m3fn
+    assert gate(1200, 7650 + 2150, 7650, 1024)
+    assert gate(1200, 7650 + 2150, 7650, 600) != fp8
+    assert not gate(1200, 7650 + 2150, 7650, 511)
+    assert not gate(2064, 7516 + 500, 7516, 64)  # 64 long rows + 2000 uncached
+    # Without the count a long context is not routed, at any row count.
+    assert not gate(1924, 7650 + 225, 7650) and not gate(24000, 6000, 2000)
+    assert gate(4000, 100000, 512)  # short contexts need no count
+    # The count is the longest request's new rows; it is dropped when the
+    # host lengths are missing or do not add up to the rows.
+    assert prefill_longest_request_rows((30600, 8600), [600, 500], 1100, RATIO) == 600
+    assert (
+        prefill_longest_request_rows((8600, 30600), [600, 500, 1], 1100, RATIO) == 500
+    )
+    assert prefill_longest_request_rows((30600, 8600), [600, 500], 1099, RATIO) is None
+    assert prefill_longest_request_rows((30600, 8600), None, 1100, RATIO) is None
+    assert prefill_longest_request_rows(None, [600, 500], 1100, RATIO) is None
+
+    # Any GPU other than SM107 keeps the in-tree path.
+    monkeypatch.setattr(module, "_is_sm107", lambda device_index: False)
+    assert not module._use_flashinfer_prefill_topk(
+        inputs[0], inputs[1], width, rows, config=(512, 2048, RATIO)
+    )
+    assert not bool((select(indexer, *inputs, **known) == -7).all())
+    assert calls == [width, short_width]
+
+
+def test_select_prefill_tokens_flashinfer_fallback(monkeypatch):
+    """A call FlashInfer declines falls back to the in-tree indexer for that
+    call only; a failing call does too and is not retried."""
+    calls = []
+    error = [NotImplementedError("outside the gate")]
+
+    def raising(*inputs, out, longest_request_rows=None):
+        calls.append(1)
+        out.fill_(-7)
+        raise error[0]
+
+    module = _patch_flashinfer_route(monkeypatch, raising)
+    indexer = SimpleNamespace(token_topk=2048, compress_ratio=RATIO, block_topk=512)
+    inputs, width = _flashinfer_route_case(torch.device("cuda"))
+    known = dict(max_row_keys=width, longest_request_rows=inputs[0].shape[0])
+    for expected_calls, latched in ((1, False), (2, False), (3, True), (3, True)):
+        if expected_calls == 3:
+            error[0] = RuntimeError("boom")
+        selected = QSAIndexer.select_prefill_tokens(indexer, *inputs, **known)
+        assert not bool((selected == -7).any())
+        assert len(calls) == expected_calls
+        assert module._flashinfer_prefill_topk_failed == latched
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_select_prefill_tokens_flashinfer_dispatches_on_sm107(monkeypatch, dtype):
+    """On SM107 with a FlashInfer that ships the prefill indexer, an in-gate call
+    is served by it and selects blocks of the same scores as the in-tree path."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_module
+    from sglang.srt.layers.attention.qsa.mqa import (
+        HAS_TILELANG,
+        tilelang_qsa_mqa_prefill,
+    )
+
+    flashinfer_fn = qsa_indexer_module._flashinfer_prefill_topk_fn()
+    if torch.cuda.get_device_capability() != (10, 7) or flashinfer_fn is None:
+        pytest.skip("needs SM107 and a FlashInfer with qsa_prefill_topk_indexer")
+    if not HAS_TILELANG:
+        pytest.skip("tilelang unavailable")
+    calls = []
+    monkeypatch.setattr(qsa_indexer_module, "_flashinfer_prefill_topk_failed", False)
+    monkeypatch.setattr(
+        qsa_indexer_module,
+        "_flashinfer_prefill_topk_fn",
+        lambda: (
+            lambda *args, **kwargs: calls.append(1) or flashinfer_fn(*args, **kwargs)
+        ),
+    )
+    indexer = SimpleNamespace(token_topk=2048, compress_ratio=RATIO, block_topk=512)
+    inputs, width = _flashinfer_route_case(torch.device("cuda"), dtype)
+    q, k, starts, ends = inputs[:4]
+
+    known = dict(max_row_keys=width, longest_request_rows=q.shape[0])
+    routed = QSAIndexer.select_prefill_tokens(indexer, *inputs, **known)
+    assert calls == [1] and not qsa_indexer_module._flashinfer_prefill_topk_failed
+    with envs.SGLANG_ENABLE_QSA_FLASHINFER_PREFILL_TOPK.override(False):
+        in_tree = QSAIndexer.select_prefill_tokens(indexer, *inputs, **known)
+    assert calls == [1]
+
+    scores = tilelang_qsa_mqa_prefill(q, k, starts, ends)
+    longer_than_topk = 0
+    for row in range(q.shape[0]):
+        start, length = int(starts[row]), int(ends[row] - starts[row])
+        picked = []
+        for out in (routed, in_tree):
+            tokens = out[row][out[row] >= 0].long()
+            blocks = torch.unique(tokens // RATIO)
+            blocks = blocks[blocks < length]
+            picked.append(scores[row, start + blocks].sort().values)
+        assert picked[0].shape == picked[1].shape, row
+        # fp32 accumulation order differs, so near-ties at the cut may swap.
+        torch.testing.assert_close(picked[0], picked[1], rtol=1e-4, atol=1e-4)
         longer_than_topk += length > indexer.block_topk
     assert longer_than_topk > 0, "no row exercises the top-k cut"
 
