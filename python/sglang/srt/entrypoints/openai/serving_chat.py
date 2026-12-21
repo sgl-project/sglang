@@ -3426,7 +3426,8 @@ class OpenAIServingChat(OpenAIServingBase):
 
             # An empty system message hosts the tools the prompt renders, which
             # a web-search wrap-up turn trims to the ones the model may call.
-            if messages[0]["role"] != "system":
+            # Continuing a lone assistant message leaves no messages at all.
+            if not messages or messages[0]["role"] != "system":
                 messages.insert(0, {"role": "system", "content": ""})
             if tools:
                 messages[0]["tools"] = tools

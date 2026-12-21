@@ -200,6 +200,13 @@ mod tests {
         let expected = ("<user>Hi<user>Hel<assistant>".into(), String::new());
         assert_eq!(render(&formatter, body, &none), expected);
 
+        // The DeepSeek API spelling of the same continuation.
+        let mut messages = trailing("Hel".into());
+        messages[1]["prefix"] = json!(true);
+        let body = json!({"messages": messages});
+        let expected = ("<user>Hi<assistant>".into(), "Hel".into());
+        assert_eq!(render(&formatter, body, &none), expected);
+
         // A null content is "" first, so the turn is still asked as a user's.
         let mut messages = trailing(Value::Null);
         messages[1]["tool_calls"] =

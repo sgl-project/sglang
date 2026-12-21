@@ -923,6 +923,18 @@ class TestDeepSeekPrefixCompletion(unittest.TestCase):
                 request = self._request([{"role": "user", "content": "hi"}, last])
                 self.assertFalse(request.continue_final_message)
 
+    def test_role_matching_is_case_insensitive(self):
+        """`_normalize_role` accepts any casing, and /v1/tokenize re-validates
+        the normalized dump; a case-sensitive read here made the two endpoints
+        disagree on the same messages."""
+        request = self._request(
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "Assistant", "content": "Sure,", "prefix": True},
+            ]
+        )
+        self.assertTrue(request.continue_final_message)
+
     def test_only_the_final_message_counts(self):
         request = self._request(
             [

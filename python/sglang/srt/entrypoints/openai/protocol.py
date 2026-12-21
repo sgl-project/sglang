@@ -1321,7 +1321,13 @@ class ChatCompletionRequest(PDRoutingFields):
         last = messages[-1]
         if not isinstance(last, dict):
             return values
-        if last.get("role") == "assistant" and last.get("prefix") is True:
+        role = last.get("role")
+        # Raw input: the role is lowercased only later, by `_normalize_role`.
+        if (
+            isinstance(role, str)
+            and role.lower() == "assistant"
+            and last.get("prefix") is True
+        ):
             # An explicit prefix wins over continue_final_message=False.
             values["continue_final_message"] = True
         return values
