@@ -9,7 +9,10 @@ import torch
 from compressed_tensors.quantization import QuantizationStrategy
 
 from sglang.kernels.ops.gemm.fp8_kernel import triton_scaled_mm
-from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+from sglang.kernels.ops.quantization.int8_kernel import (
+    per_token_quant_int8,
+    per_token_quant_int8_with_weight_scales,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
@@ -43,16 +46,22 @@ def sail_apply_w8a8_int8_linear(
     x: torch.Tensor,
     use_deepgemm: bool,
     bias: Optional[torch.Tensor] = None,
+    weight_scale_idx: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``weight`` is a ``[K, N]`` view over contiguous ``[N, K]`` int8 storage;
-    ``weight_scale`` is contiguous ``[N, 1]`` float32."""
+    ``weight_scale`` is per-channel or indexed by ``weight_scale_idx``."""
     k, n = weight.shape
     output_shape = (*x.shape[:-1], n)
-    x_2d = x.reshape(-1, k)
+    x_2d = x.reshape(-1, k).contiguous()
     if x_2d.shape[0] == 0:
         return x.new_empty(output_shape)
 
-    x_q, x_scale = per_token_quant_int8(x_2d.contiguous())
+    if weight_scale_idx is None:
+        x_q, x_scale = per_token_quant_int8(x_2d)
+    else:
+        x_q, x_scale, weight_scale = per_token_quant_int8_with_weight_scales(
+            x=x_2d, weight_scale=weight_scale, scale_idx=weight_scale_idx
+        )
 
     if use_deepgemm:
         from sglang.srt.hardware_backend.sail.deep_gemm.sail_fused_deepgemm_ops import (
@@ -104,10 +113,11 @@ class SAILCompressedTensorsW8A8Int8(CompressedTensorsW8A8Int8):
             input_symmetric=True,
         )
         self.use_deepgemm = False
+        self._per_tensor = strategy == QuantizationStrategy.TENSOR
 
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs) -> None:
         super().create_weights(layer, *args, **kwargs)
-        if self.strategy == QuantizationStrategy.TENSOR:
+        if self._per_tensor:
             layer.register_buffer(
                 "weight_scale_idx",
                 layer.weight.new_empty((layer.weight.shape[0], 1), dtype=torch.long),
@@ -116,7 +126,7 @@ class SAILCompressedTensorsW8A8Int8(CompressedTensorsW8A8Int8):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Sharded loaders copy state_dict after this hook; cache only row indices.
-        if self.strategy == QuantizationStrategy.TENSOR:
+        if self._per_tensor:
             for i, rows in enumerate(
                 layer.weight_scale_idx.split(layer.logical_widths)
             ):
@@ -134,12 +144,10 @@ class SAILCompressedTensorsW8A8Int8(CompressedTensorsW8A8Int8):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        weight_scale = layer.weight_scale.detach()
-        if self.strategy == QuantizationStrategy.TENSOR:
-            weight_scale = weight_scale[layer.weight_scale_idx]
         return sail_apply_w8a8_int8_linear(
             weight=layer.weight.detach().t(),
-            weight_scale=weight_scale,
+            weight_scale=layer.weight_scale.detach(),
+            weight_scale_idx=layer.weight_scale_idx if self._per_tensor else None,
             x=x,
             use_deepgemm=self.use_deepgemm,
             bias=bias,
