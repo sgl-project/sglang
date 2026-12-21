@@ -39,6 +39,8 @@ import msgspec
 from sglang.srt.arg_groups.prefill_buffer_ceiling import prefill_buffer_ceiling_of
 
 if TYPE_CHECKING:
+    from weakref import WeakSet
+
     from sglang.srt.configs.model_execution import ModelExecutionConfig, ModelRole
     from sglang.srt.model_executor.runner_utils.pool import GraphPoolBorrowState
     from sglang.srt.server_args import ServerArgs
@@ -673,6 +675,10 @@ class Resources(_FlagGroupBase):
     # CUDA graph memory pool shared across the prefill and decode graph
     # backends (created lazily by model_executor.runner_utils.pool).
     graph_memory_pool: Any = None
+    # For a live pool, None means at least one user has no release hook.
+    graph_memory_pool_holders: WeakSet[object] | None = None
+    # A peer kept this pool alive across a breakable backend's cleanup.
+    graph_pool_had_bcg_cleanup: bool = False
     graph_pool_borrow: GraphPoolBorrowState | None = None
     # EPLB: per-process recorder and the publish-once location metadata
     # (owning accessors live in sglang.srt.eplb).
@@ -698,6 +704,10 @@ class Resources(_FlagGroupBase):
     # from, as its target runner decided: a root, or False for the per-rank JSON
     # cache (owning accessor in model_executor.runner.flashinfer_autotune).
     flashinfer_autotune_root: Any = None
+    # With autotune cache reuse off, the run that names this process's fresh
+    # managed store, drawn once so every lookup in the process finds the same
+    # store (owning accessor in model_executor.runner.flashinfer_autotune).
+    flashinfer_autotune_run_id: str | None = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
     # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
@@ -1057,7 +1067,9 @@ class RuntimeContext:
                 if self._server_args
                 else "cuda"
             )
-            stream = torch.get_device_module(device).Stream()
+            stream = torch.get_device_module(device).Stream(
+                **_named_stream_kwargs(name=name, device=device)
+            )
             self.resources.streams[name] = stream
         return stream
 
@@ -1338,6 +1350,28 @@ def get_context() -> RuntimeContext:
 
 def get_parallel() -> ParallelContext:
     return _PARALLEL
+
+
+def uses_multimodal_ipc() -> bool:
+    """Select the same request protocol on every process in an MM deployment."""
+    args = _CONTEXT._server_args
+    if args is None:
+        return False
+    config = getattr(args, "_model_config", None)
+    if config is not None and getattr(config, "is_multimodal", False) is True:
+        return True
+    # A split encoder can serve a language rank with no local vision tower.
+    # The standalone --language-model-only mode rejects multimodal input.
+    disagg = (_CONTEXT._config_bags or {}).get("disagg")
+    if disagg is not None and (disagg.encoder_only or disagg.language_only):
+        return True
+    # Instance connectors skip local hf_config resolution at publish time, so
+    # pin every process to MessagePack instead of risking a late mismatch.
+    model = (_CONTEXT._config_bags or {}).get("model")
+    model_path = (
+        model.model_path if model is not None else getattr(args, "model_path", None)
+    )
+    return isinstance(model_path, str) and model_path.startswith("instance://")
 
 
 def get_server_args() -> ServerArgs:
@@ -1741,6 +1775,33 @@ def get_buffer(name: str, factory: Any) -> Any:
     return _CONTEXT.get_buffer(name, factory)
 
 
+# Named streams that CUDA graph kernels are captured on: the shared capture
+# stream and the model's alt stream.
+_GRAPH_STREAM_NAMES = frozenset({"cuda_graph_capture", "alt"})
+
+
+def _named_stream_kwargs(*, name: str, device: Any) -> Dict[str, int]:
+    """On the cuda device type, graph streams take SGLANG_PLB_STREAM_PRIORITY."""
+    if name not in _GRAPH_STREAM_NAMES or str(device).split(":")[0] != "cuda":
+        return {}
+    from sglang.srt.environ import envs
+
+    priority = envs.SGLANG_PLB_STREAM_PRIORITY.get()
+    # 0 is the stream constructor's default; keep the stock call there.
+    if priority == 0:
+        return {}
+    _log_graph_stream_priority(priority)
+    return {"priority": priority}
+
+
+@functools.lru_cache(maxsize=None)
+def _log_graph_stream_priority(priority: int) -> None:
+    logger.info(
+        "CUDA graph capture streams created at SGLANG_PLB_STREAM_PRIORITY=%d",
+        priority,
+    )
+
+
 _GLOBAL_DWDP_MANAGER: Any = None
 
 
@@ -1917,6 +1978,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
     "is_blackwell": "is_blackwell_supported",
     "is_integrated_gpu": "is_integrated_gpu",
     "is_gfx95": "is_gfx95_supported",
+    "is_gfx942": "is_gfx942_supported",
     "is_hopper_with_cuda_12_3": "is_hopper_with_cuda_12_3",
     "has_amx": "cpu_has_amx_support",
     "has_flashinfer": "is_flashinfer_available",
@@ -2110,6 +2172,14 @@ def process_model_config():
     from sglang.srt.arg_groups.model_override_base import model_config_of
 
     return model_config_of(get_server_args())
+
+
+def requested_model_path(*, is_draft_model: bool) -> str:
+    """Return the launch path before ModelScope or GGUF resolution localizes it."""
+    args = get_server_args()
+    if is_draft_model and args.speculative_draft_model_path is not None:
+        return args.speculative_draft_model_path
+    return args.model_path
 
 
 def published_quantization() -> Optional[str]:
