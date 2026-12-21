@@ -83,8 +83,11 @@ def uses_lamport_two_shot(nbytes: int, *, group: Any = None) -> bool:
     """Whether group's (default: TP) all-reduce of a bf16 tensor of nbytes runs
     lamport_two_shot now (eager, or inside its graph capture); False wherever
     FlashInfer or pymscclpp may take that all-reduce first."""
+    from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
+        Route,
+    )
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
-        choose_algo,
+        choose_route,
     )
 
     coordinator = get_parallel().tp_group if group is None else group
@@ -97,13 +100,13 @@ def uses_lamport_two_shot(nbytes: int, *, group: Any = None) -> bool:
         or not comm._lamport_eligible(nbytes, torch.bfloat16)
     ):
         return False
-    choice = choose_algo(
+    choice = choose_route(
         comm.config,
         nbytes,
         can_use_graph=comm._can_use_graph(),
         lamport_eligible=True,
     )
-    return choice is not None and choice.use_lamport
+    return choice is not None and choice.route is Route.LAMPORT_TWO_SHOT
 
 
 def push_workspace_lease(*, group: Any = None) -> Optional[WorkspaceLease]:
