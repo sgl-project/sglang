@@ -153,13 +153,13 @@ class SchedulePlanner:
             elif p == SchedulePolicy.LOF:
                 return LofRanker(priority_sign)
             elif p == SchedulePolicy.RANDOM:
-                return RandomRanker()
+                return RandomRanker(priority_sign)
             elif p == SchedulePolicy.ROUTING_KEY:
-                return RoutingKeyRanker()
+                return RoutingKeyRanker(priority_sign)
             elif p == SchedulePolicy.LPM:
                 return LpmRanker(priority_sign)
             elif p == SchedulePolicy.DFS_WEIGHT:
-                return DfsWeightRanker(tree_cache)
+                return DfsWeightRanker(tree_cache, priority_sign)
             elif p == SchedulePolicy.HRRN:
                 return HrrnRanker()
             elif p == SchedulePolicy.SHORTEST_PREFILL_FIRST:

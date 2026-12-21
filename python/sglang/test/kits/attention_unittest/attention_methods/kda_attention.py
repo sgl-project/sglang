@@ -33,6 +33,7 @@ from sglang.test.kits.attention_unittest.attention_methods.linear_cases import (
 from sglang.test.kits.attention_unittest.attention_methods.linear_fixture import (
     LinearAttentionCase,
     MockLinearModelRunner,
+    PackedQKVModule,
     make_linear_forward_batch,
 )
 
@@ -187,7 +188,7 @@ class MockKDAModelRunner(MockLinearModelRunner):
         return None
 
 
-class ProjectedKDAAttention(nn.Module):
+class ProjectedKDAAttention(PackedQKVModule):
     def __init__(
         self,
         *,
@@ -198,13 +199,8 @@ class ProjectedKDAAttention(nn.Module):
         dtype: torch.dtype,
         device: str,
     ):
-        super().__init__()
-        self.num_k_heads = num_k_heads
-        self.num_v_heads = num_v_heads
-        self.head_k_dim = head_k_dim
-        self.head_v_dim = head_v_dim
-        mixed_qkv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
-        conv_weights = torch.zeros(mixed_qkv_dim, 2, dtype=dtype, device=device)
+        super().__init__(num_k_heads, num_v_heads, head_k_dim, head_v_dim)
+        conv_weights = torch.zeros(self.mixed_qkv_dim, 2, dtype=dtype, device=device)
         conv_weights[:, 1] = 1
         # KDA's A_log is per-head ([HV]); dt_bias is per-head-channel ([HV*K]).
         self.A_log = nn.Parameter(
@@ -228,27 +224,6 @@ class ProjectedKDAAttention(nn.Module):
             dt_bias=self.dt_bias,
         )
 
-    @property
-    def mixed_qkv_dim(self) -> int:
-        return (
-            2 * self.num_k_heads * self.head_k_dim + self.num_v_heads * self.head_v_dim
-        )
-
-    def split_qkv(self, mixed_qkv: torch.Tensor):
-        q, k, v = torch.split(
-            mixed_qkv,
-            [
-                self.num_k_heads * self.head_k_dim,
-                self.num_k_heads * self.head_k_dim,
-                self.num_v_heads * self.head_v_dim,
-            ],
-            dim=-1,
-        )
-        q = q.view(1, mixed_qkv.shape[0], self.num_k_heads, self.head_k_dim)
-        k = k.view(1, mixed_qkv.shape[0], self.num_k_heads, self.head_k_dim)
-        v = v.view(1, mixed_qkv.shape[0], self.num_v_heads, self.head_v_dim)
-        return q, k, v
-
     def forward(
         self,
         forward_batch: ForwardBatch,
@@ -259,7 +234,7 @@ class ProjectedKDAAttention(nn.Module):
         return self.attn(forward_batch, mixed_qkv=mixed_qkv, a=a, b=b)
 
 
-class ReferenceKDAAttention(nn.Module):
+class ReferenceKDAAttention(PackedQKVModule):
     def __init__(
         self,
         *,
@@ -270,38 +245,13 @@ class ReferenceKDAAttention(nn.Module):
         dtype: torch.dtype,
         device: str,
     ):
-        super().__init__()
-        self.num_k_heads = num_k_heads
-        self.num_v_heads = num_v_heads
-        self.head_k_dim = head_k_dim
-        self.head_v_dim = head_v_dim
+        super().__init__(num_k_heads, num_v_heads, head_k_dim, head_v_dim)
         self.A_log = nn.Parameter(
             torch.empty(num_v_heads, dtype=torch.float32, device=device)
         )
         self.dt_bias = nn.Parameter(
             torch.empty(num_v_heads * head_k_dim, dtype=dtype, device=device)
         )
-
-    @property
-    def mixed_qkv_dim(self) -> int:
-        return (
-            2 * self.num_k_heads * self.head_k_dim + self.num_v_heads * self.head_v_dim
-        )
-
-    def split_qkv(self, mixed_qkv: torch.Tensor):
-        q, k, v = torch.split(
-            mixed_qkv,
-            [
-                self.num_k_heads * self.head_k_dim,
-                self.num_k_heads * self.head_k_dim,
-                self.num_v_heads * self.head_v_dim,
-            ],
-            dim=-1,
-        )
-        q = q.view(1, mixed_qkv.shape[0], self.num_k_heads, self.head_k_dim)
-        k = k.view(1, mixed_qkv.shape[0], self.num_k_heads, self.head_k_dim)
-        v = v.view(1, mixed_qkv.shape[0], self.num_v_heads, self.head_v_dim)
-        return q, k, v
 
 
 @dataclass
