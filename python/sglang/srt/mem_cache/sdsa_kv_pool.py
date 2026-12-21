@@ -17,9 +17,9 @@ is its KV slot and its lifecycle rides the KV allocator and radix tree. With a
 KV page of 64 tokens the cache reads as FlashInfer SDSA's
 ``[pages, 64, index_head_dim]`` BF16 keys, or NVFP4's ``[pages, 64,
 index_head_dim // 2]`` packed E2M1 keys plus ``[pages, 64, index_head_dim // 16]``
-E4M3 block scales. HiCache offload carries the keys as an INDEXER sidecar of the
-KV host pool, one 64-key page row per KV page. PD transfer does not
-(create_sdsa_backend rejects it).
+E4M3 block scales. HiCache offload carries the keys (and NVFP4 scales) as
+INDEXER sidecars of the KV host pool, one 64-key page row per KV page. PD
+transfer does not (create_sdsa_backend rejects it).
 """
 
 from __future__ import annotations
@@ -57,12 +57,16 @@ def _index_key_columns(index_dtype: str, index_head_dim: int) -> tuple:
 
 
 def index_key_pool_info(
-    page_size: int, layer_ids: tuple[int, ...], index_k_buffers: List[torch.Tensor]
+    page_size: int,
+    layer_ids: tuple[int, ...],
+    index_k_buffers: List[torch.Tensor],
+    pool_name: PoolName = PoolName.INDEXER,
 ) -> DevicePoolInfo:
-    """The index keys as an INDEXER sidecar of the KV pool. They ride its slots
-    and page rows, one key per token (compress_ratio 1), as [slots, 1, dim] rows."""
+    """Index keys (INDEXER) or their NVFP4 block scales (INDEXER_SCALE) as a
+    sidecar of the KV pool. They ride its slots and page rows, one row per token
+    (compress_ratio 1), as [slots, 1, dim] rows."""
     return DevicePoolInfo(
-        pool_name=PoolName.INDEXER,
+        pool_name=pool_name,
         indices_from_pool=PoolName.KV,
         layer_ids=layer_ids,
         draft_may_omit=True,
@@ -173,11 +177,21 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         # Full KV is supplied by full_kv_pool.
-        return (
+        layer_ids = tuple(self.full_attention_layer_id_mapping)
+        infos = (
+            index_key_pool_info(
+                self.page_size, layer_ids, self.sdsa_index_k_buffer_pool
+            ),
+        )
+        if not self.sdsa_index_scale_buffer_pool:
+            return infos
+        # NVFP4 keys keep their E4M3 scales in a second buffer per layer.
+        return infos + (
             index_key_pool_info(
                 self.page_size,
-                tuple(self.full_attention_layer_id_mapping),
-                self.sdsa_index_k_buffer_pool,
+                layer_ids,
+                self.sdsa_index_scale_buffer_pool,
+                PoolName.INDEXER_SCALE,
             ),
         )
 

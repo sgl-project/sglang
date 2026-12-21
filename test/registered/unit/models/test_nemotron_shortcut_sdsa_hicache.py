@@ -28,7 +28,7 @@ HEAD_DIM = 128
 LAYERS = [0, 3, 7]  # the full-attention layers of a hybrid; 0, 1, 2 on the device
 
 
-def make_device_pool(dtype):
+def make_device_pool(dtype, index_dtype="bf16"):
     return SdsaTokenToKVPool(
         size=PAGE * 8,
         dtype=dtype,
@@ -39,6 +39,7 @@ def make_device_pool(dtype):
         device="cuda",
         mamba_pool=None,
         sdsa_index_head_dim=128,
+        sdsa_index_dtype=index_dtype,
     )
 
 
@@ -64,9 +65,10 @@ def slots(pages, device="cpu"):
 
 @pytest.fixture
 def pools(request):
-    layout, backend, dtype, with_draft = request.param
+    layout, backend, dtype, with_draft, *rest = request.param
+    index_dtype = rest[0] if rest else "bf16"
     publish(ServerArgs(model_path="dummy"), role="test")
-    device = make_device_pool(dtype)
+    device = make_device_pool(dtype, index_dtype)
     drafts = (make_draft_pool(dtype),) if with_draft else ()
     config = prepare_host_pool_config(
         root=device,
@@ -76,9 +78,11 @@ def pools(request):
         packed_draft_device_pools=drafts,
     )
     # A dense draft has no index keys, so the sidecar holds the target layers only.
-    (sidecar,) = config.sidecars
-    assert sidecar.pool_name is PoolName.INDEXER
-    assert sidecar.device_to_host_layer == {0: 0, 1: 1, 2: 2}
+    names = [PoolName.INDEXER] + (
+        [PoolName.INDEXER_SCALE] if index_dtype == "nvfp4" else []
+    )
+    assert [c.pool_name for c in config.sidecars] == names
+    assert all(c.device_to_host_layer == {0: 0, 1: 1, 2: 2} for c in config.sidecars)
     full = config.root
     anchor = MHATokenToKVPoolHost(
         full.get_device_pool_infos()[0].buffer_info,
@@ -94,14 +98,18 @@ def pools(request):
         ),
         write_back_staging=full.hicache_write_back_staging,
     )
-    host = _build_sidecar_host_pool(
-        config=sidecar, root=config.root, root_host_pool=anchor
-    )
+    hosts = [
+        _build_sidecar_host_pool(
+            config=sidecar, root=config.root, root_host_pool=anchor
+        )
+        for sidecar in config.sidecars
+    ]
     try:
-        yield device, anchor, host, backend, config
+        yield device, anchor, hosts, backend, config
     finally:
         torch.cuda.synchronize()
-        host.destroy()
+        for host in hosts:
+            host.destroy()
         anchor.destroy()
         reset_context()
 
@@ -117,7 +125,7 @@ def pools(request):
     indirect=True,
 )
 def test_sdsa_index_keys_roundtrip(pools):
-    device, anchor, host, backend, config = pools
+    device, anchor, (host,), backend, config = pools
     # Reordered physical pages on both sides.
     source = slots([3, 1], "cuda")
     destination = slots([4, 2], "cuda")
@@ -166,6 +174,84 @@ def test_sdsa_index_keys_roundtrip(pools):
     # 12 SDSA layers x 256 B/token in production: bytes per token per layer.
     assert host.size_per_token * PAGE == sum(x[0].nbytes for x in host.device_buffers)
     assert host.size_per_token == len(LAYERS) * HEAD_DIM * 2
+
+
+@pytest.mark.parametrize(
+    "pools",
+    [
+        ("layer_first", "kernel", torch.bfloat16, False, "nvfp4"),
+        ("page_first", "kernel", torch.bfloat16, False, "nvfp4"),
+        ("page_first_direct", "direct", torch.bfloat16, False, "nvfp4"),
+        ("page_first", "kernel", torch.float8_e4m3fn, True, "nvfp4"),
+    ],
+    indirect=True,
+)
+def test_sdsa_nvfp4_index_pages_roundtrip(pools):
+    """One 64-key page is 4096 B of keys plus 512 B of scales; both come back
+    bit-identical."""
+    device, anchor, hosts, backend, config = pools
+    keys_host, scales_host = hosts
+    assert keys_host.item_bytes == PAGE * 64
+    assert scales_host.item_bytes == PAGE * 8
+    source = slots([3, 1], "cuda")
+    destination = slots([4, 2], "cuda")
+    host_indices = slots([2, 0])
+    if backend == "kernel" and not keys_host.can_use_write_back_jit:
+        host_indices = host_indices.cuda()
+    torch.manual_seed(42)
+    # Random bytes, so every key and scale bit pattern is checked.
+    for flat in (device.sdsa_index_k_flat, device.sdsa_index_scale_flat):
+        flat.view(torch.uint8).copy_(
+            torch.randint(0, 256, flat.shape, dtype=torch.uint8, device="cuda")
+        )
+    expected = [
+        [b[source].view(torch.uint8).clone() for b in pool]
+        for pool in (
+            device.sdsa_index_k_buffer_pool,
+            device.sdsa_index_scale_buffer_pool,
+        )
+    ]
+    mapping = {0: 0, 3: 1, 7: 2}
+    engine = L2TransferEngine(backend)
+    transfers = [
+        L2Transfer(
+            host,
+            device,
+            host_indices,
+            source.cpu() if backend == "direct" else source,
+            mapping.get,
+        )
+        for host in hosts
+    ]
+    engine.submit_device_to_host(transfers).finish_event.synchronize()
+    device.sdsa_index_k_flat.view(torch.uint8).fill_(0xAB)
+    device.sdsa_index_scale_flat.view(torch.uint8).fill_(0xCD)
+    counter = LayerDoneCounter(8)
+    producer = counter.update_producer()
+    counter.set_consumer(producer)
+    device.register_layer_transfer_counter(counter)
+    engine.submit_host_to_device(
+        [
+            t._replace(
+                host_indices=(
+                    host_indices.cuda() if backend == "kernel" else host_indices
+                ),
+                device_indices=(
+                    destination.cpu() if backend == "direct" else destination
+                ),
+            )
+            for t in transfers
+        ],
+        transfer_layer_id_max=8,
+        on_layer_done=counter.events[producer].complete,
+    )
+    for i, layer in enumerate(LAYERS):
+        keys = device.get_index_k_buffer(layer)[destination].view(torch.uint8)
+        scales = device.get_index_k_scale_buffer(layer)[destination].view(torch.uint8)
+        assert torch.equal(keys, expected[0][i])
+        assert torch.equal(scales, expected[1][i])
+    # Bytes per token, summed over the layers: 64 B keys + 8 B scales each.
+    assert keys_host.size_per_token + scales_host.size_per_token == len(LAYERS) * 72
 
 
 if __name__ == "__main__":

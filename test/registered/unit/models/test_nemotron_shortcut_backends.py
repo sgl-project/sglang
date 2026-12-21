@@ -208,6 +208,23 @@ class TestSdsaIndexKeySidecar(CustomTestCase):
             self.assertEqual(tuple(buffer.shape), (128, 1, 16))
             self.assertEqual(buffer.data_ptr(), source.data_ptr())
 
+    def test_nvfp4_scales_are_a_second_sidecar(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        keys = list(torch.zeros(3, 128, 64, dtype=torch.uint8).unbind(0))
+        scales = list(torch.zeros(3, 128, 8, dtype=torch.float8_e4m3fn).unbind(0))
+        key_info = index_key_pool_info(64, (0, 3, 7), keys)
+        scale_info = index_key_pool_info(64, (0, 3, 7), scales, PoolName.INDEXER_SCALE)
+        self.assertIs(scale_info.pool_name, PoolName.INDEXER_SCALE)
+        self.assertIs(scale_info.indices_from_pool, PoolName.KV)
+        self.assertTrue(scale_info.draft_may_omit)
+        # One 64-key page: 4096 B of packed keys and 512 B of scales.
+        self.assertEqual(key_info.buffer_info.page_bytes, 4096)
+        self.assertEqual(scale_info.buffer_info.page_bytes, 512)
+        scale_info.buffer_info.validate(layer_ids=(0, 3, 7))
+        for buffer, source in zip(scale_info.buffer_info.buffers, scales):
+            self.assertEqual(buffer.data_ptr(), source.data_ptr())
+
 
 class TestSdsaAttnBackendInit(CustomTestCase):
     def _init(self, runner):
