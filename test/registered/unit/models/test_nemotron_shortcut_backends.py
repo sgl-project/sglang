@@ -436,6 +436,40 @@ class TestDecodeSelectPrep(CustomTestCase):
         sel = sds.SdsaDecodeSelect(r2t, 2**30, TOPK, "cpu", 1 << 30)
         self.assertFalse(sel.ok)
 
+    def test_applicable_routing(self):
+        # Static routing: dtype / rows per request / index dim, and the short-page-table
+        # many-rows region where the generic path is faster.
+        def applicable(width, batch, r, dtype=torch.bfloat16, dim=INDEX_DIM):
+            sel = sds.SdsaDecodeSelect(
+                torch.zeros(2, width, dtype=torch.int32, device="cpu"),
+                width,
+                TOPK,
+                torch.device("cpu"),
+                1 << 30,
+            )
+            q = torch.zeros(batch * r, dim, dtype=dtype, device="cpu")
+            return sel.applicable(q, q, batch * r, batch)
+
+        wide = 262144
+        self.assertTrue(applicable(wide, 256, 1))
+        self.assertTrue(applicable(wide, 8, 1))  # 8 rows: fused
+        self.assertFalse(applicable(wide, 7, 1))  # 7 rows: default
+        self.assertFalse(applicable(wide, 1, 4))  # 4 rows: default
+        self.assertTrue(applicable(wide, 2, 4))  # 8 rows
+        self.assertTrue(applicable(wide, 64, 8))
+        self.assertFalse(applicable(wide, 64, 9))  # more than 8 rows per request
+        self.assertFalse(applicable(wide, 64, 1, dtype=torch.float16))
+        self.assertFalse(applicable(wide, 64, 1, dim=64))
+        # Short table: fused below 128 rows, default from 128.
+        self.assertTrue(applicable(8192, 127, 1))
+        self.assertFalse(applicable(8192, 128, 1))
+        self.assertTrue(applicable(8193, 128, 1))
+        self.assertTrue(applicable(8193, 256, 1))
+        self.assertTrue(applicable(4096, 16, 4))  # 64 rows
+        self.assertFalse(applicable(4096, 32, 4))  # 128 rows
+        self.assertTrue(applicable(1024, 8, 1))
+        self.assertFalse(applicable(1024, 7, 1))
+
 
 if __name__ == "__main__":
     unittest.main()
