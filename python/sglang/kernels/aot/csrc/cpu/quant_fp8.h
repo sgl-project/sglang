@@ -7,31 +7,16 @@
 
 constexpr auto FP8_E4M3_MAX = std::numeric_limits<at::Float8_e4m3fn>::max();
 
-// Load 16 elements as FP32; the masked form zero-fills lanes beyond the mask (used for row tails).
-template <typename scalar_t>
-inline __m512 load_as_fp32(const scalar_t* p);
 template <typename scalar_t>
 inline __m512 load_as_fp32(const scalar_t* p, __mmask16 mask);
 
-template <>
-inline __m512 load_as_fp32<float>(const float* p) {
-  return _mm512_loadu_ps(p);
-}
 template <>
 inline __m512 load_as_fp32<float>(const float* p, __mmask16 mask) {
   return _mm512_maskz_loadu_ps(mask, p);
 }
 template <>
-inline __m512 load_as_fp32<at::BFloat16>(const at::BFloat16* p) {
-  return CVT_BF16_TO_FP32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
-}
-template <>
 inline __m512 load_as_fp32<at::BFloat16>(const at::BFloat16* p, __mmask16 mask) {
   return CVT_BF16_TO_FP32(_mm256_maskz_loadu_epi16(mask, p));
-}
-template <>
-inline __m512 load_as_fp32<at::Half>(const at::Half* p) {
-  return CVT_FP16_TO_FP32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)));
 }
 template <>
 inline __m512 load_as_fp32<at::Half>(const at::Half* p, __mmask16 mask) {
@@ -51,8 +36,8 @@ void quantize_row_fp8_scaled(
   };
   int d = 0;
   for (; d + 32 <= size; d += 32) {
-    __m128i quants0 = quant(load_as_fp32<scalar_t>(input + d));
-    __m128i quants1 = quant(load_as_fp32<scalar_t>(input + d + 16));
+    __m128i quants0 = quant(load_fp32_vec16(input + d));
+    __m128i quants1 = quant(load_fp32_vec16(input + d + 16));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + d), _mm256_set_m128i(quants1, quants0));
   }
   for (; d < size; d += 16) {
@@ -68,8 +53,8 @@ void quantize_row_fp8(at::Float8_e4m3fn* __restrict__ out, float& scale, const s
   __m512 vmax = _mm512_setzero_ps();
   int d = 0;
   for (; d + 32 <= size; d += 32) {
-    vmax = _mm512_max_ps(vmax, _mm512_andnot_ps(sign_mask, load_as_fp32<scalar_t>(input + d)));
-    vmax = _mm512_max_ps(vmax, _mm512_andnot_ps(sign_mask, load_as_fp32<scalar_t>(input + d + 16)));
+    vmax = _mm512_max_ps(vmax, _mm512_andnot_ps(sign_mask, load_fp32_vec16(input + d)));
+    vmax = _mm512_max_ps(vmax, _mm512_andnot_ps(sign_mask, load_fp32_vec16(input + d + 16)));
   }
   for (; d < size; d += 16) {
     const __mmask16 mask = size - d >= 16 ? 0xFFFF : static_cast<__mmask16>((1u << (size - d)) - 1);

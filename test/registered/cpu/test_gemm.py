@@ -5,10 +5,10 @@ import sgl_kernel  # noqa: F401
 import torch
 import torch.nn as nn
 
-import sglang.srt.layers.quantization.fp8 as fp8_module
-from sglang.kernels.ops.gemm.fp8_cpu import fp8_scaled_mm_cpu
-from sglang.kernels.ops.quantization.fp8_cpu import fp8_linear_prepack_cpu
+from sglang.kernels.ops.gemm import fp8_scaled_mm_cpu
+from sglang.kernels.ops.quantization import fp8_linear_prepack_cpu
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.utils import requantize_with_max_scale
 from sglang.srt.model_executor.cpu_graph_runner import register_fake_ops
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import (
@@ -302,101 +302,84 @@ class TestGemm(CustomTestCase):
                 torch.randn(8, 128).bfloat16(), packed, ps, [], torch.randn(32), scale
             )
 
-    def test_fp8_linear_static_scale(self):
+    @torch.random.fork_rng(devices=[])
+    def test_fp8_single_token(self):
         register_fake_ops(tp_size=1)
         compiled = torch.compile(fp8_scaled_mm_cpu, backend="eager", fullgraph=True)
-        for k, scale in ((1024, 0.0), (8192, 0.013), (8256, 0.013)):
+        for k, scale in (
+            (1024, 0.0),
+            (8192, 0.013),
+            (8256, 0.013),
+            (8192, None),
+            (8320, None),
+        ):
             with self.subTest(k=k, scale=scale):
-                x = torch.randn(1, 1, k, dtype=torch.bfloat16)
+                dynamic = scale is None
+                block = [128, 128] if dynamic else []
+                scales = torch.rand(1, k // 128) if dynamic else torch.tensor([0.02])
                 weight = torch.randn(64, k).to(torch.float8_e4m3fn)
-                packed, ps = fp8_linear_prepack_cpu(weight, torch.tensor([0.02]), [])
-                bias = torch.randn(64, dtype=torch.bfloat16)
-                scale_tensor = torch.tensor(scale)
-                out = compiled(x, packed, ps, [], bias, scale_tensor)
-                ref = fp8_scaled_mm_cpu(
-                    x.expand(1, 2, k), packed, ps, [], bias, scale_tensor
-                )
-                torch.testing.assert_close(out, ref[:, :1], atol=0, rtol=0)
-                if scale == 0 and packed.ndim == 4:
-                    torch.testing.assert_close(out, bias.view(1, 1, -1))
+                packed, ps = fp8_linear_prepack_cpu(weight, scales, block)
+                bias = None if dynamic else torch.randn(64, dtype=torch.bfloat16)
+                input_scale = None if dynamic else torch.tensor(scale)
+                args = (packed, ps, block, bias, input_scale)
+                x = torch.randn(1, 1, k, dtype=torch.bfloat16)
+                for row in (x, torch.zeros_like(x)):
+                    out = compiled(row, *args)
+                    ref = fp8_scaled_mm_cpu(row.expand(1, 2, k), *args)
+                    torch.testing.assert_close(out, ref[:, :1], atol=0, rtol=0)
+                    if scale == 0 and packed.ndim == 4:
+                        torch.testing.assert_close(out, bias.view(1, 1, -1))
 
-    def test_fp8_single_token_dynamic_scale(self):
-        for k in (8192, 8320):
-            weight = torch.randn(64, k).to(torch.float8_e4m3fn)
-            scales = torch.rand(1, k // 128)
-            packed, ps = fp8_linear_prepack_cpu(weight, scales, [128, 128])
-            x = torch.randn(1, k, dtype=torch.bfloat16)
-            for row in (x, torch.zeros_like(x)):
-                out = fp8_scaled_mm_cpu(row, packed, ps, [128, 128], None)
-                ref = fp8_scaled_mm_cpu(
-                    row.expand(2, k).contiguous(), packed, ps, [128, 128], None
-                )
-                torch.testing.assert_close(out, ref[:1], atol=0, rtol=0)
-
-    def test_fp8_linear_small_m(self):
-        weight = torch.randint(-8, 9, (96, 192)).to(torch.float8_e4m3fn)
-        scales = torch.arange(1, 4, dtype=torch.float32).view(3, 1) / 128
-        packed, ps = fp8_linear_prepack_cpu(weight, scales, [32, 192])
-        if packed.ndim == 2:
-            self.skipTest("Requires native AMX-FP8")
-        x = torch.randint(-8, 9, (4, 192)).bfloat16()
-        bias = torch.arange(96, dtype=torch.float32)
-        ref = (
-            x.float() @ weight.float().T * scales.repeat_interleave(32) + bias
-        ).bfloat16()
-        for rows in (1, 2, 3, 4):
-            out = fp8_scaled_mm_cpu(
-                x[:rows], packed, ps, [32, 192], bias, torch.tensor(0.125)
-            )
-            torch.testing.assert_close(out, ref[:rows], atol=0, rtol=0)
-
-    @parametrize(dtype=[torch.float16, torch.float32, torch.bfloat16])
-    def test_fp8_linear_strided_per_token(self, dtype):
-        weight = torch.eye(128).to(torch.float8_e4m3fn)
-        packed, ps = fp8_linear_prepack_cpu(weight, torch.ones(1, 1), [128, 128])
-        if packed.ndim != 4:
-            self.skipTest("Requires native AMX-FP8")
-        x = torch.randn(2, 5, 256, dtype=dtype)[..., ::2]
-        x[0, 0].zero_()
-        scales = x.float().abs().amax(-1, keepdim=True) / 448
-        inv = torch.where(scales == 0, 0, scales.reciprocal())
-        q = (x.float() * inv).clamp(-448, 448).to(torch.float8_e4m3fn)
-        out = fp8_scaled_mm_cpu(x, packed, ps, [128, 128], None)
-        torch.testing.assert_close(out, (q.float() * scales).to(dtype), atol=0, rtol=0)
-
+    @torch.random.fork_rng(devices=[])
     @parametrize(
-        M=[0, 1, 4, 11, 130], N=[128, 224], K=[512, 1024], has_bias=[False, True]
+        M=[0, 1, 2, 3, 4, 11, 130],
+        has_bias=[False, True],
+        case=[
+            (128, 512, 128, torch.bfloat16, False),
+            (224, 1024, 128, torch.bfloat16, False),
+            (96, 192, 192, torch.bfloat16, True),
+            (128, 128, 128, torch.float16, False),
+            (128, 128, 128, torch.float32, False),
+        ],
     )
-    def test_fp8_linear_gemm(self, M, N, K, has_bias):
-        # dynamic per-row activation quantization, 128-wide block weight scales
-        weight = (torch.randn(N, K) * 8).to(torch.float8_e4m3fn)
-        # Exactly representable scales isolate the GEMM from W8A16's BF16 weight rounding.
-        scales = torch.randint(1, 9, (N // 32, K // 128)).float() / 256
-        bias = torch.randn(N, dtype=torch.float32) if has_bias else None
-        data = torch.randn(M, K, dtype=torch.bfloat16)
+    def test_fp8_linear_gemm(self, M, has_bias, case):
+        n, k, group_k, dtype, static = case
+        block = [32, group_k]
+        weight = torch.randint(-8, 9, (n, k)).to(torch.float8_e4m3fn)
+        scales = torch.randint(1, 9, (n // 32, k // group_k)).float() / 256
+        packed, ps = fp8_linear_prepack_cpu(weight, scales, block)
+        if packed.ndim == 2 and (static or dtype != torch.bfloat16):
+            self.skipTest("Requires native AMX-FP8")
+        bias = torch.randn(n) if has_bias else None
+        data = torch.randn(1, M, 2 * k, dtype=dtype)
+        x = data[..., :k] if has_bias or packed.ndim == 2 else data[..., ::2]
+        if M > 1:
+            x[:, :1].zero_()
+        scale = torch.tensor(0.125) if static else None
+        out = fp8_scaled_mm_cpu(x, packed, ps, block, bias, scale)
 
-        x = data.float()
-        row_scales = (x.abs().amax(dim=-1) / 448).clamp_min(
-            torch.finfo(torch.float32).eps
-        )
-        xq = (
-            (x * row_scales.reciprocal().unsqueeze(-1))
-            .clamp(-448, 448)
-            .to(torch.float8_e4m3fn)
-        )
-        dq_weight = weight.float() * scales.repeat_interleave(32, 0).repeat_interleave(
-            128, 1
-        )
-        packed, ps = fp8_linear_prepack_cpu(weight, scales, [32, 128])
+        ref = x.float()
         if packed.ndim == 4:
-            ref = (xq.float() @ dq_weight.T) * row_scales.unsqueeze(-1)
-        else:
-            ref = x @ dq_weight.T
+            if scale is None:
+                scale = (ref.abs().amax(-1, keepdim=True) / 448).clamp_min(
+                    torch.finfo(torch.float32).eps
+                )
+            ref = (
+                (ref * scale.reciprocal())
+                .clamp(-448, 448)
+                .to(torch.float8_e4m3fn)
+                .float()
+            )
+        dq = weight.float() * scales.repeat_interleave(32, 0).repeat_interleave(
+            group_k, 1
+        )
+        ref = ref @ dq.T
+        if packed.ndim == 4:
+            ref *= scale
         if has_bias:
-            ref = ref + bias
-        out = fp8_scaled_mm_cpu(data, packed, ps, [32, 128], bias)
+            ref += bias
         torch.testing.assert_close(
-            out, ref.bfloat16(), atol=precision[data.dtype], rtol=precision[data.dtype]
+            out, ref.to(dtype), atol=precision[dtype], rtol=precision[dtype]
         )
 
     @parametrize(M=[1, 11], N=[128, 224], K=[512, 576], has_bias=[False, True])
@@ -669,7 +652,7 @@ class TestFp8LinearAutoSelect(CustomTestCase):
         for widths in ([256], [128, 128]):
             with self.subTest(widths=widths):
                 weight = torch.zeros(sum(widths), 128, dtype=torch.float8_e4m3fn)
-                _, result = fp8_module.requantize_with_max_scale_cpu(
+                _, result = requantize_with_max_scale(
                     weight, torch.zeros(len(widths)), widths
                 )
                 self.assertEqual(result.float().count_nonzero().item(), 0)

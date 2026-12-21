@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
 import torch.nn.functional as F
@@ -15,12 +15,10 @@ from torch.nn.parameter import Parameter
 
 # Import the implementations directly: the registry wrappers resolve lazily,
 # which torch.compile cannot trace.
-from sglang.kernels.ops.gemm.fp8_cpu import fp8_scaled_mm_cpu
 from sglang.kernels.ops.gemm.fused_a_gemm import (
     fp8_small_m_eligible,
     fp8_small_m_linear,
 )
-from sglang.kernels.ops.quantization.fp8_cpu import fp8_linear_prepack_cpu
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     is_fp8_fnuz,
@@ -559,43 +557,6 @@ def _loading_presharded() -> bool:
     return str(getattr(load_format, "value", load_format)).lower() == (
         LoadFormat.PRESHARDED.value
     )
-
-
-def requantize_with_max_scale_cpu(
-    weight: torch.Tensor, weight_scale: torch.Tensor, logical_widths: List[int]
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    max_w_scale = weight_scale.max()
-    if weight_scale.numel() == 1 or torch.all(weight_scale == max_w_scale):
-        return max_w_scale, weight
-
-    # QKV / MLP is fused in the on disk checkpoint if any of the
-    # weight scales are still set to the default since we initialize
-    # N weight scales for N shards but we only load 1 weight scale
-    # from disk in this case. Skip requantization in this case (since)
-    # we already are quantized with the single scale.
-    # * Sample Model: nm-testing/Phi-3-mini-128k-instruct-FP8
-    unfused_module_in_checkpoint = (
-        weight_scale[-1] > torch.finfo(torch.float8_e4m3fn).min
-    )
-
-    # If unfused checkpoint, need requanize with the single scale.
-    if unfused_module_in_checkpoint:
-        start = 0
-        for idx, logical_width in enumerate(logical_widths):
-            end = start + logical_width
-            weight_dq = (
-                weight[start:end, :].to(torch.float32) * weight_scale[idx].float()
-            )
-            # weight[start:end, :], _ = ops.scaled_fp8_quant(
-            #     weight_dq, max_w_scale)
-            weight[start:end, :] = torch.clamp(
-                (weight_dq / max_w_scale),
-                torch.finfo(torch.float8_e4m3fn).min,
-                torch.finfo(torch.float8_e4m3fn).max,
-            ).to(torch.float8_e4m3fn)
-            start = end
-
-    return max_w_scale, weight
 
 
 class Fp8LinearMethod(LinearMethodBase):
@@ -1398,8 +1359,10 @@ class Fp8LinearMethod(LinearMethodBase):
         )
         if not layer.use_intel_amx_backend:
             return
-        weight, packed_scales = fp8_linear_prepack_cpu(
-            layer.weight, scales, block_size, weight_only=layer.cpu_w8a16_only
+        import sgl_kernel  # noqa: F401
+
+        weight, packed_scales = torch.ops.sgl_kernel.fp8_linear_prepack_cpu(
+            layer.weight, scales, block_size, layer.cpu_w8a16_only
         )
         layer.weight.data = weight
         scale_param = layer.weight_scale_inv if block_size else layer.weight_scale
@@ -1463,7 +1426,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 "Fp8LinearMethod on CPU requires that CPU has AMX support"
             )
             # Dequant -> Quant with max scale so we can run per tensor.
-            weight_scale, weight = requantize_with_max_scale_cpu(
+            weight_scale, weight = requantize_with_max_scale(
                 weight=layer.weight.data,
                 weight_scale=layer.weight_scale.data,
                 logical_widths=layer.logical_widths,
@@ -1730,6 +1693,20 @@ class Fp8LinearMethod(LinearMethodBase):
             )
             return out
 
+        if use_intel_amx_backend(layer):
+            scales = layer.weight_scale_inv if self.block_quant else layer.weight_scale
+            block = self.weight_block_size if self.block_quant else []
+            return torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
+                x,
+                layer.weight,
+                scales,
+                block,
+                bias,
+                x.dtype,
+                True,
+                None if self.block_quant else layer.input_scale,
+            )
+
         if self.block_quant:
             if self.use_npu_block_fp8:
                 return self.w8a8_block_fp8_linear(
@@ -1737,15 +1714,6 @@ class Fp8LinearMethod(LinearMethodBase):
                     weight=layer.weight,
                     weight_scale=layer.weight_scale_inv,
                     bias=bias,
-                )
-
-            if use_intel_amx_backend(layer):
-                return fp8_scaled_mm_cpu(
-                    x,
-                    layer.weight,
-                    layer.weight_scale_inv,
-                    self.weight_block_size,
-                    bias,
                 )
 
             if layer.small_m_w8a16 and bias is None and not isinstance(x, tuple):
@@ -1780,11 +1748,6 @@ class Fp8LinearMethod(LinearMethodBase):
                 input_scale=None,
                 bias=bias,
                 **extra_kwargs,
-            )
-
-        if use_intel_amx_backend(layer):
-            return fp8_scaled_mm_cpu(
-                x, layer.weight, layer.weight_scale, [], bias, layer.input_scale
             )
 
         if isinstance(x, tuple):

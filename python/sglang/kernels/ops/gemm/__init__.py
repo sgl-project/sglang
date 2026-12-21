@@ -56,15 +56,18 @@ register_kernel(
     KernelSpec(
         op="gemm.fp8_scaled_mm_cpu",
         backend=KernelBackend.AOT,
-        target="sglang.kernels.ops.gemm.fp8_cpu:fp8_scaled_mm_cpu",
+        target="sglang.kernels.ops.gemm:fp8_scaled_mm_cpu",
         capabilities=frozenset({CapabilityRequirement.CPU}),
     )
 )
 
 
 def fp8_scaled_mm_cpu(x, weight, scales, block_size, bias, input_scale=None):
-    return get_kernel("gemm.fp8_scaled_mm_cpu", KernelBackend.AOT)(
-        x, weight, scales, block_size, bias, input_scale
+    import sgl_kernel  # noqa: F401
+    import torch
+
+    return torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
+        x, weight, scales, block_size, bias, x.dtype, True, input_scale
     )
 
 

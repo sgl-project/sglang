@@ -394,7 +394,7 @@ extern at::Tensor int8_scaled_mm_with_quant(
 extern void
 bmm_cpu(at::Tensor& out, at::Tensor& mat1, at::Tensor& mat2, bool is_vnni, const std::optional<at::Tensor>& scale);
 
-extern at::Tensor fp8_scaled_mm_cpu(
+extern at::Tensor fp8_w8a16_scaled_mm_cpu(
     at::Tensor& mat1,
     at::Tensor& mat2,
     at::Tensor& scales2,
@@ -585,7 +585,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
   if (use_int8_w8a8) {
     qb = int8_scaled_mm_with_quant(qa, q_b_proj_weight, q_b_proj_scale.value(), bias, at::kBFloat16, is_vnni);
   } else if (use_fp8_w8a16) {
-    qb = fp8_scaled_mm_cpu(
+    qb = fp8_w8a16_scaled_mm_cpu(
         qa, q_b_proj_weight, q_b_proj_scale.value(), block_size.value(), bias, at::kBFloat16, is_vnni);
   } else {
     qb = weight_packed_linear(qa, q_b_proj_weight, bias, is_vnni);

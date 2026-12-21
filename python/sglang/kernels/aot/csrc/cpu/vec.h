@@ -70,6 +70,15 @@ inline at::vec::Vectorized<float> load_float_vec(const scalar_t* __restrict__ da
 
 #if defined(CPU_CAPABILITY_AVX512)
 
+template <typename scalar_t>
+inline __m512 load_fp32_vec16(const scalar_t* __restrict__ data) {
+  if constexpr (std::is_same_v<scalar_t, float>) {
+    return _mm512_loadu_ps(data);
+  } else {
+    return __m512(load_float_vec(data));
+  }
+}
+
 // `at::vec::convert_from_float<>` from PyTorch doesn't have avx512-bf16 intrinsics
 // use native instruction for bfloat16->float32 conversion
 template <>

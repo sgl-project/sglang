@@ -75,7 +75,7 @@ register_kernel(
     KernelSpec(
         op="quantization.fp8_linear_prepack_cpu",
         backend=KernelBackend.AOT,
-        target="sglang.kernels.ops.quantization.fp8_cpu:fp8_linear_prepack_cpu",
+        target="sglang.kernels.ops.quantization:fp8_linear_prepack_cpu",
         capabilities=frozenset({CapabilityRequirement.CPU}),
     )
 )
@@ -122,7 +122,10 @@ def sgl_per_token_group_quant_8bit(
 
 
 def fp8_linear_prepack_cpu(weight, scales, block_size, weight_only=False):
-    return get_kernel("quantization.fp8_linear_prepack_cpu", KernelBackend.AOT)(
+    import sgl_kernel  # noqa: F401
+    import torch
+
+    return torch.ops.sgl_kernel.fp8_linear_prepack_cpu(
         weight, scales, block_size, weight_only
     )
 
