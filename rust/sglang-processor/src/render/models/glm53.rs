@@ -188,6 +188,7 @@ fn template_message(
         parse_tool_arguments(&mut message)?;
     }
     if let Some(parts) = message["content"].as_array() {
+        let is_tool = message["role"] == "tool";
         let mut rendered = Vec::with_capacity(parts.len());
         for part in parts
             .iter()
@@ -199,6 +200,11 @@ fn template_message(
                     rendered.push(json!({"type": "tool_reference", "name": part["name"]}))
                 }
                 Some("image_url" | "image" | "input_image") => {
+                    if is_tool {
+                        // GLM-5.3 can reorder tool results by tool_call_id, so
+                        // request-order collection would misalign image placeholders.
+                        return Err(RenderError::Declined("GLM-5.3 tool media".into()));
+                    }
                     let Some(out) = images.as_deref_mut() else {
                         return Err(RenderError::Declined("GLM-5.3 media".into()));
                     };
@@ -392,5 +398,63 @@ mod tests {
             "missing <|image|> in: {}",
             prompt.as_str()
         );
+    }
+
+    #[test]
+    fn render_with_images_declines_tool_message_images() {
+        let tpl = concat!(
+            "{# [gMASK]<sop> Reasoning Effort: <tool_call> <arg_key> <arg_value> #}",
+            "{%- for m in messages %}",
+            "{%- if m.content is iterable and m.content is not string %}",
+            "{%- for item in m.content %}",
+            "{%- if item.type == 'text' %}{{ item.text }}",
+            "{%- elif item.type in ['image', 'image_url'] %}<|begin_of_image|><|image|><|end_of_image|>",
+            "{%- endif %}{%- endfor %}",
+            "{%- else %}{{ m.content }}{%- endif %}",
+            "{%- endfor %}"
+        );
+        let fmt = crate::render::ChatFormatter::from_tokenizer_config_with_type(
+            &json!({"chat_template": tpl}),
+            Some("glm5_next"),
+        )
+        .unwrap();
+        let tool_image_req = json!({
+            "messages": [
+                {"role": "user", "content": "run tool"},
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,CCCC"}},
+                        {"type": "text", "text": "screenshot"}
+                    ]
+                }
+            ]
+        });
+        assert!(
+            fmt.render_request_with_images(tool_image_req, &std::collections::HashMap::new())
+                .is_err()
+        );
+
+        let tool_text_req = json!({
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,DDDD"}},
+                        {"type": "text", "text": "check this"}
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": [{"type": "text", "text": "ok"}]
+                }
+            ]
+        });
+        let (_prompt, _prefix, images) = fmt
+            .render_request_with_images(tool_text_req, &std::collections::HashMap::new())
+            .unwrap();
+        assert_eq!(images, vec![json!("data:image/png;base64,DDDD")]);
     }
 }
