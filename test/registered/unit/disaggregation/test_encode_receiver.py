@@ -90,15 +90,7 @@ class TestWaitingRequestTimeout(CustomTestCase):
         """A request and its AbortReq read in one batch: the request starts
         waiting, then the AbortReq after it must abort it before it receives its
         embeddings in the same tick and trails the AbortReq into the scheduler."""
-        receiver = _abort_test_receiver()
-        receiver.waiting_list = []
-        receiver.waiting_by_rid = {}
-        receiver.mm_processor = None
-        receiver.model_type = None
-        receiver.hostname = "localhost"
-        receiver.scheduler_recv_socket = None
-        receiver.scheduler_context = None
-        receiver.scheduler_embedding_port = 0
+        receiver = _empty_abort_receiver()
         recv_req = Mock(
             spec=TokenizedGenerateReqInput,
             rid="r",
@@ -130,15 +122,7 @@ class TestWaitingRequestTimeout(CustomTestCase):
         """With [abort_all, new_request] in one poll, the new request must keep
         waiting for its embeddings; the forwarded AbortReq reaching the
         scheduler must not abort it a second time."""
-        receiver = _abort_test_receiver()
-        receiver.waiting_list = []
-        receiver.waiting_by_rid = {}
-        receiver.mm_processor = None
-        receiver.model_type = None
-        receiver.hostname = "localhost"
-        receiver.scheduler_recv_socket = None
-        receiver.scheduler_context = None
-        receiver.scheduler_embedding_port = 0
+        receiver = _empty_abort_receiver()
         recv_req = Mock(
             spec=TokenizedGenerateReqInput,
             rid="new",
@@ -182,6 +166,19 @@ def _abort_test_receiver():
     receiver.tp_group = SimpleNamespace(cpu_group=None)
     receiver._drain_scheduler_embeddings = Mock()
     receiver.create_req = lambda recv_req: recv_req
+    return receiver
+
+
+def _empty_abort_receiver():
+    receiver = _abort_test_receiver()
+    receiver.waiting_list = []
+    receiver.waiting_by_rid = {}
+    receiver.mm_processor = None
+    receiver.model_type = None
+    receiver.hostname = "localhost"
+    receiver.scheduler_recv_socket = None
+    receiver.scheduler_context = None
+    receiver.scheduler_embedding_port = 0
     return receiver
 
 
@@ -307,6 +304,15 @@ def _make_rdma_waiting_req(
     return req, addr, slot_id
 
 
+def _take_mm_inputs(req):
+    # The scheduler drops the processor output before prefill runs.
+    inputs = MultimodalInputs.from_processor_output(
+        req.recv_req.mm_inputs, requires_mm_token_modalities=False
+    )
+    req.recv_req.mm_inputs = None
+    return inputs
+
+
 class TestEmbeddingPoolSlotLifetime(CustomTestCase):
     def test_rdma_slot_survives_from_processor_output_until_release_features(self):
         pool = EmbeddingPool(device_type="cpu", gpu_id=0, size_bytes=1024 * 1024)
@@ -316,12 +322,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         self.assertEqual(req1.status, WaitingMMRequestStatus.SUCCESS)
         self.assertIn(slot1, pool._inflight)
 
-        # Standard scheduler path converts MultimodalProcessorOutput -> MultimodalInputs
-        # and drops the original wrapper before Prefill runs.
-        mm_inputs1 = MultimodalInputs.from_processor_output(
-            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
-        )
-        req1.recv_req.mm_inputs = None
+        mm_inputs1 = _take_mm_inputs(req1)
         del req1
         gc.collect()
 
@@ -463,10 +464,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         req1, _, slot1 = _make_rdma_waiting_req(pool, fill_val=5, num_items=2)
         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
 
-        mm_inputs1 = MultimodalInputs.from_processor_output(
-            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
-        )
-        req1.recv_req.mm_inputs = None
+        mm_inputs1 = _take_mm_inputs(req1)
         del req1
         gc.collect()
 
@@ -495,10 +493,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         req1, addr1, slot1 = _make_rdma_waiting_req(pool, fill_val=13)
         rid = req1.rid
         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
-        mm_inputs1 = MultimodalInputs.from_processor_output(
-            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
-        )
-        req1.recv_req.mm_inputs = None
+        mm_inputs1 = _take_mm_inputs(req1)
         del req1
         gc.collect()
 
@@ -552,10 +547,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
             pool, fill_val=4, num_tokens=64, hidden_size=128
         )
         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
-        mm_inputs1 = MultimodalInputs.from_processor_output(
-            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
-        )
-        req1.recv_req.mm_inputs = None
+        mm_inputs1 = _take_mm_inputs(req1)
         del req1
 
         fake_ev = _FakeEvent()
@@ -663,10 +655,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
         req1, _, slot1 = _make_rdma_waiting_req(pool, fill_val=8)
         rid = req1.rid
         self.assertTrue(req1._assemble_mm_inputs_from_embeddings())
-        mm_inputs1 = MultimodalInputs.from_processor_output(
-            req1.recv_req.mm_inputs, requires_mm_token_modalities=False
-        )
-        req1.recv_req.mm_inputs = None
+        mm_inputs1 = _take_mm_inputs(req1)
         del req1
 
         # Simulate a non-CPU device tensor while running 0-GPU CPU test.
