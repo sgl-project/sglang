@@ -8,10 +8,7 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.kv_canary import consts
-from sglang.kernels.ops.kv_canary._dispatch import (
-    use_tensor_fallback,
-    use_torch_reference,
-)
+from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -338,16 +335,11 @@ def launch_canary_verify_kernel(
         )
 
     if use_torch_reference(canary_buf.device):
-        if use_tensor_fallback(canary_buf.device):
-            from sglang.kernels.ops.kv_canary._tensor_fallback import (
-                launch_canary_verify_kernel_tensor_fallback as launch,
-            )
-        else:
-            from sglang.kernels.ops.kv_canary.verify_ref import (
-                launch_canary_verify_kernel_torch_reference as launch,
-            )
+        from sglang.kernels.ops.kv_canary.verify_ref import (
+            launch_canary_verify_kernel_torch_reference,
+        )
 
-        launch(
+        launch_canary_verify_kernel_torch_reference(
             context=context,
             plan=plan,
             check_verify_expected_token=check_verify_expected_token,
@@ -370,8 +362,17 @@ def launch_canary_verify_kernel(
         real_kv_sources=real_kv_sources, device=canary_buf.device
     )
 
-    module = _jit_canary_verify_module(check_verify_expected_token)
-    module.canary_verify_step_cuda(
+    if canary_buf.device.type == "xpu":
+        from sgl_kernel import kv_canary_verify as launch
+
+        # The XPU op takes the flag at runtime; CUDA bakes it into the JIT module.
+        extra_args = (check_verify_expected_token,)
+    else:
+        launch = _jit_canary_verify_module(
+            check_verify_expected_token
+        ).canary_verify_step_cuda
+        extra_args = ()
+    launch(
         canary_buf,
         plan.verify_slot_indices,
         plan.verify_expected_tokens,
@@ -391,6 +392,7 @@ def launch_canary_verify_kernel(
         source_params,
         len(real_kv_sources),
         int(context.real_kv_hash_mode),
+        *extra_args,
     )
 
 
