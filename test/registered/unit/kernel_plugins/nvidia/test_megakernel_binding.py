@@ -3,11 +3,17 @@ backend and KV pool, and a source replaced after capture is caught."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
+    Range,
+)
+from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+    CustomAllReduceV2,
+)
 from sglang.srt.kernel_plugins.nvidia import binding as mb
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -435,6 +441,57 @@ class TestWeightRelayout(CustomTestCase):
             mb.MegakernelBinding(model=model).relayout_weights(
                 [mb.WeightRelayout(params=("wk.weight",))]
             )
+
+
+class TestCustomAllReduceViews(CustomTestCase):
+    @staticmethod
+    def group(*, disabled=False, lamport=True):
+        comm = MagicMock(spec=CustomAllReduceV2)
+        comm.disabled = disabled
+        comm._lease = object()
+        comm._lamport = (
+            SimpleNamespace(
+                rank=3,
+                peer_ptrs=tuple(range(16)),
+                slot_bytes=128 * 1024,
+                epoch=torch.zeros(2, dtype=torch.int64),
+                served=Range(96 * 1024, 2 * 1024 * 1024),
+            )
+            if lamport
+            else None
+        )
+        return SimpleNamespace(ca_comm=comm)
+
+    def test_the_views_are_the_groups_lamport_buffer_and_lease(self):
+        group = self.group()
+        comm = group.ca_comm
+        view = mb.MegakernelBinding.lamport_two_shot_view(group=group)
+        self.assertEqual(view.rank, 3)
+        self.assertEqual(view.peer_ptrs, comm._lamport.peer_ptrs)
+        self.assertEqual(view.slot_bytes, 128 * 1024)
+        # the kernel's own counter, which every launch advances
+        self.assertIs(view.epoch_counter, comm._lamport.epoch)
+        self.assertEqual((view.min_bytes, view.max_bytes), tuple(comm._lamport.served))
+        self.assertIs(
+            mb.MegakernelBinding.push_workspace_lease(group=group), comm._lease
+        )
+
+    def test_nothing_is_offered_without_a_running_custom_all_reduce_v2(self):
+        for group in (
+            SimpleNamespace(ca_comm=None),
+            SimpleNamespace(ca_comm=object()),  # another custom all-reduce
+            self.group(disabled=True),
+        ):
+            self.assertIsNone(mb.MegakernelBinding.lamport_two_shot_view(group=group))
+            self.assertFalse(
+                mb.MegakernelBinding.uses_lamport_two_shot(1024 * 1024, group=group)
+            )
+            self.assertIsNone(mb.MegakernelBinding.push_workspace_lease(group=group))
+        group = self.group(lamport=False)
+        self.assertIsNone(mb.MegakernelBinding.lamport_two_shot_view(group=group))
+        self.assertIs(
+            mb.MegakernelBinding.push_workspace_lease(group=group), group.ca_comm._lease
+        )
 
 
 if __name__ == "__main__":

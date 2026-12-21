@@ -5,9 +5,10 @@ It checks a plugin's spec against the resolved configuration at startup, builds 
 once the model is prepared, and installs the whole-step dispatch on the model. It is
 also the one place a megakernel reads SGLang's runtime state: the KV pool, the
 attention metadata of the running forward, the DSA (sparse MLA) backend's layout and
-buffers and the Engram tables. A spec's build gets a ``MegakernelBinding`` as
-``BuildContext.binding``; a covered forward gets the running forward's
-``ForwardView`` as ``Step.view`` (a draft entry asks ``binding.forward_view()``).
+buffers, the Engram tables and a group's custom all-reduce buffers. A spec's build
+gets a ``MegakernelBinding`` as ``BuildContext.binding``; a covered forward gets the
+running forward's ``ForwardView`` as ``Step.view`` (a draft entry asks
+``binding.forward_view()``).
 Everything else a megakernel touches is the model it replaces, SGLang's kernel ops,
 and the reads listed below.
 """
@@ -58,6 +59,7 @@ from sglang.kernels.plugin_kernels.nvidia.spec import (
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
+from sglang.srt.kernel_plugins.nvidia import collective_binding
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
@@ -545,6 +547,12 @@ class MegakernelBinding:
     """Built at install, before the KV pools exist; read at build or forward. Each
     source is sealed at the first read that finds it; ``assert_live`` (after the
     decode graphs are captured) raises once one was reallocated."""
+
+    # A group's CustomAllReduceV2 (default: TP), for kernels that join its rounds;
+    # callable on the class, without a built binding.
+    lamport_two_shot_view = staticmethod(collective_binding.lamport_two_shot_view)
+    uses_lamport_two_shot = staticmethod(collective_binding.uses_lamport_two_shot)
+    push_workspace_lease = staticmethod(collective_binding.push_workspace_lease)
 
     def __init__(self, *, model: torch.nn.Module, role: str = "target"):
         self.model = model

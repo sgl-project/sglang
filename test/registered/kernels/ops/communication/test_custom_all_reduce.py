@@ -21,6 +21,7 @@ import logging
 import multiprocessing
 import os
 from multiprocessing.context import SpawnProcess
+from types import SimpleNamespace
 from typing import List
 
 import pytest
@@ -58,6 +59,7 @@ from sglang.srt.distributed.device_communicators.ring_simple_all_reduce import (
     HierRingSimpleAllReduce,
     RingSimpleAllReduce,
 )
+from sglang.srt.kernel_plugins.nvidia import collective_binding
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
@@ -650,18 +652,23 @@ def _init_lamport_comm_once() -> CustomAllReduceV2:
 @torch.inference_mode()
 def test_lamport_two_shot_communicator() -> None:
     """Where the table picks lamport_two_shot, CustomAllReduceV2 runs it eager and
-    captured next to the other kernels, matching NCCL, and its epoch follows it."""
+    captured next to the other kernels, matching NCCL; the megakernel binding's
+    view and routing follow it."""
     comm = _init_lamport_comm_once()
-    lamport = comm._lamport
-    assert len(lamport.peer_ptrs) == comm.world_size
-    assert lamport.served == LAMPORT_SERVED
+    group = SimpleNamespace(ca_comm=comm)
+    view = collective_binding.lamport_two_shot_view(group=group)
+    assert view.rank == comm.rank and len(view.peer_ptrs) == comm.world_size
+    assert (view.min_bytes, view.max_bytes) == tuple(LAMPORT_SERVED)
     xs = [
         torch.zeros(nbytes // dtype.itemsize, dtype=dtype, device=comm.device)
         for dtype, nbytes in LAMPORT_COMM_CASES
     ]
     assert all(comm.should_custom_ar(x) for x in xs)
     lamport_calls = sum(
-        comm._eager_plan(x.numel() * x.element_size(), x.dtype)[1] == "lamport_two_shot"
+        x.dtype == torch.bfloat16
+        and collective_binding.uses_lamport_two_shot(
+            x.numel() * x.element_size(), group=group
+        )
         for x in xs
     )
     assert lamport_calls == 5
@@ -679,7 +686,7 @@ def test_lamport_two_shot_communicator() -> None:
             dist.all_reduce(ref, group=nccl_group)
             torch.testing.assert_close(out, ref, atol=0, rtol=0)
 
-    epoch = lamport.epoch
+    epoch = view.epoch_counter
     start = int(epoch[0].item())
     check(seed=0, run=lambda: [comm.custom_all_reduce(x) for x in xs])
     assert int(epoch[0].item()) == start + (lamport_calls << 32)

@@ -20,6 +20,7 @@ from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 im
     Range,
 )
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia import collective_binding
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -336,6 +337,31 @@ class TestCommunicatorApi(CustomTestCase):
         if not built:
             comm._lamport = None
         return comm
+
+    def test_binding_routes_like_the_communicator(self):
+        """A kernel joining the lamport_two_shot rounds must take exactly the sizes
+        the communicator sends there, or the ranks' epochs drift apart."""
+        group = SimpleNamespace(ca_comm=self.comm())
+        uses = collective_binding.uses_lamport_two_shot
+        for nbytes in (96 * KB, 1 * MB, 2 * MB):
+            self.assertTrue(uses(nbytes, group=group))
+        for nbytes in (0, 96 * KB - 256, 2 * MB + 256, 1 * MB + 16):
+            self.assertFalse(uses(nbytes, group=group))
+        with patch.object(car_v2, "get_all_reduce_module", return_value="module"):
+            for nbytes in (96 * KB - 256, 96 * KB, 1 * MB, 1 * MB + 16, 2 * MB):
+                self.assertEqual(
+                    uses(nbytes, group=group),
+                    group.ca_comm._eager_plan(nbytes, torch.bfloat16)[1]
+                    == "lamport_two_shot",
+                )
+        self.assertFalse(
+            uses(1 * MB, group=SimpleNamespace(ca_comm=self.comm(built=False)))
+        )
+        self.assertFalse(
+            uses(1 * MB, group=SimpleNamespace(ca_comm=self.comm(config=_sm100(16))))
+        )
+        group.ca_comm.forced_algo = car_v2.AllReduceAlgo.TWO_SHOT_PUSH
+        self.assertFalse(uses(1 * MB, group=group))
 
     def test_eager_plan(self):
         comm = self.comm()
