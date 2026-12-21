@@ -1333,9 +1333,22 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 eff_cap, max(1, schedule.max_running_requests // self._attn_dp_size)
             )
         active_reqs = min(float(eff_cap), full_tokens / ref_full_per_req)
-        return ceil_align(
+        floor_swa = ceil_align(
             math.ceil(active_reqs * per_req_swa) + inflight_extra, page_size
         )
+        if radix_enabled and get_disagg().disaggregation_mode != "decode" and chunk > 0:
+            # Matching a cached prefix locks up to `2 * kept - page_size` SWA
+            # tokens across split nodes (SWAComponent.acquire_component_lock)
+            # before non-ring admission checks `needed < remaining_window_tokens`.
+            # Keep the floor above that lock plus one full prefill chunk so an
+            # idle prefix-hit request cannot stall between `fits` and
+            # `swa_never_fits`.
+            prefix_lock_bound = max(kept, 2 * kept - page_size)
+            floor_swa = max(
+                floor_swa,
+                ceil_align(prefix_lock_bound + prefill_peak + 1, page_size),
+            )
+        return floor_swa
 
     def _swa_tokens_for_full(self, full_tokens: int, page_size: int) -> int:
         base_swa = (

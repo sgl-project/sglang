@@ -1601,11 +1601,7 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         swa_layers=40,
     ):
         from sglang.srt.arg_groups.overrides import declare_resolution
-        from sglang.srt.runtime_context import (
-            get_context,
-            restore_context,
-            snapshot_context,
-        )
+        from sglang.srt.runtime_context import get_context
         from sglang.srt.server_args import ServerArgs
 
         mr = _make_model_runner(
@@ -1625,8 +1621,6 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         )
         mr.kv_cache_dtype_str = kv_cache_dtype
 
-        saved = snapshot_context()
-        self.addCleanup(restore_context, saved)
         sa = ServerArgs(
             model_path="dummy",
             swa_full_tokens_ratio=explicit_ratio,
@@ -1643,6 +1637,97 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         get_context().set_server_args(sa)
         mr.server_args = sa
         return mr
+
+    @staticmethod
+    def _make_swa_scheduler_stack(
+        full_tokens,
+        swa_tokens,
+        *,
+        page_size=128,
+        sliding_window_size=1023,
+        chunk_size=4096,
+        max_req_len=None,
+    ):
+        """Build real SWATokenToKVPoolAllocator, UnifiedRadixCache, and PrefillAdder."""
+        from unittest.mock import MagicMock
+
+        import torch
+
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            PrefillAdder,
+        )
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.unified_cache.components import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.test.tree_slots import tree_slots_of
+
+        kvcache = MagicMock(
+            spec=BaseSWAKVPool,
+            full_kv_pool=None,
+            swa_kv_pool=None,
+            swa_req_ring_size=None,
+        )
+        allocator = SWATokenToKVPoolAllocator(
+            size=full_tokens,
+            size_swa=swa_tokens,
+            page_size=page_size,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=kvcache,
+            need_sort=False,
+        )
+        kvcache.full_to_swa_index_mapping = allocator.full_to_swa_index_mapping
+        kvcache.translate_loc_from_full_to_swa.side_effect = lambda loc: (
+            kvcache.full_to_swa_index_mapping[loc]
+        )
+        req_pool = ReqToTokenPool(
+            size=4,
+            row_width=max(full_tokens, 1),
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                tree_core_backend="python",
+                req_to_token_pool=req_pool,
+                token_to_kv_pool_allocator=allocator,
+                page_size=page_size,
+                sliding_window_size=sliding_window_size,
+                tree_slots=tree_slots_of(
+                    (ComponentType.FULL, ComponentType.SWA),
+                    window=sliding_window_size,
+                ),
+            )
+        )
+        adder = PrefillAdder(
+            page_size=page_size,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=SimpleNamespace(reqs=[]),
+            new_token_ratio=0.7,
+            rem_input_tokens=16_384,
+            rem_chunk_tokens=chunk_size,
+            max_running_requests=16,
+        )
+        sched = SimpleNamespace(
+            disaggregation_mode=None,
+            max_new_tokens_limit=None,
+            max_req_len=max_req_len or full_tokens,
+            max_total_num_tokens=full_tokens,
+            kv_shard_widening=1,
+            page_size=page_size,
+            logical_page_size=page_size,
+            sliding_window_size=sliding_window_size,
+            chunked_prefill_size=chunk_size,
+            truncation_align_size=None,
+            tree_cache=cache,
+            token_to_kv_pool_allocator=allocator,
+        )
+        return allocator, cache, adder, sched
 
     @staticmethod
     def _make_swa_prefill_budget(config, *, page_size=128, sliding_window_size=1023):
@@ -1799,8 +1884,89 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         self.assertEqual(low_reqs.full_max_total_num_tokens, 115_840)
         self.assertEqual(low_reqs.swa_max_total_num_tokens, 11_520)
 
+    def test_prefix_hit_request_admits_when_idle(self):
+        from array import array
+
+        import torch
+
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            AddReqResult,
+        )
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        # Both a --max-total-tokens cap (14,336 on 5090 BF16) and a small
+        # uncapped budget (1,152 MiB) must admit at least one chunk on an idle
+        # server after locking a matched cached prefix.
+        cases = (
+            ("capped_14336_single_leaf", self.BUDGET_5090, 14_336, (1_024,)),
+            ("capped_14336_split_nodes", self.BUDGET_5090, 14_336, (1_024, 1_920)),
+            ("uncapped_1152mib", 1_152 * (1 << 20), None, (1_024,)),
+        )
+        for label, budget, max_tokens_cap, prefix_inserts in cases:
+            with self.subTest(case=label):
+                mr = self._make_inkling_runner()
+                with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+                    cfg = _make_configurator(mr)
+                    pool_cfg = cfg.calculate_pool_sizes(budget, 128)
+                    if max_tokens_cap is not None:
+                        pool_cfg = cfg.calculate_pool_sizes_from_max_tokens(
+                            max_tokens_cap, 128
+                        )
+                    self.assertLessEqual(_actual_memory_used(mr, pool_cfg), budget)
+
+                    allocator, cache, adder, _ = self._make_swa_scheduler_stack(
+                        pool_cfg.full_max_total_num_tokens,
+                        pool_cfg.swa_max_total_num_tokens,
+                    )
+                    prompt = array("q", range(10_000, 10_000 + 5_120))
+                    # Insert prefixes (e.g. 1024 then 1920 to create split nodes).
+                    prev_len = 0
+                    for plen in prefix_inserts:
+                        zeros = torch.tensor([0], dtype=torch.int64)
+                        lens = torch.tensor([plen], dtype=torch.int64)
+                        kv_ids = allocator.alloc_extend(
+                            prefix_lens=zeros,
+                            prefix_lens_cpu=zeros,
+                            seq_lens=lens,
+                            seq_lens_cpu=lens,
+                            last_loc=torch.tensor([-1], dtype=torch.int64),
+                            extend_num_tokens=plen,
+                        )
+                        self.assertIsNotNone(kv_ids)
+                        res = cache.insert(
+                            InsertParams(key=RadixKey(prompt[:plen]), value=kv_ids)
+                        )
+                        if res.prefix_len > 0:
+                            allocator.free(kv_ids[: res.prefix_len])
+                        prev_len = plen
+
+                    req = Req(
+                        rid=f"idle-hit-{label}",
+                        origin_input_text="",
+                        origin_input_ids=prompt,
+                        sampling_params=SamplingParams(max_new_tokens=128),
+                    )
+                    req.init_next_round_input(cache)
+                    self.assertEqual(req.prefix_len, prev_len)
+                    res = adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                    self.assertNotEqual(res, AddReqResult.NO_TOKEN)
+                    self.assertIn(req, adder.can_run_list)
+                    self.assertGreater(req.extend_len, 0)
+
     def test_explicit_context_length_preserves_long_request_admission(self):
-        from sglang.srt.mem_cache.prefill_budget import DecodeProjection
+        from array import array
+
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            AddReqResult,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
 
         mr_ctx = self._make_inkling_runner(context_length=98_304)
         with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
@@ -1810,31 +1976,65 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         self.assertEqual(ctx_cfg.full_max_total_num_tokens, 115_840)
         self.assertEqual(ctx_cfg.swa_max_total_num_tokens, 11_520)
 
-        # A 97,281-token prompt requesting 1,000 output tokens (ignore_eos)
-        # must still admit with full headroom for page alignment + reserve.
-        budget = self._make_swa_prefill_budget(ctx_cfg)
-        prompt_len = 97_281
-        max_new_tokens = 1_000
-        paged_input = budget.ceil_paged_tokens(prompt_len)
-        projection = DecodeProjection.at_once(
-            max_new_tokens, paged_input=paged_input, reserve_tokens=128
-        )
-        admitted, limit = budget.check_prefill(
-            extend_input_len=prompt_len,
-            total_tokens=paged_input + max_new_tokens + 128,
-            max_new_tokens=max_new_tokens,
-            input_tokens=prompt_len,
-            chunk_limit=4096,
-            decode_projection=projection,
-        )
-        self.assertTrue(admitted)
-        self.assertEqual(limit, 4096)
+        prompt_ids = array("q", range(97_281))
+
+        # Positive control: explicit --context-length preserves full headroom
+        # for a 97,281-token prompt requesting 1,000 output tokens (ignore_eos).
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            _, cache, adder, sched = self._make_swa_scheduler_stack(
+                ctx_cfg.full_max_total_num_tokens,
+                ctx_cfg.swa_max_total_num_tokens,
+                max_req_len=98_304,
+            )
+            req = Req(
+                rid="long-ctx-ok",
+                origin_input_text="",
+                origin_input_ids=prompt_ids,
+                sampling_params=SamplingParams(max_new_tokens=1_000, ignore_eos=True),
+            )
+            Scheduler.init_req_max_new_tokens(sched, req)
+            self.assertEqual(req.sampling_params.max_new_tokens, 1_000)
+            req.init_next_round_input(cache)
+            res = adder.add_one_req(
+                req, has_chunked_req=False, truncation_align_size=None
+            )
+            self.assertNotEqual(res, AddReqResult.NO_TOKEN)
+            self.assertIn(req, adder.can_run_list)
+
+            # Negative control: the old 98,432-token clamp clips output below
+            # 1,000 and refuses an unclipped 1,000-token request with NO_TOKEN.
+            _, old_cache, old_adder, old_sched = self._make_swa_scheduler_stack(
+                98_432, 14_976, max_req_len=98_304
+            )
+            clipped_req = Req(
+                rid="long-ctx-clipped",
+                origin_input_text="",
+                origin_input_ids=prompt_ids,
+                sampling_params=SamplingParams(max_new_tokens=1_000, ignore_eos=True),
+            )
+            Scheduler.init_req_max_new_tokens(old_sched, clipped_req)
+            self.assertLess(clipped_req.sampling_params.max_new_tokens, 1_000)
+
+            unclipped_req = Req(
+                rid="long-ctx-refused",
+                origin_input_text="",
+                origin_input_ids=prompt_ids,
+                sampling_params=SamplingParams(max_new_tokens=1_000, ignore_eos=True),
+            )
+            unclipped_req.init_next_round_input(old_cache)
+            self.assertEqual(
+                old_adder.add_one_req(
+                    unclipped_req, has_chunked_req=False, truncation_align_size=None
+                ),
+                AddReqResult.NO_TOKEN,
+            )
 
     def test_pp_stages_derive_identical_swa_capacity_and_chunks(self):
         # Simulate a 24-layer hybrid model split 11 / 13 across two PP stages
         # with distinct budgets: syncing only full_tokens must yield identical
         # SWA capacities and identical prefill chunk limits on both stages.
-        for context_length in (None, 8_192):
+        # 24_576 triggers the former per-stage budget divergence (11,136 vs 3,712).
+        for context_length in (None, 8_192, 24_576):
             with self.subTest(context_length=context_length):
                 stage0_budget = 640 * (1 << 20)
                 stage1_budget = 600 * (1 << 20)
