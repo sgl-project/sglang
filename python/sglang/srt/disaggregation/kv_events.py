@@ -893,6 +893,14 @@ class KVEventsConfig(BaseModel):
     and, for requests with mm_routing_labels, mm_routing_spans.
     """
 
+    storage_backup_events: bool = False
+    """Also publish a BlockStored when a HiCache storage backup completes, on
+    the backend's tier: DISK for storage local to the node (file, fast_file),
+    EXTERNAL for a shared pool. Off by default: nothing publishes the matching
+    BlockRemoved yet, so a subscriber keeps these blocks after the backend
+    evicts them. A backend that publishes its own KV events is not affected.
+    """
+
     @classmethod
     def from_cli(cls, cli_value: str) -> "KVEventsConfig":
         """Parse the CLI value for the event publisher config."""
@@ -903,6 +911,12 @@ def uses_dynamo_format(kv_events_config: Optional[str]) -> bool:
     if not kv_events_config:
         return False
     return KVEventsConfig.from_cli(kv_events_config).format == "dynamo"
+
+
+def publishes_storage_backup_events(kv_events_config: Optional[str]) -> bool:
+    if not kv_events_config:
+        return False
+    return KVEventsConfig.from_cli(kv_events_config).storage_backup_events
 
 
 class EventPublisherFactory:
@@ -927,8 +941,9 @@ class EventPublisherFactory:
             return NullEventPublisher()
         config = KVEventsConfig.from_cli(config)
         config_dict = config.model_dump()
-        # The cache event recorder uses the format. The publisher does not accept it.
+        # The cache event recorder uses these. The publisher does not accept them.
         config_dict.pop("format")
+        config_dict.pop("storage_backup_events")
 
         kind = config_dict.pop("publisher", "null")
         if kind == "null":

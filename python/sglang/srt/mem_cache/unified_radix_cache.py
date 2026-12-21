@@ -26,6 +26,10 @@ from typing import (
 import msgspec
 import torch
 
+from sglang.srt.disaggregation.kv_events import (
+    StorageMedium,
+    publishes_storage_backup_events,
+)
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import isend_outside_profiler
@@ -693,6 +697,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.load_cache_event = threading.Event()
         self.sidecar_pool_specs.clear()
         self.extra_metric_labels = get_observability().extra_metric_labels
+        # Same on every rank: it sizes the storage drain's reduction.
+        self.storage_backup_events = publishes_storage_backup_events(
+            get_observability().kv_events_config
+        )
         self._storage_attachment = StorageAttachment(self)
 
         # Parse storage config once, share with assembler and tree
@@ -4812,12 +4820,13 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _can_announce_storage_backups(self) -> bool:
         """Whether settled storage writes are announced as KV events (cache
-        mode). Identical on every rank, since it sizes the drain's reduction.
-        PP has no stage-wide verdict (only PP0's TP result is propagated), and
-        a backend that publishes its own residency is the only event source
-        for its pages."""
+        mode, KVEventsConfig.storage_backup_events). Identical on every rank,
+        since it sizes the drain's reduction. PP has no stage-wide verdict
+        (only PP0's TP result is propagated), and a backend that publishes its
+        own residency is the only event source for its pages."""
         return (
-            self.buffer_pipeline is None
+            self.storage_backup_events
+            and self.buffer_pipeline is None
             and self.pp_size == 1
             and not self.storage_kv_events_enabled
         )
@@ -4887,7 +4896,11 @@ class UnifiedRadixCache(BasePrefixCache):
                     and agreed_tokens == requested_tokens
                 ):
                     self.tree_core.record_storage_backup_event(
-                        node_id, backed_tokens=requested_tokens
+                        node_id,
+                        backed_tokens=requested_tokens,
+                        medium=StorageMedium(
+                            self.cache_controller.storage_backend.kv_event_medium
+                        ),
                     )
                 self.dec_host_lock_ref(node_id, lock_params)
         if short:

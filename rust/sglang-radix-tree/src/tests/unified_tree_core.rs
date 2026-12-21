@@ -3645,23 +3645,32 @@ fn storage_backup_event_reuses_the_device_store_hashes() {
         .match_prefix(&match_params(&vec![1, 2, 7, 8]))
         .best_match_node_id;
 
-    assert_eq!(tc.record_storage_backup_event(leaf, 2), Ok(false));
+    assert_eq!(
+        tc.record_storage_backup_event(leaf, 2, StorageMedium::External),
+        Ok(false)
+    );
     assert_eq!(tc.take_events(), Vec::new());
 
-    assert_eq!(tc.record_storage_backup_event(leaf, 4), Ok(true));
-    let storage = tc.take_events();
-    // The device store's events with only the tier changed.
-    let expected: Vec<_> = device
-        .into_iter()
-        .map(|mut event| {
-            if let KvCacheEvent::BlockStored { medium, .. } = &mut event {
-                *medium = StorageMedium::External;
-            }
-            event
-        })
-        .collect();
-    assert_eq!(storage, expected);
-    assert_eq!(StorageMedium::External.as_str(), "EXTERNAL");
+    for (tier, name) in [
+        (StorageMedium::External, "EXTERNAL"),
+        (StorageMedium::Disk, "DISK"),
+    ] {
+        assert_eq!(tc.record_storage_backup_event(leaf, 4, tier), Ok(true));
+        let storage = tc.take_events();
+        // The device store's events with only the tier changed.
+        let expected: Vec<_> = device
+            .iter()
+            .cloned()
+            .map(|mut event| {
+                if let KvCacheEvent::BlockStored { medium, .. } = &mut event {
+                    *medium = tier;
+                }
+                event
+            })
+            .collect();
+        assert_eq!(storage, expected);
+        assert_eq!(tier.as_str(), name);
+    }
 }
 
 #[test]

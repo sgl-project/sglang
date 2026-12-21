@@ -8,7 +8,18 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
+from sglang.srt.disaggregation.kv_events import (
+    EventPublisherFactory,
+    StorageMedium,
+    publishes_storage_backup_events,
+)
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
+    HiCacheStorage,
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
+)
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
@@ -23,7 +34,9 @@ _PAGE_KEYS = ["p0", "p1"]
 _TOKENS = _PAGE_SIZE * len(_PAGE_KEYS)
 _NODE, _LOCK = "node", "lock-params"
 _ANNOUNCED = [
-    mock.call.tree_core.record_storage_backup_event(_NODE, backed_tokens=_TOKENS),
+    mock.call.tree_core.record_storage_backup_event(
+        _NODE, backed_tokens=_TOKENS, medium=StorageMedium.EXTERNAL
+    ),
     mock.call.dec_host_lock_ref(_NODE, _LOCK),
 ]
 _NOT_ANNOUNCED = [mock.call.dec_host_lock_ref(_NODE, _LOCK)]
@@ -35,9 +48,12 @@ class _Backend:
 
     requires_rank_local_backup = False
 
-    def __init__(self, failing_pools=(), publishes_kv_events=False):
+    def __init__(
+        self, failing_pools=(), publishes_kv_events=False, kv_event_medium="EXTERNAL"
+    ):
         self.failing_pools = set(failing_pools)
         self.publishes_kv_events = publishes_kv_events
+        self.kv_event_medium = kv_event_medium
 
     def batch_set_v2(self, transfers, extra_info=None):
         return {
@@ -72,8 +88,11 @@ class _Cache(UnifiedRadixCache):
     """A bare cache-mode UnifiedRadixCache on one rank, its tree core and host
     lock release recorded in ``calls``."""
 
-    def __init__(self, controller, calls, pp_size, storage_event_reducer):
+    def __init__(
+        self, controller, calls, pp_size, storage_event_reducer, storage_backup_events
+    ):
         self.cache_controller = controller
+        self.storage_backup_events = storage_backup_events
         self.host_memory_mode = "cache"
         self.buffer_pipeline = None
         self.pp_size = pp_size
@@ -85,9 +104,12 @@ class _Cache(UnifiedRadixCache):
         self._all_reduce = mock.MagicMock()
 
 
-def _cache(backend=None, *, pp_size=1, launch_time_publisher=False):
-    """A bare cache-mode UnifiedRadixCache on one rank. ``calls`` records the
-    announcement and the host lock release in order."""
+def _cache(
+    backend=None, *, pp_size=1, launch_time_publisher=False, storage_backup_events=True
+):
+    """A bare cache-mode UnifiedRadixCache on one rank, opted in to storage
+    backup events unless told otherwise. ``calls`` records the announcement
+    and the host lock release in order."""
     calls = mock.MagicMock()
     calls.tree_core.page_size = _PAGE_SIZE
     cache = _Cache(
@@ -96,6 +118,7 @@ def _cache(backend=None, *, pp_size=1, launch_time_publisher=False):
         pp_size,
         # init_hicache builds the reducer only for a launch-time publisher.
         StorageEventReducer(1) if launch_time_publisher else None,
+        storage_backup_events,
     )
     return cache, calls
 
@@ -240,6 +263,53 @@ class TestStorageBackupAnnouncement(unittest.TestCase):
         _agreed_drain(cache)
         self.assertEqual(calls.mock_calls, _NOT_ANNOUNCED)
         self.assertEqual(cache._all_reduce.call_args.args[0].tolist(), [_TOKENS])
+
+    def test_nothing_is_announced_without_the_opt_in(self):
+        """No BlockRemoved follows these events yet, so they wait for
+        KVEventsConfig.storage_backup_events; the reduction carries no votes."""
+        cache, calls = _cache(storage_backup_events=False)
+        _write_through(cache)
+        _agreed_drain(cache)
+        self.assertEqual(calls.mock_calls, _NOT_ANNOUNCED)
+        self.assertEqual(cache._all_reduce.call_args.args[0].tolist(), [_TOKENS])
+
+    def test_backup_is_announced_on_the_backend_tier(self):
+        """The file backends keep their pages on this node, so their backups
+        are DISK; other backends keep the shared default, EXTERNAL."""
+        self.assertEqual(HiCacheFile.kv_event_medium, StorageMedium.DISK)
+        self.assertEqual(HiCacheStorage.kv_event_medium, StorageMedium.EXTERNAL)
+        cache, calls = _cache(_Backend(kv_event_medium=HiCacheFile.kv_event_medium))
+        _write_through(cache)
+        _agreed_drain(cache)
+        self.assertEqual(
+            calls.mock_calls[0],
+            mock.call.tree_core.record_storage_backup_event(
+                _NODE, backed_tokens=_TOKENS, medium=StorageMedium.DISK
+            ),
+        )
+
+
+class TestStorageBackupEventsConfig(unittest.TestCase):
+    def test_opt_in_is_read_from_the_kv_events_config(self):
+        self.assertFalse(publishes_storage_backup_events(None))
+        self.assertFalse(publishes_storage_backup_events('{"publisher": "zmq"}'))
+        self.assertTrue(
+            publishes_storage_backup_events(
+                '{"publisher": "zmq", "storage_backup_events": true}'
+            )
+        )
+
+    def test_publisher_is_not_passed_the_opt_in(self):
+        received = {}
+        with mock.patch.dict(
+            EventPublisherFactory._registry,
+            {"probe": lambda **kwargs: received.update(kwargs)},
+        ):
+            EventPublisherFactory.create(
+                '{"publisher": "probe", "storage_backup_events": true}'
+            )
+        self.assertIn("topic", received)
+        self.assertNotIn("storage_backup_events", received)
 
 
 if __name__ == "__main__":

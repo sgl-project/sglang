@@ -133,6 +133,7 @@ class InsertStepResult(msgspec.Struct, frozen=True):
 if TYPE_CHECKING:
     import torch
 
+    from sglang.srt.disaggregation.kv_events import StorageMedium
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import (
         DecLockRefParams,
@@ -712,10 +713,12 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
-    def record_storage_backup_event(self, node_id: NodeId, backed_tokens: int) -> bool:
-        """Queue a storage-tier (EXTERNAL) store event for a node whose backup of
-        ``backed_tokens`` reached storage whole; False, queueing nothing, when
-        the node no longer spans that backup."""
+    def record_storage_backup_event(
+        self, node_id: NodeId, backed_tokens: int, medium: StorageMedium
+    ) -> bool:
+        """Queue a store event on ``medium`` (DISK or EXTERNAL) for a node whose
+        backup of ``backed_tokens`` reached storage whole; False, queueing
+        nothing, when the node no longer spans that backup."""
         ...
 
     @abstractmethod
