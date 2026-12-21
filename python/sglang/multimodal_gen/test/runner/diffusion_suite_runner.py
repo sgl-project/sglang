@@ -531,7 +531,7 @@ def _run_file_suite(args, target_dir: Path) -> int:
         filter_expr=args.filter,
         junit_xml_path=None,
         # unit tests take at most ~3 min; a hang otherwise dies silently at the step limit
-        faulthandler_timeout=600 if args.suite == "unit" else None,
+        faulthandler_timeout=300 if args.suite == "unit" else None,
     )
     return exit_code
 

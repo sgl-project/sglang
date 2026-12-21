@@ -136,7 +136,7 @@ def test_file_suite_runs_each_file_once(monkeypatch, tmp_path, total_partitions)
     def run_files(assigned, filter_expr, junit_xml_path, faulthandler_timeout):
         assert assigned
         assert filter_expr == "not ltx2_vae_channels_last"
-        assert faulthandler_timeout == 600
+        assert faulthandler_timeout == 300
         executed.extend(assigned)
         return 1, [], {}
 
