@@ -13,7 +13,6 @@ process IDs (e.g. run an Ascend container with --pid=host).
 import argparse
 import json
 import os
-import secrets
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -28,14 +27,14 @@ from prometheus_client.parser import text_string_to_metric_families
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from sglang.srt.utils import (
-    MultiprocessingSerializer,
-    init_custom_process_group,
-    kill_process_tree,
-)
-from sglang.srt.utils.auth import admin_auth_headers
+from sglang.srt.utils import init_custom_process_group
 from sglang.srt.utils.network import get_free_port_below_ephemeral
-from sglang.test.test_utils import popen_launch_server
+from sglang.test.ascend.test_npu_rl_utils import (
+    ADMIN_API_KEY,
+    admin_headers,
+    npu_server,
+    update_weights_from_tensor_per_rank,
+)
 
 PROMPTS = [
     "The capital of France is",
@@ -47,7 +46,7 @@ NEW_TOKENS = 4
 
 def post(url, path, **payload):
     response = requests.post(
-        f"{url}/{path}", json=payload, headers=admin_auth_headers(), timeout=180
+        f"{url}/{path}", json=payload, headers=admin_headers(), timeout=180
     )
     if not response.ok:
         raise RuntimeError(f"{path}: {response.status_code} {response.text}")
@@ -58,7 +57,7 @@ def post(url, path, **payload):
 
 
 def graph_passes(url):
-    response = requests.get(f"{url}/metrics", timeout=30)
+    response = requests.get(f"{url}/metrics", headers=admin_headers(), timeout=30)
     response.raise_for_status()
     return sum(
         sample.value
@@ -108,22 +107,6 @@ def read_conv_weights(checkpoint):
             weights.extend((name, f.get_tensor(name)) for name in names)
     assert weights, f"No GDN conv1d weights found in {checkpoint}"
     return weights
-
-
-def refit_tensor(url, weights, tp):
-    # Keep the per-rank NPU tensors alive while the server opens their IPC handles.
-    on_device = [
-        [(name, weight.to(f"npu:{rank}").contiguous()) for name, weight in weights]
-        for rank in range(tp)
-    ]
-    post(
-        url,
-        "update_weights_from_tensor",
-        serialized_named_tensors=[
-            MultiprocessingSerializer.serialize(rank_weights, output_str=True)
-            for rank_weights in on_device
-        ],
-    )
 
 
 def refit_hccl(url, weights, tp):
@@ -186,6 +169,7 @@ def refit_ipc(url, weights, tp):
             json.dumps({"weight_map": {name: shard for name, _ in weights}})
         )
         env = os.environ.copy()
+        env["SGLANG_ADMIN_API_KEY"] = ADMIN_API_KEY
         # Only the small GDN tensors are transferred; leave memory for serving.
         env.setdefault("PS_MAX_BUCKET_SIZE_GB", "0.125")
         subprocess.run(
@@ -214,31 +198,31 @@ def refit(url, transport, weights, tp):
     post(url, "pause_generation", mode="abort")
     if transport == "ipc":
         refit_ipc(url, weights, tp)
-    else:
+    elif transport == "tensor":
+        update_weights_from_tensor_per_rank(url, weights, tp)
+    elif transport == "hccl":
         post(url, "begin_weight_update")
-        {"tensor": refit_tensor, "hccl": refit_hccl}[transport](url, weights, tp)
+        refit_hccl(url, weights, tp)
         post(url, "end_weight_update")
+    else:
+        raise ValueError(f"Unknown refit transport: {transport}")
     post(url, "continue_generation")
 
 
-def eager_zero_reference(checkpoint, url, server_args, poisoned, tp):
+def eager_zero_reference(checkpoint, server_args, poisoned, tp):
     # Use the same devices sequentially so TP2 + HCCL still needs only three NPUs.
-    process = popen_launch_server(
+    with npu_server(
         str(checkpoint),
-        url,
+        port=get_free_port_below_ephemeral(),
         timeout=600,
-        other_args=[
+        extra_args=[
             *server_args,
             "--disable-decode-cuda-graph",
             "--disable-prefill-cuda-graph",
         ],
-        device="npu",
-    )
-    try:
+    ) as url:
         refit(url, "tensor", poisoned, tp)
         return probe(url, eager=True)
-    finally:
-        kill_process_tree(process.pid)
 
 
 def main():
@@ -268,7 +252,6 @@ def main():
         if find_spec("checkpoint_engine") is None:
             parser.error("IPC requires an NPU-enabled checkpoint-engine installation")
 
-    os.environ.setdefault("SGLANG_ADMIN_API_KEY", secrets.token_urlsafe(32))
     # HCCL sockets share the host even when the test uses a private HTTP port.
     port_start = 30000 + (os.getpid() * 7) % 20000
     os.environ.setdefault(
@@ -276,11 +259,8 @@ def main():
     )
     weights = read_conv_weights(args.checkpoint)
     poisoned = [(name, torch.zeros_like(weight)) for name, weight in weights]
-    url = f"http://127.0.0.1:{get_free_port_below_ephemeral()}"
     server_args = [
-        "--device",
-        "npu",
-        "--tp",
+        "--tp-size",
         str(args.tp),
         "--context-length",
         "1024",
@@ -295,14 +275,15 @@ def main():
         server_args += ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
     else:
         eager_ids, eager_zero = eager_zero_reference(
-            args.checkpoint, url, server_args, poisoned, args.tp
+            args.checkpoint, server_args, poisoned, args.tp
         )
-        url = f"http://127.0.0.1:{get_free_port_below_ephemeral()}"
         server_args += ["--cuda-graph-max-bs-decode", "1"]
-    process = popen_launch_server(
-        str(args.checkpoint), url, timeout=600, other_args=server_args, device="npu"
-    )
-    try:
+    with npu_server(
+        str(args.checkpoint),
+        port=get_free_port_below_ephemeral(),
+        timeout=600,
+        extra_args=server_args,
+    ) as url:
         cold_ids, cold = probe(url, args.eager)
         for transport in transports:
             # Exercise both directions with the transport under test.
@@ -347,8 +328,6 @@ def main():
                 f"PASS: {transport} TP{args.tp} ({'eager' if args.eager else 'NPU Graph'}), "
                 f"max restored logprob delta: {(hot - cold).abs().max().item():.6f}"
             )
-    finally:
-        kill_process_tree(process.pid)
 
 
 if __name__ == "__main__":

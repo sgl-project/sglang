@@ -13,11 +13,12 @@ from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class TestNpuConvWeightRefit(unittest.TestCase):
+class TestNpuConvWeightRefit(CustomTestCase):
     def setUp(self):
         # CPU tensors model the NPU storage/aliasing behavior without CANN.
         self.model = nn.Module()
@@ -171,17 +172,15 @@ class TestNpuConvWeightRefit(unittest.TestCase):
         module = "sglang.srt.checkpoint_engine.checkpoint_engine_worker"
         worker = Mock()
         worker.update_weights_from_ipc.side_effect = self._replace_storage
+        # Replace only the optional worker module; retain other lazy imports.
+        if module in sys.modules:
+            self.addCleanup(sys.modules.__setitem__, module, sys.modules[module])
+        else:
+            self.addCleanup(sys.modules.pop, module, None)
+        sys.modules[module] = SimpleNamespace(
+            SGLangCheckpointEngineWorkerExtensionImpl=Mock(return_value=worker)
+        )
         with (
-            patch.dict(
-                sys.modules,
-                {
-                    module: SimpleNamespace(
-                        SGLangCheckpointEngineWorkerExtensionImpl=Mock(
-                            return_value=worker
-                        )
-                    )
-                },
-            ),
             patch.object(weight_updater, "assert_weight_cache_inactive"),
             patch.object(
                 weight_updater,
@@ -205,8 +204,8 @@ class TestNpuConvWeightRefit(unittest.TestCase):
         self.model._weights_invalid_error = "previous update failed"
         with self.assertLogs(weight_updater.logger, level="ERROR") as logs:
             success, message = self._update_from_ipc()
+            self.assertTrue(success, message)
 
-        self.assertTrue(success, message)
         self.assertIn("example.fused_weight", logs.output[0])
         self.assertEqual(self.model._weights_invalid_error, "previous update failed")
         self._check_new_weights()
