@@ -39,7 +39,7 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.multimodal.cache.digest import structured_digest
+from sglang.srt.multimodal.cache.digest import structured_digest, structured_digests
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
@@ -791,6 +791,16 @@ def offload_mm_features_to_host(mm_inputs_list, device: torch.device) -> None:
         mm_schedule.host_offload_event.record(stream)
 
 
+def require_vision_tower(tower: Any, model_name: str = "Model") -> Any:
+    """Fail fast if a vision-encoding entrypoint is called without a vision tower."""
+    if tower is None:
+        raise RuntimeError(
+            f"{model_name} has no vision tower loaded on this worker "
+            "(skipped in language-model-only, language-only, or pure PD decode mode)."
+        )
+    return tower
+
+
 def prepare_mm_inputs(
     input_ids: torch.Tensor,
     forward_batch: ForwardBatch,
@@ -1025,6 +1035,18 @@ def _identity_data(value):
 def hash_feature_digest(value) -> bytes:
     """Hash actual transport contents, never its address or a scalar hint."""
     return structured_digest(_identity_data(value))
+
+
+_DEFAULT_HASH_FEATURE_DIGEST = hash_feature_digest
+
+
+def hash_feature_digests(values) -> list[bytes]:
+    """Hash multiple transport payloads with one batched GPU digest sync."""
+    if not values:
+        return []
+    if len(values) == 1 or hash_feature_digest is not _DEFAULT_HASH_FEATURE_DIGEST:
+        return [hash_feature_digest(value) for value in values]
+    return structured_digests([_identity_data(value) for value in values])
 
 
 def hash_feature(value) -> int:

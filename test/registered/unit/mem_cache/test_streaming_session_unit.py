@@ -117,9 +117,10 @@ class _FakeReq:
             session_id=session_id,
             streaming=True,
             finish_req=lambda req: None,
-            abort_req=lambda: None,
+            abort_req=lambda req=None: None,
             _inflight=False,
         )
+        self.eviction_request = None
         self.kv = ReqKvInfo(
             req_pool_idx=req_pool_idx,
             kv_committed_len=committed,
@@ -499,8 +500,66 @@ def test_streaming_session_releases_committed_mm_respecting_retract_and_page_flo
         lambda: SimpleNamespace(speculative_algorithm="EAGLE"),
     )
     assert tree_cache.session._safe_committed_mm_prefix_len(kv_mamba) == 0
+    assert (
+        tree_cache.session._safe_committed_mm_prefix_len(
+            kv_mamba, attention_eviction=True
+        )
+        == 16
+    )
     kv_mamba.mamba_last_track_seqlen = 16
     assert tree_cache.session._safe_committed_mm_prefix_len(kv_mamba) == 16
+
+
+def test_attention_eviction_trim_resets_released_mm_bounds():
+    """Dropping evicted tail media keeps released-media bounds consistent with retained KV."""
+    tree_cache = _FakeInnerCache(
+        _FakeReqToTokenPool(torch.arange(128, dtype=torch.int32).reshape(1, 128)),
+        _FakeAllocator(page_size=1),
+        page_size=1,
+    )
+    session = Session(
+        capacity_of_str_len=0,
+        session_id="session-evict-mm",
+        streaming=True,
+        max_retained_mm_items=1,
+        tree_cache=tree_cache,
+        attention_eviction=True,
+    )
+    img0 = MultimodalDataItem(
+        modality=Modality.IMAGE, offsets=[(2, 6)], feature=torch.ones(64)
+    )
+    img1 = MultimodalDataItem(
+        modality=Modality.IMAGE, offsets=[(10, 14)], feature=torch.ones(64)
+    )
+    mm = MultimodalInputs(mm_items=[img0, img1])
+    req = Req(
+        rid="r0",
+        origin_input_text=None,
+        origin_input_ids=list(range(20)),
+        sampling_params=SamplingParams(max_new_tokens=4),
+        session=session,
+        vocab_size=1024,
+    )
+    req.extend_image_inputs(mm)
+    session.turns["r0"] = req
+
+    assert session.release_committed_mm_features(20) == 1
+    assert session._released_mm_before_pos == 7
+    assert session._next_unreleased_mm_idx == 1
+
+    # Partial eviction retains img0 (released) and drops img1 -> bounds stay at 7.
+    StreamingSession._trim_evicted_media(req, retained_len=8)
+    session.on_media_trimmed(req.multimodal_inputs)
+    assert session._released_mm_before_pos == 7
+    assert session._next_unreleased_mm_idx == 1
+    assert req.multimodal_inputs.released_mm_before_pos == 7
+
+    # Full eviction drops img0 too -> bounds reset to 0 so later turns continue.
+    StreamingSession._trim_evicted_media(req, retained_len=2)
+    session.on_media_trimmed(req.multimodal_inputs)
+    assert req.multimodal_inputs is None
+    assert session._released_mm_before_pos == 0
+    assert session._next_unreleased_mm_idx == 0
 
 
 if __name__ == "__main__":

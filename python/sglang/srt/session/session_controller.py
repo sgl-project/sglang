@@ -37,6 +37,8 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
     CudaIpcTensorTransportProxy,
 )
+from sglang.srt.session.attention_eviction import AttentionEvictionState
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
@@ -111,7 +113,10 @@ class Session:
         max_retained_mm_items: int = MAX_RETAINED_STREAMING_SESSION_MM_ITEMS,
         tree_cache: Optional[BasePrefixCache] = None,
         mm_eviction_supported: bool = True,
+        attention_eviction: bool = False,
     ):
+        if attention_eviction and not streaming:
+            raise ValueError("Attention eviction requires a streaming session.")
         self.session_id = session_id if session_id is not None else uuid.uuid4().hex
         self.share_history_supported = share_history_supported
         self.capacity_of_str_len = capacity_of_str_len
@@ -125,6 +130,10 @@ class Session:
         self.turns: Dict[str, Req] = {}
         self.close_on_finish: bool = False
         self._inflight: bool = False
+        self._inflight_req: Optional[Req] = None
+        self.eviction_state: Optional[AttentionEvictionState] = (
+            AttentionEvictionState() if attention_eviction else None
+        )
         # rid of a finished turn -> where its output starts and ends in the
         # session's tokens. Valid because a streaming turn never rewrites
         # committed tokens (it refuses replace, drop_previous_output, offset > 0).
@@ -295,15 +304,24 @@ class Session:
                 "are not supported with sessions."
             )
         elif self.streaming and (session_params.offset or 0) < 0:
-            return self._create_fork_req(
-                req,
-                tokenizer=tokenizer,
-                vocab_size=vocab_size,
-                eos_token_ids=eos_token_ids,
-                disagg_mode=disagg_mode,
-                req_factory=req_factory,
-                dllm_config=dllm_config,
-            )
+            if self.eviction_state is not None:
+                abort = True
+                abort_message = (
+                    "Attention-eviction sessions do not support negative-offset forks."
+                )
+            else:
+                return self._create_fork_req(
+                    req,
+                    tokenizer=tokenizer,
+                    vocab_size=vocab_size,
+                    eos_token_ids=eos_token_ids,
+                    disagg_mode=disagg_mode,
+                    req_factory=req_factory,
+                    dllm_config=dllm_config,
+                )
+        elif session_params.share_history and self.eviction_state is not None:
+            abort = True
+            abort_message = "Attention-eviction sessions do not support share_history."
         elif session_params.share_history and not self.streaming:
             abort = True
             abort_message = "Only a streaming session shares its history."
@@ -358,7 +376,37 @@ class Session:
                         logging.warning(abort_message)
 
         carry_fill = None
-        if last_req is not None:
+        eviction_request = None
+        if self.eviction_state is not None:
+            input_ids = req.input_ids
+            input_ids_unpadded = input_ids
+            if not abort:
+                try:
+                    eviction_request = self.eviction_state.prepare(
+                        req.input_ids,
+                        session_params.mrope_positions,
+                        evict_to=session_params.evict_attention_to,
+                        keep_first_token_ids=session_params.evict_attention_keep_first_token_ids,
+                        prefill_only=req.sampling_params.max_new_tokens == 0,
+                    )
+                    input_ids = array("q", eviction_request.input_ids)
+                    input_ids_unpadded = input_ids
+                except ValueError as exc:
+                    abort = True
+                    abort_message = str(exc)
+        elif (
+            getattr(session_params, "evict_attention_to", None) is not None
+            or getattr(session_params, "evict_attention_keep_first_token_ids", None)
+            is not None
+            or getattr(session_params, "mrope_positions", None) is not None
+        ):
+            abort = True
+            abort_message = (
+                "Explicit eviction/positions require an attention-eviction session."
+            )
+            input_ids = req.input_ids
+            input_ids_unpadded = input_ids
+        elif last_req is not None:
             self._strip_bos_token(req, tokenizer)
             # In-place sharing is only safe for the plain streaming append:
             # streaming sessions allow a single inflight request, last_req has
@@ -400,6 +448,11 @@ class Session:
             req_factory=req_factory,
             dllm_config=dllm_config,
         )
+        new_req.eviction_request = eviction_request
+        if eviction_request is not None:
+            # Eviction turns run with explicit gapped positions and retained GDN state;
+            # never checkpoint their KV/state under plain token keys (even on abort).
+            new_req.skip_radix_cache_insert = True
         if not abort and dllm_config is not None and not self.streaming:
             if dllm_error := dllm_config.validate_request(new_req):
                 abort = True
@@ -434,6 +487,7 @@ class Session:
             self.last_active_time = time.monotonic()
             # turns is NOT updated here; finish_req() handles it.
             self._inflight = True
+            self._inflight_req = new_req
             new_req.shares_history = bool(session_params.share_history)
         else:
             self.last_active_time = time.monotonic()
@@ -657,6 +711,7 @@ class Session:
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
         self._inflight = False
+        self._inflight_req = None
         if self.turns:
             [prev_req] = self.turns.values()
             if prev_req is not req:
@@ -749,9 +804,48 @@ class Session:
         if self._released_mm_before_pos > 0:
             self._slot_dropped_after_mm_release = True
 
-    def abort_req(self):
-        """Clear inflight flag on abort (turns stays unchanged)."""
+    def on_media_trimmed(self, mm_inputs) -> None:
+        """Recompute released-media bounds after attention eviction drops tail items."""
+        released_before = 0
+        next_idx = 0
+        if mm_inputs is not None and mm_inputs.mm_items:
+            for item in mm_inputs.mm_items:
+                if item.session_mm_released and item.offsets:
+                    released_before = max(
+                        released_before, max(stop for _, stop in item.offsets) + 1
+                    )
+            while (
+                next_idx < len(mm_inputs.mm_items)
+                and mm_inputs.mm_items[next_idx].session_mm_released
+            ):
+                next_idx += 1
+            mm_inputs.released_mm_before_pos = released_before
+        self._released_mm_before_pos = released_before
+        self._next_unreleased_mm_idx = next_idx
+
+    def abort_req(self, req: Optional[Req] = None):
+        """Release only this request's ownership; preserve the last finished turn."""
+        if (
+            req is not None
+            and self._inflight_req is not None
+            and req is not self._inflight_req
+        ):
+            return
+        if (
+            self.eviction_state is not None
+            and req is not None
+            and req.eviction_request is not None
+        ):
+            self.eviction_state.abort(
+                req.eviction_request,
+                consumed=(
+                    req.kv.holds_mamba
+                    or req.kv.kv_committed_len
+                    > req.eviction_request.previous_committed_len
+                ),
+            )
         self._inflight = False
+        self._inflight_req = None
 
 
 class SessionController:
@@ -760,10 +854,12 @@ class SessionController:
         tree_cache: BasePrefixCache,
         share_history_supported: bool = False,
         mm_eviction_supported: bool = True,
+        attention_eviction_supported: bool = False,
     ):
         self.sessions: Dict[str, Session] = {}
         self.share_history_supported = share_history_supported
         self.mm_eviction_supported = mm_eviction_supported
+        self.attention_eviction_supported = attention_eviction_supported
         self._last_reap_time: float = 0.0
         self.tree_cache = tree_cache
 
@@ -781,6 +877,31 @@ class SessionController:
 
     def open(self, recv_req: OpenSessionReqInput) -> OpenSessionReqOutput:
         session_id = recv_req.session_id
+        if getattr(recv_req, "attention_eviction", False):
+            from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+            from sglang.srt.runtime_context import get_disagg, get_schedule, get_spec
+
+            spec_alg = get_spec().speculative_algorithm
+            spec_ok = (
+                spec_alg is None
+                or SpeculativeAlgorithm.from_string(spec_alg).is_dflash()
+            )
+            supported = (
+                bool(recv_req.streaming)
+                and self.attention_eviction_supported
+                and isinstance(self.tree_cache, UnifiedRadixCache)
+                and self.tree_cache.req_to_token_pool.holds_state_slots
+                and spec_ok
+                and get_schedule().disable_overlap_schedule
+                and get_disagg().disaggregation_mode == "null"
+            )
+            if not supported:
+                logger.error(
+                    "Attention eviction requires a GDN recurrent MRoPE model with a "
+                    "unified streaming cache, no disaggregation, "
+                    "--disable-overlap-schedule, and either no speculation or DFLASH."
+                )
+                return OpenSessionReqOutput(session_id=session_id, success=False)
         if session_id in self.sessions:
             logger.warning(f"session id {session_id} already exist, cannot open.")
             return OpenSessionReqOutput(session_id=session_id, success=False)
@@ -796,6 +917,7 @@ class SessionController:
                 share_history_supported=self.share_history_supported,
                 tree_cache=self.tree_cache,
                 mm_eviction_supported=self.mm_eviction_supported,
+                attention_eviction=bool(getattr(recv_req, "attention_eviction", False)),
             )
             log_info_on_rank0(
                 logger, f"Session opened: {session_id} (active={len(self.sessions)})"

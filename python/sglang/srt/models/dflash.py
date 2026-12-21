@@ -7,7 +7,7 @@ from __future__ import annotations
 import copy
 import logging
 from functools import partial
-from typing import TYPE_CHECKING, Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -30,6 +30,7 @@ from sglang.srt.layers.layer_boundary import AttentionInputs, get_attn_tp_contex
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
+    LinearBase,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -39,6 +40,15 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
 )
 from sglang.srt.layers.qk_norm import apply_qk_norm
+from sglang.srt.layers.quantization.row_fp8_weights import (
+    PREPACKED_NVFP4_SUFFIXES,
+    PrepackedNvFp4Linear,
+    expand_row_scale_weights,
+    get_row_fp8_precision,
+    has_learned_mask_embedding,
+    reject_unexpanded_row_fp8_weight,
+    should_apply_row_fp8_w8a8_corrections,
+)
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     bf16_gemm_dispatch,
@@ -1235,6 +1245,26 @@ class DMTPT1Residual(nn.Module):
         return self.proj(self.down_proj(self.norm(hidden_states)))
 
 
+class _LinearQuantProbe(LinearBase):
+    """Allocation-free LinearBase sentinel for querying quant_config methods."""
+
+    def __init__(self) -> None:
+        nn.Module.__init__(self)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+
+_LINEAR_QUANT_PROBE = _LinearQuantProbe()
+
+
+def _is_linear_quantized(quant_config: Optional[Any], prefix: str) -> bool:
+    if quant_config is None:
+        return False
+    method = quant_config.get_quant_method(_LINEAR_QUANT_PROBE, prefix)
+    return method is not None and not isinstance(method, UnquantizedLinearMethod)
+
+
 class DFlashDraftModel(nn.Module):
     """SGLang DFlash draft model with an optional Nemotron embedding.
 
@@ -1266,6 +1296,7 @@ class DFlashDraftModel(nn.Module):
     token_shards_context_fc = False
     _embed_cast_dtype: Optional[torch.dtype] = None
     _checkpoint_loaded = False
+    mask_embedding: Optional[nn.Parameter]
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -1323,10 +1354,21 @@ class DFlashDraftModel(nn.Module):
         self.candidate_selector: Optional[nn.Module] = None
         self.lilicorr: Optional[nn.Module] = None
         self.is_nemotron_35_draft = is_nemotron_35_draft_config(config)
+        self._ora_precision = get_row_fp8_precision(config)
         self.quantizable = (
             self.supports_quantization
             or self.is_nemotron_35_draft
-            or (draft_config.has_own_lm_head and quant_config is not None)
+            or (
+                (draft_config.has_own_lm_head or isinstance(self, DFlash2DraftModel))
+                and quant_config is not None
+            )
+        )
+        self._apply_row_fp8_w8a8 = (
+            self.quantizable
+            and should_apply_row_fp8_w8a8_corrections(
+                self._ora_precision,
+                quant_config.get_name() if quant_config is not None else None,
+            )
         )
         self.own_lm_head = None
         self._own_lm_head_loaded = False
@@ -1360,6 +1402,14 @@ class DFlashDraftModel(nn.Module):
         # embedding. Adapters map between the two widths; they are no-ops when equal.
         self.input_embeds_hidden_size = (
             hidden_size if self.embed_tokens is not None else self.target_hidden_size
+        )
+        # standalone learned mask embedding avoids overwriting a real target token row
+        self.mask_embedding = (
+            nn.Parameter(
+                torch.empty(self.input_embeds_hidden_size), requires_grad=False
+            )
+            if has_learned_mask_embedding(config)
+            else None
         )
         self.input_adapter = _width_adapter(self.input_embeds_hidden_size, hidden_size)
         self.output_adapter = _width_adapter(hidden_size, self.target_hidden_size)
@@ -1422,11 +1472,14 @@ class DFlashDraftModel(nn.Module):
         num_context_features = len(target_layer_ids)
 
         self.num_context_features = int(num_context_features)
+        fc_prefix = f"{prefix}.fc" if prefix else "fc"
+        self._fc_is_quantized = self.quantizable and _is_linear_quantized(
+            quant_config, fc_prefix
+        )
         # [start, end) fc output columns this rank computes; None = replicated fc.
         self.fc_tp_columns = self._resolve_fc_tp_columns()
         self._fc_ag_comm = None
-        if self.quantizable:
-            fc_prefix = f"{prefix}.fc" if prefix else "fc"
+        if self._fc_is_quantized:
             self.fc = ReplicatedLinear(
                 self.num_context_features * self.target_hidden_size,
                 hidden_size,
@@ -1545,7 +1598,7 @@ class DFlashDraftModel(nn.Module):
 
     @property
     def target_hidden_width(self) -> int:
-        return int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        return int(self.fc.input_size if self._fc_is_quantized else self.fc.in_features)
 
     def supports_stacked_mla_context_kv(self) -> bool:
         """Whether one GEMM can write every layer's context KV: each layer reads
@@ -1570,7 +1623,7 @@ class DFlashDraftModel(nn.Module):
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
             )
-        if self.quantizable:
+        if self._fc_is_quantized:
             projected = self.fc(target_hidden)[0]
         elif self.fc_tp_columns is not None:
             projected = self._gather_fc_columns(self.fc(target_hidden))
@@ -1592,7 +1645,7 @@ class DFlashDraftModel(nn.Module):
         if (
             not envs.SGLANG_OPT_DFLASH_TP_AUX_FC.get()
             or not self.supports_fc_tp_split
-            or self.quantizable
+            or self._fc_is_quantized
             or parallel.tp_size == 1
             or hidden_size % parallel.tp_size != 0
             # An attention-owning draft runs under a narrowed TP group (draft_tp_context).
@@ -1745,8 +1798,25 @@ class DFlashDraftModel(nn.Module):
                 return aliased_name
             return None
 
+        if self._ora_precision in ("fp8", "nvfp4"):
+            weights = expand_row_scale_weights(
+                weights,
+                apply_w8a8_corrections=self._apply_row_fp8_w8a8,
+            )
+        prepacked_nvfp4: dict[str, dict[str, torch.Tensor]] = {}
         domino_weights = ("prefix_gru.", "corrector.", "embed_proj.")
         for name, loaded_weight in weights:
+            matched_prepacked = None
+            for suffix in PREPACKED_NVFP4_SUFFIXES:
+                if name.endswith(suffix):
+                    matched_prepacked = suffix
+                    break
+            if matched_prepacked is not None:
+                prefix_name = name[: -len(matched_prepacked)].removeprefix("model.")
+                prepacked_nvfp4.setdefault(prefix_name, {})[matched_prepacked[1:]] = (
+                    loaded_weight
+                )
+                continue
             unprefixed_name = name.removeprefix("model.")
             if self.projector_type != "domino" and unprefixed_name.startswith(
                 domino_weights
@@ -1770,11 +1840,12 @@ class DFlashDraftModel(nn.Module):
             else:
                 resolved_name = resolve_param_name(name)
                 if resolved_name is None:
+                    reject_unexpanded_row_fp8_weight(name)
                     # Ignore unexpected weights (e.g., HF rotary caches).
                     continue
                 param = params_dict[resolved_name]
                 if resolved_name.endswith("fc.weight"):
-                    if self.is_nemotron_35_draft or self.own_lm_head is not None:
+                    if self._fc_is_quantized:
                         expected_shape = (
                             int(self.config.hidden_size),
                             int(self.num_context_features * self.target_hidden_size),
@@ -1850,8 +1921,61 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        if prepacked_nvfp4:
+            self._bind_prepacked_nvfp4_mlps(prepacked_nvfp4)
+        if (
+            self.mask_embedding is not None
+            and not self._checkpoint_loaded
+            and "mask_embedding" not in loaded_params
+        ):
+            raise ValueError(
+                "DFLASH checkpoint declares a learned mask_embedding but "
+                "the weights do not contain 'mask_embedding'."
+            )
         self._last_loaded_params = loaded_params
         self.post_load_weights()
+
+    def _bind_prepacked_nvfp4_mlps(
+        self, prepacked_nvfp4: dict[str, dict[str, torch.Tensor]]
+    ) -> None:
+        tp_size = int(get_parallel().tp_size)
+        if tp_size != 1:
+            raise ValueError(
+                "Pre-packed NVFP4 DFLASH draft MLPs require single-GPU TP=1, "
+                f"got tp_size={tp_size}."
+            )
+        required_keys = {suffix[1:] for suffix in PREPACKED_NVFP4_SUFFIXES}
+        target_device = self.fc.weight.device
+        for prefix_name, parts in prepacked_nvfp4.items():
+            if set(parts) != required_keys:
+                missing = sorted(required_keys - set(parts))
+                raise ValueError(
+                    f"Incomplete pre-packed NVFP4 tensors for {prefix_name!r}: "
+                    f"missing {missing}."
+                )
+            segments = prefix_name.split(".")
+            if (
+                len(segments) != 4
+                or segments[0] != "layers"
+                or segments[2] != "mlp"
+                or segments[3] not in ("gate_up_proj", "down_proj")
+                or not segments[1].isdigit()
+            ):
+                raise ValueError(
+                    f"Unsupported pre-packed NVFP4 draft projection {prefix_name!r}."
+                )
+            layer_idx = int(segments[1])
+            if not (0 <= layer_idx < len(self.layers)):
+                raise ValueError(
+                    f"Pre-packed NVFP4 draft layer index out of range: {prefix_name!r}."
+                )
+            module = PrepackedNvFp4Linear(
+                parts["packed_weight"].to(target_device),
+                parts["block_scale"].to(target_device),
+                parts["input_quant"].to(target_device),
+                parts["weight_quant"].to(target_device),
+            )
+            setattr(self.layers[layer_idx].mlp, segments[3], module)
 
     def begin_full_weight_load(self) -> None:
         """Start a load that carries the whole checkpoint."""
@@ -2064,6 +2188,8 @@ class CandidateSelector(nn.Module):
         vocab_size: int,
         state_rank: int,
         top_k: int,
+        quant_config=None,
+        prefix: str = "",
     ) -> None:
         super().__init__()
         if not is_flashinfer_available():
@@ -2080,7 +2206,20 @@ class CandidateSelector(nn.Module):
         self.successor_codebook = nn.Parameter(
             torch.zeros(int(vocab_size), state_rank), requires_grad=False
         )
-        self.hidden_projection = nn.Linear(hidden_size, state_rank, bias=False)
+        if quant_config is not None:
+            self.hidden_projection = ReplicatedLinear(
+                hidden_size,
+                state_rank,
+                bias=False,
+                quant_config=quant_config,
+                prefix=(
+                    f"{prefix}.hidden_projection" if prefix else "hidden_projection"
+                ),
+            )
+            self._quantized_hidden_projection = True
+        else:
+            self.hidden_projection = nn.Linear(hidden_size, state_rank, bias=False)
+            self._quantized_hidden_projection = False
 
     def build_lattice(
         self,
@@ -2096,7 +2235,11 @@ class CandidateSelector(nn.Module):
         """
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
-        hidden = self.hidden_projection(hidden_states)
+        if self._quantized_hidden_projection:
+            # draft_hidden[:, 1:, :] is a non-contiguous slice; FP8 linears view(-1, dim)
+            hidden = self.hidden_projection(hidden_states.contiguous())[0]
+        else:
+            hidden = self.hidden_projection(hidden_states)
         for tensor in (candidate_ids, unary_logits, hidden):
             torch._dynamo.mark_static(tensor, 1)
             torch._dynamo.mark_static(tensor, 2)
@@ -2209,11 +2352,16 @@ class DFlash2DraftModel(DFlashDraftModel):
             raise ValueError(
                 "DFlash selector draft requires dflash_config.selector_rank."
             )
+        selector_prefix = (
+            f"{prefix}.candidate_selector" if prefix else "candidate_selector"
+        )
         self.candidate_selector = CandidateSelector(
             hidden_size=int(config.hidden_size),
             vocab_size=int(config.vocab_size),
             state_rank=draft_config.selector_rank,
             top_k=draft_config.selector_top_k,
+            quant_config=quant_config if self.quantizable else None,
+            prefix=selector_prefix if self.quantizable else "",
         )
         self.mtp_prefix_conditioner = None
         dflash_config = getattr(config, "dflash_config", None) or {}

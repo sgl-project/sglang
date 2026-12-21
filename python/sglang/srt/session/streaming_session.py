@@ -55,6 +55,7 @@ class SessionSlot:
     # the prompt into the tree and move the lock onto the deepest published node.
     publishes_prompt: bool = False
     tree_namespace: tuple = ()
+    attention_eviction: bool = False
 
 
 def is_virtual_node(node: Any) -> bool:
@@ -99,13 +100,13 @@ class StreamingSession:
         gets None; the slot stays for the next request."""
         if not _is_streaming(req):
             return None
-        slot = self.slots.get(req.session.session_id)
-        if slot is None or not slot.kv.holds_kv:
-            return None
         if req.to_finish is not None:
             req.release_mm_inputs_on_abort()
-            req.session.abort_req()
+            req.session.abort_req(req)
             req.session = None
+            return None
+        slot = self.slots.get(req.session.session_id)
+        if slot is None or not slot.kv.holds_kv:
             return None
         return slot
 
@@ -151,8 +152,14 @@ class StreamingSession:
         # already applied). min handles retract retry where committed_len
         # can exceed len(token_ids) by 1.
         prefix_len = min(slot.kv.kv_committed_len, len(params.key))
+        if req.eviction_request is not None and prefix_len != slot.kv.kv_committed_len:
+            raise RuntimeError(
+                "Attention eviction cannot rewind consumed recurrent history."
+            )
 
-        resumes_from_checkpoint = self._resumes_from_checkpoint(slot.kv)
+        resumes_from_checkpoint = (
+            req.eviction_request is None and self._resumes_from_checkpoint(slot.kv)
+        )
         if resumes_from_checkpoint and slot.kv.mamba_last_track_seqlen != prefix_len:
             # No checkpoint where the record ends: match the tree like a
             # first turn.
@@ -225,7 +232,7 @@ class StreamingSession:
             del self.slots[req.session.session_id]
             req.lock, slot.lock = slot.lock, None
             req.release_mm_inputs_on_abort()
-            req.session.abort_req()
+            req.session.abort_req(req)
             if isinstance(req.session, Session):
                 req.session.on_streaming_slot_released()
             return False
@@ -234,20 +241,46 @@ class StreamingSession:
             req.finished_len if req.finished_len is not None else len(req.output_ids)
         )
         target = len(req.origin_input_ids) + finished_len
+        if req.eviction_request is not None:
+            if req.kv.kv_committed_len > target:
+                raise RuntimeError(
+                    "Recurrent state consumed tokens beyond the completed request."
+                )
+            req.eviction_request.validate_input(
+                req.origin_input_ids, req.multimodal_inputs
+            )
         kv_end = None
         if trims_inflight_sampled_tail(self.cache):
             # As release_kv_cache: the next turn prefills the stop token.
             kv_end = drop_inflight_sampled_tail(req, req.kv.kv_committed_len)
         self._trim_overshoot(req, finished_len, kv_end=kv_end)
-        if self._resumes_from_checkpoint(req.kv):
+        if req.eviction_request is None and self._resumes_from_checkpoint(req.kv):
             self._end_at_checkpoint(req)
 
-        req.detach_kv()
-        req.swa_branching_seqlen = None
         slot.publishes_prompt = False
         # Use the finished length, not the req clock (it lags an in-flight verify
         # by ~1 under overlap); clamp so committed <= allocated.
-        slot.kv.commit_finished(target)
+        # Under DFLASH verify, the final bonus token was sampled without being
+        # forwarded into KV or recurrent state, so commit target - 1.
+        commit_target = target - int(
+            req.eviction_request is not None and req.spec_verify_ct > 0
+        )
+        slot.kv.commit_finished(commit_target)
+        if req.eviction_request is not None:
+            retained_len, did_evict = req.session.eviction_state.finish(
+                req.eviction_request,
+                input_ids=req.origin_input_ids,
+                output_ids=req.output_ids,
+                consumed_len=slot.kv.kv_committed_len,
+            )
+            self._free_tail(slot.kv, retained_len)
+            if did_evict:
+                self._trim_evicted_media(req, retained_len)
+                if isinstance(req.session, Session):
+                    req.session.on_media_trimmed(req.multimodal_inputs)
+
+        req.detach_kv()
+        req.swa_branching_seqlen = None
         # The slot keeps its row until the next turn, with nothing running.
         self._storage().park_row(slot)
 
@@ -256,9 +289,18 @@ class StreamingSession:
         session.finish_req(req)
         # Only release committed historical media after an actual finish (not on
         # retraction, where req.finished_reason is None and prefill will retry).
-        if req.finished_reason is not None and isinstance(session, Session):
+        if (
+            req.finished_reason is not None
+            and isinstance(session, Session)
+            and req.multimodal_inputs is not None
+        ):
             session.release_committed_mm_features(
-                self._safe_committed_mm_prefix_len(slot.kv)
+                self._safe_committed_mm_prefix_len(
+                    slot.kv,
+                    attention_eviction=(
+                        slot.attention_eviction or req.eviction_request is not None
+                    ),
+                )
             )
 
         return True
@@ -297,8 +339,15 @@ class StreamingSession:
         session_id = req.session.session_id
         assert session_id not in self.slots, f"{session_id=} already has a slot"
         slot = SessionSlot(
-            kv=req.kv, publishes_prompt=True, tree_namespace=_tree_namespace(req)
+            kv=req.kv,
+            publishes_prompt=(req.eviction_request is None),
+            tree_namespace=_tree_namespace(req),
+            attention_eviction=(req.eviction_request is not None),
         )
+        if req.eviction_request is not None and req.kv.cache_protected_len != 0:
+            raise RuntimeError(
+                "An attention-eviction session must own its entire KV prefix."
+            )
         self._lock_to_slot(req, slot)
         self.slots[session_id] = slot
 
@@ -351,6 +400,29 @@ class StreamingSession:
 
     # -- Internal helpers (streaming body bits) --
 
+    @staticmethod
+    def _trim_evicted_media(req: Req, retained_len: int) -> None:
+        """Drop media payloads whose entire token span was evicted."""
+        mm = req.multimodal_inputs
+        if mm is None:
+            return
+        kept = []
+        for item in mm.mm_items:
+            if item.offsets and all(end < retained_len for _, end in item.offsets):
+                kept.append(item)
+            else:
+                item.release_transport_proxies()
+                item.feature = None
+        mm.mm_items = kept
+        mm.mrope_positions = None
+        mm.mrope_position_delta = None
+        mm.mrope_position_delta_repeated_cache = None
+        mm.mrope_position_delta_device_cache = None
+        if not kept:
+            req.multimodal_inputs = None
+        # recompute token counts from retained media on the next turn
+        req.mm_token_counts_ready = False
+
     def _storage(self):
         return kv_storage_of(
             self.cache.req_to_token_pool, self.cache.token_to_kv_pool_allocator
@@ -372,15 +444,19 @@ class StreamingSession:
         slot = self.slots.get(session_id)
         if slot is None:
             return 0
-        return self._safe_committed_mm_prefix_len(slot.kv)
+        return self._safe_committed_mm_prefix_len(
+            slot.kv, attention_eviction=slot.attention_eviction
+        )
 
-    def _safe_committed_mm_prefix_len(self, kv: ReqKvInfo) -> int:
+    def _safe_committed_mm_prefix_len(
+        self, kv: ReqKvInfo, *, attention_eviction: bool = False
+    ) -> int:
         """Lower bound on the prefix length the next turn is guaranteed to reuse
         from this slot without re-encoding historical media."""
-        if not kv.holds_kv:
+        if not kv.holds_kv or kv.kv_committed_len <= 0:
             return 0
         safe_len = kv.kv_committed_len
-        if self._resumes_from_checkpoint(kv):
+        if not attention_eviction and self._resumes_from_checkpoint(kv):
             if kv.mamba_last_track_seqlen is None:
                 return 0
             safe_len = min(safe_len, kv.mamba_last_track_seqlen)

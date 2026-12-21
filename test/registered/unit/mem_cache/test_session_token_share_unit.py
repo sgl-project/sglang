@@ -73,6 +73,9 @@ def _recv(
             replace=False,
             drop_previous_output=False,
             share_history=share_history,
+            evict_attention_to=None,
+            evict_attention_keep_first_token_ids=None,
+            mrope_positions=None,
         ),
         sampling_params=SamplingParams(max_new_tokens=max_new_tokens),
         lora_id=None,
@@ -378,7 +381,11 @@ class TestSessionTeardown(CustomTestCase):
         self.controller = SessionController(MagicMock())
         self.controller.open(
             SimpleNamespace(
-                session_id="s", capacity_of_str_len=0, streaming=False, timeout=None
+                session_id="s",
+                capacity_of_str_len=0,
+                streaming=False,
+                timeout=None,
+                attention_eviction=False,
             )
         )
         self.session = self.controller.get("s")
