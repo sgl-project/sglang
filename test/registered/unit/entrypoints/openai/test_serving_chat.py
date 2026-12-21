@@ -1281,14 +1281,14 @@ class ServingChatTestCase(CustomTestCase):
             "index": 0,
         }
 
-    def _convert_rendered_as(self, prompt, request=None, **fields):
+    def _convert_rendered_as(self, prompt, request=None, prompt_ids=None, **fields):
         if request is None:
             fields.setdefault("messages", [{"role": "user", "content": "Weather?"}])
             request = ChatCompletionRequest(model="x", **fields)
         # The engine, and so the response parsers, read the rendered prompt.
         rendered = MessageProcessingResult(
             prompt=prompt,
-            prompt_ids=prompt,
+            prompt_ids=prompt if prompt_ids is None else prompt_ids,
             image_data=None,
             audio_data=None,
             video_data=None,
@@ -1539,6 +1539,121 @@ class ServingChatTestCase(CustomTestCase):
                         ),
                         expected,
                     )
+
+    def test_inline_think_split_keeps_token_ids(self):
+        """Splitting inline `</think>` must keep the response-template tool parser
+        in token-id mode, whether `</think>` ends a chunk or lands mid-chunk."""
+        tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+        tokenizer.add_special_tokens(
+            {
+                "additional_special_tokens": [
+                    "<assistant>",
+                    "<think>",
+                    "</think>",
+                    "<call:get_weather>",
+                    "</call>",
+                ]
+            }
+        )
+        tokenizer.response_template = {
+            **_RESPONSE_TEMPLATE,
+            "fields": {
+                **_RESPONSE_TEMPLATE["fields"],
+                "thinking": {"open": "<think>", "close": "</think>"},
+            },
+        }
+        self.tm.tokenizer = tokenizer
+        self.chat.reasoning_parser = self.chat.tool_call_parser = "response_template"
+        self.chat._reasoning_detector = ReasoningParser.DetectorMap[
+            "response_template"
+        ](tokenizer=tokenizer)
+        self.chat.uses_qwen4_thinking_kwargs = True
+        self.chat.template_manager.force_reasoning = True
+
+        spelled_call = '<call:get_weather>{"city": "Paris"}</call>'
+        think_ids = tokenizer.encode("plan", split_special_tokens=True) + [
+            tokenizer.convert_tokens_to_ids("</think>")
+        ]
+        answer_ids = tokenizer.encode(spelled_call, split_special_tokens=True)
+        ids = think_ids + answer_ids
+        stream = DecodeStream(skip_special_tokens=False)
+        texts = [stream.step(tokenizer.backend_tokenizer, i) or "" for i in ids]
+        ids, texts = ids + [tokenizer.eos_token_id], texts + [""]
+        expected_content = f"plan</think>{spelled_call}"
+        output = {
+            **self._stopped_on_token("".join(texts), tokenizer.eos_token_id),
+            "output_ids": ids,
+        }
+
+        prompt = "<assistant><think>"
+        prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+        adapted, request = self._convert_rendered_as(
+            prompt,
+            prompt_ids=prompt_ids,
+            tools=[_WEATHER_TOOL],
+            separate_reasoning=False,
+        )
+        self.assertTrue(self.chat._starts_in_inline_reasoning(request))
+        message = (
+            self.chat._build_chat_response(request, [copy.deepcopy(output)], 0)
+            .choices[0]
+            .message
+        )
+        with self.subTest(mode="non_stream"):
+            self.assertEqual(message.content, expected_content)
+            self.assertFalse(message.tool_calls)
+
+        # Boundary 1: `</think>` ends a chunk after an in-reasoning chunk (empty tail).
+        # Boundary 2: `</think>` lands mid-chunk, coalesced with answer text.
+        splits = {
+            "think_end_boundary": [1, len(think_ids), len(ids)],
+            "mid_chunk": [1, len(think_ids) + 3, len(ids)],
+        }
+        for name, boundaries in splits.items():
+            for incremental in (True, False):
+                adapted, request = self._convert_rendered_as(
+                    prompt,
+                    prompt_ids=prompt_ids,
+                    stream=True,
+                    tools=[_WEATHER_TOOL],
+                    separate_reasoning=False,
+                )
+                self.assertTrue(self.chat._starts_in_inline_reasoning(request))
+
+                async def generate(bounds=boundaries, inc=incremental):
+                    unfinished = {**output["meta_info"], "finish_reason": None}
+                    start = 0
+                    for end in bounds:
+                        yield {
+                            **output,
+                            "text": "".join(texts[start:end]),
+                            "output_ids": ids[start:end],
+                            "meta_info": output["meta_info"]
+                            if end == len(ids)
+                            else unfinished,
+                        }
+                        start = end if inc else 0
+
+                self.tm.generate_request = Mock(return_value=generate())
+                with get_context().override_server_args(
+                    incremental_streaming_output=incremental
+                ):
+                    deltas = [
+                        choice.get("delta") or {}
+                        for chunk in self._parse_chunks(
+                            self._run_chat_stream(adapted, request)
+                        )
+                        for choice in chunk.get("choices", [])
+                    ]
+                calls = [
+                    call for delta in deltas for call in delta.get("tool_calls") or []
+                ]
+                with self.subTest(split=name, incremental=incremental):
+                    self.assertEqual(
+                        "".join(delta.get("content") or "" for delta in deltas),
+                        expected_content,
+                    )
+                    self.assertEqual(calls, [])
 
     def test_kept_tool_closer_after_json_answer_is_trimmed(self):
         """A kept tool closer must not leak into a JSON answer, whichever increment

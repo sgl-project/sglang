@@ -35,6 +35,7 @@ import jinja2
 import meteorjson
 import msgspec
 from fastapi import HTTPException, Request
+from tokenizers.decoders import DecodeStream
 from transformers import PreTrainedTokenizerFast
 
 try:
@@ -2040,15 +2041,18 @@ class OpenAIServingChat(OpenAIServingBase):
         else:
             delta = content["text"][offset:]
             stream_offsets[index] = len(content["text"])
-        delta_ids = None
-        if token_id_offsets is not None:
-            delta_ids = self._delta_token_ids(
+
+        def consume_delta_ids() -> list[int] | None:
+            if token_id_offsets is None:
+                return None
+            ids = self._delta_token_ids(
                 content, index, token_id_offsets, completion_tokens, finish_reason_type
             )
             if finish_reason_type is not None:
-                delta_ids = self._without_trimmed_stop(
-                    delta_ids, content["meta_info"]["finish_reason"], request
+                ids = self._without_trimmed_stop(
+                    ids, content["meta_info"]["finish_reason"], request
                 )
+            return ids
 
         # Attach logprobs to the first chunk emitted this step (reasoning,
         # tool-call, or content) so they aren't dropped when a parser is active
@@ -2057,8 +2061,11 @@ class OpenAIServingChat(OpenAIServingBase):
 
         finishing = finish_reason_type is not None and finish_reason_type != "abort"
         in_inline_reasoning = False
+        delta_ids = None
+        ids_consumed = False
         # Handle reasoning content
         if self.reasoning_parser and request.separate_reasoning:
+            ids_consumed = True
             reasoning_text, delta = self._process_reasoning_stream(
                 index,
                 delta,
@@ -2066,10 +2073,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 content,
                 request,
                 finish_reason_type,
-                token_ids=delta_ids,
+                token_ids=consume_delta_ids(),
             )
-            # The answer text split off reasoning has no token ids of its own.
-            delta_ids = None
             if reasoning_text:
                 usage = None
                 if continuous_usage_stats:
@@ -2113,14 +2118,23 @@ class OpenAIServingChat(OpenAIServingBase):
         elif inline_think_splitters is not None:
             splitter = inline_think_splitters.get(index)
             if splitter is not None:
+                ids_consumed = True
                 # Drain any held </think> prefix on graceful abort too.
                 inline_content, delta = splitter.feed(
                     delta, finishing=finish_reason_type is not None
                 )
-                delta_ids = None
                 in_inline_reasoning = splitter.in_reasoning
-                if not in_inline_reasoning:
+                if in_inline_reasoning:
+                    if token_id_offsets is not None:
+                        self._skip_delta_token_ids(content, index, token_id_offsets)
+                else:
                     inline_think_splitters[index] = None
+                    if token_id_offsets is not None:
+                        delta_ids = self._tail_token_ids(
+                            consume_delta_ids() or [],
+                            delta,
+                            self._inline_think_tokens()[1],
+                        )
                 if inline_content:
                     usage = None
                     if continuous_usage_stats:
@@ -2160,6 +2174,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 and self._answer_started(reasoning_parser_dict.get(index))
             )
         ):
+            if not ids_consumed:
+                delta_ids = consume_delta_ids()
             async for chunk in self._process_tool_call_stream(
                 index,
                 delta,
@@ -3226,14 +3242,65 @@ class OpenAIServingChat(OpenAIServingBase):
         output_ids = content.get("output_ids") or []
         consumed = token_id_offsets.get(index, 0)
         if get_serving().incremental_streaming_output:
-            delta_ids = list(output_ids)
             if finish_reason_type == "abort":
                 # The abort chunk re-sends ids; keep those not parsed yet.
-                delta_ids = delta_ids[: max(completion_tokens[index] - consumed, 0)]
+                delta_ids = list(
+                    output_ids[: max(completion_tokens[index] - consumed, 0)]
+                )
+            else:
+                delta_ids = (
+                    output_ids if isinstance(output_ids, list) else list(output_ids)
+                )
         else:
             delta_ids = list(output_ids[consumed:])
         token_id_offsets[index] = consumed + len(delta_ids)
         return delta_ids
+
+    @staticmethod
+    def _skip_delta_token_ids(
+        content: dict[str, Any],
+        index: int,
+        token_id_offsets: dict[int, int],
+    ) -> None:
+        """Advance `token_id_offsets` past an unparsed chunk without copying its ids."""
+        output_ids = content.get("output_ids") or []
+        if get_serving().incremental_streaming_output:
+            token_id_offsets[index] = token_id_offsets.get(index, 0) + len(output_ids)
+        else:
+            token_id_offsets[index] = len(output_ids)
+
+    def _tail_token_ids(
+        self,
+        ids: list[int],
+        tail: str,
+        end_token: str,
+    ) -> list[int] | None:
+        """The suffix of `ids` that decodes to `tail` after an inline
+        `end_token` split, or `[]` when `tail` is empty."""
+        if not tail:
+            return []
+        if not ids:
+            return None
+        tokenizer = self.tokenizer_manager.tokenizer
+        backend = tokenizer.backend_tokenizer
+        end_id = tokenizer.convert_tokens_to_ids(end_token)
+        if isinstance(end_id, int) and end_id in ids:
+            pos = ids.index(end_id)
+            after = ids[pos + 1 :]
+            stream = DecodeStream(
+                ids=ids[max(0, pos - 7) : pos + 1], skip_special_tokens=False
+            )
+            if "".join(stream.step(backend, tid) or "" for tid in after) == tail:
+                return after
+        stream = DecodeStream(skip_special_tokens=False)
+        chunks = [stream.step(backend, tid) or "" for tid in ids]
+        target = len("".join(chunks)) - len(tail)
+        cur = 0
+        for idx, piece in enumerate(chunks):
+            if cur == target:
+                return ids[idx:]
+            cur += len(piece)
+        return None
 
     def _without_trimmed_stop(
         self,
@@ -4815,7 +4882,9 @@ class OpenAIServingChat(OpenAIServingBase):
             text = self._settle_response_template_stop(
                 text, finish_reason, request, text
             )
-            parses_token_ids = self._parses_token_ids(request)
+            parses_token_ids = encoding_output is None and self._parses_token_ids(
+                request
+            )
             choice_output_ids = (
                 self._without_trimmed_stop(
                     list(ret_item["output_ids"]), finish_reason, request
@@ -4865,14 +4934,19 @@ class OpenAIServingChat(OpenAIServingBase):
                         status_code=500,
                     )
             elif self._starts_in_inline_reasoning(request):
-                choice_output_ids = None
-                head, sep, tail = text.partition(self._inline_think_tokens()[1])
+                end_token = self._inline_think_tokens()[1]
+                head, sep, tail = text.partition(end_token)
                 if sep:
                     inline_reasoning_prefix = head + sep
                     text = tail
+                    if choice_output_ids is not None:
+                        choice_output_ids = self._tail_token_ids(
+                            choice_output_ids, tail, end_token
+                        )
                 else:
                     inline_reasoning_prefix = text
                     text = ""
+                    choice_output_ids = None
 
             # Handle tool calls
             effective_tools = self._effective_tools(request)
