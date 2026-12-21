@@ -82,13 +82,14 @@ def _claim_eager_write(batch: ScheduleBatch, req: Req) -> bool:
     if previous is None:
         return True
 
-    # A prompt cap can leave only the older checkpoint usable. Keep it unless
-    # window retirement needs the new checkpoint to release earlier rows.
+    # The prompt cap limits tree insertion. A streaming session can resume
+    # past it, and window retirement needs fresh checkpoints to free rows.
     latest = kv.mamba_last_track_seqlen
     if (
         latest is not None
         and previous <= req.owned_kv_len() < latest
         and not batch.tree_cache.window_slots()
+        and not batch.tree_cache.is_session_owned(req)
     ):
         return False
 

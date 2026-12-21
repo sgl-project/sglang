@@ -357,6 +357,7 @@ class TestMambaPrevTrackSeqlen(unittest.TestCase):
             mamba_ping_pong_track_buffer_size=2,
         )
         batch.tree_cache.req_to_token_pool = batch.req_to_token_pool
+        batch.tree_cache.is_session_owned = lambda row: False
         return req, batch
 
     def test_decode_reserves_the_slot_before_finish_or_session_trim(self):
@@ -387,6 +388,33 @@ class TestMambaPrevTrackSeqlen(unittest.TestCase):
                     self.assertEqual(selected, None if write else (4, 0))
                     trim = tracking_up_to(batch.req_to_token_pool, req.kv, 4)
                     self.assertEqual(trim.boundary, None if write else 4)
+
+    def test_streaming_turn_claims_the_next_slot_despite_the_prompt_cap(self):
+        """A session can reuse a later checkpoint even if the tree cannot."""
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="extra_buffer",
+                mamba_track_interval=TRACK_INTERVAL,
+                _mamba_cache_chunk_size=TRACK_INTERVAL,
+                strip_thinking_cache=True,
+            ),
+            patch.object(torch.Tensor, "pin_memory", lambda self: self),
+        ):
+            for verify in (False, True):
+                with self.subTest(verify=verify):
+                    req, batch = self._with_previous_checkpoint()
+                    req.shares_history = True
+                    req.reasoning_tokens = 1
+                    batch.tree_cache.is_session_owned = lambda row: row is req
+                    batch.tree_cache.window_slots = lambda: ()
+                    if verify:
+                        prepare_verify_tracking(batch, max_span=2)
+                    else:
+                        prepare_decode_tracking(batch)
+                        self.assertEqual(batch.decode_tracking.boundaries.mask, (True,))
+                    self.assertEqual(batch.decode_tracking.positions, (0,))
+                    self.assertIsNone(req.kv.mamba_prev_track_seqlen)
+                    self.assertEqual(req.kv.mamba_last_track_seqlen, 8)
 
     def test_prompt_only_verify_keeps_the_only_reusable_slot(self):
         req, batch = self._with_previous_checkpoint()
