@@ -83,7 +83,9 @@ def _make_method(
     )
     with (
         patch.object(fp8_quant, "_is_cuda", True),
-        patch.object(fp8_quant, "cutlass_fp8_supported", return_value=cutlass_supported),
+        patch.object(
+            fp8_quant, "cutlass_fp8_supported", return_value=cutlass_supported
+        ),
         patch.object(fp8_quant, "get_device_capability", return_value=capability),
         patch.object(fp8_quant, "get_moe_runner_backend", return_value=backend),
         patch.object(fp8_quant, "get_moe_a2a_backend", return_value=_NoA2A()),
@@ -105,9 +107,9 @@ class TestRequantBlockFp8ToInt8(CustomTestCase):
             seed=1,
             block_multipliers=[0.1, 0.5, 1.0, 2.0, 10.0, 0.5, 0.2, 4.0],
         )
-        fp8_dequant = weight.float() * scale.repeat_interleave(128, 1).repeat_interleave(
-            128, 2
-        )
+        fp8_dequant = weight.float() * scale.repeat_interleave(
+            128, 1
+        ).repeat_interleave(128, 2)
         ptr_before = weight.data_ptr()
 
         new_scale = requant_block_fp8_to_int8(weight, scale, BLOCK)
@@ -120,9 +122,9 @@ class TestRequantBlockFp8ToInt8(CustomTestCase):
 
         q = weight.view(torch.int8)
         self.assertTrue((q >= -127).all() and (q <= 127).all())
-        dequant = q.float() * new_scale.repeat_interleave(
-            128, 1
-        ).repeat_interleave(128, 2)
+        dequant = q.float() * new_scale.repeat_interleave(128, 1).repeat_interleave(
+            128, 2
+        )
 
         # Each INT8 block's max error vs the FP8-dequantized reference is bounded
         # by half a quantization step (scale / 2); allow one step for safety.
@@ -190,7 +192,8 @@ class TestFp8MoEInt8FallbackMethod(CustomTestCase):
         method = self._method()
         layer = self._layer()
         ptrs = {
-            name: getattr(layer, name).data_ptr() for name in ("w13_weight", "w2_weight")
+            name: getattr(layer, name).data_ptr()
+            for name in ("w13_weight", "w2_weight")
         }
         shapes = {
             name: tuple(getattr(layer, name).shape)
@@ -252,21 +255,13 @@ class TestFp8MoEInt8FallbackMethod(CustomTestCase):
             _make_method(backend=MoeRunnerBackend.MARLIN).int8_block_fallback
         )
         # native FP8 GPUs, non-block checkpoints and other block sizes are untouched
-        self.assertFalse(
-            _make_method(cutlass_supported=True).int8_block_fallback
-        )
-        self.assertFalse(
-            _make_method(weight_block_size=None).int8_block_fallback
-        )
-        self.assertFalse(
-            _make_method(weight_block_size=[64, 64]).int8_block_fallback
-        )
+        self.assertFalse(_make_method(cutlass_supported=True).int8_block_fallback)
+        self.assertFalse(_make_method(weight_block_size=None).int8_block_fallback)
+        self.assertFalse(_make_method(weight_block_size=[64, 64]).int8_block_fallback)
         self.assertFalse(
             _make_method(use_mxfp8=True, weight_block_size=[1, 32]).int8_block_fallback
         )
-        self.assertFalse(
-            _make_method(is_fp4_experts=True).int8_block_fallback
-        )
+        self.assertFalse(_make_method(is_fp4_experts=True).int8_block_fallback)
 
     def test_triton_quant_info_switches_fp8_to_int8(self):
         layer = self._layer()
