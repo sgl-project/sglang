@@ -15,12 +15,12 @@ use sglang_api_types::api::v1::{GenerateResponse, GenerateStreamError};
 use sglang_processor::dynamo_tokenizers::{DecodeResult, Tokenizer};
 use sglang_processor::openai::{
     ChatModel, ChatResponder, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, ROUTING_KEY_HEADER,
-    Reply, TokenPieces, lower_chat_value,
+    Reply, TokenPieces, has_bigint_tool_arguments, lower_chat_value,
 };
 use sglang_processor::{DynamoTokenizer, TemplateArgs, TemplateError};
 
 use super::super::request_headers::apply_header_overrides;
-use super::chat::{ChatBody, has_bigint, has_bigint_tool_arguments};
+use super::chat::{ChatBody, has_bigint};
 use super::pd_routing::HintRoute;
 use super::template::RenderedChat;
 use super::{AppState, ChatFormatter, batch_n_error};

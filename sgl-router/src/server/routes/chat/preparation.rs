@@ -17,6 +17,7 @@ use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
 use crate::tokenizer::prompt::{
     has_caller_input_ids, request_tokens_for, request_tokens_for_worker, RequestTokens,
+    RoutingTokens,
 };
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
 use crate::workers::{MediaUrlPolicy, Worker};
@@ -373,31 +374,34 @@ impl Preprocessor {
         let can_forward_input_ids =
             forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
         let needs_tokens = should_tokenize_request(can_forward_input_ids, needs_request_tokens);
-        // Caller ids and their cache namespace still drive routing when the
-        // engine alone can render the complete prompt without rounding.
+        // A bigint anywhere forbids forwarding a reconstructed body, but opaque
+        // metadata does not change the prompt the router can count.
         let routing_only = needs_tokens && has_bigint(&body);
         let parsed_body = if !needs_tokens {
             None
         } else if routing_only {
-            let fields: BTreeMap<String, &RawValue> =
-                serde_json::from_slice(&body).map_err(|_| invalid_request())?;
-            let mut routing = json!({});
-            for key in ["input_ids", "model", "lora_path", "cache_salt"] {
-                if let Some(raw) = fields.get(key) {
-                    routing[key] = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
-                }
-            }
-            Some(routing)
+            Some(routing_body(&body)?)
         } else {
             Some(serde_json::from_slice(&body).map_err(|_| invalid_request())?)
         };
-        let tokens = parsed_body.as_ref().and_then(|parsed_body| {
+        let routing_tokens = parsed_body.as_ref().and_then(|parsed_body| {
             request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
         });
-        // Routing tokens can replace engine tokenization only for supported chat templates.
+        let (tokens, estimate) = match routing_tokens {
+            Some(RoutingTokens::Ids(tokens)) => (Some(tokens), None),
+            Some(RoutingTokens::Estimate(count)) => (None, Some(count)),
+            None => (None, None),
+        };
+        let input_tokens = estimate.unwrap_or_else(|| input_token_count(tokens.as_ref(), &body));
+        let cache_namespace = parsed_body
+            .as_ref()
+            .map(|body| cache_namespace(path, body))
+            .unwrap_or_default();
+        // Only a complete, lossless chat body can supply forwarded ids or media.
+        let parsed_body =
+            parsed_body.filter(|_| !routing_only && estimate.is_none() && path == CHAT_PATH);
         let forwarding = forwarding_scope
             .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
-        let input_tokens = input_token_count(tokens.as_ref(), &body);
         let output_tokens = fields.requested_max_output_tokens();
         let streaming = fields.stream.unwrap_or(false);
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
@@ -418,17 +422,14 @@ impl Preprocessor {
                 .map(|output| (input_tokens as u64).saturating_add(output)),
             body,
             tokens,
-            cache_namespace: parsed_body
-                .as_ref()
-                .map(|body| cache_namespace(path, body))
-                .unwrap_or_default(),
+            cache_namespace,
             caller_set_rid: fields.caller_set_rid,
             fans_out,
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
             engine_body: None,
-            parsed_body: parsed_body.filter(|_| !routing_only && path == CHAT_PATH),
+            parsed_body,
             sampling_defaults,
             responder: None,
             prefill_metadata: PrefillMetadata {
@@ -1917,6 +1918,55 @@ fn has_bigint(body: &[u8]) -> bool {
     std::str::from_utf8(body).is_ok_and(sglang_processor::has_bigint_literal)
 }
 
+fn routing_body(body: &[u8]) -> Result<Value, ApiError> {
+    let fields: BTreeMap<String, &RawValue> =
+        serde_json::from_slice(body).map_err(|_| invalid_request())?;
+    let mut routing = serde_json::Map::new();
+    for key in ["input_ids", "model", "lora_path", "cache_salt"] {
+        if let Some(raw) = fields.get(key) {
+            routing.insert(
+                key.into(),
+                serde_json::from_str(raw.get()).unwrap_or(Value::Null),
+            );
+        }
+    }
+    // Render only if every input to the template or raw prompt is lossless.
+    // Caller ids and their cache namespace remain usable independently.
+    if fields
+        .get("input_ids")
+        .is_some_and(|raw| raw.get() != "null")
+    {
+        return Ok(Value::Object(routing));
+    }
+    let mut prompt = serde_json::Map::new();
+    for key in [
+        "messages",
+        "prompt",
+        "text",
+        "tools",
+        "tool_choice",
+        "chat_template",
+        "chat_template_kwargs",
+        "continue_final_message",
+        "reasoning",
+        "reasoning_effort",
+        "thinking",
+        "task",
+        "response_format",
+    ] {
+        let Some(raw) = fields.get(key) else { continue };
+        if sglang_processor::has_bigint_literal(raw.get()) {
+            return Ok(Value::Object(routing));
+        }
+        let Ok(value) = serde_json::from_str(raw.get()) else {
+            return Ok(Value::Object(routing));
+        };
+        prompt.insert(key.into(), value);
+    }
+    routing.extend(prompt);
+    Ok(Value::Object(routing))
+}
+
 // Prefetch reserializes the whole request. Leave media URL handling to the engine
 // if serde_json would round an integer or reject a number such as 1e400.
 fn prefetch_body(body: &[u8]) -> Option<Value> {
@@ -1927,7 +1977,9 @@ fn prefetch_body(body: &[u8]) -> Option<Value> {
         if has_bigint(body) {
             return None;
         }
-        serde_json::from_slice(body).ok()
+        serde_json::from_slice(body)
+            .ok()
+            .filter(|value| !sglang_processor::openai::has_bigint_tool_arguments(value))
     })
 }
 
@@ -2123,15 +2175,19 @@ mod tests {
     use crate::tokenizer::TokenizerRegistry;
     use std::sync::Arc;
 
-    #[test]
-    fn bigint_does_not_disable_caller_token_accounting() {
-        let ids = vec![12345; 6000];
-        let body = Bytes::from(format!(
-            r#"{{"input_ids":{ids:?},"chat_template_kwargs":{{"id":18446744073709551617}},"cache_salt":"a"}}"#
-        ));
-        let request = tokenizer_ctx()
+    fn prepare_bigint_chat(body: Bytes) -> PreparedRequest {
+        let ctx = tokenizer_ctx();
+        ctx.tokenizers.attach_chat_template_for_test("stub-model", &json!({
+            "chat_template": "[gMASK]<sop>Reasoning Effort: max{# <tool_call><arg_key><arg_value> #}\
+                {% for m in messages %}{{ m.content }}{% endfor %}"
+        }));
+        assert_eq!(
+            ctx.tokenizers.forwarding_scope("stub-model"),
+            ForwardingScope::AllText
+        );
+        let mut request = ctx
             .openai(
-                None,
+                Some(&OpenAiSettings::default()),
                 false,
                 CHAT_PATH,
                 ModelId("stub-model".into()),
@@ -2142,9 +2198,82 @@ mod tests {
                 false,
             )
             .unwrap();
+        assert_eq!(
+            request.outgoing_body(&ctx.metrics, None, None).unwrap(),
+            body
+        );
+        request
+    }
+
+    fn selected_context(request: &PreparedRequest, capacities: &[u64]) -> Option<u64> {
+        use crate::buckets_reorg::{Bucket, BucketGroups, BucketResolver, EngineGroup};
+        use crate::policies_reorg::power_of_two::PowerOfTwoPolicy;
+        use crate::state::load_monitor::engine_reported_load::EngineReportedLoadTable;
+
+        let buckets = capacities
+            .iter()
+            .map(|&capacity| {
+                let policy = PowerOfTwoPolicy::new(EngineReportedLoadTable::new());
+                let mut bucket = Bucket::new(
+                    capacity.to_string(),
+                    BucketGroups::Plain(EngineGroup::new(Arc::new(policy))),
+                );
+                bucket.max_context_tokens = Some(capacity);
+                bucket
+            })
+            .collect();
+        let resolver = BucketResolver::new(buckets).unwrap();
+        let selected = resolver
+            .resolve(
+                request.sequence_token_count as u64,
+                request.expected_peak_sequence_tokens,
+                None,
+                None,
+            )
+            .unwrap();
+        selected.first()?.max_context_tokens
+    }
+
+    #[test]
+    fn bigint_metadata_keeps_short_chat_in_context() {
+        let body = format!(
+            r#"{{"model":"stub-model","messages":[{{"role":"user","content":"hi"}}],
+                "extra":{{"id":18446744073709551617,"trace":"{}"}}}}"#,
+            "x".repeat(5000)
+        );
+        let request = prepare_bigint_chat(body.into());
+        assert_eq!(selected_context(&request, &[1024]), Some(1024));
+        assert!(request.tokens.unwrap().rendered_from_chat);
+        assert!(request.parsed_body.is_none());
+    }
+
+    #[test]
+    fn bigint_tool_history_needs_long_context_without_a_cache_prefix() {
+        let arguments = format!(
+            r#"{{"id":18446744073709551617,"text":"{}"}}"#,
+            "abc".repeat(1000)
+        );
+        let body = json!({"model":"stub-model","messages":[
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"a",
+                "function":{"name":"f","arguments":arguments}}]},
+            {"role":"tool","tool_call_id":"a","content":"ok"}
+        ]});
+        let request = prepare_bigint_chat(body.to_string().into());
+        assert_eq!(selected_context(&request, &[1024, 8192]), Some(8192));
+        assert!(request.tokens.is_none());
+        assert!(request.parsed_body.is_none());
+    }
+
+    #[test]
+    fn bigint_does_not_disable_caller_token_accounting() {
+        let ids = vec![12345; 6000];
+        let body = Bytes::from(format!(
+            r#"{{"input_ids":{ids:?},"chat_template_kwargs":{{"id":18446744073709551617}},"cache_salt":"a"}}"#
+        ));
+        let request = prepare_bigint_chat(body);
         assert_eq!(request.input_token_count, ids.len());
         assert_eq!(request.cache_namespace.cache_salt.as_deref(), Some("a"));
-        assert_eq!(request.body, body);
         assert!(request.parsed_body.is_none());
     }
 

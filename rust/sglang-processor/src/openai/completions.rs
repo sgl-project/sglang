@@ -140,6 +140,9 @@ pub fn lower_completion(
     settings: &OpenAiSettings,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
 ) -> Result<(GenerateRequest, CompletionResponder), Unsupported> {
+    if std::str::from_utf8(body).is_ok_and(crate::has_bigint_literal) {
+        return Err(Unsupported("integer_beyond_64_bits"));
+    }
     let mut request: CompletionRequest =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
     if settings.completion_template.is_some() {

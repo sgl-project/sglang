@@ -25,7 +25,7 @@ use sglang_processor::dynamo_protocols::types::{
     FinishReason as OpenAIFinishReason, FunctionCall, FunctionCallStream, FunctionType,
     ResponseFormat, Role, ServiceTier as ChatServiceTier, Stop, TopLogprobs,
 };
-use sglang_processor::openai::ChatModel;
+use sglang_processor::openai::{ChatModel, has_bigint_tool_arguments};
 use sglang_processor::{
     DeepSeekDelta, DeepSeekFinish, DeepSeekOutputOptions, DeepSeekOutputParser, DeepSeekStopMatch,
     GEMMA4_REASONING_START, ReasoningOptions, ReasoningStreamSplitter, dynamo_tool_choice,
@@ -103,24 +103,6 @@ pub(super) fn has_bigint(body: &[u8]) -> bool {
             _ => sglang_processor::has_bigint_literal(raw.get()),
         }
     })
-}
-
-// The outer JSON scanner skips strings, but renderers parse assistant arguments again.
-pub(super) fn has_bigint_tool_arguments(body: &Value) -> bool {
-    let Some(messages) = body["messages"].as_array() else {
-        return false;
-    };
-    messages
-        .iter()
-        .filter(|m| {
-            m["role"]
-                .as_str()
-                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
-        })
-        .filter_map(|m| m["tool_calls"].as_array())
-        .flatten()
-        .filter_map(|call| call["function"]["arguments"].as_str())
-        .any(sglang_processor::has_bigint_literal)
 }
 
 impl<'de> Deserialize<'de> for ChatBody {

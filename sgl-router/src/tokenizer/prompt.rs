@@ -13,6 +13,12 @@ pub struct RequestTokens {
     pub rendered_from_chat: bool,
 }
 
+pub(crate) enum RoutingTokens {
+    Ids(RequestTokens),
+    /// A length estimate must never seed prefix matching or replace engine tokenization.
+    Estimate(usize),
+}
+
 /// Whether the caller pre-tokenized the prompt (`input_ids` present and not
 /// null). Such a request is never re-rendered: its ids drive routing and the
 /// body is forwarded untouched, malformed values included, for the engine to
@@ -29,7 +35,10 @@ pub fn request_tokens_for(
     model_id: &ModelId,
     value: &serde_json::Value,
 ) -> Option<RequestTokens> {
-    request_tokens_for_worker(tokenizers, model_id, value, false)
+    match request_tokens_for_worker(tokenizers, model_id, value, false)? {
+        RoutingTokens::Ids(tokens) => Some(tokens),
+        RoutingTokens::Estimate(_) => None,
+    }
 }
 
 pub(crate) fn request_tokens_for_worker(
@@ -37,15 +46,15 @@ pub(crate) fn request_tokens_for_worker(
     model_id: &ModelId,
     value: &serde_json::Value,
     mistral_common: bool,
-) -> Option<RequestTokens> {
+) -> Option<RoutingTokens> {
     if has_caller_input_ids(value) {
         // A flat u32 array (empty included) supplies routing tokens; anything
         // else yields none, leaving validation to the engine.
         let ids = serde::Deserialize::deserialize(&value["input_ids"]).ok()?;
-        return Some(RequestTokens {
+        return Some(RoutingTokens::Ids(RequestTokens {
             ids,
             rendered_from_chat: false,
-        });
+        }));
     }
     if tokenizers.has_chat_formatter(&model_id.0)
         && value.get("messages").is_some_and(|m| m.is_array())
@@ -53,18 +62,24 @@ pub(crate) fn request_tokens_for_worker(
         if let Some(ids) =
             tokenizers.encode_chat_for_worker(&model_id.0, value, true, mistral_common)
         {
-            return Some(RequestTokens {
+            return Some(RoutingTokens::Ids(RequestTokens {
                 ids,
                 rendered_from_chat: true,
-            });
+            }));
         }
+    }
+    // shortcut: Estimate from full tool history until renderers can preserve oversized integers.
+    if sglang_processor::openai::has_bigint_tool_arguments(value) {
+        let history = serde_json::to_string(&(&value["messages"], &value["tools"])).ok()?;
+        let ids = tokenize_text(tokenizers, model_id, &history)?;
+        return Some(RoutingTokens::Estimate(ids.len()));
     }
     let text = extract_prompt_text_from_value(value)?;
     let ids = tokenize_text(tokenizers, model_id, &text)?;
-    Some(RequestTokens {
+    Some(RoutingTokens::Ids(RequestTokens {
         ids,
         rendered_from_chat: false,
-    })
+    }))
 }
 
 /// Tokenizes text with the model tokenizer.
