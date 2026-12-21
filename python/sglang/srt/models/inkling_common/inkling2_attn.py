@@ -81,6 +81,58 @@ QKVR_PROJECTION_NAMES = (
 # Cold-L2 3-slice vs stacked-3M crossover on SM12x.
 SLICED_QKVR_MIN_TOKENS = 256
 
+# ROCm gfx950 small-M qkvr GEMM (SGLANG_OPT_INKLING2_ROCM_QKVR_K2, off by default):
+# at M <= K2_MAX_M the (1896, 4608) kvqr shard runs a split-K Triton kernel whose
+# last-arriving split folds the partials in a fixed order. Every other call keeps
+# kvqr's own route. k2_init runs once per device when the attention layers are built
+# (model load, before CUDA-graph capture) and sizes the tile-ticket buffer.
+_K2_N, _K2_K = 1896, 4608
+_K2_DEVICES = set()
+_K2_MODULE = None
+
+
+def _k2_module():
+    global _K2_MODULE
+    if _K2_MODULE is None:
+        from sglang.kernels.ops.gemm import k2_qkvr_gemm_nofold
+
+        _K2_MODULE = k2_qkvr_gemm_nofold
+    return _K2_MODULE
+
+
+def _k2_setup():
+    """Run k2_init once per process and device."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    if device not in _K2_DEVICES:
+        _k2_module().k2_init(device, _K2_N, _K2_K)
+        _K2_DEVICES.add(device)
+
+
+def _k2_applies(attn, x):
+    w = attn.kvqr.weight
+    return (
+        x.ndim == 2
+        and 0 < x.shape[0] <= _k2_module().K2_MAX_M
+        and x.is_cuda
+        and x.dtype == w.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and tuple(w.shape) == (_K2_N, _K2_K)
+        and w.is_contiguous()
+        and x.device == w.device
+        and x.device in _K2_DEVICES
+        and attn.kvqr.bias is None
+        and not (torch.is_grad_enabled() and (x.requires_grad or w.requires_grad))
+        and attn._can_use_qkvr_fast_path()
+    )
+
+
+def _qkvr_mm(attn, x):
+    """attn.kvqr(x), or the K2 GEMM at small M when the knob is on."""
+    if attn.k2_qkvr and _k2_applies(attn, x):
+        out = x.new_empty((x.shape[0], _K2_N))
+        return _k2_module().gemm(x, attn.kvqr.weight, out), None
+    return attn.kvqr(x)
+
 
 def wave_fill_splits(tiles, sms, max_splits=128, min_fill=0.9):
     """Smallest KV split count whose CTAs fill at least ``min_fill`` of the last
@@ -249,6 +301,9 @@ class Inkling2Attention(nn.Module):
             use_dp_attention_reduce=True,
             prefix=add_prefix("wo_ud", prefix),
         )
+        self.k2_qkvr = self.hip and envs.SGLANG_OPT_INKLING2_ROCM_QKVR_K2.get()
+        if self.k2_qkvr:
+            _k2_setup()
         self.rel_logits_proj = RelLogitsProj(self.d_rel, self.rel_extent)
         self.q_l2_clip = QKL2Clip(
             self.head_dim,
@@ -548,7 +603,7 @@ class Inkling2Attention(nn.Module):
         return q, k, v, r, gate, sinks
 
     def _project_qkvr(self, x):
-        projected, _ = self.kvqr(x)
+        projected, _ = _qkvr_mm(self, x)
         return self._split_qkvr(projected)
 
     def _can_use_qkvr_fast_path(self) -> bool:
@@ -667,7 +722,7 @@ class Inkling2Attention(nn.Module):
                     return self._split_qkvr(projected)
             q_proj, k_proj, v_proj = (
                 self._split_qkvr(projected)
-                for projected in self.kvqr(_stacked(sources))[0].chunk(3)
+                for projected in _qkvr_mm(self, _stacked(sources))[0].chunk(3)
             )
             q, _, _, r, gate, sinks = q_proj
             return q, k_proj[1], v_proj[2], r, gate, sinks
