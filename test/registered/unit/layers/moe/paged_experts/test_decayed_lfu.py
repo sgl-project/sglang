@@ -635,7 +635,12 @@ class TestDecayedLFUPolicy(CustomTestCase):
                 # Slot 0 hottest, slot 3 coldest, slot 2 second coldest.
                 policy.load_state(
                     slot_expert=[0, 1, 2, 3],
-                    slot_lastuse=[init_step, init_step - 1, init_step - 2, init_step - 3],
+                    slot_lastuse=[
+                        init_step,
+                        init_step - 1,
+                        init_step - 2,
+                        init_step - 3,
+                    ],
                     slot_priority=[10.0, 6.0, 2.0, -1.0],
                     step=init_step,
                     priority_base=init_base,
