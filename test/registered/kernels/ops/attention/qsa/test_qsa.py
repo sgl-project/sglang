@@ -2103,6 +2103,16 @@ def test_qsa_chunk_prefill_tile_config_is_gfx95_only(
     assert sparse_attn_module._get_chunk_config(total_q) == expected
 
 
+@pytest.mark.parametrize("total_q", [64, 16384])
+def test_qsa_chunk_prefill_tile_config_batch_invariant_on_gfx95(monkeypatch, total_q):
+    # Batch-invariant mode keeps its fixed tile on gfx950 too.
+    monkeypatch.setattr(sparse_attn_module, "is_gfx95_supported", lambda: True)
+    monkeypatch.setattr(
+        sparse_attn_module, "is_batch_invariant_mode_enabled", lambda: True
+    )
+    assert sparse_attn_module._get_chunk_config(total_q) == (32, 4, 2)
+
+
 @pytest.mark.parametrize("two_entries_per_request", [False, True])
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
