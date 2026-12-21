@@ -137,7 +137,7 @@ def test_trainer_uses_shared_pools_without_inference_imports():
                     QwenTokenSpaceProcessStrategy
                 )(Qwen3VLConfig(), hf_processor, **options)
             try:
-                assert thread_pool.call_count == 1 + (expected_workers > 1), options
+                assert thread_pool.call_count == 2 + (expected_workers > 1), options
                 assert cpu_pool.call_count == 0, options
                 assert configured.mm_processor_worker_num == expected_workers, options
                 executor = configured.mm_processor_executor
@@ -231,12 +231,13 @@ def test_trainer_uses_shared_pools_without_inference_imports():
             )
         finally:
             processor.shutdown()
-        try:
-            processor.io_executor.submit(sum, [2, 3])
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("Processor shutdown left an executor running")
+        for executor in (processor.io_executor, processor.video_preprocess_executor):
+            try:
+                executor.submit(sum, [2, 3])
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("Processor shutdown left an executor running")
         """
     )
     completed = subprocess.run(
