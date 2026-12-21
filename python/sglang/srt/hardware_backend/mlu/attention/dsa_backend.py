@@ -314,7 +314,6 @@ class MLUDSAIndexerMetadata(
         columns = indices.clamp_min_(0) if needs_mask else indices
         # Keep the 64-token fast path; other layouts use their actual page size.
         table = self.get_page_table_64()
-        row_offsets = self.attn_metadata.page_table_row_offsets[row_slice]
         page_size = self.attn_metadata.page_size
         if page_size == 64:
             page_columns = columns >> 6
@@ -322,9 +321,13 @@ class MLUDSAIndexerMetadata(
         else:
             page_columns = torch.div(columns, page_size, rounding_mode="floor")
             offsets = columns.remainder_(page_size)
-        page_ids = page_columns.add_(row_offsets[:, None])
-        pages = table.reshape(-1).index_select(0, page_ids.reshape(-1)).view_as(indices)
-        slots = pages.mul_(page_size).add_(offsets)
+        if table.shape[0] > 1:
+            row_offsets = self.attn_metadata.page_table_row_offsets[row_slice]
+            page_columns.add_(row_offsets[:, None])
+        pages = (
+            table.reshape(-1).index_select(0, page_columns.reshape(-1)).view_as(indices)
+        )
+        slots = offsets.add_(pages, alpha=page_size)
         return slots if invalid is None else slots.masked_fill_(invalid, -1)
 
 
