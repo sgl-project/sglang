@@ -2095,8 +2095,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             # NOTE(dark): logits should be cleaned in topk_transform
             self._mask_init_and_local_tokens(logits, seqlens_32)
-            topk_result = metadata.topk_transform(logits, self.index_topk, out=out)
-            if out is not None:
+            if out is None:
+                topk_result = metadata.topk_transform(logits, self.index_topk)
+            else:
+                metadata.topk_transform(logits, self.index_topk, out=out)
                 self._fill_static_topk_suffix(out, q_offset, q_fp8.shape[0])
                 return out
         # Restore possible padding exist in the hidden states.
