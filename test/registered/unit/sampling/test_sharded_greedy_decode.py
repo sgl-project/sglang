@@ -11,6 +11,8 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from transformers import Gemma4Config, Gemma4TextConfig
+
 from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor
 from sglang.srt.layers.logits_processor import (
@@ -24,7 +26,6 @@ from sglang.srt.models.gemma4_unified import Gemma4UnifiedForConditionalGenerati
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
-from transformers import Gemma4Config, Gemma4TextConfig
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
