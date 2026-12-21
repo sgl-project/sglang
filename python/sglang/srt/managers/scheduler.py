@@ -2197,6 +2197,25 @@ class Scheduler(
             f"SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE also helps."
         )
 
+    def chunked_prefill_size_for_next_batch(self) -> Optional[int]:
+        """The chunked request's dynamic chunk size when it can make progress,
+        else the static `--chunked-prefill-size`."""
+        static_size = self.chunked_prefill_size
+        req = self.chunked_req
+        if req is None or self.dynamic_chunk_sizer is None:
+            return static_size
+        dynamic_size = self.dynamic_chunk_sizer.predict(req.prefix_len)
+        if dynamic_size is None:
+            return static_size
+        align = self.truncation_align_size
+        remaining = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if align is not None and dynamic_size < min(align, remaining):
+            # A cut is floored onto the alignment, so this chunk would admit
+            # nothing and stall the queue; the static size holds at least one
+            # unit (`check_truncation_align_fits_chunk`), and memory still caps it.
+            return static_size
+        return dynamic_size
+
     def _validate_bidir_prompt_cut(self, req: Req) -> Optional[str]:
         if req.bidir_prefix_len < 0:
             return None
@@ -5442,13 +5461,7 @@ class Scheduler(
                 return None, running_batch
             prefill_delayer_single_pass = None
 
-        # Determine chunked_prefill_size for this batch
-        chunked_prefill_size = self.chunked_prefill_size
-        if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
-            history_len = self.chunked_req.prefix_len
-            dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
-            if dynamic_size is not None:
-                chunked_prefill_size = dynamic_size
+        chunked_prefill_size = self.chunked_prefill_size_for_next_batch()
         max_prefill_tokens = self.max_prefill_tokens
         num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
 
