@@ -373,12 +373,9 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         ]
         return state_page_indices(kv_indices_full)
 
-    def _block_scale_suffix_payload():
-        # Block scales follow the KV pages they describe: send only the
-        # pages past the decode's cached prefix (decode_prefix_len,
-        # page-aligned), positionally matching decode's
-        # _block_scale_suffix_payload, as _dsa_pages_payload does. Prefix 0
-        # sends the same pages as _full_kv_pages_payload.
+    def _kv_suffix_pages_payload():
+        # Block scales and compressed QSA keys follow full KV pages.
+        # Send only the pages past the page-aligned decode prefix.
         return state_page_indices(
             scheduler.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
@@ -455,7 +452,7 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
     payloads = {
         StateType.MAMBA: _mamba_payload,
         StateType.QSA_PENDING: _qsa_pending_payload,
-        StateType.QSA_COMPRESSED: _full_kv_pages_payload,
+        StateType.QSA_COMPRESSED: _kv_suffix_pages_payload,
         StateType.SWA: _swa_payload,
         StateType.DSA: _dsa_pages_payload,
         StateType.DSA_TAIL: _dsa_tail_payload,
@@ -466,7 +463,7 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         StateType.CORRECTOR_RING: _corrector_ring_payload,
         StateType.DSV4_REQUEST_STATE: _request_state_payload,
         StateType.REQUEST_ROW: _request_row_payload,
-        StateType.BLOCK_SCALE: _block_scale_suffix_payload,
+        StateType.BLOCK_SCALE: _kv_suffix_pages_payload,
         StateType.BLOCK_SCALE_SWA: _swa_payload,
     }
     if _is_npu and isinstance(

@@ -1,7 +1,4 @@
-"""PD decode publishes block-scale destinations only for the pages past its
-cached prefix, page for page with what prefill sends
-(test_decode_prefix_block_scale.py): a whole-prompt list would shift every
-scale by the prefix."""
+"""PD decode publishes only uncached pages for block scales and compressed QSA."""
 
 import sys
 from types import SimpleNamespace
@@ -18,14 +15,16 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 PAGE_SIZE = 4
-# The request's pages in token order; their slots fill req_to_token row 0.
+REQ_POOL_IDX = 3
 PROMPT_PAGES = [5, 2, 7, 3]
 
 
 def _queue(sent: dict) -> DecodePreallocQueue:
     queue = object.__new__(DecodePreallocQueue)
     slots = [page * PAGE_SIZE + i for page in PROMPT_PAGES for i in range(PAGE_SIZE)]
-    queue.req_to_token_pool = SimpleNamespace(req_to_token=torch.tensor([slots]))
+    req_to_token = torch.zeros((REQ_POOL_IDX + 1, len(slots)), dtype=torch.int32)
+    req_to_token[REQ_POOL_IDX] = torch.tensor(slots)
+    queue.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
     queue.token_to_kv_pool_allocator = SimpleNamespace(
         page_size=PAGE_SIZE,
         translate_kv_indices_for_transfer=lambda indices: indices,
@@ -36,7 +35,12 @@ def _queue(sent: dict) -> DecodePreallocQueue:
     queue.transfer_queue = SimpleNamespace(enable_staging=False)
     queue.kv_manager = SimpleNamespace(
         kv_args=SimpleNamespace(
-            state_types=[StateType.BLOCK_SCALE], state_sub_pools=[None]
+            state_types=[
+                StateType.BLOCK_SCALE,
+                StateType.QSA_PENDING,
+                StateType.QSA_COMPRESSED,
+            ],
+            state_sub_pools=[None] * 3,
         )
     )
 
@@ -51,23 +55,28 @@ def _queue(sent: dict) -> DecodePreallocQueue:
     return queue
 
 
-@pytest.mark.parametrize("cached_pages", [0, 2])
-def test_block_scale_destinations_cover_only_the_pages_past_the_prefix(cached_pages):
+@pytest.mark.parametrize("cached_pages,l1_pages", [(0, 0), (2, 2), (2, 1)])
+def test_page_state_destinations_skip_the_decode_prefix(cached_pages, l1_pages):
     sent = {}
     queue = _queue(sent)
     prompt_len = len(PROMPT_PAGES) * PAGE_SIZE
     prefix_len = cached_pages * PAGE_SIZE
     req = SimpleNamespace(
         rid="block-scale",
-        kv=ReqKvInfo(req_pool_idx=0, kv_allocated_len=prompt_len),
+        kv=ReqKvInfo(req_pool_idx=REQ_POOL_IDX, kv_allocated_len=prompt_len),
     )
     decode_req = object.__new__(DecodeRequest)
     decode_req.req = req
 
+    # Rows awaiting HiCache restore can still point at an unrelated page.
+    l1_len = l1_pages * PAGE_SIZE
+    queue.req_to_token_pool.req_to_token[REQ_POOL_IDX, l1_len:prefix_len] = (
+        99 * PAGE_SIZE
+    )
     queue._publish_destination(
         decode_req,
         dst_kv_indices=torch.empty(0),
-        prefix_len=prefix_len,
+        prefix_len=l1_len,
         total_prefix_len=prefix_len,
         fill_len=prompt_len,
     )
@@ -77,8 +86,10 @@ def test_block_scale_destinations_cover_only_the_pages_past_the_prefix(cached_pa
     np.testing.assert_array_equal(
         np.asarray(sent["kv_indices"]).reshape(-1)[::PAGE_SIZE] // PAGE_SIZE, suffix
     )
-    assert len(sent["state_indices"]) == 1
-    np.testing.assert_array_equal(sent["state_indices"][0], suffix)
+    scales, pending, compressed = sent["state_indices"]
+    np.testing.assert_array_equal(scales, suffix)
+    np.testing.assert_array_equal(pending, [req.kv.req_pool_idx])
+    np.testing.assert_array_equal(compressed, suffix)
     # /server_info's decode_prefix_reuse counts what the publish started from.
     assert queue.published_destinations == 1
     assert queue.prefix_destinations == int(cached_pages > 0)

@@ -2327,10 +2327,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             device_page_size = self.token_to_kv_pool.page_size
             return kv_to_page_indices(kv_indices_full, device_page_size)
 
-        def _block_scale_suffix_payload():
-            # Mirror of prefill's _block_scale_suffix_payload: the cached prefix
-            # keeps the block scales of its own pages; only the pages past
-            # decode_prefix_len receive scales.
+        def _kv_suffix_pages_payload():
+            # Block scales and compressed QSA keys follow full KV pages.
+            # Skip even the prefix rows HiCache has not populated yet.
             return suffix_page_indices(
                 self.req_to_token_pool.req_to_token,
                 req.kv.req_pool_idx,
@@ -2402,7 +2401,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         payloads = {
             StateType.MAMBA: _mamba_payload,
             StateType.QSA_PENDING: _qsa_pending_payload,
-            StateType.QSA_COMPRESSED: _full_kv_pages_payload,
+            StateType.QSA_COMPRESSED: _kv_suffix_pages_payload,
             StateType.SWA: _swa_payload,
             StateType.DSA: _dsa_pages_payload,
             StateType.DSA_TAIL: _dsa_tail_payload,
@@ -2413,7 +2412,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.CORRECTOR_RING: _corrector_ring_payload,
             StateType.DSV4_REQUEST_STATE: _request_state_payload,
             StateType.REQUEST_ROW: _request_row_payload,
-            StateType.BLOCK_SCALE: _block_scale_suffix_payload,
+            StateType.BLOCK_SCALE: _kv_suffix_pages_payload,
             StateType.BLOCK_SCALE_SWA: _swa_payload,
         }
         if _is_npu and isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):

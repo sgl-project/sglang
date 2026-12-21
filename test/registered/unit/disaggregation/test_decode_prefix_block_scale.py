@@ -1,6 +1,4 @@
-"""PD prefill sends block scales only for the pages past the decode's cached
-prefix, as it sends their KV: the decode radix cache's prefix pages keep their
-own scales."""
+"""PD prefill sends only uncached pages for block scales and compressed QSA."""
 
 import sys
 from array import array
@@ -22,7 +20,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 PAGE_SIZE = 4
-# The request's pages in token order; their slots fill req_to_token row 0.
+REQ_POOL_IDX = 1
 PROMPT_PAGES = [5, 2, 7, 3]
 
 
@@ -37,11 +35,18 @@ def _scheduler() -> SchedulerDisaggregationPrefillMixin:
         storage=None,
     )
     slots = [page * PAGE_SIZE + i for page in PROMPT_PAGES for i in range(PAGE_SIZE)]
-    scheduler.req_to_token_pool = SimpleNamespace(req_to_token=torch.tensor([slots]))
+    req_to_token = torch.zeros((REQ_POOL_IDX + 1, len(slots)), dtype=torch.int32)
+    req_to_token[REQ_POOL_IDX] = torch.tensor(slots)
+    scheduler.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
     scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
         kv_manager=SimpleNamespace(
             kv_args=SimpleNamespace(
-                state_types=[StateType.BLOCK_SCALE], state_sub_pools=[None]
+                state_types=[
+                    StateType.BLOCK_SCALE,
+                    StateType.QSA_PENDING,
+                    StateType.QSA_COMPRESSED,
+                ],
+                state_sub_pools=[None] * 3,
             )
         )
     )
@@ -55,11 +60,11 @@ def _scheduler() -> SchedulerDisaggregationPrefillMixin:
 
 
 @pytest.mark.parametrize("cached_pages", [0, 2])
-def test_block_scales_cover_only_the_pages_past_the_decode_prefix(cached_pages):
+def test_page_state_send_skips_the_decode_prefix(cached_pages):
     scheduler = _scheduler()
     prompt_len = len(PROMPT_PAGES) * PAGE_SIZE
     req = Req("block-scale", "", array("q", range(prompt_len)), SamplingParams())
-    req.kv = ReqKvInfo(req_pool_idx=0, kv_allocated_len=prompt_len)
+    req.kv = ReqKvInfo(req_pool_idx=REQ_POOL_IDX, kv_allocated_len=prompt_len)
     req.metadata_buffer_index = 0
     # A decode bootstraps from this prefill, so the metadata row is written.
     req.bootstrap_host = "decode"
@@ -76,8 +81,10 @@ def test_block_scales_cover_only_the_pages_past_the_decode_prefix(cached_pages):
     kv_pages, state_indices = req.disagg_kv_sender.send.call_args.args
     suffix = PROMPT_PAGES[cached_pages:]
     np.testing.assert_array_equal(kv_pages, suffix)
-    assert len(state_indices) == 1
-    np.testing.assert_array_equal(state_indices[0], suffix)
+    scales, pending, compressed = state_indices
+    np.testing.assert_array_equal(scales, suffix)
+    np.testing.assert_array_equal(pending, [req.kv.req_pool_idx])
+    np.testing.assert_array_equal(compressed, suffix)
 
 
 if __name__ == "__main__":
