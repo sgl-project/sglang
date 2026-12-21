@@ -313,6 +313,35 @@ async fn dispatch_once<T: Transport>(
         prefill_rank.map(|rank| rank_guard(&prefill, rank, ctx.config.model.dp_rank_policy)),
     );
 
+    // Check P/D multimodal preprocess compatibility *before* spawning prefill:
+    // if both peers report a processor fingerprint and they differ on an image
+    // request, even falling back to full images would expand to mismatched KV
+    // lengths across P and D.
+    if let Some((decode, _)) = &pd {
+        if request.media.images > 0
+            && super::decode_image_sizes::pd_mm_fingerprints_conflict(&prefill, decode)
+        {
+            return Err(ApiError::WorkerMisconfigured {
+                worker: decode.url.clone(),
+                source: anyhow::anyhow!(
+                    "PD prefill ({}) and decode ({}) report incompatible mm_processor_fingerprint",
+                    prefill.url,
+                    decode.url,
+                ),
+            });
+        }
+    }
+    let decode_body = pd.as_ref().and_then(|(decode, _)| {
+        if super::decode_image_sizes::can_use_pd_decode_image_sizes(&prefill, decode) {
+            super::decode_image_sizes::rewrite_decode_body_image_sizes_cached(
+                &body,
+                &mut request.decode_image_sizes,
+            )
+        } else {
+            None
+        }
+    });
+
     // In PD mode, prefill runs independently and decode supplies the client response.
     let stream_abort = CancellationToken::new();
     let decode_slot = (pd.is_some() && ctx.decode_gate.is_enabled() && engine_rid.is_some())
@@ -365,15 +394,6 @@ async fn dispatch_once<T: Transport>(
                 ),
                 decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy)),
             );
-            let decode_body =
-                if super::decode_image_sizes::can_use_pd_decode_image_sizes(&prefill, &decode) {
-                    super::decode_image_sizes::rewrite_decode_body_image_sizes_cached(
-                        &body,
-                        &mut request.decode_image_sizes,
-                    )
-                } else {
-                    None
-                };
             let decode_leg = Leg::new(
                 dp_aware,
                 headers,

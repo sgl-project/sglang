@@ -945,7 +945,10 @@ mod tests {
     #[tokio::test]
     async fn fetch_reads_mm_processor_fingerprint() {
         for (body, want) in [
-            (json!({"mm_processor_fingerprint": "abc123"}), Some("abc123")),
+            (
+                json!({"mm_processor_fingerprint": "abc123"}),
+                Some("abc123"),
+            ),
             (json!({"mm_processor_fingerprint": null}), None),
             (json!({}), None),
         ] {

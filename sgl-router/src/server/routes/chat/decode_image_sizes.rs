@@ -40,6 +40,22 @@ pub(super) fn can_use_pd_decode_image_sizes(
             .is_some_and(|fp| Some(fp) == decode.mm_processor_fingerprint())
 }
 
+/// Returns `true` when both Prefill and Decode report a multimodal processor
+/// fingerprint and they disagree — indicating incompatible image preprocessing
+/// that would produce mismatched KV lengths even with full images.
+pub(super) fn pd_mm_fingerprints_conflict(
+    prefill: &crate::workers::Worker,
+    decode: &crate::workers::Worker,
+) -> bool {
+    matches!(
+        (
+            prefill.mm_processor_fingerprint(),
+            decode.mm_processor_fingerprint()
+        ),
+        (Some(p), Some(d)) if p != d
+    )
+}
+
 /// Rewrite inline `data:` `image_url` entries in `body` to lightweight
 /// `sglang-image-size://<w>x<h>#sha256=<hex>` URIs for a PD decode worker.
 ///
@@ -835,10 +851,7 @@ mod tests {
         let out2 = rewrite_decode_body_image_sizes_cached(&body2, &mut cache).unwrap();
         let v2: Value = serde_json::from_slice(&out2).unwrap();
         assert_eq!(v2["rid"], "attempt-2");
-        assert_eq!(
-            v2["messages"][0]["content"][0]["image_url"]["url"],
-            uri1
-        );
+        assert_eq!(v2["messages"][0]["content"][0]["image_url"]["url"], uri1);
     }
 
     #[test]
