@@ -841,6 +841,38 @@ class TestRidToStateCleanupOnBatchOutput(CustomTestCase):
         asyncio.run(tm._handle_batch_output(_make_batch_str_output(rid)))
         self.assertEqual(budget.held_bytes, 0)
 
+    def test_batch_output_dumps_before_it_notifies(self):
+        """A finished request reaches dump_request_list before its event is set.
+
+        Setting the event hands control to the awaiting caller, which may shut
+        the engine down at once; anything dumped after that is lost, because the
+        shutdown path counts only what dump_request_list already holds and then
+        refuses to run again.
+        """
+        tm = _make_tokenizer_manager(self)
+        # The handler reads the published config, not tm.server_args: batch_notify_size
+        # 1 is what makes it notify inside the loop, which is where the race was.
+        override = get_context().override_server_args(
+            speculative_algorithm=None, batch_notify_size=1
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        tm.dump_requests_folder = "/nonexistent-dump-folder"
+        tm.dump_requests_threshold = 1000
+        tm.dump_request_list = []
+        tm.dump_requests_exclude_meta_keys = []
+        rid = "dump_before_notify_rid"
+        state = _make_req_state(rid)
+        state.obj.log_metrics = True
+        tm.rid_to_state[rid] = state
+
+        dumped_when_notified = []
+        state.event.set = lambda: dumped_when_notified.append(len(tm.dump_request_list))
+
+        asyncio.run(tm._handle_batch_output(_make_batch_str_output(rid)))
+
+        self.assertEqual(dumped_when_notified, [1])
+
 
 class TestStoredRequestStats(CustomTestCase):
     def test_rows_without_request_stats_read_the_latest_request_stats(self):

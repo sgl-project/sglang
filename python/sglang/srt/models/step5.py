@@ -57,7 +57,11 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.managers.mm_utils import pad_mm_tokens, prepare_mm_inputs
+from sglang.srt.managers.mm_utils import (
+    pad_mm_tokens,
+    prepare_mm_inputs,
+    require_vision_tower,
+)
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -70,11 +74,14 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.step3_vl import embed_step3_image_items
 from sglang.srt.models.step3p7 import (
     build_step_vision_modules,
-    is_step3p7_vision_weight,
     step3p7_vision_weight_name,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_spec,
+    should_skip_vision_tower,
+)
 
 
 class Step5RMSNorm(GemmaRMSNorm):
@@ -935,6 +942,8 @@ class Step5ForCausalLM(nn.Module):
 
 
 class Step5ForConditionalGeneration(nn.Module):
+    vision_weight_prefixes = ("vision_model.", "vit_large_projector.")
+
     @classmethod
     def get_model_config_for_expert_location(
         cls, config: Step5VLConfig
@@ -955,7 +964,7 @@ class Step5ForConditionalGeneration(nn.Module):
         )
         self.vision_model = None
         self.vit_large_projector = None
-        if not config.language_model_only:
+        if not should_skip_vision_tower(config):
             self.vision_model, self.vit_large_projector = build_step_vision_modules(
                 config, prefix=prefix
             )
@@ -975,13 +984,15 @@ class Step5ForConditionalGeneration(nn.Module):
         return self.language_model.get_embed_and_head()
 
     def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
+        vision_model = require_vision_tower(self.vision_model, type(self).__name__)
+
         def encode(pixels: torch.Tensor) -> torch.Tensor:
-            features, _ = self.vit_large_projector(self.vision_model(pixels))
+            features, _ = self.vit_large_projector(vision_model(pixels))
             return features
 
         return embed_step3_image_items(
             items,
-            dtype=self.vision_model.dtype,
+            dtype=vision_model.dtype,
             device=self.vit_large_projector.weight.device,
             encode=encode,
         )
@@ -1040,7 +1051,9 @@ class Step5ForConditionalGeneration(nn.Module):
 
         def iter_language_weights():
             for name, weight in weights:
-                if not is_step3p7_vision_weight(name):
+                if not name.removeprefix("model.").startswith(
+                    self.vision_weight_prefixes
+                ):
                     yield name, weight
                     continue
                 if self.vision_model is None:

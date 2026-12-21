@@ -173,6 +173,8 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",
+    # Rust-server generation bypasses the TokenizerManager that records.
+    "speculative_token_map_record",
 )
 
 
@@ -559,8 +561,11 @@ def check_server_args(server_args: Any):
             "lpm",
             "shortest-prefill-first",
             "uniboost",
+            "dfs-weight",
+            "random",
+            "routing-key",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm', 'shortest-prefill-first' or 'uniboost'. "
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm', 'shortest-prefill-first', 'uniboost', 'dfs-weight', 'random' or 'routing-key'. "
             f"'{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_uniboost_gamma_ada:
@@ -675,6 +680,14 @@ def check_server_args(server_args: Any):
             )
     if cfg.gc_freeze_on_idle_secs < 0:
         raise ValueError("--gc-freeze-on-idle-secs must be >= 0.")
+    if cfg.gc_freeze_after_batches < 0 or cfg.gc_freeze_every_batches < 0:
+        raise ValueError(
+            "--gc-freeze-after-batches and --gc-freeze-every-batches must be >= 0."
+        )
+    if cfg.gc_freeze_every_batches > 0 and cfg.gc_freeze_after_batches == 0:
+        raise ValueError(
+            "--gc-freeze-every-batches requires --gc-freeze-after-batches > 0."
+        )
 
     if cfg.kv_canary_sweep_interval > 0 and cfg.kv_canary == "none":
         raise ValueError(
