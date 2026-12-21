@@ -17,7 +17,7 @@ at::Tensor fused_experts_cpu_int8_dynamic(
     const std::optional<at::Tensor>& w2_scale,
     const std::optional<std::string>& activation);
 
-void prepack_moe_weight(const at::Tensor& weight, at::Tensor& packed_weight, const std::string& isa);
+void prepack_moe_weight(const at::Tensor& weight, at::Tensor& packed_weight);
 
 void fused_experts_cpu_bf16(
     at::Tensor& output,
@@ -29,5 +29,4 @@ void fused_experts_cpu_bf16(
     const at::Tensor& topk_weights,
     const at::Tensor& topk_ids,
     bool skip_weighted,
-    const std::string& activation,
-    const std::string& isa);
+    const std::string& activation);

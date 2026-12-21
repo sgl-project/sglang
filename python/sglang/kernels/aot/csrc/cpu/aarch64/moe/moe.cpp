@@ -22,7 +22,7 @@ bool has_neon_bf16() {
 
 at::Tensor pack_neon_weight(const at::Tensor& weight) {
   auto packed = at::empty(weight.sizes(), weight.options());
-  prepack_moe_weight(weight.contiguous(), packed, "neon");
+  prepack_moe_weight(weight.contiguous(), packed);
   return packed;
 }
 
@@ -109,7 +109,7 @@ at::Tensor run_bf16_experts(
     // Independent calls share a process-wide scratchpad. Preparation can run concurrently.
     static std::mutex scratchpad_mutex;
     const std::lock_guard<std::mutex> lock(scratchpad_mutex);
-    fused_experts_cpu_bf16(out, x, packed_w13, packed_w2, bias13, bias2, weights, ids, false, act, "neon");
+    fused_experts_cpu_bf16(out, x, packed_w13, packed_w2, bias13, bias2, weights, ids, false, act);
   }
   return inplace ? input.copy_(output) : output;
 }

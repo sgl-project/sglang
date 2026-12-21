@@ -11,9 +11,9 @@ from sglang.srt.utils.device import cpu_has_neon_support
 _WEIGHT_BLOCK_BYTES = 32 << 20
 
 
-def cpu_prepack_moe_weight(weight: torch.Tensor, isa: str) -> torch.Tensor:
+def cpu_prepack_moe_weight(weight: torch.Tensor) -> torch.Tensor:
     output = torch.empty_like(weight)
-    torch.ops.sgl_kernel.prepack_moe_weight(weight, output, isa)
+    torch.ops.sgl_kernel.prepack_moe_weight(weight, output)
     return output
 
 
@@ -79,7 +79,7 @@ def prepare_neon_moe(layer):
     blocks = list(_weight_blocks(layer))
     for index, block in enumerate(blocks):
         try:
-            block.copy_(cpu_prepack_moe_weight(block, "neon"))
+            block.copy_(cpu_prepack_moe_weight(block))
         except Exception:
             _restore_weight_blocks(blocks[:index])
             raise

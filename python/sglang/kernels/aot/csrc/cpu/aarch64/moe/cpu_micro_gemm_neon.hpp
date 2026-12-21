@@ -5,13 +5,16 @@
 #ifndef CPU_MICRO_GEMM_NEON_HPP
 #define CPU_MICRO_GEMM_NEON_HPP
 
+#include <arm_bf16.h>
+#include <arm_neon.h>
+#include <c10/macros/Macros.h>
+#include <c10/util/BFloat16.h>
+#include <c10/util/Exception.h>
+
 #include <algorithm>
 #include <cstdint>
 
 #include "cpu_micro_gemm_impl.hpp"
-
-#include <arm_bf16.h>
-#include <arm_neon.h>
 
 namespace cpu_micro_gemm {
 
@@ -25,18 +28,18 @@ constexpr int32_t Nr = 8;
 constexpr int32_t Nr_gemv = 16;
 
 // a = [a0, a1, a2, a3], b = [b0, b1, b2, b3] -> [a0, a1, b0, b1]
-FORCE_INLINE float32x4_t zip1_f32x4(const float32x4_t a, const float32x4_t b) {
+C10_ALWAYS_INLINE float32x4_t zip1_f32x4(const float32x4_t a, const float32x4_t b) {
   return vreinterpretq_f32_f64(
       vzip1q_f64(vreinterpretq_f64_f32(a), vreinterpretq_f64_f32(b)));
 }
 
 // a = [a0, a1, a2, a3], b = [b0, b1, b2, b3] -> [a2, a3, b2, b3]
-FORCE_INLINE float32x4_t zip2_f32x4(const float32x4_t a, const float32x4_t b) {
+C10_ALWAYS_INLINE float32x4_t zip2_f32x4(const float32x4_t a, const float32x4_t b) {
   return vreinterpretq_f32_f64(
       vzip2q_f64(vreinterpretq_f64_f32(a), vreinterpretq_f64_f32(b)));
 }
 
-FORCE_INLINE void init_acc_rowpair(float32x4_t& acc01, float32x4_t& acc23,
+C10_ALWAYS_INLINE void init_acc_rowpair(float32x4_t& acc01, float32x4_t& acc23,
                                    float32x4_t& acc45, float32x4_t& acc67,
                                    const float* __restrict__ c_ptr,
                                    const int64_t ldc, const int32_t m_rows,
@@ -62,7 +65,7 @@ FORCE_INLINE void init_acc_rowpair(float32x4_t& acc01, float32x4_t& acc23,
   acc67 = zip2_f32x4(row0_4567, row1_4567);
 }
 
-FORCE_INLINE void store_acc_rowpair(const float32x4_t acc01,
+C10_ALWAYS_INLINE void store_acc_rowpair(const float32x4_t acc01,
                                     const float32x4_t acc23,
                                     const float32x4_t acc45,
                                     const float32x4_t acc67,
@@ -81,7 +84,7 @@ FORCE_INLINE void store_acc_rowpair(const float32x4_t acc01,
   }
 }
 
-FORCE_INLINE void gemm_micro_bfmmla_8x8_packed_a(
+__attribute__((target("+bf16"))) C10_ALWAYS_INLINE void gemm_micro_bfmmla_8x8_packed_a(
     const bfloat16_t* __restrict__ a_packed,
     const bfloat16_t* __restrict__ b_packed, float* __restrict__ c_ptr,
     const int32_t m, const int32_t k_size, const int64_t ldc,
@@ -149,7 +152,7 @@ FORCE_INLINE void gemm_micro_bfmmla_8x8_packed_a(
                     std::min(2, std::max(0, m - 6)));
 }
 
-FORCE_INLINE void gemm_micro_bfmmla_4x16_packed_a(
+__attribute__((target("+bf16"))) C10_ALWAYS_INLINE void gemm_micro_bfmmla_4x16_packed_a(
     const bfloat16_t* __restrict__ a_packed,
     const bfloat16_t* __restrict__ b_packed, float* __restrict__ c_ptr,
     const int32_t m, const int32_t k_size, const int64_t b_n_group_stride,
@@ -224,29 +227,8 @@ FORCE_INLINE void gemm_micro_bfmmla_4x16_packed_a(
 
 }  // namespace
 
-template <typename scalar_t>
-class MicroGemm<cpu_utils::ISA::NEON, scalar_t> {
- public:
-  static constexpr int32_t MaxMSize = 8;
-  static constexpr int32_t NSize = 32;
-  static constexpr int32_t WeightOCGroupSize = Nr;
-  static constexpr bool PackA = false;
-
- public:
-  void gemm(DEFINE_CPU_MICRO_GEMM_PARAMS) {
-    TORCH_CHECK(false, "NEON BFMMLA MicroGemm only supports bfloat16.");
-  }
-
-  static void pack_weight(const scalar_t* __restrict__ /*weight*/,
-                          scalar_t* __restrict__ /*packed_weight*/,
-                          const int32_t /*output_size*/,
-                          const int32_t /*input_size*/) {
-    TORCH_CHECK(false, "NEON BFMMLA MicroGemm only supports bfloat16.");
-  }
-};
-
 template <>
-class MicroGemm<cpu_utils::ISA::NEON, c10::BFloat16> {
+class MicroGemm<c10::BFloat16> {
  public:
   using scalar_t = c10::BFloat16;
 
@@ -264,6 +246,7 @@ class MicroGemm<cpu_utils::ISA::NEON, c10::BFloat16> {
   //  4    ; 4 elements per row
   // ]
 
+  __attribute__((target("+bf16")))
   static void pack_input_from_rows(const scalar_t* const* __restrict__ rows,
                                    scalar_t* __restrict__ a_packed,
                                    const int32_t m, const int32_t k) {
@@ -439,7 +422,7 @@ class MicroGemm<cpu_utils::ISA::NEON, c10::BFloat16> {
     }
   }
 
-  void gemm(DEFINE_CPU_MICRO_GEMM_PARAMS) {
+  __attribute__((target("+bf16"))) void gemm(DEFINE_CPU_MICRO_GEMM_PARAMS) {
     (void)lda;  // A is packed, so lda is not needed
     TORCH_CHECK_EQ(k % K, 0);
 

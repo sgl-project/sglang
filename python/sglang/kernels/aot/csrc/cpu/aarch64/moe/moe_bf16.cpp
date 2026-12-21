@@ -4,42 +4,18 @@
 
 #include <arm_neon.h>
 #include <omp.h>
+#include <torch/types.h>
+
+#include <cstring>
+#include <functional>
+#include <limits>
 #include <type_traits>
 
 #include "../../common.h"
-#include "cpu_types_arm.hpp"
-#include "cpu_micro_gemm_vec.hpp"
+#include "cpu_micro_gemm_neon.hpp"
 #include "moe.h"
 #include "moe_activation.hpp"
 #include "utils.hpp"
-
-#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
-  #include "cpu_micro_gemm_neon.hpp"
-  #define NEON_DISPATCH(...)                                         \
-    case cpu_utils::ISA::NEON: {                                     \
-      using gemm_t =                                                 \
-          cpu_micro_gemm::MicroGemm<cpu_utils::ISA::NEON, scalar_t>; \
-      return __VA_ARGS__();                                          \
-    }
-#else
-  #define NEON_DISPATCH(...) case cpu_utils::ISA::NEON:
-#endif
-
-#define CPU_ISA_DISPATCH_IMPL(ISA_TYPE, ...)                          \
-  [&] {                                                               \
-    switch (ISA_TYPE) {                                               \
-      case cpu_utils::ISA::AMX:                                       \
-      case cpu_utils::ISA::VEC: {                                     \
-        using gemm_t =                                                \
-            cpu_micro_gemm::MicroGemm<cpu_utils::ISA::VEC, scalar_t>; \
-        return __VA_ARGS__();                                         \
-      }                                                               \
-        NEON_DISPATCH(__VA_ARGS__)                                    \
-      default: {                                                      \
-        TORCH_CHECK(false, "Invalid CPU ISA type.");                  \
-      }                                                               \
-    }                                                                 \
-  }()
 
 namespace {
 using moe_activation::apply_gated_act;
@@ -47,7 +23,7 @@ using moe_activation::FusedMOEAct;
 using moe_activation::get_act_type;
 
 template <typename scalar_t, typename gemm_t>
-void prepack_moe_weight_impl(scalar_t* __restrict__ weight_ptr,
+void prepack_moe_weight_impl(const scalar_t* __restrict__ weight_ptr,
                              scalar_t* __restrict__ packed_weight_ptr,
                              const int32_t expert_num,
                              const int32_t output_size,
@@ -62,6 +38,7 @@ void prepack_moe_weight_impl(scalar_t* __restrict__ weight_ptr,
 }
 
 template <typename scalar_t, typename w_t, typename gemm_t>
+__attribute__((target("+bf16")))
 void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
                     w_t* __restrict__ w13, w_t* __restrict__ w2,
                     w_t* __restrict__ w13_bias, w_t* __restrict__ w2_bias,
@@ -71,11 +48,11 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
                     const int32_t topk_num, const int32_t input_size_13,
                     const int32_t output_size_13, const int32_t input_size_2,
                     const int32_t output_size_2, const bool skip_weighted) {
-  using scalar_vec_t = typename cpu_utils::VecTypeTrait<scalar_t>::vec_t;
+  static_assert(std::is_same_v<scalar_t, c10::BFloat16>);
+  static_assert(gemm_t::PackA);
   constexpr int32_t gemm_n_tile_size = gemm_t::NSize;
   constexpr int32_t gemm_m_tile_size = gemm_t::MaxMSize;
   constexpr int32_t min_w13_n_tile_size = 2 * gemm_n_tile_size;
-  constexpr bool pack_a = gemm_t::PackA;
   static_assert(gemm_n_tile_size % 16 == 0);
 
   TORCH_CHECK_EQ(output_size_13 % min_w13_n_tile_size, 0);
@@ -100,19 +77,14 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
     return std::max(n_size, min_w13_n_tile_size);
   }();
 
-  const int32_t w2_input_tile_size = cpu_utils::round_up<64>(
+  const int32_t w2_input_buffer_size = cpu_utils::round_up<64>(
       gemm_m_tile_size * input_size_2 * sizeof(scalar_t));
-  // use w2 input buffer only when we need to pack input
-  const int32_t w2_input_buffer_size =
-      pack_a ? cpu_utils::round_up<64>(gemm_m_tile_size * input_size_2 *
-                                       sizeof(scalar_t))
-             : 0;
 
   const int32_t w2_n_tile_size = [&]() {
     const int64_t cache_size = cpu_utils::get_available_l2_size();
-    // input tile + optional packed input + weight
+    // packed input + weight
     const int32_t n_size_cache_limit =
-        (cache_size - (pack_a ? w2_input_buffer_size : w2_input_tile_size)) /
+        (cache_size - w2_input_buffer_size) /
         (input_size_2 * sizeof(scalar_t));
     const int32_t n_size_thread_limit =
         output_size_2 / std::max(1, thread_num / topk_num);
@@ -239,7 +211,6 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
 
       gemm_t gemm;
 
-      const int32_t input_size_13_bytes = input_size_13 * sizeof(scalar_t);
       const int32_t w13_n_group_stride =
           gemm_t::WeightOCGroupSize * input_size_13;
       const int32_t w13_n_tile_stride = gemm_n_tile_size * input_size_13;
@@ -299,52 +270,17 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
           }
         }
 
-        scalar_t* __restrict__ curr_w13_input_buffer = w13_input_buffer;
         for (int32_t token_idx = 0; token_idx < curr_token_num;
              token_idx += gemm_m_tile_size) {
           const int32_t actual_token_num =
               std::min(gemm_m_tile_size, curr_token_num - token_idx);
 
-          scalar_t* __restrict__ curr_w13_gemm_input_buffer = nullptr;
-          if constexpr (pack_a) {
-            // copy and pack inputs
-            curr_w13_gemm_input_buffer = w13_input_buffer;
-            const scalar_t* w13_input_rows[gemm_m_tile_size];
-            for (int32_t i = 0; i < actual_token_num; ++i) {
-              w13_input_rows[i] =
-                  input + curr_expand_token_id_buffer[i] * input_size_13;
-            }
-            gemm_t::pack_input_from_rows(w13_input_rows,
-                                         curr_w13_gemm_input_buffer,
-                                         actual_token_num, input_size_13);
-            curr_expand_token_id_buffer += actual_token_num;
-          } else {
-            // copy inputs
-            curr_w13_gemm_input_buffer = curr_w13_input_buffer;
-            scalar_t* __restrict__ curr_w13_input_buffer_iter =
-                curr_w13_input_buffer;
-            for (int32_t i = 0; i < actual_token_num; ++i) {
-              const int32_t curr_token_id = curr_expand_token_id_buffer[i];
-              int8_t* __restrict__ curr_input_iter = reinterpret_cast<int8_t*>(
-                  input + curr_token_id * input_size_13);
-              int8_t* __restrict__ curr_output_iter =
-                  reinterpret_cast<int8_t*>(curr_w13_input_buffer_iter);
-              int32_t j = 0;
-              for (; j < input_size_13_bytes - 64; j += 64) {
-                vec_op::INT8Vec64 vec(curr_input_iter);
-                vec.save(curr_output_iter);
-                curr_input_iter += 64;
-                curr_output_iter += 64;
-              }
-              vec_op::INT8Vec64 vec(curr_input_iter);
-              vec.save(curr_output_iter, input_size_13_bytes - j);
-
-              // update
-              curr_w13_input_buffer_iter += input_size_13;
-            }
-            // update
-            curr_expand_token_id_buffer += actual_token_num;
+          const scalar_t* w13_input_rows[gemm_m_tile_size];
+          for (int32_t i = 0; i < actual_token_num; ++i) {
+            w13_input_rows[i] = input + curr_expand_token_id_buffer[i] * input_size_13;
           }
+          gemm_t::pack_input_from_rows(w13_input_rows, w13_input_buffer, actual_token_num, input_size_13);
+          curr_expand_token_id_buffer += actual_token_num;
 
           // gemm + act
           {
@@ -357,7 +293,7 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
                 w13_output_buffer + actual_n_tile_size / 2;
             for (int32_t i = 0; i < actual_n_tile_size;
                  i += min_w13_n_tile_size) {
-              gemm.gemm(curr_w13_gemm_input_buffer, w13_weight_ptr_0_iter,
+              gemm.gemm(w13_input_buffer, w13_weight_ptr_0_iter,
                         w13_output_buffer_0_iter, actual_token_num,
                         input_size_13, input_size_13, w13_n_group_stride,
                         actual_n_tile_size, false);
@@ -370,7 +306,7 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
                 w13_bias_ptr_0_iter += gemm_n_tile_size;
               }
 
-              gemm.gemm(curr_w13_gemm_input_buffer, w13_weight_ptr_1_iter,
+              gemm.gemm(w13_input_buffer, w13_weight_ptr_1_iter,
                         w13_output_buffer_1_iter, actual_token_num,
                         input_size_13, input_size_13, w13_n_group_stride,
                         actual_n_tile_size, false);
@@ -463,30 +399,20 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
              token_idx += gemm_m_tile_size) {
           const int32_t actual_token_num =
               std::min(gemm_m_tile_size, curr_token_num - token_idx);
-          scalar_t* __restrict__ curr_w2_gemm_input_buffer =
-              curr_w13_gemm_output_buffer;
-          if constexpr (pack_a) {
-            uint8_t* __restrict__ thread_buffer =
-                thread_buffer_start + thread_id * w13_thread_buffer_offset;
-            scalar_t* __restrict__ w2_input_buffer =
-                reinterpret_cast<scalar_t*>(thread_buffer +
-                                            w2_input_buffer_offset);
-            curr_w2_gemm_input_buffer = w2_input_buffer;
-            const scalar_t* w2_input_rows[gemm_m_tile_size];
-            for (int32_t i = 0; i < actual_token_num; ++i) {
-              w2_input_rows[i] = curr_w13_gemm_output_buffer + i * input_size_2;
-            }
-            gemm_t::pack_input_from_rows(w2_input_rows,
-                                         curr_w2_gemm_input_buffer,
-                                         actual_token_num, input_size_2);
+          uint8_t* __restrict__ thread_buffer = thread_buffer_start + thread_id * w13_thread_buffer_offset;
+          scalar_t* __restrict__ w2_input_buffer = reinterpret_cast<scalar_t*>(thread_buffer + w2_input_buffer_offset);
+          const scalar_t* w2_input_rows[gemm_m_tile_size];
+          for (int32_t i = 0; i < actual_token_num; ++i) {
+            w2_input_rows[i] = curr_w13_gemm_output_buffer + i * input_size_2;
           }
+          gemm_t::pack_input_from_rows(w2_input_rows, w2_input_buffer, actual_token_num, input_size_2);
 
           scalar_t* __restrict__ w2_weight_ptr_iter = w2_weight_ptr;
           scalar_t* __restrict__ w2_bias_ptr_iter = w2_bias_ptr;
           float* __restrict__ curr_w2_gemm_output_buffer_iter =
               curr_w2_gemm_output_buffer;
           for (int32_t i = 0; i < actual_n_tile_size; i += gemm_n_tile_size) {
-            gemm.gemm(curr_w2_gemm_input_buffer, w2_weight_ptr_iter,
+            gemm.gemm(w2_input_buffer, w2_weight_ptr_iter,
                       curr_w2_gemm_output_buffer_iter, actual_token_num,
                       input_size_2, input_size_2, w2_n_group_stride,
                       output_size_2, false);
@@ -556,18 +482,11 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
             sum3 = vfmaq_n_f32(sum3, vld1q_f32(w2_output + 12), weight);
           }
 
-#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
-          if constexpr (std::is_same_v<scalar_t, c10::BFloat16>) {
-            auto* dst = reinterpret_cast<bfloat16_t*>(curr_output_buffer + i);
-            vst1_bf16(dst, vcvt_bf16_f32(sum0));
-            vst1_bf16(dst + 4, vcvt_bf16_f32(sum1));
-            vst1_bf16(dst + 8, vcvt_bf16_f32(sum2));
-            vst1_bf16(dst + 12, vcvt_bf16_f32(sum3));
-            continue;
-          }
-#endif
-          const vec_op::FP32Vec16 sum(float32x4x4_t{{sum0, sum1, sum2, sum3}});
-          scalar_vec_t(sum).save(curr_output_buffer + i);
+          auto* dst = reinterpret_cast<bfloat16_t*>(curr_output_buffer + i);
+          vst1_bf16(dst, vcvt_bf16_f32(sum0));
+          vst1_bf16(dst + 4, vcvt_bf16_f32(sum1));
+          vst1_bf16(dst + 8, vcvt_bf16_f32(sum2));
+          vst1_bf16(dst + 12, vcvt_bf16_f32(sum3));
         }
       }
     }
@@ -577,25 +496,43 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
 
 void prepack_moe_weight(
     const torch::Tensor& weight,  // [expert_num, output_size, input_size]
-    torch::Tensor& packed_weight, const std::string& isa) {
-  TORCH_CHECK(weight.is_contiguous());
-  const int32_t expert_num = weight.size(0);
-  const int32_t output_size = weight.size(1);
-  const int32_t input_size = weight.size(2);
-  TORCH_CHECK_EQ(output_size % 32, 0);
-  const int64_t expert_stride = weight.stride(0);
-  cpu_utils::ISA isa_type = cpu_utils::get_isa(isa);
+    torch::Tensor& packed_weight) {
+  using scalar_t = c10::BFloat16;
+  using gemm_t = cpu_micro_gemm::MicroGemm<scalar_t>;
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(
-      at::kFloat, weight.scalar_type(), "prepack_moe_weight", [&]() {
-        CPU_ISA_DISPATCH_IMPL(isa_type, [&]() {
-          scalar_t* weight_ptr = weight.data_ptr<scalar_t>();
-          scalar_t* packed_weight_ptr = packed_weight.data_ptr<scalar_t>();
-          prepack_moe_weight_impl<scalar_t, gemm_t>(
-              weight_ptr, packed_weight_ptr, expert_num, output_size,
-              input_size, expert_stride);
-        });
-      });
+  CHECK_CPU(weight);
+  CHECK_CPU(packed_weight);
+  CHECK_DIM(3, weight);
+  TORCH_CHECK(
+      weight.sizes() == packed_weight.sizes(), "Arm MoE weight packing requires matching input and output shapes");
+  TORCH_CHECK(
+      weight.is_contiguous() && packed_weight.is_contiguous(),
+      "Arm MoE weight packing requires contiguous input and output tensors");
+  TORCH_CHECK(
+      weight.scalar_type() == at::kBFloat16 && packed_weight.scalar_type() == at::kBFloat16,
+      "Arm MoE weight packing requires BF16 tensors");
+
+  const int64_t output_size = weight.size(1);
+  const int64_t input_size = weight.size(2);
+  TORCH_CHECK(
+      output_size % gemm_t::NSize == 0 && input_size % cpu_micro_gemm::K == 0,
+      "Arm MoE weight packing requires output size divisible by ",
+      gemm_t::NSize,
+      " and input size divisible by ",
+      cpu_micro_gemm::K);
+  if (weight.numel() == 0) return;
+
+  constexpr int64_t max_index = std::numeric_limits<int32_t>::max();
+  TORCH_CHECK(
+      weight.size(0) <= max_index && output_size * input_size <= max_index,
+      "Arm MoE weight packing exceeds 32-bit indexing");
+  const auto* src = weight.const_data_ptr<scalar_t>();
+  auto* dst = packed_weight.mutable_data_ptr<scalar_t>();
+  const std::less_equal<const scalar_t*> before_or_at;
+  TORCH_CHECK(
+      before_or_at(src + weight.numel(), dst) || before_or_at(dst + weight.numel(), src),
+      "Arm MoE weight packing requires non-overlapping input and output tensors");
+  prepack_moe_weight_impl<scalar_t, gemm_t>(src, dst, weight.size(0), output_size, input_size, weight.stride(0));
 }
 
 void fused_experts_cpu_bf16(
@@ -610,7 +547,7 @@ void fused_experts_cpu_bf16(
     const std::optional<torch::Tensor>& w2_bias,  // [expert_num, output_size_2]
     const torch::Tensor& topk_weights,            // [token_num, k], float32
     const torch::Tensor& topk_id,                 // [token_num, k], int32
-    const bool skip_weighted, const std::string& act, const std::string& isa) {
+    const bool skip_weighted, const std::string& act) {
   const int32_t token_num = input.size(0);
   const int32_t input_size_13 = input.size(1);
   TORCH_CHECK(input.is_contiguous());
@@ -620,20 +557,18 @@ void fused_experts_cpu_bf16(
   const int32_t output_size_2 = w2.size(1);
   const int32_t topk_num = topk_id.size(1);
   const FusedMOEAct act_type = get_act_type(act);
-  cpu_utils::ISA isa_type = cpu_utils::get_isa(isa);
   TORCH_CHECK(!skip_weighted || topk_num == 1,
               "skip_weighted is only supported for topk=1 on CPU");
 
-  AT_DISPATCH_REDUCED_FLOATING_TYPES_AND(at::kFloat, w13.scalar_type(), "fused_experts_cpu_bf16", [&]() {
-    CPU_ISA_DISPATCH_IMPL(isa_type, [&]() {
-      fused_moe_impl<scalar_t, scalar_t, gemm_t>(
-          output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(),
-          w13.data_ptr<scalar_t>(), w2.data_ptr<scalar_t>(),
-          w13_bias.has_value() ? w13_bias->data_ptr<scalar_t>() : nullptr,
-          w2_bias.has_value() ? w2_bias->data_ptr<scalar_t>() : nullptr,
-          topk_weights.data_ptr<float>(), topk_id.data_ptr<int32_t>(), act_type,
-          token_num, expert_num, topk_num, input_size_13, output_size_13,
-          input_size_2, output_size_2, skip_weighted);
-    });
-  });
+  using scalar_t = c10::BFloat16;
+  using gemm_t = cpu_micro_gemm::MicroGemm<scalar_t>;
+
+  fused_moe_impl<scalar_t, scalar_t, gemm_t>(
+      output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(),
+      w13.data_ptr<scalar_t>(), w2.data_ptr<scalar_t>(),
+      w13_bias.has_value() ? w13_bias->data_ptr<scalar_t>() : nullptr,
+      w2_bias.has_value() ? w2_bias->data_ptr<scalar_t>() : nullptr,
+      topk_weights.data_ptr<float>(), topk_id.data_ptr<int32_t>(), act_type,
+      token_num, expert_num, topk_num, input_size_13, output_size_13,
+      input_size_2, output_size_2, skip_weighted);
 }

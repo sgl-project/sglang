@@ -438,7 +438,7 @@ at::Tensor fused_experts_cpu(
     const std::optional<std::string>& activation);
 
 #if defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
-void prepack_moe_weight(const at::Tensor& weight, at::Tensor& packed_weight, const std::string& isa);
+void prepack_moe_weight(const at::Tensor& weight, at::Tensor& packed_weight);
 #endif
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
@@ -990,7 +990,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("fused_experts_cpu", torch::kCPU, &fused_experts_cpu);
 
 #if defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
-  m.def("prepack_moe_weight(Tensor weight, Tensor(a!) packed_weight, str isa) -> ()");
+  m.def("prepack_moe_weight(Tensor weight, Tensor(a!) packed_weight) -> ()");
   m.impl("prepack_moe_weight", torch::kCPU, &prepack_moe_weight);
 #endif
 

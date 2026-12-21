@@ -72,7 +72,6 @@ __all__ = [
     "is_amx_tile_supported",
     "cpu_has_amx_support",
     "use_intel_amx_backend",
-    "cpu_has_neon_support",
     "use_arm_neon_backend",
     "xpu_has_xmx_support",
     "is_flashinfer_available",

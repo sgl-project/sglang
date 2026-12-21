@@ -5,15 +5,16 @@
 // Gated activations extracted from vLLM's csrc/cpu/cpu_fused_moe.cpp.
 #pragma once
 
+#include <ATen/cpu/vec/functional.h>
 #include <arm_neon.h>
+#include <c10/macros/Macros.h>
+#include <c10/util/Exception.h>
+
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
-
-#include <c10/util/Exception.h>
-
-#include "utils.hpp"
+#include <type_traits>
 
 namespace moe_activation {
 
@@ -42,7 +43,7 @@ inline FusedMOEAct get_act_type(const std::string& act) {
 // Copyright (c) 2019-2025, Arm Limited.
 // Upstream license for this routine: MIT OR Apache-2.0 WITH LLVM-exception
 // https://github.com/ARM-software/optimized-routines/blob/1aad38d3b335495df0439d90eb57747b70f6bd3c/math/aarch64/advsimd/expf.c
-FORCE_INLINE float32x4_t neon_expf(float32x4_t values) {
+C10_ALWAYS_INLINE float32x4_t neon_expf(float32x4_t values) {
   const float32x4_t inv_ln2 = vdupq_n_f32(0x1.715476p+0f);
   const float ln2_hi = 0x1.62e4p-1f;
   const float ln2_lo = 0x1.7f7d1cp-20f;
@@ -76,50 +77,45 @@ FORCE_INLINE float32x4_t neon_expf(float32x4_t values) {
   return vbslq_f32(lo_mask, zero, poly);
 }
 
-FORCE_INLINE vec_op::FP32Vec16 fast_exp(const vec_op::FP32Vec16& vec) {
-  float32x4x4_t result;
-  result.val[0] = neon_expf(vec.reg.val[0]);
-  result.val[1] = neon_expf(vec.reg.val[1]);
-  result.val[2] = neon_expf(vec.reg.val[2]);
-  result.val[3] = neon_expf(vec.reg.val[3]);
-  return vec_op::FP32Vec16(result);
-}
-
 template <typename scalar_t>
 void swigluoai_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
-                       const int32_t m_size, const int32_t n_size,
-                       const int32_t input_stride,
-                       const int32_t output_stride) {
-  using scalar_vec_t = typename cpu_utils::VecTypeTrait<scalar_t>::vec_t;
-#if !defined(__aarch64__)
-  // For GPT-OSS interleaved gate-up weights
-  alignas(64) static int32_t index[16] = {0,  2,  4,  6,  8,  10, 12, 14,
-                                          16, 18, 20, 22, 24, 26, 28, 30};
-  vec_op::INT32Vec16 index_vec(index);
-#endif
-  vec_op::FP32Vec16 gate_up_max_vec(7.0);
-  vec_op::FP32Vec16 up_min_vec(-7.0);
-  vec_op::FP32Vec16 alpha_vec(1.702);
-  vec_op::FP32Vec16 one_vec(1.0);
+                       int32_t m_size, int32_t n_size,
+                       int32_t input_stride,
+                       int32_t output_stride) {
+  using FloatVec = at::vec::Vectorized<float>;
+  constexpr int lanes = FloatVec::size();
+
+  const FloatVec upper(7.0f);
+  const FloatVec lower(-7.0f);
+  const FloatVec alpha(1.702f);
+  const FloatVec one(1.0f);
+
+  auto activate = [&](const float* p) {
+    const FloatVec first = FloatVec::loadu(p);
+    const FloatVec second = FloatVec::loadu(p + lanes);
+
+    // Input order: gate0, up0, gate1, up1, ...
+    auto [gate, up] = at::vec::deinterleave2(first, second);
+    gate = at::vec::minimum(upper, gate);
+    up = at::vec::clamp(up, lower, upper);
+
+    const FloatVec exp_term = neon_expf(gate.neg() * alpha);
+    const FloatVec sigmoid = one / (one + exp_term);
+    return (one + up) * (gate * sigmoid);
+  };
 
   for (int32_t m = 0; m < m_size; ++m) {
-    for (int32_t n = 0; n < n_size; n += 32) {
-      // Note: AdvSIMD does not support gather loads
-#if defined(__aarch64__)
-      vec_op::FP32Vec16 gate_vec(vec_op::uninit);
-      vec_op::FP32Vec16 up_vec(vec_op::uninit);
-      vec_op::FP32Vec16::load_even_odd(input + n, gate_vec, up_vec);
-#else
-      vec_op::FP32Vec16 gate_vec(input + n, index_vec);
-      vec_op::FP32Vec16 up_vec(input + n + 1, index_vec);
-#endif
-      gate_vec = gate_vec.min(gate_up_max_vec);
-      up_vec = up_vec.clamp(up_min_vec, gate_up_max_vec);
-      auto sigmoid_vec = one_vec / (one_vec + fast_exp(-gate_vec * alpha_vec));
-      auto glu = gate_vec * sigmoid_vec;
-      auto gated_output_fp32 = (one_vec + up_vec) * glu;
-      scalar_vec_t gated_output = scalar_vec_t(gated_output_fp32);
-      gated_output.save(output + n / 2);
+    for (int32_t n = 0; n < n_size; n += 4 * lanes) {
+      const FloatVec lo = activate(input + n);
+      const FloatVec hi = activate(input + n + 2 * lanes);
+      scalar_t* dst = output + n / 2;
+
+      if constexpr (std::is_same_v<scalar_t, float>) {
+        lo.store(dst);
+        hi.store(dst + lanes);
+      } else {
+        at::vec::convert_from_float<scalar_t>(lo, hi).store(dst);
+      }
     }
     input += input_stride;
     output += output_stride;
@@ -130,24 +126,64 @@ template <typename scalar_t>
 void silu_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
                   const int32_t m_size, const int32_t n_size,
                   const int32_t input_stride, const int32_t output_stride) {
-  using scalar_vec_t = typename cpu_utils::VecTypeTrait<scalar_t>::vec_t;
+  using FloatVec = at::vec::Vectorized<float>;
+  constexpr int lanes = FloatVec::size();
+  const FloatVec one(1.0f);
   const int32_t dim = n_size / 2;
-  float* __restrict__ gate = input;
-  float* __restrict__ up = input + dim;
-  vec_op::FP32Vec16 one_vec(1.0);
+
+  auto activate = [&](const float* gate_ptr, const float* up_ptr) {
+    const FloatVec gate = FloatVec::loadu(gate_ptr);
+    const FloatVec up = FloatVec::loadu(up_ptr);
+    const FloatVec exp_term = neon_expf(gate.neg());
+    const FloatVec sigmoid = one / (one + exp_term);
+    return up * (gate * sigmoid);
+  };
 
   for (int32_t m = 0; m < m_size; ++m) {
-    for (int32_t n = 0; n < dim; n += 16) {
-      vec_op::FP32Vec16 gate_vec(gate + n);
-      vec_op::FP32Vec16 up_vec(up + n);
-      auto sigmoid_vec = one_vec / (one_vec + fast_exp(-gate_vec));
-      auto silu = gate_vec * sigmoid_vec;
-      auto gated_output_fp32 = up_vec * silu;
-      scalar_vec_t gated_output = scalar_vec_t(gated_output_fp32);
-      gated_output.save(output + n);
+    const float* gate = input;
+    const float* up = input + dim;
+    for (int32_t n = 0; n < dim; n += 2 * lanes) {
+      const FloatVec lo = activate(gate + n, up + n);
+      const FloatVec hi = activate(gate + n + lanes, up + n + lanes);
+      if constexpr (std::is_same_v<scalar_t, float>) {
+        lo.store(output + n);
+        hi.store(output + n + lanes);
+      } else {
+        at::vec::convert_from_float<scalar_t>(lo, hi).store(output + n);
+      }
     }
-    gate += input_stride;
-    up += input_stride;
+    input += input_stride;
+    output += output_stride;
+  }
+}
+
+template <typename scalar_t, typename Gelu>
+void gelu_and_mul_impl(
+    float* __restrict__ input,
+    scalar_t* __restrict__ output,
+    int32_t m_size,
+    int32_t n_size,
+    int32_t input_stride,
+    int32_t output_stride,
+    Gelu gelu) {
+  using FloatVec = at::vec::Vectorized<float>;
+  constexpr int lanes = FloatVec::size();
+  const int32_t dim = n_size / 2;
+
+  for (int32_t m = 0; m < m_size; ++m) {
+    const float* gate = input;
+    const float* up = input + dim;
+    for (int32_t n = 0; n < dim; n += 2 * lanes) {
+      const FloatVec lo = FloatVec::loadu(up + n) * gelu(FloatVec::loadu(gate + n));
+      const FloatVec hi = FloatVec::loadu(up + n + lanes) * gelu(FloatVec::loadu(gate + n + lanes));
+      if constexpr (std::is_same_v<scalar_t, float>) {
+        lo.store(output + n);
+        hi.store(output + n + lanes);
+      } else {
+        at::vec::convert_from_float<scalar_t>(lo, hi).store(output + n);
+      }
+    }
+    input += input_stride;
     output += output_stride;
   }
 }
@@ -156,35 +192,13 @@ template <typename scalar_t>
 void gelu_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
                   const int32_t m_size, const int32_t n_size,
                   const int32_t input_stride, const int32_t output_stride) {
-  using scalar_vec_t = typename cpu_utils::VecTypeTrait<scalar_t>::vec_t;
-  const int32_t dim = n_size / 2;
-  float* __restrict__ gate = input;
-  float* __restrict__ up = input + dim;
-  vec_op::FP32Vec16 one_vec(1.0);
-  vec_op::FP32Vec16 w1_vec(M_SQRT1_2);
-  vec_op::FP32Vec16 w2_vec(0.5);
-  alignas(64) float temp[16];
-
-  for (int32_t m = 0; m < m_size; ++m) {
-    for (int32_t n = 0; n < dim; n += 16) {
-      vec_op::FP32Vec16 gate_vec(gate + n);
-      vec_op::FP32Vec16 up_vec(up + n);
-      auto er_input_vec = gate_vec * w1_vec;
-
-      er_input_vec.save(temp);
-      for (int32_t i = 0; i < 16; ++i) {
-        temp[i] = std::erf(temp[i]);
-      }
-      vec_op::FP32Vec16 er_vec(temp);
-      auto gelu = gate_vec * w2_vec * (one_vec + er_vec);
-      auto gated_output_fp32 = up_vec * gelu;
-      scalar_vec_t gated_output = scalar_vec_t(gated_output_fp32);
-      gated_output.save(output + n);
-    }
-    gate += input_stride;
-    up += input_stride;
-    output += output_stride;
-  }
+  using FloatVec = at::vec::Vectorized<float>;
+  const FloatVec one(1.0f), half(0.5f), inv_sqrt_two(M_SQRT1_2);
+  auto gelu = [&](FloatVec gate) {
+    const FloatVec erf_value = (gate * inv_sqrt_two).map(std::erf);
+    return (gate * half) * (one + erf_value);
+  };
+  gelu_and_mul_impl(input, output, m_size, n_size, input_stride, output_stride, gelu);
 }
 
 template <typename scalar_t>
@@ -192,37 +206,20 @@ void gelu_tanh_and_mul(float* __restrict__ input, scalar_t* __restrict__ output,
                        const int32_t m_size, const int32_t n_size,
                        const int32_t input_stride,
                        const int32_t output_stride) {
-  using scalar_vec_t = typename cpu_utils::VecTypeTrait<scalar_t>::vec_t;
-  const int32_t dim = n_size / 2;
-  float* __restrict__ gate = input;
-  float* __restrict__ up = input + dim;
-  vec_op::FP32Vec16 one_vec(1.0);
-  vec_op::FP32Vec16 w1_vec(0.7978845608028654);
-  vec_op::FP32Vec16 w2_vec(0.5);
-  vec_op::FP32Vec16 w3_vec(0.044715);
-
-  for (int32_t m = 0; m < m_size; ++m) {
-    for (int32_t n = 0; n < dim; n += 16) {
-      vec_op::FP32Vec16 gate_vec(gate + n);
-      vec_op::FP32Vec16 up_vec(up + n);
-      auto gate_pow3_vec = gate_vec * gate_vec * gate_vec;
-      auto inner_vec = w1_vec * (gate_vec + w3_vec * gate_pow3_vec);
-      // Note: can't use fast_exp form because diffusiongemma will generate
-      // wrong results
-      auto tanh_vec = inner_vec.tanh();
-      auto gelu_tanh = gate_vec * w2_vec * (one_vec + tanh_vec);
-      auto gated_output_fp32 = up_vec * gelu_tanh;
-      scalar_vec_t gated_output = scalar_vec_t(gated_output_fp32);
-      gated_output.save(output + n);
-    }
-    gate += input_stride;
-    up += input_stride;
-    output += output_stride;
-  }
+  using FloatVec = at::vec::Vectorized<float>;
+  const FloatVec one(1.0f), half(0.5f);
+  const FloatVec sqrt_two_over_pi(0.7978845608028654f), cubic_coeff(0.044715f);
+  auto gelu = [&](FloatVec gate) {
+    const FloatVec gate_cubed = (gate * gate) * gate;
+    const FloatVec inner = sqrt_two_over_pi * (gate + cubic_coeff * gate_cubed);
+    // Keep tanh here for diffusiongemma.
+    return (gate * half) * (one + inner.tanh());
+  };
+  gelu_and_mul_impl(input, output, m_size, n_size, input_stride, output_stride, gelu);
 }
 
 template <typename scalar_t>
-FORCE_INLINE void apply_gated_act(const FusedMOEAct act,
+C10_ALWAYS_INLINE void apply_gated_act(const FusedMOEAct act,
                                   float* __restrict__ input,
                                   scalar_t* __restrict__ output,
                                   const int32_t m, const int32_t n,

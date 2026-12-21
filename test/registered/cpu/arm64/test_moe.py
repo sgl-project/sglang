@@ -236,6 +236,25 @@ class TestFusedExpertsBF16(CustomTestCase):
         ):
             run(CPUQuantMethod.FP8_W8A16)
 
+    def test_prepack_tensor_layout(self):
+        # Disjoint slices of the same storage are valid input and output.
+        storage = torch.arange(512, dtype=torch.float32).to(torch.bfloat16)
+        weight, output = storage.view(2, 1, 32, 8).unbind()
+        expected = weight.view(1, 4, 8, 2, 4).transpose(2, 3).reshape_as(weight)
+        kernel.prepack_moe_weight(weight, output)
+        self.assertTrue(torch.equal(output, expected))
+
+        transposed = torch.empty(1, 8, 32, dtype=weight.dtype).transpose(1, 2)
+        for bad_output in (transposed, output.view(1, 16, 16), weight):
+            with (
+                self.subTest(strides=bad_output.stride()),
+                self.assertRaises(RuntimeError),
+            ):
+                kernel.prepack_moe_weight(weight, bad_output)
+        bad_k = torch.zeros(1, 32, 6, dtype=weight.dtype)
+        with self.assertRaisesRegex(RuntimeError, "input size divisible"):
+            kernel.prepack_moe_weight(bad_k, torch.empty_like(bad_k))
+
     def test_apply_top1_router_weight_on_input(self):
         layer, method = self.make_layer()
         layer.moe_runner_config.top_k = 1
@@ -291,8 +310,7 @@ class TestFusedExpertsBF16(CustomTestCase):
             method.process_weights_after_loading(layer)
         packed_experts = []
         for call in prepack.call_args_list:
-            block, _, isa = call.args
-            self.assertEqual(isa, "neon")
+            block, _ = call.args
             self.assertLess(block.shape[0], layer.num_experts)
             packed_experts.extend(expert.data_ptr() for expert in block)
         self.assertCountEqual(
@@ -330,10 +348,10 @@ class TestFusedExpertsBF16(CustomTestCase):
         canonical = [w.clone() for w in layer.parameters()]
         prepack = kernel.prepack_moe_weight
 
-        def fail_in_w2(block, output, isa):
+        def fail_in_w2(block, output):
             if block.shape[1:] == layer.w2_weight.shape[1:] and block.storage_offset():
                 raise RuntimeError("injected W2 packing failure")
-            return prepack(block, output, isa)
+            return prepack(block, output)
 
         with patch.object(kernel, "prepack_moe_weight", side_effect=fail_in_w2):
             with self.assertRaisesRegex(RuntimeError, "injected W2 packing failure"):
