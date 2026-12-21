@@ -507,8 +507,8 @@ class KVCacheEventRecorder:
             parent_block_hash = block_hash
             page_index += 1
 
-    def record_remove(self, node: Any, medium=None) -> None:
-        # One BlockRemoved per radix node.
+    def record_remove(self, node: Any, medium=None, *, start_page: int = 0) -> None:
+        # One BlockRemoved per radix node (or trailing slice from start_page).
         # ``medium`` defaults to StorageMedium.GPU but callers may override for
         # lower-tier removals (e.g. StorageMedium.CPU when evicting from host).
         if not self.enabled:
@@ -522,8 +522,8 @@ class KVCacheEventRecorder:
 
         block_hashes = []
         logical_len = len(node.key)
-        page_index = 0
-        for start in range(0, logical_len, self.page_size):
+        page_index = start_page
+        for start in range(start_page * self.page_size, logical_len, self.page_size):
             end = min(start + self.page_size, logical_len)
             if end <= start:
                 continue
