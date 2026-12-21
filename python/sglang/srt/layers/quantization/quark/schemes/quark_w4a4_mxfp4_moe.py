@@ -123,6 +123,33 @@ _is_consumer_rdna = _arch.startswith(("gfx11", "gfx120"))
 # gfx942 (CDNA3) has no FP4 MoE kernel (FP4 instances are gfx950-only), so it
 # runs the MXFP4 MoE through the same W4A16 upcast path as consumer RDNA.
 _use_triton_w4a16 = _is_consumer_rdna or _arch == "gfx942"
+
+
+def _route_w4a16_experts(arch, topk_ids, topk_weights, num_experts):
+    """Expert-major routing for the W4A16 grouped GEMMs.
+
+    On gfx942, within the fused kernel's slot limit, this is the one-launch Triton
+    routing; otherwise (consumer RDNA, or a batch past the limit) it is the PyTorch
+    stable-argsort fallback. Both return identical
+    ``(combine, gather, gammas, counts)``. Kept as a module-level helper so the
+    production Triton/PyTorch switch is unit-testable without the grouped GEMMs.
+    """
+    import sglang.kernels.ops.moe.w4a16_expert_routing as _routing
+
+    if arch == "gfx942" and _routing.can_use_w4a16_expert_routing(topk_ids):
+        return _routing.w4a16_expert_routing(topk_ids, topk_weights, num_experts)
+    top_k = topk_ids.shape[-1]
+    flat_ids = torch.where(
+        topk_ids.reshape(-1) >= 0, topk_ids.reshape(-1), num_experts
+    ).to(torch.int64)
+    combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
+    gather = torch.div(combine, top_k, rounding_mode="trunc")
+    counts = torch.zeros(num_experts + 1, dtype=torch.int32, device=topk_ids.device)
+    counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
+    gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
+    return combine, gather, gammas, counts
+
+
 _TRITON_W4A16_NUM_WARPS = 8
 
 
@@ -1289,10 +1316,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from triton_kernels.reduce import reduce
         from triton_kernels.tensor import make_ragged_tensor_metadata
 
-        from sglang.kernels.ops.moe.w4a16_expert_routing import (
-            can_use_w4a16_expert_routing,
-            w4a16_expert_routing,
-        )
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         x = dispatch_output.hidden_states
@@ -1312,22 +1335,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # gets no GEMM rows, and is zeroed before the top_k reduction.
         valid = topk_ids.reshape(-1) >= 0
         # The one-kernel routing is validated on gfx942; consumer RDNA keeps torch.
-        if _arch == "gfx942" and can_use_w4a16_expert_routing(topk_ids):
-            combine, gather, gammas, counts = w4a16_expert_routing(
-                topk_ids, topk_weights, self.num_experts
-            )
-        else:
-            flat_ids = torch.where(valid, topk_ids.reshape(-1), self.num_experts)
-            flat_ids = flat_ids.to(torch.int64)
-            combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
-            gather = torch.div(combine, top_k, rounding_mode="trunc")
-            counts = torch.zeros(
-                self.num_experts + 1, dtype=torch.int32, device=x.device
-            )
-            counts.scatter_add_(
-                0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32)
-            )
-            gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
+        combine, gather, gammas, counts = _route_w4a16_experts(
+            _arch, topk_ids, topk_weights, self.num_experts
+        )
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
 
         gate_up = matmul(
