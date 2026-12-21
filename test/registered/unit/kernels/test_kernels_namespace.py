@@ -324,6 +324,22 @@ def test_fp8_fused_a_gemm_registered_architecture_boundaries(sm, expected):
     assert not K.capabilities_satisfied(spec.capabilities, _CPU)
 
 
+@pytest.mark.parametrize(
+    "op, module",
+    [
+        ("attention.sparse_gqa_prefill_sm120", "sparse_gqa_prefill_sm120"),
+        ("gemm.hc_norm_mix_sm120", "hc_mix_sm120"),
+        ("gemm.hc_mix_sm120", "hc_mix_sm120"),
+        ("moe.routed_bf16_sm120", "routed_bf16_sm120"),
+    ],
+)
+def test_sm120_jit_registrations(op, module):
+    spec = K.registry.get_backend(op, KernelBackend.JIT)
+    group, name = op.split(".")
+    assert spec.target == f"sglang.kernels.ops.{group}.{module}:{name}"
+    assert spec.capabilities == frozenset({Cap.cuda(min_sm=(12, 0), max_sm=(12, 0))})
+
+
 def test_convrot_int8_specs_match_wrapper_capabilities():
     """The gemm group cannot import the wrapper, so this pins its three registry
     entries to the wrapper's SUPPORTED_CAPABILITIES table."""

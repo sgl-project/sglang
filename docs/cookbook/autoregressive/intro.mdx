@@ -86,7 +86,7 @@ metatags:
   <Card
     title="Meta"
     mode="card"
-    href="/cookbook/autoregressive/Meta/MuseSparkOpen"
+    href="/cookbook/autoregressive/Meta/MuseGlimmer1.5"
     img="/cards/logos/meta.png"
   />
   <Card
@@ -176,7 +176,7 @@ metatags:
   <Card
     title="Mistral"
     mode="card"
-    href="/cookbook/autoregressive/Mistral/Mistral-Large-4"
+    href="/cookbook/autoregressive/Mistral/Mistral-5"
     img="/cards/logos/mistral.png"
   />
   <Card

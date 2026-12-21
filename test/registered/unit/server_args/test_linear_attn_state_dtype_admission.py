@@ -221,6 +221,17 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
             resolution_result(server_args, "linear_attn_decode_backend"), "flashinfer"
         )
 
+    def test_mamba2_model_not_rejected_for_cutedsl_deterministic_fp32_tracking(self):
+        # Nemotron-H runs Mamba2AttnBackend rather than GDNAttnBackend, so
+        # launcher-side linear_attn admission must not reject it
+        self._handle(
+            hf_config=NemotronHConfig(),
+            enable_deterministic_inference=True,
+            mamba_radix_cache_strategy="extra_buffer",
+            mamba_ssm_dtype="float32",
+            linear_attn_prefill_backend="cutedsl",
+        )
+
 
 class TestNpuGdnSpeculativeStateDtypeAdmission(CustomTestCase):
     def _handle(

@@ -5,22 +5,11 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import TYPE_CHECKING, Optional, Tuple
 
+from sglang.kernels import spec
 from sglang.kernels.fused_op import BaseFusedOp, register_fused_op
-from sglang.kernels.registry import _register_op, register_kernel
+from sglang.kernels.registry import register_op
 from sglang.kernels.selector import _platform, get_kernel
-from sglang.kernels.spec import (
-    CUDA_ONLY,
-    CUDA_OR_HIP,
-    CUDA_SM10X,
-    CUDA_SM12X,
-    CUDA_SM90_ONLY,
-    CUDA_SM90_PLUS,
-    CUDA_SM100_PLUS,
-    HIP_ONLY,
-    CapabilityRequirement,
-    KernelBackend,
-    KernelSpec,
-)
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 if TYPE_CHECKING:
     import torch
@@ -34,18 +23,16 @@ for _name, _backend in (
     ("linear_bf16_quack", KernelBackend.CUTE_DSL),
     ("linear_bf16_cublaslt", KernelBackend.FLASHINFER),
 ):
-    register_kernel(
-        KernelSpec(
-            op="gemm.linear_bf16",
-            backend=_backend,
-            target=f"sglang.kernels.ops.gemm.sm120_bf16:{_name}",
-            capabilities=_SM120,
-        )
+    register_op(
+        "gemm.linear_bf16",
+        _backend,
+        _SM120,
+        target=f"sglang.kernels.ops.gemm.sm120_bf16:{_name}",
     )
 del _name, _backend
 
 for _name in ("npu_w8a8_block_fp8_linear", "npu_w8a8_block_fp8_grouped_matmul"):
-    _register_op(
+    register_op(
         f"gemm.{_name}",
         KernelBackend.TORCH_NPU,
         module="npu_block_fp8",
@@ -223,7 +210,7 @@ class Fp8ScaledMMOp(BaseFusedOp):
 
     op = "gemm.fp8_scaled_mm"
     priority = (KernelBackend.AOT, KernelBackend.TORCH)
-    capabilities = {KernelBackend.AOT: CUDA_ONLY}
+    capabilities = {KernelBackend.AOT: spec.CUDA_ONLY}
 
     def backend_eligible(
         self,
@@ -308,61 +295,53 @@ class Fp8ScaledMMOp(BaseFusedOp):
 
 _FP8_SCALED_MM = register_fused_op(Fp8ScaledMMOp(), __name__, "_FP8_SCALED_MM")
 
-_register_op(
+register_op(
     "gemm.dual_gemm_swiglu",
     KernelBackend.CUTE_DSL,
+    spec.CUDA_SM10X,
     module="cutedsl_dual_gemm",
-    capabilities=CUDA_SM10X,
 )
 # Same contract as gemm.dual_gemm_swiglu; a separate op because the registry holds one spec per (op, backend).
-_register_op("gemm.quack_swiglu_gemm", KernelBackend.CUTE_DSL, capabilities=_SM120)
-_register_op(
+register_op("gemm.quack_swiglu_gemm", KernelBackend.CUTE_DSL, _SM120)
+register_op(
     "gemm.dual_gemm_swiglu_fp8",
     KernelBackend.CUTE_DSL,
+    spec.CUDA_SM10X,
     module="cutedsl_dual_gemm",
-    capabilities=CUDA_SM10X,
 )
-_register_op(
-    "gemm.nvfp4_gemm_swiglu_nvfp4_quant",
-    KernelBackend.CUTE_DSL,
-    capabilities=CUDA_SM100_PLUS,
+register_op(
+    "gemm.nvfp4_gemm_swiglu_nvfp4_quant", KernelBackend.CUTE_DSL, spec.CUDA_SM100_PLUS
 )
-_register_op(
+register_op(
     "gemm.bmm_fp8",
     KernelBackend.FLASHINFER,
+    spec.CUDA_ONLY,
     module="flashinfer_bmm_fp8",
-    capabilities=CUDA_ONLY,
 )
-_register_op("gemm.dsv3_fused_a_gemm", KernelBackend.JIT, capabilities=CUDA_ONLY)
-_register_op(
+register_op("gemm.dsv3_fused_a_gemm", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op(
     "gemm.dsv3_fused_a_gemm_fp8",
     KernelBackend.JIT,
+    spec.CUDA_SM10X,
     module="dsv3_fused_a_gemm",
-    capabilities=CUDA_SM10X,
 )
-register_kernel(
-    KernelSpec(
-        op="gemm.tiny_gemm",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.gemm.tiny_gemm:tiny_gemm_bf16",
-        capabilities=CUDA_ONLY,
-    )
+register_op(
+    "gemm.tiny_gemm",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    target="sglang.kernels.ops.gemm.tiny_gemm:tiny_gemm_bf16",
 )
-register_kernel(
-    KernelSpec(
-        op="gemm.qwen3x_nvfp4",
-        backend=KernelBackend.KDA,
-        target=f"{_KDA_PACKAGE}.qwen3x_nvfp4_gemm:try_qwen3x_nvfp4_gemm",
-        capabilities=_SM120,
-    )
+register_op(
+    "gemm.qwen3x_nvfp4",
+    KernelBackend.KDA,
+    _SM120,
+    target=f"{_KDA_PACKAGE}.qwen3x_nvfp4_gemm:try_qwen3x_nvfp4_gemm",
 )
-register_kernel(
-    KernelSpec(
-        op="gemm.sm120_fp8_linear",
-        backend=KernelBackend.KDA,
-        target=f"{_KDA_PACKAGE}.sm120_fp8:try_sm120_fp8_linear",
-        capabilities=CUDA_SM12X,
-    )
+register_op(
+    "gemm.sm120_fp8_linear",
+    KernelBackend.KDA,
+    spec.CUDA_SM12X,
+    target=f"{_KDA_PACKAGE}.sm120_fp8:try_sm120_fp8_linear",
 )
 
 
@@ -490,69 +469,54 @@ __all__ = [
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
-register_kernel(
-    KernelSpec(
-        op="gemm.linear_bf16_fp32",
-        backend=KernelBackend.TORCH,
-        target="sglang.kernels.ops.gemm.bf16_fp32:_linear_bf16_fp32_cublas",
-    )
+register_op(
+    "gemm.linear_bf16_fp32",
+    KernelBackend.TORCH,
+    target="sglang.kernels.ops.gemm.bf16_fp32:_linear_bf16_fp32_cublas",
 )
 for _op in (
     "gemm.wo_a_bf16_gemv",
     "gemm.wo_a_bf16_small_batch",
     "gemm.wo_a_bf16_small_batch_mxfp8",
 ):
-    _register_op(_op, KernelBackend.TRITON, module="dsv4_wo_a", capabilities=CUDA_ONLY)
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="dsv4_wo_a")
 del _op
-_register_op(
-    "gemm.hopper_bf16_gemv", KernelBackend.JIT, capabilities=CUDA_SM90_ONLY | CUDA_SM12X
+register_op(
+    "gemm.hopper_bf16_gemv",
+    KernelBackend.JIT,
+    capabilities=spec.CUDA_SM90_ONLY | spec.CUDA_SM12X,
 )
-register_kernel(
-    KernelSpec(
-        op="gemm.sm12x_bf16_gemv",
-        backend=KernelBackend.FLASHINFER,
-        target="sglang.kernels.ops.gemm.sm12x_bf16_gemv:b12x_bf16_gemv",
-        capabilities=CUDA_SM12X,
-    )
+register_op(
+    "gemm.sm12x_bf16_gemv",
+    KernelBackend.FLASHINFER,
+    spec.CUDA_SM12X,
+    target="sglang.kernels.ops.gemm.sm12x_bf16_gemv:b12x_bf16_gemv",
 )
-_register_op("gemm.sm12x_bf16_gemv", KernelBackend.TRITON, capabilities=CUDA_SM12X)
-_register_op(
+register_op("gemm.sm12x_bf16_gemv", KernelBackend.TRITON, spec.CUDA_SM12X)
+register_op(
     "gemm.sm12x_bf16_gemv_3src",
     KernelBackend.TRITON,
+    spec.CUDA_SM12X,
     module="sm12x_bf16_gemv",
-    capabilities=CUDA_SM12X,
 )
-for _name, _backend in (
-    ("nvfp4_expert_matmul", KernelBackend.FLASHINFER),
-    ("mxfp8_expert_matmul", KernelBackend.FLASHINFER),
+for _name, _backend, _module in (
+    ("nvfp4_expert_matmul", KernelBackend.FLASHINFER, "grouped"),
+    ("mxfp8_expert_matmul", KernelBackend.FLASHINFER, "grouped"),
+    ("nvfp4_expert_matmul_lowm_scaled", KernelBackend.JIT, "moe_gemm_lowm"),
+    ("mxfp8_expert_matmul_lowm", KernelBackend.JIT, "moe_gemm_lowm"),
 ):
-    register_kernel(
-        KernelSpec(
-            op=f"gemm.inkling2_{_name}_sm120",
-            backend=_backend,
-            target=f"sglang.kernels.ops.gemm.inkling2_grouped_sm120:{_name}",
-            capabilities=CUDA_SM12X,
-        )
+    register_op(
+        f"gemm.inkling2_{_name}_sm120",
+        _backend,
+        spec.CUDA_SM12X,
+        target=f"sglang.kernels.ops.gemm.inkling2_{_module}_sm120:{_name}",
     )
-del _name, _backend
-for _name in (
-    "nvfp4_expert_matmul_lowm_scaled",
-    "mxfp8_expert_matmul_lowm",
-):
-    register_kernel(
-        KernelSpec(
-            op=f"gemm.inkling2_{_name}_sm120",
-            backend=KernelBackend.JIT,
-            target=f"sglang.kernels.ops.gemm.inkling2_moe_gemm_lowm_sm120:{_name}",
-            capabilities=CUDA_SM12X,
-        )
-    )
-del _name
-_register_op(
+del _name, _backend, _module
+register_op(
     "gemm.fp8_blockwise_scaled_mm",
     KernelBackend.JIT,
+    spec.CUDA_SM12X,
     module="fp8_blockwise_gemm",
-    capabilities=CUDA_SM12X,
 )
 # Mirrors SUPPORTED_CAPABILITIES in ops.gemm.convrot_int8 (pinned by a test).
 _CONVROT_INT8 = frozenset(
@@ -564,122 +528,80 @@ for _op in (
     "gemm.convrot_int8_fused_linear",
     "gemm.convrot_int8_linear_prequant",
 ):
-    _register_op(
-        _op, KernelBackend.JIT, module="convrot_int8", capabilities=_CONVROT_INT8
-    )
+    register_op(_op, KernelBackend.JIT, _CONVROT_INT8, module="convrot_int8")
 del _op
-_register_op(
-    "gemm.sm120_fp8_gemv",
+register_op("gemm.sm120_fp8_gemv", KernelBackend.JIT, spec.CUDA_SM12X)
+register_op(
+    "gemm.nvfp4_moe_mtp_mma", KernelBackend.JIT, _SM120, module="sm120_nvfp4_moe"
+)
+register_op(
+    "gemm.sm120_nvfp4_moe",
     KernelBackend.JIT,
-    capabilities=CUDA_SM12X,
+    _SM120,
+    target="sglang.kernels.ops.gemm.sm120_nvfp4_moe:try_nvfp4_moe",
 )
-_register_op(
-    "gemm.nvfp4_moe_mtp_mma",
-    KernelBackend.JIT,
-    module="sm120_nvfp4_moe",
-    capabilities=_SM120,
+register_op(
+    "gemm.gptq_marlin_gemm", KernelBackend.JIT, spec.CUDA_ONLY, module="gptq_marlin"
 )
-register_kernel(
-    KernelSpec(
-        op="gemm.sm120_nvfp4_moe",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.gemm.sm120_nvfp4_moe:try_nvfp4_moe",
-        capabilities=_SM120,
-    )
-)
-_register_op(
-    "gemm.gptq_marlin_gemm",
-    KernelBackend.JIT,
-    module="gptq_marlin",
-    capabilities=CUDA_ONLY,
-)
-_register_op(
+register_op(
     "gemm.rel_proj_small_t",
     KernelBackend.JIT,
+    spec.CUDA_ONLY,
     module="inkling_rel_proj",
-    capabilities=CUDA_ONLY,
 )
-_register_op(
-    "gemm.fused_hc_mix", KernelBackend.TRITON, module="hc_mix", capabilities=CUDA_ONLY
-)
+register_op("gemm.fused_hc_mix", KernelBackend.TRITON, spec.CUDA_ONLY, module="hc_mix")
 for _fn in ("hc_fused_mix", "hc_apply_inject"):
-    _register_op(
-        f"gemm.{_fn}",
-        KernelBackend.FLYDSL,
-        module="hc_fused_flydsl",
-        capabilities=HIP_ONLY,
+    register_op(
+        f"gemm.{_fn}", KernelBackend.FLYDSL, spec.HIP_ONLY, module="hc_fused_flydsl"
     )
 del _fn
-_register_op(
-    "gemm.w8a8_block_fp8_matmul_triton",
-    KernelBackend.TRITON,
-    module="fp8_kernel",
-    capabilities=CUDA_OR_HIP,
-)
-_register_op(
-    "gemm.w8a8_block_fp8_matmul_deepgemm",
-    KernelBackend.DEEPGEMM,
-    module="fp8_kernel",
-    capabilities=CUDA_SM90_PLUS,
-)
-_register_op(
-    "gemm.w8a8_mxfp8_matmul_deepgemm",
-    KernelBackend.DEEPGEMM,
-    module="fp8_kernel",
-    capabilities=CUDA_SM100_PLUS,
-)
-_register_op("gemm.triton_scaled_mm", KernelBackend.TRITON, module="fp8_kernel")
-_register_op("gemm.w8a8_block_int8_matmul", KernelBackend.TRITON, module="int8_kernel")
-_register_op(
+for _op, _backend, _caps in (
+    ("gemm.w8a8_block_fp8_matmul_triton", KernelBackend.TRITON, spec.CUDA_OR_HIP),
+    (
+        "gemm.w8a8_block_fp8_matmul_deepgemm",
+        KernelBackend.DEEPGEMM,
+        spec.CUDA_SM90_PLUS,
+    ),
+    ("gemm.w8a8_mxfp8_matmul_deepgemm", KernelBackend.DEEPGEMM, spec.CUDA_SM100_PLUS),
+):
+    register_op(_op, _backend, _caps, module="fp8_kernel")
+del _op, _backend, _caps
+register_op("gemm.triton_scaled_mm", KernelBackend.TRITON, module="fp8_kernel")
+register_op("gemm.w8a8_block_int8_matmul", KernelBackend.TRITON, module="int8_kernel")
+register_op(
     "gemm.int8_scaled_mm_via_int_mm", KernelBackend.TRITON, module="int8_kernel"
 )
-register_kernel(
-    KernelSpec(
-        op="gemm.muse_spark_router_gemv",
-        backend=KernelBackend.CUTE_DSL,
-        target="sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl:router_gemv_cute",
-        capabilities=CUDA_SM10X,
-    )
+register_op(
+    "gemm.muse_spark_router_gemv",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM10X,
+    target="sglang.kernels.ops.gemm.muse_spark_router_gemv_cutedsl:router_gemv_cute",
 )
-_register_op("gemm.router_gemv", KernelBackend.TRITON, capabilities=CUDA_OR_HIP)
-_register_op(
+register_op("gemm.router_gemv", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+register_op(
     "gemm.router_gemm_bf16x3_cublas",
     KernelBackend.TORCH,
+    spec.CUDA_ONLY,
     module="router_gemv",
-    capabilities=CUDA_ONLY,
 )
 
 
 # Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
 # Triton attention backends dispatch to by shape; registered for inventory.
-_MUSE_SPARK_GFX950_KERNELS = [
-    (
-        "bf16_splitk_gemm",
-        "bf16_splitk_gemm_partials",
-        "BF16 small-M split-K GEMM partials in FP32",
-    ),
-    (
-        "bf16_tiled_small_m_gemm",
-        "tiled_gemm",
-        "BF16 17..64-row GEMM from a tile-contiguous weight copy",
-    ),
-    ("router_gemm_fp32", "router_gemv_fp32", "bf16 x fp32 router logits GEMV, M <= 64"),
-    (
-        "router_gemm_fp32",
-        "router_gemm_tuned",
-        "bf16 x fp32 router logits, tuned split-K at verify widths",
-    ),
-    (
-        "unpool_gemm_norm_residual",
-        "unpool_gemm_norm_residual",
-        "MoE unpooler GEMM + boundary norms + gated residual",
-    ),
-]
-for _mod, _fn, _desc in _MUSE_SPARK_GFX950_KERNELS:
-    _register_op(
-        f"gemm.{_fn}", KernelBackend.TRITON, module=_mod, capabilities=HIP_ONLY
-    )
-del _mod, _fn, _desc
+for _mod, _fn in (
+    # BF16 small-M split-K GEMM partials in FP32
+    ("bf16_splitk_gemm", "bf16_splitk_gemm_partials"),
+    # BF16 17..64-row GEMM from a tile-contiguous weight copy
+    ("bf16_tiled_small_m_gemm", "tiled_gemm"),
+    # bf16 x fp32 router logits GEMV, M <= 64
+    ("router_gemm_fp32", "router_gemv_fp32"),
+    # bf16 x fp32 router logits, tuned split-K at verify widths
+    ("router_gemm_fp32", "router_gemm_tuned"),
+    # MoE unpooler GEMM + boundary norms + gated residual
+    ("unpool_gemm_norm_residual", "unpool_gemm_norm_residual"),
+):
+    register_op(f"gemm.{_fn}", KernelBackend.TRITON, spec.HIP_ONLY, module=_mod)
+del _mod, _fn
 # gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
 for _op, _target in (
     ("tlx_linear", "tlx:linear"),
@@ -689,46 +611,33 @@ for _op, _target in (
         "unpool_gemm_norm_residual:unpool_gemm_norm_residual_tlx",
     ),
 ):
-    register_kernel(
-        KernelSpec(
-            op=f"gemm.{_op}",
-            backend=KernelBackend.TLX,
-            target=f"sglang.kernels.ops.gemm.{_target}",
-            capabilities=HIP_ONLY,
-        )
+    register_op(
+        f"gemm.{_op}",
+        KernelBackend.TLX,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.gemm.{_target}",
     )
 del _op, _target
-_register_op(
+register_op(
     "gemm.project_active_codebook_logits",
     KernelBackend.TRITON,
+    spec.CUDA_SM90_ONLY,
     module="codebook_projection",
-    capabilities=CUDA_SM90_ONLY,
 )
-_register_op(
-    "gemm.hopper_fp8_block_gemv", KernelBackend.JIT, capabilities=CUDA_SM90_ONLY
-)
-_register_op(
-    "gemm.hopper_bf16_tiny_gemv", KernelBackend.JIT, capabilities=CUDA_SM90_ONLY
-)
-_register_op(
-    "gemm.router_gate_matvec_cuda", KernelBackend.JIT, capabilities=CUDA_SM90_ONLY
-)
+register_op("gemm.hopper_fp8_block_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
+register_op("gemm.hopper_bf16_tiny_gemv", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
+register_op("gemm.router_gate_matvec_cuda", KernelBackend.JIT, spec.CUDA_SM90_ONLY)
 
 
-register_kernel(
-    KernelSpec(
-        op="gemm.vidu_s3_int8_linear",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.gemm.vidu_s3_int8:int8_linear",
-        capabilities=CUDA_ONLY,
+for _dtype in ("int8", "w4a8"):
+    register_op(
+        f"gemm.vidu_s3_{_dtype}_linear",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.gemm.vidu_s3_{_dtype}:{_dtype}_linear",
     )
-)
+del _dtype
 
-register_kernel(
-    KernelSpec(
-        op="gemm.vidu_s3_w4a8_linear",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.gemm.vidu_s3_w4a8:w4a8_linear",
-        capabilities=CUDA_ONLY,
-    )
-)
+for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
+    register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
+del _fn
