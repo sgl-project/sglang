@@ -4514,7 +4514,17 @@ class Scheduler(
         return not (
             is_health_check_generate_req(recv_req)
             or recv_req.session_params is not None
-            or recv_req.session_id is not None
+            # Without the session radix cache, a valid top-level ID only tags
+            # inserts and KV events. It does not change the prefix match.
+            or (
+                recv_req.session_id is not None
+                and (
+                    self.enable_session_radix_cache
+                    or not isinstance(recv_req.session_id, str)
+                    or not recv_req.session_id.strip()
+                    or not envs.SGLANG_LINKER_INGRESS_BATCH_SESSION_LABEL.get()
+                )
+            )
             or recv_req.mm_inputs is not None
             or recv_req.input_embeds is not None
             or recv_req.positional_embed_overrides is not None
