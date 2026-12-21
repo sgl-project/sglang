@@ -654,6 +654,8 @@ class FlashInferAttnBackend(AttentionBackend):
         self.decode_cuda_graph_metadata = {}
         self.prefill_cuda_graph_metadata = {}  # For verify
         self.draft_extend_cuda_graph_metadata = {}  # For draft extend
+        self.cuda_graph_custom_mask = []
+        self._cuda_graph_custom_mask_bytes = 0
         # Plain EXTEND under full prefill CUDA graph: one wrapper set
         # shared across all captured num_tokens buckets (bs fixed at 1).
         # Created lazily on first capture in _prepare_cuda_graph_metadata.
@@ -1290,6 +1292,9 @@ class FlashInferAttnBackend(AttentionBackend):
         self.decode_cuda_graph_metadata = {}
         self.prefill_cuda_graph_metadata = {}
         self.draft_extend_cuda_graph_metadata = {}
+        self.forward_metadata = None
+        self.cuda_graph_custom_mask = []
+        self._cuda_graph_custom_mask_bytes = 0
 
         if kv_indices_buf is None:
             cuda_graph_kv_indices = torch.zeros(
@@ -1326,10 +1331,10 @@ class FlashInferAttnBackend(AttentionBackend):
                 self.cuda_graph_kv_indices[i][0] = 0
 
         if not self.skip_prefill:
-            self.cuda_graph_custom_mask = torch.zeros(
-                (max_num_tokens * self.max_kv_len),
-                dtype=torch.uint8,
-                device="cuda",
+            # FlashInfer packs custom masks at 1 bit/entry (rounded up per request);
+            # + max_bs + 4096 covers per-request byte rounding, 4B alignment, and SM90 8B tail slack.
+            self._cuda_graph_custom_mask_bytes = (
+                ((max_num_tokens * self.max_kv_len + 7) // 8) + max_bs + 4096
             )
             self.cuda_graph_qk_indptr = [x.clone() for x in self.kv_indptr]
             self.cuda_graph_qo_indptr = [x.clone() for x in self.kv_indptr]
@@ -1372,11 +1377,23 @@ class FlashInferAttnBackend(AttentionBackend):
         # For cases like DFLASH draft (ENCODER_ONLY / non-causal) we do NOT use a
         # custom mask, so we must avoid initializing `custom_mask_buf`, otherwise
         # FlashInfer will treat the (zero) buffer as a real mask and block attention.
+        # Allocate per-wrapper custom mask buffers lazily before capture so
+        # mask-free verify paths (e.g., linear DFLASH) consume 0 bytes and
+        # SWA + full wrappers never overwrite each other's mask in place.
+        if use_custom_mask and not self.cuda_graph_custom_mask:
+            self.cuda_graph_custom_mask = [
+                torch.zeros(
+                    (self._cuda_graph_custom_mask_bytes,),
+                    dtype=torch.uint8,
+                    device="cuda",
+                )
+                for _ in range(self.num_wrappers)
+            ]
         wrappers = []
         for i in range(self.num_wrappers):
             extra = (
                 {
-                    "custom_mask_buf": self.cuda_graph_custom_mask,
+                    "custom_mask_buf": self.cuda_graph_custom_mask[i],
                     "mask_indptr_buf": self.cuda_graph_qk_indptr[i][: bs + 1],
                 }
                 if use_custom_mask
