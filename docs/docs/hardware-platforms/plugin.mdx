@@ -199,7 +199,7 @@ spawn unpickles SchedulerProcessSpec (stdlib types + opaque ServerArgs bytes)
 ```
 
 HTTP children likewise finish plugin registration and hook application before
-importing `runtime.launch_server` or materializing `ServerArgs`. This matters for
+importing `runtime.entrypoints.launch_server` or materializing `ServerArgs`. This matters for
 class replacements and other hooks whose effects cannot be retroactively applied
 to classes or registrations created while importing the server module graph.
 
