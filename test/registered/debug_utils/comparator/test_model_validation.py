@@ -47,6 +47,31 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, stage="weekly", runner_config="cpu")
 
 
+def _scale_record(
+    target_value: str, *, values_equal: bool, **kwargs
+) -> ComparisonNonTensorRecord:
+    return ComparisonNonTensorRecord(
+        name="sm_scale",
+        baseline_value="0.125",
+        target_value=target_value,
+        baseline_type="float",
+        target_type="float",
+        values_equal=values_equal,
+        **kwargs,
+    )
+
+
+def _error_record(
+    exception_type: str, exception_message: str, traceback_str: str
+) -> ComparisonErrorRecord:
+    return ComparisonErrorRecord(
+        name="t",
+        exception_type=exception_type,
+        exception_message=exception_message,
+        traceback_str=traceback_str,
+    )
+
+
 class TestCheckEqualLengths:
     def test_all_equal(self):
         _check_equal_lengths(a=[1, 2], b=[3, 4])
@@ -266,48 +291,21 @@ class TestOutputRecordCategories:
         assert record.category == "passed"
 
     def test_non_tensor_record_equal_is_passed(self) -> None:
-        record = ComparisonNonTensorRecord(
-            name="sm_scale",
-            baseline_value="0.125",
-            target_value="0.125",
-            baseline_type="float",
-            target_type="float",
-            values_equal=True,
-        )
+        record = _scale_record("0.125", values_equal=True)
         assert record.category == "passed"
 
     def test_non_tensor_record_different_is_failed(self) -> None:
-        record = ComparisonNonTensorRecord(
-            name="sm_scale",
-            baseline_value="0.125",
-            target_value="0.25",
-            baseline_type="float",
-            target_type="float",
-            values_equal=False,
-        )
+        record = _scale_record("0.25", values_equal=False)
         assert record.category == "failed"
 
     def test_non_tensor_record_with_errors_is_failed(self) -> None:
-        record = ComparisonNonTensorRecord(
-            name="sm_scale",
-            baseline_value="0.125",
-            target_value="0.125",
-            baseline_type="float",
-            target_type="float",
-            values_equal=True,
-            errors=[ErrorLog(category="c", message="m")],
+        record = _scale_record(
+            "0.125", values_equal=True, errors=[ErrorLog(category="c", message="m")]
         )
         assert record.category == "failed"
 
     def test_non_tensor_record_json_roundtrip(self) -> None:
-        record = ComparisonNonTensorRecord(
-            name="sm_scale",
-            baseline_value="0.125",
-            target_value="0.25",
-            baseline_type="float",
-            target_type="float",
-            values_equal=False,
-        )
+        record = _scale_record("0.25", values_equal=False)
         json_str: str = record.model_dump_json()
         roundtripped = parse_record_json(json_str)
         assert isinstance(roundtripped, ComparisonNonTensorRecord)
@@ -317,47 +315,23 @@ class TestOutputRecordCategories:
         assert roundtripped.target_value == "0.25"
 
     def test_non_tensor_record_text_format_equal(self) -> None:
-        record = ComparisonNonTensorRecord(
-            name="sm_scale",
-            baseline_value="0.125",
-            target_value="0.125",
-            baseline_type="float",
-            target_type="float",
-            values_equal=True,
-        )
+        record = _scale_record("0.125", values_equal=True)
         text: str = record.to_text()
         assert "sm_scale" in text
         assert "[equal]" in text
 
     def test_non_tensor_record_text_format_different(self) -> None:
-        record = ComparisonNonTensorRecord(
-            name="sm_scale",
-            baseline_value="0.125",
-            target_value="0.25",
-            baseline_type="float",
-            target_type="float",
-            values_equal=False,
-        )
+        record = _scale_record("0.25", values_equal=False)
         text: str = record.to_text()
         assert "baseline" in text
         assert "target" in text
 
     def test_error_record_category_is_errored(self) -> None:
-        record = ComparisonErrorRecord(
-            name="t",
-            exception_type="ValueError",
-            exception_message="bad",
-            traceback_str="...",
-        )
+        record = _error_record("ValueError", "bad", "...")
         assert record.category == "errored"
 
     def test_error_record_json_roundtrip(self) -> None:
-        record = ComparisonErrorRecord(
-            name="t",
-            exception_type="ValueError",
-            exception_message="bad",
-            traceback_str="traceback...",
-        )
+        record = _error_record("ValueError", "bad", "traceback...")
         json_str: str = record.model_dump_json()
         roundtripped = parse_record_json(json_str)
         assert isinstance(roundtripped, ComparisonErrorRecord)
@@ -366,12 +340,7 @@ class TestOutputRecordCategories:
         assert roundtripped.exception_message == "bad"
 
     def test_error_record_text_format(self) -> None:
-        record = ComparisonErrorRecord(
-            name="t",
-            exception_type="RuntimeError",
-            exception_message="oops",
-            traceback_str="Traceback...",
-        )
+        record = _error_record("RuntimeError", "oops", "Traceback...")
         text: str = record.to_text()
         assert "RuntimeError" in text
         assert "oops" in text
