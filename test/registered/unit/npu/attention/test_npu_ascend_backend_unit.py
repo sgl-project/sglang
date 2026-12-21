@@ -165,6 +165,165 @@ class TestDoCpBalanceAttn(CustomTestCase):
 
 
 class TestForwardFp8Sparse(CustomTestCase):
+    def _draft_attention(self, backend, batch, live_lens, indices=None):
+        if indices is None:
+            indices = torch.tensor([[0, 1, -1, -1], [2, 4, 6, 7], [-1] * 4])
+        return backend._forward_fp8_sparse(
+            torch.zeros(3, 1, 512, dtype=torch.bfloat16),
+            torch.zeros(3, 1, 64, dtype=torch.bfloat16),
+            torch.empty(1, 128, 1, 656, dtype=backend.kv_cache_dtype),
+            indices.to(torch.int32).unsqueeze(1),
+            SimpleNamespace(scaling=0.1),
+            torch.arange(1, 4),
+            live_lens,
+            block_table=torch.zeros(3, 1, dtype=torch.int32),
+            forward_batch=batch,
+        )
+
+    @patch.object(ab, "is_npu_arch35", return_value=True)
+    @patch.object(ab, "kv_quant_sparse_flash_attention_torch_npu")
+    def test_indexshare_draft_keeps_seed_visibility(self, cann, _arch):
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            reuse_dsa_topk_indices=True,
+            seq_lens=torch.tensor([2, 8, 0]),
+            spec_info=SimpleNamespace(dsa_topk_indices=None),
+        )
+        # Exercise both seed sources on the same batch, including an empty row.
+        for carried in (True, False, True):
+            indices = torch.tensor(
+                [[0, 1, -1 if carried else 2, -1], [2, 4, 6, 7], [-1] * 4],
+                dtype=torch.int32,
+            )
+            batch.spec_info.dsa_topk_indices = indices if carried else None
+            for step in range(6):
+                backend = _bare(
+                    is_draft_worker=True,
+                    speculative_step_id=step,
+                    qk_rope_head_dim=64,
+                    kv_cache_dtype=torch.float8_e4m3fn,
+                    token_to_kv_pool=SimpleNamespace(),
+                )
+                live = torch.tensor([3 + step, 9 + step, 0], dtype=torch.int32)
+                # EagerRunner.load_batch returns a shallow copy for each step.
+                step_batch = SimpleNamespace(**vars(batch))
+                self._draft_attention(backend, step_batch, live, indices)
+                lengths = cann.call_args.kwargs["actual_seq_lengths_kv"]
+                self.assertEqual(lengths.tolist(), [2, 8, 0] if carried else [3, 9, 0])
+                self.assertEqual(live.tolist(), [3 + step, 9 + step, 0])
+                batch.spec_info.dsa_topk_indices = indices
+        self.assertEqual(batch.seq_lens.tolist(), [2, 8, 0])
+
+    @patch.object(ab, "kv_quant_sparse_flash_attention_torch_npu")
+    def test_int8_draft_and_fp8_target_keep_live_lengths(self, cann):
+        live = torch.tensor([3, 9, 0], dtype=torch.int32)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, reuse_dsa_topk_indices=True
+        )
+        for draft, dtype in [(True, torch.int8), (False, torch.float8_e4m3fn)]:
+            backend = _bare(
+                is_draft_worker=draft,
+                qk_rope_head_dim=64,
+                kv_cache_dtype=dtype,
+                token_to_kv_pool=SimpleNamespace(),
+            )
+            self._draft_attention(backend, batch, live)
+            self.assertIs(cann.call_args.kwargs["actual_seq_lengths_kv"], live)
+        self.assertEqual(cann.call_count, 2)
+
+    def test_kpool_and_unshared_draft_keep_padding_aware_reader(self):
+        backend = _bare(
+            is_draft_worker=True,
+            qk_rope_head_dim=64,
+            kv_cache_dtype=torch.float8_e4m3fn,
+        )
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        live = torch.tensor([3, 9, 0], dtype=torch.int32)
+        with (
+            patch.object(ab, "is_npu_arch35", return_value=True),
+            patch(
+                "sgl_kernel_npu.operators.attention.kv_quant_sparse_flash_attention",
+                return_value=(torch.empty(0), None, None),
+            ) as reader,
+        ):
+            for share, pool in [(True, 4), (False, 1)]:
+                batch.reuse_dsa_topk_indices = share
+                backend.dsa_index_kpool = pool
+                self._draft_attention(backend, batch, live)
+                self.assertIs(reader.call_args.kwargs["actual_seq_lengths_kv"], live)
+            self.assertEqual(reader.call_count, 2)
+
+    def test_draft_lengths_do_not_alias_runner_inputs(self):
+        lengths = torch.tensor([2, 8, 0])
+        steps = []
+        for step in range(2):
+            backend = _bare(
+                is_draft_worker=True,
+                use_dsa=True,
+                use_mla=True,
+                device="cpu",
+                req_to_token_pool=SimpleNamespace(
+                    req_to_token=torch.zeros(3, 128, dtype=torch.int32)
+                ),
+                kv_cache_dtype=torch.float8_e4m3fn,
+                qk_rope_head_dim=64,
+                speculative_step_id=step,
+                speculative_step_offset_npu=torch.tensor(step + 1),
+                graph_metadata={"block_tables": torch.zeros(3, 1, dtype=torch.int32)},
+                req_to_token=torch.zeros(3, 128, dtype=torch.int32),
+                max_num_pages=1,
+                page_size=128,
+                enable_sparsity_driven_kv_offload=False,
+                is_hybrid_swa=False,
+                use_sliding_window_kv_pool=False,
+                use_quant_flash_attn=False,
+                use_flash_mla=False,
+                use_paged_mtp=False,
+                needs_cpu_seq_lens=False,
+                dense_mla_dcp_target=False,
+                dsa_dcp_target=False,
+                q_head_num_padding=None,
+            )
+            with patch.object(
+                ab, "get_parallel", return_value=SimpleNamespace(dcp_enabled=False)
+            ):
+                backend._init_cuda_graph_metadata(3, ForwardMode.DECODE, lengths)
+            steps.append(backend)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            spec_info=SimpleNamespace(spec_input_type=ab.SpecInputType.EAGLE_DRAFT),
+            seq_lens=lengths,
+            seq_lens_cpu=lengths.int(),
+            req_pool_indices=torch.arange(3),
+            extend_seq_lens=None,
+            extend_seq_lens_cpu=None,
+        )
+        for backend in steps:
+            backend.init_forward_metadata(batch)
+        self.assertEqual(batch.seq_lens_cpu.tolist(), [2, 8, 0])
+        for i, backend in enumerate(steps):
+            self.assertEqual(
+                backend.forward_metadata.seq_lens_cpu_int.tolist(),
+                [3 + i, 9 + i, 1 + i],
+            )
+        for values in ([2, 8, 0], [8, 2, 7]):
+            lengths.copy_(torch.tensor(values))
+            for backend in steps:
+                backend._apply_cuda_graph_metadata(
+                    3,
+                    torch.arange(3),
+                    lengths,
+                    None,
+                    ForwardMode.DECODE,
+                    batch.spec_info,
+                )
+            self.assertEqual(lengths.tolist(), values)
+            for i, backend in enumerate(steps):
+                self.assertEqual(
+                    backend.forward_metadata.seq_lens.tolist(),
+                    [n + i + 1 for n in values],
+                )
+
     def test_requires_bf16_queries(self):
         backend = _bare(qk_rope_head_dim=4)
         with self.assertRaises(AssertionError):

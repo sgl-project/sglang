@@ -1001,7 +1001,11 @@ class AscendAttnBackend(AttentionBackend):
             and forward_batch.spec_info is not None
         ):
             if self.forward_metadata.seq_lens_cpu_int is not None:
-                self.forward_metadata.seq_lens_cpu_int += self.speculative_step_id + 1
+                # .int() may have returned the shared int32 input unchanged.
+                self.forward_metadata.seq_lens_cpu_int = (
+                    self.forward_metadata.seq_lens_cpu_int
+                    + (self.speculative_step_id + 1)
+                )
             else:
                 # Mirrorless decode: apply the draft offset to the device
                 # lengths consumed by _npu_paged_attention instead.
@@ -1421,7 +1425,19 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.uniform_query_len = 1
         if self.needs_cpu_seq_lens and not self.dense_mla_dcp_target:
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
-        if self.use_flash_mla or self.use_paged_mtp or self.use_quant_flash_attn:
+        # Each draft step writes its own offset lengths during replay. Keep
+        # the runner's input intact for the next step and the IndexShare seed.
+        if (
+            self.use_flash_mla
+            or self.use_paged_mtp
+            or self.use_quant_flash_attn
+            or (
+                forward_mode.is_decode()
+                and self.is_draft_worker
+                and self.use_dsa
+                and self.kv_cache_dtype == torch.float8_e4m3fn
+            )
+        ):
             metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
         else:
             metadata.seq_lens = seq_lens
@@ -2321,9 +2337,43 @@ class AscendAttnBackend(AttentionBackend):
         *,
         block_table,
         tile_size=None,
+        forward_batch: Optional[ForwardBatch] = None,
     ):
-        if self.qk_rope_head_dim == 0 and (
-            packed_kv.dtype == torch.int8 or is_npu_arch35()
+        a5_draft = (
+            forward_batch is not None
+            and forward_batch.forward_mode.is_decode()
+            and self.qk_rope_head_dim == 64
+            and packed_kv.dtype == torch.float8_e4m3fn
+            and getattr(self, "is_draft_worker", False)
+            and is_npu_arch35()
+        )
+        # A regular indexer fills min(seed length, Top-K) entries. KPool
+        # can leave a shorter tail, so it still needs the padding-aware reader.
+        use_indexshare = (
+            a5_draft
+            and forward_batch.reuse_dsa_topk_indices
+            and getattr(self, "dsa_index_kpool", 1) == 1
+        )
+        if use_indexshare:
+            # CANN bounds its sparse read by the KV length. Freeze only that
+            # bound, not the growing KV metadata used for writes and indexing.
+            if self.speculative_step_id == 0:
+                # A carried seed came from the last accepted token. Otherwise
+                # step zero runs the indexer with its own (one longer) length.
+                seed_lens = (
+                    forward_batch.seq_lens
+                    if forward_batch.spec_info.dsa_topk_indices is not None
+                    else actual_seq_lengths_kv
+                )
+                forward_batch.spec_info.npu_indexshare_kv_lens = seed_lens.to(
+                    device=q_nope.device, dtype=torch.int32
+                )
+            actual_seq_lengths_kv = forward_batch.spec_info.npu_indexshare_kv_lens
+
+        use_a5_draft_reader = a5_draft and not use_indexshare
+        if use_a5_draft_reader or (
+            self.qk_rope_head_dim == 0
+            and (packed_kv.dtype == torch.int8 or is_npu_arch35())
         ):
             from sgl_kernel_npu.operators.attention import (
                 kv_quant_sparse_flash_attention,
@@ -2347,7 +2397,7 @@ class AscendAttnBackend(AttentionBackend):
                     device=q_nope.device, dtype=torch.int32
                 ),
                 scale_value=layer.scaling,
-                return_softmax_lse=False,
+                **({} if use_a5_draft_reader else {"return_softmax_lse": False}),
             )
             return output
 
@@ -2635,6 +2685,7 @@ class AscendAttnBackend(AttentionBackend):
                     actual_seq_qlen,
                     actual_seq_lengths_kv,
                     block_table=self.forward_metadata.block_tables,
+                    forward_batch=forward_batch,
                 )
             else:
                 attn_out = self._forward_unquantized_sparse(
