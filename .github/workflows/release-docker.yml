@@ -2,7 +2,6 @@ name: Release Docker Images
 #
 # Builds and publishes framework Docker images (full development environment):
 #   - lmsysorg/sglang:v{version}, lmsysorg/sglang:latest (cuda 13)
-#   - lmsysorg/sglang:v{version}-cu130, lmsysorg/sglang:latest-cu130
 #
 on:
   push:
@@ -52,6 +51,6 @@ jobs:
       image_repo: ${{ inputs.image_repo || 'lmsysorg/sglang' }}
       tag_config: |
         [
-          {"cuda": "cu130", "tags": ["v${{ needs.resolve-version.outputs.version }}", "latest", "v${{ needs.resolve-version.outputs.version }}-cu130", "latest-cu130"]}
+          {"cuda": "cu130", "tags": ["v${{ needs.resolve-version.outputs.version }}", "latest"]}
         ]
     secrets: inherit
