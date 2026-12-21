@@ -15,6 +15,16 @@ constexpr uint64_t kU64Mask = 0xFFFFFFFFFFFFFFFFULL;
 constexpr int64_t kTokenToKvSlotPadding = 0;
 constexpr int64_t kReqPoolIdxPadding = 0;
 
+// An ID with no valid label row in this band. Never use it as a tensor index.
+constexpr int64_t kUnboundRow = -2;
+
+// Prefix observation states stored in observations[lane, 0]; nonnegative values
+// hold the sealed prefix length.
+constexpr int64_t kObsPadding = -1;
+constexpr int64_t kObsPlanned = -2;
+constexpr int64_t kObsIncomplete = -3;
+constexpr int64_t kObsStamped = -4;
+
 constexpr int kCanaryFieldsPerSlot = 4;
 constexpr int kCanaryFieldToken = 0;
 constexpr int kCanaryFieldPosition = 1;
@@ -40,6 +50,8 @@ enum class FailReason : int64_t {
   kWriteTokenMismatch = 1LL << 3,
   kWritePositionMismatch = 1LL << 4,
   kVerifyTokenMismatch = 1LL << 5,
+  kWriteRowUnbound = 1LL << 6,
+  kVerifyRowUnbound = 1LL << 7,
 };
 
 constexpr FailReason operator|(FailReason a, FailReason b) {
@@ -59,10 +71,12 @@ enum class RealKvHashMode : int32_t {
 
 constexpr int kMaxRealKvSources = 4;
 
-constexpr int kRealKvSourceFieldsPerEntry = 3;
+constexpr int kRealKvSourceFieldsPerEntry = 5;
 constexpr int kRealKvSourceFieldPageSize = 0;
-constexpr int kRealKvSourceFieldNumBytesPerToken = 1;
-constexpr int kRealKvSourceFieldReadBytes = 2;
+constexpr int kRealKvSourceFieldTokenStrideBytes = 1;
+constexpr int kRealKvSourceFieldReadBytesPerSegment = 2;
+constexpr int kRealKvSourceFieldNumSegments = 3;
+constexpr int kRealKvSourceFieldSegmentStrideBytes = 4;
 
 }  // namespace canary
 

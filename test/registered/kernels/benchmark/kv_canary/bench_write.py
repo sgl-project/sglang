@@ -231,7 +231,7 @@ def benchmark(
         hash_mode_enum = consts.RealKvHashMode[case.hash_mode.upper()]
         context = _build_context(
             inputs=inputs,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
             hash_mode=hash_mode_enum,
         )
 

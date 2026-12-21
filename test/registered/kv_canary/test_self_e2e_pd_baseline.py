@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -25,6 +26,41 @@ class TestPDBaselineSwa(CanaryPDFixture):
         self.send_parallel_short_requests(n=4)
         self.assert_no_violation(side="prefill")
         self.assert_no_violation(side="decode")
+
+
+class TestPDBaselineEagle(CanaryPDFixture):
+    """An EAGLE draft's label rows ride after the target's in one component, and
+    the decode's draft forwards check them; a fake-transfer warmup request has
+    its draft rows stamped as the prefill's draft would write them."""
+
+    model_mode = "eagle_mock"
+
+    def test_clean_pd_run_produces_no_canary_violation_on_either_side(self) -> None:
+        self.send_parallel_short_requests(n=4)
+        self.assert_no_violation(side="prefill")
+        self.assert_no_violation(side="decode")
+
+
+class TestPDRetractionMha(CanaryPDFixture):
+    model_mode = "mha"
+    extra_decode_env = {"SGLANG_TEST_RETRACT": "true"}
+
+    def test_retracted_requests_resume_without_canary_violation(self) -> None:
+        """A PD decode retraction backs KV up and restores it into new slots; the
+        labels of those slots must follow, or the next forward reports the prefix."""
+        results = self.send_parallel_short_requests(n=4, distinct_prompts=True)
+        num_retractions = sum(
+            json.loads(result["body"])["meta_info"]["num_retractions"]
+            for result in results
+        )
+        self.assertGreater(num_retractions, 0)
+        self.assert_no_violation(side="decode")
+
+
+class TestPDRetractionEagle(TestPDRetractionMha):
+    """Restore both the target and the draft with their original labels."""
+
+    model_mode = "eagle_mock"
 
 
 if __name__ == "__main__":

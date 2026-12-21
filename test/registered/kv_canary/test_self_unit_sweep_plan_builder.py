@@ -8,6 +8,7 @@ from sglang.srt.kv_canary.sweep_plan_builder import build_verify_plan_radix_swee
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.fixtures import (
     DEFAULT_DEVICE,
+    make_band,
     make_req_to_token_pool,
     make_unified_radix_chain,
 )
@@ -27,8 +28,7 @@ class TestSelfUnitSweepPlanBuilder(CustomTestCase):
         empty_cache.req_to_token_pool = make_req_to_token_pool(self.device)
         empty_out = build_verify_plan_radix_sweep(
             radix_cache=empty_cache,
-            swa_window_size=0,
-            full_to_swa_index_mapping=None,
+            band=make_band(num_slots=1024, device=self.device),
         )
         self.assertEqual(int(empty_out.verify_num_valid.item()), 0)
 
@@ -36,8 +36,7 @@ class TestSelfUnitSweepPlanBuilder(CustomTestCase):
         cache.req_to_token_pool = make_req_to_token_pool(self.device)
         out = build_verify_plan_radix_sweep(
             radix_cache=cache,
-            swa_window_size=0,
-            full_to_swa_index_mapping=None,
+            band=make_band(num_slots=1024, device=self.device),
         )
         self.assertEqual(int(out.verify_num_valid.item()), 3)
         self.assertEqual(out.verify_slot_indices.dtype, torch.int64)
@@ -53,8 +52,7 @@ class TestSelfUnitSweepPlanBuilder(CustomTestCase):
         cache.req_to_token_pool = make_req_to_token_pool(self.device)
         out = build_verify_plan_radix_sweep(
             radix_cache=cache,
-            swa_window_size=0,
-            full_to_swa_index_mapping=None,
+            band=make_band(num_slots=1024, device=self.device),
         )
         num_valid = int(out.verify_num_valid.item())
         self.assertEqual(num_valid, 3)
@@ -68,10 +66,24 @@ class TestSelfUnitSweepPlanBuilder(CustomTestCase):
         empty_cache.req_to_token_pool = make_req_to_token_pool(self.device)
         out = build_verify_plan_radix_sweep(
             radix_cache=empty_cache,
-            swa_window_size=0,
-            full_to_swa_index_mapping=None,
+            band=make_band(num_slots=1024, device=self.device),
         )
         self.assertEqual(int(out.verify_num_valid.item()), 0)
+
+    def test_bad_window_slots_are_reported_without_indexing_past_the_table(self):
+        from sglang.kernels.ops.kv_canary.consts import UNBOUND_ROW
+
+        cache = make_unified_radix_chain([[1, 2, 999]], device=self.device)
+        cache.req_to_token_pool = make_req_to_token_pool(self.device)
+        lut = torch.tensor([0, 1, 999], device=self.device)
+        plan = build_verify_plan_radix_sweep(
+            radix_cache=cache,
+            band=make_band(num_slots=8, id_table=lut, device=self.device),
+        )
+        self.assertEqual(
+            plan.verify_slot_indices.tolist(), [1, UNBOUND_ROW, UNBOUND_ROW]
+        )
+        self.assertEqual(plan.verify_prev_slot_indices.tolist(), [-1, 1, UNBOUND_ROW])
 
     def test_swa_translate_preserves_evicted_as_padding_sentinel(self) -> None:
         """Evicted (LUT=0) slots stay in the plan as the padding sentinel; the kernel does the skipping."""
@@ -85,8 +97,7 @@ class TestSelfUnitSweepPlanBuilder(CustomTestCase):
 
         out = build_verify_plan_radix_sweep(
             radix_cache=cache,
-            swa_window_size=128,
-            full_to_swa_index_mapping=lut,
+            band=make_band(num_slots=512, id_table=lut, device=self.device),
         )
         num_valid = int(out.verify_num_valid.item())
         self.assertEqual(num_valid, 3)
