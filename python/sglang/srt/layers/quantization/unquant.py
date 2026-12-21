@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+
 from __future__ import annotations
 
 import collections
@@ -61,9 +65,11 @@ from sglang.srt.utils import (
     is_gfx115_supported,
     is_gfx1250_supported,
     is_hip,
+    is_host_cpu_arm64,
     is_npu,
     is_sail,
     is_xpu,
+    use_arm_neon_backend,
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -1569,6 +1575,23 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 layer.w2_weight_bias = Parameter(
                     layer.w2_weight_bias.float(), requires_grad=False
                 )
+        elif (
+            _is_cpu
+            and is_host_cpu_arm64()
+            and not use_arm_neon_backend(layer)
+            and layer.moe_ep_size == 1
+            and not get_lora().enable_lora
+            and not get_exec().moe.enable_eplb
+        ):
+            from sglang.srt.layers.neon_utils import prepare_neon_moe
+
+            prepare_neon_moe(layer)
+            if use_arm_neon_backend(layer):
+                # The compile hook receives a token count without a layer argument.
+                self.moe_runner_config = getattr(
+                    self, "moe_runner_config", layer.moe_runner_config
+                )
+                self.moe_runner_config.layer = layer
 
         if (
             self.use_deep_gemm
@@ -1809,7 +1832,12 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         return None
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
-        """Restore canonical destinations for loader-free P2P/RDMA refits."""
+        """Restore checkpoint layout before expert weights are updated."""
+        if use_arm_neon_backend(layer):
+            from sglang.srt.layers.neon_utils import restore_neon_moe_weights
+
+            restore_neon_moe_weights(layer)
+            return
         if not self.use_flashinfer_trtllm_moe:
             return
 
@@ -1991,9 +2019,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
     # (pre-existing behavior); under torch.compile the dedicated
     # fused_moe_forward_native is installed instead via this hook.
     def _torch_compile_forward(self, num_tokens: int) -> Optional[Callable]:
-        # torch.compile on this layer only pays off at bs=1; keep the
-        # optimized dispatch otherwise.
-        if num_tokens == 1:
+        # The single-token native graph expects checkpoint-layout weights.
+        # Packed NEON weights use the same CPU operator in eager and compiled runs.
+        config = getattr(self, "moe_runner_config", None)
+        if num_tokens == 1 and not use_arm_neon_backend(getattr(config, "layer", None)):
             from sglang.srt.layers.moe.fused_moe_native import (
                 fused_moe_forward_native,
             )
@@ -2117,6 +2146,34 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 layer.moe_runner_config.gemm1_clamp_limit,
                 True,  # is_vnni
                 moe_runner_config.activation,  # activation
+            )
+            return StandardCombineInput(hidden_states=output)
+        elif use_arm_neon_backend(layer):
+            from sglang.srt.layers.moe.topk import apply_topk_weights_cpu
+
+            topk_weights, topk_ids, _ = topk_output
+            x, topk_weights = apply_topk_weights_cpu(
+                moe_runner_config.apply_router_weight_on_input, topk_weights, x
+            )
+            output = torch.ops.sgl_kernel.fused_experts_cpu(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                topk_weights,
+                topk_ids,
+                False,  # inplace
+                CPUQuantMethod.UNQUANT,
+                None,  # w1_scale
+                None,  # w2_scale
+                None,  # w1_zp
+                None,  # w2_zp
+                None,  # block_size
+                getattr(layer, "_neon_w13_weight_bias", None),
+                getattr(layer, "_neon_w2_weight_bias", None),
+                layer.moe_runner_config.gemm1_alpha,
+                layer.moe_runner_config.gemm1_clamp_limit,
+                True,  # weights are packed for NEON
+                layer.neon_moe_activation,
             )
             return StandardCombineInput(hidden_states=output)
         else:

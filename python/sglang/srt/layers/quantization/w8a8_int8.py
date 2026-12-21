@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the SGLang project
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+
 from __future__ import annotations
 
 import logging
@@ -315,7 +319,7 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
         else:
             topk_output = dispatch_output.topk_output
 
-        if use_intel_amx_backend(layer) or _is_cpu_arm64:
+        if use_intel_amx_backend(layer):
             from sglang.srt.layers.moe.topk import apply_topk_weights_cpu
 
             topk_weights, topk_ids, _ = topk_output
@@ -342,6 +346,35 @@ class W8A8Int8MoEMethod(FusedMoEMethodBase):
                 None,  # limit
                 True,  # is_vnni
                 self.moe_runner_config.activation,  # activation
+            )
+            return StandardCombineInput(hidden_states=output)
+        elif _is_cpu_arm64:
+            from sglang.srt.layers.moe.topk import apply_topk_weights_cpu
+
+            topk_weights, topk_ids, _ = topk_output
+            topk_ids = topk_ids.int()
+            x, topk_weights = apply_topk_weights_cpu(
+                self.moe_runner_config.apply_router_weight_on_input, topk_weights, x
+            )
+            output = torch.ops.sgl_kernel.fused_experts_cpu(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                topk_weights,
+                topk_ids,
+                False,  # inplace
+                CPUQuantMethod.INT8_W8A8,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
+                None,  # w1_zero
+                None,  # w2_zero
+                None,  # block_size
+                None,  # w1_bias
+                None,  # w2_bias
+                None,  # alpha
+                None,  # limit
+                False,  # is_vnni: Arm INT8 uses unpacked weights.
+                self.moe_runner_config.activation,
             )
             return StandardCombineInput(hidden_states=output)
 

@@ -1,4 +1,6 @@
 # Copyright 2023-2024 SGLang Team
+# SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates <open-source-office@arm.com>
+
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
@@ -72,6 +74,7 @@ __all__ = [
     "is_amx_tile_supported",
     "cpu_has_amx_support",
     "use_intel_amx_backend",
+    "use_arm_neon_backend",
     "xpu_has_xmx_support",
     "is_flashinfer_available",
     "is_nvidia_cublas_version_ge_12_9",
@@ -410,6 +413,33 @@ def cpu_has_amx_support():
 
 def use_intel_amx_backend(layer):
     return getattr(layer, "use_intel_amx_backend", False)
+
+
+@lru_cache(maxsize=1)
+def _is_arm_neon_backend_available() -> bool:
+    ops = torch.ops.sgl_kernel
+    try:
+        if not hasattr(ops, "prepack_moe_weight"):
+            import sgl_kernel  # noqa: F401
+    except (ImportError, OSError, RuntimeError):
+        return False
+    return hasattr(ops, "prepack_moe_weight")
+
+
+try:
+    # Read the CPU capabilities at import time, outside torch.compile.
+    _arm_caps = torch.cpu.get_capabilities() if is_host_cpu_arm64() else {}
+    is_neon_supported = bool(_arm_caps.get("neon") and _arm_caps.get("bf16"))
+except:
+    is_neon_supported = False
+
+
+def cpu_has_neon_support() -> bool:
+    return is_neon_supported and _is_arm_neon_backend_available()
+
+
+def use_arm_neon_backend(layer):
+    return getattr(layer, "use_arm_neon_backend", False)
 
 
 def xpu_has_xmx_support():
