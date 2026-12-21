@@ -148,6 +148,11 @@ from sglang.srt.layers.dcp.prefill_route import DcpOwnedRoute
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import (
@@ -848,6 +853,8 @@ class DeepseekSparseAttnBackend(
     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
     dsa_fp4_index_k: bool = False
     _prims_ts_prefill_shard_q: bool = False
+    _flashmla_prefill_cache_rows: Optional[int] = None
+    _flashmla_prefill_schedule = None
     # Decode/verify/draft graph replay rebuilds metadata from static buffers
     # (page-table width) and never reads seq_lens_cpu / seq_lens_sum; opt out of
     # the D2H sync. The eager fallback derives lengths from GPU seq_lens, and the
@@ -1096,6 +1103,19 @@ class DeepseekSparseAttnBackend(
         self.flashmla_kv_num_q_heads_prefill = _flashmla_kv_padded_heads(
             self.local_num_q_heads
         )
+        # Only retain the full chunk. Short tails must not evict its schedule.
+        # With one block of <= 64 heads the SM100 partition count is fixed.
+        if (
+            _is_cuda
+            and kimi_k31
+            and self.dsa_prefill_impl == "flashmla_kv"
+            and get_platform().is_sm100
+            and 1 <= self.flashmla_kv_num_q_heads_prefill <= 64
+            and self.dsa_index_topk > 0
+            and not get_exec().overlap.enable_two_batch_overlap
+            and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+        ):
+            self._flashmla_prefill_cache_rows = get_schedule().chunked_prefill_size
         self.enable_auto_select_prefill_impl = self.dsa_prefill_impl == "flashmla_auto"
         # The padded q buffer is shared across layers, hence no two-batch overlap below.
         self._flashmla_kv_q_pad_graph: Optional[torch.Tensor] = None
@@ -2069,14 +2089,8 @@ class DeepseekSparseAttnBackend(
             page_table_1=page_table,
             page_table_1_flattened=page_table_1_flattened,
             flashmla_metadata=(
-                self._compute_flashmla_metadata(
-                    cache_seqlens=dsa_cache_seqlens_int32,
-                    seq_len_q=1,
-                    num_heads_q=(
-                        self.flashmla_kv_num_q_heads_prefill
-                        if forward_batch.forward_mode.is_extend_without_speculative()
-                        else None
-                    ),
+                self._eager_flashmla_metadata(
+                    dsa_cache_seqlens_int32, forward_batch.forward_mode
                 )
                 if use_flashmla_kv and not _is_xpu
                 else None
@@ -5908,6 +5922,40 @@ class DeepseekSparseAttnBackend(
             packed_extend_topk=self.dsa_packed_extend_topk,
             dcp_size=1 if self.dsa_shards_index_k else self.attn_dcp_size,
         )
+
+    def _eager_flashmla_metadata(
+        self, cache_seqlens: torch.Tensor, forward_mode: ForwardMode
+    ) -> DSAFlashMLAMetadata:
+        heads = (
+            self.flashmla_kv_num_q_heads_prefill
+            if forward_mode.is_extend_without_speculative()
+            else None
+        )
+        # The legacy sparse planner uses the fixed top-k for every row, not
+        # the values in cache_seqlens. Packed and DCP partial attention build
+        # separate schedules from their per-row top-k lengths.
+        key = None
+        if (
+            forward_mode == ForwardMode.EXTEND
+            and self._flashmla_prefill_cache_rows
+            and cache_seqlens.shape == (self._flashmla_prefill_cache_rows,)
+            and cache_seqlens.dtype == torch.int32
+            and cache_seqlens.is_contiguous()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Reuse only on the producing stream, without a cross-stream wait.
+            stream = torch.cuda.current_stream(cache_seqlens.device)
+            key = (stream, heads, self.dsa_index_topk)
+            cached = self._flashmla_prefill_schedule
+            if cached is not None and cached[0] == key:
+                return cached[1]
+
+        schedule = self._compute_flashmla_metadata(
+            cache_seqlens=cache_seqlens, seq_len_q=1, num_heads_q=heads
+        )
+        if key is not None:
+            self._flashmla_prefill_schedule = (key, schedule)
+        return schedule
 
     def _compute_flashmla_metadata(
         self,

@@ -308,6 +308,41 @@ def _native_flashmla():
 
 
 @pytest.mark.skipif(not get_platform().is_sm100, reason="native heads require SM100")
+@pytest.mark.parametrize("rows", [8192, 32768])
+def test_dsa_full_chunk_schedule_reuse(rows):
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.test.kits.dsa_metadata_kit import ROUNDS, inputs, make_backend
+
+    _native_flashmla()
+    seq, req = inputs(*ROUNDS[0])
+    backend = make_backend(ForwardMode.DECODE, seq, req, fusion=False, index_kpool=1)
+    backend.flashmla_kv_num_q_heads_prefill = 12
+    backend.flashmla_kv_num_q_heads = 96
+    backend.dsa_index_topk = 2048
+    backend._flashmla_prefill_cache_rows = rows
+    plan = backend._eager_flashmla_metadata
+
+    lengths = torch.full((rows,), 2048, dtype=torch.int32, device="cuda")
+    first = plan(lengths, ForwardMode.EXTEND)
+    assert plan(lengths[:-1], ForwardMode.EXTEND) is not first
+    assert plan(lengths, ForwardMode.MIXED) is not first
+    assert plan(lengths, ForwardMode.DECODE) is not first
+
+    varied = torch.arange(rows, dtype=torch.int32, device="cuda") % 2049
+    reused = plan(varied, ForwardMode.EXTEND)
+    assert reused is first
+    fresh = backend._compute_flashmla_metadata(varied, seq_len_q=1, num_heads_q=12)
+    # Word 7 is unwritten padding.
+    assert torch.equal(reused.flashmla_metadata[:, :7], fresh.flashmla_metadata[:, :7])
+    assert torch.equal(reused.num_splits, fresh.num_splits)
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        other = plan(torch.ones_like(lengths), ForwardMode.EXTEND)
+        assert other is not first
+        assert plan(torch.zeros_like(lengths), ForwardMode.EXTEND) is other
+
+
+@pytest.mark.skipif(not get_platform().is_sm100, reason="native heads require SM100")
 @pytest.mark.parametrize("heads", [12, 96])
 @pytest.mark.parametrize("batch", [1, 64, 80])
 @pytest.mark.parametrize("mode", ["mixed", "zeros"])
