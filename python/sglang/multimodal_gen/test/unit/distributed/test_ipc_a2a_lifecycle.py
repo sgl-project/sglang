@@ -283,14 +283,13 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
 
 
 @pytest.mark.parametrize(
-    "visible,nvml,sms,peer_pcie,want_pcie,expected_groups,pairs",
+    "visible,nvml,sms,waves,expected_groups,pairs",
     [
         (
             "3,1",
             pynvml.NVML_P2P_STATUS_NOT_SUPPORTED,
             (110, 188),
-            True,
-            1,
+            (1, 1),
             2,
             ((1, 3),),
         ),
@@ -298,19 +297,17 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
             "3,1",
             pynvml.NVML_P2P_STATUS_NOT_SUPPORTED,
             (188, 110),
-            False,
-            1,
+            (1, 2),
             None,
             ((1, 3),),
         ),
-        ("3,1", pynvml.NVML_P2P_STATUS_OK, (110, 188), True, 0, None, ((1, 3),)),
-        ("3,1", pynvml.NVMLError_NotSupported, (188, 188), True, 0, None, ((1, 3),)),
+        ("3,1", pynvml.NVML_P2P_STATUS_OK, (110, 188), (2, 1), None, ((1, 3),)),
+        ("3,1", pynvml.NVMLError_NotSupported, (188, 188), (2, 1), None, ((1, 3),)),
         (
             "MIG-0,MIG-1",
             pynvml.NVML_P2P_STATUS_NOT_SUPPORTED,
             (188, 188),
-            True,
-            0,
+            (2, 1),
             None,
             (),
         ),
@@ -322,8 +319,7 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
                 pynvml.NVML_P2P_STATUS_NOT_SUPPORTED,
             ),
             (188, 188),
-            True,
-            1,
+            (1, 1),
             2,
             ((0, 1), (0, 2), (0, 3)),
         ),
@@ -335,27 +331,27 @@ def test_multi_rank_transport_requires_a_peer_write_that_lands(lands):
                 *(pynvml.NVML_P2P_STATUS_OK,) * 4,
             ),
             (188, 188),
-            True,
-            0,
+            (2, 1),
             None,
             ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)),
         ),
     ],
 )
 def test_multi_rank_tile_floor_follows_topology_and_max_sm(
-    monkeypatch, visible, nvml, sms, peer_pcie, want_pcie, expected_groups, pairs
+    monkeypatch, visible, nvml, sms, waves, expected_groups, pairs
 ):
     """Auto-grouping agrees on the NVLink/PCIe wave floor and group-max SM
     count so heterogeneous-SM or mixed-topology ranks pick the same plan."""
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     local_sms, peer_sms = sms
+    local_waves, peer_waves = waves
     state, world, reduces = IpcA2AMultiState(), len(visible.split(",")), []
 
     def reduce_min(tensor, op, group):
         assert op == torch.distributed.ReduceOp.MIN
         reduces.append(tensor.tolist())
         if tensor.numel() == 3:
-            peer = torch.tensor([1, int(peer_pcie), -peer_sms], dtype=tensor.dtype)
+            peer = torch.as_tensor([1, -peer_waves, -peer_sms], dtype=tensor.dtype)
             tensor.copy_(torch.minimum(tensor, peer))
 
     get_p2p = MagicMock(
@@ -414,7 +410,7 @@ def test_multi_rank_tile_floor_follows_topology_and_max_sm(
     assert get_p2p.call_args_list == [
         call(a, b, pynvml.NVML_P2P_CAPS_INDEX_NVLINK) for a, b in pairs
     ]
-    assert reduces == [[1], [1, want_pcie, -local_sms]]
+    assert reduces == [[1], [1, -local_waves, -local_sms]]
 
 
 @pytest.mark.parametrize(

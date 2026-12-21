@@ -1347,19 +1347,19 @@ def ipc_a2a_multi_ready(group, enabled: bool) -> bool:
         logger.warning("IPC all-to-all (multi-rank) unavailable (%s); using NCCL", e)
         ok = False
     # every member must take the same path, wave floor, and max SM count;
-    # lower to PCIe only when every rank confirmed non-NVLink
+    # MIN over negated floors keeps the conservative group maximum for both
     agreed = torch.tensor(
-        [int(ok), int(IPC_A2A_MULTI.min_waves == _PCIE_MIN_GROUP_WAVES), -sm_count],
+        [int(ok), -IPC_A2A_MULTI.min_waves, -sm_count],
         dtype=torch.int32,
         device="cuda",
     )
     dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
-    all_ok, all_pcie, neg_max_sm = agreed.tolist()
+    all_ok, neg_min_waves, neg_max_sm = agreed.tolist()
     if not all_ok:
         IPC_A2A_MULTI.reset()
         IPC_A2A_MULTI.failed = True
         return False
-    IPC_A2A_MULTI.min_waves = _PCIE_MIN_GROUP_WAVES if all_pcie else _MIN_GROUP_WAVES
+    IPC_A2A_MULTI.min_waves = -neg_min_waves
     IPC_A2A_MULTI.sm_count = -neg_max_sm
     return True
 
