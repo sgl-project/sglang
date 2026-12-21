@@ -97,12 +97,33 @@ class TokenSpaceProcessStrategy:
         }
 
     def process_item(
-        self, modality, item, processor, preprocess_kwargs, **options
+        self,
+        modality,
+        item,
+        processor,
+        preprocess_kwargs,
+        *,
+        features_to_host=False,
+        pixel_values_dtype=None,
+        **options,
     ) -> dict:
-        """Process one loaded media item into its own native fields."""
+        """Process one loaded media item into its own native fields.
+
+        With `features_to_host` the caller moves the fields to the host anyway,
+        float32 pixel values cast to `pixel_values_dtype` when that is set, so a
+        video may return them there, built a bounded piece at a time.
+        """
+        if modality == Modality.VIDEO:
+            return self.process_video(
+                item,
+                processor,
+                preprocess_kwargs,
+                features_to_host=features_to_host,
+                pixel_values_dtype=pixel_values_dtype,
+                **options,
+            )
         process_modality_item = {
             Modality.IMAGE: self.process_image,
-            Modality.VIDEO: self.process_video,
             Modality.AUDIO: self.process_audio,
         }[modality]
         return process_modality_item(item, processor, preprocess_kwargs, **options)
@@ -134,7 +155,16 @@ class TokenSpaceProcessStrategy:
     def process_image(self, image, processor, preprocess_kwargs, **kwargs):
         raise NotImplementedError
 
-    def process_video(self, video, processor, preprocess_kwargs, **kwargs):
+    def process_video(
+        self,
+        video,
+        processor,
+        preprocess_kwargs,
+        *,
+        features_to_host=False,
+        pixel_values_dtype=None,
+        **kwargs,
+    ):
         raise NotImplementedError
 
     def process_audio(self, audio, processor, preprocess_kwargs, **kwargs):
