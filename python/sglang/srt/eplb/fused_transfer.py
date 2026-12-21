@@ -1,0 +1,297 @@
+"""FlashRebalance: fused, peer-grouped, pipelined expert weight transfers on CUDA."""
+
+import hashlib
+import importlib.util
+import logging
+
+import torch
+import torch.distributed as dist
+
+from sglang.srt.eplb.fused_transfer_plan import plan
+
+logger = logging.getLogger(__name__)
+
+
+_MAX_COMPONENTS = 16
+_MAX_LOCALITY_DOMAINS = 8
+
+
+def _is_dense_row_tensor(t, capacity, device):
+    if (
+        capacity <= 0
+        or t.device != device
+        or t.layout != torch.strided
+        or t.ndim < 1
+        or t.is_quantized
+        or t.element_size() not in (1, 2, 4, 8)
+        or t.shape[0] != capacity
+        or t.data_ptr() % 4
+        or t.stride(0) != t[0].numel()
+        or not t[0].nbytes
+        or t[0].nbytes % 4
+        or t.is_conj()
+        or t.is_neg()
+    ):
+        return False
+    # A dense transposed scale can travel in storage order only when
+    # every peer has the same strides. Reject padding and internal overlap.
+    span = 1
+    for stride, size in sorted(zip(t.stride()[1:], t.shape[1:])):
+        if size != 1:
+            if stride != span:
+                return False
+            span *= size
+    return True
+
+
+def _expand_components(tensors, capacity, device):
+    """Expand dense or domain-localized tensors into disjoint dense views."""
+    if capacity <= 0 or not tensors:
+        return None
+    components = []
+    for t in tensors:
+        if _is_dense_row_tensor(t, capacity, device):
+            components.append(t)
+            continue
+        # Support domain-localized expert weights (shape (E, D, ...), e.g.
+        # weights localized across locality domains) where each bank t[:, d] is
+        # dense and separated by >= E * stride(0).
+        if (
+            t.device == device
+            and t.layout == torch.strided
+            and t.ndim >= 3
+            and not t.is_quantized
+            and t.shape[0] == capacity
+            and 1 <= t.shape[1] <= _MAX_LOCALITY_DOMAINS
+            and t.stride(0) > 0
+            and t.stride(1) >= capacity * t.stride(0)
+            and not t.is_conj()
+            and not t.is_neg()
+        ):
+            banks = [t.select(1, d) for d in range(t.shape[1])]
+            if all(_is_dense_row_tensor(b, capacity, device) for b in banks):
+                components.extend(banks)
+                continue
+        return None
+    if not 1 <= len(components) <= _MAX_COMPONENTS:
+        return None
+    # Reject aliased or overlapping component storage so install cannot race.
+    spans = sorted(
+        (c.data_ptr(), c.data_ptr() + capacity * c[0].nbytes) for c in components
+    )
+    for (_, prev_end), (cur_start, _) in zip(spans, spans[1:]):
+        if cur_start < prev_end:
+            return None
+    return components
+
+
+def _wire_format(tensors, capacity, device):
+    """Return a rank-comparable format for plain or domain-localized dense rows."""
+    components = _expand_components(tensors, capacity, device)
+    if components is None:
+        return None
+    return tuple((tuple(c.shape), c.stride(), c.dtype) for c in components)
+
+
+def _storage_rows(tensors):
+    capacity = tensors[0].size(0)
+    device = tensors[0].device
+    components = _expand_components(tensors, capacity, device)
+    assert components is not None
+    # The checked strides guarantee that each row is dense in storage order.
+    return [
+        c.as_strided(
+            (capacity, c.stride(0)), (c.stride(0), 1), c.storage_offset()
+        ).view(torch.int32)
+        for c in components
+    ]
+
+
+def _indices(p, device):
+    indices = torch.tensor(
+        p.src + p.dst + p.incoming, dtype=torch.int64, pin_memory=True
+    ).to(device, non_blocking=True)
+    return indices.split((len(p.src), len(p.dst), len(p.incoming)))
+
+
+def _exchange(p, rank, send, recv):
+    ops = []
+    a = b = 0
+    for peer, (n, m) in enumerate(zip(p.send_counts, p.recv_counts)):
+        if rank == peer:
+            # TODO(yz-wqf): Keep retained experts in their original slots when
+            # building the new layout to avoid these same-rank copies.
+            if n:
+                recv[b : b + m].copy_(send[a : a + n])
+        else:
+            if n:
+                ops.append(dist.P2POp(dist.isend, send[a : a + n], peer))
+            if m:
+                ops.append(dist.P2POp(dist.irecv, recv[b : b + m], peer))
+        a += n
+        b += m
+    return dist.batch_isend_irecv(ops) if ops else []
+
+
+def _run_chunk(weights, old, new, layer_ids, rank, ppn, ready):
+    """Reserve staging for the entire chunk before installing any layer."""
+    from sglang.kernels.ops.moe.eplb_copy_rows import (
+        eplb_copy_rows,
+        packed_row_width,
+    )
+
+    layers = [i for i in layer_ids if not torch.equal(old[i], new[i])]
+    if not layers:
+        return True
+
+    capacity = weights[layers[0]][0].size(0)
+    world = old.size(1) // capacity
+    # Pipeline multi-node chunks with two staging buffers so the next layer's
+    # pack overlaps the previous exchange. Fall back to depth=1 collectively if
+    # depth=2 OOMs on any rank.
+    pipeline = world > ppn and len(layers) > 1
+    plans = [
+        plan(old[i].tolist(), new[i].tolist(), rank, capacity, ppn) for i in layers
+    ]
+    max_rows = max(len(p.src) + sum(p.recv_counts) for p in plans)
+    width = packed_row_width(_storage_rows(weights[layers[0]]))
+    depth = 2 if pipeline else 1
+    workspace = None
+    indices = None
+    try:
+        indices = [_indices(p, ready.device) for p in plans]
+        workspace = torch.empty(
+            (depth, max_rows, width), dtype=torch.int32, device=ready.device
+        )
+    except torch.cuda.OutOfMemoryError:
+        ready.zero_()
+    dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+    if not ready.item():
+        if depth == 2:
+            workspace = None
+            pipeline = False
+            depth = 1
+            ready.fill_(1)
+            try:
+                if indices is None:
+                    indices = [_indices(p, ready.device) for p in plans]
+                workspace = torch.empty(
+                    (1, max_rows, width), dtype=torch.int32, device=ready.device
+                )
+            except torch.cuda.OutOfMemoryError:
+                ready.zero_()
+            dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+            if not ready.item():
+                return False
+        else:
+            return False
+
+    def install(requests, rows, recv, dst, back):
+        for request in requests:
+            request.wait()
+        eplb_copy_rows(rows, recv, dst, back, install=True)
+
+    pending = None
+    for idx, layer in enumerate(layers):
+        p = plans[idx]
+        rows = _storage_rows(weights[layer])
+        buf = workspace[idx % depth]
+        send = buf[: len(p.src)]
+        recv = buf[len(p.src) : len(p.src) + sum(p.recv_counts)]
+        src, dst, back = indices[idx]
+        eplb_copy_rows(rows, send, src, src, install=False)
+        work = _exchange(p, rank, send, recv)
+        if not pipeline:
+            install(work, rows, recv, dst, back)
+            continue
+        # The second buffer lets the next pack overlap the previous exchange.
+        if pending is not None:
+            install(*pending)
+        pending = work, rows, recv, dst, back
+    if pending is not None:
+        install(*pending)
+    return True
+
+
+def _is_supported_runtime(nnodes, layer_ids):
+    """Detect whether the current hardware, backend, and topology support fused transfer."""
+    if (
+        not layer_ids
+        or nnodes < 1
+        or not dist.is_available()
+        or not dist.is_initialized()
+        or dist.get_backend() != "nccl"
+        or not torch.cuda.is_available()
+        or torch.version.hip is not None
+        or importlib.util.find_spec("triton") is None
+    ):
+        return False
+    world = dist.get_world_size()
+    return world >= 2 and world % nnodes == 0
+
+
+def _has_missing_sources(old, new, layer_ids):
+    """Return True if any changed layer requests a logical expert absent from old."""
+    for layer_id in layer_ids:
+        if torch.equal(old[layer_id], new[layer_id]):
+            continue
+        if not set(new[layer_id].tolist()).issubset(old[layer_id].tolist()):
+            return True
+    return False
+
+
+def try_fused_transfer(
+    weights, before, after, layer_ids, nnodes, rank, *, log_metrics=False
+):
+    """Return False only before transfers start, with all ranks taking the same path."""
+    if not _is_supported_runtime(nnodes, layer_ids):
+        return False
+    world = dist.get_world_size()
+    device = torch.device("cuda", torch.cuda.current_device())
+    old = before.physical_to_logical_map_cpu
+    new = after.physical_to_logical_map_cpu
+    capacity = before.num_local_physical_experts
+    fmt = _wire_format(weights[layer_ids[0]], capacity, device)
+    # Metrics can be enabled on just one rank. It must still join the vote.
+    supported = (
+        not log_metrics
+        and rank == dist.get_rank()
+        and before.ep_size == after.ep_size == world
+        and old.shape == new.shape
+        and old.shape[1] == world * capacity
+        and not _has_missing_sources(old, new, layer_ids)
+        and fmt is not None
+        and all(
+            _wire_format(weights[i], capacity, device) == fmt for i in layer_ids[1:]
+        )
+    )
+    # A packed peer buffer requires the same physical layout on both ends.
+    # Decide collectively before the first layer. No fallback is possible
+    # after any weight has moved.
+    digest = hashlib.blake2b(digest_size=8)
+    for x in (old, new):
+        digest.update(x.numpy().tobytes())
+    digest.update(str((list(layer_ids), nnodes)).encode())
+    tag = int.from_bytes(digest.digest(), "little", signed=True)
+    wire = int.from_bytes(
+        hashlib.blake2b(str(fmt).encode(), digest_size=8).digest(),
+        "little",
+        signed=True,
+    )
+    local = torch.tensor([int(supported), tag, wire], dtype=torch.int64, device=device)
+    group = local.new_empty(world * 3)
+    dist.all_gather_into_tensor(group, local)
+    rows = group.view(world, 3).cpu().tolist()
+    if any(t != tag for _, t, _ in rows):
+        raise RuntimeError("Ranks disagree on the expert migration layout")
+    if not all(active and signature == wire for active, _, signature in rows):
+        return False
+    # Reuse the eligibility bit so neither vote needs a fresh CUDA allocation.
+    ready = local[:1]
+    if not _run_chunk(weights, old, new, layer_ids, rank, world // nnodes, ready):
+        return False
+    if rank == 0:
+        logger.info("FlashRebalance: EPLB fused transfer for %d layers", len(layer_ids))
+    # Order the caller's metadata update after all ranks installed the weights.
+    dist.all_reduce(ready)
+    return True
