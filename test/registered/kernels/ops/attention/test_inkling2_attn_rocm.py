@@ -820,7 +820,12 @@ def _ua_backend(**values):
     backend = SimpleNamespace(
         page_size=values.pop("page_size"),
         enable_deterministic=values.pop("enable_deterministic"),
-        forward_metadata=SimpleNamespace(max_extend_len=values.pop("max_extend_len")),
+        forward_metadata=SimpleNamespace(
+            max_extend_len=values.pop("max_extend_len"),
+            custom_mask=values.pop("custom_mask", None),
+            block_boundaries=values.pop("block_boundaries", None),
+        ),
+        dllm_attention=values.pop("dllm_attention", None),
         runner_ids=SimpleNamespace(is_translating=values.pop("is_translating")),
         token_to_kv_pool=SimpleNamespace(dtype=values.pop("kv_dtype")),
     )
@@ -855,6 +860,12 @@ def _ua_backend(**values):
         # the global block table reads req_to_token, untranslated under unified memory
         ({"is_translating": True}, False),
         ({"available": False}, False),
+        # layers the relative-bias extend kernel does not take go to other kernels
+        ({"custom_mask": object()}, False),
+        ({"block_boundaries": object()}, False),
+        ({"dllm_attention": object()}, False),
+        ({"k_scale": object()}, False),
+        ({"window_anchor_at_start": True}, False),
     ],
 )
 @pytest.mark.parametrize("hybrid", [False, True])
@@ -878,7 +889,9 @@ def test_takes_ua_only_at_tested_geometry(monkeypatch, change, takes, hybrid):
     values = dict(is_local=True, num_tp_heads=6, num_tp_kv_heads=1, head_dim=128, d_rel=16,
                   sliding_window_size=1024, ua_proj_t=torch.empty(0), page_size=128,
                   kv_dtype=torch.bfloat16, max_extend_len=4096, enable_deterministic=False,
-                  is_translating=False, gfx95=True, available=True, mode="EXTEND")  # fmt: skip
+                  is_translating=False, gfx95=True, available=True, mode="EXTEND",
+                  custom_mask=None, block_boundaries=None, dllm_attention=None,
+                  k_scale=None, window_anchor_at_start=False)  # fmt: skip
     values.update(change)
     mode = getattr(ForwardMode, values.pop("mode"))
     monkeypatch.setattr(inkling2_attn_hip, "_IS_GFX95", values.pop("gfx95"))
@@ -886,7 +899,8 @@ def test_takes_ua_only_at_tested_geometry(monkeypatch, change, takes, hybrid):
     monkeypatch.setattr(triton_backend_hip, "ua_available", lambda: available)
     backend = _ua_backend(
         **{k: values.pop(k) for k in ("page_size", "kv_dtype", "max_extend_len",
-                                      "enable_deterministic", "is_translating")}
+                                      "enable_deterministic", "is_translating",
+                                      "custom_mask", "block_boundaries", "dllm_attention")}
     )  # fmt: skip
     if hybrid:
         wrapper = object.__new__(HybridLinearAttnBackend)
@@ -899,16 +913,20 @@ def test_takes_ua_only_at_tested_geometry(monkeypatch, change, takes, hybrid):
         values["num_tp_heads"], values["head_dim"], 1.0, values["num_tp_kv_heads"], 0,
         sliding_window_size=sliding_window_size - 1 if values["is_local"] else -1,
     )  # fmt: skip
+    attn.k_scale = values.pop("k_scale")
+    attn.window_anchor_at_start = values.pop("window_anchor_at_start")
     attention = SimpleNamespace(**values)
-    assert inkling2_attn_hip.takes_ua(attention, attn, mode) is takes
+    assert inkling2_attn_hip.takes_ua(attention, attn, mode, object()) is takes
 
 
 @pytest.mark.skipif(not _is_gfx950(), reason="the UA projection is filled on gfx950")
-def test_prepare_loop_refills_ua_proj_t_in_place():
+@pytest.mark.parametrize("eligible", [True, False])
+def test_prepare_loop_refills_ua_proj_t_in_place(monkeypatch, eligible):
     """A weight reload copies into the projection's storage without rebinding it; prepare_loop
     then refreshes the transposed projection the UA fork reads in place, so a captured graph's
     pointer sees the new weights instead of a stale transpose. A direct weight update, which
-    skips prepare_loop, is refused once the transpose exists."""
+    skips prepare_loop, is refused only once a layer that can take the fork has a transpose;
+    layers that cannot (deterministic mode, other geometry, no compiling Gluon) keep it."""
     from types import SimpleNamespace
 
     from sglang.srt.model_executor.model_runner_components.weight_updater import (
@@ -916,6 +934,9 @@ def test_prepare_loop_refills_ua_proj_t_in_place():
     )
     from sglang.srt.models.inkling2 import Inkling2CausalLLM
 
+    monkeypatch.setattr(
+        Inkling2CausalLLM, "_takes_ua_prefill", staticmethod(lambda attention: eligible)
+    )
     proj = torch.nn.Parameter(torch.randn(16, EXT, device="cuda").bfloat16())
     attn = torch.nn.Module()
     attn.rel_logits_proj = SimpleNamespace(proj=proj)
@@ -928,6 +949,10 @@ def test_prepare_loop_refills_ua_proj_t_in_place():
     model.config = SimpleNamespace(loop_config=None)
     assert _direct_weight_update_error(model) is None
     Inkling2CausalLLM.prepare_loop(model)
+    if not eligible:
+        assert attn.ua_proj_t is None
+        assert _direct_weight_update_error(model) is None
+        return
     first = attn.ua_proj_t
     assert first.is_contiguous() and torch.equal(first, proj.data.t())
     assert "load_format='direct'" in _direct_weight_update_error(model)
@@ -935,6 +960,23 @@ def test_prepare_loop_refills_ua_proj_t_in_place():
     Inkling2CausalLLM.prepare_loop(model)
     assert attn.ua_proj_t.data_ptr() == first.data_ptr()
     assert torch.equal(attn.ua_proj_t, proj.data.t())
+
+
+def test_ua_available_falls_back_when_the_fork_fails_to_compile(monkeypatch):
+    """A Gluon that imports but cannot compile the fork is caught at load (the probe), so
+    every layer keeps the relative-bias extend kernel instead of failing the first prefill."""
+    from sglang.kernels.ops.attention import inkling2_ua_hip
+    from sglang.srt.layers.attention import triton_backend_hip
+
+    def fail():
+        raise RuntimeError("gluon compile failed")
+
+    monkeypatch.setattr(inkling2_ua_hip, "compile_probe", fail)
+    triton_backend_hip.ua_available.cache_clear()
+    try:
+        assert triton_backend_hip.ua_available() is False
+    finally:
+        triton_backend_hip.ua_available.cache_clear()
 
 
 def _fp32_out_layer():

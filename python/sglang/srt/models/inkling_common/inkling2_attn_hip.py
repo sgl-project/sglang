@@ -54,7 +54,7 @@ def forward(
             gate_sink=(gate, sinks),
             **verify_kwargs,
         )
-    elif takes_ua(attention, attn, mode):
+    elif takes_ua(attention, attn, mode, r):
         # the UA kernel computes the bias from r and the projection itself (no producer)
         q, k, v, r = attention._prologue(q, k, v, r, sources, positions, forward_batch)
         output = attn(
@@ -88,13 +88,15 @@ def forward(
     return get_parallel().attn_tp_group.all_reduce(output)
 
 
-def takes_ua(attention, attn, mode):
+def takes_ua(attention, attn, mode, rel_bias):
     """Whether a layer's prefill takes the UA-Gluon fork (gfx950, at the geometry ua_supports
     accepts): plain or mixed extends longer than the split-KV verify kernel's limit (it stays
     the choice for short extends), outside deterministic mode and unified-memory id
-    translation, when the fork's kernel imports."""
+    translation, when the fork's kernel compiles, and only where the relative-bias extend
+    kernel would take the layer (the backend sends the others to another kernel)."""
     from sglang.srt.layers.attention.triton_backend_hip import (
         rel_verify_max_extend,
+        takes_rel_extend,
         ua_available,
         ua_supports,
     )
@@ -108,8 +110,11 @@ def takes_ua(attention, attn, mode):
         return False
     backend = get_attn_backend().resolve(mode)
     return (
+        # custom mask, block boundaries, dllm, k_scale and window_anchor_at_start go to other
+        # kernels, which the UA call would reject in check_extend (no sinks reach the backend)
+        takes_rel_extend(backend, rel_bias, None, attn)
         # deterministic mode routes extends to the unified kernel, which reads a compact bias
-        not backend.enable_deterministic
+        and not backend.enable_deterministic
         and backend.forward_metadata.max_extend_len > rel_verify_max_extend()
         # the global layers' block table comes from req_to_token, which holds untranslated ids
         and not backend.runner_ids.is_translating

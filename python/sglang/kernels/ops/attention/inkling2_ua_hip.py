@@ -396,3 +396,38 @@ def ua_global_extend(
     return _launch(q=q, kc=kc, vc=vc, block_table=block_table, seq_lens_k=seq_lens,
                    qo_indptr=qo_indptr, window=-1, rel_bias=None, r=r, proj_t=proj_t,
                    gate=gate, sinks=sinks, scale=scale, o=o, lse=lse, y=y)  # fmt: skip
+
+
+def compile_probe():
+    """Compile and run both UA variants (local window, global) once on a one-request problem,
+    so a Gluon that imports but cannot compile the fork raises here, at load, instead of in the
+    first long prefill."""
+    dev, bf16 = "cuda", torch.bfloat16
+    T, H, D = 8, 6, 128
+    q = torch.zeros(T, H, D, device=dev, dtype=bf16)
+    kv = torch.zeros(PAGE_GLOBAL, 1, D, device=dev, dtype=bf16)
+    r = torch.zeros(T, H, 16, device=dev, dtype=bf16)
+    common = dict(
+        q=q,
+        k_pool=kv,
+        v_pool=kv,
+        qo_indptr=torch.tensor([0, T], device=dev, dtype=torch.int32),
+        seq_lens=torch.tensor([T], device=dev, dtype=torch.int64),
+        r=r,
+        proj_t=torch.zeros(1024, 16, device=dev, dtype=bf16),
+        gate=torch.zeros(T, H * D, device=dev, dtype=bf16),
+        sinks=torch.zeros(T, H, device=dev, dtype=bf16),
+        scale=D**-0.5,
+    )
+    ua_global_extend(
+        block_table=torch.zeros(1, 3, device=dev, dtype=torch.int32), **common
+    )
+    ua_local_extend(
+        k=kv[:T],
+        v=kv[:T],
+        kv_indptr=torch.zeros(2, device=dev, dtype=torch.int32),
+        kv_indices=torch.zeros(0, device=dev, dtype=torch.int64),
+        window=1023,
+        **common,
+    )
+    torch.cuda.synchronize()

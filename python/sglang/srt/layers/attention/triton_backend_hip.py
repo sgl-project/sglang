@@ -382,11 +382,15 @@ def ua_supports(
 
 @functools.cache
 def ua_available() -> bool:
-    """Whether the UA fork's kernel imports (it needs aiter's Triton utilities and Triton's
-    Gluon); without them every layer keeps the relative-bias extend kernel."""
+    """Whether the UA fork's kernel imports and compiles (it needs aiter's Triton utilities
+    and Triton's Gluon); without them every layer keeps the relative-bias extend kernel. The
+    first call compiles both variants on a tiny problem, so call it at load: a pin whose Gluon
+    cannot compile the fork then falls back instead of failing the first long prefill."""
     try:
-        import sglang.kernels.ops.attention.inkling2_ua_gluon_hip  # noqa: F401
-    # an older aiter or Triton can fail at import with other errors than ImportError
+        from sglang.kernels.ops.attention.inkling2_ua_hip import compile_probe
+
+        compile_probe()
+    # an older aiter or Triton can fail at import or compile with other errors than ImportError
     except Exception as e:  # noqa: BLE001
         logger.warning("Inkling2 UA prefill attention unavailable: %r", e)
         return False
