@@ -27,9 +27,6 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import (
     Qwen3VLForConditionalGeneration,
 )
-from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
-    Qwen3VLTextModel as SrtQwen3VLTextModel,
-)
 from sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_qwenimage21 import (
     AutoencoderKLQwenImage21,
 )
@@ -192,17 +189,10 @@ def test_encoder_tp_shards_weights_and_preserves_conditioning(edit):
         (name, tensor[:vocab_size] if name.endswith("embed_tokens.weight") else tensor)
         for name, tensor in reference.state_dict().items()
     )
-    language_model = model.model.language_model
-    for layer in language_model.layers:
+    for layer in model.model.language_model.layers:
         # this rank's q (2 heads), k and v (1 head each) of 16, and gate and up halves
-        if isinstance(language_model, SrtQwen3VLTextModel):
-            assert layer.self_attn.qkv_proj.weight.shape == (64, 64)
-            assert layer.mlp.gate_up_proj.weight.shape == (128, 64)
-        else:
-            # off CUDA the in-tree stack keeps the checkpoint's projections
-            assert layer.self_attn.q_proj.weight.shape == (32, 64)
-            assert layer.self_attn.k_proj.weight.shape == (16, 64)
-            assert layer.mlp.gate_proj.weight.shape == (64, 64)
+        assert layer.self_attn.qkv_proj.weight.shape == (64, 64)
+        assert layer.mlp.gate_up_proj.weight.shape == (128, 64)
     tokens = [1, 7, 8, 8, 8, 8, 6, 3] if edit else [1, 2, 3, 4]
     inputs = _text_inputs(tokens)
     if edit:
@@ -246,20 +236,14 @@ def _update(case, old):
 
 
 def _changed(case, live):
-    fused = isinstance(live.model.language_model, SrtQwen3VLTextModel)
-    qkv = "qkv_proj" if fused else "q_proj"
     split = {
-        f"{_TEXT}layers.0.self_attn.{qkv}.weight",
-        f"{_TEXT}layers.1.mlp.{'gate_up_proj' if fused else 'gate_proj'}.weight",
+        f"{_TEXT}layers.0.self_attn.qkv_proj.weight",
+        f"{_TEXT}layers.1.mlp.gate_up_proj.weight",
     }
     if case == "tied":
-        table = live.model.get_input_embeddings()
-        # srt's padded table may leave this rank only padding rows; the in-tree
-        # one is whole on every rank
-        shard = getattr(table, "shard_indices", None)
-        changed = {f"{_TEXT}embed_tokens.weight"}
-        if shard is not None and not shard.num_org_elements:
-            changed = set()
+        # this rank's slice of the padded table may hold only padding rows
+        shard = live.model.get_input_embeddings().shard_indices
+        changed = {f"{_TEXT}embed_tokens.weight"} if shard.num_org_elements else set()
         if live._lm_head_from_embedding:
             changed.add("lm_head.weight")
         return changed
@@ -267,7 +251,7 @@ def _changed(case, live):
         "split": split,
         "parked": split | {f"{_TEXT}norm.weight"},
         "packed": {f"{_TEXT}layers.0.self_attn.qkv_proj.weight"},
-        "bias": {f"{_TEXT}layers.0.self_attn.{qkv}.bias"},
+        "bias": {f"{_TEXT}layers.0.self_attn.qkv_proj.bias"},
     }[case]
 
 
@@ -313,10 +297,6 @@ def test_live_update_matches_a_fresh_load(case, offloaded):
         old.pop("lm_head.weight", None)
     live = _tp_encoder(config)
     live.load_weights(old.items())
-    if case == "packed" and not isinstance(
-        live.model.language_model, SrtQwen3VLTextModel
-    ):
-        pytest.skip("the in-tree stack has no fused projection")
     new, sent = _update(case, old)
     before = _weights(live)
 
@@ -383,11 +363,10 @@ def test_live_update_that_fails_writes_nothing(offloaded):
         if manager is not None:
             manager.release_all()
             torch.cuda.synchronize()
-    fused = isinstance(live.model.language_model, SrtQwen3VLTextModel)
     changed = {
         name for name, value in before.items() if not torch.equal(after[name], value)
     }
-    assert changed == {_Q.replace(".q_proj.", ".qkv_proj.") if fused else _Q}
+    assert changed == {_Q.replace(".q_proj.", ".qkv_proj.")}
 
 
 @requires_ranks
@@ -405,11 +384,10 @@ def test_live_update_copies_each_ranks_own_tensors(offloaded, dtype):
     live, source = _tp_encoder(config), _tp_encoder(config)
     live.load_weights(old.items())
     source.load_weights(new.items())
-    fused = isinstance(live.model.language_model, SrtQwen3VLTextModel)
     names = {
-        f"{_TEXT}layers.0.self_attn.{'qkv_proj' if fused else 'q_proj'}.weight",
+        f"{_TEXT}layers.0.self_attn.qkv_proj.weight",
         f"{_TEXT}layers.0.self_attn.o_proj.weight",
-        f"{_TEXT}layers.1.mlp.{'gate_up_proj' if fused else 'gate_proj'}.weight",
+        f"{_TEXT}layers.1.mlp.gate_up_proj.weight",
         f"{_TEXT}norm.weight",
         "lm_head.weight",
     }
@@ -441,8 +419,6 @@ def test_live_update_rejects_a_table_shard_whose_head_needs_the_whole_table():
     old = _checkpoint(_reference_encoder(config), config.arch_config.text_config)
     old.pop("lm_head.weight", None)
     live = _tp_encoder(config)
-    if not live._lm_head_from_embedding:
-        pytest.skip("the in-tree stack shares one whole table with the head")
     live.load_weights(old.items())
     table = f"{_TEXT}embed_tokens.weight"
     shard = dict(live.named_parameters())[table].detach() + 1
