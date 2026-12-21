@@ -276,6 +276,46 @@ mod tests {
         assert_eq!(spelled.0.into_text(), flagged.0.into_text());
     }
 
+    /// The `prefix: true` spelling through every renderer that takes
+    /// `messages` out of the request before reading the flag.
+    #[test]
+    fn prefix_spelling_reaches_every_renderer() {
+        let body = "{%- for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor -%}\
+             {%- if add_generation_prompt %}<assistant>{% endif -%}";
+        let none = HashMap::new();
+        for markers in [
+            // GLM-5.3
+            "[gMASK]<sop> Reasoning Effort: <tool_call><arg_key><arg_value>",
+            // MiniMax-M3
+            "<mm:think>",
+            // Qwen3.8
+            "<|im_start|><function=<parameter= preserve_thinking Reasoning effort is set to",
+            // StepFun
+            "<|im_start|>tool_response <im_patch><function=<parameter=",
+            // Beam
+            "<|channel|><rfl:parameter",
+        ] {
+            let template = format!("{{#- {markers} -#}}{body}");
+            let formatter =
+                ChatFormatter::from_tokenizer_config(&json!({ "chat_template": template }))
+                    .unwrap();
+            assert!(
+                !matches!(formatter, ChatFormatter::HuggingFace { .. }),
+                "{markers}"
+            );
+            let body = json!({"model": "m", "messages": trailing("Hel".into()),
+                "continue_final_message": true});
+            let flagged = formatter.render_request(body, &none).unwrap();
+            let mut messages = trailing("Hel".into());
+            messages[1]["prefix"] = json!(true);
+            let body = json!({"model": "m", "messages": messages});
+            let spelled = formatter.render_request(body, &none).unwrap();
+            assert_eq!(flagged.1, "Hel", "{markers}");
+            assert_eq!(spelled.1, flagged.1, "{markers}");
+            assert_eq!(spelled.0.into_text(), flagged.0.into_text(), "{markers}");
+        }
+    }
+
     /// The request's effort and the thinking toggle it implies sit beneath its
     /// own `chat_template_kwargs`; a server default effort wins, as on Python.
     #[test]
