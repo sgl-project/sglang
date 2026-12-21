@@ -569,6 +569,7 @@ def compute_moe_capacity_budget(
             or (
                 resolved_runner == "deep_gemm"
                 and not platform_facts.deepgemm_uses_ue8m0
+                and platform_facts.sm_version != 120
             )
         )
         has_pre_quant_a1 = is_fp8_b128

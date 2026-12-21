@@ -1866,6 +1866,20 @@ class TestModelExecutionShadowIntegration(CustomTestCase):
                 _sm90_platform(has_symm_mem=False),
                 "symmetric memory",
             ),
+            (
+                "num_experts_not_divisible_by_ep",
+                valid_launch,
+                MoeModelFacts(
+                    architecture="Qwen3MoeForCausalLM",
+                    num_experts=62,
+                    top_k=8,
+                    hidden_size=4096,
+                    moe_intermediate_size=1536,
+                    quantization=None,
+                ),
+                sm90,
+                "num_experts divisible by ep_size",
+            ),
         )
         for name, launch, model, platform, expected_substr in bad_cases:
             with self.subTest(case=name):
@@ -1875,6 +1889,48 @@ class TestModelExecutionShadowIntegration(CustomTestCase):
                     any(expected_substr in d for d in plan.diagnostics),
                     f"{name}: {plan.diagnostics}",
                 )
+
+        # SM120 DeepGEMM falls back to BF16 SymmEP dispatch (no FP8 pre-quant
+        # payload), so its active dispatch buffer is smaller than SM90 DeepGEMM's
+        # FP8 recv_q + recv_s + BF16 placeholder payload.
+        dg_launch = MoeLaunch(
+            runner_backend="deep_gemm",
+            a2a_backend="symm_ep",
+            tp_size=4,
+            ep_size=4,
+            moe_tp_size=1,
+            max_running_requests=32,
+            chunked_prefill_size=32,
+            cuda_graph_max_bs=32,
+        )
+        fp8_model = _dsv3_fp8_model()
+        b_sm90 = compute_moe_capacity_budget(
+            dg_launch,
+            fp8_model,
+            MoePlatformFacts(
+                device_type="cuda",
+                sm_version=90,
+                has_deep_gemm=True,
+                has_symm_mem=True,
+                deepgemm_uses_ue8m0=False,
+            ),
+            runner_backend="deep_gemm",
+        )
+        b_sm120 = compute_moe_capacity_budget(
+            dg_launch,
+            fp8_model,
+            MoePlatformFacts(
+                device_type="cuda",
+                sm_version=120,
+                has_deep_gemm=True,
+                has_symm_mem=True,
+                deepgemm_uses_ue8m0=False,
+            ),
+            runner_backend="deep_gemm",
+        )
+        self.assertGreater(
+            b_sm90.active_dispatch_buffer_bytes, b_sm120.active_dispatch_buffer_bytes
+        )
 
 
 if __name__ == "__main__":

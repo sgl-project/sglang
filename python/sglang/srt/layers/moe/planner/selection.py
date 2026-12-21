@@ -367,6 +367,11 @@ def _validate_backend_constraints(
                 "moe_a2a_backend='symm_ep' requires 2 <= ep_size <= 32, "
                 f"got ep_size={launch.ep_size}."
             )
+        elif model_facts.num_experts % launch.ep_size != 0:
+            errors.append(
+                "moe_a2a_backend='symm_ep' requires num_experts divisible by ep_size, "
+                f"got num_experts={model_facts.num_experts}, ep_size={launch.ep_size}."
+            )
         if launch.moe_tp_size != 1:
             errors.append(
                 "moe_a2a_backend='symm_ep' requires moe_tp_size == 1, "
