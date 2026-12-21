@@ -13,7 +13,7 @@ from sglang.kernels.ops.communication.ring_simple import (
     custom_ring_simple,
 )
 
-from .configs.custom_all_reduce_v2 import AllReduceConfig, Range
+from .configs.custom_all_reduce_v2 import OFF, AllReduceConfig, Range, Route
 from .symm_workspace import SymmetricBuffer
 
 logger = logging.getLogger(__name__)
@@ -45,17 +45,12 @@ class RingSimpleAllReduce:
         The plane exists only where the tuned table picks ring_simple; otherwise
         its ranges are cleared so no size selects it.
         """
-        uses_ring = any(
-            h.ring_simple.max_bytes > 0 for h in (config.graph, config.eager)
-        )
+        uses_ring = config.served(Route.RING_SIMPLE).max_bytes > 0
         slot_bytes = 0
         if uses_ring and config.num_ring_simple_channels and buffer_size > 0:
             slot_bytes = (buffer_size // _SLOTS + 15) // 16 * 16
         if not slot_bytes:
-            config = config._replace(
-                graph=config.graph._replace(ring_simple=Range(0, 0)),
-                eager=config.eager._replace(ring_simple=Range(0, 0)),
-            )
+            config = config.replace_ranges({Route.RING_SIMPLE: OFF})
         return config, slot_bytes
 
     @staticmethod
@@ -140,9 +135,7 @@ class HierRingSimpleAllReduce:
         sizes below it, and ring_simple none it covers, so neither plane grows
         for them. Otherwise its ranges are cleared and the table is unchanged.
         """
-        uses_hier_ring = any(
-            h.hier_ring_simple.max_bytes > 0 for h in (config.graph, config.eager)
-        )
+        uses_hier_ring = config.served(Route.HIER_RING_SIMPLE).max_bytes > 0
         pairs = None
         if uses_hier_ring and config.num_ring_simple_channels and buffer_size > 0:
             from .gfx1250_fabric import probe_dpx_pairs
@@ -151,31 +144,24 @@ class HierRingSimpleAllReduce:
             if pairs is not None and len(pairs) < 2:
                 pairs = None
         if pairs is None:
-            return (
-                config._replace(
-                    graph=config.graph._replace(hier_ring_simple=Range(0, 0)),
-                    eager=config.eager._replace(hier_ring_simple=Range(0, 0)),
-                ),
-                None,
-                0,
-            )
+            return config.replace_ranges({Route.HIER_RING_SIMPLE: OFF}), None, 0
 
-        def fit(heuristic):
-            hier = heuristic.hier_ring_simple
-            ring = heuristic.ring_simple
+        def fit(table):
+            hier = table[Route.HIER_RING_SIMPLE]
+            ring = table[Route.RING_SIMPLE]
             if (
                 hier.max_bytes
                 and hier.min_bytes <= ring.min_bytes <= ring.max_bytes <= hier.max_bytes
             ):
-                ring = Range(0, 0)
-            two_shot = heuristic.two_shot_push_threshold
+                ring = OFF
+            two_shot = table[Route.TWO_SHOT_PUSH].max_bytes
             if hier.max_bytes and hier.min_bytes <= two_shot:
                 two_shot = max(hier.min_bytes - 16, 0)
-            return heuristic._replace(
-                ring_simple=ring, two_shot_push_threshold=two_shot
+            return table.replace(
+                {Route.RING_SIMPLE: ring, Route.TWO_SHOT_PUSH: Range(0, two_shot)}
             )
 
-        config = config._replace(graph=fit(config.graph), eager=fit(config.eager))
+        config = config.map_tables(fit)
         slot_bytes = (buffer_size // _SLOTS + 15) // 16 * 16
         return config, pairs, slot_bytes
 

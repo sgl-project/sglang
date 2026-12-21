@@ -61,8 +61,10 @@ from sglang.srt.utils.cuda_vmm_utils import (
 )
 
 from .configs.custom_all_reduce_v2 import (
+    OFF,
     AllReduceConfig,
     Range,
+    Route,
     get_all_reduce_config,
     get_supported_world_sizes,
 )
@@ -77,7 +79,6 @@ from .lamport_two_shot_all_reduce import (
     LamportTwoShotAllReduce,
     agree_on_build,
     build_lamport_two_shot,
-    clear_lamport_ranges,
 )
 from .ring_simple_all_reduce import (
     HIER_RING_SIMPLE_BUFFER_SIZE,
@@ -268,53 +269,55 @@ _EagerPlan = Tuple["Module", str, bool]
 
 
 class AllReduceChoice(NamedTuple):
-    # None when ``use_ring``: ring_simple is not a kernel algo of the communicator
-    algo: Optional[AllReduceAlgo]
+    route: Route
+    # a pull kernel reading graph inputs registered by pointer
     use_graph: bool = False
-    use_multicast: bool = False
-    # hier_2shot_push (ROCm gfx1250 DPX): a 2shot_push split into pair and cross
-    # stages; ``algo`` is TWO_SHOT_PUSH
-    use_hier: bool = False
-    # ring_simple (ROCm gfx1250): RingSimpleAllReduce, not a kernel algo of the
-    # shared communicator; ``algo`` is None. With ``use_hier`` too, it is
-    # hier_ring_simple (partition pairs): HierRingSimpleAllReduce
-    use_ring: bool = False
-    # lamport_two_shot: LamportTwoShotAllReduce, over a buffer of its own; ``algo``
-    # is None
-    use_lamport: bool = False
 
 
-def choose_algo(
+# (kernel, multicast) of the routes the shared communicator runs; the other
+# routes run over buffers of their own
+_KERNEL_ROUTES = {
+    Route.ONE_SHOT_PUSH: (AllReduceAlgo.ONE_SHOT_PUSH, False),
+    Route.TWO_SHOT_PUSH: (AllReduceAlgo.TWO_SHOT_PUSH, False),
+    Route.ONE_SHOT_PULL: (AllReduceAlgo.ONE_SHOT_PULL, False),
+    Route.MC_2SHOT_PULL: (AllReduceAlgo.TWO_SHOT_PULL, True),
+    Route.TWO_SHOT_PULL: (AllReduceAlgo.TWO_SHOT_PULL, False),
+}
+_GRAPH_INPUT_ROUTES = (Route.ONE_SHOT_PULL, Route.TWO_SHOT_PULL)
+
+
+def _precondition_holds(
+    route: Route, nbytes: int, *, can_use_multicast: bool, lamport_eligible: bool
+) -> bool:
+    if route is Route.LAMPORT_TWO_SHOT:
+        return lamport_eligible
+    if route is Route.HIER_2SHOT_PUSH:
+        # the pair halves must stay whole 16 B vectors
+        return nbytes % 32 == 0
+    if route is Route.MC_2SHOT_PULL:
+        return can_use_multicast
+    return True
+
+
+def choose_route(
     config: AllReduceConfig,
     nbytes: int,
     *,
     can_use_graph: bool,
     lamport_eligible: bool = False,
 ) -> Optional[AllReduceChoice]:
-    """The tuned algorithm for an all-reduce of ``nbytes``; None leaves it to NCCL."""
-    # TODO: refactor this along with the config file
-    heuristic = config.graph if can_use_graph else config.eager
-    can_use_multicast = config.num_mc_blocks is not None
-    # Same sum as 1shot_push / 2shot_push, faster where the table gives it a range
-    if lamport_eligible and heuristic.lamport_two_shot.contains(nbytes):
-        return AllReduceChoice(None, use_lamport=True)
-    if nbytes <= heuristic.one_shot_push_threshold:
-        return AllReduceChoice(AllReduceAlgo.ONE_SHOT_PUSH)
-    # the pair halves must stay whole 16 B vectors
-    if nbytes % 32 == 0 and heuristic.hier_2shot_push.contains(nbytes):
-        return AllReduceChoice(AllReduceAlgo.TWO_SHOT_PUSH, use_hier=True)
-    if heuristic.hier_ring_simple.contains(nbytes):
-        return AllReduceChoice(None, use_hier=True, use_ring=True)
-    if nbytes <= heuristic.two_shot_push_threshold:
-        return AllReduceChoice(AllReduceAlgo.TWO_SHOT_PUSH)
-    if nbytes <= heuristic.one_shot_pull_threshold:
-        return AllReduceChoice(AllReduceAlgo.ONE_SHOT_PULL, use_graph=can_use_graph)
-    if can_use_multicast and heuristic.mc.contains(nbytes):
-        return AllReduceChoice(AllReduceAlgo.TWO_SHOT_PULL, use_multicast=True)
-    if nbytes <= heuristic.two_shot_pull_threshold:
-        return AllReduceChoice(AllReduceAlgo.TWO_SHOT_PULL, use_graph=can_use_graph)
-    if heuristic.ring_simple.contains(nbytes):
-        return AllReduceChoice(None, use_ring=True)
+    """The tuned route for an all-reduce of ``nbytes``; None leaves it to NCCL."""
+    table = config.graph if can_use_graph else config.eager
+    for route, (min_bytes, max_bytes) in table.items():
+        if min_bytes <= nbytes <= max_bytes and _precondition_holds(
+            route,
+            nbytes,
+            can_use_multicast=config.num_mc_blocks is not None,
+            lamport_eligible=lamport_eligible,
+        ):
+            return AllReduceChoice(
+                route, use_graph=can_use_graph and route in _GRAPH_INPUT_ROUTES
+            )
     return None
 
 
@@ -410,20 +413,17 @@ class CustomAllReduceV2:
         if _FORCE_PUSH_SIZE_KB is not None:
             max_push_size = int(_FORCE_PUSH_SIZE_KB) * 1024
 
-        def force_thresholds(heuristic):
-            # forced sizes bypass the tuned NCCL-crossover heuristics: lift
-            # each direction's ceiling to the forced workspace capacity (the
-            # clip() below only ever lowers thresholds)
-            if _FORCE_PULL_SIZE_KB is not None:
-                heuristic = heuristic._replace(two_shot_pull_threshold=max_pull_size)
-            if _FORCE_PUSH_SIZE_KB is not None:
-                heuristic = heuristic._replace(one_shot_push_threshold=max_push_size)
-            return heuristic
-
-        base_config = base_config._replace(
-            graph=force_thresholds(base_config.graph),
-            eager=force_thresholds(base_config.eager),
-        )
+        # forced sizes bypass the tuned NCCL-crossover ranges: lift each
+        # direction's ceiling to the forced workspace capacity (the clip()
+        # below only ever lowers them)
+        if _FORCE_PULL_SIZE_KB is not None:
+            base_config = base_config.replace_ranges(
+                {Route.TWO_SHOT_PULL: Range(0, max_pull_size)}
+            )
+        if _FORCE_PUSH_SIZE_KB is not None:
+            base_config = base_config.replace_ranges(
+                {Route.ONE_SHOT_PUSH: Range(0, max_push_size)}
+            )
         # Zero on either pull knob opts out of the pull half entirely: no
         # pull plane at all, and every pull algo disabled below by clipping
         # its threshold to 0. Push-only callers (the fused qk-norm instances)
@@ -570,8 +570,8 @@ class CustomAllReduceV2:
             )
             max_blocks, reason = agree_on_build(results)
             if reason is not None:
-                self.config = clear_lamport_ranges(self.config)
-                served = Range(0, 0)
+                self.config = self.config.replace_ranges({Route.LAMPORT_TWO_SHOT: OFF})
+                served = OFF
         if reason is not None and self.rank == 0:
             logger.info("Custom all-reduce v2 lamport_two_shot not used: %s", reason)
         if served.max_bytes == 0:
@@ -626,12 +626,8 @@ class CustomAllReduceV2:
         if not self._has_pull:
             return
 
-        def uncap(heuristic):
-            return heuristic._replace(two_shot_pull_threshold=self._max_pull_size)
-
-        self.config = self.config._replace(
-            graph=uncap(self.config.graph),
-            eager=uncap(self.config.eager),
+        self.config = self.config.replace_ranges(
+            {Route.TWO_SHOT_PULL: Range(0, self._max_pull_size)}
         )
 
     def _zero_copy_inputs(self) -> bool:
@@ -662,7 +658,7 @@ class CustomAllReduceV2:
         if not self._zero_copy_inputs():
             return self._eager_plan(inp_size, inp.dtype) is not None
         return (
-            choose_algo(
+            choose_route(
                 self.config,
                 inp_size,
                 can_use_graph=self._can_use_graph(),
@@ -683,7 +679,7 @@ class CustomAllReduceV2:
         """The launch an eager all-reduce of this size takes, resolved once."""
         key = (nbytes, dtype)
         if key not in self._eager_plan_cache:
-            choice = choose_algo(
+            choice = choose_route(
                 self.config,
                 nbytes,
                 can_use_graph=False,
@@ -691,24 +687,15 @@ class CustomAllReduceV2:
             )
             if choice is None:
                 self._eager_plan_cache[key] = None
-            elif choice.use_lamport:
-                # runs over its own buffer
-                self._eager_plan_cache[key] = (None, "lamport_two_shot", False)
-            elif choice.use_hier and choice.use_ring:
-                # runs over its own hier ring plane
-                self._eager_plan_cache[key] = (None, "hier_ring_simple", False)
-            elif choice.use_hier:
-                # runs over the pair and cross planes, not one module
-                self._eager_plan_cache[key] = (None, "hier_2shot_push", False)
-            elif choice.use_ring:
-                # runs over its own ring plane
-                self._eager_plan_cache[key] = (None, "ring_simple", False)
-            else:
+            elif choice.route in _KERNEL_ROUTES:
+                algo, use_multicast = _KERNEL_ROUTES[choice.route]
                 self._eager_plan_cache[key] = (
                     get_all_reduce_module(dtype, self.world_size),
-                    choice.algo.algo_name,
-                    choice.use_multicast,
+                    algo.algo_name,
+                    use_multicast,
                 )
+            else:
+                self._eager_plan_cache[key] = (None, choice.route.value, False)
         return self._eager_plan_cache[key]
 
     # ------------------------------------------------------------------
@@ -721,16 +708,20 @@ class CustomAllReduceV2:
             return False
         if self.forced_algo is not None:
             return self.forced_algo == AllReduceAlgo.ONE_SHOT_PUSH
-        choice = choose_algo(self.config, nbytes, can_use_graph=self._can_use_graph())
-        return choice is not None and choice.algo == AllReduceAlgo.ONE_SHOT_PUSH
+        choice = choose_route(self.config, nbytes, can_use_graph=self._can_use_graph())
+        return choice is not None and choice.route is Route.ONE_SHOT_PUSH
 
     def uses_two_shot_push(self, nbytes: int) -> bool:
         if self.disabled or nbytes <= 0 or nbytes % 16:
             return False
         if self.forced_algo is not None:
             return self.forced_algo == AllReduceAlgo.TWO_SHOT_PUSH
-        choice = choose_algo(self.config, nbytes, can_use_graph=self._can_use_graph())
-        return choice is not None and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH
+        choice = choose_route(self.config, nbytes, can_use_graph=self._can_use_graph())
+        # hier_2shot_push runs the 2shot_push stages on DPX pairs
+        return choice is not None and choice.route in (
+            Route.TWO_SHOT_PUSH,
+            Route.HIER_2SHOT_PUSH,
+        )
 
     # ------------------------------------------------------------------
     # All-gather (gfx1250 SPX): the hooks GroupCoordinator._all_gather_into_tensor
@@ -787,36 +778,26 @@ class CustomAllReduceV2:
             assert plan is not None, f"No config for {nbytes = }"
             module, algo_name, use_multicast = plan
             if module is None:
-                staged = {
-                    "ring_simple": self._ring,
-                    "hier_ring_simple": self._hier_ring,
-                    "lamport_two_shot": self._lamport,
-                }.get(algo_name, self._hier)
-                return staged.all_reduce(input)
+                return self._own_buffer_backend(Route(algo_name)).all_reduce(input)
             out = module.all_reduce(self.obj, input, algo_name, None, use_multicast)
             return out if isinstance(out, torch.Tensor) else torch.from_dlpack(out)
         if self.forced_algo is not None:
             # TODO: enhance this override pattern
             algo = self.forced_algo
             use_graph = self._can_use_graph() and not algo.is_push()
-            use_multicast = use_hier = use_ring = use_lamport = False
+            use_multicast = False
         else:
-            choice = choose_algo(
+            choice = choose_route(
                 self.config,
                 nbytes,
                 can_use_graph=self._can_use_graph(),
                 lamport_eligible=self._lamport_eligible(nbytes, input.dtype),
             )
             assert choice is not None, f"No algorithm for {nbytes = }"
-            algo, use_graph, use_multicast, use_hier, use_ring, use_lamport = choice
-        if use_lamport:
-            return self._lamport.all_reduce(input)
-        if use_hier and use_ring:
-            return self._hier_ring.all_reduce(input)
-        if use_hier:
-            return self._hier.all_reduce(input)
-        if use_ring:
-            return self._ring.all_reduce(input)
+            if choice.route not in _KERNEL_ROUTES:
+                return self._own_buffer_backend(choice.route).all_reduce(input)
+            algo, use_multicast = _KERNEL_ROUTES[choice.route]
+            use_graph = choice.use_graph
         graph_row = self._allocate_graph_row(input, nbytes) if use_graph else None
         return custom_all_reduce(
             self.obj,
@@ -825,6 +806,14 @@ class CustomAllReduceV2:
             graph_params=graph_row,
             use_multicast=use_multicast,
         )
+
+    def _own_buffer_backend(self, route: Route):
+        return {
+            Route.LAMPORT_TWO_SHOT: self._lamport,
+            Route.HIER_2SHOT_PUSH: self._hier,
+            Route.HIER_RING_SIMPLE: self._hier_ring,
+            Route.RING_SIMPLE: self._ring,
+        }[route]
 
     def fused_allreduce_rmsnorm(
         self,
@@ -877,14 +866,15 @@ class CustomAllReduceV2:
         if self.forced_algo is not None:
             algo = self.forced_algo
         else:
-            choice = choose_algo(
+            choice = choose_route(
                 self.config, nbytes, can_use_graph=self._can_use_graph()
             )
-            # hier_2shot_push also reports TWO_SHOT_PUSH; on partition pairs its
-            # pair + cross stages beat the flat 2shot_push this kernel runs
-            if choice is None or choice.use_hier or choice.algo is None:
-                return None
-            if not choice.algo.is_push():
+            # not hier_2shot_push: on partition pairs its pair + cross stages
+            # beat the flat 2shot_push this kernel runs
+            if choice is None or choice.route not in (
+                Route.ONE_SHOT_PUSH,
+                Route.TWO_SHOT_PUSH,
+            ):
                 return None
             small_tp_max = _FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES.get(self.world_size)
             if small_tp_max is not None:
