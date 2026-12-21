@@ -914,20 +914,9 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         )
 
         input_ids = input_ids.flatten()
-        if _glm4v_uses_mrope(self.hf_config):
-            mrope_positions, mrope_position_delta = (
-                MRotaryEmbedding.get_rope_index_glm4v(
-                    input_ids=input_ids.unsqueeze(0),
-                    hf_config=self.hf_config,
-                    image_grid_thw=getattr(ret, "image_grid_thw", None),
-                    video_grid_thw=getattr(ret, "video_grid_thw", None),
-                    attention_mask=getattr(ret, "attention_mask", None),
-                )
-            )
-            mrope_positions = mrope_positions.squeeze(1)
-        else:
-            mrope_positions = None
-            mrope_position_delta = None
+        mrope_positions, mrope_position_delta = self.compute_mrope_positions(
+            input_ids.tolist(), mm_items
+        )
 
         return MultimodalProcessorOutput(
             input_ids=input_ids.tolist(),
