@@ -169,6 +169,9 @@ class TestDeepSeekOCR2OlmBenchXeon(CustomTestCase):
         )
         empty_splits = [s for s, r in results.items() if r.get("total_tests", 0) == 0]
         self.assertEqual(empty_splits, [], f"Splits scored 0 tests: {empty_splits}")
+        self.assertGreater(
+            total_samples, 0, f"olmOCR-bench evaluated 0 samples for {self.model}"
+        )
         self.assertLessEqual(
             total_errored / total_samples,
             self.max_error_rate,

@@ -115,6 +115,7 @@ jobs:
 
       - name: Download olmOCR-bench dataset (for test_deepseek_ocr_2_olmbench)
         timeout-minutes: 30
+        continue-on-error: true
         run: |
           # PyMuPDF renders the bench PDFs; bench_sglang.py errors every sample without it.
           docker exec ci_sglang_${{ matrix.name }} bash -c '
