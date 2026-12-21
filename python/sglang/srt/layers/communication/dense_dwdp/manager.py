@@ -60,6 +60,7 @@ def _block_fp8_block_size(proj) -> Optional[Tuple[int, int]]:
         not getattr(qm, "block_quant", False)
         or not getattr(qm, "is_checkpoint_fp8_serialized", False)
         or getattr(qm, "use_mxfp8", False)
+        or getattr(qm, "block_fp8_as_mxfp8", False)
         or getattr(qm, "convert_mxfp8_to_block", False)
         or getattr(qm, "use_marlin", False)
         or getattr(qm, "use_npu_block_fp8", False)

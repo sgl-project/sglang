@@ -44,6 +44,7 @@ class _FakeFp8Method(Fp8LinearMethod):
         weight_block_size=(128, 128),
         is_checkpoint_fp8_serialized: bool = True,
         use_mxfp8: bool = False,
+        block_fp8_as_mxfp8: bool = False,
         convert_mxfp8_to_block: bool = False,
         use_marlin: bool = False,
         use_npu_block_fp8: bool = False,
@@ -53,6 +54,7 @@ class _FakeFp8Method(Fp8LinearMethod):
         self.weight_block_size = list(weight_block_size) if weight_block_size else None
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
         self.use_mxfp8 = use_mxfp8
+        self.block_fp8_as_mxfp8 = block_fp8_as_mxfp8
         self.convert_mxfp8_to_block = convert_mxfp8_to_block
         self.use_marlin = use_marlin
         self.use_npu_block_fp8 = use_npu_block_fp8
@@ -1337,6 +1339,34 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             )
         self.assertEqual(mla_pf.waits, [1, 1])
         self.assertEqual(mla_pf.wait_issued_calls, 2)
+
+    def test_block_fp8_as_mxfp8_rejected_and_dwdp_managed_sets_mxfp8_ready_false(self):
+        # block_fp8_as_mxfp8 converts weight_scale_inv into a separate MXFP8 view
+        # during process_weights_after_loading_block_quant; Dense DWDP must skip
+        # it rather than leaving layer.block_fp8_mxfp8_ready uninitialized.
+        mxfp8_view_proj = _FakeLinear(
+            512,
+            512,
+            dtype=torch.float8_e4m3fn,
+            quant_method=_FakeFp8Method(block_fp8_as_mxfp8=True),
+            with_scale=True,
+        )
+        self.assertIsNone(_block_fp8_block_size(mxfp8_view_proj))
+
+        # Defensively, process_weights_after_loading_block_quant must still
+        # initialize layer.block_fp8_mxfp8_ready = False on _dwdp_managed_weight
+        # layers so apply() never raises AttributeError.
+        managed = _FakeLinear(
+            512,
+            512,
+            dtype=torch.float8_e4m3fn,
+            quant_method=_FakeFp8Method(block_fp8_as_mxfp8=True),
+            with_scale=True,
+        )
+        managed._dwdp_managed_weight = True
+        managed.quant_method.process_weights_after_loading_block_quant(managed)
+        self.assertFalse(managed.small_m_w8a16)
+        self.assertFalse(managed.block_fp8_mxfp8_ready)
 
 
 if __name__ == "__main__":

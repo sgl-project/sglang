@@ -845,6 +845,7 @@ class Fp8LinearMethod(LinearMethodBase):
         if getattr(layer, "_dwdp_managed_weight", False):
             # Dense DWDP aliases layer.weight to a shared rotating gather slot that
             # is unpopulated at load time; leave slot storage and scales untouched.
+            layer.block_fp8_mxfp8_ready = False
             if hasattr(layer, "_block_fp8_bf16_weight"):
                 layer._block_fp8_bf16_weight = None
             return
