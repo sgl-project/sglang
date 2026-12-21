@@ -45,6 +45,10 @@ class TestDFlashDPAdmission(CustomTestCase):
         self.assertIsNone(args.speculative_num_steps)
         self.assertEqual(resolution_result(args, "speculative_num_steps"), 1)
 
+    def test_zero_draft_tokens_rejected_at_startup(self):
+        with self.assertRaisesRegex(ValueError, "--speculative-num-draft-tokens"):
+            _handle_dflash(self._args(speculative_num_draft_tokens=0))
+
     def test_incompatible_cuda_dp_layouts_fail(self):
         for fields, message in [
             ({"enable_dp_lm_head": False}, "enable-dp-lm-head"),

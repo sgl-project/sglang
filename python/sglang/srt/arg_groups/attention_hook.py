@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
     resolving_view,
+    supports_trtllm_mha,
     use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import (
@@ -205,9 +206,7 @@ def handle_attention_backend_compatibility(server_args: Any):
 
     prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
     if "trtllm_mha" in (prefill_backend, decode_backend):
-        if prefill_backend == "trtllm_mha" and not (
-            get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
-        ):
+        if prefill_backend == "trtllm_mha" and not supports_trtllm_mha():
             raise ValueError(
                 "TRTLLM MHA backend for prefill requires Hopper (SM90), Blackwell (SM100), or SM120 GPUs. "
                 "Please use a different prefill backend."
@@ -227,9 +226,7 @@ def handle_attention_backend_compatibility(server_args: Any):
                 "TRTLLM FMHAv2 prefill on SM120 does not support "
                 "fp8_e4m3 KV cache or skip-softmax."
             )
-        if decode_backend == "trtllm_mha" and not (
-            get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
-        ):
+        if decode_backend == "trtllm_mha" and not supports_trtllm_mha():
             raise ValueError(
                 "TRTLLM MHA backend for decode is only supported on Hopper (SM90), Blackwell (SM100) and (SM120) GPUs. Please use a different decode backend."
             )

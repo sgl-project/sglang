@@ -17,6 +17,7 @@ from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolved_view,
     resolving_view,
+    supports_trtllm_mha,
 )
 from sglang.srt.arg_groups.overrides import (
     _speculative_moe_runner_default,
@@ -480,6 +481,11 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             server_args,
             "_handle_dflash",
             speculative_num_draft_tokens=inferred_block_size,
+        )
+    elif int(cfg.speculative_num_draft_tokens) <= 0:
+        raise ValueError(
+            "DFLASH requires --speculative-num-draft-tokens to be positive, "
+            f"got {cfg.speculative_num_draft_tokens}."
         )
 
     if cfg.speculative_draft_window_size is not None:
@@ -1210,6 +1216,8 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
             return current_platform.supports_speculative_draft_attention_backend(
                 "DFLASH", backend
             )
+        if backend == "trtllm_mha":
+            return supports_trtllm_mha()
         if backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
             # trtllm_mla has no bidirectional mask: taken only when named.
             if (

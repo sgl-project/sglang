@@ -100,6 +100,26 @@ class _TextModel:
         raise AssertionError("a model without warmup items must not be called")
 
 
+class TestHTTPVisionWarmup(CustomTestCase):
+    def test_image_limit_controls_warmup(self):
+        from sglang.srt.entrypoints.http_server import _is_vlm_warmup_model
+        from sglang.srt.runtime_context import get_context
+
+        for limits, expected in (
+            ({"image": 0, "video": 1}, False),
+            ({"image": 1}, True),
+            ({"video": 0}, True),
+            (None, True),
+        ):
+            with (
+                self.subTest(limits=limits),
+                get_context().override_server_args(limit_mm_data_per_request=limits),
+            ):
+                self.assertEqual(
+                    _is_vlm_warmup_model({"has_image_understanding": True}), expected
+                )
+
+
 class TestWarmupVisionEncoder(CustomTestCase):
     def _calls(self, model, *, attn_tp_size=4, num_dp_ranks=1, skip=False):
         parallel = SimpleNamespace(attn_tp_size=attn_tp_size, num_dp_ranks=num_dp_ranks)

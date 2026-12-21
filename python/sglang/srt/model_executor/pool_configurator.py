@@ -1508,6 +1508,15 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
             full_tokens = (
                 int((available_bytes - fixed_swa_bytes) // full_cell_size) // page_size
             ) * page_size
+            if not self._enable_unified_memory and full_tokens < swa_tokens:
+                # Each SWA slot needs a full slot. Below the request cap, size
+                # both pools together, as in calculate_pool_sizes_from_max_tokens.
+                pair_bytes = full_cell_size + self._swa_cell_bytes()
+                paired = int(available_bytes // (pair_bytes * page_size)) * page_size
+                # Keep the original split if shrinking SWA would cross the
+                # prefill admission floor (see validate_swa_pool_size).
+                if paired > self._sliding_window_size + page_size:
+                    full_tokens = swa_tokens = paired
         if full_tokens <= 0:
             raise RuntimeError(
                 f"SWA pool cap ({swa_tokens} tokens, "

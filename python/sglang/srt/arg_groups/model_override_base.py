@@ -334,6 +334,11 @@ def _forces_eagle_topk_one(speculative_algorithm: str) -> bool:
     return str(speculative_algorithm).upper() == SpeculativeAlgorithm.DFLASH.name
 
 
+def supports_trtllm_mha() -> bool:
+    platform = get_platform()
+    return platform.is_sm90 or platform.is_sm100 or platform.is_sm120
+
+
 # Head dims (qk == vo) that trtllm-gen ships paged-KV kernels for on SM100/SM103,
 # in both phases. Context also has 80; decode does not. flashinfer-ai/flashinfer#9900.
 _TRTLLM_GEN_MHA_HEAD_DIMS = (64, 128, 256, 512)
