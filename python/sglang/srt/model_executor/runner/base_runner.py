@@ -398,8 +398,11 @@ class BaseRunner(ABC):
 
         from sglang.srt.layers.dcp import init_dcp_push_combine
 
+        model_config = self.model_runner.model_config
         init_dcp_push_combine(
-            parallel.dcp_group, self.model_runner.model_config.num_attention_heads
+            parallel.dcp_group,
+            model_config.num_attention_heads,
+            head_dim=model_config.v_head_dim or 128,
         )
 
     def _finalize_symm_workspaces(self):

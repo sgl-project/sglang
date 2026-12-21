@@ -27,13 +27,22 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.communication.all_reduce import Communicator
 
 HEAD_DIM = 128
-# Push slot bytes per (row, local head): the bf16 payload and one 16 B LSE word.
-SLOT_BYTES_PER_ROW = HEAD_DIM * 2 + 16
+# A row group carries 16 B of payload per lane plus the LSE lane: 32 lanes on
+# CUDA, 64 on ROCm.
+HEAD_DIMS = (128, 256) if torch.version.hip else (128,)
+
+
+def slot_bytes_per_row(head_dim: int = HEAD_DIM) -> int:
+    """Push slot bytes per (row, local head): the bf16 payload and one 16 B LSE word."""
+    return head_dim * 2 + 16
+
+
+SLOT_BYTES_PER_ROW = slot_bytes_per_row()
 
 
 @cache_once
-def _jit_module(world_size: int) -> Module:
-    args = make_cpp_args(world_size, is_arch_support_pdl())
+def _jit_module(world_size: int, head_dim: int) -> Module:
+    args = make_cpp_args(world_size, head_dim, is_arch_support_pdl())
     return load_jit(
         "dcp_push_combine",
         *args,
@@ -65,7 +74,7 @@ def _push_combine_op(
     out: torch.Tensor,
     lse_base_e: bool,
 ) -> None:
-    _jit_module(world_size).run(_COMMS.get(world_size), v, lse, out, lse_base_e)
+    _jit_module(world_size, v.shape[-1]).run(_COMMS.get(world_size), v, lse, out, lse_base_e)
 
 
 def dcp_push_combine(
@@ -75,11 +84,11 @@ def dcp_push_combine(
     *,
     is_lse_base_on_e: bool = True,
 ) -> torch.Tensor:
-    """Combine DCP partials ``v`` [B, H, 128] bf16 with LSE ``lse`` [B, H] fp32
-    across the ``world_size`` ranks of the registered communicator; returns this
-    rank's heads as [B, H / world_size * 128] bf16."""
+    """Combine DCP partials ``v`` [B, H, D] bf16 (D in ``HEAD_DIMS``) with LSE
+    ``lse`` [B, H] fp32 across the ``world_size`` ranks of the registered
+    communicator; returns this rank's heads as [B, H / world_size * D] bf16."""
     batch, num_heads, head_dim = v.shape
-    assert head_dim == HEAD_DIM and num_heads % world_size == 0
-    out = v.new_empty((batch, num_heads // world_size * HEAD_DIM))
+    assert head_dim in HEAD_DIMS and num_heads % world_size == 0
+    out = v.new_empty((batch, num_heads // world_size * head_dim))
     _push_combine_op(world_size, v, lse, out, is_lse_base_on_e)
     return out
