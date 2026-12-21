@@ -1653,21 +1653,43 @@ def _attention_backend_fa3_fp8_fallback(view: Any) -> dict:
 
 @register_post_process
 def _attention_backend_flashinfer_head_dim_fallback(view: Any) -> dict:
-    if attention_backends_of(view)[0] != "flashinfer":
+    prefill_backend, decode_backend = attention_backends_of(view)
+    needs_prefill_fallback = prefill_backend == "flashinfer"
+    needs_verify_fallback = (
+        decode_backend == "flashinfer"
+        and getattr(view, "speculative_algorithm", None) is not None
+        and getattr(view, "speculative_attention_mode", "prefill") == "decode"
+    )
+    if not (needs_prefill_fallback or needs_verify_fallback):
         return {}
     if _deterministic_flashinfer_serves_head_dims(view):
         return {}
     model_config = model_config_of(view)
-    logger.warning(
-        "FlashInfer FA2 prefill does not support head_dim=%s "
-        "(v_head_dim=%s, swa_head_dim=%s, swa_v_head_dim=%s); "
-        "falling back to triton for prefill.",
-        model_config.head_dim,
-        model_config.v_head_dim,
-        model_config.swa_head_dim,
-        model_config.swa_v_head_dim,
-    )
-    return {"prefill_attention_backend": "triton"}
+    overrides: Dict[str, Any] = {}
+    if needs_prefill_fallback:
+        logger.warning(
+            "FlashInfer FA2 prefill does not support head_dim=%s "
+            "(v_head_dim=%s, swa_head_dim=%s, swa_v_head_dim=%s); "
+            "falling back to triton for prefill.",
+            model_config.head_dim,
+            model_config.v_head_dim,
+            model_config.swa_head_dim,
+            model_config.swa_v_head_dim,
+        )
+        overrides["prefill_attention_backend"] = "triton"
+    if needs_verify_fallback:
+        logger.warning(
+            "FlashInfer FA2 prefill does not support head_dim=%s "
+            "(v_head_dim=%s, swa_head_dim=%s, swa_v_head_dim=%s); "
+            "overriding --speculative-attention-mode=decode to prefill so "
+            "target verify avoids FlashInfer.",
+            model_config.head_dim,
+            model_config.v_head_dim,
+            model_config.swa_head_dim,
+            model_config.swa_v_head_dim,
+        )
+        overrides["speculative_attention_mode"] = "prefill"
+    return overrides
 
 
 @register_post_process

@@ -6902,9 +6902,7 @@ class TestFlashInferHeadDim32Fallback(CustomTestCase):
             attention_backend="flashinfer",
         )
         self.assertEqual(resolution_result(args, "attention_backend"), "flashinfer")
-        self.assertEqual(
-            resolution_result(args, "prefill_attention_backend"), "triton"
-        )
+        self.assertEqual(resolution_result(args, "prefill_attention_backend"), "triton")
         self.assertIsNone(resolution_result(args, "decode_attention_backend"))
 
         split_args = self._resolve_bert_args(
@@ -6935,10 +6933,136 @@ class TestFlashInferHeadDim32Fallback(CustomTestCase):
             prefill_attention_backend="triton",
         )
         self.assertEqual(resolution_result(args, "attention_backend"), "flashinfer")
-        self.assertEqual(
-            resolution_result(args, "prefill_attention_backend"), "triton"
-        )
+        self.assertEqual(resolution_result(args, "prefill_attention_backend"), "triton")
         self.assertIsNone(resolution_result(args, "decode_attention_backend"))
+
+    def test_speculative_decode_mode_routes_verify_off_flashinfer(self):
+        # Unsupported head_dim=96 with --speculative-attention-mode decode would
+        # otherwise route TARGET_VERIFY through FlashInfer's FA2 prefill wrapper
+        # via the decode backend.
+        for kwargs, expected_prefill in (
+            ({"attention_backend": "flashinfer"}, "triton"),
+            (
+                {
+                    "attention_backend": "flashinfer",
+                    "prefill_attention_backend": "triton",
+                },
+                "triton",
+            ),
+            (
+                {
+                    "attention_backend": "triton",
+                    "decode_attention_backend": "flashinfer",
+                },
+                None,
+            ),
+        ):
+            with self.subTest(**kwargs):
+                args = self._resolve_bert_args(
+                    hidden_size=1152,
+                    num_attention_heads=12,
+                    is_embedding=False,
+                    speculative_algorithm="NGRAM",
+                    speculative_attention_mode="decode",
+                    **kwargs,
+                )
+                self.assertEqual(
+                    resolution_result(args, "prefill_attention_backend"),
+                    expected_prefill,
+                )
+                self.assertEqual(
+                    resolution_result(args, "speculative_attention_mode"),
+                    "prefill",
+                )
+
+        # Supported head_dim=64 keeps speculative_attention_mode="decode".
+        supported = self._resolve_bert_args(
+            hidden_size=768,
+            num_attention_heads=12,
+            is_embedding=False,
+            attention_backend="flashinfer",
+            speculative_algorithm="NGRAM",
+            speculative_attention_mode="decode",
+        )
+        self.assertEqual(
+            resolution_result(supported, "speculative_attention_mode"), "decode"
+        )
+
+        # Unsupported head_dim=96 with triton decode keeps speculative_attention_mode="decode".
+        triton_decode = self._resolve_bert_args(
+            hidden_size=1152,
+            num_attention_heads=12,
+            is_embedding=False,
+            attention_backend="flashinfer",
+            decode_attention_backend="triton",
+            speculative_algorithm="NGRAM",
+            speculative_attention_mode="decode",
+        )
+        self.assertEqual(
+            resolution_result(triton_decode, "prefill_attention_backend"), "triton"
+        )
+        self.assertEqual(
+            resolution_result(triton_decode, "speculative_attention_mode"), "decode"
+        )
+
+    def test_ngram_page_size_validates_verify_backend(self):
+        # Unsupported head_dim=96 falls back to triton for prefill/verify, so
+        # NGRAM with topk>1 and page_size>1 must be rejected even when global
+        # attention_backend stays flashinfer.
+        for mode in ("prefill", "decode"):
+            with (
+                self.subTest(head_dim=96, mode=mode),
+                self.assertRaisesRegex(
+                    ValueError, "only supported for the 'flashinfer' backend"
+                ),
+            ):
+                self._resolve_bert_args(
+                    hidden_size=1152,
+                    num_attention_heads=12,
+                    is_embedding=False,
+                    attention_backend="flashinfer",
+                    speculative_algorithm="NGRAM",
+                    speculative_attention_mode=mode,
+                    page_size=64,
+                )
+
+        # Supported head_dim=64 with explicit prefill=triton also verifies on
+        # triton by default and must be rejected.
+        with self.assertRaisesRegex(
+            ValueError, "only supported for the 'flashinfer' backend"
+        ):
+            self._resolve_bert_args(
+                hidden_size=768,
+                num_attention_heads=12,
+                is_embedding=False,
+                attention_backend="flashinfer",
+                prefill_attention_backend="triton",
+                speculative_algorithm="NGRAM",
+                page_size=64,
+            )
+
+        # Supported head_dim=64 with verify on flashinfer (default prefill or
+        # explicit decode mode) is allowed.
+        for kwargs in (
+            {},
+            {
+                "prefill_attention_backend": "triton",
+                "speculative_attention_mode": "decode",
+            },
+        ):
+            with self.subTest(head_dim=64, **kwargs):
+                args = self._resolve_bert_args(
+                    hidden_size=768,
+                    num_attention_heads=12,
+                    is_embedding=False,
+                    attention_backend="flashinfer",
+                    speculative_algorithm="NGRAM",
+                    page_size=64,
+                    **kwargs,
+                )
+                self.assertEqual(
+                    resolution_result(args, "attention_backend"), "flashinfer"
+                )
 
 
 if __name__ == "__main__":

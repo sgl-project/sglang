@@ -1814,6 +1814,12 @@ def _handle_ngram(server_args: ServerArgs) -> None:
     )
 
     view = resolved_view(server_args)
+    prefill_backend, decode_backend = attention_backends_of(view)
+    verify_backend = (
+        decode_backend
+        if view.speculative_attention_mode == "decode"
+        else prefill_backend
+    )
     if cfg.device == "npu":
         if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
             raise ValueError(
@@ -1839,14 +1845,15 @@ def _handle_ngram(server_args: ServerArgs) -> None:
         logger.warning("NGRAM on NPU uses synchronous scheduling.")
     elif (
         cfg.speculative_eagle_topk > 1
-        and view.page_size > 1
-        and view.attention_backend != "flashinfer"
+        and (view.page_size or 1) > 1
+        and verify_backend != "flashinfer"
     ):
         raise ValueError(
             f"speculative_eagle_topk({cfg.speculative_eagle_topk}) > 1 "
             f"with page_size({view.page_size}) > 1 is unstable "
             "and produces incorrect results for paged attention backends. "
-            "This combination is only supported for the 'flashinfer' backend."
+            "This combination is only supported for the 'flashinfer' backend "
+            f"(got verify attention_backend={verify_backend!r})."
         )
     if attn_dp_enabled_of(view):
         # TODO: support dp attention for ngram speculative decoding
