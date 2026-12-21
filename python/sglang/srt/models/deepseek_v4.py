@@ -148,6 +148,7 @@ from sglang.srt.managers.mm_utils import (
     pad_mm_tokens,
 )
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
+from sglang.srt.mem_cache.allocation_sizing import get_decode_ahead
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -226,12 +227,14 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     materialize_image_gpu,
 )
 from sglang.srt.runtime_context import (
+    get_context,
     get_device,
     get_exec,
     get_forward,
     get_lora,
     get_parallel,
     get_platform,
+    get_spec,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -1011,6 +1014,15 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
 )
 
 
+def _rope_table_len_with_spec_headroom(max_position_embeddings: int) -> int:
+    if (
+        get_context().is_config_namespace_published("spec")
+        and get_spec().speculative_algorithm is not None
+    ):
+        return max_position_embeddings + get_decode_ahead()
+    return max_position_embeddings
+
+
 class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
@@ -1212,7 +1224,7 @@ class MqaAttentionBase(nn.Module):
         )
         self.rope_kwargs = dict(
             dim=self.qk_rope_head_dim,
-            seqlen=config.max_position_embeddings,
+            seqlen=_rope_table_len_with_spec_headroom(config.max_position_embeddings),
             original_seq_len=original_seq_len,
             base=self.rope_base,
             factor=scaling.get("factor", 1.0),
