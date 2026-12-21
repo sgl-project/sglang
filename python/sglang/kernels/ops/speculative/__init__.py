@@ -1,40 +1,118 @@
-"""Speculative-decoding kernels (Triton).
+"""Speculative-decoding kernels.
 
-The Triton kernels migrated here live in this package
-(``sglang.kernels.ops.speculative.<module>``); import them from there. Their
-``KernelSpec`` metadata is registered below for inventory (backend = Triton).
+The kernels live in this package (``sglang.kernels.ops.speculative.<module>``);
+import them from there. Their ``KernelSpec`` metadata is registered below for
+inventory.
 """
 
-from sglang.kernels.registry import register_kernel
-from sglang.kernels.spec import KernelBackend, KernelSpec
+from sglang.kernels import spec
+from sglang.kernels.registry import register_op
+from sglang.kernels.spec import KernelBackend
 
 # (module, public_fn) migrated from speculative/triton_ops.
 _TRITON_KERNELS = [
+    ("cache_locs", "assign_draft_cache_locs_contiguous_func"),
     ("cache_locs", "assign_extend_cache_locs_func"),
+    ("cache_locs", "assign_extend_cache_locs_uniform_func"),
+    ("cache_locs", "fill_front_out_cache_loc_func"),
     ("cache_locs", "generate_draft_decode_kv_indices"),
+    ("cache_locs", "generate_draft_decode_window_kv_indices"),
+    ("dflash", "compute_dflash_correct_drafts_and_bonus"),
+    ("dflash", "dflash_commit_block"),
+    ("dflash", "dflash_chain_accept_indices"),
+    ("dflash_sparse_verify", "pack_shard_topk"),
+    ("dflash_sparse_verify", "merge_shard_topk"),
+    ("dflash_sparse_verify", "sparse_chain_speculative_sampling"),
     ("eagle", "fill_bonus_tokens"),
     ("eagle", "fill_accept_out_cache_loc"),
     ("gather_spec_extras", "gather_spec_extras"),
+    ("gather_spec_extras", "gather_seq_lens_and_bonus"),
     ("multi_layer_eagle", "rotate_input_ids"),
     ("spec_tree", "sgl_build_tree_kernel_efficient_triton"),
     ("spec_tree", "verify_tree_greedy_kernel_triton"),
+    ("spec_tree", "build_tree_kernel_efficient_func"),
+    ("spec_tree", "verify_tree_greedy_func"),
     ("topk1", "draft_topk1_postprocess"),
+    ("uno_tree", "build_uno_tree_proposal"),
     ("ragged_verify_kernels", "pad_verify_lens_to_bucket"),
     ("ragged_verify_kernels", "build_qo_indptr"),
     ("lilicorr", "lilicorr_topk_lse"),
     ("lilicorr", "lilicorr_sample_path"),
     ("reject_sampling", "chain_speculative_sampling_triton"),
-    ("row_argmax", "row_argmax"),
+    ("target_only_sampling", "tree_speculative_sampling_target_only_triton"),
+    ("acceptance_estimator", "predict_acceptance"),
+    ("acceptance_estimator", "accumulate_acceptance_counts"),
+    ("acceptance_estimator", "refit_acceptance"),
     ("reconstruct_tree", "reconstruct_indices_from_tree_mask_triton"),
+    ("reconstruct_tree", "reconstruct_indices_from_tree_mask_func"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
-    register_kernel(
-        KernelSpec(
-            op=f"speculative.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.speculative.{_mod}:{_fn}",
-        )
-    )
+    register_op(f"speculative.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
+
+register_op("speculative.simulated_accept", KernelBackend.TRITON, spec.CUDA_ONLY)
+register_op("speculative.dflash_simulated_accept", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("speculative.div_argmax", KernelBackend.TRITON, module="row_argmax")
+register_op(
+    "speculative.pack_verify_mask_into", KernelBackend.TRITON, module="pack_verify_mask"
+)
+register_op(
+    "speculative.top_p_for_top_k_support", KernelBackend.TRITON, module="top_p_mass"
+)
+
+for _mod, _fn, _caps in (
+    ("domino_corrector", "corrector_history_attention", spec.CUDA_ONLY),
+    ("domino_corrector", "corrector_context_attention", spec.CUDA_ONLY),
+    ("domino_corrector", "corrector_draw", spec.CUDA_ONLY),
+    ("domino_rollout_fused", "corrector_norm_gemm", spec.CUDA_OR_HIP),
+    ("domino_rollout_fused", "corrector_residual", spec.CUDA_OR_HIP),
+    ("domino_rollout_fused", "corrector_head_correction", spec.CUDA_OR_HIP),
+):
+    register_op(f"speculative.{_fn}", KernelBackend.TRITON, _caps, module=_mod)
+del _mod, _fn, _caps
+
+# Checked bitwise against the stock tree sampler on SM 10.x only.
+register_op(
+    "speculative.multi_cta_verify_sampling",
+    KernelBackend.JIT,
+    spec.CUDA_SM10X,
+    target="sglang.kernels.ops.speculative.multi_cta_verify_sampling:tree_speculative_sampling_target_only",
+)
+
+# Exactly SM90: an int8 wgmma kernel launched as a cooperative grid, tuned on
+# H100.
+register_op(
+    "speculative.dspark_markov_walk",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_ONLY,
+    target="sglang.kernels.ops.speculative.dspark.markov_walk:markov_walk",
+)
+register_op(
+    "speculative.markov_fold_step",
+    KernelBackend.TRITON,
+    spec.CUDA_SM12X,
+    module="dspark.markov_sample",
+)
+register_op(
+    "speculative.resolve_draft_params_by_slot_triton",
+    KernelBackend.TRITON,
+    module="dspark.draft_params",
+)
+
+# SM100 only: multicast push-plane publish (K1), clusters and st.async (K2).
+for _fn in ("dflash_local_topk", "dflash_select_walk"):
+    register_op(
+        f"speculative.{_fn}",
+        KernelBackend.JIT,
+        module="dflash_select",
+        capabilities=spec.CUDA_SM100_TO_SM103,
+    )
+
+register_op(
+    "speculative.plan_dfly_inputs",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="dfly",
+)
 
 __all__ = []

@@ -16,22 +16,34 @@ from sglang.multimodal_gen.runtime.platforms import (
 @dataclass
 class VDNH3PipelineConfig(MiniMaxH3PipelineConfig):
     """VDN-H3 (hybrid window-softmax + Video Delta linear attention, 8-NFE DMD2
-    distill; t2va and fl2va on one fl2va partition): the deployment envelope;
+    distill; t2va and fl2va on one fl2va partition, plus Ref2VA-like image
+    references zero-shot on the same transformer): the deployment envelope;
     the arch config comes from the materialized ``transformer/config.json``."""
+
+    def zero_shot_tasks(self, server_args) -> tuple[str, ...]:
+        # Ref2VA-like: the FL2VA weights generalize zero-shot to ordered image
+        # references packed as ref2va condition blocks; there is no Ref2VA
+        # transformer in this release
+        return ("ref2va",)
 
     def validate_quality_deployment(self, server_args) -> None:
         raise ValueError(
             'quality="high" is audited only for the base MiniMax-H3 50-step '
             "4xH200 deployment; the VDN-H3 8-step hybrid checkpoint has no "
-            'audited high-quality deployment. Use quality="lossless".'
+            'audited high-quality deployment. Use quality="exact".'
         )
+
+    def extra_dit_components(self, server_args) -> tuple[str, ...]:
+        # one partition; validate_server_args rejects --model-variant
+        return ()
 
     def validate_server_args(self, server_args) -> None:
         if server_args.model_variant is not None:
             raise ValueError(
-                "VDN-H3 ships one weight partition (fl2va, serving t2va and "
-                "fl2va); --model-variant does not apply. Ref2VA was not trained; "
-                "use MiniMaxAI/MiniMax-H3 --model-variant ref2va."
+                "VDN-H3 ships one weight partition (fl2va, serving t2va, fl2va "
+                "and Ref2VA-like ref2va); --model-variant does not apply. For the "
+                "trained Ref2VA transformer use MiniMaxAI/MiniMax-H3 "
+                "--model-variant ref2va."
             )
         quantization = (server_args.quantization or "").lower()
         if quantization in ("none", "bf16"):

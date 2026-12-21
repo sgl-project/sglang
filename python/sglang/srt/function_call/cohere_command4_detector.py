@@ -2,7 +2,7 @@ import json
 import logging
 from typing import List
 
-import orjson
+import meteorjson
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 
@@ -69,8 +69,8 @@ class CohereCommand4Detector(BaseFormatDetector):
         # truncated before ``<|END_ACTION|>``.
         arr = None
         try:
-            arr = orjson.loads(body)
-        except (orjson.JSONDecodeError, TypeError, ValueError):
+            arr = meteorjson.loads(body)
+        except (meteorjson.JSONDecodeError, TypeError, ValueError):
             try:
                 arr, _ = _partial_json_loads(body, Allow.ALL)
             except (MalformedJSON, json.JSONDecodeError, ValueError) as e:
@@ -127,6 +127,10 @@ class CohereCommand4Detector(BaseFormatDetector):
 
         block_end = eot_pos + len(self.eot_token)
         result = self.detect_and_parse(current[:block_end], tools)
+        # A streamed tool_index is the call ordinal, not the tool's position.
+        for call in result.calls:
+            self.current_tool_id += 1
+            call.tool_index = self.current_tool_id
         self._buffer = current[block_end:]
         return result
 

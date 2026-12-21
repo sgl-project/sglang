@@ -2,8 +2,11 @@
 title: "DeepSeek-V3"
 metatags:
     description: "Deploy DeepSeek-V3 MoE model with SGLang - efficient architecture with strong reasoning, coding, and tool-augmented capabilities."
+modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## 1. Model Introduction
 
@@ -22,8 +25,6 @@ SGLang offers multiple installation methods. You can choose the most suitable in
 
 Please refer to the [official SGLang installation guide](../../../docs/get-started/install) for installation instructions.
 
-For SGLang CPU installation, please refer to the [CPU version installation guide](../../../docs/hardware-platforms/cpu_server#installation).
-
 ## 3. Model Deployment
 
 This section provides a progressive guide from quick deployment to performance optimization, suitable for users at different levels.
@@ -32,9 +33,10 @@ This section provides a progressive guide from quick deployment to performance o
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model variant, deployment strategy, and thinking capabilities.
 
-import { DeepSeekV3Deployment } from "/src/snippets/autoregressive/deepseek-v3-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/deepseek-ai/deepseek-v3.jsx";
 
-<DeepSeekV3Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -75,7 +77,7 @@ python3 -m sglang.compile_deep_gemm --model deepseek-ai/DeepSeek-V3 --tp 8 --tru
 ```
 DeepGEMM is enabled by default on Hopper/Blackwell and can be disabled with `SGLANG_ENABLE_JIT_DEEPGEMM=0`.
 
-**Data Parallelism Attention (`--enable-dp-attention`):** Recommended for high-throughput scenarios with large batch sizes. Reduces KV-cache duplication across TP ranks. Use `--enable-dp-attention --tp 8 --dp 8` on a single 8-GPU node. Not recommended for low-latency, small-batch workloads.
+**Data Parallelism Attention (`--attn-dp-size`):** Recommended for high-throughput scenarios with large batch sizes. Reduces KV-cache duplication across TP ranks. Use `--tp 8 --attn-dp-size 8` on a single 8-GPU node. Not recommended for low-latency, small-batch workloads.
 
 **NCCL timeout:** If model loading is slow and you hit an NCCL timeout, increase it: `--dist-timeout 3600`.
 
@@ -454,8 +456,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation on 
 python3 -m sglang.launch_server \
   --model-path deepseek-ai/DeepSeek-V3 \
   --tp 8 \
-  --dp 8 \
-  --enable-dp-attention \
+  --attn-dp-size 8 \
   --speculative-algorithm EAGLE \
   --speculative-num-steps 3 \
   --speculative-eagle-topk 1 \
@@ -467,7 +468,7 @@ python3 -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 8000 \
@@ -529,8 +530,7 @@ python3 -m sglang.launch_server \
   --model-path deepseek-ai/DeepSeek-V3 \
   --tp 8 \
   --ep 8 \
-  --dp 8 \
-  --enable-dp-attention \
+  --attn-dp-size 8 \
   --host 0.0.0.0 \
   --port 8000
 ```
@@ -538,7 +538,7 @@ python3 -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 \
   --port 8000 \

@@ -1,8 +1,11 @@
 // Custom all-reduce kernels over the decoupled Communicator storage plane.
 //
-// Three algorithms are provided behind one entry point:
+// Four algorithms are provided behind one entry point:
 //   - 1shot_push: lamport-style push of local data to every peer's push
 //     workspace, then a local polling reduce (best at small sizes).
+//   - 2shot_push: the same lamport push, but each chunk goes only to its
+//     owner rank, which reduces it and pushes the sum to every other rank.
+//     Same traffic as 2shot_pull, with no barriers and no remote loads.
 //   - 1shot_pull: every rank reduces all peers' data (from the symmetric pull
 //     workspaces, a CUDA-graph pointer table, or a multicast address).
 //   - 2shot_pull: reduce-scatter fused with all-gather; each rank reduces its
@@ -29,12 +32,24 @@
 
 #include <sgl_kernel/distributed/communicator.cuh>
 
+#ifdef USE_ROCM
+#include "push_inbox.cuh"
+#include "two_shot_push_unrolled.cuh"
+#endif
+
 #include <tvm/ffi/extra/stl.h>
 #include <tvm/ffi/object.h>
 
 #include <cstdint>
 #include <cstring>
 #include <string>
+
+// Kept out of sgl_kernel/utils.cuh: every JIT build's cache key covers that
+// header's contents, so an edit there rebuilds every CUDA kernel.
+#ifdef USE_ROCM
+#define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
+#define cudaGetDevice hipGetDevice
+#endif
 
 namespace sglang {
 
@@ -133,7 +148,7 @@ struct MultiCastImpl {
 
 #define ALL_REDUCE_KERNEL __global__ __launch_bounds__(1024, 1)
 
-template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename T, uint32_t kWorldSize, bool kUsePDL>
 ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllReducePushParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -143,7 +158,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   const auto num_vecs = params.num_vecs;
   const auto num_threads = blockDim.x * gridDim.x;
   // Round-robin warps to blocks rather than giving each block a contiguous run.
-  // The grid is pinned to the counter array, so once `num_vecs` stops filling
+  // The grid is the plane's fixed default width, so once `num_vecs` stops filling
   // `gridDim * blockDim` a block-major index leaves the tail CTAs with nothing
   // to do; that happens over a whole 2x band of sizes, between the point where
   // `choose_block_size` gives up on 512 and the point where 1024 threads fill
@@ -205,7 +220,116 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
 
   PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
-  epoch.flip();
+  epoch.commit();
+}
+
+/// Chunk c of the flat tensor is owned by rank c. A slot (dst, src) holds two
+/// `chunk_vecs` halves: [0, chunk) takes src's partial of chunk dst, and
+/// [chunk, 2 * chunk) takes src's reduced chunk src. The (r, r) slot is unused:
+/// the owner reads its own partial straight from the input.
+template <typename T, uint32_t kWorldSize, bool kUsePDL>
+ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllReducePushParams<kWorldSize> params) {
+  using namespace device;
+  constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
+  constexpr uint32_t kFan = kWorldSize - 1;
+  using vec_t = AlignedVector<packed_t<T>, kVecSize>;
+  using Lamport = distributed::LamportTrait<T, kVecSize * 2, /*kAtom=*/4>;
+  const auto r = params.rank;
+  const auto num_vecs = params.num_vecs;
+  const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
+  const auto get_chunk_len = [&](uint32_t c) {  //
+    return min(chunk_vecs, num_vecs - min(num_vecs, c * chunk_vecs));
+  };
+  const auto num_threads = blockDim.x * gridDim.x;
+  const auto num_warps = num_threads / kWarpThreads;
+  const auto warp_in_block = threadIdx.x / kWarpThreads;
+  const auto lane_id = threadIdx.x % kWarpThreads;
+  const auto global_warp_id = blockIdx.x + gridDim.x * warp_in_block;
+  const auto global_tid = global_warp_id * kWarpThreads + lane_id;
+
+  // peer will cover 0..kWorldSize - 1, except for local rank `r`
+  const auto peer = (r + 1 + global_warp_id % kFan) % kWorldSize;
+  const auto group_warps = num_warps / kFan + (global_warp_id % kFan < num_warps % kFan ? 1 : 0);
+  const auto group_tid = (global_warp_id / kFan) * kWarpThreads + lane_id;
+  const auto group_stride = group_warps * kWarpThreads;
+  const auto peer_len = get_chunk_len(peer);
+
+  PDLWaitPrimary<kUsePDL>();
+  const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
+
+  // reduce-scatter: my partial of the peer's chunk to its owner
+  {
+    const auto push_ptr = epoch.slot_ptr(/*dst=*/peer, /*src=*/r);
+    for (auto j = group_tid; j < peer_len; j += group_stride) {
+      vec_t vec;
+      vec.load(params.input, peer * chunk_vecs + j);
+      Lamport::clear_pos_zero(vec.data());
+      ptx::st_relaxed_16B(vec, push_ptr, j);
+    }
+  }
+
+  vec_t pos_zero_vec;
+  Lamport::fill_pos_zero(pos_zero_vec.data());
+
+  void* poll_ptrs[kWorldSize];
+#pragma unroll
+  for (uint32_t i = 0; i < kWorldSize; ++i) {
+    poll_ptrs[i] = epoch.slot_ptr(/*dst=*/r, /*src=*/i);
+  }
+
+  // reduce my chunk, keep it and fan it out
+  const auto my_len = get_chunk_len(r);
+  for (auto j = global_tid; j < my_len; j += num_threads) {
+    const auto vid = r * chunk_vecs + j;
+    vec_t vec[kWorldSize];
+    vec_t local_vec;
+    local_vec.load(params.input, vid);
+    do {
+      bool has_zero = false;
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        if (i != r) ptx::ld_relaxed_16B(vec[i], poll_ptrs[i], j);
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        has_zero |= ((i != r) & Lamport::has_pos_zero(vec[i].data()));
+      }
+      if (!has_zero) break;
+    } while (true);
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      if (i == r) vec[i] = local_vec;
+    }
+    auto out_vec = reduce_vec(vec);
+    // remap before the local store too, so every rank holds identical bits
+    Lamport::clear_pos_zero(out_vec.data());
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      if (i != r) ptx::st_relaxed_16B(out_vec, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);
+    }
+    out_vec.store(params.output, vid);
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      if (i != r) ptx::st_global_16B(pos_zero_vec, poll_ptrs[i], j);
+    }
+  }
+
+  // all-gather: drain the peer's reduced chunk
+  {
+    const auto poll_ptr = epoch.slot_ptr(/*dst=*/r, /*src=*/peer);
+    for (auto j = group_tid; j < peer_len; j += group_stride) {
+      vec_t vec;
+      do {
+        ptx::ld_relaxed_16B(vec, poll_ptr, chunk_vecs + j);
+      } while (Lamport::has_pos_zero(vec.data()));
+      vec.store(params.output, peer * chunk_vecs + j);
+      ptx::st_global_16B(pos_zero_vec, poll_ptr, chunk_vecs + j);
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  epoch.commit();
 }
 
 template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL>
@@ -216,12 +340,8 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_pull_kernel(const __grid_constant__ AllR
   const auto num_vecs = params.num_vecs;
   const auto impl = Impl{params};
   PDLWaitPrimary<kUsePDL>();
-  const auto barrier = distributed::Barrier<kWorldSize>{
-      params.ws.semaphores.data(),
-      params.rank,
-      /*num_arrives=*/2,
-  };
-  barrier.arrive_relaxed(/*n=*/0);
+  const auto barrier = distributed::Barrier<kWorldSize>{params.ws.semaphores.data(), params.rank};
+  barrier.arrive_relaxed();
   __syncthreads();
 
   const auto num_threads = blockDim.x * gridDim.x;
@@ -234,7 +354,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_pull_kernel(const __grid_constant__ AllR
 
   PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
-  barrier.arrive_relaxed(/*n=*/1);
+  barrier.arrive_relaxed();
 }
 
 template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL>
@@ -249,12 +369,8 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   const auto vec_offset = params.rank * avg_vecs + min(params.rank, rem_vecs);
   const auto impl = Impl{params, vec_offset};
   PDLWaitPrimary<kUsePDL>();
-  const auto barrier = distributed::Barrier<kWorldSize>{
-      params.ws.semaphores.data(),
-      params.rank,
-      /*num_arrives=*/2,
-  };
-  barrier.arrive_relaxed(/*n=*/0);
+  const auto barrier = distributed::Barrier<kWorldSize>{params.ws.semaphores.data(), params.rank};
+  barrier.arrive_relaxed();
   __syncthreads();
 
   const auto num_threads = blockDim.x * gridDim.x;
@@ -266,8 +382,13 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   }
 
   PDLTriggerSecondary<kUsePDL>();
+#ifdef USE_ROCM
+  // s_barrier does not drain a wave's outstanding stores and the signalling
+  // thread's release covers only its own wave, so each wave publishes its own.
+  ptx::fence_release_sys();
+#endif
   __syncthreads();
-  barrier.arrive_rel_acq(/*n=*/1);
+  barrier.arrive_rel_acq();
 }
 
 template <uint32_t N>
@@ -296,6 +417,19 @@ inline auto choose_block_size(uint32_t num_threads) -> uint32_t {
   return 1024u;
 }
 
+#ifdef USE_ROCM
+inline bool is_gfx1250() {
+  static const bool kIsGfx1250 = [] {
+    int device = 0;
+    CHECK_CUDA(cudaGetDevice(&device));
+    hipDeviceProp_t prop;
+    CHECK_CUDA(hipGetDeviceProperties(&prop, device));
+    return std::strncmp(prop.gcnArchName, "gfx1250", 7) == 0;
+  }();
+  return kIsGfx1250;
+}
+#endif
+
 template <typename T, uint32_t kWorldSize, bool kUsePDL>
 struct AllReduceKernel {
  private:
@@ -314,9 +448,9 @@ struct AllReduceKernel {
       const bool use_multicast) {
     using namespace host;
     const auto& comm = *comm_ref.get();
-    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push") << algo;
+    CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push") << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
-    CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLCUDA);
+    CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
     const auto num_elems_int64 = in.numel();
     const auto num_elems = static_cast<uint32_t>(num_elems_int64);
     const auto nbytes = static_cast<int64_t>(num_elems_int64 * sizeof(T));
@@ -326,21 +460,46 @@ struct AllReduceKernel {
     const auto stream = LaunchKernel::resolve_device(in.device());
     const auto use_graph = graph_params_opt.has_value();
 
-    if (algo == "1shot_push") {
+    if (algo == "1shot_push" || algo == "2shot_push") {
       CHECK_HOST(!use_graph && !use_multicast);
       const auto& push = comm.get_push_obj();
+      const auto two_shot = algo == "2shot_push";
+      const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
       Tensor out = ffi::empty_like(in);
       const auto params = PushParams{
           .input = in.data_ptr(),
           .output = out.data_ptr(),
           .num_vecs = num_vecs,
           .rank = push.rank,
-          .ws = push.get_workspace<kWorldSize>(nbytes),
+          .ws = push.get_workspace<kWorldSize>(two_shot ? int64_t{2} * chunk_vecs * 16 : nbytes),
       };
-      using Impl = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
-      const auto kernel = all_reduce_1shot_push_kernel<Impl, T, kWorldSize, kUsePDL>;
-      // the grid is bound to the counter array and must stay constant
-      LaunchKernel(push.num_blocks, choose_block_size(num_vecs), stream)  //
+      const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
+                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
+      auto block_size = choose_block_size(num_vecs);
+#ifdef USE_ROCM
+      // MI350X: from 128 KB a full block per CU beats the narrower pick for
+      // 1shot_push (TP4/6 -4..-8%, TP8 up to -22%); 2shot_push does not gain
+      if (!two_shot && num_vecs >= 8192) block_size = 1024u;
+      if constexpr (kWorldSize <= 16) {
+        // the unrolled kernel gives every peer a warp; smaller grids take the per-vector kernel
+        const bool enough_warps = push.default_blocks * (kTwoShotPushThreads / device::kWarpThreads) >= kWorldSize - 1;
+        if (two_shot && is_gfx1250() && enough_warps && nbytes >= kTwoShotPushUnrolledMinBytes<kWorldSize>) {
+          // single node: one block per CU for the large two-shot push: fewer blocks leave a late rank exposed, and
+          // more than one co-resident block per CU is not guaranteed (the Lamport polls would hang)
+          const auto num_blocks = kWorldSize <= 8
+                                      ? std::max(push.default_blocks, runtime::get_sm_count(in.device().device_id))
+                                      : push.default_blocks;
+          LaunchKernel(num_blocks, kTwoShotPushThreads, stream)  //
+              .enable_pdl(kUsePDL)(all_reduce_2shot_push_unrolled_kernel<T, kWorldSize, kUsePDL, PushParams>, params);
+          return out;
+        }
+      }
+#endif
+      if (two_shot) {
+        // at least `kWorldSize - 1` warps in all, 1 for each peer
+        block_size = std::max(block_size, 32u * div_ceil(kWorldSize - 1, push.default_blocks));
+      }
+      LaunchKernel(push.default_blocks, block_size, stream)  //
           .enable_pdl(kUsePDL)(kernel, params);
       return out;
     }
@@ -420,6 +579,166 @@ struct AllReduceKernel {
     }
     return out;
   }
+
+#ifdef USE_ROCM
+  /// All-gather along dim 0 into `out` over the gather inbox (push_inbox.cuh):
+  /// `inbox` holds every rank's gather inbox, `slot` the packs of a slot.
+  static void run_all_gather_inbox(
+      const Tensor in,
+      const Tensor out,
+      const Tensor rounds,
+      const tvm::ffi::Array<int64_t> inbox,
+      int64_t slot,
+      int64_t rank) {
+    using namespace host;
+    if constexpr (kWorldSize > 8) {
+      CHECK_HOST(false) << "the gather inbox takes at most 8 ranks, got " << kWorldSize;
+    } else {
+      CHECK_HOST(in.IsContiguous() && out.IsContiguous() && in.device().device_type == kDLGPU);
+      CHECK_HOST(static_cast<int64_t>(inbox.size()) == kWorldSize) << inbox.size();
+      const auto nbytes = in.numel() * static_cast<int64_t>(sizeof(T));
+      CHECK_HOST(out.numel() * static_cast<int64_t>(sizeof(T)) == nbytes * kWorldSize);
+      CHECK_HOST(reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 && nbytes % 16 == 0);
+      CHECK_HOST(reinterpret_cast<intptr_t>(out.data_ptr()) % 16 == 0);
+      const auto num_vecs = static_cast<uint32_t>(nbytes / 16);
+      CHECK_HOST(num_vecs <= slot && slot % kInboxWave == 0) << num_vecs << " packs exceed a gather slot of " << slot;
+      CHECK_HOST(rounds.numel() * kInboxWave >= slot && is_type<int32_t>(rounds.dtype()));
+      if (num_vecs == 0) return;
+      uint8_t* w[8] = {};
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        w[i] = reinterpret_cast<uint8_t*>(inbox[i]);
+      }
+      const auto stream = LaunchKernel::resolve_device(in.device());
+      const uint32_t threads = gather_block_size(num_vecs);
+      const uint32_t blocks = div_ceil(num_vecs, threads);
+      const auto r = static_cast<uint32_t>(rank);
+      const auto s = static_cast<uint32_t>(slot);
+      const auto rounds_ptr = static_cast<uint32_t*>(rounds.data_ptr());
+      const auto launch = [&]<uint32_t kBlock>() {
+        const auto kernel = num_vecs <= kGatherBatchMaskPacks ? all_gather_inbox_kernel<kWorldSize, kBlock, true>
+                                                              : all_gather_inbox_kernel<kWorldSize, kBlock, false>;
+        LaunchKernel(blocks, kBlock, stream)(
+            kernel,
+            in.data_ptr(),
+            out.data_ptr(),
+            num_vecs,
+            rounds_ptr,
+            s,
+            r,
+            w[0],
+            w[1],
+            w[2],
+            w[3],
+            w[4],
+            w[5],
+            w[6],
+            w[7]);
+      };
+      switch (threads) {
+        case 64:
+          launch.template operator()<64>();
+          break;
+        case 256:
+          launch.template operator()<256>();
+          break;
+        case 512:
+          launch.template operator()<512>();
+          break;
+        default:
+          CHECK_HOST(false) << "no gather kernel for " << threads << " threads";
+      }
+    }
+  }
+
+  /// gfx1250 one-shot / two-shot over the inbox (push_inbox.cuh). `inbox` holds
+  /// every rank's inbox address, `slot` the packs a sender's slot holds.
+  static Tensor run_inbox(
+      const Tensor in,
+      const Tensor rounds,
+      const tvm::ffi::Array<int64_t> inbox,
+      int64_t slot,
+      int64_t rank,
+      bool two_shot) {
+    using namespace host;
+    if constexpr (kWorldSize > 8) {
+      CHECK_HOST(false) << "the inbox all-reduce takes at most 8 ranks, got " << kWorldSize;
+      return in;
+    } else {
+      CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
+      CHECK_HOST(static_cast<int64_t>(inbox.size()) == kWorldSize) << inbox.size();
+      const auto nbytes = in.numel() * static_cast<int64_t>(sizeof(T));
+      CHECK_HOST(reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 && nbytes % 16 == 0);
+      const auto num_vecs = static_cast<uint32_t>(nbytes / 16);
+      const uint32_t part = two_shot ? div_ceil(num_vecs, kWorldSize) : num_vecs;
+      CHECK_HOST(part <= slot && slot % kInboxWave == 0) << part << " packs exceed an inbox slot of " << slot;
+      CHECK_HOST(rounds.numel() * kInboxWave >= slot && is_type<int32_t>(rounds.dtype()));
+      Tensor out = ffi::empty_like(in);
+      if (num_vecs == 0) return out;
+      uint8_t* w[8] = {};
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        w[i] = reinterpret_cast<uint8_t*>(inbox[i]);
+      }
+      const auto stream = LaunchKernel::resolve_device(in.device());
+      const uint32_t threads = inbox_block_size(part);
+      const uint32_t blocks = div_ceil(part, threads);
+      const auto r = static_cast<uint32_t>(rank);
+      const auto s = static_cast<uint32_t>(slot);
+      const auto rounds_ptr = static_cast<uint32_t*>(rounds.data_ptr());
+      const auto launch = [&]<uint32_t kBlock>() {
+        if (two_shot) {
+          LaunchKernel(blocks, kBlock, stream)(
+              all_reduce_2shot_inbox_kernel<T, kWorldSize, kBlock>,
+              in.data_ptr(),
+              out.data_ptr(),
+              num_vecs,
+              part,
+              rounds_ptr,
+              s,
+              r,
+              w[0],
+              w[1],
+              w[2],
+              w[3],
+              w[4],
+              w[5],
+              w[6],
+              w[7]);
+        } else {
+          LaunchKernel(blocks, kBlock, stream)(
+              all_reduce_1shot_inbox_kernel<T, kWorldSize, kBlock>,
+              in.data_ptr(),
+              out.data_ptr(),
+              num_vecs,
+              rounds_ptr,
+              s,
+              r,
+              w[0],
+              w[1],
+              w[2],
+              w[3],
+              w[4],
+              w[5],
+              w[6],
+              w[7]);
+        }
+      };
+      switch (threads) {
+        case 64:
+          launch.template operator()<64>();
+          break;
+        case 256:
+          launch.template operator()<256>();
+          break;
+        case 512:
+          launch.template operator()<512>();
+          break;
+        default:
+          CHECK_HOST(false) << "no inbox kernel for " << threads << " threads";
+      }
+      return out;
+    }
+  }
+#endif
 };
 
 }  // namespace sglang

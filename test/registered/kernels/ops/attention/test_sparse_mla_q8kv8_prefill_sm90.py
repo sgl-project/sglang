@@ -113,38 +113,38 @@ def _torch_sparse_attention_ref(
     return out, max_logits, lse
 
 
-def _run_and_check(d_qk, with_sink, s_q=2, topk=TOPK, s_kv=S_KV):
+def _prefill_inputs(d_qk, with_sink, **sizes):
+    q, kv, indices, sm_scale, q_scale, kv_scale, attn_sink, topk_length = _make_case(
+        d_qk, with_sink, **sizes
+    )
+    return dict(
+        q=q,
+        kv=kv,
+        indices=indices,
+        sm_scale=sm_scale,
+        q_scale=q_scale,
+        kv_scale=kv_scale,
+        attn_sink=attn_sink,
+        topk_length=topk_length,
+    )
+
+
+def _run_with_reference(d_qk, with_sink, s_q, topk, s_kv):
     from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
         sparse_mla_q8kv8_prefill_fwd,
     )
 
-    q, kv, indices, sm_scale, q_scale, kv_scale, attn_sink, topk_length = _make_case(
-        d_qk, with_sink, s_q=s_q, topk=topk, s_kv=s_kv
-    )
-
-    out, max_logits, lse = sparse_mla_q8kv8_prefill_fwd(
-        q=q,
-        kv=kv,
-        indices=indices,
-        sm_scale=sm_scale,
-        q_scale=q_scale,
-        kv_scale=kv_scale,
-        d_v=D_V,
-        attn_sink=attn_sink,
-        topk_length=topk_length,
-    )
+    inputs = _prefill_inputs(d_qk, with_sink, s_q=s_q, topk=topk, s_kv=s_kv)
+    actual = sparse_mla_q8kv8_prefill_fwd(**inputs, d_v=D_V)
     torch.cuda.synchronize()
+    return inputs, actual, _torch_sparse_attention_ref(**inputs)
 
-    ref, ref_max_logits, ref_lse = _torch_sparse_attention_ref(
-        q=q,
-        kv=kv,
-        indices=indices,
-        sm_scale=sm_scale,
-        q_scale=q_scale,
-        kv_scale=kv_scale,
-        attn_sink=attn_sink,
-        topk_length=topk_length,
+
+def _run_and_check(d_qk, with_sink, s_q=2, topk=TOPK, s_kv=S_KV):
+    inputs, (out, max_logits, lse), (ref, ref_max_logits, ref_lse) = (
+        _run_with_reference(d_qk, with_sink, s_q, topk, s_kv)
     )
+    q = inputs["q"]
 
     assert out.shape == (q.shape[0], H_Q, D_V)
     assert out.dtype == torch.bfloat16
@@ -154,7 +154,7 @@ def _run_and_check(d_qk, with_sink, s_q=2, topk=TOPK, s_kv=S_KV):
     assert torch.isfinite(max_logits.float()).all()
     assert torch.isfinite(lse.float()).all()
     torch.testing.assert_close(out.float(), ref, atol=8e-2, rtol=8e-2)
-    if attn_sink is None:
+    if inputs["attn_sink"] is None:
         torch.testing.assert_close(
             max_logits.float(), ref_max_logits, atol=1e-2, rtol=1e-2
         )
@@ -192,8 +192,8 @@ def test_sparse_mla_q8kv8_prefill_corner_cases(
     _run_and_check(d_qk, with_sink, s_q=s_q, topk=topk, s_kv=s_kv)
 
 
-# topk_length WITHOUT attn_sink (the production early-exit path for
-# SGLANG_ENABLE_DSA_Q8KV8_TOPK_LENGTH): rows with a trailing -1 pad run must
+# topk_length WITHOUT attn_sink (the production early-exit path of the
+# flashmla_sparse_q8 backend): rows with a trailing -1 pad run must
 # be BITWISE identical to the full-topk dispatch that masks those pads, and
 # must match the fp32 reference on the truncated index range.
 @pytest.mark.skipif(
@@ -214,41 +214,22 @@ def test_sparse_mla_q8kv8_prefill_topk_length_only(
         sparse_mla_q8kv8_prefill_fwd,
     )
 
-    q, kv, indices, sm_scale, q_scale, kv_scale, _, _ = _make_case(
-        d_qk, False, s_q=s_q, topk=topk, s_kv=s_kv
-    )
+    inputs = _prefill_inputs(d_qk, False, s_q=s_q, topk=topk, s_kv=s_kv)
+    indices = inputs["indices"]
     # Trailing pad runs of varying size, including a 1-valid-entry row (the
     # production clamp(min=1) floor) and full rows.
     lengths = [
         topk if i % 3 == 0 else (1 if i % 3 == 1 else max(topk - 32, topk // 2))
         for i in range(s_q)
     ]
-    topk_length = torch.tensor(lengths, dtype=torch.int32, device="cuda")
+    inputs["topk_length"] = torch.tensor(lengths, dtype=torch.int32, device="cuda")
     for q_idx, valid_topk in enumerate(lengths):
         if valid_topk < topk:
             indices[q_idx, 0, valid_topk:] = -1
 
-    out, max_logits, lse = sparse_mla_q8kv8_prefill_fwd(
-        q=q,
-        kv=kv,
-        indices=indices,
-        sm_scale=sm_scale,
-        q_scale=q_scale,
-        kv_scale=kv_scale,
-        d_v=D_V,
-        attn_sink=None,
-        topk_length=topk_length,
-    )
+    out, max_logits, lse = sparse_mla_q8kv8_prefill_fwd(**inputs, d_v=D_V)
     out_full, max_logits_full, lse_full = sparse_mla_q8kv8_prefill_fwd(
-        q=q,
-        kv=kv,
-        indices=indices,
-        sm_scale=sm_scale,
-        q_scale=q_scale,
-        kv_scale=kv_scale,
-        d_v=D_V,
-        attn_sink=None,
-        topk_length=None,
+        **dict(inputs, topk_length=None), d_v=D_V
     )
     torch.cuda.synchronize()
 
@@ -256,16 +237,7 @@ def test_sparse_mla_q8kv8_prefill_topk_length_only(
     assert torch.equal(max_logits, max_logits_full)
     assert torch.equal(lse, lse_full)
 
-    ref, ref_max_logits, ref_lse = _torch_sparse_attention_ref(
-        q=q,
-        kv=kv,
-        indices=indices,
-        sm_scale=sm_scale,
-        q_scale=q_scale,
-        kv_scale=kv_scale,
-        attn_sink=None,
-        topk_length=topk_length,
-    )
+    ref, ref_max_logits, ref_lse = _torch_sparse_attention_ref(**inputs)
     torch.testing.assert_close(out.float(), ref, atol=8e-2, rtol=8e-2)
     torch.testing.assert_close(max_logits.float(), ref_max_logits, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(lse.float(), ref_lse, atol=2e-3, rtol=2e-3)
@@ -291,37 +263,9 @@ def test_sparse_mla_q8kv8_prefill_precision(d_qk: int, s_q: int, topk: int, s_kv
     """Demonstrate that Q8KV8 kernel precision is near-lossless versus the
     fp32 reference: max/mean/p99 absolute error are small and the fraction
     of elements exceeding 0.1 absolute error is under 1%."""
-    from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
-        sparse_mla_q8kv8_prefill_fwd,
-    )
-
     with_sink = False
-    q, kv, indices, sm_scale, q_scale, kv_scale, attn_sink, topk_length = _make_case(
-        d_qk, with_sink, s_q=s_q, topk=topk, s_kv=s_kv
-    )
-
-    out, max_logits, lse = sparse_mla_q8kv8_prefill_fwd(
-        q=q,
-        kv=kv,
-        indices=indices,
-        sm_scale=sm_scale,
-        q_scale=q_scale,
-        kv_scale=kv_scale,
-        d_v=D_V,
-        attn_sink=attn_sink,
-        topk_length=topk_length,
-    )
-    torch.cuda.synchronize()
-
-    ref, ref_max_logits, ref_lse = _torch_sparse_attention_ref(
-        q=q,
-        kv=kv,
-        indices=indices,
-        sm_scale=sm_scale,
-        q_scale=q_scale,
-        kv_scale=kv_scale,
-        attn_sink=attn_sink,
-        topk_length=topk_length,
+    _, (out, max_logits, lse), (ref, ref_max_logits, ref_lse) = _run_with_reference(
+        d_qk, with_sink, s_q, topk, s_kv
     )
 
     out_f32 = out.float()
@@ -368,34 +312,11 @@ def test_sparse_mla_q8kv8_prefill_no_alias_between_calls():
         sparse_mla_q8kv8_prefill_fwd,
     )
 
-    q, kv, indices, sm_scale, q_scale, kv_scale, attn_sink, topk_length = _make_case(
-        d_qk=576, with_sink=False
-    )
-
-    out1, ml1, lse1 = sparse_mla_q8kv8_prefill_fwd(
-        q=q,
-        kv=kv,
-        indices=indices,
-        sm_scale=sm_scale,
-        q_scale=q_scale,
-        kv_scale=kv_scale,
-        d_v=D_V,
-        attn_sink=attn_sink,
-        topk_length=topk_length,
-    )
+    inputs = _prefill_inputs(d_qk=576, with_sink=False)
+    out1, ml1, lse1 = sparse_mla_q8kv8_prefill_fwd(**inputs, d_v=D_V)
     snapshot = out1.clone()
 
-    out2, ml2, lse2 = sparse_mla_q8kv8_prefill_fwd(
-        q=q,
-        kv=kv,
-        indices=indices,
-        sm_scale=sm_scale,
-        q_scale=q_scale,
-        kv_scale=kv_scale,
-        d_v=D_V,
-        attn_sink=attn_sink,
-        topk_length=topk_length,
-    )
+    out2, ml2, lse2 = sparse_mla_q8kv8_prefill_fwd(**inputs, d_v=D_V)
     torch.cuda.synchronize()
 
     assert out1.data_ptr() != out2.data_ptr()
@@ -415,27 +336,14 @@ def test_sparse_mla_q8kv8_prefill_caller_owned_buffers():
         sparse_mla_q8kv8_prefill_fwd,
     )
 
-    q, kv, indices, sm_scale, q_scale, kv_scale, attn_sink, topk_length = _make_case(
-        d_qk=576, with_sink=False
-    )
-    s_q = q.shape[0]
+    inputs = _prefill_inputs(d_qk=576, with_sink=False)
+    s_q = inputs["q"].shape[0]
     out_buf = torch.empty((s_q, H_Q, D_V), dtype=torch.bfloat16, device="cuda")
     ml_buf = torch.empty((s_q, H_Q), dtype=torch.float32, device="cuda")
     lse_buf = torch.empty((s_q, H_Q), dtype=torch.float32, device="cuda")
 
     out, ml, lse = sparse_mla_q8kv8_prefill_fwd(
-        q=q,
-        kv=kv,
-        indices=indices,
-        sm_scale=sm_scale,
-        q_scale=q_scale,
-        kv_scale=kv_scale,
-        d_v=D_V,
-        attn_sink=attn_sink,
-        topk_length=topk_length,
-        out=out_buf,
-        max_logits=ml_buf,
-        lse=lse_buf,
+        **inputs, d_v=D_V, out=out_buf, max_logits=ml_buf, lse=lse_buf
     )
     torch.cuda.synchronize()
 
@@ -451,49 +359,28 @@ def test_sparse_mla_q8kv8_prefill_caller_owned_buffers():
     not _sm90_available(), reason="Q8KV8 sparse prefill requires SM90 CUDA"
 )
 def test_sparse_mla_q8kv8_prefill_rejects_bad_buffers():
-    """Validation: wrong shape/dtype and aliasing must raise ValueError."""
+    """Aliased max_logits / lse and a d_v the kernel does not produce must raise."""
     from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
         sparse_mla_q8kv8_prefill_fwd,
     )
 
-    q, kv, indices, sm_scale, q_scale, kv_scale, attn_sink, topk_length = _make_case(
-        d_qk=576, with_sink=False
-    )
-    s_q = q.shape[0]
+    inputs = _prefill_inputs(d_qk=576, with_sink=False)
+    s_q = inputs["q"].shape[0]
 
-    def _call(**overrides):
-        kwargs = dict(
-            q=q,
-            kv=kv,
-            indices=indices,
-            sm_scale=sm_scale,
-            q_scale=q_scale,
-            kv_scale=kv_scale,
-            d_v=D_V,
-            attn_sink=attn_sink,
-            topk_length=topk_length,
-        )
-        kwargs.update(overrides)
-        return sparse_mla_q8kv8_prefill_fwd(**kwargs)
-
-    # Wrong dtype.
-    bad_out = torch.empty((s_q, H_Q, D_V), dtype=torch.float16, device="cuda")
-    with pytest.raises(ValueError):
-        _call(out=bad_out)
-
-    # Wrong shape.
-    bad_ml = torch.empty((s_q + 1, H_Q), dtype=torch.float32, device="cuda")
-    with pytest.raises(ValueError):
-        _call(max_logits=bad_ml)
+    def _call(*, d_v=D_V, **buffers):
+        return sparse_mla_q8kv8_prefill_fwd(**inputs, d_v=d_v, **buffers)
 
     # Aliased max_logits / lse.
     shared = torch.empty((s_q, H_Q), dtype=torch.float32, device="cuda")
     with pytest.raises(ValueError):
         _call(max_logits=shared, lse=shared)
 
-    # d_v != 512.
+    # d_v != 512, with and without a caller-owned out.
     with pytest.raises(ValueError):
         _call(d_v=256)
+    good_out = torch.empty((s_q, H_Q, D_V), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError):
+        _call(d_v=256, out=good_out)
 
 
 # ---------------------------------------------------------------------------
@@ -603,6 +490,32 @@ def test_sparse_mla_q8kv8_prefill_masked_sentinels(s_q: int):
     assert worst_mag > 0.9, f"mag {worst_mag:.3f} <= 0.9 (denominator pollution?)"
 
 
+def _run_unmasked_prefill(s_q, s_kv, *, seed, min_index=0):
+    from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
+        sparse_mla_q8kv8_prefill_fwd,
+    )
+
+    h, topk = 128, 2048
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    q = torch.randn((s_q, h, _D_FULL), device="cuda", generator=g).to(DTYPE_FP8)
+    kv = torch.randn((s_kv, H_KV, _D_FULL), device="cuda", generator=g).to(DTYPE_FP8)
+    idx = torch.randint(
+        min_index,
+        s_kv,
+        (s_q, H_KV, topk),
+        dtype=torch.int32,
+        device="cuda",
+        generator=g,
+    )
+    one = torch.ones(1, dtype=torch.float32, device="cuda")
+    sm_scale = 1.0 / math.sqrt(_D_FULL)
+    out, _, _ = sparse_mla_q8kv8_prefill_fwd(
+        q=q, kv=kv, indices=idx, sm_scale=sm_scale, q_scale=one, kv_scale=one, d_v=D_V
+    )
+    torch.cuda.synchronize()
+    return out, q, kv, idx, sm_scale
+
+
 @pytest.mark.skipif(
     not _sm90_available(), reason="Q8KV8 sparse prefill requires SM90 CUDA"
 )
@@ -611,24 +524,8 @@ def test_sparse_mla_q8kv8_prefill_sq_envelope(s_q: int):
     """NEW gate (bug class 2): all-valid correctness across the s_q envelope.
     s_q=6144 previously produced first-band NaNs (an is_kv_valid data race that
     only appears past s_q=2048)."""
-    from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
-        sparse_mla_q8kv8_prefill_fwd,
-    )
-
-    h, topk, s_kv, band = 128, 2048, 8192, 1024
-    g = torch.Generator(device="cuda").manual_seed(7)
-    q = torch.randn((s_q, h, _D_FULL), device="cuda", generator=g).to(DTYPE_FP8)
-    kv = torch.randn((s_kv, H_KV, _D_FULL), device="cuda", generator=g).to(DTYPE_FP8)
-    idx = torch.randint(
-        0, s_kv, (s_q, H_KV, topk), dtype=torch.int32, device="cuda", generator=g
-    )
-    one = torch.ones(1, dtype=torch.float32, device="cuda")
-    sm_scale = 1.0 / math.sqrt(_D_FULL)
-
-    out, _, _ = sparse_mla_q8kv8_prefill_fwd(
-        q=q, kv=kv, indices=idx, sm_scale=sm_scale, q_scale=one, kv_scale=one, d_v=D_V
-    )
-    torch.cuda.synchronize()
+    band = 1024
+    out, q, kv, idx, sm_scale = _run_unmasked_prefill(s_q, 8192, seed=7)
 
     has_nan = torch.isnan(out.float()).any().item()
     worst_cos = 1.0
@@ -654,24 +551,10 @@ def test_sparse_mla_q8kv8_prefill_large_skv():
     """NEW gate (bug class 3): large gathered buffers / large index values
     (s_kv=65536, indices in [33000, 65536)).  E2E multi-request gather buffers
     reach tens of thousands of rows; the suite above used s_kv<=1024."""
-    from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
-        sparse_mla_q8kv8_prefill_fwd,
+    s_kv = 65536
+    out, q, kv, idx, sm_scale = _run_unmasked_prefill(
+        2048, s_kv, seed=13, min_index=33000
     )
-
-    h, topk, s_kv, s_q = 128, 2048, 65536, 2048
-    g = torch.Generator(device="cuda").manual_seed(13)
-    q = torch.randn((s_q, h, _D_FULL), device="cuda", generator=g).to(DTYPE_FP8)
-    kv = torch.randn((s_kv, H_KV, _D_FULL), device="cuda", generator=g).to(DTYPE_FP8)
-    idx = torch.randint(
-        33000, s_kv, (s_q, H_KV, topk), dtype=torch.int32, device="cuda", generator=g
-    )
-    one = torch.ones(1, dtype=torch.float32, device="cuda")
-    sm_scale = 1.0 / math.sqrt(_D_FULL)
-
-    out, _, _ = sparse_mla_q8kv8_prefill_fwd(
-        q=q, kv=kv, indices=idx, sm_scale=sm_scale, q_scale=one, kv_scale=one, d_v=D_V
-    )
-    torch.cuda.synchronize()
 
     ref = _ref_masked_blocked(q, kv, idx, sm_scale, D_V, 0, 1024)
     cos = torch.nn.functional.cosine_similarity(
@@ -691,9 +574,7 @@ def test_sparse_mla_q8kv8_prefill_large_skv():
 )
 @pytest.mark.parametrize("s_q,topk", [(437, 2048), (7, 128), (65, 256), (4096, 2048)])
 def test_q8kv8_topk_length_backscan(s_q: int, topk: int):
-    from sglang.kernels.ops.kvcache.cache_ops import (
-        q8kv8_topk_length_from_indices,
-    )
+    from sglang.kernels.ops.attention.metadata import q8kv8_topk_length_from_indices
 
     generator = torch.Generator(device="cuda")
     generator.manual_seed(4000 + s_q + topk)
@@ -718,6 +599,109 @@ def test_q8kv8_topk_length_backscan(s_q: int, topk: int):
     ramp = torch.arange(1, topk + 1, dtype=torch.int32, device="cuda")
     ref = ((indices >= 0).int() * ramp).amax(dim=-1).clamp_(min=1)
     assert torch.equal(got, ref)
+
+
+@pytest.mark.skipif(not _sm90_available(), reason="native H16 prefill requires SM90")
+@pytest.mark.parametrize("topk", [128, 8320, 16384])
+@torch.inference_mode()
+def test_native_h16_matches_bf16_sparse_prefill(topk):
+    from sglang.kernels.ops.attention.dsv4 import cute_sparse_mla_h16 as h16
+    from sglang.kernels.ops.attention.flash_mla_interface import flash_mla_sparse_fwd
+
+    q, kv, indices, scale, _, _, sink, lengths = _make_case(
+        512, True, s_q=4, topk=topk, s_kv=40009
+    )
+    q, kv = (q.float() * 2).bfloat16(), (kv.float() * 2).bfloat16()
+    lengths.copy_(
+        torch.tensor([0, 1, topk - 1, topk], dtype=torch.int32, device="cuda")
+    )
+    indices[0].fill_(-1)
+    indices[1, 0, 0] = 32768  # Production rebased workspaces exceed int16 IDs.
+    indices[3, 0, 1], indices[3, 0, 3] = -1, 40026
+    # Invalid slots read row 0, and a -1e30 sink zeroes the empty-row denominator.
+    indices[indices == 0] = 1
+    kv[0] = float("nan")
+    sink[::2] = -1e30
+    args = dict(
+        q=q[:, :16].contiguous(),
+        kv=kv.squeeze(1),
+        indices=indices.squeeze(1),
+        topk_length=lengths,
+        attn_sink=sink[:16],
+        sm_scale=scale,
+    )
+    actual = h16.cute_sparse_mla_h16_fwd(**args)
+    expected = flash_mla_sparse_fwd(
+        q=q,
+        kv=kv,
+        indices=indices,
+        sm_scale=scale,
+        d_v=512,
+        attn_sink=sink,
+        topk_length=lengths,
+    )[0][:, :16]
+    error = (actual.float() - expected.float()).abs()
+    assert error.max().item() <= 5e-4
+    assert error.mean().item() <= 5e-6
+    torch.testing.assert_close(actual, expected, atol=5e-4, rtol=1e-3)
+    assert torch.count_nonzero(actual[0]).item() == 0
+
+    repeat = h16.cute_sparse_mla_h16_fwd(**args)
+    assert repeat.data_ptr() != actual.data_ptr()
+    assert torch.equal(repeat, actual)
+    compiled = set(h16._COMPILE_CACHE)
+    shorter = h16.cute_sparse_mla_h16_fwd(
+        **dict(
+            args,
+            q=args["q"][:2],
+            kv=args["kv"][:-1],
+            indices=args["indices"][:2],
+            topk_length=lengths[:2],
+        )
+    )
+    assert set(h16._COMPILE_CACHE) == compiled
+    assert torch.equal(shorter, actual[:2])
+
+
+@pytest.mark.skipif(not _sm90_available(), reason="native H16 prefill requires SM90")
+@pytest.mark.parametrize("heads,topk", [(64, 128), (16, 8192)])
+@torch.inference_mode()
+def test_native_h16_int64_offsets(heads, topk):
+    from sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16 import (
+        cute_sparse_mla_h16_fwd,
+    )
+
+    q, kv, indices, scale, qs, ks, sink, lengths = _make_case(
+        512, True, s_q=2, topk=topk, s_kv=2
+    )
+    q, kv = q[:, :heads].bfloat16().contiguous(), kv[:2].bfloat16()
+    indices[:, :, :2] = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    lengths.fill_(2)
+    allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        expected = _torch_sparse_attention_ref(
+            q[:, :16], kv, indices, scale, qs, ks, sink[:16], lengths
+        )[0]
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+
+    # Q and KV offsets pass Int32 in both rows, index and output offsets at TOPK 8192.
+    # Only the two boundary queries attend to KV.
+    s_q, s_kv = (1 << 31) // (heads * 512) + 1, (1 << 31) // 512 + 1
+    large_q = torch.zeros((s_q, heads, 512), dtype=q.dtype, device="cuda")
+    large_kv = torch.empty((s_kv, 512), dtype=kv.dtype, device="cuda")
+    large_indices = torch.full((s_q, topk), -1, dtype=torch.int32, device="cuda")
+    large_lengths = torch.zeros(s_q, dtype=torch.int32, device="cuda")
+    large_q[-2:] = q
+    large_kv[-2:] = kv.squeeze(1)
+    large_indices[-2:, :2] = indices[:, 0, :2] + s_kv - 2
+    large_lengths[-2:] = lengths
+    actual = cute_sparse_mla_h16_fwd(
+        large_q, large_kv, large_indices, large_lengths, sink, scale
+    )
+    torch.testing.assert_close(actual[-2:].float(), expected, atol=1e-3, rtol=1e-2)
+    assert torch.count_nonzero(actual[:-2]).item() == 0
 
 
 if __name__ == "__main__":

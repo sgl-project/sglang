@@ -16,15 +16,18 @@ def moe_fused_mul_sum_kernel(
     num_tokens,
     stride_m,
     has_expert_map: tl.constexpr,
-    is_ep: tl.constexpr,
+    has_topk_ids: tl.constexpr,
     top_k: tl.constexpr,
     size: tl.constexpr,
     routed_scaling_factor: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    pid_k = tl.program_id(0)
-    pid_m = tl.program_id(1).to(tl.int64)
+    # Flatten the grid so long prefills do not exceed CUDA's grid.y limit.
+    pid = tl.program_id(0).to(tl.int64)
+    num_k_blocks = tl.cdiv(size, BLOCK_K)
+    pid_k = pid % num_k_blocks
+    pid_m = pid // num_k_blocks
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -43,16 +46,23 @@ def moe_fused_mul_sum_kernel(
         if routed_scaling_factor != 1.0:
             b_val = b_val * routed_scaling_factor
         if has_expert_map:
-            id_val = tl.load(top_ids_ptr + offs_m * top_k + n, mask=m_mask, other=0)
-            expert_mask = tl.load(expert_map_ptr + id_val) >= 0
+            id_val = tl.load(top_ids_ptr + offs_m * top_k + n, mask=m_mask, other=-1)
+            mapped_id = tl.load(
+                expert_map_ptr + tl.maximum(id_val, 0),
+                mask=m_mask & (id_val >= 0),
+                other=-1,
+            )
+            expert_mask = mapped_id >= 0
+            b_val = tl.where(expert_mask, b_val, 0.0)
             a_vec = tl.load(
                 a_base + n * size,
                 mask=mask & expert_mask[:, None],
                 other=0.0,
             ).to(tl.float32)
-        elif is_ep:
+        elif has_topk_ids:
             id_val = tl.load(top_ids_ptr + offs_m * top_k + n, mask=m_mask, other=0)
             expert_mask = id_val >= 0
+            b_val = tl.where(expert_mask, b_val, 0.0)
             a_vec = tl.load(
                 a_base + n * size,
                 mask=mask & expert_mask[:, None],
@@ -76,7 +86,6 @@ def moe_fused_mul_sum_kernel(
 
 def _heuristic_config(
     num_tokens: int,
-    top_k: int,
     size: int,
     element_size: int,
 ):
@@ -85,37 +94,17 @@ def _heuristic_config(
     is_sm90_plus = major is not None and major >= 9
     is_sm80_before = major is None or major < 8
 
-    if is_sm90_plus:
-        # SM90/SM100+: prefer small tiles + many CTAs.
-        if is_fp32:
-            BLOCK_M = 1 if num_tokens <= 4 else 2
-        else:
-            if num_tokens <= 4:
-                BLOCK_M = 1
-            elif num_tokens <= 128:
-                BLOCK_M = 2
-            else:
-                BLOCK_M = 4
-    elif is_fp32:
-        if num_tokens <= 4:
-            BLOCK_M = 1
-        elif num_tokens <= 32:
-            BLOCK_M = 2
-        elif num_tokens <= 128:
-            BLOCK_M = 4
-        else:
-            BLOCK_M = 4
+    if num_tokens <= 4:
+        BLOCK_M = 1
+    elif is_sm90_plus:
+        # SM90 and later prefer small tiles and more CTAs.
+        BLOCK_M = 2 if is_fp32 or num_tokens <= 128 else 4
+    elif num_tokens <= 32:
+        BLOCK_M = 2
+    elif is_fp32 or num_tokens <= 128:
+        BLOCK_M = 4
     else:
-        if num_tokens <= 4:
-            BLOCK_M = 1
-        elif num_tokens <= 32:
-            BLOCK_M = 2
-        elif num_tokens <= 128:
-            BLOCK_M = 4
-        elif num_tokens <= 1024:
-            BLOCK_M = 16
-        else:
-            BLOCK_M = 8
+        BLOCK_M = 16 if num_tokens <= 1024 else 8
 
     if is_fp32:
         max_block_k = 256
@@ -132,14 +121,9 @@ def _heuristic_config(
     else:
         num_warps = max(4, min(16, total // 256))
 
-    if is_sm80_before:
+    if is_sm80_before or is_sm90_plus:
         num_warps = min(num_warps, 8)
-        num_stages = 2
-    elif is_sm90_plus:
-        num_warps = min(num_warps, 8)
-        num_stages = 4 if total <= 2048 else 2
-    else:
-        num_stages = 4 if total <= 2048 else 2
+    num_stages = 2 if is_sm80_before or total > 2048 else 4
 
     return BLOCK_M, BLOCK_K, num_warps, num_stages
 
@@ -164,8 +148,8 @@ def moe_fused_mul_sum(
             Shape: (num_tokens, top_k).
         outputs: Optional pre-allocated output tensor.
             Shape: (num_tokens, hidden_size).
-        topk_ids: Optional indices of the top-k experts. Used when
-            `expert_map` is provided. Shape: (num_tokens, top_k).
+        topk_ids: Optional indices of the top-k experts. Negative ids always
+            skip the corresponding input load. Shape: (num_tokens, top_k).
         expert_map: Optional mapping for Expert Parallelism. A value < 0
             indicates an invalid token/expert pair that will be skipped.
 
@@ -180,6 +164,7 @@ def moe_fused_mul_sum(
     assert inputs.dtype in (torch.float32, torch.float16, torch.bfloat16)
     assert topk_weights.dtype in (torch.float32, torch.float16, torch.bfloat16)
 
+    # Keep is_ep as a compatible host argument; route validity follows ids.
     num_tokens, top_k, size = inputs.shape
     output_shape = (num_tokens, size)
     if outputs is None:
@@ -191,11 +176,10 @@ def moe_fused_mul_sum(
     if not isinstance(inputs, FakeTensor):
         BLOCK_M, BLOCK_K, num_warps, num_stages = _heuristic_config(
             num_tokens,
-            top_k,
             size,
             inputs.element_size(),
         )
-        grid = (triton.cdiv(size, BLOCK_K), triton.cdiv(num_tokens, BLOCK_M))
+        grid = (triton.cdiv(size, BLOCK_K) * triton.cdiv(num_tokens, BLOCK_M),)
         moe_fused_mul_sum_kernel[grid](
             inputs,
             topk_weights,
@@ -205,7 +189,7 @@ def moe_fused_mul_sum(
             num_tokens,
             top_k * size,
             expert_map is not None,
-            is_ep,
+            topk_ids is not None,
             top_k,
             size,
             1.0 if routed_scaling_factor is None else routed_scaling_factor,

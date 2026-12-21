@@ -1,40 +1,25 @@
-"""Steady-state metrics for online serving benchmarks.
-
-This module deliberately owns only the interval-selection and interval-throughput
-logic.  The regular serving benchmark remains responsible for issuing requests
-and reporting its full-run metrics.
-"""
+"""Steady-state window, metrics and report of ``server_traffic --steady-state-concurrency-ratio``."""
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
-from typing import Any, List, Optional, Protocol, Sequence, Tuple
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from sglang.benchmark.result_table import print_end, print_rows, print_title
+from sglang.benchmark.traffic_metrics import retokenize_output_len
 
-class RequestOutput(Protocol):
-    """The subset of a serving request result needed by this module."""
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
-    success: bool
-    start_time: float
-    latency: float
-    ttft: float
-    itl: List[float]
-    output_len: int
-    generated_text: str
-
-
-class InputRequest(Protocol):
-    prompt_len: int
-
-
-class Tokenizer(Protocol):
-    def encode(self, text: str, add_special_tokens: bool = False) -> List[Any]: ...
+    from sglang.benchmark.datasets.common import DatasetRow
+    from sglang.benchmark.traffic_requests import RequestFuncOutput
 
 
 @dataclass(frozen=True)
-class SteadyStateWindow:
+class ConcurrencyWindow:
     start: float
     end: float
     duration: float
@@ -62,8 +47,8 @@ class SteadyStateMetrics:
 
 
 def find_steady_state_window(
-    outputs: Sequence[RequestOutput], concurrency_ratio: float
-) -> SteadyStateWindow:
+    outputs: Sequence[RequestFuncOutput], concurrency_ratio: float
+) -> ConcurrencyWindow:
     """Select the longest continuous interval above the concurrency threshold."""
     if not 0 < concurrency_ratio <= 1:
         raise ValueError("steady-state concurrency ratio must be in (0, 1]")
@@ -109,7 +94,7 @@ def find_steady_state_window(
 
     # max() keeps the first span when durations tie, making selection deterministic.
     window_start, window_end = max(spans, key=lambda span: span[1] - span[0])
-    return SteadyStateWindow(
+    return ConcurrencyWindow(
         start=window_start,
         end=window_end,
         duration=window_end - window_start,
@@ -118,7 +103,7 @@ def find_steady_state_window(
     )
 
 
-def _token_timestamps(output: RequestOutput) -> List[float]:
+def _token_timestamps(output: RequestFuncOutput) -> List[float]:
     timestamps = [output.start_time + output.ttft]
     for inter_token_latency in output.itl:
         timestamps.append(timestamps[-1] + inter_token_latency)
@@ -126,10 +111,10 @@ def _token_timestamps(output: RequestOutput) -> List[float]:
 
 
 def _output_tokens_in_window(
-    outputs: Sequence[RequestOutput],
+    outputs: Sequence[RequestFuncOutput],
     output_lens: Sequence[int],
     retokenized_output_lens: Sequence[int],
-    window: SteadyStateWindow,
+    window: ConcurrencyWindow,
 ) -> Tuple[float, float, List[Tuple[float, float]]]:
     output_tokens = 0.0
     retokenized_tokens = 0.0
@@ -160,10 +145,10 @@ def _output_tokens_in_window(
 
 
 def calculate_steady_state_metrics(
-    outputs: Sequence[RequestOutput],
-    tokenizer: Tokenizer,
+    outputs: Sequence[RequestFuncOutput],
+    tokenizer: PreTrainedTokenizerBase,
     concurrency_ratio: float,
-    input_requests: Optional[Sequence[InputRequest]] = None,
+    input_requests: Optional[Sequence[DatasetRow]] = None,
 ) -> SteadyStateMetrics:
     """Calculate token throughput metrics for the steady-state window.
 
@@ -191,12 +176,7 @@ def calculate_steady_state_metrics(
 
     output_lens = [output.output_len if output.success else 0 for output in outputs]
     retokenized_output_lens = [
-        (
-            len(tokenizer.encode(output.generated_text, add_special_tokens=False))
-            if output.success
-            else 0
-        )
-        for output in outputs
+        retokenize_output_len(output, tokenizer) for output in outputs
     ]
     total_output, total_output_retokenized, token_events = _output_tokens_in_window(
         outputs,
@@ -250,12 +230,17 @@ def calculate_steady_state_metrics(
 
 
 def steady_state_output_throughput(
-    outputs: Sequence[RequestOutput],
+    outputs: Sequence[RequestFuncOutput],
     output_lens: Sequence[int],
     retokenized_output_lens: Sequence[int],
     concurrency_ratio: float,
 ) -> Tuple[float, float, float, int]:
-    """Compatibility helper for callers interested only in output throughput."""
+    warnings.warn(
+        "steady_state_output_throughput is deprecated and will be removed in the "
+        "next release; use calculate_steady_state_metrics.",
+        FutureWarning,
+        stacklevel=2,
+    )
     window = find_steady_state_window(outputs, concurrency_ratio)
     output_tokens, retokenized_tokens, _ = _output_tokens_in_window(
         outputs, output_lens, retokenized_output_lens, window
@@ -266,3 +251,38 @@ def steady_state_output_throughput(
         window.duration,
         window.concurrency_threshold,
     )
+
+
+def print_steady_state_metrics(metrics: SteadyStateMetrics) -> None:
+    if metrics.input_throughput is None:
+        input_rows = [("Input token throughput (tok/s):", "N/A", "")]
+    else:
+        input_rows = [
+            ("Input tokens:", metrics.total_input, ""),
+            ("Input token throughput (tok/s):", metrics.input_throughput, ".2f"),
+        ]
+    print_title("Steady-State Result")
+    print_rows(
+        [
+            ("Concurrency ratio:", metrics.concurrency_ratio, ".2f"),
+            ("Measurement duration (s):", metrics.duration, ".2f"),
+            ("Minimum concurrency:", metrics.concurrency_threshold, ""),
+            ("Completed requests:", metrics.completed, ""),
+            *input_rows,
+            ("Generated tokens:", metrics.total_output, ".2f"),
+            ("Output token throughput (tok/s):", metrics.output_throughput, ".2f"),
+            (
+                "Output throughput, retokenized (tok/s):",
+                metrics.output_throughput_retokenized,
+                ".2f",
+            ),
+            ("Average concurrency:", metrics.average_concurrency, ".2f"),
+            ("Peak concurrency:", metrics.peak_concurrency, ""),
+            (
+                "Peak output throughput (tok/s):",
+                metrics.peak_output_throughput,
+                ".2f",
+            ),
+        ]
+    )
+    print_end()

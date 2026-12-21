@@ -32,8 +32,10 @@
 //   h_per_chunk is an optional preallocated per-chunk state output.
 //
 // Build (torch cpp_extension JIT):
-//   -O3 -std=c++20 -gencode arch=compute_103a,code=sm_103a -use_fast_math
-//   -lineinfo, link -lcuda (cuTensorMapEncodeTiled). sm_103a (GB300) only.
+//   -O3 -std=c++20 -gencode arch=compute_{100a,103a},code=sm_{100a,103a}
+//   (the device's arch) -use_fast_math -lineinfo. Only the tcgen05
+//   cta_group::1 subset that sm_100a and sm_103a share is used, so both B200
+//   and B300 run it.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -3071,15 +3073,25 @@ __global__ void __launch_bounds__(512) k2_chain_tc_vl(
 
 // Host side: tensor-map encoders, cached workspace, torch entry point.
 
-#define KDA_CU_CHECK(expr)                                                                             \
-  do {                                                                                                 \
-    CUresult _e = (expr);                                                                              \
-    if (_e != CUDA_SUCCESS) {                                                                          \
-      const char* _s = nullptr;                                                                        \
-      cuGetErrorString(_e, &_s);                                                                       \
-      TORCH_CHECK(false, "CUDA driver call failed at ", __FILE__, ":", __LINE__, ": ", _s ? _s : "?"); \
-    }                                                                                                  \
+#define KDA_CU_CHECK(expr)                                                                                       \
+  do {                                                                                                           \
+    CUresult _e = (expr);                                                                                        \
+    TORCH_CHECK(                                                                                                 \
+        _e == CUDA_SUCCESS, "CUDA driver call failed at ", __FILE__, ":", __LINE__, ": ", static_cast<int>(_e)); \
   } while (0)
+
+// cuTensorMapEncodeTiled, resolved through the runtime so the extension does not link libcuda.
+template <typename... Args>
+static CUresult encode_tiled(Args... args) {
+  static const auto fn = [] {
+    void* sym = nullptr;
+    cudaDriverEntryPointQueryResult status;
+    C10_CUDA_CHECK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &sym, 12000, cudaEnableDefault, &status));
+    TORCH_CHECK(status == cudaDriverEntryPointSuccess && sym != nullptr, "cuTensorMapEncodeTiled unavailable");
+    return reinterpret_cast<decltype(&::cuTensorMapEncodeTiled)>(sym);
+  }();
+  return fn(args...);
+}
 
 // TMA maps over K1's bf16 outputs (128B swizzle, K-major tiles)
 static CUtensorMap enc2d(void* ptr, uint64_t rows, uint64_t cols, uint32_t brows, uint32_t bcols) {
@@ -3088,7 +3100,7 @@ static CUtensorMap enc2d(void* ptr, uint64_t rows, uint64_t cols, uint32_t brows
   cuuint32_t bdim[2] = {bcols, brows};
   cuuint32_t estr[2] = {1, 1};
   CUtensorMap m{};
-  KDA_CU_CHECK(cuTensorMapEncodeTiled(
+  KDA_CU_CHECK(encode_tiled(
       &m,
       CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
       2,
@@ -3112,7 +3124,7 @@ static CUtensorMap enc2df(void* ptr, uint64_t rows, uint64_t cols) {
   cuuint32_t bdim[2] = {8, 128};
   cuuint32_t estr[2] = {1, 1};
   CUtensorMap m{};
-  KDA_CU_CHECK(cuTensorMapEncodeTiled(
+  KDA_CU_CHECK(encode_tiled(
       &m,
       CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
       2,
@@ -3136,7 +3148,7 @@ static CUtensorMap enc2dfn(void* ptr, uint64_t rows, uint64_t cols) {
   cuuint32_t bdim[2] = {(cuuint32_t)cols, BT};
   cuuint32_t estr[2] = {1, 1};
   CUtensorMap m{};
-  KDA_CU_CHECK(cuTensorMapEncodeTiled(
+  KDA_CU_CHECK(encode_tiled(
       &m,
       CU_TENSOR_MAP_DATA_TYPE_FLOAT32,
       2,
@@ -3161,7 +3173,7 @@ static CUtensorMap enc2dgb(void* ptr, uint64_t rows, uint64_t cols) {
   cuuint32_t bdim[2] = {K, BT};
   cuuint32_t estr[2] = {1, 1};
   CUtensorMap m{};
-  KDA_CU_CHECK(cuTensorMapEncodeTiled(
+  KDA_CU_CHECK(encode_tiled(
       &m,
       CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
       2,
@@ -3179,7 +3191,7 @@ static CUtensorMap enc2dgb(void* ptr, uint64_t rows, uint64_t cols) {
 
 // Cached workspace, keyed by (device, T, nc_tot, H, npieces, N). The factor
 // tensors are torch allocations (caching allocator -> stream-safe reuse,
-// freed with the process). The CUDA tensor maps encode over these tensors'
+// freed when the cache is cleared). The CUDA tensor maps encode over these tensors'
 // data pointers, which are stable for the cache entry's lifetime — so the
 // maps are encoded ONCE here rather than per call (this IS the
 // (pointer, shape) tensor-map cache; a fresh encode is only host-cheap ~us,
@@ -3188,6 +3200,9 @@ static CUtensorMap enc2dgb(void* ptr, uint64_t rows, uint64_t cols) {
 // lower-triangular cells, the TMA-read upper cells must stay zero.
 // The gate map is the exception: g is a CALLER tensor, so its pointer is only
 // stable while the allocator hands back the same block. One-entry memo.
+// Serving sees a new (T, N) on almost every batch and an entry is ~400 MiB at
+// 16K tokens and 16 heads, so the cache is cleared at kMaxWorkspaces entries.
+constexpr size_t kMaxWorkspaces = 4;
 struct Workspace {
   torch::Tensor P, u0, kdec, qdec, aqk_h, aqk_l, gC, pieceL, piecec, pflags;
   torch::Tensor h0z;         // zeros initial state (lazy)
@@ -3320,11 +3335,12 @@ static Route pick_route(const std::vector<int64_t>& cu, int64_t T, int64_t H, bo
 
 static Workspace&
 get_workspace(const torch::Device& dev, int64_t T, int64_t nc, int64_t H, int64_t npieces, int64_t N) {
-  // guarded by the GIL (single writer); entries live for the process
+  // guarded by the GIL (single writer)
   static std::map<std::array<int64_t, 6>, Workspace> cache;
   const std::array<int64_t, 6> key{dev.index(), T, nc, H, npieces, N};
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
+  if (cache.size() >= kMaxWorkspaces) cache.clear();
   Workspace ws;
   const auto ob = torch::TensorOptions().dtype(torch::kBFloat16).device(dev);
   const auto of = torch::TensorOptions().dtype(torch::kFloat).device(dev);

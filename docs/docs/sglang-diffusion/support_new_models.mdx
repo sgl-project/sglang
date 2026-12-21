@@ -131,7 +131,7 @@ behavior.
 | Shared runtime infrastructure | Cache, CUDA graph, distributed transfer, request utilities, or action-policy helpers can be reused by future models | `runtime/cache/`, `runtime/distributed/`, `runtime/utils/`, `runtime/pipelines_core/stages/` |
 | Model component config | A model component has static architecture config | `configs/models/dits/{model}.py`, `configs/models/vaes/{model}.py` |
 | Model-specific stage | A single stage's runtime semantics cannot be expressed by a native stage or a narrow subclass of one | `runtime/pipelines_core/stages/model_specific_stages/{model}.py` |
-| Encoder, VAE, scheduler | No existing implementation can be reused | `runtime/models/encoders/`, `runtime/models/vaes/`, `runtime/models/schedulers/` |
+| Encoder, VAE, scheduler | No existing SRT or diffusion implementation can be reused ([encoders SRT already implements](#encoders-srt-already-implements)) | `runtime/models/encoders/`, `runtime/models/vaes/`, `runtime/models/schedulers/` |
 
 For a new native architecture, the common minimum is:
 
@@ -142,6 +142,40 @@ For a new native architecture, the common minimum is:
 
 Every extra file should map to model behavior that existing code cannot express
 clearly.
+
+### Encoders SRT already implements
+
+When an encoder's architecture exists under `python/sglang/srt/models/`, reuse
+that class instead of copying it. Kernel, quantization and parallelism work then
+lands once for both LLM serving and diffusion.
+
+- **Language-model text encoders:** subclass the SRT model (for example
+  `Qwen3LLMModel`) and run its layer stack inside
+  `sglang.srt.model_executor.prefill_only.prefill_only(...)`, which publishes a
+  cache-free prefill batch. Route attention through `LocalAttention` so the
+  diffusion attention backends still apply. Keep diffusion-only behavior in a
+  thin adapter: layer truncation, injected features (deepstack), hidden-state
+  readout, the encoder TP group and conditioning-cache keys. See
+  `runtime/models/encoders/qwen3vl_text.py`.
+- **Vision towers:** build the SRT model on the encoder TP group through
+  `EncoderTensorParallelMixin`, as the SigLIP, CLIP and Qwen2.5-VL vision
+  encoders do.
+- **Weights:** map Hugging Face `q/k/v` and `gate/up` names to SRT's fused
+  `qkv_proj` and `gate_up_proj` at load time.
+- **Quantized checkpoints:** diffusion formats (serialized and online FP8,
+  Comfy, GGUF, Quanto, bitsandbytes, weight-only FP8) mark and pack each
+  projection separately. Pass the diffusion config through the adapter's
+  `_ProjectionQuantConfig`: each fused SRT layer then holds one diffusion layer
+  per checkpoint projection, and the model code stays SRT's.
+- **Validation:** compare hidden states with the reference at TP 1 and TP 2
+  (`lossless` bound), and time the encoder in its real regime (short prompts and
+  long multimodal inputs).
+- **CI:** add every SRT file the encoder imports to the diffusion path filter in
+  `.github/workflows/_pr-test-detect-changes.yml`;
+  `scripts/ci/test_diffusion_srt_paths.py` fails when one is missing.
+
+Write a new encoder module only when SRT has no implementation (for example T5).
+Do not add new fallbacks to an in-tree copy; extend the SRT path instead.
 
 For dVLA or other non-image diffusion policies, keep the same ownership rule.
 The policy network, VLM/action expert modules, checkpoint mapping, and
@@ -165,6 +199,52 @@ Use the model's Diffusers pipeline, official implementation, or
 
 If the new model is close to Flux, Qwen-Image, GLM-Image, Wan, HunyuanVideo, or
 LTX, extend that implementation before starting from an empty file.
+
+## Video encode hand-off
+
+Reuse `EncodeWhileDecoding` and `streamed_video_output_path` instead of adding a
+model-specific ffmpeg writer. Explicit `DecodingStage.decode(..., on_frames=...)`
+calls can hand over the completed RGB video for VAEs without callbacks; no decoder
+modification is needed. This whole-clip path is not automatically enabled:
+ordinary decoders already use GPU-direct saving and may not benefit.
+To overlap encoding with existing incremental decoding, a native VAE can declare
+`supports_decode_on_frames = True` and accept `decode(..., on_frames=callback)`.
+Emit read-only `[1, 3, T, H, W]` runs in presentation order, only after overlap
+blending and cropping are final. Concatenating these runs must exactly reproduce
+the normal decode. Batched decoders can emit the complete batch once; the shared
+MP4 path currently only accepts a single output.
+
+Match the model's existing normalization, dtype, and uint8 conversion order.
+Audio must be available before opening the shared encoder. Keep component-use
+ordering identical across ranks, including ranks that do not write output.
+Encoder failures must retain the regular decode result for saving afterward.
+
+An untiled decoder may emit once at completion, reducing CPU frame materialization
+but not overlapping encoding with decode. Do not enable temporal tiling just to
+gain overlap: it can change the decoded video. Compare callback-on and callback-off
+with identical tiling, audio, encoding settings, and full request timing.
+
+## Conditioning reuse
+
+Use the native `TextEncoder` / `ImageEncoder` base classes (or `EncoderTensorParallelMixin`) and call encoders through `encoder(...)`. This preserves the shared conditioning cache, module hooks, and encoder TP/folding group. A replicated custom encoder can use `ConditioningEncoderMixin`; do not apply it to a module with hidden mutable state or random sampling in `forward()`.
+
+The standard `TextEncodingStage` caches postprocessed embeddings, conditioning masks, sequence lengths, and pooled outputs instead of unused intermediate hidden states. Keep its postprocessing deterministic. When adding a stage-level `cached_encoder_call`, place deterministic preprocessing and component preparation inside the compute callback and give the stage a `namespace`. The namespace avoids a duplicate full encoder entry while preserving nested vision-method caches. Declare conditional component uses with `start_at_stage_entry=False`, so the executor cannot load weights before checking the cache. Keep calling `encoder(...)` inside the callback to preserve hooks and parallel-group handling. After retrieving the conditioning, call `finish_unused_declared_component()` to release weights retained by warmup or the previous request when no encoder use began; an active use remains owned by the residency manager. Batch-DP retains per-copy caches. A gathered group result may skip encoding and the output gather only after hit consensus across the whole replica; a miss keeps every rank in the normal gather path.
+
+For a custom VAE, apply `cached_vae_encode` only to the deterministic encode method returning a tensor or posterior. Keep posterior sampling, normalization, initial noise, scheduler state, and request-specific KV dictionaries outside that boundary. Unsupported outputs bypass caching; explicitly register a tensor-only posterior container with `register_conditioning_container` when needed. Never register an autoregressive cache or a session object as a posterior container.
+
+For integrated models without a separate encoder, use `cached_conditioning` on a pure conditioning method, as in Cosmos3's understanding pathway or SenseNova-U1's reference-image features. Every rank in the current encoder TP group must enter that method together. Do not decorate the noisy-image or denoising path.
+
+Prefer these function boundaries to whole-stage deduplication. A stage may also write per-request metadata, advance RNG state, release materials, or execute collectives; these actions must still run for each request. The executor gives each grouped or batched stage a temporary device-result scope, using the same keys and invalidation as the cross-request cache. Use `share_in_group=True` only for consumed tensors that remain read-only across requests; containers are copied. Other outputs get private tensor snapshots with a bounded temporary budget. The scope ends at stage exit, including exceptions, and remains available with `--disable-conditioning-cache`.
+
+Wrap negative encoding in `prefer_conditioning_cache()` to prioritize reusable conditioning. At a consumed `cached_encoder_call` boundary with a stage namespace and `share_in_group=True`, this keeps a private device snapshot across requests, including library encoders and gathered batch-DP results. Hits skip encoder preparation and postprocessing, with the same rank consensus and invalidation as CPU entries. Device and CPU entries share one byte and entry budget; raw intermediate encoder states remain on the CPU. Avoid adding a separate model-owned negative cache.
+
+Do not put `Req`, scheduler instances, sampled latents, or session state into a cross-request cache. Keep model-specific grouped execution for parallel work distribution and material ownership. Preserve batch shapes and padding when matching batched encoder calls; per-row regrouping needs separate numerical validation.
+
+The common `TextEncodingStage` retains stage deduplication to avoid repeated tokenization and stage bookkeeping. If you override its `forward`, declare a complete stage-output contract or set `deduplicated_output_fields = ()` and use conditioning-result reuse. Do not inherit the common stage's output list when your stage also writes model-specific metadata. Keep request-local containers independent even when their tensors are shared.
+
+Test cache-on versus cache-off with identical seeds, changed prompts/masks/reference pixels (including alpha), downstream in-place mutations, changed weights, and rank-local eviction under supported parallel groups. Also exercise grouped requests through the executor with a zero or undersized cache budget: check encoder call counts, per-request metadata, output ownership, and group cleanup on failure. Include the new model in the [conditioning cache coverage](/docs/sglang-diffusion/caching-acceleration#coverage-and-limits).
+
+Preserve existing grouped-request encoding reuse when cross-request caching is unavailable. Use `cross_request=False` for boundaries that support only group-local reuse, such as library fallback encoders and gathered batch-DP outputs. FSDP scopes allow consumed-output group reuse while bypassing nested encoder caches. A boundary containing collectives needs hit consensus across every participating rank, including FSDP shards and encoder DP copies; an encoder TP group alone may be insufficient. Test these bypass paths and single-rank invalidation before removing stage deduplication.
 
 ## Choose a Pipeline Shape
 
@@ -198,6 +278,15 @@ Prefer this order:
    offload, profiling, disaggregation, batching, and future stage-level
    optimizations.
 
+Custom sampling loops must call `self.check_cancelled(batch)` between sampling
+steps, including inner steps of chunked generation. For grouped requests, pass
+the full request list. Every participating replica rank must reach the same
+checkpoints in the same order, outside CUDA graph capture. Progress bars only
+report progress; changing their update frequency must not change cancellation.
+Executors check between stages, including rank-only stages, and unwind component
+residency on cancellation. Do not call collective checks from rank-only helpers
+or background output threads.
+
 ## Implement the Pieces
 
 ### 1. Sampling Params
@@ -208,11 +297,11 @@ Create request parameters only for values users can set at runtime.
 # python/sglang/multimodal_gen/configs/sample/my_model.py
 from dataclasses import dataclass
 
-from sglang.multimodal_gen.configs.sample.sampling_params import ImageSamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 
 
 @dataclass
-class MyModelSamplingParams(ImageSamplingParams):
+class MyModelSamplingParams(SamplingParams):
     guidance_scale: float = 4.0
     num_inference_steps: int = 28
 ```
@@ -234,22 +323,16 @@ class MyModelPipelineConfig(ImagePipelineConfig):
     dit_config: DiTConfig = field(default_factory=MyModelDiTConfig)
     vae_config: VAEConfig = field(default_factory=MyModelVAEConfig)
 
-    def prepare_pos_cond_kwargs(self, batch, latent_model_input, t, **kwargs):
-        return {
-            "hidden_states": latent_model_input,
-            "encoder_hidden_states": batch.prompt_embeds[0],
-            "timestep": t,
-        }
+    def prepare_pos_cond_kwargs(self, batch, device, rotary_emb, dtype):
+        # Extra DiT forward() kwargs only. DenoisingStage already passes
+        # hidden_states, timestep and encoder_hidden_states (from get_pos_prompt_embeds).
+        return {}
 
-    def prepare_neg_cond_kwargs(self, batch, latent_model_input, t, **kwargs):
-        return {
-            "hidden_states": latent_model_input,
-            "encoder_hidden_states": batch.negative_prompt_embeds[0],
-            "timestep": t,
-        }
+    def prepare_neg_cond_kwargs(self, batch, device, rotary_emb, dtype):
+        return {}
 ```
 
-Make these kwargs match the denoising module's `forward()` signature exactly.
+Return only the extra kwargs your DiT `forward()` needs beyond `hidden_states`, `timestep` and `encoder_hidden_states`; override `get_pos_prompt_embeds`/`get_neg_prompt_embeds` to change the text embeddings passed.
 
 ### 3. Pipeline Wiring
 
@@ -314,6 +397,16 @@ EntryClass = [MyModelPipeline]
 Use a custom single-purpose stage only when the reference pipeline has one step
 that cannot be represented cleanly by a hook or native-stage subclass. Keep the
 custom stage narrow and reuse native stages before and after it.
+
+For [declarative disaggregation](/docs/sglang-diffusion/disaggregation/stage-contracts#declaring-stage-boundaries),
+expose `stage_specs` with stable stage names and the components each stage needs.
+Sequential groups can transfer request context without listing individual
+fields; parallel branches require complete input/output field contracts.
+Register stage factories so unselected stages are not constructed, and make
+custom loaders honor the selected component set.
+Use colocation constraints for non-transferable state rather than adding a new
+hardcoded role. The standard decoding helper separates VAE decoding from
+`PostprocessStage`; keep file writing and HTTP formatting outside model transforms.
 
 ```python
 class MyModelPipeline(LoRAPipeline, ComposedPipelineBase):
@@ -469,6 +562,7 @@ Required fields for `DenoisingStage`:
 | `batch.negative_prompt_embeds` | Negative embeddings, wrapped in a list when CFG is used. |
 | `batch.num_inference_steps` | Number of denoising iterations. |
 | `batch.raw_latent_shape` | Original latent shape before packing, if decode needs it. |
+| `batch.generator` | Set by `InputValidationStage`. A pipeline that skips that stage has to create it. |
 
 ### 5. Distributed and memory integration
 
@@ -491,6 +585,15 @@ requires:
 
 See `wanvideo.py` and `qwen_image.py` for DiT TP/SP, `gemma_3.py` for encoder TP
 and offload, and `autoencoder_kl_qwenimage.py` or `ltx_2_vae.py` for VAE decode.
+
+For a projection over independently sharded inputs, such as concatenated
+attention and MLP outputs, use
+`RowParallelLinear(attn_dim + mlp_dim, out_dim, input_sizes=[attn_dim, mlp_dim])`.
+Pass each segment's **full, pre-TP width**. Each width must be divisible by TP,
+and the input must already contain the rank-local segments. The shared loader
+selects the matching checkpoint columns; do not replace parameter loaders in
+the model. Keep `input_sizes=None` for an ordinary contiguous input shard.
+
 The Diffusers backend is compatibility-first and does not need to meet this
 native integration contract.
 
@@ -515,8 +618,14 @@ def register():
 
 `model_detectors` matches a model path or `model_index.json` `_class_name` when
 the Hugging Face path varies; see `wan.py` or `qwen_image21.py` for real
-examples. The pipeline file is discovered through its `EntryClass`; do not add
-a second pipeline registry unless the existing registry requires it.
+examples.
+
+Native pipeline lookup imports only the module selected by name. Define a
+literal `pipeline_name` on each local class and export it as `EntryClass`
+(or a list of classes for variants). Pre-commit regenerates the index in
+`runtime/pipelines/__init__.py`; stage it with your pipeline. To refresh it
+manually, run `python3 scripts/ci/generate_diffusion_pipeline_index.py` from
+the repository root. Out-of-tree packages use `register_pipeline` as before.
 
 ## Verify the Port
 
@@ -533,9 +642,10 @@ implementation.
    baseline.
 5. If the model supports LoRA, CFG parallelism, or disaggregation, test each
    feature explicitly.
-6. Add or update the cookbook, examples, and
-   [Supported Models](./compatibility_matrix) catalog when users need a new
-   launch command.
+6. Document public checkpoint IDs, launch commands, and limitations in the
+   [Diffusion Cookbook](/cookbook/diffusion/intro) and update the examples.
+   Register new recipes in `docs/docs.json`, then run
+   `node docs/scripts/gen_cookbook_model_index.mjs` to refresh the directory.
 
 Common failure points:
 

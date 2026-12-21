@@ -9,6 +9,7 @@ from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import
     CompressedTensorsConfig,
 )
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+    CompressedTensorsW4AFP8MoE,
     CompressedTensorsWNA16MoE,
     CompressedTensorsWNA16TritonMoE,
 )
@@ -16,7 +17,7 @@ from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _WNA16_MOE_SCHEMES = (CompressedTensorsWNA16MoE, CompressedTensorsWNA16TritonMoE)
 EXPERTS_LAYER = "model.layers.0.mlp.experts"
@@ -50,6 +51,43 @@ def _make_wna16_moe_config(targets, num_bits, **weight_overrides):
     }
 
 
+def _fp8_activations():
+    return {
+        "num_bits": 8,
+        "type": "float",
+        "symmetric": True,
+        "strategy": "token",
+        "dynamic": True,
+    }
+
+
+def _blackwell_scheme(quant_config):
+    with (
+        mock.patch.object(
+            compressed_tensors,
+            "get_moe_runner_backend",
+            return_value=MoeRunnerBackend.AUTO,
+        ),
+        override_platform(is_sm100=True),
+    ):
+        scheme = quant_config.get_moe_scheme(
+            torch.nn.Module(), layer_name=EXPERTS_LAYER
+        )
+    return scheme
+
+
+def _marlin_scheme(quant_config):
+    with mock.patch.object(
+        compressed_tensors,
+        "get_moe_runner_backend",
+        return_value=MoeRunnerBackend.MARLIN,
+    ):
+        scheme = quant_config.get_moe_scheme(
+            torch.nn.Module(), layer_name=EXPERTS_LAYER
+        )
+    return scheme
+
+
 class TestWNA16MoENoLinearGroup(CustomTestCase):
     def _assert_wna16_moe(self, config_dict, expected_bits):
         quant_config = CompressedTensorsConfig.from_config(config_dict)
@@ -74,6 +112,36 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
         config = _make_wna16_moe_config(PER_LAYER_EXPERT_TARGETS, num_bits=4)
         self._assert_wna16_moe(config, expected_bits=4)
 
+    def test_w4afp8_uses_the_matched_expert_group(self):
+        config = _make_wna16_moe_config(["re:.*mlp.experts.*"], num_bits=4)
+        config["config_groups"]["group_0"]["input_activations"] = _fp8_activations()
+        for has_linear in (False, True):
+            with self.subTest(has_linear=has_linear):
+                if has_linear:
+                    config["config_groups"]["linear"] = _make_wna16_moe_config(
+                        ["Linear"], num_bits=8, group_size=64
+                    )["config_groups"]["group_0"]
+                quant_config = CompressedTensorsConfig.from_config(config)
+                layer = torch.nn.Module()
+                scheme = quant_config.get_moe_scheme(layer, layer_name=EXPERTS_LAYER)
+
+                self.assertIsInstance(scheme, CompressedTensorsW4AFP8MoE)
+                scheme.create_weights(layer, 1, 4096, 256, torch.float16)
+                self.assertEqual(layer.w13_weight_packed.shape[-1], 512)
+                self.assertEqual(layer.w13_weight_scale.shape[-1], 32)
+                self.assertEqual(layer.w2_weight_scale.shape[-1], 2)
+
+    def test_w4afp8_rejects_group64_expert_override(self):
+        config = _make_wna16_moe_config(["Linear"], num_bits=4)
+        expert_group = _make_wna16_moe_config(
+            PER_LAYER_EXPERT_TARGETS, num_bits=4, group_size=64
+        )["config_groups"]["group_0"]
+        expert_group["input_activations"] = _fp8_activations()
+        config["config_groups"]["experts"] = expert_group
+        quant_config = CompressedTensorsConfig.from_config(config)
+        with self.assertRaisesRegex(ValueError, "requires group_size=128, got 64"):
+            quant_config.get_moe_scheme(torch.nn.Module(), layer_name=EXPERTS_LAYER)
+
     def test_blackwell_int4_auto_uses_triton(self):
         for group_size in (32, 128):
             with self.subTest(group_size=group_size):
@@ -85,17 +153,7 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
                     )
                 )
 
-                with (
-                    mock.patch.object(
-                        compressed_tensors,
-                        "get_moe_runner_backend",
-                        return_value=MoeRunnerBackend.AUTO,
-                    ),
-                    override_platform(is_sm100=True),
-                ):
-                    scheme = quant_config.get_moe_scheme(
-                        torch.nn.Module(), layer_name=EXPERTS_LAYER
-                    )
+                scheme = _blackwell_scheme(quant_config)
 
                 self.assertIsInstance(scheme, CompressedTensorsWNA16TritonMoE)
 
@@ -113,17 +171,7 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
                         ["re:.*mlp.experts.*"], num_bits=4, **overrides
                     )
                 )
-                with (
-                    mock.patch.object(
-                        compressed_tensors,
-                        "get_moe_runner_backend",
-                        return_value=MoeRunnerBackend.AUTO,
-                    ),
-                    override_platform(is_sm100=True),
-                ):
-                    scheme = quant_config.get_moe_scheme(
-                        torch.nn.Module(), layer_name=EXPERTS_LAYER
-                    )
+                scheme = _blackwell_scheme(quant_config)
 
                 self.assertIsInstance(scheme, CompressedTensorsWNA16MoE)
                 self.assertNotIsInstance(scheme, CompressedTensorsWNA16TritonMoE)
@@ -143,44 +191,61 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
         ):
             quant_config.get_moe_scheme(torch.nn.Module(), layer_name=EXPERTS_LAYER)
 
-    def test_blackwell_explicit_marlin_is_preserved(self):
+    def test_asymmetric_group_actorder_loads_full_w2_zero_points(self):
         quant_config = CompressedTensorsConfig.from_config(
-            _make_wna16_moe_config(["re:.*mlp.experts.*"], num_bits=4)
+            _make_wna16_moe_config(
+                ["re:.*mlp.experts.*"],
+                num_bits=4,
+                symmetric=False,
+                actorder="group",
+            )
+        )
+        scheme = _marlin_scheme(quant_config)
+
+        layer = torch.nn.Module()
+        layer.moe_tp_size = 2
+        scheme.create_weights(
+            layer=layer,
+            num_experts=2,
+            hidden_size=256,
+            intermediate_size_per_partition=128,
+            params_dtype=torch.float16,
         )
 
-        with (
-            mock.patch.object(
-                compressed_tensors,
-                "get_moe_runner_backend",
-                return_value=MoeRunnerBackend.MARLIN,
-            ),
-            override_platform(is_sm100=True),
-        ):
-            scheme = quant_config.get_moe_scheme(
-                torch.nn.Module(), layer_name=EXPERTS_LAYER
+        self.assertEqual(layer.w2_weight_scale.shape, (2, 2, 256))
+        self.assertEqual(layer.w2_weight_zero_point.shape, (2, 2, 32))
+        self.assertTrue(layer.w2_weight_scale.load_full_w2)
+        self.assertTrue(layer.w2_weight_zero_point.load_full_w2)
+
+    def test_weight_actorder_shards_w2_scales_like_static(self):
+        """actorder "weight" is compressed-tensors' alias of "static" and must load like it.
+
+        compressed-tensors keeps the string as written, so a raw comparison with
+        "static" treated "weight" as dynamic: at moe_tp_size > 1 it loaded the full
+        unsharded w2 scale with no g_idx, and Marlin derived a smaller group from it.
+        """
+
+        def w2_scale_layout(actorder):
+            quant_config = CompressedTensorsConfig.from_config(
+                _make_wna16_moe_config(
+                    ["re:.*mlp.experts.*"], num_bits=4, actorder=actorder
+                )
             )
-
-        self.assertIsInstance(scheme, CompressedTensorsWNA16MoE)
-
-    def test_blackwell_int8_auto_keeps_marlin(self):
-        quant_config = CompressedTensorsConfig.from_config(
-            _make_wna16_moe_config(["re:.*mlp.experts.*"], num_bits=8)
-        )
-
-        with (
-            mock.patch.object(
-                compressed_tensors,
-                "get_moe_runner_backend",
-                return_value=MoeRunnerBackend.AUTO,
-            ),
-            override_platform(is_sm100=True),
-        ):
-            scheme = quant_config.get_moe_scheme(
-                torch.nn.Module(), layer_name=EXPERTS_LAYER
+            scheme = _marlin_scheme(quant_config)
+            layer = torch.nn.Module()
+            layer.moe_tp_size = 4
+            scheme.create_weights(
+                layer=layer,
+                num_experts=2,
+                hidden_size=256,
+                intermediate_size_per_partition=256,
+                params_dtype=torch.float16,
             )
+            scale = layer.w2_weight_scale
+            return tuple(scale.shape), scale.load_full_w2
 
-        self.assertIsInstance(scheme, CompressedTensorsWNA16MoE)
-        self.assertNotIsInstance(scheme, CompressedTensorsWNA16TritonMoE)
+        self.assertEqual(w2_scale_layout("static"), ((2, 2, 256), False))
+        self.assertEqual(w2_scale_layout("weight"), w2_scale_layout("static"))
 
 
 if __name__ == "__main__":

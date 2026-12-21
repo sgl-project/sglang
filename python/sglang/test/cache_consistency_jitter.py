@@ -119,9 +119,9 @@ def _run_scheduler_process_with_jitter(
 
         return with_jitter
 
-    def flush_cache(self: Any, empty_cache: bool = True) -> bool:
+    def flush_cache(self: Any, *args: Any, **kwargs: Any) -> bool:
         nonlocal jitter_active
-        success = original_flush_cache(self, empty_cache)
+        success = original_flush_cache(self, *args, **kwargs)
         if success and not jitter_active:
             enabled.fill_(1)
             torch.cuda.synchronize()
@@ -190,7 +190,7 @@ def get_jitter_engine(
     engine_kwargs.setdefault("schedule_conservativeness", 0.05)
 
     if (
-        engine_kwargs.get("enable_dp_attention")
+        engine_kwargs.get("attn_dp_size", 1) > 1
         and "dist_init_addr" not in engine_kwargs
     ):
         import portpicker

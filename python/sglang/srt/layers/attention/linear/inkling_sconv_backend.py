@@ -28,9 +28,10 @@ The hook split is a decode-latency decision. ``init_forward_metadata_in_graph`` 
 *recorded* into the decode / target-verify / draft-extend graphs, so prep placed
 there replays for free; out of graph it lands on the per-step CPU path that a
 captured graph exists to avoid. ``init_forward_metadata_out_graph`` therefore takes
-only what a phase cannot record: full-cuda-graph prefill (no in-graph hook) and the
-unified pool's slot translate. Prep consequently sits outside the graph, so every
-tensor a captured kernel reads lives in a graph-static buffer refilled in place.
+only what a phase cannot record: full-cuda-graph prefill (no in-graph hook) and
+custom slot translations. The unified pool's live v2p table has a stable address,
+so its gather can be captured too. Every tensor a captured kernel reads lives
+in a graph-static buffer refilled in place.
 """
 
 from __future__ import annotations
@@ -40,17 +41,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
-from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
-    scatter_mamba_states_after_mtp_verify,
-)
-from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
-    ShortConvHybridAttnBackend,
-)
-from sglang.srt.layers.attention.linear.short_conv_backend import ShortConvAttnBackend
-from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.models.inkling_common.kernels.sconv import (
+from sglang.kernels.ops.mamba.inkling_sconv_triton import (
     HIS_ONES,
     HIS_PREFIX,
     HIS_SEQ_MINUS_EXT,
@@ -62,12 +53,37 @@ from sglang.srt.models.inkling_common.kernels.sconv import (
     fused_extend_sconv_metadata,
     precompute_helion_extend_metadata,
 )
+from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
+    fused_replay_state_indices,
+)
+from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+    scatter_mamba_states_after_mtp_verify,
+)
+from sglang.kernels.ops.mamba.sconv_tracking import (
+    fill_track_conv_indices,
+    track_window_ends,
+)
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    ShortConvHybridAttnBackend,
+)
+from sglang.srt.layers.attention.linear.short_conv_backend import ShortConvAttnBackend
+from sglang.srt.layers.attention.linear.utils import (
+    request_scratch_rows,
+    select_verify_intermediate_state_indices,
+    verify_scratch_source_rows,
+)
+from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+    ForwardMetadata,
+    ForwardStateSlots,
+)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import (
     get_exec,
     get_spec,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -85,6 +101,11 @@ class InklingShortConvMetadata(msgspec.Struct):
     # [B, conv_kernel - 1] input positions whose conv window feeds the prefix
     # cache. Extend only, and only when tracking is on.
     track_conv_indices: Optional[torch.Tensor] = None
+    # Kernel-facing checkpoint slots. ForwardBatch retains the virtual source.
+    track_cache_indices: Optional[torch.Tensor] = None
+    # Target verify: each request's verify scratch row (int32) for the conv-window
+    # writers; None means its batch position.
+    verify_scratch_rows: Optional[torch.Tensor] = None
 
 
 class InklingShortConvAttnBackend(ShortConvAttnBackend):
@@ -96,22 +117,29 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
     # Fully device-side extend path, so the ZAYA1-style host mirrors would only
     # add a device->host sync per step.
     needs_extend_host_mirrors: bool = False
+    # Its in-graph metadata prep refills its own request units, verify scratch
+    # rows and state slots from the batch, over any map the debug verify
+    # scratch audit sets: the audit skips it.
+    audits_verify_scratch_maps: bool = False
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         # Pool-wide, bound at pool construction: conv[stream] is
         # [n_layers, n_slots, conv_kernel - 1, conv_dim].
-        self._mamba_cache = self.req_to_token_pool.mamba_pool.mamba_cache
+        self._mamba_cache = self.state_pool.mamba_cache
         self.conv_state_len: int = self.conv_states_shape[2]
         self.mamba_cache_chunk_size = mamba_cache_chunk_size()
-        # A plain table lookup is recordable; the unified pool's translate is an
-        # allocator lookup and must stay in the out-of-graph replay prep.
-        self._slot_gather_recordable = (
-            type(self.req_to_token_pool).translate_mamba_indices
-            is HybridReqToTokenPool.translate_mamba_indices
-        )
+        # Both identity and unified v2p gathers are recordable. The allocator
+        # updates the stable device table in place, including after compaction.
+        self._slot_gather_recordable = True
 
         self.sconv_metadata = InklingShortConvMetadata()
+        # The step's request units and request-unit verify scratch rows; None
+        # where `_request_source_needs` does not ask for them.
+        self._request_units: Optional[torch.Tensor] = None
+        self._verify_scratch_rows: Optional[torch.Tensor] = None
+        # sconv_intermediate_windows_aligned's answers: the views never move.
+        self._mamba_alignment_cache: dict[int, bool] = {}
 
         self._alloc_graph_buffers()
 
@@ -144,7 +172,18 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
         self._graph_track_conv_indices = torch.zeros(
             (max_bs, self.conv_state_len), dtype=torch.int64, device=dev
         )
-        # Inert track fields for graph capture: a capture warmup batch that
+        # Prefill can capture before init_cuda_graph_state. Keep the translated
+        # checkpoint destinations at one address across both graph phases.
+        self._graph_track_indices = torch.empty(max_bs, dtype=torch.int64, device=dev)
+        # Request units and verify scratch rows, refilled by the recorded prep and
+        # read back by the commit after the graph replays.
+        self._graph_request_units = torch.full(
+            (max_bs,), -1, dtype=torch.int32, device=dev
+        )
+        self._graph_verify_scratch_rows = torch.zeros(
+            max_bs, dtype=torch.int32, device=dev
+        )
+        # Inert prefill track fields (excluding draft extend): a warmup batch that
         # carries no tracking metadata must still LAUNCH the track scatter
         # (all rows masked off), or the python-level `if` specializes the
         # scatter out of the captured graph.
@@ -155,8 +194,6 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
         self._graph_track_inert_seqlens = torch.zeros(
             max_bs, dtype=torch.int64, device=dev
         )
-        # Graph-static: captured track scatters read this address.
-        self._track_indices_buf = torch.zeros(max_bs, dtype=torch.int64, device=dev)
         # Same address-stability requirement; the base only sizes this from
         # init_cuda_graph_state, which the prefill graph never calls.
         self._alloc_cache_indices_buf(max_bs)
@@ -229,6 +266,10 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
         if self._phase_records_metadata(forward_batch):
             if not self._slot_gather_recordable:
                 self._prepare_slot_indices(forward_batch)
+            elif forward_batch.forward_mode.is_target_verify():
+                # A speculative verify graph records no checkpoint slots, which
+                # only its commit writes (`forward_state_slots`): resolve them.
+                self._prepare_track_indices(forward_batch)
             return
         self._prepare_slot_indices(forward_batch)
         self._refresh_sconv_metadata(forward_batch, on_graph_path=True)
@@ -250,19 +291,23 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
 
     def _prepare_slot_indices(self, forward_batch: ForwardBatch):
         self._reset_step_state()
+        self._prepare_track_indices(forward_batch)
         req_pool_indices = forward_batch.req_pool_indices
+        self._prepare_request_source(req_pool_indices)
         n = req_pool_indices.shape[0]
         buf = self._cache_indices_buf
-        if self._slot_gather_recordable and n <= buf.shape[0]:
-            # One launch; the base's gather-then-copy would add a second recorded
-            # kernel per step (the pool's table already has this dtype). No PAD
-            # sentinel needed: MambaSlotAllocator.clear reserves slot 0 as the dummy
-            # write target, so zero-filled padded rows already land there.
-            torch.index_select(
-                self.req_to_token_pool.req_index_to_mamba_index_mapping,
-                0,
-                req_pool_indices,
-                out=buf[:n],
+        if self._slot_gather_recordable and 0 < n <= buf.shape[0]:
+            # No PAD sentinel needed: slot 0 is the dummy write target, so the
+            # runner's zero-filled padded rows already land there. Fuse the live
+            # unified v2p gather and int32 store into the same recorded launch.
+            pool = self.req_to_token_pool
+            fused_replay_state_indices(
+                req_pool_indices=req_pool_indices.contiguous(),
+                mamba_index_mapping=pool.req_index_to_mamba_index_mapping,
+                out_state_indices=buf,
+                valid_bs=n,
+                total_bs=n,
+                v2p=self._state_ids.read_v2p,
             )
             self._cache_indices = buf[:n]
             self.forward_metadata = ForwardMetadata(
@@ -271,22 +316,52 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
             return
         self.forward_metadata = self._forward_metadata(forward_batch)
         self._refresh_cache_indices()
-        if not self._slot_gather_recordable:
-            self._translate_track_indices(forward_batch)
 
-    def _translate_track_indices(self, forward_batch: ForwardBatch):
-        """Translate virtual track ids to the physical slots the conv kernels write."""
-        track_indices = forward_batch.mamba_track_indices
-        buf = self._track_indices_buf
-        # Prep may re-run on the same batch; never translate twice.
-        if track_indices is None or track_indices.data_ptr() == buf.data_ptr():
+    def _prepare_request_source(self, req_pool_indices: torch.Tensor):
+        """The step's request units and, when the pool keeps verify scratch per
+        request unit, its verify scratch rows, in the graph-static buffers the
+        commit reads back. Recordable: one gather through the request table."""
+        self._request_units = self._verify_scratch_rows = None
+        _, need_units, need_scratch = self._request_source_needs()
+        if not need_units:
             return
-        n = track_indices.shape[0]
-        assert n <= buf.shape[0], (
-            f"track-index buffer too small: rows={n} vs bound {buf.shape[0]}"
+        n = req_pool_indices.shape[0]
+        units = self._request_ids.ids(req_pool_indices).to(torch.int32)
+        # A padded row carries row 0, which no request holds: unit -1.
+        units = torch.where(req_pool_indices == 0, -1, units)
+        buf = self._graph_request_units
+        if n <= buf.shape[0]:
+            buf[:n].copy_(units)
+            units = buf[:n]
+        self._request_units = units
+        if need_scratch:
+            # Padded requests write the request sub-pool's padding unit.
+            rows = self._graph_verify_scratch_rows
+            if n <= rows.shape[0]:
+                request_scratch_rows(units, self._request_ids, out=rows[:n])
+                self._verify_scratch_rows = rows[:n]
+            else:
+                self._verify_scratch_rows = request_scratch_rows(
+                    units, self._request_ids
+                )
+
+    def _prepare_track_indices(self, forward_batch: ForwardBatch):
+        # Every metadata view must explicitly provide virtual IDs or None.
+        indices = forward_batch.mamba_track_indices
+        if indices is None or (
+            self._slot_gather_recordable and self._state_ids.read_v2p is None
+        ):
+            self.sconv_metadata.track_cache_indices = indices
+            return
+        n = indices.shape[0]
+        assert n <= self._graph_track_indices.shape[0], (
+            "checkpoint-index buffer too small for the forward batch"
         )
-        buf[:n].copy_(self._translate_mamba_indices(track_indices))
-        forward_batch.mamba_track_indices = buf[:n]
+        # Keep the batch virtual across repeated eager metadata initialization
+        # and across draft backends. Captured consumers read this fixed buffer.
+        out = self._graph_track_indices[:n]
+        out.copy_(self._translate_mamba_indices(indices))
+        self.sconv_metadata.track_cache_indices = out
 
     def _refresh_sconv_metadata(
         self, forward_batch: ForwardBatch, *, on_graph_path: bool
@@ -299,6 +374,16 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
             self._refresh_decode_metadata(forward_batch, on_graph_path)
         elif mode.is_target_verify():
             self._refresh_extend_metadata(forward_batch, on_graph_path)
+            cache_indices = self._cache_indices
+            self.sconv_metadata.verify_scratch_rows = (
+                select_verify_intermediate_state_indices(
+                    None,
+                    forward_batch.req_pool_indices,
+                    lambda: cache_indices >= 0,
+                    self.req_to_token_pool.size,
+                    self._verify_scratch_rows,
+                )
+            )
         elif mode.is_extend(include_draft_extend_v2=True):
             self._refresh_extend_metadata(forward_batch, on_graph_path)
             self._refresh_track_conv_indices(forward_batch, on_graph_path)
@@ -445,12 +530,17 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
     ):
         """Input positions of the conv windows to snapshot for prefix caching: the
         last ``conv_kernel - 1`` tokens up to the last complete
-        ``mamba_cache_chunk_size`` boundary.
+        ``mamba_cache_chunk_size`` boundary, or an `exact_track_seqlen` depth.
 
         The padded tail is ZEROED, not left stale: the captured gather reads all
         ``batch_size`` rows while the track lengths cover only live requests, and
         every row it may read must index inside *this* replay's token buffer.
         """
+        if forward_batch.forward_mode.is_draft_extend_v2():
+            # Draft extend snapshots the accepted window in its own cache update.
+            # Inert prefill tracking would overwrite its checkpoint destinations.
+            self.sconv_metadata.track_conv_indices = None
+            return
         if forward_batch.mamba_track_mask is None:
             if not on_graph_path:
                 self.sconv_metadata.track_conv_indices = None
@@ -460,6 +550,9 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
             rows = forward_batch.batch_size
             forward_batch.mamba_track_mask = self._graph_track_inert_mask[:rows]
             forward_batch.mamba_track_indices = self._graph_track_inert_indices[:rows]
+            self.sconv_metadata.track_cache_indices = self._graph_track_inert_indices[
+                :rows
+            ]
             forward_batch.mamba_track_seqlens = self._graph_track_inert_seqlens[:rows]
         rows = forward_batch.batch_size
         query_start_loc = self.sconv_metadata.query_start_loc
@@ -469,19 +562,14 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
         # batch always has them, and must still fail rather than track against
         # an invented prefix.
         prefix_lens = forward_batch.extend_prefix_lens
-        if prefix_lens is None and on_graph_path:
-            prefix_lens = torch.zeros_like(forward_batch.mamba_track_seqlens)
+        track_seqlens = forward_batch.mamba_track_seqlens
+        assert query_start_loc is not None and track_seqlens is not None
+        assert prefix_lens is not None or on_graph_path
         live = min(
             rows,
-            forward_batch.mamba_track_seqlens.shape[0],
-            prefix_lens.shape[0],
+            track_seqlens.shape[0],
+            prefix_lens.shape[0] if prefix_lens is not None else rows,
         )
-
-        lens_to_track = forward_batch.mamba_track_seqlens[:live] - prefix_lens[:live]
-        chunk_aligned = (
-            lens_to_track // self.mamba_cache_chunk_size
-        ) * self.mamba_cache_chunk_size
-        start_indices = query_start_loc[:live] + chunk_aligned - self.conv_state_len
 
         if on_graph_path:
             assert rows <= self._graph_track_conv_indices.shape[0], (
@@ -493,8 +581,31 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
             out = torch.empty(
                 (rows, self.conv_state_len),
                 dtype=torch.int64,
-                device=start_indices.device,
+                device=query_start_loc.device,
             )
+
+        if is_cuda() and query_start_loc.is_cuda:
+            fill_track_conv_indices(
+                query_start_loc=query_start_loc,
+                track_seqlens=track_seqlens,
+                prefix_lens=prefix_lens,
+                output=out,
+                live=live,
+                chunk_size=self.mamba_cache_chunk_size,
+            )
+            self.sconv_metadata.track_conv_indices = out
+            return
+
+        if prefix_lens is None:
+            prefix_lens = torch.zeros_like(track_seqlens)
+
+        window_ends = track_window_ends(
+            track_seqlens=forward_batch.mamba_track_seqlens[:live],
+            prefix_lens=prefix_lens[:live],
+            chunk_size=self.mamba_cache_chunk_size,
+        )
+        start_indices = query_start_loc[:live] + window_ends - self.conv_state_len
+
         torch.add(
             start_indices.unsqueeze(-1).to(torch.int64),
             self._track_window_offsets,
@@ -511,33 +622,65 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
             out[live:].zero_()
         self.sconv_metadata.track_conv_indices = out
 
+    def forward_state_slots(
+        self, num_requests: int, track_ids: Optional[torch.Tensor]
+    ) -> ForwardStateSlots:
+        """The step's slots from the buffers its metadata prep refills in place;
+        a replay does not rebind ``_cache_indices``, so it may name an older step's."""
+        buf = self._cache_indices_buf
+        if buf is not None and num_requests <= buf.shape[0]:
+            working = buf[:num_requests]
+        else:
+            # Past the buffer only an eager step runs, on a fresh tensor.
+            working = self._cache_indices[:num_requests]
+        track = None
+        if track_ids is not None:
+            if self._slot_gather_recordable and self._state_ids.read_v2p is None:
+                # Virtual slot ids are the physical ones: the forward used
+                # these very ids and read no table for them.
+                track = track_ids[:num_requests]
+            else:
+                track = self._graph_track_indices[:num_requests]
+        units = None
+        if self._request_source_needs()[1]:
+            units = self._graph_request_units
+            if num_requests > units.shape[0]:
+                units = self._request_units
+            units = units[:num_requests]
+        return ForwardStateSlots(working, track, units)
+
     def commit_conv_state_after_mtp_verify(
         self,
         *,
-        req_pool_indices: torch.Tensor,
         last_correct_step_indices: torch.Tensor,
         mamba_track_indices: Optional[torch.Tensor],
         mamba_steps_to_track: Optional[torch.Tensor],
+        state_slots: Optional[ForwardStateSlots] = None,
+        req_pool_indices: Optional[torch.Tensor] = None,
     ) -> None:
-        """Commit the TARGET_VERIFY conv windows at each request's last accepted step."""
-        pool = self.req_to_token_pool
-        bs = req_pool_indices.shape[0]
-        if self._slot_gather_recordable:
-            assert (
-                self._cache_indices_buf is not None
-                and self._cache_indices_buf.shape[0] >= bs
-            )
-            slot_ids = self._cache_indices_buf[:bs]
-        else:
-            slot_ids = self._translate_mamba_indices(
-                pool.get_mamba_indices(req_pool_indices)
-            )
+        """Commit the TARGET_VERIFY conv windows at each request's last accepted
+        step, into ``state_slots``: the verify forward's own by default. The
+        windows are read from the verify scratch rows the writers used."""
+        bs = last_correct_step_indices.shape[0]
+        if state_slots is None:
+            state_slots = self.forward_state_slots(bs, mamba_track_indices)
+        if mamba_track_indices is not None:
+            assert state_slots.track is not None
+            mamba_track_indices = state_slots.track[:bs]
+        by_request_unit = self.state_pool.verify_scratch_by_request_unit
         scatter_mamba_states_after_mtp_verify(
-            pool.get_speculative_mamba2_params_all_layers(),
-            slot_ids,
+            self.state_pool.get_speculative_mamba2_params_all_layers(),
+            state_slots.working[:bs],
             last_correct_step_indices,
             mamba_track_indices,
             mamba_steps_to_track,
+            verify_scratch_source_rows(
+                by_request_unit=by_request_unit,
+                state_slots=state_slots,
+                request_rows=req_pool_indices,
+                num_requests=bs,
+                request_ids=self._request_ids if by_request_unit else None,
+            ),
         )
 
     def conv_state_metadata(
@@ -549,13 +692,30 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
 
     def sconv_state(self, *, layer_id: int, stream: int) -> torch.Tensor:
         """``layer_id``'s conv state for one ``SconvType`` stream."""
-        pool_layer = self.req_to_token_pool.mamba2_layer_index(layer_id)
+        pool_layer = self.state_layer(layer_id).view_layer_id
         return self._mamba_cache.conv[stream][pool_layer]
 
     def sconv_intermediate_window(self, *, layer_id: int, stream: int) -> torch.Tensor:
         """One stream's per-draft-token conv windows. TARGET_VERIFY only."""
-        pool_layer = self.req_to_token_pool.mamba2_layer_index(layer_id)
+        pool_layer = self.state_layer(layer_id).view_layer_id
         return self._mamba_cache.intermediate_conv_window[stream][pool_layer]
+
+    def sconv_intermediate_windows_aligned(self, nbytes: int) -> bool:
+        """Whether every conv-window scratch view starts, and steps its row,
+        draft-step and window axes, on ``nbytes`` boundaries: what the vectorized
+        CUDA window writers store with."""
+        cache = self._mamba_alignment_cache
+        if nbytes not in cache:
+            cache[nbytes] = all(
+                window.data_ptr() % nbytes == 0
+                and all(
+                    stride * window.element_size() % nbytes == 0
+                    for stride in window.stride()[:3]
+                )
+                for stream in self._mamba_cache.intermediate_conv_window
+                for window in stream  # one [rows, steps, W - 1, D] view per layer
+            )
+        return cache[nbytes]
 
 
 class InklingShortConvHybridAttnBackend(ShortConvHybridAttnBackend):
@@ -590,12 +750,15 @@ class InklingShortConvHybridAttnBackend(ShortConvHybridAttnBackend):
                 self.full_attn_backend.init_forward_metadata_out_graph(
                     forward_batch, in_capture=True
                 )
-            self.full_attn_backend.stage_draft_extend_metadata(forward_batch)
-            self.short_conv_backend._prepare_slot_indices(forward_batch)
+            self.stage_draft_extend_metadata(forward_batch)
         else:
             super().init_forward_metadata_out_graph(
                 forward_batch, in_capture=in_capture
             )
+
+    def stage_draft_extend_metadata(self, forward_batch: ForwardBatch):
+        self.full_attn_backend.stage_draft_extend_metadata(forward_batch)
+        self.short_conv_backend._prepare_slot_indices(forward_batch)
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         if (
@@ -603,6 +766,7 @@ class InklingShortConvHybridAttnBackend(ShortConvHybridAttnBackend):
             and self.supports_draft_extend_metadata_staging
         ):
             self.short_conv_backend._reset_step_state()
+            self.short_conv_backend._prepare_track_indices(forward_batch)
             self.short_conv_backend._refresh_sconv_metadata(
                 forward_batch, on_graph_path=True
             )
@@ -617,6 +781,9 @@ class InklingShortConvHybridAttnBackend(ShortConvHybridAttnBackend):
             layer_id=layer_id, stream=stream
         )
 
+    def sconv_intermediate_windows_aligned(self, nbytes: int) -> bool:
+        return self.short_conv_backend.sconv_intermediate_windows_aligned(nbytes)
+
     def _is_full_attn(self, layer=None, layer_id: Optional[int] = None) -> bool:
         del layer, layer_id
         return True
@@ -628,19 +795,16 @@ class InklingShortConvHybridAttnBackend(ShortConvHybridAttnBackend):
         mamba_steps_to_track: Optional[torch.Tensor],
         model=None,
         req_pool_indices: Optional[torch.Tensor] = None,
+        state_slots: Optional[ForwardStateSlots] = None,
     ):
-        """Overrides the generic mamba scatter, which sources slot ids from
-        ``forward_metadata`` -- stale once the forward context has exited."""
+        """Inkling's own commit: conv windows only, with no SSM state to scatter."""
         del model
-        assert req_pool_indices is not None, (
-            "Inkling's conv-state commit needs req_pool_indices; the caller must "
-            "pass the verify batch's request slots."
-        )
         self.short_conv_backend.commit_conv_state_after_mtp_verify(
-            req_pool_indices=req_pool_indices,
             last_correct_step_indices=last_correct_step_indices,
             mamba_track_indices=mamba_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
+            state_slots=state_slots,
+            req_pool_indices=req_pool_indices,
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

@@ -1,4 +1,4 @@
-"""Unit tests for ``sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks``.
+"""Unit tests for ``sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks``.
 
 These tests cover the CPU-only surface: the ``maybe_nvtx_range`` helper,
 ``DiffusionNvtxHooks.register_hooks`` / ``remove_hooks`` lifecycle, and the
@@ -20,8 +20,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_
     ComponentOffloadStrategy,
     ResidentStrategy,
 )
-from sglang.multimodal_gen.runtime.utils import nvtx_pytorch_hooks
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import (
+from sglang.multimodal_gen.runtime.observability import nvtx_pytorch_hooks
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
     DiffusionNvtxHooks,
     _collect_input_shapes,
     maybe_nvtx_range,
@@ -153,6 +153,27 @@ class TestDiffusionNvtxHooks(unittest.TestCase):
         """Default off so an unguarded forward (e.g. early warmup) cannot
         emit ranges; the caller must explicitly enable via set_enabled."""
         self.assertFalse(DiffusionNvtxHooks()._enabled)
+
+    def test_toggling_mid_forward_keeps_push_pop_balanced(self) -> None:
+        """Toggling hooks mid-forward must not pop an unpushed range or leak a pushed one."""
+        hooks = DiffusionNvtxHooks()
+        dummy = torch.nn.Linear(2, 2)
+        hooks._module_to_name_map[dummy] = "dummy"
+        with (
+            patch.object(nvtx_pytorch_hooks.nvtx, "range_push") as push,
+            patch.object(nvtx_pytorch_hooks.nvtx, "range_pop") as pop,
+        ):
+            hooks.set_enabled(False)
+            hooks._forward_pre_hook(dummy, (torch.zeros(2),), {})
+            hooks.set_enabled(True)
+            hooks._forward_hook(dummy, (), None)
+            pop.assert_not_called()
+
+            hooks._forward_pre_hook(dummy, (torch.zeros(2),), {})
+            hooks.set_enabled(False)
+            hooks._forward_hook(dummy, (), None)
+            push.assert_called_once()
+            pop.assert_called_once_with()
 
     def test_post_hook_fires_on_forward_exception(self) -> None:
         """Regression: ``always_call=True`` on the registered post-hook

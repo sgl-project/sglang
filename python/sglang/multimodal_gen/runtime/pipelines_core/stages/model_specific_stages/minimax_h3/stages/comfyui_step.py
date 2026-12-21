@@ -9,8 +9,8 @@ via ``MiniMaxH3DenoiseBranch.forward_kwargs`` and writes unpacked
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Callable
 
 import torch
 
@@ -61,14 +61,6 @@ _SEG_TOKEN_TAG = {
 def time_shift_sigma(sigma, from_shift, to_shift):
     base = sigma / (from_shift + sigma * (1.0 - from_shift))
     return to_shift * base / (1.0 + (to_shift - 1.0) * base)
-
-
-def time_shift_slope(sigma, from_shift, to_shift):
-    """d(sigma_to)/d(sigma_from) at the same base-grid point."""
-    base = sigma / (from_shift + sigma * (1.0 - from_shift))
-    return (to_shift * (1.0 + (from_shift - 1.0) * base) ** 2) / (
-        from_shift * (1.0 + (to_shift - 1.0) * base) ** 2
-    )
 
 
 def patchify_video(latent, patch_size=_PATCH_SIZE):
@@ -193,11 +185,14 @@ def _layout_signature_matches(
     if len(values) < 5:
         return False
     text_len, latent_t, latent_h, latent_w, audio_t = values
+    _, patch_h, patch_w = _PATCH_SIZE
+    padded_h = (int(video_x.shape[3]) + patch_h - 1) // patch_h * patch_h
+    padded_w = (int(video_x.shape[4]) + patch_w - 1) // patch_w * patch_w
     return (
         text_len == int(text.shape[0])
         and latent_t == int(video_x.shape[2])
-        and latent_h == int(video_x.shape[3])
-        and latent_w == int(video_x.shape[4])
+        and latent_h == padded_h
+        and latent_w == padded_w
         and audio_t == int(audio_x.shape[-1])
     )
 
@@ -223,7 +218,29 @@ def comfyui_layout_to_packed(layout: dict[str, Any]) -> dict[str, Any]:
         token_tags[start:stop] = _SEG_TOKEN_TAG.get(kind, -1)
         if kind == "text":
             text_pos = torch.arange(start, stop, dtype=torch.long)
+    # Cube-sparse-attention segment shapes, as packed_sequence exports them.
+    cond_shapes, cond_roles, events, audio_lens = [], [], [], []
+    for start, stop, kind in layout["segments"]:
+        if kind in ("cond", "ref_img"):
+            coords = position_ids[start:stop]
+            cond_shapes.append(
+                tuple(int(torch.unique(coords[:, axis]).numel()) for axis in range(3))
+            )
+            cond_roles.append("joint_cube" if kind == "cond" else "independent_cube")
+            events.append(("imgvid", len(cond_shapes) - 1))
+        elif kind in ("cond_audio", "ref_audio"):
+            audio_lens.append(stop - start)
+            events.append(("audio", len(audio_lens) - 1))
+    _, latent_t, latent_h, latent_w, *_ = layout["signature"]
+    stream_layout = {
+        "target_shape": (latent_t, (latent_h + 1) // 2, (latent_w + 1) // 2),
+        "cond_image_shapes": tuple(cond_shapes),
+        "cond_image_roles": tuple(cond_roles),
+        "cond_event_orders": tuple(events),
+        "cond_audio_stream_lens": tuple(audio_lens),
+    }
     return {
+        "stream_layout": stream_layout,
         "seq_len": seq_len,
         "img_pos": layout["img_pos"].view(-1).to(torch.long),
         "audio_pos": layout["audio_pos"].view(-1).to(torch.long),
@@ -419,6 +436,7 @@ def _overlay_per_row_timesteps(
             )
         inverse[tgt] = mapped.to(device)
     fk["unique_timesteps"] = new_unique.to(device=device, dtype=unique.dtype)
+    fk["adaln_timestep_bits"] = tuple(new_unique.view(torch.int32).tolist())
     fk["inverse_indices"] = inverse
     fk["block_combined_indices"] = (
         branch.block_token_tags
@@ -526,6 +544,8 @@ def comfyui_payload_to_branch_inputs(
         "used": used,
         "orig_video_shape": orig_shape,
         "padded_video_shape": tuple(video.shape),
+        "is_ref2va": bool(refs),
+        "native_layout": layout is None,
         "sample_sigmas": sample_sigmas,
         "sigma_v": float(sigma_v),
         "shift_v": shift_v,
@@ -608,6 +628,54 @@ def _sample_sigmas_len(sample_sigmas: Any) -> int | None:
     return None
 
 
+def _step_attn_metadata(
+    model: Any,
+    inputs: dict[str, Any],
+    sample_sigmas: Any,
+    server_args: ServerArgs,
+    device: torch.device,
+) -> Callable[[int], Any] | None:
+    """Sparse-attention metadata per step, built as the native H3 loop builds it."""
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn_attention import (
+        prepare_hybrid_attention_metadata,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
+        _build_cube_attn_metadata,
+        _maybe_prepare_vsa_h3_step_metadata,
+    )
+
+    packed = inputs["packed"]
+    latent_shape = tuple(inputs["padded_video_shape"][-3:])
+    cube = _build_cube_attn_metadata(
+        server_args,
+        packed=packed,
+        num_steps=max((_sample_sigmas_len(sample_sigmas) or 2) - 1, 1),
+        device=device,
+    )
+    if cube is not None:
+        return lambda _step: cube
+    # VSA-H3 tiles assume the native row order (text, cond, audio, raster video);
+    # test_vsa_h3_tiles_cover_comfyui_packed_rows pins ComfyUI layouts to it.
+    build = _maybe_prepare_vsa_h3_step_metadata(
+        model=model,
+        packed=packed,
+        is_ref2va=inputs["is_ref2va"],
+        latent_shape=latent_shape,
+        server_args=server_args,
+        device=device,
+        native_layout=inputs["native_layout"],
+    )
+    if build is not None:
+        return build
+    return prepare_hybrid_attention_metadata(
+        model=model,
+        packed=packed,
+        latent_shape=latent_shape,
+        server_args=server_args,
+        device=device,
+    )
+
+
 @dataclass
 class MiniMaxH3ComfyUIRunState:
     branch: MiniMaxH3DenoiseBranch
@@ -615,10 +683,12 @@ class MiniMaxH3ComfyUIRunState:
     orig_video_shape: tuple[int, ...]
     padded_video_shape: tuple[int, ...]
     sample_sigmas: Any = None
+    step_attn_metadata: Callable[[int], Any] | None = None
     cache_mounted: bool = False
     refined: bool = False
     steps_done: int = 0
     signature: tuple[Any, ...] | None = None
+    packed_branches: dict[int, Any] = field(default_factory=dict)
 
 
 class MiniMaxH3ComfyUIStepStage(PipelineStage):
@@ -628,6 +698,14 @@ class MiniMaxH3ComfyUIStepStage(PipelineStage):
         self._cache_stage = None
 
     def verify_input(self, batch: Req, server_args: ServerArgs):
+        if (
+            server_args.enable_breakable_cuda_graph
+            and server_args.is_dit_layerwise_offload_selected
+        ):
+            raise ValueError(
+                "ComfyUI H3 breakable CUDA graph is incompatible with layerwise "
+                "offload: the offload copy-stream events invalidate graph capture"
+            )
         bind_comfyui_session(batch)
         return super().verify_input(batch, server_args)
 
@@ -648,7 +726,9 @@ class MiniMaxH3ComfyUIStepStage(PipelineStage):
         n_sigmas = _sample_sigmas_len(state.sample_sigmas)
         if n_sigmas is None or n_sigmas < 2:
             return
-        self._cache_dit_stage()._maybe_enable_cache_dit(n_sigmas - 1, batch)
+        self._cache_dit_stage()._maybe_enable_cache_dit_and_torch_compile(
+            n_sigmas - 1, batch
+        )
         state.cache_mounted = True
 
     def _release_run_state(self, state: MiniMaxH3ComfyUIRunState | None) -> None:
@@ -658,6 +738,7 @@ class MiniMaxH3ComfyUIStepStage(PipelineStage):
             self._cache_stage._unmount_cache_dit()
             state.cache_mounted = False
         state.branch = None
+        state.packed_branches.clear()
 
     def _read_step_tensors(
         self, batch: Req
@@ -686,6 +767,7 @@ class MiniMaxH3ComfyUIStepStage(PipelineStage):
         inputs: dict[str, Any],
         sample_sigmas: Any,
         device: torch.device,
+        server_args: ServerArgs,
     ) -> MiniMaxH3ComfyUIRunState:
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.denoising import (
             _precompute_refined_prompt_embeds,
@@ -715,9 +797,15 @@ class MiniMaxH3ComfyUIStepStage(PipelineStage):
                 text_embeddings=inputs["text_embeddings"],
                 token_tags=inputs["token_tags"],
                 device=device,
+                video_query_indices=inputs["packed"]["img_pos"][
+                    inputs["packed"]["update_mask"]
+                ],
             )
             return MiniMaxH3ComfyUIRunState(
                 branch=branch,
+                step_attn_metadata=_step_attn_metadata(
+                    self.transformer, inputs, sample_sigmas, server_args, device
+                ),
                 used=inputs["used"],
                 orig_video_shape=inputs["orig_video_shape"],
                 padded_video_shape=inputs["padded_video_shape"],
@@ -736,6 +824,34 @@ class MiniMaxH3ComfyUIStepStage(PipelineStage):
             )
             state.refined = True
         return state
+
+    def _run_dit(
+        self, batch: Req, fk: dict[str, Any], state: MiniMaxH3ComfyUIRunState
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        stage = self._cache_dit_stage()
+        step = state.steps_done
+        n_sigmas = _sample_sigmas_len(state.sample_sigmas)
+        if batch.enable_spectrum and n_sigmas is not None:
+            # Each ComfyUI step is a one-step request; Spectrum schedules (and
+            # resets) against the whole run, as Cache-DiT does at mount time.
+            batch.num_inference_steps = n_sigmas - 1
+        attn_metadata = (
+            state.step_attn_metadata(step)
+            if state.step_attn_metadata is not None
+            else None
+        )
+        # Integrated mode never warms up, so capture inside _forward_dit's
+        # branch scope with the same padded kwargs used for replay; capture is
+        # a no-op once this signature has a graph.
+        return stage._forward_dit(
+            self.transformer,
+            fk,
+            step,
+            batch=batch,
+            packed_branches=state.packed_branches,
+            capture_bcg=True,
+            attn_metadata=attn_metadata,
+        )
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         bind_comfyui_session(batch)
@@ -764,12 +880,14 @@ class MiniMaxH3ComfyUIStepStage(PipelineStage):
             denoise_mask=extra.get("h3_denoise_mask"),
             audio_denoise_mask=extra.get("h3_audio_denoise_mask"),
         )
-        state = self._bind_run_state(batch, inputs, sample_sigmas, video_x.device)
+        state = self._bind_run_state(
+            batch, inputs, sample_sigmas, video_x.device, server_args
+        )
         self._maybe_mount_cache_dit(batch, state)
         fk, _branch = build_step_forward_kwargs(
             inputs, branch=state.branch, device=video_x.device
         )
-        v_video, v_audio = self.transformer(**fk)
+        v_video, v_audio = self._run_dit(batch, fk, state)
         batch.noise_pred = pack_comfy_output(v_video, v_audio, state)
         state.steps_done += 1
         n_sigmas = _sample_sigmas_len(sample_sigmas)
@@ -793,7 +911,6 @@ __all__ = [
     "patchify_video",
     "serialize_comfyui_layout",
     "time_shift_sigma",
-    "time_shift_slope",
     "unpack_audio",
     "unpatchify_video",
 ]

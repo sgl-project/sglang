@@ -3,10 +3,12 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(
-    do_not_specialize=["sizes", "cols", "source_strides", "dest_strides"],
-    do_not_specialize_on_alignment=["sizes", "cols", "source_strides", "dest_strides"],
-)
+# Triton's do_not_specialize does not reach the ints inside a tuple argument: each is
+# still keyed (1 becomes a constexpr, a multiple of 16 is its own variant), so a copy of
+# bs rows compiled one kernel for bs == 1, another for the first other bs and a third at
+# bs % 16 == 0. try_small_copy passes every size, column count and stride as 16 * v + 3
+# (odd and never 1, the trick write_host_ints uses) and the kernel takes v back with >> 4.
+@triton.jit
 def _small_copy_kernel(
     sources,
     destinations,
@@ -21,14 +23,14 @@ def _small_copy_kernel(
     offsets = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     for i in tl.static_range(len(BIT_WIDTHS)):
         if field == i:
-            src_offset = (
-                offsets // cols[i] * source_strides[i][0]
-                + offsets % cols[i] * source_strides[i][1]
-            )
-            dst_offset = (
-                offsets // cols[i] * dest_strides[i][0]
-                + offsets % cols[i] * dest_strides[i][1]
-            )
+            size = sizes[i] >> 4
+            col = cols[i] >> 4
+            src_stride0 = source_strides[i][0] >> 4
+            src_stride1 = source_strides[i][1] >> 4
+            dst_stride0 = dest_strides[i][0] >> 4
+            dst_stride1 = dest_strides[i][1] >> 4
+            src_offset = offsets // col * src_stride0 + offsets % col * src_stride1
+            dst_offset = offsets // col * dst_stride0 + offsets % col * dst_stride1
             src = sources[i]
             dst = destinations[i]
             if BIT_WIDTHS[i] == 8:
@@ -43,8 +45,8 @@ def _small_copy_kernel(
             elif BIT_WIDTHS[i] == 64:
                 src = src.to(tl.pointer_type(tl.uint64))
                 dst = dst.to(tl.pointer_type(tl.uint64))
-            values = tl.load(src + src_offset, offsets < sizes[i], other=0)
-            tl.store(dst + dst_offset, values, offsets < sizes[i])
+            values = tl.load(src + src_offset, offsets < size, other=0)
+            tl.store(dst + dst_offset, values, offsets < size)
 
 
 def try_small_copy(dsts, srcs):
@@ -94,10 +96,11 @@ def try_small_copy(dsts, srcs):
         ss = src.stride() if src.ndim == 2 else (0, src.stride(0))
         if ds[1] <= 0 or (dst.ndim == 2 and ds[0] < c * ds[1]):
             return False
-        sizes.append(n)
-        cols.append(c)
-        src_strides.append(ss)
-        dst_strides.append(ds)
+        # Encoded for the kernel (see _small_copy_kernel).
+        sizes.append(16 * n + 3)
+        cols.append(16 * c + 3)
+        src_strides.append((16 * ss[0] + 3, 16 * ss[1] + 3))
+        dst_strides.append((16 * ds[0] + 3, 16 * ds[1] + 3))
         bit_widths.append(dst.element_size() * 8 if same_dtype else 0)
         for tensor, ranges in ((src, src_ranges), (dst, dst_ranges)):
             first = tensor.data_ptr()
@@ -121,7 +124,7 @@ def try_small_copy(dsts, srcs):
         for other_first, other_last in dst_ranges[:i]:
             if first < other_last and other_first < last:
                 return False
-    largest = max(sizes)
+    largest = max(sizes) >> 4
     if largest:
         _small_copy_kernel[(len(dsts), triton.cdiv(largest, 256))](
             tuple(srcs),
@@ -134,3 +137,40 @@ def try_small_copy(dsts, srcs):
             BLOCK=256,
         )
     return True
+
+
+@triton.jit
+def _write_host_ints_kernel(destinations, encoded):
+    for i in tl.static_range(len(encoded)):
+        for j in tl.static_range(len(encoded[i])):
+            tl.store(destinations[i] + j, encoded[i][j] >> 4)
+
+
+def write_host_ints(dsts, values):
+    """Write host integer lists into small 1-D CUDA tensors with one launch.
+
+    The values travel as kernel arguments, so unlike a host-to-device copy the
+    write never waits on a copy engine behind other transfers.
+    """
+    if len(dsts) != len(values):
+        raise ValueError(
+            f"write_host_ints got {len(dsts)} tensors and {len(values)} value lists"
+        )
+    for dst, row in zip(dsts, values):
+        if (
+            dst.device.type != "cuda"
+            or dst.dtype not in (torch.int32, torch.int64)
+            or dst.ndim != 1
+            or not dst.is_contiguous()
+            or dst.numel() != len(row)
+        ):
+            raise ValueError(
+                "write_host_ints needs contiguous 1-D int32/int64 CUDA tensors "
+                f"matching the value counts; got {dst.dtype} {tuple(dst.shape)} "
+                f"on {dst.device} for {len(row)} values"
+            )
+    # Triton keys a compiled kernel on every int inside a tuple argument (equal to
+    # 1, divisible by 16) even under do_not_specialize. 16 * v + 3 is odd and never
+    # 1, so one compiled kernel serves all values of a given shape.
+    encoded = tuple(tuple(16 * int(v) + 3 for v in row) for row in values)
+    _write_host_ints_kernel[(1,)](tuple(dsts), encoded, num_warps=1)

@@ -4,6 +4,7 @@ from typing import Any
 
 import torch
 
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.causal_denoising import (
     CAUSAL_BLOCK_PROMPTS_KEY,
@@ -24,7 +25,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 
 logger = init_logger(__name__)
 LONG_LIVE2_DEFAULT_SCENE_CUT_PREFIX = "The scene transitions. "
@@ -51,15 +51,7 @@ def _causal_block_count(batch: Req, server_args: ServerArgs) -> int:
 
 
 class LongLive2TextEncodingStage(TextEncodingStage):
-    def build_dedup_fingerprint(self, batch: Req, server_args: ServerArgs):
-        base = super().build_dedup_fingerprint(batch, server_args)
-        return (
-            base,
-            self.freeze_for_dedup(getattr(batch, "shot_prompts", None)),
-            self.freeze_for_dedup(getattr(batch, "shot_durations", None)),
-            int(getattr(batch, "chunks_per_shot", 0) or 0),
-            getattr(batch, "scene_cut_prefix", None),
-        )
+    deduplicated_output_fields = ()
 
     def _block_prompts(self, batch: Req, server_args: ServerArgs) -> list[str] | None:
         shot_prompts = getattr(batch, "shot_prompts", None)
@@ -404,16 +396,15 @@ class LongLive2CausalDenoisingStage(CausalDMDDenoisingStage):
             num_blocks = (t - 1) // self.num_frames_per_block
             block_sizes = [1] + [self.num_frames_per_block] * num_blocks
 
-        total_iterations = len(block_sizes) * len(timesteps)
-        batch.record_stage_iterations(total_iterations, total_iterations)
-
         start_index = 0
         self._validate_block_prompt_count(batch, block_sizes)
 
         def prepare_context_input(current_latents):
             return current_latents
 
-        with self.progress_bar(total=len(block_sizes) * len(timesteps)) as progress_bar:
+        with self.progress_bar(
+            total=len(block_sizes) * len(timesteps), batch=batch
+        ) as progress_bar:
             for block_index, current_num_frames in enumerate(block_sizes):
                 self._set_rope_temporal_offset(
                     batch, self._shot_index(batch, block_index)
@@ -641,6 +632,7 @@ class LongLive2CausalDenoisingStage(CausalDMDDenoisingStage):
                 if clamp_latent is not None:
                     current_latents[:, :, :context_frames] = clamp_latent
 
+                self.check_cancelled(batch)
                 if progress_bar is not None:
                     progress_bar.update()
 
@@ -756,6 +748,7 @@ class LongLive2CausalDenoisingStage(CausalDMDDenoisingStage):
                 if clamp_latent is not None:
                     current_latents[:, :, :context_frames] = clamp_latent
 
+                self.check_cancelled(batch)
                 if progress_bar is not None:
                     progress_bar.update()
 
