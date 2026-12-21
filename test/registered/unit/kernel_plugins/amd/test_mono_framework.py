@@ -40,7 +40,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 ARCH = "FakeMonoForCausalLM"
 BACKEND = registry.BACKEND
@@ -130,16 +130,19 @@ def batch(mode, bs, rows):
     )
 
 
-def install(*, archs, lookups=None, is_load_observed=False, model_type="fake"):
+def install(
+    *, archs, lookups=None, is_load_observed=False, model_type="fake", backend=BACKEND
+):
     """install_monokernel_forward on an Lm, as rank 0 of two whose gathered lookups
     are lookups, or as the only rank."""
     lm = Lm()
     if is_load_observed:
         lm._mono_copies = {}  # what monokernel_weights_iterator leaves on the model
     gather = {"return_value": lookups} if lookups else {"side_effect": lambda x: [x]}
-    gpu = SimpleNamespace(multi_processor_count=256)
+    gpu = SimpleNamespace(multi_processor_count=256, gpu_subslice_count=256)
     with (
-        patch.object(binding, "_backend", return_value=BACKEND),
+        patch.object(binding, "_backend", return_value=backend),
+        patch.object(binding, "_device_module", return_value=torch.cuda),
         patch.object(binding, "device_isa", return_value="gfx950"),
         patch.object(binding, "_gather_tp", **gather),
         patch.object(torch.cuda, "current_device", return_value=0),
@@ -154,9 +157,12 @@ def install(*, archs, lookups=None, is_load_observed=False, model_type="fake"):
     return lm
 
 
-def runner(*, capture_bs):
+def runner(*, capture_bs, is_draft_worker=False):
     """A decode CUDA graph runner, as the capture tail hook sees it."""
-    return SimpleNamespace(capture_bs=capture_bs)
+    return SimpleNamespace(
+        capture_bs=capture_bs,
+        model_runner=SimpleNamespace(is_draft_worker=is_draft_worker),
+    )
 
 
 class Lm(torch.nn.Module):
@@ -177,6 +183,10 @@ class TestMonokernelFramework(CustomTestCase):
         registry_patch = patch.dict(registry._REGISTRY, clear=True)
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
+        # the tests stub torch.cuda: keep the binding on it on hosts with an XPU
+        device_patch = patch.object(binding, "_device_module", return_value=torch.cuda)
+        device_patch.start()
+        self.addCleanup(device_patch.stop)
         registry.register(backend=BACKEND, architecture=ARCH, path=f"{__name__}:SPEC")
         registry.register(
             backend=BACKEND, architecture="Unchecked", path=f"{__name__}:UNCHECKED"
@@ -381,6 +391,77 @@ class TestMonokernelFramework(CustomTestCase):
         lm = install(archs=["Unchecked"], is_load_observed=True, model_type="other")
         self.assertNotIn("forward", vars(lm))
 
+    def test_an_eagle_chain_draft_runs_decode_steps_on_xpu_only(self):
+        # an EAGLE / NEXTN drafter's loop runs decode steps of one token a request: the
+        # XPU plugin serves them; the other backends keep the verify keys, as before
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                enable_amd_monokernel=True,
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=4,
+                disable_cuda_graph=True,
+            ),
+            role="test",
+        )
+        self.addCleanup(reset_context)
+        for backend, decode, verify in (
+            (BACKEND, "normal", "mono"),
+            ("xpu", "mono", "normal"),
+        ):
+            with self.subTest(backend=backend):
+                registry.register(
+                    backend=backend,
+                    architecture="Draft",
+                    path=f"{__name__}:ONE_TOKEN_DRAFT",
+                )
+                lm = install(archs=["Draft"], is_load_observed=True, backend=backend)
+                self.assertEqual(
+                    lm(torch.zeros(1), None, batch("decode", 2, 2)), decode
+                )
+                self.assertEqual(
+                    lm(torch.zeros(1), None, batch("target_verify", 2, 2)), verify
+                )
+
+    def test_a_chain_draft_serves_draft_extend_steps_on_xpu_only(self):
+        # the draft extend step (the verified positions, draft-width rows a request)
+        # routes on a backend whose plugin runs it; elsewhere it keeps the model's
+        # forward, as before
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                enable_amd_monokernel=True,
+                speculative_algorithm="EAGLE",
+                speculative_num_steps=3,
+                speculative_eagle_topk=1,
+                speculative_num_draft_tokens=4,
+                disable_cuda_graph=True,
+            ),
+            role="test",
+        )
+        self.addCleanup(reset_context)
+        for backend, want in ((BACKEND, "normal"), ("xpu", "mono")):
+            with self.subTest(backend=backend):
+                registry.register(
+                    backend=backend,
+                    architecture="Draft",
+                    path=f"{__name__}:ONE_TOKEN_DRAFT",
+                )
+                lm = install(archs=["Draft"], is_load_observed=True, backend=backend)
+                # widths (1, 2, 4, 6, 12): 4 rows is 1 request, 12 rows is 3
+                for bs, rows, route in ((1, 4, want), (3, 12, want), (2, 8, "normal")):
+                    step = batch("draft_extend_v2", bs, rows)
+                    self.assertEqual(lm(torch.zeros(1), None, step), route, (bs, rows))
+                self.assertEqual(lm(torch.zeros(1), None, batch("decode", 2, 2)), want)
+        # the draft's keys: a verify width other than the extend's is no key
+        keys = binding._draft_extend_keys(backend="xpu", widths=WIDTHS, sizes={1, 2})
+        self.assertEqual(
+            sorted((k.forward_mode, k.batch_size, k.tokens_per_request) for k in keys),
+            [("draft_extend", 1, 4)],
+        )
+
     def test_every_rank_takes_the_same_lookup_branch(self):
         # every rank refuses together: one returning alone would hang its peers
         ours = (True, True, "", (SPEC.name, SPEC.api_version))
@@ -459,6 +540,23 @@ class TestMonokernelFramework(CustomTestCase):
         eager = binding._eager_keys(served=served, captured=check.captured.values())
         self.assertEqual([k.batch_size for k in eager], [8])
 
+    def test_a_draft_runners_captures_are_not_checked(self):
+        # the draft decode and draft extend runners run the model runner's capture tail
+        # hooks too; their steps (1 token, or an extend) are not the served verify keys
+        served = frozenset(
+            ShapeKey(forward_mode="target_verify", batch_size=bs, tokens_per_request=4)
+            for bs in (1, 2)
+        )
+        check = binding._CaptureCheck(spec=SPEC, isa="gfx950", served=served)
+        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+            for draft_step in (batch("decode", 1, 1), batch("draft_extend_v2", 1, 4)):
+                check(runner(capture_bs=[1], is_draft_worker=True), None, draft_step, 1)
+            self.assertFalse(check.is_done)
+            self.assertEqual(check.captured, {})
+            # the target's own runner is still checked
+            with self.assertRaisesRegex(ValueError, "none of the 1 captured decode"):
+                check(runner(capture_bs=[1]), None, batch("decode", 1, 1), 1)
+
     def test_the_runtime_reads_the_published_config(self):
         graphs = with_phase(default_cuda_graph_config(), Phase.DECODE, bs=[1, 2, 8])
         publish(
@@ -503,7 +601,7 @@ class TestMonokernelFramework(CustomTestCase):
             self.assertFalse(binding.msa_serves(["OtherForCausalLM"]))
 
     def test_the_legacy_spec_module_registers_into_the_same_registry(self):
-        """The MSA plugin pinned in docker/Dockerfile.cu134 imports
+        """The MSA plugin pinned in docker/Dockerfile imports
         sglang.srt.monokernels.spec; its specs must reach the registry the binding reads."""
         from sglang.srt.monokernels import spec as legacy
 

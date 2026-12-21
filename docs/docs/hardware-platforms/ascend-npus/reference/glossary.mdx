@@ -5,7 +5,7 @@ metatags:
 ---
 
 This page covers the hardware concepts, communication libraries, deployment terminology, and common abbreviations
-you will encounter throughout the Ascend NPU documentation. Refer back here when you run into unfamiliar terms.
+you will encounter throughout the Ascend NPU documentation. Refer back to this page when you run into unfamiliar terms.
 
 ## Hardware
 
@@ -13,33 +13,36 @@ you will encounter throughout the Ascend NPU documentation. Refer back here when
 
 SGLang supports the following Ascend inference hardware:
 
-| Hardware                  | Devices | Dies per card | Memory configuration                            |
-| ------------------------- | ------- | ------------- | ----------------------------------------------- |
-| A3 Series Products | 16      | 2             | 8(cards) × 2(dies/card) × 64(GB/die)            |
-| 950PR/DT Series    | 8       | 1             | 8(cards) × 1(die/card) — HBM depends on the chip |
+| Hardware            | Dies | Dies per card | Memory configuration                            |
+| ------------------- | ---- | ------------- | ----------------------------------------------- |
+| A3 Series Products  | 16   | 2             | 8(cards) × 2(dies/card) × 64(GB/die)            |
+| 950PR/DT Series     | 8    | 1             | 8(cards) × 1(die/card) — HBM depends on the chip |
 
 <Note>
 Throughout these docs, **A3 Series** and **950PR/DT Series** are used as shorthand for the hardware above.
-Docker image tags use `a3` for the A3 Series. For example, `cann9.2.0-a3-B050`.
-Tags for the 950PR/DT Series use `950`. For example, `cann9.2.0-950-B050`.
+Docker image tags use `a3` for the A3 Series. For example, `cann9.2.0-a3-B060`.
+Tags for the 950PR/DT Series use `950`. For example, `cann9.2.0-950-B060`.
 
-On the A3 Series, each card has 2 dies, giving 16 devices per node.
-Benchmark pages use "Cards" to refer to physical cards, so `Cards: 4` on the A3 Series means `--tp-size 8`.
-On the 950PR/DT Series, each card is a single die, so card count, device count, and `--tp-size` match one-to-one.
+On the A3 Series, each card has 2 dies, giving 16 dies per A3 Series node.
+On the 950PR/DT Series, each card is a single die, giving 8 dies per node.
+Benchmark pages use "Cards" to refer to physical cards, while `--tp-size` counts dies within one
+deployment instance; see [Cards, dies, and parallelism](#cards-dies-and-parallelism) for the full
+mapping, including PD disaggregation, PP, and DP.
 </Note>
 
 ### NPU
 
-**NPU** stands for Neural Processing Unit. Each NPU device is a single `davinci` core.
-The terms "NPU" and "davinci" are used interchangeably in commands and error logs.
+**NPU** stands for Neural Processing Unit. Each physical die is exposed as one **logical NPU** (one `davinci` device),
+and `--tp-size` counts logical NPUs.
+The terms "die", "logical NPU", "NPU device", and "davinci" refer to the same unit in commands and error logs.
 
-On the A3 Series, devices are numbered `/dev/davinci0` through `/dev/davinci15` (16 devices).
-On the 950PR/DT Series, each card exposes a single device, numbered `/dev/davinci0` through `/dev/davinci7` (8 devices).
+On the A3 Series, each card has 2 dies, numbered `/dev/davinci0` through `/dev/davinci15` (16 dies per node).
+On the 950PR/DT Series, each card has a single die, numbered `/dev/davinci0` through `/dev/davinci7` (8 dies per node).
 
 When a container is started with [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime),
 `ASCEND_VISIBLE_DEVICES` uses these device numbers directly (for example `0-15` on a full A3 Series node).
 
-On an A3 Series server, run `npu-smi info` to view NPU information such as device
+On an A3 Series node, run `npu-smi info` to view NPU information such as device
 health, memory usage, and chip status. If the command is not found or reports no devices,
 the driver is likely not installed. Follow the
 [Ascend driver installation guide](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/910/softwareinst/instg/instg_0005.html?OS=openEuler&InstallType=local)
@@ -51,7 +54,7 @@ to install it.
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **HCCL** (Huawei Collective Communication Library) | The primary communication backend for multi-card data transfer on Ascend NPUs. Equivalent to NVIDIA NCCL. Used in `--nnodes`, `--tp-size`, and all distributed scenarios. |
 | **GLOO**                                           | Meta's collective communications library. Used alongside HCCL for distributed initialization and coordination.                                                            |
-| **DeepEP** (Deep Expert Parallelism)               | A communication library optimized for Mixture-of-Experts (MoE) all-to-all dispatch and combine operations. Used with `--moe-a2a-backend deepep`.                          |
+| **DeepEP** (Deep Expert Parallelism)               | A communication library optimized for Mixture of Experts (MoE) all-to-all dispatch and combine operations. Used with `--moe-a2a-backend deepep`.                          |
 | **RDMA** (Remote Direct Memory Access)             | Enables direct memory access between nodes over InfiniBand or RoCE networks. Required for multi-node PD disaggregation.                                                   |
 
 ## Quantization and precision
@@ -74,32 +77,93 @@ checkpoint directly from a model hub.
 
 ### Prefill-Decode (PD) disaggregation
 
-PD disaggregation separates inference into two stages running on different nodes:
+LLM inference has two stages: **Prefill** (P) processes the entire input prompt at once and is compute-bound,
+while **Decode** (D) generates tokens one at a time and is memory-bandwidth-bound.
 
-- **Prefill** (P): Processes the entire input prompt at once. Compute-bound.
-- **Decode** (D): Generates tokens one at a time. Memory-bandwidth-bound.
+- **PD Mixed**: Both stages run on the same set of nodes (unified scheduling).
+- **PD disaggregation**: Prefill and decode run as separate instances on different nodes.
 
-**PD Mixed**: Both stages run on the same set of nodes.
+In PD disaggregation, each deployment is described by how many prefill and decode instances (roles) it
+uses. Each role is launched separately and may span multiple nodes via `--nnodes`:
 
-| Shorthand | Meaning                         |
-| --------- | ------------------------------- |
-| **1P1D**  | 1 prefill node + 1 decode node  |
-| **2P1D**  | 2 prefill nodes + 1 decode node |
-| **1P2D**  | 1 prefill node + 2 decode nodes |
+| Shorthand | Meaning                                  |
+| --------- | ---------------------------------------- |
+| **1P1D**  | 1 prefill instance + 1 decode instance   |
+| **2P1D**  | 2 prefill instances + 1 decode instance  |
+| **1P2D**  | 1 prefill instance + 2 decode instances  |
 
 You will see these in [Best Practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/deepseek_r1)
-section headings, e.g., `W8A8 2P1D 32P` means "W8A8 quantization, 2 prefill nodes +
-1 decode node, 32 cards total."
+section headings, e.g., `W8A8 2P1D 32Cards` means "W8A8 quantization, 2 prefill instances +
+1 decode instance, 32 cards total." See [Cards, dies, and parallelism](#cards-dies-and-parallelism)
+for how the card total relates to each role's `--tp-size`.
 
 ### Parallelism strategies
 
-| Strategy                      | Flag             | Description                                                             |
-| ----------------------------- | ---------------- | ----------------------------------------------------------------------- |
-| **Tensor Parallelism (TP)**   | `--tp-size`      | Splits model weights across NPUs within a node                          |
-| **Data Parallelism (DP)**     | `--dp-size`      | Replicates the model across nodes for higher throughput                 |
-| **Expert Parallelism (EP)**   | `--ep-size`      | Distributes MoE experts across devices; requires `--moe-a2a-backend`    |
-| **Context Parallelism (CP)**  | `--attn-cp-size` | Splits long context windows across devices for extended sequence length |
-| **Pipeline Parallelism (PP)** | `--pp-size`      | Splits model layers across devices sequentially                         |
+| Strategy                                 | Flag             | Description                                                                        |
+| ---------------------------------------- | ---------------- | ---------------------------------------------------------------------------------- |
+| **Tensor Parallelism (TP)**              | `--tp-size`      | Splits model weights across dies within a tensor-parallel group                    |
+| **Pipeline Parallelism (PP)**            | `--pp-size`      | Splits model layers into pipeline stages                                           |
+| **Data Parallelism (DP)**                | `--dp-size`      | Native data parallelism: full model replicas (single-node only)                    |
+| **Attention Data Parallelism (DPA)**     | `--attn-dp-size` | Runs attention data-parallel inside the TP group                                   |
+| **Expert Parallelism (EP)**              | `--ep-size`      | Distributes MoE experts across dies; requires `--moe-a2a-backend`                   |
+| **Context Parallelism (CP)**             | `--attn-cp-size` | Splits long context windows across dies; requires `--enable-prefill-cp`            |
+
+### Cards, dies, and parallelism
+
+A physical **card** contains one or more **dies**. Each die is exposed as one logical NPU (one
+`davinci` device), and `--tp-size` counts dies, not cards.
+
+| Hardware           | Dies per card | Dies per node | `--tp-size` for a full node |
+| ------------------ | ------------- | ------------- | --------------------------- |
+| A3 Series Products | 2             | 16            | 16                          |
+| 950PR/DT Series    | 1             | 8             | 8                           |
+
+The number of dies a deployment occupies depends on its parallelism flags:
+
+- **`--tp-size`**: tensor-parallel group size, counted in dies.
+- **`--pp-size`**: pipeline-parallel size. Each pipeline stage has its own tensor-parallel group,
+  so one instance uses `--tp-size × --pp-size` dies.
+- **`--dp-size`**: native data parallelism. Each full model replica uses
+  `--tp-size × --pp-size` dies, so the total is `--dp-size × --tp-size × --pp-size`. Native DP is
+  single-node only and cannot be combined with attention DP.
+- **`--attn-dp-size`**: attention DP inside the TP group. It partitions the group's dies and does
+  not add any; together with context parallelism (`--attn-cp-size`), the TP group splits as
+  `tp_size = attn_tp_size × attn_dp_size × attn_cp_size`.
+- **`--ep-size`**: expert parallelism for MoE weights. It distributes experts within the TP group
+  and does not add dies. When `--ep-size` is greater than `1`, set `--moe-a2a-backend` to a valid
+  value such as `deepep` or `ascend_fuseep`; with these backends it must equal `--tp-size`.
+
+On the Best Practice pages, whenever a card count is mentioned (in the **Cards** column or
+section headings), it refers to physical cards:
+
+- **PD Mixed**: prefill and decode share one instance. `Cards` is that instance's card count, so
+  `Cards × dies per card = --tp-size × --pp-size × --dp-size`; all three flags default to `1`
+  when omitted.
+- **PD disaggregation**: prefill and decode run as separate roles on P nodes and D nodes. Within
+  each role (across its `--nnodes` nodes), cards are counted with the same formula as PD Mixed;
+  the `Cards` column sums all roles.
+
+For example, consider a made-up A3 Series `1P2D 32Cards` deployment: one prefill role spanning 2
+nodes and two single-node decode roles. `--pp-size` and `--dp-size` stay at their default `1`, so
+each role's dies are simply its `--tp-size`:
+
+| Role      | Launched with                   | Dies (`tp × pp × dp`) | Cards |
+| --------- | ------------------------------- | --------------------- | ----- |
+| Prefill   | `--nnodes 2 --tp-size 32`       | 32 × 1 × 1 = 32       | 16    |
+| Decode 1  | `--tp-size 16`                  | 16 × 1 × 1 = 16       | 8     |
+| Decode 2  | `--tp-size 16`                  | 16 × 1 × 1 = 16       | 8     |
+| **Total** | 4 nodes                         | **64**                | **32** |
+
+The prefill role spans two A3 Series nodes at 16 dies each, launched as `--nnodes 2 --tp-size 32`;
+each decode role is its own single-node instance with `--tp-size 16`. In total, the deployment uses
+32 cards and 64 dies.
+
+<Note>
+Frozen Best Practice pages validated with older SGLang images show
+`--enable-dp-attention --dp-size N`. This is the old spelling of attention DP
+(`--attn-dp-size N`): it partitions attention inside the TP group and does not add dies. In
+current SGLang, `--dp-size` alone selects native data-parallel replicas.
+</Note>
 
 ### Speculative decoding
 

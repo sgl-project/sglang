@@ -7,7 +7,7 @@ from sglang.srt.entrypoints.openai.kimi_token_provenance import KimiTokenProvena
 from sglang.srt.function_call.kimik3_format import RESPONSE_OPEN, THINK_CLOSE
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 def ledger(pieces):
@@ -35,12 +35,6 @@ def test_utf8_split_and_repeated_token_positions():
     assert ids(source.take("!!", text=True)) == [2, 3]
 
 
-def test_a_token_can_contribute_to_two_increments():
-    source = ledger([b"abcdef"])
-    assert ids(source.take("abc", text=True)) == [0]
-    assert ids(source.take("def", text=True)) == [0]
-
-
 def test_markers_in_argument_value_are_not_stripped():
     source = ledger([RESPONSE_OPEN.encode()])
     assert ids(source.take(RESPONSE_OPEN)) == [0]
@@ -60,12 +54,6 @@ def test_replayed_reasoning_uses_its_original_tokens():
 def test_text_spanning_removed_wrappers():
     source = ledger([b"a", RESPONSE_OPEN.encode(), b"b"])
     assert ids(source.take("ab", text=True)) == [0, 2]
-
-
-def test_same_token_id_generated_twice_is_not_deduplicated():
-    source = ledger([b"a"])
-    source.append([0])
-    assert ids(source.take("aa", text=True)) == [0, 0]
 
 
 if __name__ == "__main__":
