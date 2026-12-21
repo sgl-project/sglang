@@ -21,8 +21,9 @@ ARG SG_LANG_KERNEL_SOURCE=wheel
 USER root
 
 # Versioned Intel GPU stack instead of the base image's rolling PPA (see sgl-kernel-xpu#296).
-# OMIX 0.5.0 matches DLE 2026.2.0 and torch 2.16 (oneAPI 2026.2); its IGC comes with intel-gpu-compute.
-ARG INTEL_OMIX_VERSION=0.5.0
+# OMIX 0.6.0 (IGC 2.44.5) matches DLE 2026.2.0 and torch 2.16 (oneAPI 2026.2); its IGC comes with intel-gpu-compute.
+# 0.5.0 (IGC 2.41.16) miscompiles the sgl-kernel-xpu MLA dsv4 sparse decode and MXFP4 quant kernels.
+ARG INTEL_OMIX_VERSION=0.6.0
 
 RUN rm -f /etc/apt/sources.list.d/kobuk-team-ubuntu-intel-graphics-*.sources && \
     apt-get update && apt-get install -y curl gpg && \
