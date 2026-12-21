@@ -111,14 +111,14 @@ void bmm_kernel_impl(
       int64_t nb_start = nb * BLOCK_N;
       int64_t nb_size = std::min(N - nb_start, BLOCK_N);
 
-      tinygemm_kernel(
+      tinygemm_kernel<at::BFloat16, at::BFloat16, FP8ScaleMode::PerTensor>(
           /*   A */ mat1 + bs * mat1_strideB + mb_start * mat1_strideM,
           /*   B */ mat2 + bs * mat2_strideB + nb_start * mat2_strideN /* nb * BLOCK_N * K */,
           /*   C */ out + bs * out_strideB + mb_start * out_strideM + nb_start,
           /* Btmp*/ Btmp_ptr,
           /* Ctmp*/ Ctmp,
           /* bias*/ nullptr,
-          /*scale*/ scale,
+          /*scale*/ &scale,
           /*   M */ mb_size,
           /*   N */ nb_size,
           /*   K */ K,
