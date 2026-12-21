@@ -185,6 +185,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             poll_storage_prefetches=Mock(),
             bounded_lpm_active=False,
             mark_admission_skipped=Mock(),
+            needs_consensus_clock=False,
         )
         sched.req_to_token_pool = req_to_token_pool
         sched.token_to_kv_pool_allocator = token_to_kv_pool_allocator
