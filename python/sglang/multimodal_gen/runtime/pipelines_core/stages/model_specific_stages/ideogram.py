@@ -774,30 +774,27 @@ class Ideogram4DecodingStage(PipelineStage):
 
 
 def _dilate_ellipse(mask: np.ndarray, size: int) -> np.ndarray:
-    """``cv2.dilate`` by a ``size`` x ``size`` ``MORPH_ELLIPSE``, bit for bit.
-
-    Each row of OpenCV's ellipse is one centered run, so the dilation is the OR
-    of one horizontal dilation per run width, shifted by the row's offset,
-    which avoids the 2-D element's per-pixel cost at large sizes.
-    """
+    """Dilate a binary mask by an odd-sized OpenCV ellipse."""
     import cv2
 
+    # Each row is a centered run. Reuse one horizontal dilation for all
+    # offsets of the same width, keeping only one temporary mask at a time.
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
-    radius = size // 2
     height = mask.shape[0]
-    runs: dict[int, np.ndarray] = {}
-    out = np.zeros_like(mask)
+    shifts: dict[int, list[int]] = {}
     for row, width in enumerate(kernel.sum(1).tolist()):
-        if width == 0:
-            continue
-        run = runs.get(width)
-        if run is None:
-            run = runs[width] = cv2.dilate(mask, np.ones((1, width), np.uint8))
-        shift = row - radius
-        if shift >= 0:
-            np.bitwise_or(out[: height - shift], run[shift:], out=out[: height - shift])
-        else:
-            np.bitwise_or(out[-shift:], run[: height + shift], out=out[-shift:])
+        shift = row - size // 2
+        if abs(shift) < height:
+            shifts.setdefault(width, []).append(shift)
+
+    out = np.zeros_like(mask)
+    for width, offsets in shifts.items():
+        run = cv2.dilate(mask, np.ones((1, width), np.uint8))
+        for shift in offsets:
+            if shift >= 0:
+                out[: height - shift] |= run[shift:]
+            else:
+                out[-shift:] |= run[: height + shift]
     return out
 
 

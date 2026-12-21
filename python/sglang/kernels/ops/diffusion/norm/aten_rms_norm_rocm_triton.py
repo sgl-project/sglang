@@ -143,7 +143,7 @@ def _aten_rms_norm_neox_rope_qk_kernel(
 
 
 def can_use_aten_rms_norm_rocm(x: torch.Tensor) -> bool:
-    """Affine-free half rows whose last dim is contiguous and one of _WIDTHS."""
+    """Half rows whose last dim is contiguous and one of _WIDTHS."""
     return (
         torch.version.hip is not None
         and x.is_cuda

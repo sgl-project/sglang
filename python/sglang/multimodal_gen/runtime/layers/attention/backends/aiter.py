@@ -26,7 +26,6 @@ from sglang.multimodal_gen.runtime.platforms.aiter import (
     USE_AITER_GFX942,
     USE_AITER_GFX1250,
 )
-from sglang.srt.utils import is_gfx95_supported
 
 logger = logging.getLogger(__name__)
 
@@ -269,7 +268,7 @@ _MHA_V4 = _load_mha_v4()
 # has not matched the default path yet.
 _ROCM_MHA_V4_ENABLED = os.environ.get("SGLANG_ROCM_MHA_V4", "0") == "1"
 # gfx950 only; aiter builds before the head-dim-256 kernels lack the constant
-_MHA_V4_HD256 = getattr(_MHA_V4, "MHA_V4_HD256", None) if is_gfx95_supported() else None
+_MHA_V4_HD256 = getattr(_MHA_V4, "MHA_V4_HD256", None)
 
 
 def _mha_v4_takes(q: torch.Tensor, return_lse: bool) -> bool:
