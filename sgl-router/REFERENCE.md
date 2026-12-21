@@ -228,7 +228,12 @@ client sent. The router picks the first of these that applies:
 
 1. A hash of the sticky routing key or session id, so a conversation keeps
    its rank and router replicas agree.
-2. The rank with the deepest cached prefix in the local KV tree.
+2. The rank with the deepest cached prefix in the local KV tree. Under
+   `--policy cache_aware`, a rank's prefix counts only when it passes the
+   same hit thresholds worker selection uses
+   (`--cache-affinity-min-matched-tokens`, default 1024, and
+   `--cache-affinity-min-match-ratio`), so a short shared system or tool
+   preamble does not pin every new session onto the one rank that holds it.
 3. The rank with the fewest requests this router has in flight on it; with
    `--dp-rank-policy round_robin`, the worker's ranks in turn; or with
    `--dp-rank-policy least_tokens`, the rank expected to hold the fewest KV
@@ -361,7 +366,9 @@ Routing sees the original URLs. The engine identifies an image by its bytes,
 not its URL, so its prefix cache matches the same image whichever side
 downloaded it. A response that is not a recognizable image is inlined as
 `application/octet-stream`, so an engine never downloads a URL the router
-checked. A chat body that may name an image but is not valid JSON gets a 400.
+checked. A chat body that may name an image but that the router cannot parse
+as JSON (for example a number literal outside the f64 range, which the engine
+accepts) is forwarded unchanged, and the engines download its images.
 
 Prefetch is on by default; `--disable-mm-prefetch` turns it off, and then the
 router forwards bodies unchanged. The settings:
