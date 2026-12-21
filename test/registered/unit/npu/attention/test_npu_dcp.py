@@ -867,7 +867,7 @@ class TestNpuDcpInt8(CustomTestCase):
         torch.testing.assert_close(key[:, 0], self.latent[loc], atol=0, rtol=0)
         torch.testing.assert_close(rope[:, 0], self.rope[loc], atol=0, rtol=0)
 
-    def test_decode_verify_and_short_extend_match_physical_page_reference(self):
+    def test_decode_and_verify_match_physical_page_reference(self):
         topk = torch.tensor(
             [[5, -1, 0], [1, 7, 4], [-1, -1, -1], [0, -1, 6]], dtype=torch.int32
         )
@@ -877,10 +877,10 @@ class TestNpuDcpInt8(CustomTestCase):
             dcp_spec_block_tables=torch.tensor([[2, 6], [1, 5], [4, 7], [6, 3]]),
             dcp_spec_seq_lens=torch.tensor([1, 5, 0, 7]),
         )
-        for mode in ("decode", "verify", "extend"):
+        for mode in ("decode", "verify"):
             with self.subTest(mode=mode):
                 query_lens = torch.tensor(
-                    [2, 4] if mode == "extend" else [1, 2, 3, 4], dtype=torch.int32
+                    [2, 4] if mode == "verify" else [1, 2, 3, 4], dtype=torch.int32
                 )
                 quant = MagicMock(
                     side_effect=AssertionError("INT8 DCP must use BF16 attention")
@@ -911,15 +911,12 @@ class TestNpuDcpInt8(CustomTestCase):
                 )
                 lengths = md.dcp_spec_seq_lens if mode == "verify" else md.dcp_seq_lens
                 for i in range(4):
-                    request = int(torch.searchsorted(query_lens, i, right=True))
-                    selected = [int(x) for x in topk[i] if 0 <= x < lengths[request]]
+                    selected = [int(x) for x in topk[i] if 0 <= x < lengths[i]]
                     if not selected:
                         self.assertFalse(out[i].any())
                         self.assertTrue(torch.isneginf(lse[i]).all())
                         continue
-                    physical = [
-                        int(tables[request, x // 4]) * 4 + x % 4 for x in selected
-                    ]
+                    physical = [int(tables[i, x // 4]) * 4 + x % 4 for x in selected]
                     scores = (
                         self.query[i].float() @ self.latent[physical].float().T
                         + self.query_rope[i].float() @ self.rope[physical].float().T

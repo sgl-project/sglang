@@ -403,6 +403,9 @@ def dcp_issue_gather_chunks(
     Wait for each chunk on the calling stream before it records the ready
     event. HCCL's default wait enqueues a completion dependency on that stream.
     """
+    # RoPE0 INT8 records have no bytes in the separate RoPE buffer.
+    if send.numel() == 0:
+        return
     c = plan.dcp_size
     if plan.chunks <= 1:
         group.all_gather_into_tensor(out[: plan.gathered_rows], send)

@@ -610,8 +610,8 @@ def prepare_dcp_extend_metadata_npu(
 ) -> Optional[NPUDecodeContextParallelMetadata]:
     """DCP metadata for a DSA extend that gathers the prefix KV, else None.
 
-    NPU decode and short-tail extends gather the query and read rank-local
-    metadata off the attention backend instead.
+    NPU decode and short-tail BF16/FP16 extends can gather the query and
+    read rank-local metadata off the attention backend instead.
     """
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     # Draft KV is replicated and never uses this target KV gather plan.
@@ -630,16 +630,16 @@ def prepare_dcp_extend_metadata_npu(
         getattr(pool, "dsa_kv_cache_store_fp8", False) or not m.config.qk_rope_head_dim
     ):
         return None
-    gather_dtype = torch.bfloat16 if kv_cache_dtype == torch.int8 else kv_cache_dtype
     parallel = runtime_context.get_parallel()
     prefix_sum = sum(int(p) for p in extend_prefix_lens_cpu)
-    if not dcp_extend_gathers_kv(
+    # Query gather unpacks a full top-k of INT8 rows per query on every rank.
+    if kv_cache_dtype != torch.int8 and not dcp_extend_gathers_kv(
         [prefix_sum],
         [seq_lens_sum - prefix_sum],
         m.config.num_attention_heads * parallel.attn_dcp_size // parallel.attn_tp_size,
         m.config.kv_lora_rank,
         m.config.qk_rope_head_dim,
-        gather_dtype.itemsize,
+        kv_cache_dtype.itemsize,
     ):
         return None
     metadata = prepare_decode_context_parallel_metadata(
@@ -863,7 +863,7 @@ def _dcp_gather_extend_kv_npu(
         gathered = (piece.send_end - piece.send_start) * parallel.dcp_size
         rows = gathered + piece.extend_end - piece.extend_start
         for out, (buf, own), send in zip((out_nope, out_rope), scratches, sends):
-            if gathered:
+            if gathered and send.numel():
                 parallel.dcp_group.all_gather_into_tensor(
                     buf[:gathered], send[piece.send_start : piece.send_end]
                 )
