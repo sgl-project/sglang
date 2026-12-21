@@ -13,6 +13,14 @@ Hybrid models mix full-attention layers with linear-attention layers (Mamba, Gat
 
 `--mamba-full-memory-ratio r` splits the memory left after weights: state pool : KV pool = `r`. The default is `0.9`; some models override it (see [Model defaults](#model-defaults)). `--max-mamba-cache-size N` pins the state pool to `N` slots instead, and the KV pool takes the rest.
 
+## Size the state pool from concurrency
+
+When you set `--max-running-requests` and leave both Mamba sizing options unset, SGLang can size the static state pool from the available memory. It fits as many requests as possible up to the per-worker limit, including speculative state, while reserving KV space for one full context subject to `--max-total-tokens`. For example, a limit of 24 requests on one worker at five slots per request gives 120 state slots if they fit.
+
+This applies to aggregated serving with the standard fixed-cost KV pool, radix caching, pre-capture sizing, and both pipeline parallelism and attention DCP set to 1. A model-specific ratio takes precedence. If the limit is inferred or even one request cannot fit with the KV reservation, SGLang keeps the existing memory split.
+
+For workloads that retain many idle sessions, set `--max-mamba-cache-size` or `--mamba-full-memory-ratio` explicitly to allow room for additional checkpoints.
+
 ## Read the split from the boot log
 
 Each rank prints both pools:

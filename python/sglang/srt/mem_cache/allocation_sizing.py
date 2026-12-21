@@ -20,7 +20,7 @@ def fit_mamba_requests(
     context_tokens: int,
     state_bytes_per_request: int,
     fixed_state_bytes: int,
-    kv_bytes_for_tokens: Callable[[int], int],
+    kv_bytes_for_tokens: Callable[[int], int | None],
 ) -> int:
     """Fit a requested concurrency while reserving one full-context KV request."""
     low, high = 0, max_requests
@@ -28,6 +28,8 @@ def fit_mamba_requests(
         candidate = (low + high + 1) // 2
         # The scheduler also caps concurrent requests at half the KV capacity.
         kv_bytes = kv_bytes_for_tokens(max(context_tokens, 2 * candidate))
+        if kv_bytes is None:
+            return 0
         state_bytes = fixed_state_bytes + candidate * state_bytes_per_request
         if state_bytes + kv_bytes <= available_bytes:
             low = candidate

@@ -963,13 +963,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             self._kvc.sparse_kv_budget_plan = budget
         return config
 
-    def kv_bytes_for_tokens(self, num_tokens: int, page_size: int) -> int:
-        """Invert token sizing for a KV pool with a fixed per-token cost."""
+    def kv_bytes_for_tokens(self, num_tokens: int, page_size: int) -> int | None:
+        """Return the KV cost only when the pool has a fixed per-token cost."""
         if self._fused_sparse_kv or not self._cell_size:
-            raise ValueError(
-                "Sizing the Mamba pool from concurrency requires an attention KV "
-                "pool with a fixed per-token cost."
-            )
+            return None
         return (
             self._fixed_overhead_bytes
             + ceil_align(num_tokens, page_size) * self._cell_size
