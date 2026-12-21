@@ -161,3 +161,13 @@ class SpecTpSync:
             distributed=distributed,
             cpu_group=group.cpu_group if distributed else None,
         )
+
+    def group_all(self, site: SpecTpSyncSite, flag: bool, *, group) -> bool:
+        """``flag``, False when it is False on any rank of the group and ``site`` is on."""
+        if not self.enabled(site) or group.world_size <= 1:
+            return flag
+        tensor = torch.tensor(int(flag), dtype=torch.int32)
+        torch.distributed.all_reduce(
+            tensor, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+        )
+        return bool(tensor.item())
