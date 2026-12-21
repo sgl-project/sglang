@@ -1685,6 +1685,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 and contains_mm_input
                 and self.mm_processor.generates_input_ids_from_raw_prompt
                 and self._will_process_mm_in_tokenizer(obj)
+                # Token-space can overlap a plain generation prompt with media.
+                # Keep embedding options, dynamic batching and EPD on their
+                # original ID-producing paths.
+                and (
+                    not self.mm_processor.prefer_tokenized_input
+                    or (
+                        isinstance(obj, GenerateReqInput)
+                        and isinstance(input_text, str)
+                        and input_text
+                        # Leave the IO pool to concurrent image loads.
+                        and not (
+                            isinstance(obj.image_data, list) and len(obj.image_data) > 1
+                        )
+                        and not get_disagg().language_only
+                        and self.async_dynamic_batch_tokenizer is None
+                    )
+                )
             ):
                 input_ids = None
             # For audio-only requests (e.g., Whisper), text may be empty.
