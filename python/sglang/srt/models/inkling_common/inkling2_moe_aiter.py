@@ -21,7 +21,6 @@ layout; the scale parameters keep their checkpoint dtype (e8m0 has the same widt
 import functools
 import inspect
 import logging
-import os
 from types import SimpleNamespace
 
 import torch
@@ -284,20 +283,19 @@ def prepare(experts):
         gate_mode="interleave" if fp8 else "separated", quant_dtype=_quant_dtype(fp8),
     )  # fmt: skip
     front = _front_state(experts, layout)
+    front2k = _front2k_state(experts, layout)
     for name, (weight, scales) in converted.items():
         getattr(experts, name + "_weight").data.copy_(weight)
         scale = getattr(experts, name + "_scale")
         scale.data = scales.contiguous().view(scale.dtype)
     del converted
     torch.cuda.empty_cache()
-    state = SimpleNamespace(
+    return SimpleNamespace(
         w13=layout.w13, w2=layout.w2,
         w13_scale=_scale_view(experts, "w13"), w2_scale=_scale_view(experts, "w2"),
         expert_mask=_expert_mask(experts), gate_mode=layout.gate_mode,
-        quant_dtype=layout.quant_dtype, front=front,
+        quant_dtype=layout.quant_dtype, front=front, front2k=front2k,
     )  # fmt: skip
-    state.front2k = _front2k_state(experts, state)
-    return state
 
 
 def reprepare(experts, staged):
@@ -501,8 +499,7 @@ def forward_fused_front(experts, gate, x, combine):
     return _reduce(experts, out, x.shape[0], combine, x.dtype)
 
 
-# SGLANG_INKLING2_MOE_FRONT2K=1: batches of FRONT2K_TOKENS rows (above the fused front's range) take the two-launch front (inkling2_front2k) in place of route_topk + AITER's sort and quantization.
-_FRONT2K = os.environ.get("SGLANG_INKLING2_MOE_FRONT2K", "0") == "1"
+# SGLANG_OPT_USE_INKLING2_MOE_FRONT2K: batches of FRONT2K_TOKENS rows (above the fused front's range) take the two-launch front (inkling2_front2k) in place of route_topk + AITER's sort and quantization.
 FRONT2K_TOKENS = (65, 512)
 
 
@@ -518,11 +515,11 @@ def _spans(values):
 
 
 def _front2k_state(experts, state):
-    """SGLANG_INKLING2_MOE_FRONT2K=1: the row counts of FRONT2K_TOKENS at which forward_fused_front runs the layer on
-    the two-launch front: where the fused front's AITER entry points exist, the layer has at most MAX_LOCAL_EXPERTS
+    """SGLANG_OPT_USE_INKLING2_MOE_FRONT2K: the row counts of FRONT2K_TOKENS at which forward_fused_front runs the layer
+    on the two-launch front: where the fused front's AITER entry points exist, the layer has at most MAX_LOCAL_EXPERTS
     local experts and whole quantizing chunks, and AITER resolves a config that reads the front's input for the row
     count's padded bucket (_front_fits; a tuned row with another block_m keeps AITER's sort there); else None."""
-    if not _FRONT2K:
+    if not envs.SGLANG_OPT_USE_INKLING2_MOE_FRONT2K.get():
         return None
     try:
         from sglang.kernels.ops.moe.inkling2_front2k import (
@@ -533,7 +530,7 @@ def _front2k_state(experts, state):
         )
     except ImportError as err:
         logger.warning(
-            "SGLANG_INKLING2_MOE_FRONT2K is set, but inkling2_front2k does not import (%r)",
+            "SGLANG_OPT_USE_INKLING2_MOE_FRONT2K is on, but inkling2_front2k does not import (%r)",
             err,
         )  # fmt: skip
         return None
@@ -553,7 +550,7 @@ def _front2k_state(experts, state):
         count for count in tokens if _front_fits(configs[get_padded_M(count)], BLOCK_M)
     )
     logger.info(
-        "SGLANG_INKLING2_MOE_FRONT2K: %s layers run the two-launch front at %s of %d-%d rows",
+        "SGLANG_OPT_USE_INKLING2_MOE_FRONT2K: %s layers run the two-launch front at %s of %d-%d rows",
         "MXFP4" if state.gate_mode == "separated" else "MXFP8", _spans(rows) or "none", *FRONT2K_TOKENS,
     )  # fmt: skip
     return rows or None
@@ -585,8 +582,6 @@ def forward_front2k(experts, gate, x):
         expert_mask=state.expert_mask, routing_num_experts=experts.num_global_experts, gate_mode=state.gate_mode,
         prequantized_a1=q.view(qdtype), prequantized_a1_scale=scales.view(dtypes.fp8_e8m0),
     )  # fmt: skip
-
-
 
 
 def forward(experts, x, weights, ids, combine):

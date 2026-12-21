@@ -2545,6 +2545,11 @@ class Envs:
     # has no custom all-reduce that takes the rows it logs once and keeps the FP32
     # all-reduce.
     SGLANG_OPT_USE_INKLING2_BF16_EP_COMBINE = EnvBool(False)
+    # ROCm gfx95 AITER MoE: batches of 65 to 512 rows take the two-launch front (router
+    # top-k and MX quantization in one launch, the expert sort in the other) instead of
+    # route_topk plus AITER's sort and quantization, for the layers and row counts where
+    # AITER resolves a block_m 32 two-stage config that reads the front's input.
+    SGLANG_OPT_USE_INKLING2_MOE_FRONT2K = EnvBool(False)
 
     # ===================================================================
     # DSA backend (GLM 5 and DeepSeek V3.2)

@@ -796,7 +796,7 @@ def test_front_state_only_where_the_front_covers_the_layer(
 def test_fused_front_takes_decode_batches_with_a_biased_top8_gate():
     from sglang.srt.models.inkling_common import inkling2_moe_aiter
 
-    experts = SimpleNamespace(aiter_moe=SimpleNamespace(front=object()))
+    experts = SimpleNamespace(aiter_moe=SimpleNamespace(front=object(), front2k=None))
     gate = SimpleNamespace(topk=8, bias=torch.zeros(1))
     assert inkling2_moe_aiter.uses_fused_front(experts, gate, torch.empty(16, 1))
     assert not inkling2_moe_aiter.uses_fused_front(experts, gate, torch.empty(17, 1))
@@ -804,7 +804,9 @@ def test_fused_front_takes_decode_batches_with_a_biased_top8_gate():
         experts, SimpleNamespace(topk=8, bias=None), torch.empty(1, 1)
     )
     assert not inkling2_moe_aiter.uses_fused_front(
-        SimpleNamespace(aiter_moe=SimpleNamespace(front=None)), gate, torch.empty(1, 1)
+        SimpleNamespace(aiter_moe=SimpleNamespace(front=None, front2k=None)),
+        gate,
+        torch.empty(1, 1),
     )
 
 
@@ -834,7 +836,10 @@ def test_moe_forward_takes_the_aiter_paths(monkeypatch, tokens, fused):
             return "weights", "ids"
 
     moe = SimpleNamespace(
-        experts=SimpleNamespace(aiter_moe=SimpleNamespace(front=object())), gate=Gate()
+        experts=SimpleNamespace(
+            aiter_moe=SimpleNamespace(front=object(), front2k=None)
+        ),
+        gate=Gate(),
     )
     out = inkling2_moe_hip.moe_forward(moe, torch.empty(tokens, 1), combine=True)
     assert calls == (["front"] if fused else [("forward", "weights", "ids")])
