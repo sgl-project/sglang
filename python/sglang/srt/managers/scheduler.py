@@ -137,6 +137,7 @@ from sglang.srt.distributed.parallel_state import (
     abort_distributed_environment,
     close_custom_all_reduce,
 )
+from sglang.srt.dllm.blocks import OutputBlocks
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.dllm.overlap import (
     admit_continuing_batch,
@@ -3677,9 +3678,16 @@ class Scheduler(
         retirement = window_retirement(
             shares_prefixes=self.tree_cache.supports_prefix_sharing()
         )
+        requested = 1 if prefill_handoff else max_new_tokens
+        # Price the full output before admission caps its estimate.
+        blocks = (
+            OutputBlocks.at_input(self.dllm_config, input_len)
+            if self.dllm_config is not None
+            else None
+        )
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
             input_tokens=input_len,
-            max_new_tokens=1 if prefill_handoff else max_new_tokens,
+            max_new_tokens=blocks.span(requested) if blocks else requested,
             token_capacity=token_capacity,
             sliding_window_size=self.sliding_window_size,
             # Admission never splits a block-bidirectional prompt: price it whole.
@@ -3693,9 +3701,13 @@ class Scheduler(
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
         )
+        if blocks is not None and max_new_tokens is not None:
+            max_new_tokens = blocks.clip(requested, max_new_tokens)
         if max_new_tokens is None or (prefill_handoff and max_new_tokens < 1):
             req.set_finish_with_abort(
-                f"Request prompt exceeds the KV memory budget: input_len={input_len}."
+                f"Request prompt and first dLLM block exceed the KV memory budget: input_len={input_len}."
+                if blocks is not None
+                else f"Request prompt exceeds the KV memory budget: input_len={input_len}."
             )
             max_new_tokens = 0
 
@@ -4371,8 +4383,9 @@ class Scheduler(
                 self._reject_bad_request(req, str(error))
                 return
 
-        # initialize before returning
-        self.init_req_max_new_tokens(req)
+        # A dLLM block depends on the prompt length after any truncation.
+        if self.dllm_config is None:
+            self.init_req_max_new_tokens(req)
 
         # Validate prompt length (never auto-truncate eviction appends whose
         # explicit MRoPE positions and session reservation are fixed to input_ids).
@@ -4383,6 +4396,12 @@ class Scheduler(
             self._embedding_preserve_last_token_id,
             is_multimodal=recv_req.mm_inputs is not None,
         )
+        if self.dllm_config is not None:
+            self.init_req_max_new_tokens(req)
+            if isinstance(req.to_finish, FINISH_ABORT):
+                # Even a queued abort would have to run a denoising block.
+                self.request_retirer.retire_unadmitted(req)
+                return
         if error_msg:
             if req.eviction_request is not None:
                 self._reject_bad_request(req, error_msg)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from array import array
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional
@@ -129,25 +130,18 @@ class StreamingSession:
 
         req = params.req
 
-        # [NPU] Below one aligned page, drop the slot's KV and fully prefill.
-        if is_npu() and self.cache.page_size > 1:
-            expected_prefix_len = min(slot.kv.kv_committed_len, len(params.key))
-            aligned_prefix_len = (
-                expected_prefix_len // self.cache.page_size
-            ) * self.cache.page_size
-            if (
-                aligned_prefix_len < slot.kv.cache_protected_len
-                or aligned_prefix_len == 0
-            ):
-                # Release KV to avoid leak and fallback to full prefill.
-                # req remains unassigned, so alloc_for_extend treats it as new.
+        # A turn can end inside a block even when the next key is aligned.
+        prefix_len = min(slot.kv.kv_committed_len, len(params.key))
+        alignment = req.prefix_match_alignment
+        if is_npu():
+            alignment = math.lcm(alignment, self.cache.page_size)
+        if alignment > 1:
+            prefix_len = prefix_len // alignment * alignment
+            if prefix_len == 0 or prefix_len < slot.kv.cache_protected_len:
+                # A shorter hit cannot keep the lock or an empty private row.
                 self.release_session(req.session.session_id)
                 return None
 
-        # token_ids = get_fill_ids()[:input_len-1] (1-token logit reserve
-        # already applied). min handles retract retry where committed_len
-        # can exceed len(token_ids) by 1.
-        prefix_len = min(slot.kv.kv_committed_len, len(params.key))
         if req.eviction_request is not None and prefix_len != slot.kv.kv_committed_len:
             raise RuntimeError(
                 "Attention eviction cannot rewind consumed recurrent history."
@@ -185,12 +179,9 @@ class StreamingSession:
             f"{slot.kv.cache_protected_len=}"
         )
 
-        # NPU requires page-aligned KV reuse; a rewind below the SWA eviction
-        # cursor must also land on a page boundary -- free_kv_row_segments
-        # splits dead/alive at the cursor, and a mid-page cut frees a page twice.
-        if self.cache.page_size > 1 and (
-            is_npu() or req.kv.max_evicted_seqlen > prefix_len
-        ):
+        # A rewind below the SWA eviction cursor must land on a page boundary.
+        # A mid-page cut would free a page twice across the two segments.
+        if self.cache.page_size > 1 and req.kv.max_evicted_seqlen > prefix_len:
             prefix_len = (prefix_len // self.cache.page_size) * self.cache.page_size
             req.kv.truncate_committed(prefix_len)
 

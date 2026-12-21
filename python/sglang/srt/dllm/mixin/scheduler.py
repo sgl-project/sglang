@@ -10,7 +10,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch, retract_victim
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -23,7 +23,6 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_components.request_retirer import (
     stream_then_release,
 )
-from sglang.srt.mem_cache.allocation import reuses_block_kv
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import get_exec, get_schedule
@@ -302,21 +301,10 @@ class SchedulerDllmMixin:
 
     def _should_skip_prefill(self: Scheduler, running_batch: ScheduleBatch) -> bool:
         """Check if DLLM prefill should be skipped."""
-        if (
+        # A session match can supply its own row even if the table is full.
+        return self.dllm_manager.is_empty() and (
             running_batch.batch_is_full or not self.waiting_queue
-        ) and self.dllm_manager.is_empty():
-            return True
-
-        running_bs = len(running_batch.reqs)
-        if (
-            self.get_num_allocatable_reqs(running_bs) <= 0
-            and self.dllm_manager.is_empty()
-            and not self.enable_priority_preemption
-        ):
-            running_batch.batch_is_full = True
-            return True
-
-        return False
+        )
 
     def _create_dllm_prefill_adder(
         self: Scheduler, running_bs: int, running_batch: ScheduleBatch
@@ -353,33 +341,65 @@ class SchedulerDllmMixin:
                 DllmReqPhase.INCOMING_PREFILL,
                 running_batch=running_batch,
             )
-            if not adder.can_run_list and self.dllm_config.first_done_first_out_mode:
-                # A retained decode can finish on its existing KV and free
-                # space for prefill, with or without overlap.
-                retained = [
-                    req
-                    for req in self.dllm_manager.get_decode_requests()
-                    if reuses_block_kv(req)
-                ]
-                admission.add_staged_reqs(retained)
-                if adder.can_run_list:
-                    return ForwardMode.DLLM_EXTEND
-            return (
-                ForwardMode.EXTEND
-                if self.dllm_config.requires_separate_context_encoding
-                else ForwardMode.DLLM_EXTEND
-            )
+            if adder.can_run_list:
+                if self.dllm_config.requires_separate_context_encoding:
+                    return ForwardMode.EXTEND
+                return ForwardMode.DLLM_EXTEND
+
+            # A blocked prefill may need KV held by a decode, even between
+            # denoising blocks. A retained canvas can also run with no free KV.
+            holders = [
+                req
+                for req in self.dllm_manager.get_decode_requests()
+                if req.dllm_phase == DllmReqPhase.STAGING_DECODE and req.kv.holds_kv
+            ]
+            admission.add_staged_reqs(holders)
         else:
-            # Fall back to decode batch
-            decode_reqs = self.dllm_manager.get_decode_requests()
             self._process_batch_by_phase(
                 admission,
-                decode_reqs,
+                self.dllm_manager.get_decode_requests(),
                 DllmReqPhase.STAGING_DECODE,
                 DllmReqPhase.INCOMING_DECODE,
                 running_batch=running_batch,
             )
-            return ForwardMode.DLLM_EXTEND
+        if (
+            not adder.can_run_list
+            and running_batch.is_empty()
+            and admission.blocked_on_kv
+            and not adder.memory_budget.block_release_pending()
+        ):
+            self._retract_stalled_dllm_request()
+        return ForwardMode.DLLM_EXTEND
+
+    def _retract_stalled_dllm_request(self: Scheduler) -> None:
+        """Free one row only when no outstanding work can make progress."""
+        holders = self.dllm_manager.active_holders()
+        if not holders or any(
+            req.inflight_steps or req.dllm_block is not None for req in holders
+        ):
+            return
+        if len(holders) == 1:
+            # Replaying the only live row would reproduce the same shortfall.
+            self._abort_unavailable(
+                holders[0], message="No pending work can free the next dLLM block."
+            )
+            return
+
+        # Retraction parks a session row with its KV still live.
+        for victim in reversed(holders):
+            if not self.tree_cache.is_session_owned(victim):
+                break
+        else:
+            self._abort_unavailable(
+                holders[-1], message="No dLLM session can allocate its next KV block."
+            )
+            return
+
+        # A resumable victim stays in the dLLM queue with its committed output.
+        if not retract_victim(
+            victim, request_retirer=self.request_retirer, evict_for_req_count=1
+        ):
+            self.request_retirer.abort_retracted(victim, reason=victim.to_finish)
 
     def _process_batch_by_phase(
         self,
@@ -397,7 +417,14 @@ class SchedulerDllmMixin:
                 return
 
         incoming_reqs = [req for req in batch if req.dllm_phase == incoming_phase]
-        if incoming_reqs:
+        if not incoming_reqs:
+            return
+        # Restore the reservation before a fallback decode spends it.
+        adder = admission.adder
+        blocks = self.dllm_manager.pending_decode_blocks(adder.can_run_list)
+        with adder.memory_budget.reserve_decode_blocks(
+            blocks, self.dllm_config.block_size
+        ):
             self.process_dllm_incoming_reqs(
                 admission, incoming_reqs, running_batch=running_batch
             )
@@ -450,35 +477,63 @@ class SchedulerDllmMixin:
     ) -> AddReqResult:
         """Process incoming DLLM requests with resource allocation and preemption."""
         adder = admission.adder
-        res = AddReqResult.CONTINUE
-        for req in reqs:
-            # Check if batch is full
-            running_bs = len(running_batch.reqs)
-            num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
-            if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
-                running_bs, num_held_rows=num_held_rows
-            ):
-                running_batch.batch_is_full = True
+        unschedulable = None
+        with self.tree_cache.prefill_scan(
+            adder.memory_budget, num_candidates=len(reqs)
+        ) as scan:
+            for req in reqs:
+                with scan.match(req) as scope:
+                    held = sum(r.kv.holds_kv for r in adder.can_run_list)
+                    if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
+                        len(running_batch.reqs),
+                        num_held_rows=held + int(req.kv.holds_kv),
+                    ):
+                        running_batch.batch_is_full = True
+                    if running_batch.batch_is_full and (
+                        not self.enable_priority_preemption
+                        or not adder.preempt_to_schedule(req, self.request_retirer)
+                    ):
+                        if self._only_parked_dllm_rows(adder, running_batch):
+                            unschedulable = req
+                        break
 
-            # Try preemption if batch is full
-            if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req, self.request_retirer
-                ):
-                    break
+                    outcome = admission.add_incoming(
+                        req, truncation_align_size=self.truncation_align_size
+                    )
+                    if outcome.admitted:
+                        scope.keep()
+                        req.determine_dllm_phase()
+                    elif outcome.scan_verdict == AddReqResult.UNSCHEDULABLE or (
+                        outcome.scan_verdict == AddReqResult.NO_TOKEN
+                        and self._only_parked_dllm_rows(adder, running_batch)
+                    ):
+                        unschedulable = req
+                        break
+                    if outcome.scan_verdict == AddReqResult.NO_TOKEN:
+                        running_batch.batch_is_full = True
+                    if outcome.scan_verdict != AddReqResult.CONTINUE:
+                        return outcome.scan_verdict
 
-            # Prepare and add request
-            req.init_next_round_input(self.tree_cache)
-            res = admission.add_incoming(
-                req, truncation_align_size=self.truncation_align_size
-            ).scan_verdict
+        if unschedulable is not None:
+            # Roll back the provisional match before retiring the request.
+            self._abort_unavailable(
+                unschedulable,
+                message="No pending work can free enough KV memory for this dLLM request.",
+            )
+            return AddReqResult.UNSCHEDULABLE
+        return AddReqResult.CONTINUE
 
-            if res != AddReqResult.CONTINUE:
-                if res == AddReqResult.NO_TOKEN:
-                    running_batch.batch_is_full = True
-                break
-
-        return res
+    def _only_parked_dllm_rows(
+        self: Scheduler, adder: PrefillAdder, running_batch: ScheduleBatch
+    ) -> bool:
+        """Parked sessions keep their rows until a later turn or close."""
+        return (
+            not adder.can_run_list
+            and running_batch.is_empty()
+            and any(kv.holds_kv for kv in self.tree_cache.session_records().values())
+            and not self.dllm_manager.active_holders()
+            and not adder.memory_budget.block_release_pending()
+        )
 
 
 class DllmManager:
@@ -506,6 +561,28 @@ class DllmManager:
             if not req.is_dllm_prefill()
             and (req.dllm_block is None or req.dllm_block.can_launch(req))
         ]
+
+    def active_holders(self) -> List[Req]:
+        # A rejected match can borrow a parked session row without activating it.
+        return [
+            req
+            for req in self.waiting_queue
+            if req.dllm_initialized and req.kv.holds_kv
+        ]
+
+    def pending_decode_blocks(self, scheduled: List[Req]) -> int:
+        """Protect surviving holders from a retry taking their next block."""
+        if not any(req.is_retracted for req in self.waiting_queue):
+            return 0
+        selected = set(scheduled)
+        return sum(
+            1
+            for req in self.waiting_queue
+            if req.dllm_initialized
+            and req.kv.holds_kv
+            and req not in selected
+            and not req.dllm_incomplete_ids
+        )
 
     def add_waiting_reqs(self, reqs: List[Req]) -> None:
         """Move requests into the waiting queue, with a redundancy check."""

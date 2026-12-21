@@ -187,6 +187,8 @@ class _PrefillAdmission:
 class BlockConstraint(msgspec.Struct, frozen=True, kw_only=True):
     """An exact width, or a bounded extend up to an absolute input end."""
 
+    input_tokens: int
+    output_tokens: int
     width: Optional[int] = None
     end: Optional[int] = None
 
@@ -385,11 +387,19 @@ class PrefillAdder:
             ),
         )
 
+    def _prefill_lengths(
+        self, req: Req, block: Optional[BlockConstraint]
+    ) -> tuple[int, int]:
+        if block is not None:
+            return block.input_tokens, block.output_tokens
+        return len(req.full_untruncated_fill_ids), self._remaining_decode_tokens(req)
+
     def _check_prefill_budget(
         self,
         req: Req,
         *,
-        extend_input_len: int,
+        prefix_len: int,
+        block: Optional[BlockConstraint],
         total_tokens: int,
         state_slots: int,
         window_host_hit_lengths: Mapping[str, int],
@@ -403,14 +413,16 @@ class PrefillAdder:
         `projects_decodes` runs the exact decodes to their ends, fewest left
         first, instead of charging them all at once."""
 
+        input_tokens, output_tokens = self._prefill_lengths(req, block)
+
         def check(decode_projection):
             return self.memory_budget.check_prefill(
-                extend_input_len=extend_input_len,
+                extend_input_len=input_tokens - prefix_len,
                 total_tokens=total_tokens,
                 state_slots=state_slots,
                 request_rows=self.memory_budget.request_rows(req),
-                max_new_tokens=self._remaining_decode_tokens(req),
-                input_tokens=len(req.full_untruncated_fill_ids),
+                max_new_tokens=output_tokens,
+                input_tokens=input_tokens,
                 chunk_limit=chunk_limit,
                 window_host_hit_lengths=window_host_hit_lengths,
                 chunk_align=chunk_align,
@@ -418,7 +430,7 @@ class PrefillAdder:
                 held_state_slots=self.memory_budget.request_held_state_slots(req),
                 decode_projection=decode_projection,
                 credited_window_tokens=self.memory_budget.credited_window_tokens(
-                    req, len(req.full_untruncated_fill_ids) - extend_input_len
+                    req, prefix_len
                 ),
             )
 
@@ -636,7 +648,7 @@ class PrefillAdder:
         self._update_prefill_budget(
             0,
             extend_len,
-            min(max_new_tokens, CLIP_MAX_NEW_TOKENS),
+            max_new_tokens,
             req.retracted_stain,
             state_slots=self.memory_budget.request_state_slots(req),
             request_rows=self.memory_budget.request_rows(req),
@@ -876,7 +888,11 @@ class PrefillAdder:
     def _exact_length(self, req: Req) -> bool:
         """Whether ``req`` decodes exactly its ``max_new_tokens``, one token a
         step: a beam group's rows grow and finish as a group."""
-        return req.sampling_params.ignore_eos and req.beam_group is None
+        return (
+            self.rem_block_tokens is None
+            and req.sampling_params.ignore_eos
+            and req.beam_group is None
+        )
 
     def _tokens_left(self, req: Req) -> int:
         return req.sampling_params.max_new_tokens - len(req.output_ids)
@@ -978,8 +994,8 @@ class PrefillAdder:
         if self.chunked_req_waits:
             return _REJECTED[AddReqResult.NO_TOKEN]
 
-        max_new = self._remaining_decode_tokens(req)
-        total_tokens, state_slots = self._prefill_charge(req)
+        input_tokens, max_new = self._prefill_lengths(req, block)
+        total_tokens, state_slots = self._prefill_charge(req, input_tokens, max_new)
         if not self.memory_budget.state_slots_fit(state_slots):
             self.memory_budget.defer_for_state_slots(req)
             return _REJECTED[AddReqResult.NO_TOKEN]
@@ -1140,15 +1156,17 @@ class PrefillAdder:
 
         return _ADMITTED[self.budget_state()]
 
-    def _prefill_charge(self, req: Req) -> tuple[int, int]:
+    def _prefill_charge(
+        self, req: Req, input_tokens: int, output_tokens: int
+    ) -> tuple[int, int]:
         """The total tokens and state slots `add_one_req` prices ``req`` at."""
         # Reserve page_size for page-alignment overhead: the paged allocator may
         # consume one extra page per request (see alloc_extend), which
         # _update_prefill_budget also deducts.
         total_tokens = (
-            len(req.full_untruncated_fill_ids)
+            input_tokens
             - req.prefix_len
-            + self._remaining_decode_tokens(req)
+            + output_tokens
             + self.per_req_token_overhead
             + self.memory_budget.request_slot_reserve(req)
         )
@@ -1178,6 +1196,13 @@ class PrefillAdder:
         chunk_fit_tokens = extend_len if self.cuts.exact_fill else input_tokens
         replay_len = prefill_replay_len(req, prefix_len)
         chunk_limit = self.rem_chunk_tokens
+        if block is not None and block.end is not None:
+            # A bounded input can split even when ordinary chunking is off.
+            chunk_limit = (
+                self.rem_block_tokens
+                if chunk_limit is None
+                else min(chunk_limit, self.rem_block_tokens)
+            )
         if chunk_limit is not None and replay_len:
             # The replay rows share the chunk with the extend.
             chunk_limit -= replay_len
@@ -1196,7 +1221,8 @@ class PrefillAdder:
             chunk_limit = branch_cut or chunk_limit
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
-            extend_input_len=extend_len,
+            prefix_len=prefix_len,
+            block=block,
             total_tokens=total_tokens,
             state_slots=state_slots,
             window_host_hit_lengths=window_host_hit_lengths,
@@ -1230,9 +1256,18 @@ class PrefillAdder:
             assert truncation_align_size is None, (
                 "Block boundaries do not support an additional truncation alignment"
             )
-            extend_len = block.length(
-                prefix_len=prefix_len, remaining=self.rem_block_tokens
-            )
+            remaining = self.rem_block_tokens
+            if block.end is None:
+                remaining = self.memory_budget.block_limit(
+                    req,
+                    compute_tokens=remaining,
+                    width=block.width,
+                    aligned=True,
+                    reuses_kv=False,
+                )
+            elif chunk_tokens_limit is not None:
+                remaining = min(remaining, chunk_tokens_limit)
+            extend_len = block.length(prefix_len=prefix_len, remaining=remaining)
             if extend_len <= 0:
                 return AddReqResult.OTHER
             max_new_tokens = 0

@@ -19,7 +19,7 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import MappingProxyType
 from typing import (
     Dict,
@@ -339,21 +339,19 @@ class PrefillBudget:
         reuses_kv: bool,
     ) -> int:
         """Price a grid-aligned block, a canvas, or a variable-length context."""
-        page = self.allocator.page_size
-        if reuses_kv or aligned:
-            assert width is not None
+        if width is not None:
+            # An indivisible block can take the final page. There is no
+            # partial block to extend after it.
             if compute_tokens < width:
                 return 0
-            if not reuses_kv and not self.can_fit_block(-(-width // page) * page):
+            if not reuses_kv and not self.can_fit_block(self.ceil_paged_tokens(width)):
                 return 0
             return width
 
         limit = min(compute_tokens, int(self.remaining_total))
-        if width is not None:
-            limit = min(limit, width)
         if limit <= 0:
             limit = compute_tokens
-        return min(limit, self.available_block_tokens() - page)
+        return min(limit, self.available_block_tokens() - self.page_size)
 
     def can_scan_blocks(
         self, req, *, compute_tokens: int, width: Optional[int], aligned: bool
@@ -371,9 +369,6 @@ class PrefillBudget:
             )
             > 0
         )
-
-    def block_decode_tokens(self, req, *, end: int) -> int:
-        return req.sampling_params.max_new_tokens
 
     def can_fit_block(self, need: int) -> bool:
         """Check an indivisible fresh block against fixed-pool capacity."""
@@ -548,6 +543,27 @@ class PrefillBudget:
                 self.ceil_paged_tokens(unfinished_input_len) + deferred_max_new_tokens
             )
 
+    def block_release_pending(self) -> bool:
+        """Whether a forward or cache transfer could release rows before a retry."""
+        steps = self.allocator.forward_steps
+        return (
+            steps is not None and steps.in_flight()
+        ) or self.tree_cache.transfers_in_flight()
+
+    @contextmanager
+    def reserve_decode_blocks(self, count: int, block_size: int):
+        """Protect waiting decodes during admission, then let them use the space."""
+        tokens = count * self.ceil_paged_tokens(block_size)
+        self._adjust_decode_reserve(tokens)
+        try:
+            yield
+        finally:
+            self._adjust_decode_reserve(-tokens)
+
+    def _adjust_decode_reserve(self, tokens: int) -> None:
+        # A future block competes for total capacity but writes nothing now.
+        self.total_offset += tokens
+
     def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
         """Commit the window rows the running requests ``reqs`` may still add
         as they decode ``max_new_tokens`` more each; pools of their own commit
@@ -570,6 +586,11 @@ class SWAPrefillBudget(PrefillBudget):
 
     def available_block_tokens(self) -> int:
         return min(super().available_block_tokens(), int(self.remaining_window_tokens))
+
+    def _adjust_decode_reserve(self, tokens: int) -> None:
+        super()._adjust_decode_reserve(tokens)
+        if not self.req_ring:
+            self.swa_offset += tokens
 
     def _window_evictable(self) -> int:
         """Evictable tokens of the static pools' one window."""
@@ -872,6 +893,11 @@ class ChainPrefillBudget(PrefillBudget):
         # The allocator's answers in this pass, by question and memory state.
         self._answers: Dict[tuple, bool] = {}
 
+    def _adjust_decode_reserve(self, tokens: int) -> None:
+        super()._adjust_decode_reserve(tokens)
+        for name in self.window_offsets:
+            self.window_offsets[name] += tokens
+
     def _available_and_evictable(self):
         # Sub-pools share bytes, so no token count says whether a demand fits;
         # every question this budget answers prices a demand (`_fits`).
@@ -1034,12 +1060,7 @@ class ChainPrefillBudget(PrefillBudget):
             or self.pending_request_rows > 0
         ):
             return True
-        steps = self.allocator.forward_steps
-        if steps is not None and steps.in_flight():
-            return True
-        if self.tree_cache.transfers_in_flight():
-            return True
-        return self._others_hold_memory(None)
+        return self.block_release_pending() or self._others_hold_memory(None)
 
     def _refuse(self) -> tuple[bool, None]:
         """Refuse a request no chunk of which fits now: it waits while waiting
@@ -1188,11 +1209,6 @@ class ChainPrefillBudget(PrefillBudget):
     ) -> bool:
         # The next request prices its own demand, including its prefix.
         return compute_tokens > 0
-
-    def block_decode_tokens(self, req, *, end: int) -> int:
-        return max(
-            0, len(req.origin_input_ids) + req.sampling_params.max_new_tokens - end
-        )
 
     def largest_block_tokens(
         self,

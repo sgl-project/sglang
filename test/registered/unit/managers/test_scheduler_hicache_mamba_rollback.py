@@ -13,6 +13,9 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
+from sglang.srt.dllm.admission import DllmAdmission
+from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
@@ -353,6 +356,75 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         sched._abort_unavailable.assert_not_called()
         self.assertFalse(req.kv.holds_mamba)
         self.assertEqual(sorted(slots), [10, 11, 12])
+
+    def test_dllm_stop_retains_only_admitted_matches(self):
+        """The same stop verdict can reject a row or admit the last row."""
+        for admitted in (False, True):
+            with self.subTest(admitted=admitted):
+                sched, req, slots, _ = self._build_fixture(trigger="no_token")
+                req.init_diffusion_llm(DllmConfig("LowConfidence", {}, 4, 15, 8))
+                self.adder.add_one_req.return_value = PrefillOutcome(
+                    admitted=admitted, scan_verdict=AddReqResult.NO_TOKEN
+                )
+                verdict = sched.process_dllm_incoming_reqs(
+                    DllmAdmission(req.dllm_config, self.adder),
+                    [req],
+                    sched.running_batch,
+                )
+                self.assertEqual(verdict, AddReqResult.NO_TOKEN)
+                self.assertTrue(sched.running_batch.batch_is_full)
+                expected = (
+                    DllmReqPhase.STAGING_PREFILL
+                    if admitted
+                    else DllmReqPhase.INCOMING_PREFILL
+                )
+                self.assertEqual(req.dllm_phase, expected)
+                self.assertEqual(req.kv.holds_mamba, admitted)
+                self.assertEqual(req.kv.mamba_cow_src_index is not None, admitted)
+                self.assertEqual(sorted(slots), [11, 12] if admitted else [10, 11, 12])
+
+    def test_dllm_session_reuses_its_row_in_a_full_table(self):
+        session = Session(
+            capacity_of_str_len=1024, session_id="dllm-turn", streaming=True
+        )
+        slot = SessionSlot(
+            kv=ReqKvInfo(req_pool_idx=1, kv_allocated_len=128, kv_committed_len=128)
+        )
+        sched, req, _, _ = self._build_fixture(
+            trigger="no_token", session=session, active_session_slot=slot
+        )
+        req.init_diffusion_llm(DllmConfig("LowConfidence", {}, 4, 15, 8))
+        sched.get_num_allocatable_reqs = lambda running, num_held_rows: num_held_rows
+        self.adder.add_one_req.return_value = PrefillOutcome(
+            admitted=True, scan_verdict=AddReqResult.CONTINUE
+        )
+        sched.process_dllm_incoming_reqs(
+            DllmAdmission(req.dllm_config, self.adder), [req], sched.running_batch
+        )
+        self.assertIs(req.kv, slot.kv)
+        self.assertTrue(req.dllm_initialized)
+        self.assertEqual(req.dllm_block_offset, 128)
+
+    def test_unschedulable_dllm_request_is_retired_after_rollback(self):
+        """A permanent refusal must leave neither a queued request nor a working slot."""
+        sched, req, slots, _ = self._build_fixture(trigger="no_token")
+        req.init_diffusion_llm(DllmConfig("LowConfidence", {}, 4, 15, 8))
+        self.adder.add_one_req.return_value = PrefillOutcome(
+            admitted=False, scan_verdict=AddReqResult.UNSCHEDULABLE
+        )
+
+        def abort(rejected, *, message):
+            self.assertIs(rejected, req)
+            self.assertFalse(rejected.kv.holds_mamba)
+            self.assertIsNone(rejected.kv.mamba_cow_src_index)
+            self.assertEqual(sorted(slots), [10, 11, 12])
+
+        sched._abort_unavailable = Mock(side_effect=abort)
+        verdict = sched.process_dllm_incoming_reqs(
+            DllmAdmission(req.dllm_config, self.adder), [req], sched.running_batch
+        )
+        self.assertEqual(verdict, AddReqResult.UNSCHEDULABLE)
+        sched._abort_unavailable.assert_called_once()
 
     def test_decode_preallocation_binds_a_slot_after_a_probe(self):
         """Ranking only observes the hit. Decode preallocation needs a working copy."""
