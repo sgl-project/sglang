@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 namespace sglang {
 
@@ -79,6 +80,23 @@ SGL_DEVICE void ld_relaxed_16B(V& x, const void* addr, int64_t vec_offset) {
                : "=r"(val.x), "=r"(val.y), "=r"(val.z), "=r"(val.w)
                : "l"(addr));
   x = *reinterpret_cast<const V*>(&val);
+}
+
+/// `ld_relaxed_16B` at 32 B: one 256-bit load (`.v8` needs Blackwell).
+template <typename V>
+SGL_DEVICE void ld_relaxed_32B(V& x, const void* addr, int64_t vec_offset) {
+  static_assert(alignof(V) == 32 && sizeof(V) == 32);
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+  addr = static_cast<const uint8_t*>(addr) + vec_offset * sizeof(V);
+  uint32_t val[8];
+  asm volatile(
+      "ld.relaxed.sys.global.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+      : "=r"(val[0]), "=r"(val[1]), "=r"(val[2]), "=r"(val[3]), "=r"(val[4]), "=r"(val[5]), "=r"(val[6]), "=r"(val[7])
+      : "l"(addr));
+  x = *reinterpret_cast<const V*>(val);
+#else
+  assert(false && "32 B loads are only supported on Blackwell or later architecture");
+#endif
 }
 
 template <typename V>
@@ -325,6 +343,15 @@ SGL_DEVICE void ld_relaxed_16B(V& x, const void* addr, int64_t vec_offset) {
   x = *reinterpret_cast<const V*>(&val);
 }
 
+/// Two `ld_relaxed_16B` (no 256-bit load here).
+template <typename V>
+SGL_DEVICE void ld_relaxed_32B(V& x, const void* addr, int64_t vec_offset) {
+  static_assert(alignof(V) == 32 && sizeof(V) == 32);
+  const auto half = reinterpret_cast<details::u32x4_t*>(&x);
+  ld_relaxed_16B(half[0], addr, 2 * vec_offset);
+  ld_relaxed_16B(half[1], addr, 2 * vec_offset + 1);
+}
+
 template <typename V>
 SGL_DEVICE void st_relaxed_16B(const V& x, void* addr, int64_t vec_offset) {
   static_assert(alignof(V) == 16 && sizeof(V) == 16);
@@ -335,6 +362,107 @@ SGL_DEVICE void st_relaxed_16B(const V& x, void* addr, int64_t vec_offset) {
 #else
   *reinterpret_cast<volatile details::u32x4_t*>(ptr) = val;
 #endif
+}
+
+/// Eight `st_relaxed_16B`s to `base` + kOffset + i * kStep bytes, for long
+/// runs of stores into a peer's buffer: the builtin form makes the compiler
+/// wait (s_wait_xcnt) after every store on gfx1250.
+/// One asm statement owns all eight operands until its own trailing wait has
+/// seen them read, so the compiler cannot reuse a register too early.
+template <int32_t kOffset, int32_t kStep, typename V>
+SGL_DEVICE void st_relaxed_x8_16B(const V* x, void* base) {
+  static_assert(alignof(V) == 16 && sizeof(V) == 16);
+  const auto v = reinterpret_cast<const details::u32x4_t*>(x);
+#if defined(__gfx1250__)
+  asm volatile(
+      "global_store_b128 %0, %1, off offset:%9 scope:SCOPE_SYS\n\t"
+      "global_store_b128 %0, %2, off offset:%10 scope:SCOPE_SYS\n\t"
+      "global_store_b128 %0, %3, off offset:%11 scope:SCOPE_SYS\n\t"
+      "global_store_b128 %0, %4, off offset:%12 scope:SCOPE_SYS\n\t"
+      "global_store_b128 %0, %5, off offset:%13 scope:SCOPE_SYS\n\t"
+      "global_store_b128 %0, %6, off offset:%14 scope:SCOPE_SYS\n\t"
+      "global_store_b128 %0, %7, off offset:%15 scope:SCOPE_SYS\n\t"
+      "global_store_b128 %0, %8, off offset:%16 scope:SCOPE_SYS\n\t"
+      "s_wait_xcnt 0x0"
+      :
+      : "v"(base),
+        "v"(v[0]),
+        "v"(v[1]),
+        "v"(v[2]),
+        "v"(v[3]),
+        "v"(v[4]),
+        "v"(v[5]),
+        "v"(v[6]),
+        "v"(v[7]),
+        "i"(kOffset),
+        "i"(kOffset + kStep),
+        "i"(kOffset + 2 * kStep),
+        "i"(kOffset + 3 * kStep),
+        "i"(kOffset + 4 * kStep),
+        "i"(kOffset + 5 * kStep),
+        "i"(kOffset + 6 * kStep),
+        "i"(kOffset + 7 * kStep)
+      : "memory");
+#else
+#pragma unroll
+  for (int32_t i = 0; i < 8; ++i) {
+    st_relaxed_16B(x[i], static_cast<uint8_t*>(base) + kOffset + i * kStep, 0);
+  }
+#endif
+}
+
+/// Four-store form of `st_relaxed_x8_16B`.
+template <int32_t kOffset, int32_t kStep, typename V>
+SGL_DEVICE void st_relaxed_x4_16B(const V* x, void* base) {
+  static_assert(alignof(V) == 16 && sizeof(V) == 16);
+  const auto v = reinterpret_cast<const details::u32x4_t*>(x);
+#if defined(__gfx1250__)
+  asm volatile(
+      "global_store_b128 %0, %1, off offset:%5 scope:SCOPE_SYS\n\t"
+      "global_store_b128 %0, %2, off offset:%6 scope:SCOPE_SYS\n\t"
+      "global_store_b128 %0, %3, off offset:%7 scope:SCOPE_SYS\n\t"
+      "global_store_b128 %0, %4, off offset:%8 scope:SCOPE_SYS\n\t"
+      "s_wait_xcnt 0x0"
+      :
+      : "v"(base),
+        "v"(v[0]),
+        "v"(v[1]),
+        "v"(v[2]),
+        "v"(v[3]),
+        "i"(kOffset),
+        "i"(kOffset + kStep),
+        "i"(kOffset + 2 * kStep),
+        "i"(kOffset + 3 * kStep)
+      : "memory");
+#else
+#pragma unroll
+  for (int32_t i = 0; i < 4; ++i) {
+    st_relaxed_16B(x[i], static_cast<uint8_t*>(base) + kOffset + i * kStep, 0);
+  }
+#endif
+}
+
+namespace details {
+
+template <uint32_t kStride, typename V, uint32_t... G>
+SGL_DEVICE void st_relaxed_x8_run(const V* x, void* base, std::integer_sequence<uint32_t, G...>) {
+  constexpr auto kStep = static_cast<int32_t>(kStride * sizeof(V));
+  (st_relaxed_x8_16B<static_cast<int32_t>(G * 8) * kStep, kStep>(x + G * 8, base), ...);
+}
+
+}  // namespace details
+
+/// `x[u]` to `base` + u * kStride vectors for u < kCount, as system-scope
+/// stores: eight per `st_relaxed_x8_16B`, then four per `st_relaxed_x4_16B`.
+template <uint32_t kStride, uint32_t kCount, typename V>
+SGL_DEVICE void st_relaxed_run_16B(const V* x, void* base) {
+  static_assert(kCount % 4 == 0);
+  constexpr auto kStep = static_cast<int32_t>(kStride * sizeof(V));
+  constexpr uint32_t kRuns = kCount / 8;
+  details::st_relaxed_x8_run<kStride>(x, base, std::make_integer_sequence<uint32_t, kRuns>{});
+  if constexpr (kCount % 8 != 0) {
+    st_relaxed_x4_16B<static_cast<int32_t>(kRuns * 8) * kStep, kStep>(x + kRuns * 8, base);
+  }
 }
 
 template <typename V>

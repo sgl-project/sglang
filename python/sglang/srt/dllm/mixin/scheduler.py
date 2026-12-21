@@ -2,17 +2,25 @@ from __future__ import annotations
 
 import logging
 from array import array
+from functools import partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Set
 
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
     move,
+)
+from sglang.srt.managers.scheduler_components.request_retirer import (
+    stream_then_release,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
@@ -33,12 +41,24 @@ class SchedulerDllmMixin:
             if get_exec().dllm.dllm_algorithm is not None
             else None
         )
+        if (
+            self.dllm_config is not None
+            and self.dllm_config.algorithm == "NemotronFastDiffuser"
+            and self.max_req_input_len < 2
+        ):
+            raise ValueError(
+                f"NemotronFastDiffuser block_size ({self.dllm_config.block_size}) "
+                f"leaves no prompt headroom "
+                f"(max_req_len={self.max_req_len}, "
+                f"max_req_input_len={self.max_req_input_len})"
+            )
         self.dllm_manager = DllmManager(
             dllm_config=self.dllm_config,
             abort=self._abort_dllm_req,
         )
 
     def _abort_dllm_req(self: Scheduler, req: Req) -> None:
+        req.dllm_block = None
         self.request_retirer.abort(req)
         logger.debug(f"Abort dLLM queued request. {req.rid=}")
 
@@ -51,7 +71,7 @@ class SchedulerDllmMixin:
         self: Scheduler, running_batch: ScheduleBatch, staged: List[Req]
     ) -> Optional[ScheduleBatch]:
         """Generate a new batch for DLLM (Diffusion LLM) scheduling."""
-        if self.enable_priority_preemption:
+        if self.enable_priority_preemption or running_batch.is_empty():
             running_batch.batch_is_full = False
 
         # Early exit if batch is full or no requests available
@@ -59,7 +79,10 @@ class SchedulerDllmMixin:
             return None
 
         running_bs = len(running_batch.reqs)
-        self.waiting_queue.reorder(self.policy.calc_priority(self.waiting_queue))
+        self._ack_waiting_health_checks()
+        self.waiting_queue.reorder(
+            self.schedule_planner.calc_priority(self.waiting_queue)
+        )
 
         # Create prefill adder with resource constraints
         adder = self._create_dllm_prefill_adder(running_bs, running_batch=running_batch)
@@ -78,7 +101,7 @@ class SchedulerDllmMixin:
 
         # Record metrics and update state
         set_time_batch(can_run_list, "set_forward_entry_time")
-        self._update_state_for_batch(can_run_list, adder)
+        self._update_state_for_batch(adder)
 
         # Create and prepare batch
         new_batch = self._create_dllm_batch(
@@ -98,6 +121,10 @@ class SchedulerDllmMixin:
             self.dllm_config.requires_separate_context_encoding
             and not batch.forward_mode.is_dllm_extend()
         ):
+            # A causal context pass can seed the following denoising block.
+            if result.dllm_algo_state is not None:
+                for req, state in zip(batch.reqs, result.dllm_algo_state):
+                    req.dllm_algo_state = state
             self.metrics_reporter.report_prefill_stats(
                 batch=batch,
                 prefill_stats=batch.prefill_stats,
@@ -107,16 +134,30 @@ class SchedulerDllmMixin:
             return
 
         fdfo_mode = self.dllm_config.first_done_first_out_mode
-        assert not fdfo_mode or result.accept_length_per_req_cpu is not None, (
-            "FDFO dLLM result is missing accept lengths."
-        )
+        blocks = result.dllm_blocks
+        assert (
+            not fdfo_mode
+            or blocks is not None
+            or result.accept_length_per_req_cpu is not None
+        ), "FDFO dLLM result is missing accept lengths."
 
-        # FDFO also commits unresolved blocks so their KV can be reused.
+        # Unfinished FDFO blocks retain their KV until commit.
         if fdfo_mode or result.next_token_ids:
             block_size = self.dllm_config.block_size
             algo_states = result.dllm_algo_state
+            rows = result.next_token_ids
+            canvas = (
+                blocks is not None
+                and self.dllm_config.requires_separate_context_encoding
+            )
+            if blocks is not None:
+                if not canvas:
+                    rows = rows.tolist()
+                block_done = result.dllm_block_done.tolist()
 
             self.token_to_kv_pool_allocator.free_group_begin()
+            release_ops: List[Callable[[], None]] = []
+            stream_reqs = batch.reqs if blocks is None else []
             for idx in range(batch.batch_size()):
                 req = batch.reqs[idx]
 
@@ -132,14 +173,25 @@ class SchedulerDllmMixin:
                     self.metrics_reporter.num_generated_tokens += new_tokens
 
                     req.output_ids.extend(next_token_ids)
+                    self.batch_result_processor._maybe_update_reasoning_tokens(
+                        req, next_token_ids
+                    )
                     req.update_finish_state(new_accepted_len=new_tokens)
-                    self._finish_dllm_request_if_needed(req)
+                    self._finish_dllm_request_if_needed(req, release_ops)
                     continue
 
-                next_token_ids = result.next_token_ids[idx]
+                if canvas and not block_done[idx]:
+                    # A pending canvas lives on its block. Its argmax IDs are
+                    # only valid for commit, never as the next noisy input.
+                    continue
+                next_token_ids = rows[idx].tolist() if canvas else rows[idx]
                 assert len(next_token_ids) == block_size
 
-                if result.accept_length_per_req_cpu[idx] == 0:
+                if blocks is not None:
+                    if not blocks[idx].consume(req, next_token_ids, block_done[idx]):
+                        continue
+                    stream_reqs.append(req)
+                elif result.accept_length_per_req_cpu[idx] == 0:
                     # Unresolved: keep partial state and KV for the next FDFO round.
                     req.dllm_incomplete_ids = array("q", next_token_ids)
                     req.dllm_algo_state = (
@@ -160,7 +212,8 @@ class SchedulerDllmMixin:
                     req.extend_end - block_size : req.extend_end
                 ] = array("q", next_token_ids)
 
-                len_input = len(req.origin_input_ids)
+                # A retracted request may also be re-encoding committed output.
+                len_input = req.seqlen
                 len_fill = req.extend_end
                 if len_fill <= len_input:
                     continue
@@ -170,10 +223,20 @@ class SchedulerDllmMixin:
 
                 self.metrics_reporter.num_generated_tokens += len(next_token_ids)
                 req.output_ids.extend(next_token_ids)
+                self.batch_result_processor._maybe_update_reasoning_tokens(
+                    req, next_token_ids
+                )
                 req.update_finish_state(new_accepted_len=len(next_token_ids))
-                self._finish_dllm_request_if_needed(req)
+                self._finish_dllm_request_if_needed(req, release_ops)
 
-            self.output_streamer.stream_output(batch.reqs, batch.return_logprob)
+            if stream_reqs:
+                stream_then_release(
+                    stream=lambda: self.output_streamer.stream_output(
+                        stream_reqs, batch.return_logprob
+                    ),
+                    reqs=stream_reqs,
+                    release_ops=release_ops,
+                )
             self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.report_prefill_stats(
@@ -183,17 +246,27 @@ class SchedulerDllmMixin:
             dp_cooperation_info=batch.dp_cooperation_info,
         )
 
-    def _finish_dllm_request_if_needed(self: Scheduler, req: Req) -> None:
+    def _finish_dllm_request_if_needed(
+        self: Scheduler, req: Req, release_ops: List[Callable[[], None]]
+    ) -> None:
         if (
             not req.finished()
             and req.seqlen + self.dllm_config.block_size > self.model_config.context_len
         ):
-            req.finish_outside_step(FINISH_LENGTH(length=len(req.output_ids)))
+            req.finish_outside_step(
+                FINISH_LENGTH(
+                    length=len(req.output_ids),
+                    ignored_stop_position=req.ignored_stop_token_len,
+                )
+            )
 
         if req.finished():
-            self.request_retirer.release(
-                req,
-                checkpoint=not self.dllm_config.requires_separate_context_encoding,
+            release_ops.append(
+                partial(
+                    self.request_retirer.release,
+                    req,
+                    checkpoint=not self.dllm_config.requires_separate_context_encoding,
+                )
             )
             req.time_stats.set_completion_time()
 
@@ -222,6 +295,7 @@ class SchedulerDllmMixin:
         fdfo_mode = self.dllm_config.first_done_first_out_mode
         if fdfo_mode and req.dllm_incomplete_ids:
             return
+        req.dllm_block = None
 
         if req.is_dllm_prefill():
             self.stash_chunked_request(req)
@@ -276,7 +350,6 @@ class SchedulerDllmMixin:
             self.priority_scheduling_preemption_threshold,
             prefill_max_requests=get_schedule().prefill_max_requests,
             dllm_config=self.dllm_config,
-            request_retirer=self.request_retirer,
         )
 
     def _process_dllm_batches(
@@ -293,6 +366,17 @@ class SchedulerDllmMixin:
                 DllmReqPhase.INCOMING_PREFILL,
                 running_batch=running_batch,
             )
+            if not adder.can_run_list and self.dllm_config.first_done_first_out_mode:
+                # A retained decode can finish on its existing KV and free
+                # space for prefill, with or without overlap.
+                retained = [
+                    req
+                    for req in self.dllm_manager.get_decode_requests()
+                    if req.dllm_incomplete_ids and req.kv.holds_kv
+                ]
+                self.process_dllm_staging_reqs(adder, retained)
+                if adder.can_run_list:
+                    return ForwardMode.DLLM_EXTEND
             return (
                 ForwardMode.EXTEND
                 if self.dllm_config.requires_separate_context_encoding
@@ -331,9 +415,7 @@ class SchedulerDllmMixin:
                 adder, incoming_reqs, running_batch=running_batch
             )
 
-    def _update_state_for_batch(
-        self: Scheduler, can_run_list: List[Req], adder: PrefillAdder
-    ) -> None:
+    def _update_state_for_batch(self: Scheduler, adder: PrefillAdder) -> None:
         """Update state for the batch."""
 
         if adder.preempt_list:
@@ -354,11 +436,11 @@ class SchedulerDllmMixin:
             self.token_to_kv_pool_allocator,
             self.tree_cache,
             self.model_config,
-            self.enable_overlap,
             self.spec_algorithm,
             dllm_config=self.dllm_config,
         )
         new_batch.prepare_for_extend()
+        self.sampling_params_pool.write(new_batch.reqs)
         new_batch.forward_mode = forward_mode
         new_batch.decoding_reqs = None
 
@@ -393,7 +475,7 @@ class SchedulerDllmMixin:
             # Try preemption if batch is full
             if running_batch.batch_is_full:
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req
+                    req, self.request_retirer
                 ):
                     break
 
@@ -415,13 +497,12 @@ class SchedulerDllmMixin:
     def process_dllm_staging_reqs(
         self: Scheduler, adder: PrefillAdder, reqs: List[Req]
     ) -> AddReqResult:
-        """Process staging DLLM requests with resource allocation."""
+        """Keep scanning for blocks that can reuse KV, but stop new admissions."""
+        result = AddReqResult.CONTINUE
         for req in reqs:
-            res = adder.add_dllm_staging_req(req)
-            if res == AddReqResult.NO_TOKEN:
-                return res
-
-        return AddReqResult.CONTINUE
+            if adder.add_dllm_staging_req(req) == AddReqResult.NO_TOKEN:
+                result = AddReqResult.NO_TOKEN
+        return result
 
 
 class DllmManager:
@@ -434,9 +515,6 @@ class DllmManager:
         abort: Callable[[Req], None],
     ):
         self.dllm_config = dllm_config
-        self.max_running_reqs = (
-            dllm_config.max_running_requests if dllm_config is not None else 1
-        )
         self.waiting_queue = IndexedReqList(ListKind.DLLM, abort=self._abort)
         self._abort_one = abort
 
@@ -445,8 +523,13 @@ class DllmManager:
         return [req for req in self.waiting_queue if req.is_dllm_prefill()]
 
     def get_decode_requests(self) -> List[Req]:
-        """Get all decode requests from waiting queue."""
-        return [req for req in self.waiting_queue if not req.is_dllm_prefill()]
+        """Skip blocks awaiting handoff or a potentially final result."""
+        return [
+            req
+            for req in self.waiting_queue
+            if not req.is_dllm_prefill()
+            and (req.dllm_block is None or req.dllm_block.can_launch(req))
+        ]
 
     def add_waiting_reqs(self, reqs: List[Req]) -> None:
         """Move requests into the waiting queue, with a redundancy check."""
@@ -464,7 +547,14 @@ class DllmManager:
         return any(req.rid in existing_rids for req in reqs)
 
     def staged_reqs(self, last_batch: Optional[ScheduleBatch]) -> List[Req]:
-        """The requests the last round ran that are still waiting, in its order."""
+        """Return rows that need a KV handoff and input preparation."""
+        if get_schedule().launches_before_result:
+            # A refresh may finish after its batch has left last_batch.
+            return [
+                req
+                for req in self.waiting_queue
+                if req.dllm_block is not None and req.dllm_block.done
+            ]
         if last_batch is None:
             return []
         return [req for req in last_batch.reqs if req in self.waiting_queue]

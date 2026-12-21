@@ -60,6 +60,7 @@ class ImageGenerationsRequest(BaseModel):
     output_format: Optional[str] = None  # png | jpeg | webp
     user: Optional[str] = None
     # SGLang extensions
+    allow_dynamic_batching: Optional[bool] = None
     width: Optional[int] = None
     height: Optional[int] = None
     num_inference_steps: Optional[int] = None
@@ -68,6 +69,9 @@ class ImageGenerationsRequest(BaseModel):
         None  # for CFG vs guidance distillation (e.g., QwenImage)
     )
     seed: Optional[Union[int, List[int]]] = None
+    # LoRA adapter(s) for this request, vLLM-Omni's shape: {"name", "path",
+    # "scale", "target"} or a list of them. Omitted: the server's own LoRA.
+    lora: Optional[Union[Dict[str, Any], List[Dict[str, Any]]]] = None
     generator_device: Optional[str] = "cuda"
     negative_prompt: Optional[str] = None
     output_quality: Optional[str] = "default"
@@ -116,6 +120,10 @@ class VideoResponse(BaseModel):
     revised_prompt: Optional[str] = None
     action: Optional[Dict[str, Any]] = None
     lidar: Optional[Dict[str, Any]] = None
+    # Latest latent preview while the job runs (requests with preview_interval):
+    # {"step", "total_steps", "mime_type", "outputs"}; fetch one with
+    # GET /v1/videos/{id}/content?variant=preview (or preview_<output>).
+    preview: Optional[Dict[str, Any]] = None
 
 
 class VideoGenerationsRequest(BaseModel):
@@ -140,6 +148,7 @@ class VideoGenerationsRequest(BaseModel):
     seed: Optional[Union[int, List[int]]] = None
     generator_device: Optional[str] = "cuda"
     # SGLang extensions
+    allow_dynamic_batching: Optional[bool] = None
     width: Optional[int] = None
     height: Optional[int] = None
     num_inference_steps: Optional[int] = None
@@ -152,6 +161,9 @@ class VideoGenerationsRequest(BaseModel):
     max_sequence_length: Optional[int] = None
     flow_shift: Optional[float] = None
     enable_teacache: Optional[bool] = False
+    # LoRA adapter(s) for this request, vLLM-Omni's shape: {"name", "path",
+    # "scale", "target"} or a list of them. Omitted: the server's own LoRA.
+    lora: Optional[Union[Dict[str, Any], List[Dict[str, Any]]]] = None
     # Frame interpolation
     enable_frame_interpolation: Optional[bool] = False
     frame_interpolation_exp: Optional[int] = 1  # 1=2×, 2=4×

@@ -20,8 +20,9 @@ from sglang.srt.configs.deepseek_ocr import (
     MlpProjectorConfig,
     VisionEncoderConfig,
     VLChatProcessorOutput,
-    crop_image,
-    find_closest_aspect_ratio,
+)
+from sglang.srt.configs.deepseek_ocr import dynamic_preprocess as _dynamic_preprocess
+from sglang.srt.configs.deepseek_ocr import (
     get_image_size,
     pad_image,
     resize_image,
@@ -52,42 +53,7 @@ def dynamic_preprocess(
     image, min_num=2, max_num=32, image_size=640, use_thumbnail=False
 ):
     """Split a PIL image or CHW tensor into checkpoint-compatible tiles."""
-    orig_width, orig_height = get_image_size(image)
-    aspect_ratio = orig_width / orig_height
-
-    target_ratios = set(
-        (i, j)
-        for n in range(min_num, max_num + 1)
-        for i in range(1, n + 1)
-        for j in range(1, n + 1)
-        if i * j <= max_num and i * j >= min_num
-    )
-    target_ratios = sorted(target_ratios, key=lambda x: x[0] * x[1])
-
-    target_aspect_ratio = find_closest_aspect_ratio(
-        aspect_ratio, target_ratios, orig_width, orig_height, image_size
-    )
-
-    target_width = image_size * target_aspect_ratio[0]
-    target_height = image_size * target_aspect_ratio[1]
-    blocks = target_aspect_ratio[0] * target_aspect_ratio[1]
-
-    resized_img = resize_image(image, (target_width, target_height))
-    processed_images = []
-    for i in range(blocks):
-        box = (
-            (i % (target_width // image_size)) * image_size,
-            (i // (target_width // image_size)) * image_size,
-            ((i % (target_width // image_size)) + 1) * image_size,
-            ((i // (target_width // image_size)) + 1) * image_size,
-        )
-        split_img = crop_image(resized_img, box)
-        processed_images.append(split_img)
-    assert len(processed_images) == blocks
-    if use_thumbnail and len(processed_images) != 1:
-        thumbnail_img = resize_image(image, (image_size, image_size))
-        processed_images.append(thumbnail_img)
-    return processed_images, target_aspect_ratio
+    return _dynamic_preprocess(image, min_num, max_num, image_size, use_thumbnail)
 
 
 # Per tokenizer-worker memo of preprocessed pages (see _preprocess_page). Every
@@ -190,7 +156,6 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
         self,
         messages: str,
         pil_images,
-        max_req_input_len=-1,
         base_size: int = None,
         image_size: int = None,
         crop_mode: bool = None,
@@ -277,7 +242,6 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
         apply_sft_format: bool = False,
         inference_mode: bool = True,
         system_prompt: str = "",
-        max_req_input_len: int = -1,
         base_size: int = None,
         image_size: int = None,
         crop_mode: bool = None,
@@ -300,7 +264,6 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
         ) = self.format_messages_v2(
             prompt,
             images,
-            max_req_input_len,
             base_size=base_size,
             image_size=image_size,
             crop_mode=crop_mode,
@@ -349,7 +312,6 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
         apply_sft_format: bool = False,
         inference_mode: bool = True,
         system_prompt: str = "",
-        max_req_input_len: int = -1,
         text: list[str] = None,
         base_size: int = None,
         image_size: int = None,
@@ -369,7 +331,6 @@ class UnlimitedOCRHFProcessor(ProcessorMixin):
             apply_sft_format=apply_sft_format,
             inference_mode=inference_mode,
             system_prompt=system_prompt,
-            max_req_input_len=max_req_input_len,
             base_size=base_size if base_size is not None else self.base_size,
             image_size=image_size if image_size is not None else self.image_size,
             crop_mode=crop_mode if crop_mode is not None else self.crop_mode,

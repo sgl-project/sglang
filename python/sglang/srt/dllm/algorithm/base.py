@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
 import torch
@@ -9,11 +10,12 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 _is_npu = is_npu()
 
@@ -58,6 +60,13 @@ class DllmAlgorithm:
     @classmethod
     def validate_request(cls, req: Req) -> Optional[str]:
         """Return an error for unsupported request features, if any."""
+        # A dLLM step bypasses the sampler, which keeps the penalty history.
+        if uses_penalty(req.sampling_params):
+            return (
+                "Diffusion LLMs do not support sampling penalties "
+                "(frequency_penalty, presence_penalty, repetition_penalty, "
+                "min_new_tokens)."
+            )
         return None
 
     def prepare_inputs(
@@ -175,3 +184,87 @@ class DllmAlgorithm:
             states_out,
             out.can_run_graph,
         )
+
+
+def while_masked(tokens: Sequence[int], mask_id: int) -> bool:
+    """A step with a mutable mask necessarily requires another forward."""
+    return mask_id in tokens
+
+
+DeviceState = dict[str, torch.Tensor]
+
+
+class DeviceStepAlgorithm(DllmAlgorithm):
+    """Share a tensor-only denoising step across sync and fixed-width FDFO.
+
+    Each row uses only its block, logits and optional device state. State
+    tensors have a leading batch dimension so they can follow reordered rows.
+    Preserve committed tokens. A prompt-only block takes one forward.
+    """
+
+    @staticmethod
+    def can_lookahead(tokens: Sequence[int], mask_id: int) -> bool:
+        """Return True only if this input guarantees another forward."""
+        return False
+
+    def init_device_state(self, forward_batch: ForwardBatch) -> DeviceState:
+        """Initialize each row independently. Only fresh rows use these values."""
+        return {}
+
+    def step_device(
+        self,
+        forward_batch: ForwardBatch,
+        full_logits: torch.Tensor,
+        state: DeviceState,
+    ) -> torch.Tensor:
+        """Update tokens and state on device. Return a [batch] bool tensor of KV-ready rows."""
+        raise NotImplementedError
+
+    def gather_device_state(
+        self, forward_batch: ForwardBatch, rows: list[Optional[DeviceState]]
+    ) -> DeviceState:
+        """Mix newly initialized and carried rows in the current batch order."""
+        if all(row is None for row in rows):
+            return self.init_device_state(forward_batch)
+        fresh = self.init_device_state(forward_batch) if None in rows else None
+        # A state field may alias a completion bit still being copied to the CPU.
+        keys = fresh if fresh is not None else rows[0]
+        return {
+            name: torch.stack(
+                [
+                    row[name] if row is not None else fresh[name][i]
+                    for i, row in enumerate(rows)
+                ]
+            )
+            for name in keys
+        }
+
+    @staticmethod
+    def split_device_state(state: DeviceState) -> list[DeviceState]:
+        """Keep views of the batched tensors, one dictionary per request."""
+        columns = [value.unbind() for value in state.values()]
+        return [
+            dict(zip(state, row, strict=True)) for row in zip(*columns, strict=True)
+        ]
+
+    def init_step_state(self, forward_batch: ForwardBatch) -> List[Any]:
+        if self.fdfo:
+            # Fresh slots are initialized lazily by gather_device_state.
+            return super().init_step_state(forward_batch)
+        # Sync never reorders rows. Keep one batched state across all steps.
+        return [self.init_device_state(forward_batch)] * forward_batch.batch_size
+
+    def step(
+        self,
+        forward_batch: ForwardBatch,
+        full_logits: torch.Tensor,
+        states: List[Any],
+    ) -> List[bool]:
+        """Adapt the device step for synchronous and non-overlapped FDFO loops."""
+        state = (
+            self.gather_device_state(forward_batch, states) if self.fdfo else states[0]
+        )
+        done = self.step_device(forward_batch, full_logits, state)
+        if self.fdfo and state:
+            states[:] = self.split_device_state(state)
+        return done.tolist()

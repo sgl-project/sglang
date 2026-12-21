@@ -18,6 +18,7 @@ from typing import Any, Callable, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.disaggregation.kv_events import _external_extra_key_namespace
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.cpp_utils.native_hash import get_native_hash
 from sglang.srt.mem_cache.evict_policy import (
@@ -29,6 +30,7 @@ from sglang.srt.mem_cache.evict_policy import (
     MRUStrategy,
     PriorityStrategy,
     SLRUStrategy,
+    StateCostStrategy,
     TLRUStrategy,
 )
 
@@ -41,6 +43,7 @@ _EVICTION_POLICY_FACTORIES: dict[str, Callable[..., EvictionStrategy]] = {
     "priority": PriorityStrategy,
     "slru": SLRUStrategy,
     "tlru": TLRUStrategy,
+    "state_cost": StateCostStrategy,
     # Each component's own order under joint eviction (uses_joint_lru).
     "joint_lru": LRUStrategy,
 }
@@ -105,9 +108,12 @@ def storage_namespace_seed(
     """Seed storage chains; preserve unnamespaced keys and Rust byte parity."""
     if extra_key is None and cache_salt is None:
         return None
-    digest = hashlib.sha256(b"sglang-cache-namespace-v1")
+    is_bidir, raw_extra_key = _external_extra_key_namespace(extra_key)
+    digest = hashlib.sha256(
+        b"sglang-cache-namespace-bidir-v1" if is_bidir else b"sglang-cache-namespace-v1"
+    )
     # Presence and UTF-8 byte length distinguish absent, empty and joined parts.
-    for part in (extra_key, cache_salt):
+    for part in (raw_extra_key, cache_salt):
         if part is None:
             digest.update(b"\x00")
             continue
@@ -126,6 +132,19 @@ def get_storage_hash_str(
         prior_hash = storage_namespace_seed(
             getattr(key, "extra_key", None), getattr(key, "cache_salt", None)
         )
+    return get_hash_str(key, prior_hash, page_size=page_size)
+
+
+def get_event_hash_str(
+    key: Any,
+    prior_hash: Optional[str] = None,
+    page_size: Optional[int] = None,
+) -> str | List[str]:
+    """Extend the token hash chain used by KV events."""
+    if prior_hash is None and key.cache_salt is not None:
+        prior_hash = hashlib.sha256(
+            b"sglang-cache-salt-v1\0" + key.cache_salt.encode("utf-8")
+        ).hexdigest()
     return get_hash_str(key, prior_hash, page_size=page_size)
 
 
@@ -173,15 +192,13 @@ def compute_node_event_hash_values(node: Any, page_size: int) -> List[str]:
 
     if current is not None and current.event_hash_value:
         parent_hash = current.event_hash_value[-1]
-    elif node.key.cache_salt is not None:
-        parent_hash = hashlib.sha256(
-            b"sglang-cache-salt-v1\0" + node.key.cache_salt.encode("utf-8")
-        ).hexdigest()
     else:
         parent_hash = None
 
     for missing_node in reversed(missing_nodes):
-        hash_values = get_hash_str(missing_node.key, parent_hash, page_size=page_size)
+        hash_values = get_event_hash_str(
+            missing_node.key, parent_hash, page_size=page_size
+        )
         assert isinstance(hash_values, list)
         missing_node.event_hash_value = hash_values
         if hash_values:

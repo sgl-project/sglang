@@ -20,8 +20,8 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
        Each backend has its own implementation of Lora kernels.
 
     Args:
-        max_loras_per_batch: maximum number of different lora weights
-                             that can be applied in a single forward batch.
+        max_device_loras: number of adapter slots in the GPU LoRA pool, the
+                          most distinct adapters one forward batch can apply.
         device: the device where the backend runs.
     """
 
@@ -35,9 +35,12 @@ class BaseLoRABackend(LoRABackendLmHeadMixing):
     supports_prefill_cuda_graph: bool = False
     # Supporting backends must handle both eager execution and decode CUDA graphs.
     supports_dp_attention: bool = False
+    # Kernels ignore lora_ranks and read stacked slice p at p * max_lora_rank;
+    # the pool spaces stacked A at max_lora_rank and zeroes rank tails.
+    uses_max_rank_spaced_lora_layout: bool = False
 
-    def __init__(self, max_loras_per_batch: int, device: torch.device):
-        self.max_loras_per_batch = max_loras_per_batch
+    def __init__(self, max_device_loras: int, device: torch.device):
+        self.max_device_loras = max_device_loras
         self.device = device
         # Set by prepare_lora_batch() before each forward; cleared by
         # reset_batch_state() on DP-attention idle forwards. None means "no

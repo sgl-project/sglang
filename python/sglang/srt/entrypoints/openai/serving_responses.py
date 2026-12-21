@@ -10,14 +10,23 @@ import logging
 import time
 from contextlib import AsyncExitStack
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Optional, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Iterator,
+    Optional,
+    Union,
+)
 
 import jinja2
+import meteorjson
+import msgspec
 import openai.types.responses as openai_responses_types
-import orjson
 from fastapi import Request
-from fastapi.responses import ORJSONResponse
 from openai.types.responses import (
+    ResponseFunctionWebSearch,
     ResponseOutputText,
     ResponseReasoningItem,
 )
@@ -29,6 +38,10 @@ from openai.types.responses.response_content_part_done_event import (
 )
 from openai.types.responses.response_custom_tool_call import ResponseCustomToolCall
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
+from openai.types.responses.response_function_web_search import (
+    ActionOpenPage,
+    ActionSearch,
+)
 from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
 from openai.types.responses.response_reasoning_item import (
     Content as ResponseReasoningTextContent,
@@ -43,7 +56,7 @@ from openai.types.responses.response_reasoning_summary_part_done_event import (
     Part as ResponseReasoningSummaryDonePart,
 )
 from openai_harmony import Message as OpenAIMessage
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from sglang.srt.entrypoints.context import (
     ConversationContext,
@@ -72,7 +85,12 @@ from sglang.srt.entrypoints.openai.protocol import (
     ResponsesLifecycleEvent,
     ResponsesRequest,
     ResponsesResponse,
+    ResponseTool,
+    ResponseToolSearchCall,
+    ResponseToolSearchCallEvent,
     Tool,
+    ToolChoice,
+    ToolChoiceFuncName,
     UsageInfo,
 )
 from sglang.srt.entrypoints.openai.responses_adapters import (
@@ -88,18 +106,33 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     namespace_function_names,
     namespace_functions,
     response_tool_name,
+    tool_search_output_tools,
 )
 from sglang.srt.entrypoints.openai.responses_tools.beam import (
     BeamToolAdapter,
     ResponseToolChoiceError,
 )
+from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
+from sglang.srt.entrypoints.openai.serving_base import request_chat_template_error
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
+    _InlineThinkSplitter,
 )
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
 from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
-from sglang.srt.function_call.core_types import ToolCallItem
+from sglang.srt.entrypoints.search.web_tools import (
+    RESPONSES_WEB_TOOL_TYPES,
+    WebToolBudget,
+    WebToolConfig,
+    append_web_tool_turn,
+    build_builtin_chat_tools,
+    check_external_web_access,
+    execute_web_tool_calls,
+    extract_responses_web_tool_config,
+    parse_tool_arguments,
+)
+from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.managers.io_struct import GenerateReqInput
@@ -114,8 +147,10 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
 )
 from sglang.srt.utils import random_uuid
+from sglang.srt.utils.json_response import ORJSONResponse
 
 if TYPE_CHECKING:
+    from sglang.srt.entrypoints.openai.chat_encoding_adapters import NativePrompt
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
     from sglang.srt.parser.template_manager import TemplateManager
 
@@ -124,6 +159,134 @@ logger = logging.getLogger(__name__)
 
 class _MediaInputValidationError(ValueError):
     pass
+
+
+class _ReplayedCallError(ValueError):
+    pass
+
+
+class _StoredCall(msgspec.Struct, frozen=True, kw_only=True):
+    """What a stored call to a namespace member was made against."""
+
+    name: str
+    """The name the model called the member by."""
+    member: tuple[str, str]
+    """Its namespace and the name the request gave it there."""
+    definition: Function
+
+
+# Output items the caller has to answer before the conversation can go on.
+CLIENT_CALL_ITEMS = (
+    "function_call",
+    "custom_tool_call",
+    "shell_call",
+    "tool_search_call",
+)
+TOOL_SEARCH = "tool_search"
+TOOL_SEARCH_ITEMS = ("tool_search_call", "tool_search_output")
+APPLY_PATCH = "apply_patch"
+NAMESPACE_MEMBERS_ERROR = (
+    "namespace tools must list function tools, each with a type and a name"
+)
+
+
+def _complete_function_arguments(raw: Any) -> bool:
+    """Whether ``function_call`` arguments are usable as a call: absent or blank
+    (a call without arguments), a dict, or a string holding a JSON object."""
+    if raw is None or isinstance(raw, dict):
+        return True
+    if not isinstance(raw, str):
+        return False
+    if not raw.strip():
+        return True
+    try:
+        return isinstance(meteorjson.loads(raw), dict)
+    except meteorjson.JSONDecodeError:
+        return False
+
+
+def _invalid_function_call_arguments(items: Any) -> Optional[str]:
+    """Reject caller-supplied ``function_call`` arguments that are not a JSON
+    object, instead of rendering them as ``{}`` later. The server marks the calls
+    it emits with such arguments ``incomplete`` (or ``in_progress`` for a harmony
+    call cut off mid-stream), so string arguments on those stay lenient."""
+    if isinstance(items, str):
+        return None
+    for index, item in enumerate(items):
+        if isinstance(item, BaseModel):
+            item = item.model_dump()
+        if not isinstance(item, dict) or item.get("type") != "function_call":
+            continue
+        raw = item.get("arguments")
+        if isinstance(raw, str) and item.get("status") in (
+            "incomplete",
+            "in_progress",
+        ):
+            continue
+        if _complete_function_arguments(raw):
+            continue
+        return (
+            f"input[{index}] (call_id={item.get('call_id')!r}): function_call "
+            "arguments must be a valid JSON object"
+        )
+    return None
+
+
+def _json_identity(value: Any) -> Any:
+    """`value` so that equality is recipe's for tool definitions: `true` is not
+    `1` and `1` is not `1.0`, while key order and the sign of a zero do not count."""
+    if isinstance(value, BaseModel):
+        value = value.model_dump()
+    if isinstance(value, dict):
+        return {key: _json_identity(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_identity(item) for item in value]
+    return type(value), value
+
+
+def _holds_function_tools(members: Any) -> bool:
+    return isinstance(members, list) and all(
+        isinstance(member, dict)
+        and member.get("type") == "function"
+        and isinstance(member.get("name"), str)
+        for member in members
+    )
+
+
+def _rendered_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    """`tool` as the served encoding can render it: a custom tool other than
+    apply_patch, which it renders itself, as the single-string function shim."""
+    if tool["type"] != "custom" or tool["name"] == APPLY_PATCH:
+        return tool
+    shim = {
+        "type": "function",
+        "name": tool["name"],
+        "description": custom_tool_description(
+            tool.get("description"), tool.get("format")
+        ),
+        "parameters": custom_tool_parameters(),
+        "strict": tool.get("strict"),
+        "defer_loading": tool.get("defer_loading"),
+    }
+    return {k: v for k, v in shim.items() if v is not None}
+
+
+def _tool_search_call(
+    item_id: str, call_id: str, arguments: str
+) -> ResponseToolSearchCall:
+    """A search call reports object arguments; one whose arguments are not a JSON
+    object is incomplete."""
+    try:
+        parsed = json.loads(arguments)
+    except ValueError:
+        parsed = None
+    complete = isinstance(parsed, dict)
+    return ResponseToolSearchCall(
+        id=item_id,
+        call_id=call_id,
+        arguments=parsed if complete else {},
+        status="completed" if complete else "incomplete",
+    )
 
 
 def _build_output_text_logprobs(meta_info: dict) -> list[Logprob]:
@@ -175,6 +338,228 @@ def _should_emit_normal_text_as_message(
 
 
 _RESPONSE_OUTPUT = TypeAdapter(ResponsesResponse.model_fields["output"].annotation)
+_TOOL_OUTPUT_MEDIA_PART_TYPES = (
+    "input_image",
+    "image_url",
+    "video_url",
+    "audio_url",
+    "input_audio",
+)
+
+_TOOL_ADAPTERS = {
+    "beam": BeamToolAdapter,
+    "minicpm5_moe": MiniCPMToolAdapter,
+}
+
+
+class _WebToolState(msgspec.Struct):
+    """Usage and outcome accumulated across the web tool loop's turns."""
+
+    created_time: int
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+    finish_reason: Any = None
+    sampling_params: dict[str, Any] = {}
+    # A terminal refusal or a call beyond the request's total budget.
+    refused_call: bool = False
+    # This request's claim on its response id; None leaves that id's stored
+    # response to whoever does own it.
+    stream_owner: Any = None
+
+    def add_turn(self, meta_info: dict[str, Any]) -> int:
+        """Add one turn's usage, returning the tokens it generated."""
+        turn_completion_tokens = meta_info.get("completion_tokens", 0)
+        self.prompt_tokens += meta_info.get("prompt_tokens", 0)
+        self.completion_tokens += turn_completion_tokens
+        self.cached_tokens += meta_info.get("cached_tokens", 0)
+        self.reasoning_tokens += meta_info.get("reasoning_tokens", 0)
+        self.finish_reason = meta_info.get("finish_reason")
+        return turn_completion_tokens
+
+
+def _builtin_response_tools(config: WebToolConfig) -> list[ResponseTool]:
+    """The built-in web tools as the function tools the turns render and parse."""
+    return [
+        ResponseTool(
+            type="function",
+            name=tool.function.name,
+            description=tool.function.description,
+            parameters=tool.function.parameters,
+        )
+        for tool in build_builtin_chat_tools(config)
+    ]
+
+
+def _builtin_tool_names(config: WebToolConfig) -> set[str]:
+    return {
+        name
+        for name in (config.search_tool_name, config.fetch_tool_name)
+        if name is not None
+    }
+
+
+def _web_search_item(
+    config: WebToolConfig, call: ResponseFunctionToolCall, status: str
+) -> ResponseFunctionWebSearch:
+    """The web_search_call item a built-in call is reported as."""
+    try:
+        args = parse_tool_arguments(call.arguments or "")
+    except (TypeError, ValueError):
+        args = {}
+    action = (
+        ActionSearch(type="search", query=str(args.get("query") or ""))
+        if config.kind_for_name(call.name) == "search"
+        else ActionOpenPage(type="open_page", url=str(args.get("url") or ""))
+    )
+    return ResponseFunctionWebSearch(
+        id=f"ws_{random_uuid()}",
+        action=action,
+        status=status,
+        type="web_search_call",
+    )
+
+
+def _is_pending_web_search(item: Any) -> bool:
+    """Whether the item only announces a call a later one reports the outcome of."""
+    return isinstance(item, ResponseFunctionWebSearch) and item.status == "in_progress"
+
+
+def _replayed_turn_text(items: list) -> tuple[Optional[str], Optional[str]]:
+    """The assistant content and reasoning the next turn replays."""
+    content = "".join(
+        part.text
+        for item in items
+        if isinstance(item, ResponseOutputMessage)
+        for part in item.content or []
+        if isinstance(part, ResponseOutputText)
+    )
+    reasoning = "\n".join(
+        part.text
+        for item in items
+        if isinstance(item, ResponseReasoningItem)
+        for part in item.content or []
+    )
+    return content or None, reasoning or None
+
+
+def _buffered_item_events(
+    item: Any, wants_summary: bool
+) -> tuple[dict, list[tuple[str, dict]]]:
+    """How one finished output item opens, and the events its body produces: the
+    delta and done pair the ordinary stream emits for the same item."""
+    if isinstance(item, ResponseFunctionToolCall):
+        arguments = item.arguments or ""
+        done = {"arguments": arguments, "name": item.name}
+        if "namespace" in (item.model_extra or {}):
+            done["namespace"] = item.model_extra["namespace"]
+        return item.model_dump() | {"arguments": "", "status": "in_progress"}, [
+            ("response.function_call_arguments.delta", {"delta": arguments}),
+            ("response.function_call_arguments.done", done),
+        ]
+    if isinstance(item, ResponseCustomToolCall):
+        payload = item.input or ""
+        return item.model_dump() | {"input": ""}, [
+            ("response.custom_tool_call_input.delta", {"delta": payload}),
+            ("response.custom_tool_call_input.done", {"input": payload}),
+        ]
+    if isinstance(item, ResponseReasoningItem):
+        # A summary request reports the same text under the summary event names.
+        part_event, text_event, where, part_type = (
+            (
+                "response.reasoning_summary_part",
+                "response.reasoning_summary_text",
+                {"summary_index": 0},
+                "summary_text",
+            )
+            if wants_summary
+            else (
+                "response.content_part",
+                "response.reasoning_text",
+                {"content_index": 0},
+                "reasoning_text",
+            )
+        )
+        text = "".join(part.text for part in item.content or [])
+        part = {"type": part_type, "text": ""}
+        opening = item.model_dump() | {
+            "summary": [],
+            "content": [],
+            "status": "in_progress",
+        }
+        return opening, [
+            (f"{part_event}.added", where | {"part": part}),
+            (f"{text_event}.delta", where | {"delta": text}),
+            (f"{text_event}.done", where | {"text": text}),
+            (f"{part_event}.done", where | {"part": part | {"text": text}}),
+        ]
+    if isinstance(item, ResponseOutputMessage):
+        body: list[tuple[str, dict]] = []
+        for content_index, part in enumerate(item.content or []):
+            where = {"content_index": content_index}
+            blank = part.model_copy(update={"text": ""}).model_dump()
+            body.append(("response.content_part.added", where | {"part": blank}))
+            if part.text:
+                body.append(
+                    (
+                        "response.output_text.delta",
+                        where | {"delta": part.text, "logprobs": []},
+                    )
+                )
+            body += [
+                (
+                    "response.output_text.done",
+                    where | {"text": part.text, "logprobs": []},
+                ),
+                ("response.content_part.done", where | {"part": part.model_dump()}),
+            ]
+        return item.model_dump() | {"content": [], "status": "in_progress"}, body
+    return item.model_dump(), []
+
+
+def _web_tool_item_events(
+    item: Any, send_event, emitted_items: list, *, wants_summary: bool
+) -> Iterator[str]:
+    """The SSE events one finished output item of the web tool loop produces."""
+    if isinstance(item, ResponseFunctionWebSearch):
+        # A dispatched call is reported twice; the second updates the first's item.
+        index = next(
+            (i for i, prev in enumerate(emitted_items) if prev.id == item.id), None
+        )
+        if index is None:
+            index = len(emitted_items)
+            emitted_items.append(item)
+            yield from send_event(
+                "response.output_item.added",
+                output_index=index,
+                item=item.model_dump(),
+            )
+        else:
+            emitted_items[index] = item
+        call = {"output_index": index, "item_id": item.id}
+        if item.status == "in_progress":
+            yield from send_event("response.web_search_call.in_progress", **call)
+            yield from send_event("response.web_search_call.searching", **call)
+            return
+        if item.status == "completed":
+            yield from send_event("response.web_search_call.completed", **call)
+    else:
+        index = len(emitted_items)
+        emitted_items.append(item)
+        # A turn is buffered, so each item's text arrives as one delta; a client
+        # accumulating the ordinary stream's delta events still sees it all.
+        opening, body = _buffered_item_events(item, wants_summary)
+        yield from send_event(
+            "response.output_item.added", output_index=index, item=opening
+        )
+        for event_type, fields in body:
+            yield from send_event(
+                event_type, output_index=index, item_id=item.id, **fields
+            )
+    yield from send_event(
+        "response.output_item.done", output_index=index, item=item.model_dump()
+    )
 
 
 class OpenAIServingResponses(OpenAIServingChat):
@@ -205,9 +590,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_server.has_tool("python") if tool_server else False
         )
         self.tool_server = tool_server
-        # Beam renders namespaced and built-in tools as flat function tools.
-        self._translates_tools = (
-            self.tokenizer_manager.model_config.hf_config.model_type == "beam"
+        self._tool_adapter_cls = _TOOL_ADAPTERS.get(
+            self.tokenizer_manager.model_config.hf_config.model_type
         )
         # Get from model config
         self.use_harmony = (
@@ -228,11 +612,14 @@ class OpenAIServingResponses(OpenAIServingChat):
         # with TTL/expiration to prevent memory leaks
         self.response_store: dict[str, ResponsesResponse] = {}
         self.response_store_lock = asyncio.Lock()
+        self._active_stream_owners: dict[str, object] = {}
 
         # Message storage for conversation continuity
         # Note: In production, this should use a proper storage backend (Redis, database)
         # with TTL/expiration to prevent memory leaks
         self.msg_store: dict[str, Union[list[dict], list[OpenAIMessage]]] = {}
+        # The namespace member calls in each stored history, by call id.
+        self.call_store: dict[str, dict[str, _StoredCall]] = {}
 
         self.background_tasks: dict[str, asyncio.Task] = {}
         self.enable_response_store = get_serving().enable_response_store
@@ -321,11 +708,39 @@ class OpenAIServingResponses(OpenAIServingChat):
         # Validate model
         if not self.tokenizer_manager:
             return self.create_error_response("Model not loaded")
+        template_error = request_chat_template_error(
+            request.chat_template_kwargs, self.default_chat_template_kwargs
+        )
+        if template_error is not None:
+            return self.create_error_response(
+                template_error, param="chat_template_kwargs"
+            )
+        if not self.enable_response_store and request.previous_response_id is not None:
+            return self._response_store_disabled_error("previous_response_id")
+
+        # Handle the previous response ID
+        prev_response_id = request.previous_response_id
+        if prev_response_id is not None:
+            if not prev_response_id.startswith("resp_"):
+                return self._make_invalid_id_error(prev_response_id)
+            async with self.response_store_lock:
+                prev_response = self.response_store.get(prev_response_id)
+            if prev_response is None:
+                return self._make_not_found_error(prev_response_id)
+        else:
+            prev_response = None
+
+        arguments_error = _invalid_function_call_arguments(request.input)
+        if arguments_error is not None:
+            return self.create_error_response(arguments_error, param="input")
+
         tool_adapter = None
-        if self._translates_tools:
+        if self._tool_adapter_cls is not None:
             try:
-                request, tool_adapter = BeamToolAdapter.from_request(
-                    request, tool_call_parser=self.tool_call_parser
+                request, tool_adapter = self._tool_adapter_cls.from_request(
+                    request,
+                    tool_call_parser=self.tool_call_parser,
+                    input_items=self._response_input_history(request),
                 )
             except ResponseToolChoiceError as exc:
                 return self.create_error_response(str(exc), param="tool_choice")
@@ -336,8 +751,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "Shell tools are not supported by this model", param="tools"
             )
 
-        if not self.enable_response_store and request.previous_response_id is not None:
-            return self._response_store_disabled_error("previous_response_id")
         if not self.enable_response_store and request.background:
             return self._response_store_disabled_error("background")
         if request.background and not request.store:
@@ -348,13 +761,38 @@ class OpenAIServingResponses(OpenAIServingChat):
         model_error = self._validate_model(request.model)
         if model_error is not None:
             return model_error
+        if request.model is None:
+            # ``model`` is optional here and means "whatever is loaded", but the
+            # chat request a turn renders and the response body both need a name.
+            request = request.model_copy(
+                update={"model": self.tokenizer_manager.served_model_name}
+            )
 
         # FIXME: If the engine is dead, raise an error
         # This is required for the streaming case
 
-        # ``tool_choice="required"`` needs a tool the parser can actually force.
-        if request.tool_choice == "required" and not any(
-            tool.type in ("function", "custom") for tool in (request.tools or [])
+        # Such a request's callable tools are known once its history renders,
+        # so `_make_request` checks its tool_choice instead.
+        native = self._renders_natively(request)
+        if native:
+            tools_error = self._native_tools_error(request)
+            if tools_error is not None:
+                return self.create_error_response(tools_error, param="tools")
+
+        try:
+            web_tool_config = self._web_tool_config(request)
+        except ValueError as e:
+            return self.create_error_response(str(e), param="tools")
+
+        # ``tool_choice="required"`` needs a tool the parser can actually force,
+        # which an exhausted web budget leaves the request without.
+        if (
+            not native
+            and not (web_tool_config is not None and web_tool_config.max_calls)
+            and request.tool_choice == "required"
+            and not any(
+                tool.type in ("function", "custom") for tool in (request.tools or [])
+            )
         ):
             return self.create_error_response(
                 'tool_choice="required" requires at least one tool with '
@@ -363,9 +801,13 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
 
         tool_choice = request.effective_tool_choice()
-        if isinstance(tool_choice, dict) and not any(
-            tool.type in ("function", "custom") and tool.name == tool_choice["name"]
-            for tool in request.tools or []
+        if (
+            not native
+            and isinstance(tool_choice, dict)
+            and not any(
+                tool.type in ("function", "custom") and tool.name == tool_choice["name"]
+                for tool in request.tools or []
+            )
         ):
             return self.create_error_response(
                 f"Tool {tool_choice['name']!r} is not declared in tools",
@@ -389,16 +831,17 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "structured output (text.format) is not supported with gpt-oss models",
                 param="text",
             )
-        if (
-            self.use_harmony
-            and self._has_response_tool(request, "web_search", "web_search_preview")
-            and not self.supports_browsing
-        ):
-            return self.create_error_response(
-                "web_search requires a browser backend. Set EXA_API_KEY on the "
-                "SGLang server to enable native Exa-backed web search, or "
-                "configure a browser MCP tool server. Create an Exa API key at "
-                "https://dashboard.exa.ai/api-keys."
+
+        if web_tool_config is not None:
+            rejection = self._reject_web_tool_request(request, native=native)
+            if rejection is not None:
+                return rejection
+            return await self._create_web_tool_response(
+                request,
+                prev_response,
+                raw_request,
+                config=web_tool_config,
+                tool_adapter=tool_adapter,
             )
 
         if (
@@ -414,18 +857,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "with prefill-decode disaggregation",
                 param="tools",
             )
-
-        # Handle the previous response ID
-        prev_response_id = request.previous_response_id
-        if prev_response_id is not None:
-            if not prev_response_id.startswith("resp_"):
-                return self._make_invalid_id_error(prev_response_id)
-            async with self.response_store_lock:
-                prev_response = self.response_store.get(prev_response_id)
-            if prev_response is None:
-                return self._make_not_found_error(prev_response_id)
-        else:
-            prev_response = None
 
         try:
             model_name = request.model
@@ -450,6 +881,10 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         except _MediaInputValidationError as e:
             return self.create_error_response(str(e))
+        except _ReplayedCallError as e:
+            return self.create_error_response(str(e), param="input")
+        except ResponseToolChoiceError as e:
+            return self.create_error_response(str(e), param="tool_choice")
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
             logger.exception("Error in preprocessing prompt inputs")
             return self.create_error_response(f"{e} {e.__cause__}")
@@ -476,9 +911,13 @@ class OpenAIServingResponses(OpenAIServingChat):
         generators: list[AsyncGenerator[Any, None]] = []
         tool_list = []
         if self.use_harmony:
-            if self.supports_browsing:
+            if self.supports_browsing and self._has_response_tool(
+                request, "web_search", "web_search_preview"
+            ):
                 tool_list.append("browser")
-            if self.supports_code_interpreter:
+            if self.supports_code_interpreter and self._has_response_tool(
+                request, "code_interpreter"
+            ):
                 tool_list.append("python")
         async with AsyncExitStack() as exit_stack:
             try:
@@ -496,108 +935,33 @@ class OpenAIServingResponses(OpenAIServingChat):
                     assert len(tool_list) == 0
                     tool_sessions = {}
                 for i, engine_prompt in enumerate(engine_prompts):
-                    # Leave the default budget unset so the scheduler clamps
-                    # max_new_tokens against the real (post-expansion) input
-                    # length, mirroring the Chat Completions path. Pre-computing
-                    # it here under-counted multimodal prompts (image tokens are
-                    # only expanded engine-side), so default_max_tokens was
-                    # overestimated and triggered spurious context-length 400s.
-                    # See issue #29287.
-                    sampling_params = request.to_sampling_params(
-                        None,
-                        self.default_sampling_params,
-                        stop=(
-                            processed_messages.stop
-                            if processed_messages
-                            else request.stop
-                        ),
-                        tool_call_constraint=(
-                            processed_messages.tool_call_constraint
-                            if processed_messages
-                            else None
-                        ),
+                    sampling_params = self._turn_sampling_params(
+                        request, processed_messages
                     )
-                    if processed_messages is not None:
-                        set_request_reasoning_end_token_ids(
-                            sampling_params,
-                            processed_messages.reasoning_end_token_ids,
-                        )
-                    # _process_messages set skip_special_tokens on a chat_request
-                    # we then discard, so re-apply it to the engine sampling dict.
-                    if processed_messages is not None and (
-                        not processed_messages.skip_special_tokens
-                    ):
-                        sampling_params["skip_special_tokens"] = False
-                    if (
-                        processed_messages is not None
-                        and processed_messages.uses_response_template
-                    ):
-                        sampling_params["spaces_between_special_tokens"] = False
 
                     context: ConversationContext
                     if self.use_harmony:
-                        if request.stream:
-                            context = StreamingHarmonyContext(messages, tool_sessions)
-                        else:
-                            context = HarmonyContext(messages, tool_sessions)
+                        context_cls = (
+                            StreamingHarmonyContext
+                            if request.stream
+                            else HarmonyContext
+                        )
+                        context = context_cls(
+                            messages,
+                            tool_sessions,
+                            max_tool_calls=request.max_tool_calls,
+                            max_output_tokens=request.max_output_tokens,
+                        )
                     else:
                         context = SimpleContext()
 
-                    # Create GenerateReqInput for SGLang
-                    if isinstance(engine_prompt, str):
-                        prompt_kwargs = {"text": engine_prompt}
-                    else:
-                        prompt_kwargs = {"input_ids": engine_prompt}
-
-                    logprob_kwargs = (
-                        {
-                            "return_logprob": True,
-                            "logprob_start_len": -1,
-                            "top_logprobs_num": request.top_logprobs or 0,
-                            "return_text_in_logprobs": True,
-                        }
-                        if request.is_include_output_logprobs()
-                        else {}
-                    )
-
-                    effective_routed_dp_rank = self.extract_routed_dp_rank_from_header(
-                        raw_request, request.routed_dp_rank
-                    )
-
-                    adapted_request = GenerateReqInput(
-                        **prompt_kwargs,
-                        **logprob_kwargs,
-                        image_data=(
-                            processed_messages.image_data
-                            if processed_messages
-                            else None
-                        ),
-                        video_data=(
-                            processed_messages.video_data
-                            if processed_messages
-                            else None
-                        ),
-                        audio_data=(
-                            processed_messages.audio_data
-                            if processed_messages
-                            else None
-                        ),
-                        modalities=(
-                            processed_messages.modalities
-                            if processed_messages
-                            else None
-                        ),
+                    adapted_request = self._adapted_request(
+                        request,
+                        engine_prompt=engine_prompt,
+                        processed_messages=processed_messages,
                         sampling_params=sampling_params,
+                        raw_request=raw_request,
                         stream=request.stream,
-                        rid=request.request_id,
-                        session_id=request.session_id,
-                        extra_key=request.extra_key,
-                        cache_salt=request.cache_salt,
-                        bootstrap_host=request.bootstrap_host,
-                        bootstrap_port=request.bootstrap_port,
-                        bootstrap_room=request.bootstrap_room,
-                        routed_dp_rank=effective_routed_dp_rank,
-                        disagg_prefill_dp_rank=request.disagg_prefill_dp_rank,
                         # background+stream streams on this connection, so don't detach.
                         background=request.background and not request.stream,
                         require_reasoning=require_reasoning,
@@ -610,7 +974,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                         sampling_params,
                         context,
                         raw_request=raw_request,
-                        priority=request.priority,
                     )
                     generators.append(generator)
             except ValueError as e:
@@ -623,21 +986,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 and processed_messages.uses_response_template
             ):
                 try:
-                    self._set_response_parser_context(
-                        request,
-                        adapted_request,
-                        tool_call_constraint=processed_messages.tool_call_constraint,
-                        tools=(
-                            self._response_tools_to_chat_tools(request)
-                            if self.tool_call_parser and request.tool_choice != "none"
-                            else []
-                        ),
-                        template_tool_call_grammar=(
-                            processed_messages.template_tool_call_grammar
-                        ),
-                        message_start_tool_call_constraint=(
-                            processed_messages.message_start_tool_call_constraint
-                        ),
+                    self._set_turn_parser_context(
+                        request, adapted_request, processed_messages
                     )
                 except ValueError as e:
                     return self.create_error_response(str(e))
@@ -645,11 +995,12 @@ class OpenAIServingResponses(OpenAIServingChat):
             # Store the input messages
             persist = self.enable_response_store and bool(request.store)
             if persist:
-                self.msg_store[request.request_id] = (
-                    messages[2:]
-                    if self.use_harmony
-                    else self._response_input_history(request)
-                )
+                if self.use_harmony:
+                    self.msg_store[request.request_id] = messages[2:]
+                else:
+                    async with self.response_store_lock:
+                        if not self._is_response_id_active(request.request_id):
+                            self._store_history(request, [])
 
             if request.background and not request.stream and persist:
                 created_time = int(time.time())
@@ -730,6 +1081,123 @@ class OpenAIServingResponses(OpenAIServingChat):
                 return self.create_error_response(str(e))
         return self.create_error_response("Unknown error")
 
+    def _turn_sampling_params(
+        self,
+        request: ResponsesRequest,
+        processed_messages: Optional[MessageProcessingResult],
+    ) -> dict[str, Any]:
+        """Engine sampling parameters for one generation turn."""
+        # Leave the default budget unset so the scheduler clamps max_new_tokens
+        # against the real (post-expansion) input length, mirroring the Chat
+        # Completions path. Pre-computing it here under-counted multimodal
+        # prompts (image tokens are only expanded engine-side), so
+        # default_max_tokens was overestimated and triggered spurious
+        # context-length 400s. See issue #29287.
+        sampling_params = request.to_sampling_params(
+            None,
+            self.default_sampling_params,
+            stop=processed_messages.stop if processed_messages else request.stop,
+            tool_call_constraint=(
+                processed_messages.tool_call_constraint if processed_messages else None
+            ),
+            tool_call_constraint_covers_answer=(
+                processed_messages is not None
+                and processed_messages.tool_call_constraint_covers_answer
+            ),
+        )
+        sampling_params = self._resolve_speculative_sampling_defaults(
+            request, sampling_params
+        )
+        if processed_messages is not None:
+            set_request_reasoning_end_token_ids(
+                sampling_params, processed_messages.reasoning_end_token_ids
+            )
+        self._set_answer_frame_off(sampling_params)
+        # _process_messages set skip_special_tokens on a chat_request we then
+        # discard, so re-apply it to the engine sampling dict.
+        if (
+            processed_messages is not None
+            and not processed_messages.skip_special_tokens
+        ):
+            sampling_params["skip_special_tokens"] = False
+        if processed_messages is not None and processed_messages.uses_response_template:
+            sampling_params["spaces_between_special_tokens"] = False
+        return sampling_params
+
+    def _set_turn_parser_context(
+        self,
+        request: ResponsesRequest,
+        adapted_request: GenerateReqInput,
+        processed_messages: MessageProcessingResult,
+    ) -> None:
+        """Hand the response-template parser the grammar one turn renders under."""
+        self._set_response_parser_context(
+            request,
+            adapted_request,
+            tool_call_constraint=processed_messages.tool_call_constraint,
+            tools=(
+                self._response_tools_to_chat_tools(request)
+                if self.tool_call_parser and request.tool_choice != "none"
+                else []
+            ),
+            template_tool_call_grammar=processed_messages.template_tool_call_grammar,
+            message_start_tool_call_constraint=(
+                processed_messages.message_start_tool_call_constraint
+            ),
+        )
+
+    def _adapted_request(
+        self,
+        request: ResponsesRequest,
+        *,
+        engine_prompt: Any,
+        processed_messages: Optional[MessageProcessingResult],
+        sampling_params: dict[str, Any],
+        raw_request: Optional[Request],
+        stream: bool,
+        background: bool,
+        require_reasoning: bool,
+    ) -> GenerateReqInput:
+        """The engine request one generation turn runs."""
+        prompt_kwargs = (
+            {"text": engine_prompt}
+            if isinstance(engine_prompt, str)
+            else {"input_ids": engine_prompt}
+        )
+        logprob_kwargs = (
+            {
+                "return_logprob": True,
+                "logprob_start_len": -1,
+                "top_logprobs_num": request.top_logprobs or 0,
+                "return_text_in_logprobs": True,
+            }
+            if request.is_include_output_logprobs()
+            else {}
+        )
+        return GenerateReqInput(
+            **prompt_kwargs,
+            **logprob_kwargs,
+            image_data=processed_messages.image_data if processed_messages else None,
+            video_data=processed_messages.video_data if processed_messages else None,
+            audio_data=processed_messages.audio_data if processed_messages else None,
+            modalities=processed_messages.modalities if processed_messages else None,
+            sampling_params=sampling_params,
+            stream=stream,
+            rid=request.request_id,
+            session_id=request.session_id,
+            extra_key=request.extra_key,
+            cache_salt=request.cache_salt,
+            bootstrap_host=request.bootstrap_host,
+            bootstrap_port=request.bootstrap_port,
+            bootstrap_room=request.bootstrap_room,
+            routed_dp_rank=self.extract_routed_dp_rank_from_header(
+                raw_request, request.routed_dp_rank
+            ),
+            disagg_prefill_dp_rank=request.disagg_prefill_dp_rank,
+            background=background,
+            require_reasoning=require_reasoning,
+        )
+
     async def _make_request(
         self,
         request: ResponsesRequest,
@@ -737,11 +1205,24 @@ class OpenAIServingResponses(OpenAIServingChat):
         tokenizer: Any,
         *,
         tool_adapter=None,
+        messages: Optional[list] = None,
+        hidden_tool_names: Optional[set[str]] = None,
     ):
-        messages = self._construct_input_messages(
-            request, prev_response, tool_adapter=tool_adapter
-        )
+        native = self._renders_natively(request)
+        if messages is None:
+            messages = (
+                []
+                if native
+                else self._construct_input_messages(
+                    request, prev_response, tool_adapter=tool_adapter
+                )
+            )
 
+        chat_template_kwargs = request.chat_template_kwargs
+        if self.uses_qwen4_thinking_kwargs and request._enable_thinking_from_effort:
+            # Let Chat resolve the toggle from the original thinking inputs.
+            chat_template_kwargs = dict(chat_template_kwargs or {})
+            chat_template_kwargs.pop("enable_thinking", None)
         chat_tools = self._response_tools_to_chat_tools(request)
         chat_request = ChatCompletionRequest(
             model=request.model,
@@ -759,21 +1240,60 @@ class OpenAIServingResponses(OpenAIServingChat):
                 else True
             ),
             stop=request.stop,
-            reasoning_effort=(request.reasoning.effort if request.reasoning else None),
-            chat_template_kwargs=request.chat_template_kwargs,
+            reasoning_effort=(
+                request.reasoning.effort
+                if request.reasoning
+                and (
+                    not self.uses_qwen4_thinking_kwargs
+                    or "effort" in request.reasoning.model_fields_set
+                )
+                else None
+            ),
+            chat_template_kwargs=chat_template_kwargs,
+            # Only for a frame whose template states the format: other renderers
+            # and parsers read response_format, which /v1/responses never set.
+            response_format=(
+                request.chat_response_format()
+                if self._template_states_response_format
+                else None
+            ),
         )
         chat_request._template_tools = self._response_tools_to_template_tools(request)
+        if hidden_tool_names:
+            # The prompt shows fewer tools than the parser accepts, so a call to
+            # a hidden tool is parsed and dropped rather than leaked as markup.
+            # Namespaces keep their nesting and their own ``defer_loading``:
+            # only the built-ins, which are plain functions, drop out.
+            chat_request._drops_unlisted_tool_calls = True
+            template_tools = chat_request._template_tools
+            if template_tools is None:
+                template_tools = [tool.model_dump() for tool in chat_tools]
+            chat_request._template_tools = [
+                tool
+                for tool in template_tools
+                if (tool.get("function") or {}).get("name") not in hidden_tool_names
+            ]
+        self._prepare_reasoning_effort(chat_request)
+        if fn := getattr(self._encoding_adapter, "joined_assistant_indices", None):
+            chat_request._joined_assistant_indices = fn(messages)
+        if native:
+            self._prepare_native_responses_prompt(request, chat_request)
 
         media_error = self._validate_media_content(chat_request)
         if media_error:
             raise _MediaInputValidationError(media_error)
+        if (ea := self._encoding_adapter) is not None:
+            if err := ea.validate_request(chat_request):
+                raise _MediaInputValidationError(err)
 
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
         processed_messages = self._process_messages(
             chat_request,
             is_multimodal,
             output_constrained=request.has_json_schema_constraint(),
+            answer_json_schema=request._json_schema_from_text_format(request.text),
         )
+        request._answer_or_tools_constrained = chat_request._answer_or_tools_constrained
         # ``_process_messages`` merges server defaults into the temporary Chat
         # request before rendering. Response parsing happens later from the
         # original request, so carry over the exact template kwargs that selected
@@ -783,6 +1303,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if chat_request.chat_template_kwargs is not None
             else None
         )
+        if self.uses_qwen4_thinking_kwargs:
+            request._enable_thinking_from_effort = False
+            request._inline_reasoning_open = bool(chat_request._inline_reasoning_open)
 
         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
         request_prompts = [engine_prompt]
@@ -862,6 +1385,7 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         status = "completed"
         finish_reason = None
+        refused_tool_call = False
         if self.use_harmony:
             assert isinstance(context, HarmonyContext)
             output = (
@@ -876,6 +1400,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             num_reasoning_tokens = context.num_reasoning_tokens
             finish_reason = context.finish_reason
             status = self._status_from_finish_reason(finish_reason)
+            if status == "completed" and context.ends_with_unexecuted_tool_call():
+                status = "incomplete"
+                refused_tool_call = context.remaining_output_tokens != 0
         else:
             assert isinstance(context, SimpleContext)
             final_res = context.last_output
@@ -895,24 +1422,30 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if request.is_include_output_logprobs() and isinstance(meta_info, dict)
                 else None
             )
-            output = self._make_response_output_items(
-                request,
-                self._settle_response_template_stop(
-                    final_res["text"],
-                    (
-                        meta_info.get("finish_reason")
-                        if isinstance(meta_info, dict)
-                        else None
-                    ),
+            try:
+                output = self._make_response_output_items(
                     request,
-                    final_res["text"],
-                ),
-                tokenizer,
-                output_logprobs=output_logprobs,
-                require_reasoning=require_reasoning,
-                output_ids=final_res.get("output_ids"),
-                finish_reason=meta_info.get("finish_reason") if meta_info else None,
-            )
+                    self._settle_response_template_stop(
+                        final_res["text"],
+                        (
+                            meta_info.get("finish_reason")
+                            if isinstance(meta_info, dict)
+                            else None
+                        ),
+                        request,
+                        final_res["text"],
+                    ),
+                    tokenizer,
+                    output_logprobs=output_logprobs,
+                    require_reasoning=require_reasoning,
+                    output_ids=final_res.get("output_ids"),
+                    finish_reason=meta_info.get("finish_reason") if meta_info else None,
+                )
+            except ToolCallParseError as e:
+                logger.warning("Request %s: %s", request.request_id, e)
+                return self.create_error_response(
+                    str(e), err_type=e.error_type, status_code=500
+                )
 
             if meta_info is not None:
                 num_prompt_tokens = meta_info.get("prompt_tokens", 0)
@@ -973,6 +1506,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             usage=usage,
         )
 
+        if refused_tool_call:
+            # Incomplete because a call was refused, not because output was cut.
+            response.incomplete_details = None
+
         response.error = self._error_from_finish_reason(finish_reason) or response.error
         if self.enable_response_store and request.store:
             async with self.response_store_lock:
@@ -987,12 +1524,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                             else context.messages[2:]
                         )
                     else:
-                        self.msg_store[response.id] = self._response_input_history(
-                            request
-                        ) + [
-                            item.model_dump(exclude_none=True)
-                            for item in response.output
-                        ]
+                        self._store_history(request, response.output)
 
         return response
 
@@ -1036,11 +1568,17 @@ class OpenAIServingResponses(OpenAIServingChat):
         arguments: str,
         custom_names: set[str],
         tool_names: dict[str, dict[str, str]],
-    ) -> Union[ResponseFunctionToolCall, ResponseCustomToolCall]:
+        *,
+        client_tool_search: bool = False,
+    ) -> Union[
+        ResponseFunctionToolCall, ResponseCustomToolCall, ResponseToolSearchCall
+    ]:
         """A call against a ``custom`` tool reports its freeform payload rather
         than the JSON arguments of the shim function tool. A call against a
         namespace member reports ``namespace`` and the bare function ``name``."""
         call_id = f"call_{random_uuid()[:24]}"
+        if client_tool_search and name == TOOL_SEARCH:
+            return _tool_search_call(f"tsc_{random_uuid()[:8]}", call_id, arguments)
         if name in custom_names:
             return ResponseCustomToolCall(
                 type="custom_tool_call",
@@ -1135,7 +1673,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         encoding_output = self._encoding_output()
         if encoding_output is not None:
             required_json = self._uses_required_tool_json(request, chat_tools)
-            reasoning_content, content, calls = encoding_output.parse_responses_output(
+            parse_args = dict(
                 request=request,
                 require_reasoning=require_reasoning,
                 output_ids=output_ids or [],
@@ -1146,6 +1684,23 @@ class OpenAIServingResponses(OpenAIServingChat):
                     and not required_json
                 ),
             )
+            seg_fn = getattr(encoding_output, "parse_responses_segments", None)
+            if not required_json and seg_fn is not None:
+                items = []
+                for kind, val, seg_lp in seg_fn(
+                    **parse_args, output_logprobs=output_logprobs
+                ):
+                    if kind == "tool_call":
+                        for it in items:
+                            if isinstance(it, ResponseOutputMessage):
+                                it.phase = "commentary"
+                    r = val if kind == "reasoning" else None
+                    c = val if kind == "content" else None
+                    cs = [val] if kind == "tool_call" else []
+                    items.extend(self._output_items(request, r, c, cs, set(), seg_lp))
+                return items
+            out_fn = encoding_output.parse_responses_output
+            reasoning_content, content, calls = out_fn(**parse_args)
             if required_json and content:
                 content, calls = self._parse_required_tool_json(content)
             incomplete_calls = set()
@@ -1156,6 +1711,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     final_output,
                     chat_tools,
                     require_reasoning=require_reasoning,
+                    finish_reason=finish_reason,
                 )
             )
         return self._output_items(
@@ -1174,10 +1730,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         chat_tools: list[Tool],
         *,
         require_reasoning: bool,
+        finish_reason: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[str], Any, list[ToolCallItem], set[int]]:
         """The reasoning, content and calls, and the indices of calls the
         output cut off."""
         tool_parsing = self._tool_parsing_active(request, chat_tools)
+        inline_reasoning_prefix = ""
         if self.reasoning_parser:
             reasoning_parser = ReasoningParser(
                 model_type=self.reasoning_parser,
@@ -1196,6 +1754,19 @@ class OpenAIServingResponses(OpenAIServingChat):
         else:
             reasoning_content = None
             content = final_output
+            if (
+                content
+                and tool_parsing
+                and self.tool_call_parser
+                and request._inline_reasoning_open
+            ):
+                head, sep, tail = content.partition(self._inline_think_tokens()[1])
+                if sep:
+                    inline_reasoning_prefix = head + sep
+                    content = tail
+                else:
+                    inline_reasoning_prefix = content
+                    content = ""
 
         tool_choice = request.effective_tool_choice()
         is_required = tool_choice == "required" or isinstance(tool_choice, dict)
@@ -1214,6 +1785,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request._response_parser_tool_grammar,
                     request._response_parser_grammar_start,
                 ),
+                answer_or_tools=request._answer_or_tools_constrained,
+                strip_answer_framing=self.reasoning_parser != "kimi_k3",
             )
             detector_owns_format = self._tool_parser_owns_format(parser)
             should_try_native = not is_required or detector_owns_format
@@ -1222,10 +1795,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                     content, calls = parser.parse_non_stream(
                         content, preserve_incomplete=True
                     )
+                    parser.raise_for_unparsed_call(finish_reason)
                     incomplete_calls = _incomplete_tool_call_indices(parser)
                     parsed_via_native = bool(calls)
+                except ToolCallParseError:
+                    raise
                 except Exception as e:
                     logger.error("Tool call parsing error: %s", e)
+            elif request._answer_or_tools_constrained and should_try_native:
+                content = parser.strip_answer_outer_markers(content)
 
         if (
             content
@@ -1235,6 +1813,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             and not detector_owns_format
         ):
             content, calls = self._parse_required_tool_json(content)
+        if inline_reasoning_prefix:
+            content = inline_reasoning_prefix + (content or "")
         return reasoning_content, content, calls, incomplete_calls
 
     def _output_items(
@@ -1274,7 +1854,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 type="message",
             )
             output_items.append(message)
-        custom_names = custom_tool_names(request.tools)
+        custom_names = self._custom_tool_names(request)
         tool_names = request._tool_state.names
         if self.tool_call_parser == "muse":
             tool_names = {
@@ -1283,15 +1863,21 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request.tools
                 ).items()
             }
+        client_tool_search = self._client_tool_search(request)
         for call in calls:
             item = self._make_tool_call_item(
-                call.name, call.parameters, custom_names, tool_names
+                call.name,
+                call.parameters,
+                custom_names,
+                tool_names,
+                client_tool_search=client_tool_search,
             )
-            if (
-                isinstance(item, ResponseFunctionToolCall)
-                and call.tool_index in incomplete_calls
+            if isinstance(item, ResponseFunctionToolCall) and (
+                call.tool_index in incomplete_calls
+                or not _complete_function_arguments(item.arguments)
             ):
                 item.status = "incomplete"
+            self._record_called_name(request, item.call_id, call.name)
             output_items.append(item)
         return output_items
 
@@ -1299,7 +1885,7 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _parse_required_tool_json(content: str) -> tuple[str, list[ToolCallItem]]:
         calls = []
         try:
-            tool_call_data = orjson.loads(content)
+            tool_call_data = meteorjson.loads(content)
             if isinstance(tool_call_data, dict):
                 tool_call_data = [tool_call_data]
             if isinstance(tool_call_data, list):
@@ -1331,8 +1917,19 @@ class OpenAIServingResponses(OpenAIServingChat):
             if isinstance(context, StreamingHarmonyContext)
             else context.num_init_messages
         )
-        for msg in context.messages[num_init_messages:]:
-            output_items.extend(parse_output_message(msg))
+        for index, msg in enumerate(
+            context.messages[num_init_messages:], num_init_messages
+        ):
+            items = parse_output_message(msg)
+            if index in context.unexecuted_tool_calls:
+                for item in items:
+                    item.status = "failed"
+            output_items.extend(items)
+        for item in output_items:
+            if isinstance(
+                item, ResponseFunctionToolCall
+            ) and not _complete_function_arguments(item.arguments):
+                item.status = "incomplete"
         # Handle the generation stopped in the middle (if any).
         last_items = parse_remaining_state(context.parser)
         if last_items:
@@ -1342,6 +1939,10 @@ class OpenAIServingResponses(OpenAIServingChat):
     def _tool_call_parsing_enabled(
         self, request: ResponsesRequest, chat_tools: list[Tool]
     ) -> bool:
+        if request._tool_state.chat_tools is not None:
+            # The model may call a tool it cannot call now, under `none` or before
+            # the tool loads; parsing drops the call, where skipping it leaks markup.
+            return bool(self.tool_call_parser)
         return bool(
             chat_tools and self.tool_call_parser and request.tool_choice != "none"
         )
@@ -1357,20 +1958,6 @@ class OpenAIServingResponses(OpenAIServingChat):
     @staticmethod
     def _tool_parser_owns_format(parser: FunctionCallParser) -> bool:
         return parser.owns_tool_format()
-
-    @staticmethod
-    def _drain_json_array(
-        parser: JsonArrayParser, delta: str, tools: list[Tool]
-    ) -> tuple[str, list[ToolCallItem]]:
-        # Each call emits one name or one argument diff, so a chunk that holds
-        # a whole call needs more calls; the stream may end with no more chunks.
-        result = parser.parse_streaming_increment(delta, tools)
-        normal_text, calls = result.normal_text or "", list(result.calls)
-        while result.calls:
-            result = parser.parse_streaming_increment("", tools)
-            normal_text += result.normal_text or ""
-            calls.extend(result.calls)
-        return normal_text, calls
 
     def _uses_required_tool_json(
         self, request: ResponsesRequest, chat_tools: list[Tool]
@@ -1400,7 +1987,314 @@ class OpenAIServingResponses(OpenAIServingChat):
             return tool_choice
         return {"type": "function", "function": {"name": tool_choice["name"]}}
 
+    def _renders_natively(self, request: ResponsesRequest) -> bool:
+        """Whether the served encoding renders the request in its own wire form,
+        which tool search, namespace tools and deferred tools take."""
+        return self.native_tool_loading and (
+            any(
+                tool.type in (TOOL_SEARCH, "namespace")
+                or (tool.type in ("function", "custom") and tool.defer_loading)
+                for tool in request.tools
+            )
+            or any(
+                isinstance(item, dict) and item.get("type") in TOOL_SEARCH_ITEMS
+                for item in self._history_items(request)
+            )
+        )
+
+    def _history_items(self, request: ResponsesRequest) -> list:
+        """The input history, before `previous_response_id` is known to exist."""
+        stored = self.msg_store.get(request.previous_response_id) or []
+        return list(stored) + (request.input if isinstance(request.input, list) else [])
+
+    def _native_tools_error(self, request: ResponsesRequest) -> Optional[str]:
+        # A name keeps the kind it first has, which its calls are reported as.
+        kinds = {
+            tool.name: tool.type
+            for tool in request.tools
+            if tool.type in ("function", "custom")
+        }
+        deferred: dict[str, ResponseTool] = {}
+        for tool in request.tools:
+            if tool.type in ("custom", "namespace") and not tool.name:
+                return f"{tool.type} tools must have a name"
+            if (
+                tool.type in ("function", "custom")
+                and tool.defer_loading
+                and _json_identity(deferred.setdefault(tool.name, tool))
+                != _json_identity(tool)
+            ):
+                return (
+                    f"tools defers {tool.name!r} more than once, with different "
+                    "definitions"
+                )
+            if (
+                tool.type == TOOL_SEARCH
+                and tool.model_extra.get("execution") != "client"
+            ):
+                return (
+                    'tool_search requires execution "client": this server runs no '
+                    "searches"
+                )
+            if tool.type == "namespace" and not _holds_function_tools(tool.tools):
+                return NAMESPACE_MEMBERS_ERROR
+        for item in self._history_items(request):
+            if not isinstance(item, dict) or item.get("type") != "tool_search_output":
+                continue
+            try:
+                tools = tool_search_output_tools(item)
+            except ValueError as exc:
+                return str(exc)
+            for tool in tools:
+                if tool["type"] == "namespace":
+                    if not _holds_function_tools(tool.get("tools")):
+                        return NAMESPACE_MEMBERS_ERROR
+                    continue
+                # The served encoding renders no other custom tool.
+                if tool["type"] == "custom" and tool["name"] != APPLY_PATCH:
+                    return (
+                        f"tool_search_output can load only the {APPLY_PATCH!r} "
+                        "custom tool"
+                    )
+                kind = kinds.setdefault(tool["name"], tool["type"])
+                if kind != tool["type"]:
+                    return (
+                        f"tool_search_output returns {tool['name']!r} as a "
+                        f"{tool['type']} tool, but it is a {kind} tool"
+                    )
+        return None
+
+    def _prepare_native_responses_prompt(
+        self, request: ResponsesRequest, chat_request: ChatCompletionRequest
+    ) -> None:
+        """Render the request's own wire form into `chat_request`, whose tools and
+        choice become the ones the history has loaded."""
+        choice = request.effective_tool_choice()
+        history = self._response_input_history(request)
+        stored = len(self.msg_store.get(request.previous_response_id) or [])
+        calls = self.call_store.get(request.previous_response_id) or {}
+        items, history_indices = [], []
+        for index, item in enumerate(history):
+            item = self._native_input_item(item)
+            if item is not None:
+                items.append(item)
+                history_indices.append(index)
+        body = {
+            "input": items,
+            "tools": [
+                _rendered_tool(tool.model_dump(exclude_unset=True))
+                for tool in request.tools
+            ],
+        }
+        if request.instructions:
+            body["instructions"] = request.instructions
+        if choice == "none":
+            body["tool_choice"] = "none"
+        resolved_prefix = sum(index < stored for index in history_indices)
+        prompt = self.prepare_native_prompt(
+            chat_request,
+            protocol="responses",
+            body=body,
+            resolved_input_prefix=resolved_prefix,
+        )
+        canonical = list(history)
+        for input_index, tools in prompt.resolved_search_results.items():
+            index = history_indices[input_index]
+            item = dict(canonical[index])
+            item["tools"] = tools
+            canonical[index] = item
+        request._continued = canonical, calls
+        replay_error = self._stored_calls_error(calls, prompt)
+        if replay_error is not None:
+            raise _ReplayedCallError(replay_error)
+        tools = prompt.tools
+        request._tool_state = msgspec.structs.replace(
+            request._tool_state,
+            chat_tools=tools,
+            names={
+                call_name: {"namespace": namespace, "name": name}
+                for call_name, (namespace, name) in prompt.namespace_names.items()
+            },
+            discovered_custom_names=frozenset(
+                tool["name"]
+                for item in body["input"]
+                if isinstance(item, dict) and item.get("type") == "tool_search_output"
+                for tool in item["tools"]
+                if tool["type"] == "custom"
+            ),
+        )
+        if isinstance(choice, dict):
+            name = self._native_chosen_name(
+                request, choice=choice, namespace_names=prompt.namespace_names
+            )
+            chat_request.tool_choice = ToolChoice(
+                function=ToolChoiceFuncName(name=name)
+            )
+        elif choice == "required" and not tools:
+            raise ResponseToolChoiceError(
+                'tool_choice="required" needs a tool the model can call'
+            )
+        else:
+            chat_request.tool_choice = choice if tools else "none"
+
+    def _native_chosen_name(
+        self,
+        request: ResponsesRequest,
+        *,
+        choice: dict[str, Any],
+        namespace_names: dict[str, tuple[str, str]],
+    ) -> str:
+        tools = request._tool_state.chat_tools
+        name = choice["name"]
+        if "namespace" in choice:
+            # Recipe registers each distinct definition once, in conversion order, and
+            # an exact relist reuses it, so this forces the last registered one.
+            member = (choice["namespace"], name)
+            name = next(
+                (
+                    tool.function.name
+                    for tool in reversed(tools)
+                    if namespace_names.get(tool.function.name) == member
+                ),
+                None,
+            )
+        if not any(tool.function.name == name for tool in tools):
+            raise ResponseToolChoiceError(
+                f"Tool {choice['name']!r} is not declared in tools without "
+                "defer_loading or loaded by a tool_search_output"
+            )
+        kind = "custom" if name in self._custom_tool_names(request) else "function"
+        if choice["type"] != kind:
+            raise ResponseToolChoiceError(
+                f"tool_choice names {choice['name']!r} as a {choice['type']} tool, "
+                f"but it is a {kind} tool"
+            )
+        return name
+
+    @classmethod
+    def _native_input_item(cls, item: Any) -> Any:
+        if isinstance(item, BaseModel):
+            item = item.model_dump(exclude_none=True)
+        if isinstance(item, dict) and item.get("type") == "reasoning":
+            # recipe reads only `content`; keep the text SGLang replays from a
+            # summary or a store=false client's state.
+            message = cls._normalize_response_message_for_chat(item)
+            if message is None:
+                return None
+            return {
+                "type": "reasoning",
+                "content": [
+                    {"type": "reasoning_text", "text": message["reasoning_content"]}
+                ],
+            }
+        return item
+
+    @staticmethod
+    def _record_called_name(request: ResponsesRequest, call_id: str, name: str) -> None:
+        """Keep the name the model called a namespace member by: the item reports
+        its namespace and own name, which several call names can share."""
+        if request._tool_state.chat_tools is not None and (
+            name in request._tool_state.names
+        ):
+            request._called_tool_names[call_id] = name
+
+    @staticmethod
+    def _stored_calls_error(
+        calls: dict[str, _StoredCall], prompt: NativePrompt
+    ) -> Optional[str]:
+        """Why a stored namespace member call no longer stands for what the model
+        called: recipe names a member's definitions in conversion order, so other
+        tools can move a name. A call the client sends back carries no such record
+        and binds by its name alone."""
+        definitions = {tool.function.name: tool.function for tool in prompt.tools}
+        offered = set(prompt.namespace_names.values())
+        for call in calls.values():
+            member = prompt.namespace_names.get(call.name)
+            if member is None:
+                # The member is gone like any tool a continuation stops offering.
+                if call.member not in offered:
+                    continue
+                problem = "no longer load under that name"
+            elif member != call.member:
+                problem = f"give to {'.'.join(member)}"
+            elif _json_identity(
+                definitions.get(call.name, call.definition)
+            ) != _json_identity(call.definition):
+                problem = "give a different definition"
+            else:
+                continue
+            return (
+                f"The stored response called {'.'.join(call.member)} as "
+                f"{call.name!r}, which this request's tools and search results "
+                f"{problem}; declare the tools the call was made with"
+            )
+        return None
+
+    def _snapshot_continued_history(self, request: ResponsesRequest) -> None:
+        """Read the history and stored calls this request continues once, and keep
+        them on the request: a response it continues can finish while this one
+        runs, and that answer is not one this request ever saw."""
+        if request._continued is None:
+            request._continued = (
+                self._response_input_history(request),
+                self.call_store.get(request.previous_response_id) or {},
+            )
+
+    def _store_history(self, request: ResponsesRequest, output: list) -> None:
+        """Store what a continuation of the response replays: the history and
+        stored calls the request continued, as it first read them, and `output`.
+        A response it continued while that one ran adds nothing on completing, and
+        an earlier response of the same id leaves nothing behind."""
+        self._snapshot_continued_history(request)
+        history, calls = request._continued
+        calls = dict(calls)
+        definitions = {
+            tool.function.name: tool.function
+            for tool in request._tool_state.chat_tools or []
+        }
+        for call_id, name in request._called_tool_names.items():
+            member = request._tool_state.names[name]
+            calls[call_id] = _StoredCall(
+                name=name,
+                member=(member["namespace"], member["name"]),
+                definition=definitions[name],
+            )
+        self.msg_store[request.request_id] = history + self._replayed_output_items(
+            request, output
+        )
+        self.call_store[request.request_id] = calls
+
+    @staticmethod
+    def _replayed_output_items(request: ResponsesRequest, output: list) -> list[dict]:
+        """`output` as the history a later request replays: a namespace member's
+        call under the name the model called it by."""
+        items = []
+        for item in output:
+            item = item.model_dump(exclude_none=True)
+            called_name = request._called_tool_names.get(item.get("call_id"))
+            if called_name is not None:
+                item = {**item, "name": called_name}
+                del item["namespace"]
+            items.append(item)
+        return items
+
+    @staticmethod
+    def _custom_tool_names(request: ResponsesRequest) -> set[str]:
+        tools = request.tools
+        if request._tool_state.chat_tools is not None:
+            # A deferred declaration counts once a search result has loaded it.
+            tools = [tool for tool in tools if not tool.defer_loading]
+        return custom_tool_names(tools) | request._tool_state.discovered_custom_names
+
+    @staticmethod
+    def _client_tool_search(request: ResponsesRequest) -> bool:
+        return request._tool_state.chat_tools is not None and any(
+            tool.type == TOOL_SEARCH for tool in request.tools
+        )
+
     def _response_tools_to_chat_tools(self, request: ResponsesRequest) -> list[Tool]:
+        if request._tool_state.chat_tools is not None:
+            return list(request._tool_state.chat_tools)
         # ``function`` and ``custom`` tools flow to chat; built-ins go through
         # harmony. A custom tool is shimmed into a single-string function tool.
         chat_tools = []
@@ -1531,13 +2425,46 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         return content_part
 
-    @staticmethod
-    def _flatten_tool_output(output: Any) -> str:
+    @classmethod
+    def _tool_output_for_chat(cls, output: Any, *, keep_media: bool = True) -> Any:
         """``output`` may be a string or an array of content parts (OpenAI allows
-        both); the chat tool message needs a string."""
-        if isinstance(output, list):
-            return "".join(p.get("text", "") for p in output if isinstance(p, dict))
-        return output
+        both). Text-only arrays flatten to a string; arrays with images keep
+        their parts so the chat template renders the images. Without
+        ``keep_media`` (a text-only model, where media validation would reject
+        the images) every array flattens to its text."""
+        if not isinstance(output, list):
+            return output
+        parts = [p for p in output if isinstance(p, dict)]
+        if not keep_media or not any(
+            p.get("type") in ("input_image", "image_url") for p in parts
+        ):
+            return "".join(p.get("text", "") for p in parts)
+        # Other parts keep only their text, as in the string path above, so
+        # parts chat validation rejects (input_file, untyped, refusal) drop out.
+        # NOTE: adjacent text parts merge with "" like the string path; chat
+        # templates join separate text parts with " " or render each one apart.
+        chat_parts = []
+        skipped_image = False
+        for part in parts:
+            part_type = part.get("type")
+            if part_type == "input_image" and not part.get("image_url"):
+                skipped_image = True  # A file_id-only image has no URL to load.
+            elif part_type in _TOOL_OUTPUT_MEDIA_PART_TYPES:
+                chat_parts.append(cls._normalize_response_content_part_for_chat(part))
+            elif "text" in part:
+                if chat_parts and chat_parts[-1]["type"] == "text":
+                    text = chat_parts[-1]["text"] + part["text"]
+                    chat_parts[-1] = {"type": "text", "text": text}
+                else:
+                    chat_parts.append({"type": "text", "text": part["text"]})
+        if skipped_image and not any(
+            p["type"] != "text" or p["text"] for p in chat_parts
+        ):
+            raise _MediaInputValidationError(
+                "function_call_output has no usable content: its image has no "
+                "image_url, and file_id images are not supported."
+            )
+        return chat_parts
 
     @staticmethod
     def _chat_tool_call_message(message: dict, name: Any, arguments: str) -> dict:
@@ -1554,7 +2481,11 @@ class OpenAIServingResponses(OpenAIServingChat):
 
     @classmethod
     def _normalize_response_message_for_chat(
-        cls, message: Any, *, tool_call_parser: Optional[str] = None
+        cls,
+        message: Any,
+        *,
+        tool_call_parser: Optional[str] = None,
+        keep_media: bool = True,
     ) -> Any:
         """Convert one Responses-API input item to a chat-completions message."""
         if hasattr(message, "model_dump"):
@@ -1575,18 +2506,18 @@ class OpenAIServingResponses(OpenAIServingChat):
         msg_type = message.get("type")
         if msg_type == "function_call":
             # Coerce ``arguments`` to a valid JSON-object string so the chat
-            # template's unconditional ``orjson.loads`` survives truncated or
+            # template's unconditional ``meteorjson.loads`` survives truncated or
             # dict-shaped echoes.
             raw = message.get("arguments")
             if isinstance(raw, str):
                 try:
-                    parsed = orjson.loads(raw) if raw else None
-                except orjson.JSONDecodeError:
+                    parsed = meteorjson.loads(raw) if raw else None
+                except meteorjson.JSONDecodeError:
                     parsed = None
                 if not isinstance(parsed, dict):
                     raw = "{}"
             elif isinstance(raw, dict):
-                raw = orjson.dumps(raw).decode("utf-8")
+                raw = meteorjson.dumps(raw).decode("utf-8")
             else:
                 raw = "{}"
             name = message.get("name")
@@ -1604,7 +2535,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             return {
                 "role": "tool",
                 "tool_call_id": message.get("call_id"),
-                "content": cls._flatten_tool_output(message.get("output", "")),
+                "content": cls._tool_output_for_chat(
+                    message.get("output", ""), keep_media=keep_media
+                ),
             }
         # Reasoning items render as {role: assistant, reasoning_content};
         # empty ones drop instead of injecting an empty assistant block.
@@ -1634,6 +2567,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "role": "assistant",
                 "reasoning_content": "\n".join(text_parts),
             }
+        if msg_type == "web_search_call":
+            return None
         if msg_type not in (None, "message"):
             raise ValueError(f"Unsupported Responses API input item type: {msg_type!r}")
 
@@ -1754,7 +2689,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if tool_adapter is not None:
                 input_item = tool_adapter.input_item(input_item)
             normalized = self._normalize_response_message_for_chat(
-                input_item, tool_call_parser=self.tool_call_parser
+                input_item,
+                tool_call_parser=self.tool_call_parser,
+                keep_media=self.tokenizer_manager.model_config.is_multimodal,
             )
             if normalized is not None:
                 messages.append(normalized)
@@ -1762,7 +2699,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         # One Responses-API assistant turn maps to multiple input items
         # (message + function_call(s)); collapse them into one chat message
         # so chat templates render a single assistant block per turn.
-        messages = self._merge_consecutive_assistant_messages(messages)
+        if getattr(self, "chat_encoding_spec", None) != "ergo":
+            messages = self._merge_consecutive_assistant_messages(messages)
 
         # Preserve the history prefix when a later instruction is appended.
         if self.supports_inline_system:
@@ -1884,11 +2822,29 @@ class OpenAIServingResponses(OpenAIServingChat):
         if isinstance(response, ORJSONResponse):
             # If the request has failed, update the status to "failed"
             response_id = request.request_id
+            error_payload = self._error_from_json_response(response)
             async with self.response_store_lock:
                 stored_response = self.response_store.get(response_id)
                 assert stored_response is not None
                 if stored_response.status not in ("completed", "cancelled"):
                     stored_response.status = "failed"
+                    stored_response.error = error_payload
+
+    @staticmethod
+    def _error_from_json_response(response: ORJSONResponse) -> dict[str, str]:
+        try:
+            payload = meteorjson.loads(response.body)
+        except (meteorjson.JSONDecodeError, TypeError, ValueError):
+            return {"code": "server_error", "message": ""}
+        if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+            payload = payload["error"]
+        if not isinstance(payload, dict):
+            return {"code": "server_error", "message": ""}
+        code = payload.get("type") or payload.get("code")
+        return {
+            "code": code if isinstance(code, str) and code else "server_error",
+            "message": str(payload.get("message") or ""),
+        }
 
     async def retrieve_responses(
         self,
@@ -1981,7 +2937,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             nonlocal sequence_number
             payload = {"type": event_type, "sequence_number": sequence_number, **fields}
             sequence_number += 1
-            return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n"
+            return (
+                f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
+            )
 
         def _update_item(item, *, done=False, status="completed"):
             nonlocal active_item, active_model
@@ -2114,6 +3072,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             if done:
                 if "status" in snapshot:
                     snapshot["status"] = status
+                if item.type == "function_call" and not _complete_function_arguments(
+                    snapshot["arguments"]
+                ):
+                    snapshot["status"] = "incomplete"
                 if status == "completed" and item.type in (
                     "web_search_call",
                     "code_interpreter_call",
@@ -2149,9 +3111,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         yield _send_event("response.in_progress", response=initial_response)
 
         async for ctx in result_generator:
-            for message in ctx.messages[num_messages:]:
+            for index, message in enumerate(ctx.messages[num_messages:], num_messages):
+                status = "failed" if index in ctx.unexecuted_tool_calls else "completed"
                 for item in parse_output_message(message):
-                    for event in _update_item(item, done=True):
+                    for event in _update_item(item, done=True, status=status):
                         yield event
             num_messages = len(ctx.messages)
             for item in parse_remaining_state(ctx.parser):
@@ -2187,6 +3150,12 @@ class OpenAIServingResponses(OpenAIServingChat):
         response_dict["tools"] = []
         yield _send_event(f"response.{final_response.status}", response=response_dict)
 
+    def _is_response_id_active(self, response_id: str) -> bool:
+        if response_id in self._active_stream_owners:
+            return True
+        stored = self.response_store.get(response_id)
+        return stored is not None and stored.status in ("queued", "in_progress")
+
     async def responses_stream_generator_non_harmony(
         self,
         request: ResponsesRequest,
@@ -2205,47 +3174,49 @@ class OpenAIServingResponses(OpenAIServingChat):
             bool(self._response_tools_to_chat_tools(request))
             and request.effective_tool_choice() != "none"
         )
-        async for event in self._responses_stream_generator_non_harmony(
-            request,
-            sampling_params,
-            result_generator,
-            model_name,
-            tokenizer,
-            request_metadata,
-            created_time,
-            require_reasoning=require_reasoning,
-            tool_adapter=tool_adapter,
-        ):
-            if not event:
-                continue
-            if not can_call_tools:
-                yield event
-                continue
-            payload = orjson.loads(event.split("data: ", 1)[1])
-            event_type = payload["type"]
-            item_type = payload.get("item", {}).get("type")
-            opens_item = event_type == "response.output_item.added"
-            if pending or (opens_item and item_type == "message"):
-                pending.append(payload)
-                tool_follows = opens_item and item_type in (
-                    "function_call",
-                    "custom_tool_call",
-                    "shell_call",
-                )
-                terminal = event_type in (
-                    "response.completed",
-                    "response.incomplete",
-                    "response.failed",
-                )
-                if tool_follows or terminal:
-                    phase = "commentary" if tool_follows else "final_answer"
-                    for buffered in pending:
-                        if buffered.get("item", {}).get("type") == "message":
-                            buffered["item"]["phase"] = phase
-                        yield f"event: {buffered['type']}\ndata: {orjson.dumps(buffered).decode()}\n\n"
-                    pending.clear()
-            else:
-                yield event
+        response_id = request.request_id
+        stream_owner = await self._claim_response_id(request)
+        try:
+            async for event in self._responses_stream_generator_non_harmony(
+                request,
+                sampling_params,
+                result_generator,
+                model_name,
+                tokenizer,
+                request_metadata,
+                created_time,
+                require_reasoning=require_reasoning,
+                tool_adapter=tool_adapter,
+                stream_owner=stream_owner,
+            ):
+                if not event:
+                    continue
+                if not can_call_tools:
+                    yield event
+                    continue
+                payload = meteorjson.loads(event.split("data: ", 1)[1])
+                event_type = payload["type"]
+                item_type = payload.get("item", {}).get("type")
+                opens_item = event_type == "response.output_item.added"
+                if pending or (opens_item and item_type == "message"):
+                    pending.append(payload)
+                    tool_follows = opens_item and item_type in CLIENT_CALL_ITEMS
+                    terminal = event_type in (
+                        "response.completed",
+                        "response.incomplete",
+                        "response.failed",
+                    )
+                    if tool_follows or terminal:
+                        phase = "commentary" if tool_follows else "final_answer"
+                        for buffered in pending:
+                            if buffered.get("item", {}).get("type") == "message":
+                                buffered["item"]["phase"] = phase
+                            yield f"event: {buffered['type']}\ndata: {meteorjson.dumps(buffered).decode()}\n\n"
+                        pending.clear()
+                else:
+                    yield event
+        finally:
+            self._release_response_claim(response_id, stream_owner)
 
     async def _responses_stream_generator_non_harmony(
         self,
@@ -2259,6 +3230,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         *,
         require_reasoning: bool,
         tool_adapter=None,
+        stream_owner: object | None = None,
     ) -> AsyncGenerator[str, None]:
         """Stream a /v1/responses response as typed OpenAI SSE events for
         non-harmony models. Each engine chunk is run through the reasoning
@@ -2269,6 +3241,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         created_time = created_time or int(time.time())
         sequence_number = 0
 
+        translate_event = (
+            tool_adapter.event if tool_adapter and tool_adapter.builtins else None
+        )
+
         def _send_event(event):
             nonlocal sequence_number
             if hasattr(event, "sequence_number"):
@@ -2277,14 +3253,16 @@ class OpenAIServingResponses(OpenAIServingChat):
             payload = event.model_dump()
             if isinstance(getattr(event, "item", None), ResponseOutputMessage):
                 payload["item"] = event.item.model_dump()
-            if tool_adapter is not None:
+            if translate_event is not None:
                 # An event the adapter suppresses takes no sequence number.
-                payload = tool_adapter.event(payload)
+                payload = translate_event(payload)
                 if payload is None:
                     return ""
                 event_type = payload["type"]
             sequence_number += 1
-            return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n"
+            return (
+                f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
+            )
 
         initial_response = ResponsesResponse.from_request(
             request,
@@ -2301,7 +3279,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
 
         chat_tools = self._response_tools_to_chat_tools(request)
-        custom_names = custom_tool_names(request.tools)
+        custom_names = self._custom_tool_names(request)
         namespace_names = (
             namespace_function_names(request.tools)
             if self.tool_call_parser == "muse"
@@ -2309,6 +3287,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
         tool_choice = request.effective_tool_choice()
         required_json = self._uses_required_tool_json(request, chat_tools)
+        client_tool_search = self._client_tool_search(request)
         encoding_output = self._encoding_output()
         token_stream = (
             encoding_output.new_responses_stream(
@@ -2341,6 +3320,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     request._response_parser_tool_grammar,
                     request._response_parser_grammar_start,
                 ),
+                answer_or_tools=request._answer_or_tools_constrained,
+                strip_answer_framing=self.reasoning_parser != "kimi_k3",
             )
         reasoning_parser_obj: Optional[ReasoningParser] = None
         if token_stream is None and self.reasoning_parser:
@@ -2356,6 +3337,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
             )
+        inline_think_splitter = (
+            _InlineThinkSplitter(self._inline_think_tokens()[1], True)
+            if (
+                token_stream is None
+                and reasoning_parser_obj is None
+                and tool_parser is not None
+                and request._inline_reasoning_open
+            )
+            else None
+        )
 
         current_output_index = -1
         reasoning_state = {
@@ -2402,7 +3393,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             current_output_index += 1
             item_id = f"rs_{random_uuid()}"
             reasoning_state.update(
-                open=True, item_id=item_id, output_index=current_output_index, text=""
+                open=True,
+                item_id=item_id,
+                output_index=current_output_index,
+                text="",
             )
             return item_id
 
@@ -2492,7 +3486,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             current_output_index += 1
             item_id = f"msg_{random_uuid()}"
             message_state.update(
-                open=True, item_id=item_id, output_index=current_output_index, text=""
+                open=True,
+                item_id=item_id,
+                output_index=current_output_index,
+                text="",
             )
             return item_id
 
@@ -2555,7 +3552,13 @@ class OpenAIServingResponses(OpenAIServingChat):
                 return []
             arguments = state["arguments"]
             events: list = []
-            if state["custom"]:
+            done_event = openai_responses_types.ResponseOutputItemDoneEvent
+            if state["search"]:
+                completed_item = _tool_search_call(
+                    state["item_id"], state["call_id"], arguments
+                )
+                done_event = ResponseToolSearchCallEvent
+            elif state["custom"]:
                 payload = decode_custom_tool_input(arguments)
                 # Deltas cannot be retracted, so a payload that no longer
                 # extends what was already streamed defers to the streamed text.
@@ -2597,6 +3600,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 item_status = (
                     "incomplete"
                     if tool_index in _incomplete_tool_call_indices(tool_parser)
+                    or not _complete_function_arguments(arguments)
                     else "completed"
                 )
                 completed_item = ResponseFunctionToolCall(
@@ -2624,7 +3628,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 )
             events.append(
                 _send_event(
-                    openai_responses_types.ResponseOutputItemDoneEvent(
+                    done_event(
                         type="response.output_item.done",
                         sequence_number=-1,
                         output_index=state["output_index"],
@@ -2636,6 +3640,22 @@ class OpenAIServingResponses(OpenAIServingChat):
             state["done"] = True
             return events
 
+        is_arr = isinstance(tool_parser, JsonArrayParser)
+        step_segments = None if is_arr else getattr(token_stream, "step_segments", None)
+        seg: Any = None
+
+        async def _iter_segments(src):
+            nonlocal seg
+            async for raw in src:
+                c = raw if isinstance(raw, dict) else getattr(raw, "last_output", None)
+                if not isinstance(c, dict):
+                    continue
+                fr = (c.get("meta_info") or {}).get("finish_reason") or finish_reason
+                for i, seg in enumerate(step_segments(c, fr) or (None,)):
+                    yield c if i == 0 else {}
+
+        if step_segments is not None:
+            result_generator = _iter_segments(result_generator)
         try:
             async for ctx in result_generator:
                 if isinstance(ctx, dict):
@@ -2655,7 +3675,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                 finish_reason = meta.get("finish_reason") or finish_reason
 
                 token_calls: list[ToolCallItem] = []
-                if token_stream is not None:
+                if step_segments is not None:
+                    if seg is None:
+                        continue
+                    kind, val = seg
+                    reasoning_chunk = val if kind == "reasoning" else None
+                    delta = val if kind == "content" else ""
+                    token_calls = [val] if kind == "tool_call" else []
+                    flush = False
+                elif token_stream is not None:
                     reasoning_chunk, delta, token_calls = token_stream.step(
                         chunk, finish_reason
                     )
@@ -2705,10 +3733,13 @@ class OpenAIServingResponses(OpenAIServingChat):
                         reasoning_chunk = None
 
                 if reasoning_chunk:
-                    if message_state["open"]:
-                        for ev in _close_message_item():
-                            yield ev
                     if not reasoning_state["open"]:
+                        if message_state["open"]:
+                            for ev in _close_message_item():
+                                yield ev
+                        for tool_index in list(tool_call_states):
+                            for ev in _close_tool_call_state(tool_index):
+                                yield ev
                         item_id = _open_reasoning_item()
                         yield _send_event(
                             openai_responses_types.ResponseOutputItemAddedEvent(
@@ -2777,29 +3808,38 @@ class OpenAIServingResponses(OpenAIServingChat):
                             )
                         )
 
-                if not delta and not flush and not token_calls:
+                inline_prefix = ""
+                if inline_think_splitter is not None:
+                    inline_prefix, delta = inline_think_splitter.feed(
+                        delta, finishing=finish_reason is not None
+                    )
+                    if not inline_think_splitter.in_reasoning:
+                        inline_think_splitter = None
+
+                if not inline_prefix and not delta and not flush and not token_calls:
                     continue
 
-                if isinstance(tool_parser, JsonArrayParser):
-                    normal_text, tool_calls = self._drain_json_array(
-                        tool_parser, delta, chat_tools
-                    )
+                # Each segment is (text, calls); segments are in generation
+                # order.
+                if inline_think_splitter is not None:
+                    segments = [(inline_prefix, [])] if inline_prefix else []
+                elif isinstance(tool_parser, JsonArrayParser):
+                    results = tool_parser.parse_streaming_segments(delta, chat_tools)
                     if flush:
-                        end = tool_parser.finish(chat_tools)
-                        normal_text += end.normal_text
-                        tool_calls = list(tool_calls) + end.calls
+                        results.append(tool_parser.finish(chat_tools))
+                    segments = [(r.normal_text, r.calls) for r in results]
                 elif token_stream is not None:
-                    normal_text, tool_calls = delta, token_calls
+                    segments = [(delta, token_calls)]
                 elif tool_parser is not None and not self._answer_started(
                     reasoning_parser_obj
                 ):
-                    normal_text, tool_calls = tool_parser.parse_stream_chunk(delta)
-                    if flush:
-                        end_text, end_calls = tool_parser.parse_stream_end()
-                        normal_text = (normal_text or "") + end_text
-                        tool_calls = list(tool_calls) + end_calls
+                    segments = tool_parser.parse_stream_segments(
+                        delta, finished=flush, finish_reason=finish_reason
+                    )
                 else:
-                    normal_text, tool_calls = delta, []
+                    segments = [(delta, [])]
+                if inline_prefix and inline_think_splitter is None:
+                    segments = [(inline_prefix, []), *segments]
 
                 def _emit_tool_calls(calls):
                     nonlocal current_output_index
@@ -2829,27 +3869,43 @@ class OpenAIServingResponses(OpenAIServingChat):
                             current_output_index += 1
                             name = call.name or ""
                             is_custom = name in custom_names
+                            is_search = client_tool_search and name == TOOL_SEARCH
                             namespace, name = namespace_names.get(name, (None, name))
+                            prefix = (
+                                "ctc" if is_custom else "tsc" if is_search else "fc"
+                            )
                             state = {
-                                "item_id": (
-                                    f"ctc_{random_uuid()[:8]}"
-                                    if is_custom
-                                    else f"fc_{random_uuid()[:8]}"
-                                ),
+                                "item_id": f"{prefix}_{random_uuid()[:8]}",
                                 "call_id": f"call_{random_uuid()[:24]}",
                                 "output_index": current_output_index,
                                 "name": name,
                                 "namespace": namespace,
                                 "arguments": "",
                                 "custom": is_custom,
+                                "search": is_search,
                                 "payload": "",
                                 "added": False,
                                 "done": False,
                             }
                             tool_call_states[tool_index] = state
+                            self._record_called_name(
+                                request, state["call_id"], call.name or ""
+                            )
                         if not state["added"]:
                             state["added"] = True
-                            if state["custom"]:
+                            added_event = (
+                                openai_responses_types.ResponseOutputItemAddedEvent
+                            )
+                            if state["search"]:
+                                # Search arguments are reported whole when it completes.
+                                added_item = ResponseToolSearchCall(
+                                    id=state["item_id"],
+                                    call_id=state["call_id"],
+                                    arguments={},
+                                    status="in_progress",
+                                )
+                                added_event = ResponseToolSearchCallEvent
+                            elif state["custom"]:
                                 added_item = ResponseCustomToolCall(
                                     type="custom_tool_call",
                                     id=state["item_id"],
@@ -2872,7 +3928,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                     **_namespace_field(state),
                                 )
                             yield _send_event(
-                                openai_responses_types.ResponseOutputItemAddedEvent(
+                                added_event(
                                     type="response.output_item.added",
                                     sequence_number=-1,
                                     output_index=state["output_index"],
@@ -2902,7 +3958,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                             delta=delta,
                                         )
                                     )
-                            else:
+                            elif not state["search"]:
                                 yield _send_event(
                                     openai_responses_types.ResponseFunctionCallArgumentsDeltaEvent(
                                         type="response.function_call_arguments.delta",
@@ -2972,22 +4028,23 @@ class OpenAIServingResponses(OpenAIServingChat):
                         )
 
                 # The parser's (text, calls) tuple is unordered, but positions
-                # are recoverable: continuing arguments precede this delta's
+                # are recoverable: continuing arguments precede this segment's
                 # text, a newly opened call follows it. Classify first --
                 # emitting mutates tool_call_states.
                 def _is_continuing(call):
                     state = tool_call_states.get(call.tool_index)
                     return state is not None and not state.get("done")
 
-                continuing = [c for c in tool_calls if _is_continuing(c)]
-                opening = [c for c in tool_calls if not _is_continuing(c)]
+                for normal_text, tool_calls in segments:
+                    continuing = [c for c in tool_calls if _is_continuing(c)]
+                    opening = [c for c in tool_calls if not _is_continuing(c)]
 
-                for ev in _emit_tool_calls(continuing):
-                    yield ev
-                for ev in _emit_normal_text():
-                    yield ev
-                for ev in _emit_tool_calls(opening):
-                    yield ev
+                    for ev in _emit_tool_calls(continuing):
+                        yield ev
+                    for ev in _emit_normal_text():
+                        yield ev
+                    for ev in _emit_tool_calls(opening):
+                        yield ev
         except Exception as e:
             logger.exception(
                 "Error while streaming /v1/responses %s", request.request_id
@@ -3001,7 +4058,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                 status="failed",
                 usage=None,
             )
-            failed.error = {"code": "server_error", "message": str(e)}
+            failed.error = {
+                "code": (
+                    e.error_type
+                    if isinstance(e, ToolCallParseError)
+                    else "server_error"
+                ),
+                "message": str(e),
+            }
+            await self._store_claimed_response(request, failed, stream_owner)
             yield _send_event(
                 ResponsesLifecycleEvent(type="response.failed", response=failed)
             )
@@ -3042,17 +4107,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         final_response.error = (
             self._error_from_finish_reason(finish_reason) or final_response.error
         )
-        if self.enable_response_store and request.store:
-            async with self.response_store_lock:
-                stored = self.response_store.get(final_response.id)
-                if stored is None or stored.status != "cancelled":
-                    self.response_store[final_response.id] = final_response
-                    self.msg_store[final_response.id] = self._response_input_history(
-                        request
-                    ) + [
-                        item.model_dump(exclude_none=True)
-                        for item in final_response.output
-                    ]
+        await self._store_claimed_response(
+            request, final_response, stream_owner, history=final_response.output
+        )
 
         yield _send_event(
             ResponsesLifecycleEvent(
@@ -3065,15 +4122,11 @@ class OpenAIServingResponses(OpenAIServingChat):
         request_id: str,
         request_prompt: Any,
         adapted_request: GenerateReqInput,
-        sampling_params: Any,
+        sampling_params: dict[str, Any],
         context: ConversationContext,
         raw_request: Optional[Request] = None,
-        priority: Optional[int] = None,
-        **kwargs,
     ) -> AsyncGenerator[Any, None]:
         """Generate with builtin tool support for harmony-based models."""
-        orig_priority = priority or 0
-
         while True:
             # Generate using SGLang's tokenizer manager
             generator = self.tokenizer_manager.generate_request(
@@ -3086,7 +4139,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 yield context
 
             if not context.need_builtin_tool_call():
-                # The model did not ask for a tool call, so we're done.
+                # The model did not ask for a tool call we run, so we're done.
                 break
 
             if self.is_disaggregated:
@@ -3099,14 +4152,31 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_output = await context.call_tool()
             context.append_output(tool_output)
 
-            # Prepare for the next generation turn
-            # Render the updated conversation for the next completion
+            assert isinstance(context, HarmonyContext)
             prompt_token_ids = context.render_for_completion()
-
-            # Update the adapted request with new prompt
+            room = max(
+                self.tokenizer_manager.max_req_len
+                - len(prompt_token_ids)
+                - self.tokenizer_manager.num_reserved_tokens,
+                1,
+            )
+            remaining = context.remaining_output_tokens
+            if remaining is not None:
+                room = min(room, remaining)
+            # Override even a spent floor, or the tokenizer manager reapplies it.
+            preferred = self.tokenizer_manager.preferred_sampling_params or {}
+            minimum = (
+                sampling_params.get("min_new_tokens", preferred.get("min_new_tokens"))
+                or 0
+            )
+            remaining_min = max(0, minimum - context.num_output_tokens)
             adapted_request = GenerateReqInput(
                 input_ids=prompt_token_ids,
-                sampling_params=sampling_params,
+                sampling_params={
+                    **sampling_params,
+                    "max_new_tokens": room,
+                    "min_new_tokens": min(room, remaining_min),
+                },
                 stream=adapted_request.stream,
                 rid=request_id,
                 session_id=adapted_request.session_id,
@@ -3121,22 +4191,614 @@ class OpenAIServingResponses(OpenAIServingChat):
                 require_reasoning=adapted_request.require_reasoning,
             )
 
-            # Update sampling params with reduced max_tokens
-            if hasattr(sampling_params, "max_new_tokens") or isinstance(
-                sampling_params, dict
+    def _web_tool_config(self, request: ResponsesRequest) -> Optional[WebToolConfig]:
+        """Validate Harmony browser options or configure the native web tool loop."""
+        if self.use_harmony:
+            for tool in request.tools:
+                if tool.type == "web_fetch":
+                    raise ValueError(
+                        "web_fetch tool type is not supported with gpt-oss Harmony models; "
+                        "use web_search instead."
+                    )
+                if tool.type not in ("web_search", "web_search_preview"):
+                    continue
+                if not self.supports_browsing:
+                    raise ValueError(
+                        "web_search requires a browser backend. Configure a native "
+                        "provider on the SGLang server with "
+                        "SGLANG_WEB_SEARCH_PROVIDER=epochal (optional EPOCHAL_API_KEY) "
+                        "or EXA_API_KEY, or configure a browser MCP tool server."
+                    )
+                extra = tool.model_extra or {}
+                check_external_web_access(extra.get("external_web_access"))
+                if extra.get("filters"):
+                    raise ValueError(
+                        "web_search filters are not supported by the built-in browser tool"
+                    )
+            return None
+        if request.tool_choice == "none":
+            return None
+        # A forced client tool is the only call the turn can make.
+        if isinstance(request.effective_tool_choice(), dict):
+            return None
+        # A request without a web tool reaches the ordinary path, which answers
+        # a malformed history itself: this scan must not raise ahead of it.
+        if not any(tool.type in RESPONSES_WEB_TOOL_TYPES for tool in request.tools):
+            return None
+        return extract_responses_web_tool_config(
+            request.tools,
+            self._client_tool_names(request),
+            max_tool_calls=request.max_tool_calls,
+        )
+
+    def _client_tool_names(self, request: ResponsesRequest) -> set[str]:
+        """Tool names the caller declares, top-level and on a history message: a
+        built-in alias may take none of them, or the server would run a call the
+        client meant for itself."""
+        names = {
+            tool.name
+            for tool in request.tools
+            if tool.type in ("function", "custom") and tool.name
+        }
+        for item in self._history_items(request):
+            if not isinstance(item, dict):
+                continue
+            tools = item.get("tools")
+            if not tools:
+                continue
+            if not isinstance(tools, list):
+                raise ValueError("an input message's 'tools' must be a list")
+            for tool in tools:
+                if not isinstance(tool, dict):
+                    raise ValueError("an input message's tools must be objects")
+                function = tool.get("function")
+                if function is not None and not isinstance(function, dict):
+                    raise ValueError(
+                        "an input message tool's 'function' must be an object"
+                    )
+                name = (function or {}).get("name")
+                if name:
+                    names.add(name)
+        return names
+
+    def _reject_web_tool_request(
+        self, request: ResponsesRequest, *, native: bool
+    ) -> Optional[ORJSONResponse]:
+        """The error response for a request the built-in web tools cannot serve."""
+        unservable = self._reject_unservable_web_tools(
+            "built-in web tools", plural=True, param="tools"
+        )
+        if unservable is not None:
+            return unservable
+        if request.background:
+            return self.create_error_response(
+                "built-in web tools are not supported in background mode",
+                param="background",
+            )
+        # A turn spends this budget directly, so a negative one is refused here
+        # rather than by the sampling params of a stream already under way.
+        if request.max_output_tokens is not None and request.max_output_tokens < 0:
+            return self.create_error_response(
+                "max_output_tokens must not be negative",
+                param="max_output_tokens",
+            )
+        if request.is_include_output_logprobs():
+            return self.create_error_response(
+                "message.output_text.logprobs cannot be combined with built-in "
+                "web tools: the answer takes several generations, the server's "
+                "own web tool calls among them, and the logprobs would report "
+                "the tokens of one of them.",
+                param="include",
+            )
+        if native:
+            return self.create_error_response(
+                "built-in web tools cannot be combined with tool_search, namespace "
+                "or deferred tools: the server re-renders the prompt on each turn.",
+                param="tools",
+            )
+        return None
+
+    def _web_tool_error_response(
+        self, request: ResponsesRequest, e: Exception
+    ) -> ORJSONResponse:
+        """The error response a failed web tool turn answers with."""
+        if isinstance(e, ToolCallParseError):
+            logger.warning("Request %s: %s", request.request_id, e)
+            return self.create_error_response(
+                str(e), err_type=e.error_type, status_code=500
+            )
+        if isinstance(e, ResponseToolChoiceError):
+            return self.create_error_response(str(e), param="tool_choice")
+        if isinstance(e, (_ReplayedCallError, _MediaInputValidationError)):
+            return self.create_error_response(str(e), param="input")
+        logger.exception("Request %s: built-in web tools failed", request.request_id)
+        return self.create_error_response(str(e))
+
+    async def _create_web_tool_response(
+        self,
+        request: ResponsesRequest,
+        prev_response: Optional[ResponsesResponse],
+        raw_request: Optional[Request],
+        *,
+        config: WebToolConfig,
+        tool_adapter,
+    ) -> Union[AsyncGenerator[str, None], ResponsesResponse, ORJSONResponse]:
+        """Answer a request, running the built-in web tools between its turns."""
+        first_request, hidden_tool_names = self._web_turn_inputs(
+            request, config, allow_builtins=bool(config.max_calls), continuation=False
+        )
+        try:
+            messages = list(
+                self._construct_input_messages(
+                    request, prev_response, tool_adapter=tool_adapter
+                )
+            )
+            # The first prompt is built before the stream opens, so an input a
+            # turn cannot render is a 400 rather than a failed stream.
+            _, _, engine_prompts, processed_messages = await self._make_request(
+                first_request,
+                None,
+                self.tokenizer_manager.tokenizer,
+                messages=messages,
+                hidden_tool_names=hidden_tool_names,
+            )
+        except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
+            return self._web_tool_error_response(request, e)
+
+        request_metadata = RequestResponseMetadata(request_id=request.request_id)
+        if raw_request:
+            raw_request.state.request_metadata = request_metadata
+
+        state = _WebToolState(created_time=int(time.time()))
+        # The history is read before generation, as the ordinary path does, but
+        # published with the response: a failed stream must leave an id it does
+        # not own exactly as it found it.
+        if self.enable_response_store and request.store:
+            async with self.response_store_lock:
+                self._snapshot_continued_history(request)
+
+        turns = self._web_tool_turns(
+            request,
+            raw_request,
+            messages=messages,
+            config=config,
+            state=state,
+            first_turn=(first_request, engine_prompts, processed_messages),
+        )
+        driver_args = dict(
+            state=state, tool_adapter=tool_adapter, request_metadata=request_metadata
+        )
+        if request.stream:
+            return self._stream_web_tool_response(request, turns, **driver_args)
+        return await self._collect_web_tool_response(request, turns, **driver_args)
+
+    def _web_turn_inputs(
+        self,
+        request: ResponsesRequest,
+        config: WebToolConfig,
+        *,
+        allow_builtins: bool,
+        continuation: bool,
+    ) -> tuple[ResponsesRequest, Optional[set[str]]]:
+        """The request one turn runs, and the built-ins it hides from the prompt.
+
+        A wrap-up turn hides the built-ins it has no budget for but still parses
+        their calls, which would otherwise leak as raw markup. Only the first
+        turn honors a forced choice: a continuation would call a tool again
+        instead of answering, and its grammar would force the very call this
+        loop then refuses. A first turn with no web budget drops the built-ins
+        instead, so the call its grammar forces is one the client can be given.
+        """
+        user_tools = [
+            tool for tool in request.tools if tool.type not in RESPONSES_WEB_TOOL_TYPES
+        ]
+        forces_client_tool = (
+            not allow_builtins
+            and not continuation
+            and request.tool_choice == "required"
+            and any(tool.type in ("function", "custom") for tool in user_tools)
+        )
+        if forces_client_tool:
+            return request.model_copy(update={"tools": user_tools}), None
+        update: dict[str, Any] = {"tools": user_tools + _builtin_response_tools(config)}
+        if continuation or not allow_builtins:
+            update["tool_choice"] = "auto"
+        return (
+            request.model_copy(update=update),
+            None if allow_builtins else _builtin_tool_names(config),
+        )
+
+    async def _web_tool_turns(
+        self,
+        request: ResponsesRequest,
+        raw_request: Optional[Request],
+        *,
+        messages: list,
+        config: WebToolConfig,
+        state: _WebToolState,
+        first_turn: tuple[ResponsesRequest, list, MessageProcessingResult],
+    ) -> AsyncGenerator[Any, None]:
+        """Yield each turn's output items, running the web calls in between.
+
+        A dispatched call is yielded twice, ``in_progress`` and then with its
+        outcome, so a streaming caller can report a search while it runs. The
+        first turn keeps the request its prompt was prepared from: rendering
+        resolves template state onto it.
+        """
+        budget = WebToolBudget(parallel_tool_calls=request.parallel_tool_calls)
+        max_turns = config.max_calls
+        builtin_names = _builtin_tool_names(config)
+        remaining_tokens = request.max_output_tokens
+        first_request, engine_prompts, processed_messages = first_turn
+
+        for turn in range(max_turns + 1):
+            allow_builtins = turn < max_turns and not budget.exhausted(config)
+            if turn:
+                turn_request, hidden_tool_names = self._web_turn_inputs(
+                    request, config, allow_builtins=allow_builtins, continuation=True
+                )
+                prepared = None
+            else:
+                turn_request, hidden_tool_names = first_request, None
+                prepared = (engine_prompts, processed_messages)
+            items, turn_tokens = await self._run_web_tool_turn(
+                turn_request,
+                raw_request,
+                messages=messages,
+                hidden_tool_names=hidden_tool_names,
+                remaining_tokens=remaining_tokens,
+                state=state,
+                prepared=prepared,
+            )
+            if remaining_tokens is not None:
+                remaining_tokens -= turn_tokens
+
+            web_calls, visible = [], []
+            for item in items:
+                is_builtin = (
+                    isinstance(item, ResponseFunctionToolCall)
+                    and item.name in builtin_names
+                    # A namespace member carries the same bare name; only the
+                    # server's own un-namespaced call is its to run.
+                    and "namespace" not in (item.model_extra or {})
+                )
+                (web_calls if is_builtin else visible).append(item)
+            for item in visible:
+                yield item
+
+            if not self._dispatches_web_calls(
+                web_calls,
+                visible,
+                state=state,
+                allow_builtins=allow_builtins,
+                remaining_tokens=remaining_tokens,
             ):
-                context_len = getattr(
-                    self.tokenizer_manager.model_config, "context_len", 4096
-                )
-                num_reserved_tokens = self.tokenizer_manager.num_reserved_tokens
-                remaining_tokens = (
-                    context_len - len(prompt_token_ids) - num_reserved_tokens
-                )
+                # A call the server will not run is reported, never answered.
+                state.refused_call = state.refused_call or bool(web_calls)
+                for call in web_calls:
+                    yield _web_search_item(config, call, "failed")
+                return
 
-                if isinstance(sampling_params, dict):
-                    sampling_params["max_new_tokens"] = max(remaining_tokens, 1)
-                else:
-                    sampling_params.max_new_tokens = max(remaining_tokens, 1)
+            call_specs = [
+                (call.call_id, call.name, call.arguments or "{}") for call in web_calls
+            ]
+            pending = [
+                _web_search_item(config, call, "in_progress") for call in web_calls
+            ]
+            # The per-turn cap limits announcements. A later turn can retry.
+            headroom = config.max_calls - budget.total_used
+            for item in pending[: budget.turn_limit(headroom)]:
+                yield item
+            executions = await execute_web_tool_calls(
+                self.web_search_backend, call_specs, config, budget=budget
+            )
+            for item, execution in zip(pending, executions):
+                status = "failed" if execution.error else "completed"
+                yield item.model_copy(update={"status": status})
+            if len(web_calls) > headroom and budget.exhausted(config):
+                state.refused_call = True
+            content, reasoning = _replayed_turn_text(visible)
+            append_web_tool_turn(
+                messages,
+                content=content,
+                # Only K2 templates replay empty reasoning; others report None.
+                reasoning_content=(
+                    reasoning
+                    if reasoning or self.reasoning_parser != "k2_horizon"
+                    else ""
+                ),
+                builtin_calls=call_specs,
+                executions=executions,
+            )
 
-            # Slightly reduce priority for subsequent tool calls
-            priority = orig_priority - 1
+    def _dispatches_web_calls(
+        self,
+        web_calls: list[ResponseFunctionToolCall],
+        visible: list[Any],
+        *,
+        state: _WebToolState,
+        allow_builtins: bool,
+        remaining_tokens: Optional[int],
+    ) -> bool:
+        """Whether this turn's built-in calls run: a turn the engine cut short can
+        carry a call the model never committed to, and a turn that also calls a
+        client tool ends the loop for the caller to answer."""
+        return (
+            bool(web_calls)
+            and allow_builtins
+            and not any(item.type in CLIENT_CALL_ITEMS for item in visible)
+            and all(call.status != "incomplete" for call in web_calls)
+            and self._status_from_finish_reason(state.finish_reason) == "completed"
+            and not (remaining_tokens is not None and remaining_tokens <= 0)
+        )
+
+    async def _run_web_tool_turn(
+        self,
+        turn_request: ResponsesRequest,
+        raw_request: Optional[Request],
+        *,
+        messages: list,
+        hidden_tool_names: Optional[set[str]],
+        remaining_tokens: Optional[int],
+        state: _WebToolState,
+        prepared: Optional[tuple[list, MessageProcessingResult]] = None,
+    ) -> tuple[list, int]:
+        """Generate one turn, returning its output items and the tokens it took."""
+        tokenizer = self.tokenizer_manager.tokenizer
+        if prepared is None:
+            _, _, engine_prompts, processed_messages = await self._make_request(
+                turn_request,
+                None,
+                tokenizer,
+                messages=messages,
+                hidden_tool_names=hidden_tool_names,
+            )
+        else:
+            engine_prompts, processed_messages = prepared
+        sampling_params = self._turn_sampling_params(turn_request, processed_messages)
+        if remaining_tokens is not None:
+            # A zero budget stays zero, as it does without the web tools: the
+            # loop ends before a turn can run on a spent budget.
+            sampling_params["max_new_tokens"] = remaining_tokens
+        state.sampling_params = sampling_params
+        adapted_request = self._adapted_request(
+            turn_request,
+            engine_prompt=engine_prompts[0],
+            processed_messages=processed_messages,
+            sampling_params=sampling_params,
+            raw_request=raw_request,
+            stream=False,
+            background=False,
+            require_reasoning=processed_messages.require_reasoning,
+        )
+        if processed_messages.uses_response_template:
+            self._set_turn_parser_context(
+                turn_request, adapted_request, processed_messages
+            )
+
+        final_res = None
+        async for res in self.tokenizer_manager.generate_request(
+            adapted_request, raw_request
+        ):
+            final_res = res
+        if final_res is None:
+            raise RuntimeError(
+                f"built-in web tools produced no output, rid={turn_request.request_id}"
+            )
+
+        turn_tokens = state.add_turn(final_res.get("meta_info") or {})
+        text = final_res.get("text", "")
+        # _reject_web_tool_request refuses output logprobs upfront, so no turn
+        # here carries any.
+        items = self._make_response_output_items(
+            turn_request,
+            self._settle_response_template_stop(
+                text, state.finish_reason, turn_request, text
+            ),
+            tokenizer,
+            output_logprobs=None,
+            require_reasoning=processed_messages.require_reasoning,
+            output_ids=final_res.get("output_ids"),
+            finish_reason=state.finish_reason,
+        )
+        return items, turn_tokens
+
+    async def _collect_web_tool_response(
+        self,
+        request: ResponsesRequest,
+        turns: AsyncGenerator[Any, None],
+        *,
+        state: _WebToolState,
+        tool_adapter,
+        request_metadata: RequestResponseMetadata,
+    ) -> Union[ResponsesResponse, ORJSONResponse]:
+        output_items = []
+        state.stream_owner = await self._claim_response_id(request)
+        try:
+            async for item in turns:
+                if not _is_pending_web_search(item):
+                    output_items.append(item)
+        except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
+            return self._web_tool_error_response(request, e)
+        else:
+            return await self._finish_web_tool_response(
+                request,
+                state=state,
+                output_items=output_items,
+                tool_adapter=tool_adapter,
+                request_metadata=request_metadata,
+            )
+        finally:
+            self._release_response_claim(request.request_id, state.stream_owner)
+
+    async def _stream_web_tool_response(
+        self,
+        request: ResponsesRequest,
+        turns: AsyncGenerator[Any, None],
+        *,
+        state: _WebToolState,
+        tool_adapter,
+        request_metadata: RequestResponseMetadata,
+    ) -> AsyncGenerator[str, None]:
+        sequence_number = 0
+        emitted_items: list[Any] = []
+        translate_event = (
+            tool_adapter.event if tool_adapter and tool_adapter.builtins else None
+        )
+
+        def send_event(event_type: str, **fields) -> Iterator[str]:
+            """The SSE frame for one event, or nothing when the adapter drops it."""
+            nonlocal sequence_number
+            payload = {"type": event_type, "sequence_number": sequence_number, **fields}
+            if translate_event is not None:
+                # An event the adapter suppresses takes no sequence number.
+                payload = translate_event(payload)
+                if payload is None:
+                    return
+                event_type = payload["type"]
+            sequence_number += 1
+            yield f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
+
+        def lifecycle_response(status: str, output: list) -> ResponsesResponse:
+            return ResponsesResponse.from_request(
+                request,
+                state.sampling_params,
+                model_name=request.model,
+                created_time=state.created_time,
+                output=output,
+                status=status,
+                usage=None,
+            )
+
+        try:
+            # The claim is taken here, not where the generator was built: one the
+            # server never streams must leave the id to the next request.
+            state.stream_owner = await self._claim_response_id(request)
+            initial = lifecycle_response("in_progress", []).model_dump()
+            for event_type in ("response.created", "response.in_progress"):
+                for frame in send_event(event_type, response=initial):
+                    yield frame
+
+            async for item in turns:
+                for event in _web_tool_item_events(
+                    item,
+                    send_event,
+                    emitted_items,
+                    wants_summary=self._wants_reasoning_summary(request),
+                ):
+                    yield event
+        except Exception as e:
+            logger.exception(
+                "Request %s: built-in web tool stream failed", request.request_id
+            )
+            final_response = lifecycle_response("failed", emitted_items)
+            final_response.error = {
+                "code": (
+                    e.error_type
+                    if isinstance(e, ToolCallParseError)
+                    else "server_error"
+                ),
+                "message": str(e),
+            }
+            await self._store_claimed_response(
+                request, final_response, state.stream_owner
+            )
+        else:
+            final_response = await self._finish_web_tool_response(
+                request,
+                state=state,
+                output_items=emitted_items,
+                tool_adapter=tool_adapter,
+                request_metadata=request_metadata,
+            )
+        finally:
+            self._release_response_claim(request.request_id, state.stream_owner)
+        for frame in send_event(
+            f"response.{final_response.status}", response=final_response.model_dump()
+        ):
+            yield frame
+
+    async def _finish_web_tool_response(
+        self,
+        request: ResponsesRequest,
+        *,
+        state: _WebToolState,
+        output_items: list,
+        tool_adapter,
+        request_metadata: RequestResponseMetadata,
+    ) -> ResponsesResponse:
+        usage = UsageInfo(
+            prompt_tokens=state.prompt_tokens,
+            completion_tokens=state.completion_tokens,
+            total_tokens=state.prompt_tokens + state.completion_tokens,
+            reasoning_tokens=state.reasoning_tokens,
+        )
+        if self.enable_prompt_tokens_details and state.cached_tokens:
+            usage.prompt_tokens_details = PromptTokenUsageInfo(
+                cached_tokens=state.cached_tokens
+            )
+        request_metadata.final_usage_info = usage
+
+        status = self._status_from_finish_reason(state.finish_reason)
+        refused_call = state.refused_call and status == "completed"
+        response = self._build_response(
+            request,
+            state.sampling_params,
+            tool_adapter=tool_adapter,
+            model_name=request.model,
+            created_time=state.created_time,
+            output=output_items,
+            status="incomplete" if refused_call else status,
+            usage=usage,
+        )
+        if refused_call:
+            # Incomplete because a call was refused, not because output was cut.
+            response.incomplete_details = None
+        response.error = self._error_from_finish_reason(state.finish_reason) or (
+            response.error
+        )
+        await self._store_claimed_response(
+            request, response, state.stream_owner, history=response.output
+        )
+        return response
+
+    async def _claim_response_id(self, request: ResponsesRequest) -> Any:
+        """Claim this request's response id, or None when it stores nothing or
+        another request already answers under that id: only the holder stores."""
+        if not (self.enable_response_store and request.store):
+            return None
+        async with self.response_store_lock:
+            if self._is_response_id_active(request.request_id):
+                return None
+            owner = object()
+            self._active_stream_owners[request.request_id] = owner
+            return owner
+
+    async def _store_claimed_response(
+        self,
+        request: ResponsesRequest,
+        response: ResponsesResponse,
+        owner: Any,
+        *,
+        history: Optional[list] = None,
+    ) -> None:
+        """Keep a claimed response retrievable, failed ones included, unless this
+        request no longer holds that id, or the response under it was cancelled
+        or is one another request is still running."""
+        if owner is None:
+            return
+        async with self.response_store_lock:
+            stored = self.response_store.get(response.id)
+            if self._active_stream_owners.get(response.id) is not owner or (
+                stored is not None
+                and stored.status in ("queued", "in_progress", "cancelled")
+            ):
+                return
+            self.response_store[response.id] = response
+            if history is not None:
+                self._store_history(request, history)
+
+    def _release_response_claim(self, response_id: str, owner: Any) -> None:
+        """Drop a claim on a response id once the request holding it is done."""
+        if owner is not None and self._active_stream_owners.get(response_id) is owner:
+            del self._active_stream_owners[response_id]

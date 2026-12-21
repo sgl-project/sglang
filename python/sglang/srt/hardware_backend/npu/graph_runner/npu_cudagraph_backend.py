@@ -29,6 +29,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
 from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.attention.dcp import get_mla_dcp_backend
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
@@ -70,9 +71,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
-        )
-        self._enable_torch_compile = getattr(
-            cuda_graph_runner, "enable_torch_compile", False
         )
         # Reuse one device-bound worker for graph input updates.
         self._update_executor = ThreadPoolExecutor(
@@ -158,12 +156,21 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 mla_backend.forward_metadata.seq_lens_cpu_list[: runner.raw_bs]
             )
             return seq_lens + [0] * (runner.bs - len(seq_lens))
-        if forward_batch.forward_mode.is_target_verify():
-            # Only DFlash refreshes forward_metadata.seq_lens_cpu_list at
+        if forward_batch.forward_mode.is_target_verify() or (
+            forward_batch.forward_mode.is_idle()
+            and runner.model_runner.spec_algorithm.is_dflash()
+        ):
+            # DFlash and NGRAM refresh forward_metadata.seq_lens_cpu_list at
             # replay; other algorithms keep the capture-time list, so
             # recompute from the live batch as before — reading the
             # backend list there would replay stale capture-time lengths.
-            if runner.model_runner.spec_algorithm.is_dflash():
+            # The IDLE arm covers a dflash idle rank replaying the verify
+            # graph with an empty live batch; graph.update must carry the
+            # planned (non-zero) lengths.
+            if (
+                runner.model_runner.spec_algorithm.is_dflash()
+                or runner.model_runner.spec_algorithm.is_ngram()
+            ):
                 _attn = runner.attn_backend
                 _meta = getattr(_attn, "forward_metadata", None)
                 _meta_list = getattr(_meta, "seq_lens_cpu_list", None)
@@ -172,7 +179,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             if _meta_list is not None:
                 # graph.update must carry the exact KV length already
                 # computed in forward_metadata.seq_lens_cpu_list (it
-                # already includes the draft block for DFlash); do not
+                # already includes the draft block); do not
                 # recompute and double-add here.
                 seq_lens = list(_meta_list)
             else:
@@ -331,6 +338,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 bs=runner.bs,
                 raw_bs=runner.raw_bs,
                 num_tokens=runner.bs * runner.captured_req_width,
+                global_num_tokens_cpu=runner._global_num_tokens_for_graph(
+                    runner.bs * runner.captured_req_width
+                ),
                 seq_len_fill_value=runner.seq_len_fill_value,
                 capture_forward_mode=runner.capture_forward_mode,
                 is_encoder_decoder=runner.is_encoder_decoder,
@@ -344,9 +354,12 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     def prepare_capture_forward(self, model, enable_compile, **kwargs):
         """Yield the capture forward callable; restore temporary state on exit."""
         if enable_compile:
+            # fullgraph=False: holding it would mean reworking the msgspec
+            # state objects on the shared model execution path, which Dynamo
+            # cannot construct, for +0.07%..+1.25%.
             yield torch.compile(
                 torch.no_grad()(model.forward),
-                fullgraph=True,
+                fullgraph=False,
                 dynamic=False,
                 backend=get_compiler_backend("npugraph_ex"),
             )
@@ -402,6 +415,24 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
+        # Some capture callbacks call the model directly, bypassing
+        # ModelRunner.forward and its recording context. Guard both warmups and
+        # capture here, including calls that do not enter capture_session.
+        record_ctx = (
+            get_global_expert_distribution_recorder().disable_this_region()
+            if self._decode_runner.model_runner.is_draft_worker
+            else empty_context()
+        )
+        with record_ctx:
+            self._capture_one(shape_key, forward_fn, capture_inputs, post_warmup_hook)
+
+    def _capture_one(
+        self,
+        shape_key: ShapeKey,
+        forward_fn: Callable[[], Any],
+        capture_inputs: Optional[Any] = None,
+        post_warmup_hook: Optional[Callable[[], None]] = None,
+    ) -> None:
         import torch_npu  # noqa: F401  (verifies NPU availability)
 
         # Two warmups so kernels are loaded and one-time setup is paid before capture.
@@ -415,11 +446,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
         graph = torch.npu.NPUGraph()
 
-        if self._enable_torch_compile:
-            skip_guard_context = torch.compiler.set_stance(skip_guard_eval_unsafe=True)
-        else:
-            skip_guard_context = empty_context()
-
         graph_ctx: Callable[..., AbstractContextManager]
         if (
             self._memory_saver_adapter is not None
@@ -432,14 +458,11 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         else:
             graph_ctx = torch.npu.graph
 
-        with (
-            skip_guard_context,
-            graph_ctx(
-                graph,
-                pool=self._pool,
-                stream=self._capture_stream,
-                auto_dispatch_capture=True,
-            ),
+        with graph_ctx(
+            graph,
+            pool=self._pool,
+            stream=self._capture_stream,
+            auto_dispatch_capture=True,
         ):
             out = forward_fn()
 

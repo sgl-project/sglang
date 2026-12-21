@@ -68,7 +68,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.int8_utils import (
     block_dequant as int8_block_dequant,
 )
-from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.common import add_prefix, bind_or_assign
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -78,13 +78,10 @@ from sglang.srt.model_loader.utils import should_deepgemm_weight_requant_ue8m0
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.longcat_flash import LongcatFlashForCausalLM, LongcatFlashMLP
-from sglang.srt.models.utils import bind_or_assign
 from sglang.srt.runtime_context import get_parallel, get_stream
 from sglang.srt.utils import (
     BumpAllocator,
     cpu_has_amx_support,
-    get_bool_env_var,
-    get_device_sm,
     is_cpu,
     is_cuda,
     is_hip,
@@ -95,10 +92,8 @@ _is_hip = is_hip()
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_fp8_fnuz = is_fp8_fnuz()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
-_device_sm = get_device_sm()
 
 if _is_cuda:
     from sglang.kernels.ops.quantization.awq_dequantize import awq_dequantize
@@ -310,6 +305,12 @@ class LongcatFlashModelNextN(nn.Module):
 
 
 class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
+    @staticmethod
+    def own_quant_config(hf_config, quant_config):
+        if "mtp" in getattr(hf_config, "disable_quant_module", []):
+            return None
+        return quant_config
+
     def __init__(
         self,
         config: LongcatFlashConfig,
@@ -317,11 +318,7 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
     ) -> None:
         nn.Module.__init__(self)
         self.config = config
-        self.quant_config = (
-            None
-            if "mtp" in getattr(config, "disable_quant_module", [])
-            else quant_config
-        )
+        self.quant_config = self.own_quant_config(config, quant_config)
         self.model = LongcatFlashModelNextN(config, self.quant_config)
         self.lm_head = ParallelLMHead(
             config.vocab_size,
@@ -404,6 +401,14 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
                             weight_block_size,
                             torch.bfloat16,
                         )
+                elif _is_npu:
+                    # NPU MLA BMMs consume BF16 derived weights with scales applied.
+                    w = block_quant_dequant(
+                        weight,
+                        weight_scale,
+                        weight_block_size,
+                        torch.bfloat16,
+                    )
                 else:
                     w, scale = block_quant_to_tensor_quant(
                         weight, weight_scale, weight_block_size
@@ -533,6 +538,8 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
             self.config.q_lora_rank is not None
         )
         cached_a_proj = {} if fuse_qkv_a_proj else None
+        cached_indexer_weights_proj = {}
+        indexer_weights_proj_name = "model.mtp.layers.0.self_attn.indexer.weights_proj"
 
         nextn_layer_prefix = "model.layers.0"
         nextn_spec_weight_names = [
@@ -579,7 +586,9 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
             weight_names_mapping.update(
                 {
                     "model.mtp.layers.0.self_attn.indexer.wq_b.weight": "layers.0.self_attn.indexer.wq_b.weight",
+                    "model.mtp.layers.0.self_attn.indexer.wq_b.weight_scale_inv": "layers.0.self_attn.indexer.wq_b.weight_scale_inv",
                     "model.mtp.layers.0.self_attn.indexer.wk.weight": "layers.0.self_attn.indexer.wk.weight",
+                    "model.mtp.layers.0.self_attn.indexer.wk.weight_scale_inv": "layers.0.self_attn.indexer.wk.weight_scale_inv",
                     "model.mtp.layers.0.self_attn.indexer.k_norm.weight": "layers.0.self_attn.indexer.k_norm.weight",
                     "model.mtp.layers.0.self_attn.indexer.weights_proj.weight": "layers.0.self_attn.indexer.weights_proj.weight",
                 }
@@ -591,6 +600,33 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
             for name, loaded_weight in weights:
                 if ".mtp." not in name:
                     continue
+                if _is_npu and name.startswith(indexer_weights_proj_name + "."):
+                    suffix = name.removeprefix(indexer_weights_proj_name + ".")
+                    if suffix == "weight_scale_inv" or (
+                        suffix == "weight"
+                        and loaded_weight.dtype
+                        in (
+                            torch.float8_e4m3fn,
+                            torch.float8_e4m3fnuz,
+                        )
+                    ):
+                        # The NPU indexer keeps weights_proj in FP32, including
+                        # when the MTP checkpoint serializes it as block-FP8.
+                        cached_indexer_weights_proj[suffix] = loaded_weight
+                        if not {"weight", "weight_scale_inv"}.issubset(
+                            cached_indexer_weights_proj
+                        ):
+                            continue
+                        loaded_weight = block_quant_dequant(
+                            cached_indexer_weights_proj["weight"],
+                            cached_indexer_weights_proj["weight_scale_inv"],
+                            self.quant_config.weight_block_size,
+                            params_dict[
+                                "model.decoder.self_attn.indexer.weights_proj.weight"
+                            ].dtype,
+                        )
+                        cached_indexer_weights_proj.clear()
+                        name = indexer_weights_proj_name + ".weight"
                 if name in weight_names_mapping:
                     name = weight_names_mapping[name]
                 if name.startswith("layers.0"):
@@ -722,6 +758,11 @@ class LongcatFlashForCausalLMNextN(LongcatFlashForCausalLM):
                         )
             for future in concurrent.futures.as_completed(futures):
                 future.result()
+        if cached_indexer_weights_proj:
+            raise ValueError(
+                "Incomplete FP8 MTP indexer.weights_proj checkpoint: "
+                "both weight and weight_scale_inv are required"
+            )
         self.post_load_weights()
 
 

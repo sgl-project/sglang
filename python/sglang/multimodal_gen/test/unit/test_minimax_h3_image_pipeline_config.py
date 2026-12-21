@@ -36,6 +36,15 @@ from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
+@pytest.fixture(autouse=True)
+def cpu_config_policy(monkeypatch):
+    # These admission tests must not inherit the test runner's GB10 memory policy.
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image.current_platform",
+        SimpleNamespace(is_cuda=lambda: False, is_rocm=lambda: False),
+    )
+
+
 def normalized_args(**overrides):
     # ServerArgs dataclass defaults without __post_init__ (no model load, no GPU
     # probe), then the sglang backend, the image pipeline config and every
@@ -94,6 +103,27 @@ def test_image_deployment_has_no_cfg_parallel():
     deployment = MiniMaxH3ImagePipelineConfig().get_model_deployment_config()
     assert not deployment.supports_cfg_parallel
     assert not deployment.auto_enable_cfg_parallel
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"component_attention_backends": {"transformer": "fp8_fa_sm120"}},
+        {"attention_backend": "fp8_fa_sm120"},
+    ],
+)
+def test_image_config_preserves_explicit_fp8_attention(override, dense_backend):
+    args = normalized_args(**override)
+    if dense_backend is not AttentionBackendEnum.FA:
+        with pytest.raises(ValueError, match="requires dense FlashAttention"):
+            args.pipeline_config.validate_server_args(args)
+        return
+    args.pipeline_config.validate_server_args(args)
+    assert args.component_attention_backends["transformer"] == "fp8_fa_sm120"
+
+    args.ring_degree = 2
+    with pytest.raises(ValueError, match="Ring parallelism requires FlashAttention"):
+        args.pipeline_config.validate_server_args(args)
 
 
 @pytest.mark.parametrize(
@@ -228,7 +258,7 @@ def test_registry_resolves_image_release_paths(model_path, monkeypatch):
     monkeypatch.setattr(
         registry,
         "maybe_download_model_index",
-        lambda _: {"_class_name": "MiniMaxH3ImagePipeline"},
+        lambda _, *, revision=None: {"_class_name": "MiniMaxH3ImagePipeline"},
     )
     assert registry.get_non_diffusers_pipeline_name(model_path) is None
     info = registry.get_model_info(model_path, backend="sglang")
@@ -241,7 +271,9 @@ def test_registry_keeps_minimax_h3_cache_paths(monkeypatch):
     monkeypatch.setattr(
         registry,
         "maybe_download_model_index",
-        lambda _: pytest.fail("MiniMax-H3 is resolved without model_index.json"),
+        lambda _, *, revision=None: pytest.fail(
+            "MiniMax-H3 is resolved without model_index.json"
+        ),
     )
     path = "/cache/hub/models--MiniMaxAI--MiniMax-H3/snapshots/revision"
     assert registry.get_model_info(path, backend="sglang").pipeline_cls is (

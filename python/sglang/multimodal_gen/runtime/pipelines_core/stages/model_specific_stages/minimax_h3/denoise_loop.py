@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import torch
 
@@ -30,6 +30,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     set_forward_context,
+)
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+    _plan_key as _adaln_plan_key,
 )
 
 MINIMAX_H3_IMGVID_COND_TIMESTEP = 0.999
@@ -189,6 +192,13 @@ def _build_local_embedding_layout(
     }
 
 
+class _StepTimesteps(NamedTuple):
+    unique: torch.Tensor
+    inverse_indices: torch.Tensor
+    block_combined_indices: torch.Tensor
+    fp32_bits: tuple[int, ...]
+
+
 class MiniMaxH3DenoiseBranch:
     """Static per-branch state: packed layout + fixed forward kwargs.
 
@@ -202,7 +212,7 @@ class MiniMaxH3DenoiseBranch:
     def __init__(
         self,
         *,
-        packed: dict[str, torch.Tensor],
+        packed: dict[str, Any],
         text_embeddings: torch.Tensor,
         token_tags: torch.Tensor,
         device: torch.device,
@@ -329,6 +339,12 @@ class MiniMaxH3DenoiseBranch:
                 "cu_seqlens_q": cu.to(device),
                 "cu_seqlens_q_host": tuple(int(value) for value in cu.tolist()),
                 "max_seqlen_q": int(cu[1]),
+                # Host metadata describes the global sequence reconstructed
+                # by Ulysses, not this rank's token shard. Keep text length
+                # for layout provenance; MindIE's video_spans mode uses
+                # txt_len=0 and treats everything outside spans as dense.
+                "txt_len": text_len,
+                "video_spans": packed.get("video_spans"),
             },
             "refiner_packed_seq_params": {
                 "cu_seqlens_q": torch.tensor(
@@ -348,7 +364,7 @@ class MiniMaxH3DenoiseBranch:
         *,
         video_rows: torch.Tensor,
         audio_rows: torch.Tensor,
-        step_timesteps: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        step_timesteps: _StepTimesteps,
         adaln_slot: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         x = self.x_buffer
@@ -371,14 +387,14 @@ class MiniMaxH3DenoiseBranch:
             audio_x[0].index_copy_(
                 0, self.audio_target_seq_idx, audio_rows[self.audio_target_slice]
             )
-        unique_timesteps, inverse_indices, block_combined_indices = step_timesteps
         kwargs = {
             **self.static_kwargs,
             "x": x,
             "audio_x": audio_x,
-            "unique_timesteps": unique_timesteps,
-            "inverse_indices": inverse_indices,
-            "block_combined_indices": block_combined_indices,
+            "unique_timesteps": step_timesteps.unique,
+            "adaln_timestep_bits": step_timesteps.fp32_bits,
+            "inverse_indices": step_timesteps.inverse_indices,
+            "block_combined_indices": step_timesteps.block_combined_indices,
         }
         if adaln_slot is not None:
             # Device scalar, never a Python int: an int would key one breakable
@@ -395,7 +411,7 @@ class MiniMaxH3DenoiseBranch:
         audio_ref_cond_timestep: float,
         inverse_indices_by_pattern: dict[tuple[int, ...], torch.Tensor],
         block_combined_by_pattern: dict[tuple[int, ...], torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> _StepTimesteps:
         """Build step-local timestep and AdaLN index tensors.
 
         Packed-sequence timestep semantics: non-media rows (text and padding)
@@ -422,7 +438,7 @@ class MiniMaxH3DenoiseBranch:
                 fill_groups.append((seq_idx, len(candidates)))
                 candidates.append(float(value))
         unique_cpu, slot_to_unique = torch.unique(
-            torch.tensor(candidates, dtype=torch.float32),
+            torch.tensor(candidates, dtype=torch.float32, device="cpu"),
             sorted=True,
             return_inverse=True,
         )
@@ -445,7 +461,12 @@ class MiniMaxH3DenoiseBranch:
                 alpha=MINIMAX_H3_ADALN_MODALITY_NUM,
             )
             block_combined_by_pattern[pattern] = block_combined
-        return unique_cpu.to(device), inverse_indices, block_combined
+        return _StepTimesteps(
+            unique_cpu.to(device),
+            inverse_indices,
+            block_combined,
+            tuple(unique_cpu.view(torch.int32).tolist()),
+        )
 
     def prepare_timestep_plan(
         self,
@@ -457,7 +478,7 @@ class MiniMaxH3DenoiseBranch:
         # True: condition rows keep ``imgvid_cond_noise_aug`` on every step
         # instead of ``max(t, imgvid_cond_noise_aug)``.
         pin_imgvid_cond: bool = False,
-    ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    ) -> list[_StepTimesteps]:
         """Stage every step's packed timestep state before denoising."""
         if len(video_timesteps) != len(audio_timesteps):
             raise ValueError("video/audio timestep plans must have equal length")
@@ -499,6 +520,9 @@ def minimax_h3_denoise_loop(
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
     rollout_ctx=None,
     renoise_generator: torch.Generator | None = None,
+    on_denoised: Callable[[int, torch.Tensor], None] | None = None,
+    adaln_prewarm_sigmas_video: Sequence[float] | None = None,
+    adaln_prewarm_sigmas_audio: Sequence[float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -511,6 +535,9 @@ def minimax_h3_denoise_loop(
     independently testable with a plain callable. ``renoise_generator``
     switches both modalities from the Euler blend to the few-step re-noising
     update, drawing each step's fresh noise from it, video rows first.
+    ``on_denoised`` receives each step's video target rows of the denoised
+    estimate (the updated rows where the update keeps no estimate), valid
+    only until the next step.
     """
     if len(sigmas_video) != len(sigmas_audio):
         raise ValueError("video/audio sigma schedules must have equal length")
@@ -581,10 +608,43 @@ def minimax_h3_denoise_loop(
         imgvid_cond_noise_aug=float(imgvid_cond_noise_aug_for_inference),
         audio_ref_cond_noise_aug=float(audio_cond_noise_aug_for_inference),
     )
-    # Every step's timesteps are settled by now. Rebuilding AdaLN reads all
-    # 24.2 GiB of adaln_proj whatever is missing, so fill the whole request in
-    # one pass here instead of topping up step by step inside the loop.
-    adaln_plan_slots = model.prepare_adaln_plans([entry[0] for entry in timestep_plan])
+    # Every step's timesteps are settled by now. Rebuilding AdaLN streams all
+    # adaln_proj layers whatever is missing, so fill the whole request (or
+    # during warmup, the full default serving schedule too) in one pass when it
+    # fits the GPU slab, or chunk in windows of <= max_plans for longer
+    # schedules so VRAM stays O(1) bounded.
+    all_step_plans = [entry[0] for entry in timestep_plan]
+    adaln_cache = getattr(model, "adaln_cache", None)
+    online_cache = (
+        adaln_cache
+        if adaln_cache is not None and adaln_cache.weight_files is not None
+        else None
+    )
+    chunk_plans = online_cache.max_plans if online_cache is not None else None
+    adaln_plan_slots: torch.Tensor | None = None
+    if (
+        online_cache is not None
+        and adaln_prewarm_sigmas_video is not None
+        and adaln_prewarm_sigmas_audio is not None
+        and len(adaln_prewarm_sigmas_video) == len(adaln_prewarm_sigmas_audio)
+        and len(adaln_prewarm_sigmas_video) >= 2
+    ):
+        prewarm_plan = positive.prepare_timestep_plan(
+            video_timesteps=[1.0 - float(s) for s in adaln_prewarm_sigmas_video[:-1]],
+            audio_timesteps=[1.0 - float(s) for s in adaln_prewarm_sigmas_audio[:-1]],
+            imgvid_cond_noise_aug=float(imgvid_cond_noise_aug_for_inference),
+            audio_ref_cond_noise_aug=float(audio_cond_noise_aug_for_inference),
+        )
+        combined_plans = all_step_plans + [entry[0] for entry in prewarm_plan]
+        if len({_adaln_plan_key(t) for t in combined_plans}) <= online_cache.max_plans:
+            prepared_slots = model.prepare_adaln_plans(combined_plans)
+            adaln_plan_slots = (
+                None if prepared_slots is None else prepared_slots[:num_steps]
+            )
+    chunked_adaln = chunk_plans is not None and num_steps > chunk_plans
+    if adaln_plan_slots is None and not chunked_adaln:
+        adaln_plan_slots = model.prepare_adaln_plans(all_step_plans)
+    chunk_slots: torch.Tensor | None = None
 
     # match the scheduler's device-fp32 math once, then reuse one denoised
     # scratch per modality instead of allocating intermediates every step
@@ -607,6 +667,18 @@ def minimax_h3_denoise_loop(
         video_target = video_rows[video_target_slice]
         rollout_ctx.collector.record_initial(video_target.detach().clone())
     for step in range(num_steps):
+        if chunked_adaln:
+            assert chunk_plans is not None
+            chunk_offset = step % chunk_plans
+            if chunk_offset == 0:
+                chunk_slots = model.prepare_adaln_plans(
+                    all_step_plans[step : step + chunk_plans]
+                )
+            step_adaln_slot = None if chunk_slots is None else chunk_slots[chunk_offset]
+        else:
+            step_adaln_slot = (
+                None if adaln_plan_slots is None else adaln_plan_slots[step]
+            )
         step_cm = step_profiler(step) if step_profiler is not None else nullcontext()
         with step_cm:
             s_v = sigmas_video[step]
@@ -619,11 +691,9 @@ def minimax_h3_denoise_loop(
                 video_rows=video_rows,
                 audio_rows=audio_rows,
                 step_timesteps=timestep_plan[step],
-                adaln_slot=(
-                    None if adaln_plan_slots is None else adaln_plan_slots[step]
-                ),
+                adaln_slot=step_adaln_slot,
             )
-            if attn_metadata is not None:
+            if attn_metadata is not None and hasattr(attn_metadata, "current_timestep"):
                 attn_metadata.current_timestep = step
             if model_forward is None and attn_metadata is not None:
                 forward_cm: AbstractContextManager = set_forward_context(
@@ -683,6 +753,13 @@ def minimax_h3_denoise_loop(
                         sigma_ratio=video_sigma_ratios[step],
                         one_minus_sigma_ratio=video_one_minus_sigma_ratios[step],
                         denoised_scratch=video_denoised_scratch,
+                    )
+                if on_denoised is not None:
+                    on_denoised(
+                        step,
+                        video_target
+                        if rollout_ctx is not None or renoise_generator is not None
+                        else video_denoised_scratch,
                     )
 
                 audio_target = audio_rows[audio_target_slice]

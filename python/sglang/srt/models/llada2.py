@@ -54,18 +54,15 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.moe import (
-    get_deepep_mode,
-    get_moe_a2a_backend,
-)
+from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-from sglang.srt.layers.moe.token_dispatcher import DeepEPDispatcher
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     TopK,
     capture_routed_experts_if_allowed,
 )
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -79,16 +76,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.utils import (
-    apply_qk_norm,
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-    is_non_idle_and_non_empty,
-)
+from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import LazyValue, is_cuda, is_npu
 
-LoraConfig = None
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -120,7 +111,7 @@ def _require_block_routing_simulated_experts_compatibility() -> None:
         )
 
 
-def _require_block_routing_runner_compatibility(experts, top_k: int) -> None:
+def _require_block_routing_runner_compatibility(experts) -> None:
     backend = experts.runner_backend
     if backend is None:
         # Direct standard/local-ID kernels consume the block router's materialized output.
@@ -419,7 +410,7 @@ def block_topk_triton(
 split_qkv_rmsnorm_rope_pos_cache_half_npu = None
 if _is_npu:
     try:
-        from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope_pos_cache_half_npu import (
+        from sgl_kernel_npu.operators.norm import (
             split_qkv_rmsnorm_rope_pos_cache_half_npu,
         )
     except (ImportError, OSError):
@@ -517,6 +508,7 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer_id = layer_id
         self.alt_stream = alt_stream
         self.tp_size = get_parallel().tp_size
@@ -637,7 +629,6 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
             renormalize=self.norm_topk_prob,
             use_grouped_topk=self.use_grouped_topk,
             num_expert_group=self.num_expert_group,
-            # num_fused_shared_experts=self.num_fused_shared_experts,
             topk_group=self.topk_group,
             correction_bias=self.correction_bias,
             scoring_func=self.score_function,
@@ -663,7 +654,7 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
             routing_method_type=self.experts.routing_method_type,
         )
         if self.use_block_routing:
-            _require_block_routing_runner_compatibility(self.experts, self.top_k)
+            _require_block_routing_runner_compatibility(self.experts)
         # shared expert
         if config.num_shared_experts is not None:
             if hasattr(config, "moe_shared_expert_intermediate_size"):
@@ -685,20 +676,6 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
                 )
                 else "tp",
             )
-        # dispatcher
-        if get_moe_a2a_backend().is_deepep():
-            self.deepep_dispatcher = DeepEPDispatcher(
-                group=get_parallel().tp_group.device_group,
-                router_topk=self.top_k,
-                permute_fusion=True,
-                num_experts=self.num_experts,
-                num_local_experts=config.num_experts // self.tp_size,
-                hidden_size=config.hidden_size,
-                params_dtype=config.torch_dtype,
-                deepep_mode=get_deepep_mode(),
-                async_finish=True,  # TODO
-                return_recv_hook=True,
-            )
 
     def forward(
         self,
@@ -706,8 +683,8 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
         forward_batch: Optional[ForwardBatch] = None,
     ) -> torch.Tensor:
         if (
-            not get_moe_a2a_backend().is_deepep()
-            and not get_moe_a2a_backend().is_ascend_ops()
+            not self.moe_a2a_backend.is_deepep()
+            and not self.moe_a2a_backend.is_ascend_ops()
         ):
             return self.forward_normal(hidden_states)
         else:
@@ -960,6 +937,7 @@ class LLaDA2MoeAttention(nn.Module):
             layer_id=layer_id,
             attn_type=AttentionType.ENCODER_ONLY,
             prefix=add_prefix("attn", prefix),
+            rotary_emb=self.rotary_emb,
         )
 
         self.alt_stream = alt_stream
@@ -996,7 +974,7 @@ class LLaDA2MoeAttention(nn.Module):
                 ),
                 rope_dim=self.rotary_dim,
             )
-            can_fuse_set_kv = False
+            rope_positions = None
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             if self.use_qk_norm:
@@ -1008,31 +986,8 @@ class LLaDA2MoeAttention(nn.Module):
                     head_dim=self.head_dim,
                     alt_stream=self.alt_stream,
                 )
-            can_fuse_set_kv = (
-                self.head_dim == self.rotary_emb.rotary_dim
-                and enable_fused_set_kv_buffer(forward_batch)
-            )
-            q, k = self.rotary_emb(
-                positions,
-                q,
-                k,
-                fused_set_kv_buffer_arg=(
-                    create_fused_set_kv_buffer_arg(
-                        value=v,
-                        layer=self.attn,
-                        forward_batch=forward_batch,
-                    )
-                    if can_fuse_set_kv
-                    else None
-                ),
-            )
-        context_layer = self.attn(
-            q,
-            k,
-            v,
-            forward_batch,
-            save_kv_cache=not can_fuse_set_kv,
-        )
+            rope_positions = positions
+        context_layer = self.attn(q, k, v, forward_batch, positions=rope_positions)
         attn_output, _ = self.dense(context_layer)
         return attn_output
 
@@ -1160,8 +1115,6 @@ class LLaDA2MoeModel(nn.Module):
         else:
             self.word_embeddings = PPMissingLayer()
 
-        self.embedding_dropout = torch.nn.Dropout(config.embedding_dropout)
-
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
             lambda idx, prefix: LLaDA2MoeBlock(
@@ -1231,6 +1184,11 @@ def _prepare_llada2_language_weights(
             name = "lm_head." + name.removeprefix("model.lm_head.")
 
         expert_prefix, separator, projection_name = name.rpartition(".")
+        parameter_name = "weight"
+        # Fused FP8 block scales multiply the codes, as weight_scale_inv does.
+        if projection_name.endswith("_scale"):
+            projection_name = projection_name.removesuffix("_scale")
+            parameter_name = "weight_scale_inv"
         is_fused_expert = (
             separator
             and expert_prefix.endswith(".mlp.experts")
@@ -1247,7 +1205,7 @@ def _prepare_llada2_language_weights(
             )
         for expert_id in range(num_experts):
             yield (
-                f"{expert_prefix}.{expert_id}.{projection_name}.weight",
+                f"{expert_prefix}.{expert_id}.{projection_name}.{parameter_name}",
                 loaded_weight[expert_id],
             )
 
@@ -1364,8 +1322,6 @@ class LLaDA2MoeModelLM(nn.Module):
                 and self.config.norm_head
                 and "lm_head.weight" in name
             ):
-                import torch.nn.functional as F
-
                 loaded_weight = F.normalize(loaded_weight, dim=0, p=2, eps=1e-7)
 
             for param_name, weight_name, shard_id in stacked_params_mapping:

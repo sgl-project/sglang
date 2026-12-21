@@ -7,6 +7,8 @@
 #include <ATen/cpu/vec/functional.h>
 #include <ATen/cpu/vec/vec.h>
 
+#include "common.h"
+
 namespace {
 
 using namespace at::vec;
@@ -90,6 +92,24 @@ inline void store_from_float_ext<at::Half>(at::Half* out, const Vectorized<float
 #define CVT_BF16_TO_FP32(a) _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(a), 16))
 
 #define CVT_FP16_TO_FP32(a) _mm512_cvtph_ps(a)
+
+template <CpuIsa isa>
+inline __m128i cvtfp32_fp8e4m3(__m512 values) {
+  static_assert(isa == CpuIsa::AMX);
+  return at::vec::cvtfp32_fp8e4m3(values);
+}
+
+#if defined(CPU_CAPABILITY_AVX10_2)
+template <>
+__attribute__((target("avx10.2"))) inline __m128i cvtfp32_fp8e4m3<CpuIsa::AVX10_2>(__m512 values) {
+  __m256i rounded_to_zero = _mm512_cvtps_ph(values, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+  __mmask16 inexact = _mm512_cmp_ps_mask(values, _mm512_cvtph_ps(rounded_to_zero), _CMP_NEQ_OQ);
+  __m256i rounded_to_odd = _mm256_or_si256(rounded_to_zero, _mm256_maskz_set1_epi16(inexact, 1));
+  return _mm256_cvtph_hf8(_mm256_castsi256_ph(rounded_to_odd));
+}
+#endif
+
+#define CVT_FP32_TO_FP8(values) cvtfp32_fp8e4m3<isa>((values))
 
 // this doesn't handle NaN.
 inline __m512bh cvt_e4m3_bf16_intrinsic_no_nan(__m256i fp8_vec) {
@@ -311,6 +331,131 @@ inline void quantize_row_int8<at::BFloat16>(
   As = scale;
 }
 #endif
+
+// Asymmetric per-token uint8 quantization: maps [min(0, min_k A[k]), max(0, max_k A[k])] -> [0, 255]
+// with integer zero-point Azp in [0, 255] so A[k] ~= As * (Aq[k] - Azp).
+template <typename scalar_t>
+inline void quantize_row_uint8_asym(
+    uint8_t* __restrict__ Aq, float& As, int32_t& Azp, const scalar_t* __restrict__ A, int64_t K, float eps = 1e-7f) {
+  float min_val = 0.f;
+  float max_val = 0.f;
+  for (int64_t k = 0; k < K; ++k) {
+    const float val = static_cast<float>(A[k]);
+    min_val = std::min(min_val, val);
+    max_val = std::max(max_val, val);
+  }
+
+  const float range = std::max(max_val - min_val, eps);
+  const float scale = range / 255.0f;
+  const float inv_scale = 255.0f / range;
+  const int32_t zp = static_cast<int32_t>(std::clamp(std::nearbyint(-min_val * inv_scale), 0.0f, 255.0f));
+  const float zp_f = static_cast<float>(zp);
+
+  for (int64_t k = 0; k < K; ++k) {
+    const float q = std::nearbyint(static_cast<float>(A[k]) * inv_scale + zp_f);
+    Aq[k] = static_cast<uint8_t>(std::clamp(static_cast<int32_t>(q), 0, 255));
+  }
+  As = scale;
+  Azp = zp;
+}
+
+#if defined(CPU_CAPABILITY_AVX512)
+template <typename scalar_t>
+inline void quantize_row_uint8_asym_avx512(
+    uint8_t* __restrict__ Aq, float& As, int32_t& Azp, const scalar_t* __restrict__ A, int64_t K, float eps) {
+  __m512 vmin0 = _mm512_setzero_ps();
+  __m512 vmin1 = _mm512_setzero_ps();
+  __m512 vmax0 = _mm512_setzero_ps();
+  __m512 vmax1 = _mm512_setzero_ps();
+
+  int64_t k = 0;
+  for (; k + 32 <= K; k += 32) {
+    __m512i va = _mm512_loadu_si512((const void*)(A + k));
+    __m512 va0, va1;
+    if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+      va0 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 0));
+      va1 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 1));
+    } else {
+      va0 = CVT_FP16_TO_FP32(_mm512_extracti32x8_epi32(va, 0));
+      va1 = CVT_FP16_TO_FP32(_mm512_extracti32x8_epi32(va, 1));
+    }
+    vmin0 = _mm512_min_ps(vmin0, va0);
+    vmin1 = _mm512_min_ps(vmin1, va1);
+    vmax0 = _mm512_max_ps(vmax0, va0);
+    vmax1 = _mm512_max_ps(vmax1, va1);
+  }
+  float min_val = _mm512_reduce_min_ps(_mm512_min_ps(vmin0, vmin1));
+  float max_val = _mm512_reduce_max_ps(_mm512_max_ps(vmax0, vmax1));
+  for (; k < K; ++k) {
+    const float val = static_cast<float>(A[k]);
+    min_val = std::min(min_val, val);
+    max_val = std::max(max_val, val);
+  }
+
+  const float range = std::max(max_val - min_val, eps);
+  const float scale = range / 255.0f;
+  const float inv_scale = 255.0f / range;
+  const int32_t zp = static_cast<int32_t>(std::clamp(std::nearbyint(-min_val * inv_scale), 0.0f, 255.0f));
+  const float zp_f = static_cast<float>(zp);
+  const __m512 vd = _mm512_set1_ps(inv_scale);
+  const __m512 vzp = _mm512_set1_ps(zp_f);
+  const __m512i vzero = _mm512_setzero_si512();
+
+  k = 0;
+  for (; k + 32 <= K; k += 32) {
+    __m512i va = _mm512_loadu_si512((const void*)(A + k));
+    __m512 va0, va1;
+    if constexpr (std::is_same_v<scalar_t, at::BFloat16>) {
+      va0 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 0));
+      va1 = CVT_BF16_TO_FP32(_mm512_extracti32x8_epi32(va, 1));
+    } else {
+      va0 = CVT_FP16_TO_FP32(_mm512_extracti32x8_epi32(va, 0));
+      va1 = CVT_FP16_TO_FP32(_mm512_extracti32x8_epi32(va, 1));
+    }
+    va0 = _mm512_roundscale_ps(_mm512_fmadd_ps(va0, vd, vzp), (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    va1 = _mm512_roundscale_ps(_mm512_fmadd_ps(va1, vd, vzp), (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    __m512i vi0 = _mm512_max_epi32(_mm512_cvtps_epi32(va0), vzero);
+    __m512i vi1 = _mm512_max_epi32(_mm512_cvtps_epi32(va1), vzero);
+    __m128i i0 = _mm512_cvtusepi32_epi8(vi0);
+    __m128i i1 = _mm512_cvtusepi32_epi8(vi1);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(Aq + k), _mm256_set_m128i(i1, i0));
+  }
+  for (; k < K; ++k) {
+    const float q = std::nearbyint(static_cast<float>(A[k]) * inv_scale + zp_f);
+    Aq[k] = static_cast<uint8_t>(std::clamp(static_cast<int32_t>(q), 0, 255));
+  }
+  As = scale;
+  Azp = zp;
+}
+
+template <>
+inline void quantize_row_uint8_asym<at::BFloat16>(
+    uint8_t* __restrict__ Aq, float& As, int32_t& Azp, const at::BFloat16* __restrict__ A, int64_t K, float eps) {
+  quantize_row_uint8_asym_avx512<at::BFloat16>(Aq, As, Azp, A, K, eps);
+}
+
+template <>
+inline void quantize_row_uint8_asym<at::Half>(
+    uint8_t* __restrict__ Aq, float& As, int32_t& Azp, const at::Half* __restrict__ A, int64_t K, float eps) {
+  quantize_row_uint8_asym_avx512<at::Half>(Aq, As, Azp, A, K, eps);
+}
+#endif
+
+template <typename scalar_t>
+inline void quantize_row_uint8_asym_grouped(
+    uint8_t* __restrict__ Aq,
+    float* __restrict__ As,
+    int32_t* __restrict__ Azp,
+    const scalar_t* __restrict__ A,
+    int64_t K,
+    int64_t group_size,
+    float eps = 1e-7f) {
+  int64_t kb = 0;
+  for (int64_t k0 = 0; k0 < K; k0 += group_size, ++kb) {
+    const int64_t len = std::min(group_size, K - k0);
+    quantize_row_uint8_asym<scalar_t>(Aq + k0, As[kb], Azp[kb], A + k0, len, eps);
+  }
+}
 
 // transpose utils
 // taken from my PR in ggml: https://github.com/ggml-org/llama.cpp/pull/8998

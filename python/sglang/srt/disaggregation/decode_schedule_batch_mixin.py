@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import logging
-from http import HTTPStatus
 from typing import TYPE_CHECKING, List
 
 import torch
@@ -9,11 +7,10 @@ import torch
 from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
+from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.utils.device import async_h2d
-
-logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.overlap_utils import FutureMap
@@ -69,8 +66,21 @@ class ScheduleBatchDisaggregationDecodeMixin:
                 # a decode-side prefix shorter than the prefill report must not
                 # subtract from cached_tokens.
                 delta = max(0, pre_len - req.already_computed)
-                req.cached_tokens += delta
-                req.cached_tokens_device += delta
+                if delta:
+                    storage_end = req.fulfilled_storage_hit_len(pre_len)
+                    storage = storage_end - req.fulfilled_storage_hit_len(
+                        pre_len - delta
+                    )
+                    host_tail = min(delta, req.host_loaded_length)
+                    # An L3 hit can also be part of this request's host load.
+                    storage_in_host = storage_end - req.fulfilled_storage_hit_len(
+                        pre_len - host_tail
+                    )
+                    host = host_tail - storage_in_host
+                    req.cached_tokens += delta
+                    req.cached_tokens_device += delta - host - storage
+                    req.cached_tokens_host += host
+                    req.cached_tokens_storage += storage
                 req.already_computed = seq_len
             req.is_retracted = False
             pre_lens.append(pre_len)
@@ -101,17 +111,16 @@ class ScheduleBatchDisaggregationDecodeMixin:
         self.extend_input_logprob_token_ids = None
         self.multimodal_inputs = [r.multimodal_inputs for r in reqs]
 
-        # Build sampling info
-        self.sampling_info = SamplingBatchInfo.from_schedule_batch(
-            self,
-            self.model_config.vocab_size,
+        # Per-request sampling state is built at each launch.
+        self.sampling_info = SamplingBatchInfo(
+            vocab_size=self.model_config.vocab_size, device=self.device
         )
 
     def process_prebuilt(
         self: ScheduleBatch,
         future_map: FutureMap,
     ):
-        """Assign the buffered last input id to schedule batch"""
+        """Relay the last committed token, including on repeated admission."""
         last_tokens: List[int] = []
         for req in self.reqs:
             last_tokens.append(req.output_ids[-1])
@@ -119,28 +128,7 @@ class ScheduleBatchDisaggregationDecodeMixin:
             if req.swa_branching_seqlen is not None:
                 req.swa_branching_seqlen = None
             checkpoint_kv_cache(req, self.tree_cache)
-            if req.grammar is not None:
-                # FIXME: this try-except block is for handling unexpected xgrammar issue.
-                try:
-                    # if it is not None, then the grammar is from a retracted request, and we should not
-                    # accept the token as it's already accepted
-                    if req.grammar.current_token is None:
-                        req.grammar.accept_token(req.output_ids[-1])
-                except ValueError as e:
-                    from sglang.srt.managers.req_types import FINISH_ABORT
-
-                    # Grammar accept_token can raise ValueError if the token is not in the grammar.
-                    # This can happen if the grammar is not set correctly or the token is invalid.
-                    # Use request_finish (not finish_outside_step) so that process_batch_result_prebuilt
-                    # handles the release via update_finish_state -> release_kv_cache in one place.
-                    error_message = f"Grammar accept_token failed for req {req.rid} with token {req.output_ids[-1]}: {e}"
-                    req.request_finish(
-                        FINISH_ABORT(error_message, HTTPStatus.INTERNAL_SERVER_ERROR)
-                    )
-                req.grammar.finished = req.finished()
-        last_tokens_tensor = async_h2d(
-            last_tokens, dtype=torch.int64, device=self.device
-        )
+        last_tokens_tensor = direct_load_back_ints_to_device(last_tokens, self.device)
 
         spec_info = self.spec_algorithm.build_disagg_draft_input(
             self,
