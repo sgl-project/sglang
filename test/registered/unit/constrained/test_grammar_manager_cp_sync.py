@@ -595,7 +595,8 @@ class TestGrammarCpSync(unittest.TestCase):
         )
         self.assertEqual(retired, [rejected2])
         self.assertEqual(queued, [])
-        self.assertEqual(mgr._pp_agreed_rejected_reqs, {})
+        self.assertFalse(rejected2.pp_agreed_grammar_rejected)
+        self.assertFalse(mgr.should_retire_rejected(rejected2))
 
     def test_pp1_single_rank_exception_caches_to_match_pp0_admission_path(self):
         """If PP0 already cached a schema and PP1 fails without recovery
