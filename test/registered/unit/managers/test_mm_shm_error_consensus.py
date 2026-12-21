@@ -26,6 +26,7 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
 )
 from sglang.srt.managers.mm_utils import (  # noqa: E402
     ShmPointerMMData,
+    _wrap_shm_or_inline,
     strip_mm_features_for_pp_relay,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
@@ -292,14 +293,34 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
         self.assertIsInstance(good.mm_inputs, MultimodalProcessorOutput)
 
     def test_pipeline_relay_preserves_rejection(self):
+        from sglang.srt.managers import io_struct
+
         bad, good = _vision_request(256), _vision_request()
         good.mm_inputs.mm_items[0].hash = 7
         self._finalize([bad, good])
         relayed = strip_mm_features_for_pp_relay([bad, good])
-        self._finalize(relayed)
-        self.assertIsInstance(relayed[0].mm_inputs, MMInputsProcessError)
-        self.assertIsInstance(relayed[1].mm_inputs, MultimodalProcessorOutput)
-        self.assertIsNone(relayed[1].mm_inputs.mm_items[0].feature)
+        expected_msg = relayed[0].mm_inputs.message
+
+        with (
+            get_context().override_server_args(
+                _model_config=SimpleNamespace(is_multimodal=True)
+            ),
+            patch.object(io_struct, "_USE_PICKLE_IPC", True),
+            patch("pickle.dumps", side_effect=AssertionError),
+            patch("pickle.loads", side_effect=AssertionError),
+        ):
+            wire = io_struct.request_batch_wire()
+            raw = wire.dumps(relayed)
+            received = wire.loads(raw)
+            for req in received:
+                req.unwrap_pickle_fields()
+
+        self._finalize(received)
+        self.assertIsInstance(received[0].mm_inputs, MMInputsProcessError)
+        self.assertEqual(received[0].mm_inputs.message, expected_msg)
+        self.assertIsInstance(received[1].mm_inputs, MultimodalProcessorOutput)
+        self.assertIsNone(received[1].mm_inputs.mm_items[0].feature)
+        self.assertEqual(received[1].mm_inputs.mm_items[0].hash, 7)
 
 
 class TestShmStorageOwnership(unittest.TestCase):
@@ -318,6 +339,24 @@ class TestShmStorageOwnership(unittest.TestCase):
                 del left, right, first, second
                 gc.collect()
                 self.assertTrue(torch.equal(view, source[:, ::2, ::2]))
+
+
+class TestInlineFallbackSize(CustomTestCase):
+    def test_exhausted_shm_sends_each_view_at_its_logical_size(self):
+        """Inline fallback must not pickle the whole batch storage per image."""
+        batch = torch.arange(16 * 1024, dtype=torch.float32).reshape(16, 1024)
+        compact = torch.ones(1024)
+        with patch(
+            "sglang.srt.managers.mm_utils.ShmPointerMMData",
+            side_effect=OSError("No space left on device"),
+        ):
+            inline = [_wrap_shm_or_inline(row) for row in batch.unbind(0)]
+            self.assertIs(_wrap_shm_or_inline(compact), compact)
+
+        logical_nbytes = 1024 * batch.element_size()
+        for row, sent in zip(batch.unbind(0), inline):
+            self.assertTrue(torch.equal(sent, row))
+            self.assertLess(len(pickle.dumps(sent)), 2 * logical_nbytes)
 
 
 class TestShmPointerFailureCleanup(CustomTestCase):
@@ -488,6 +527,61 @@ class TestModelSpecificDataShmWrap(CustomTestCase):
         self.assertLess(crop.untyped_storage().nbytes(), 1024, "must be a small view")
         self.assertEqual(after - before, 1, "only the feature segment is allocated")
         self.assertTrue(bool((crop == 0).all()))
+
+        from sglang.srt.managers import io_struct
+        from sglang.srt.utils.media_wire import MediaDecoder, encode_media
+
+        req = io_struct.TokenizedGenerateReqInput(
+            rid="ocr-placeholder",
+            input_text="",
+            input_ids=array("q", [1]),
+            input_embeds=None,
+            mm_inputs=UnlimitedOCRV2ProcessorOutput(mm_items=[item]),
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=0,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+        )
+        with (
+            get_context().override_server_args(
+                _model_config=SimpleNamespace(is_multimodal=True)
+            ),
+            patch.object(io_struct, "_USE_PICKLE_IPC", True),
+        ):
+            req.wrap_pickle_fields()
+            sock_bytes = io_struct.msgpack_encode(req)
+            self.assertLess(len(sock_bytes), 4096)
+            sock_req = io_struct.msgpack_decode(sock_bytes)
+
+            prep_bytes = io_struct.PreparedRequestBatchWire.dumps([sock_req])
+            self.assertLess(len(prep_bytes), 4096)
+            (prep_req,) = io_struct.PreparedRequestBatchWire.loads(prep_bytes)
+            prep_req.unwrap_pickle_fields()
+
+            relay_bytes = io_struct.RequestBatchWire.dumps([prep_req])
+            self.assertLess(len(relay_bytes), 4096)
+            (relay_req,) = io_struct.RequestBatchWire.loads(relay_bytes)
+            relay_req.unwrap_pickle_fields()
+
+            for decoded_req in (prep_req, relay_req):
+                restored_crop = decoded_req.mm_inputs.mm_items[0].model_specific_data[
+                    "images_crop"
+                ]
+                self.assertEqual(tuple(restored_crop.shape), (1, 1, 3, 1024, 1024))
+                self.assertEqual(restored_crop.dtype, torch.float32)
+                self.assertEqual(restored_crop.stride(), (0, 0, 0, 0, 0))
+                self.assertLess(restored_crop.untyped_storage().nbytes(), 1024)
+                self.assertTrue(bool((restored_crop == 0).all()))
+
+        media_bytes = encode_media(crop)
+        self.assertLess(len(media_bytes), 1024)
+        media_crop = MediaDecoder().decode(media_bytes)
+        self.assertEqual(tuple(media_crop.shape), (1, 1, 3, 1024, 1024))
+        self.assertEqual(media_crop.stride(), (0, 0, 0, 0, 0))
+        self.assertLess(media_crop.untyped_storage().nbytes(), 1024)
 
     def test_real_crops_are_not_treated_as_placeholders(self):
         self._gate(True)

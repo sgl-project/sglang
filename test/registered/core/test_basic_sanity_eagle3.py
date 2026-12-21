@@ -1,4 +1,4 @@
-"""Stage-a basic sanity with EAGLE3 spec decoding enabled. Mirrors
+"""Basic sanity with EAGLE3 spec decoding enabled. Mirrors
 test_basic_sanity.py with the spec-decoding path active."""
 
 import unittest
@@ -24,8 +24,8 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=111, stage="base-a", runner_config="1-gpu-small")
-register_amd_ci(est_time=200, suite="base-a-test-1-gpu-small-amd")
+register_cuda_ci(est_time=111, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=200, suite="extra-a-test-1-gpu-small-amd")
 # backend-specific: SAIL EAGLE3 kernels, decode graphs, and device-timer occupancy.
 register_ppu_ci(est_time=350, suite="extra-test-1-gpu-ppu")
 

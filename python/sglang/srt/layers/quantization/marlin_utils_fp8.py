@@ -7,9 +7,7 @@ import torch
 
 from sglang.srt.layers.quantization.marlin_utils import (
     USE_FP32_REDUCE_DEFAULT,
-    check_moe_marlin_supports_layer,
     marlin_make_workspace,
-    marlin_moe_permute_scales,
     marlin_permute_scales,
     should_use_atomic_add_reduce,
 )
@@ -194,146 +192,102 @@ def prepare_fp8_layer_for_marlin(
 
 
 def prepare_moe_fp8_layer_for_marlin(
-    layer: torch.nn.Module, weight_block_size: list[int], scale_dtype: torch.dtype
+    layer: torch.nn.Module,
+    weight_block_size: list[int],
+    scale_dtype: torch.dtype,
+    scales: str = "weight_scale_inv",
 ) -> None:
-    """Repack block-quantized FP8 experts for W8A16 Marlin MoE.
+    """Repack FP8 experts and float/E8M0 scales for W8A16 Marlin MoE.
 
-    Takes float8_e4m3fn ``w13_weight`` [E, 2N, K] and ``w2_weight`` [E, K, N]
-    with float32 ``*_weight_scale_inv`` [E, ceil(n / block_n), k / block_k].
-    Each block scale becomes a group-``block_k`` scale on every output channel
-    of its block, in ``scale_dtype`` (the activation dtype) with the FP8
-    exponent bias folded in, as for dense FP8 Marlin. Gate/up rows keep their
-    [gate; up] order.
+    Scales have shape ``[E, ceil(n / block_n), k / block_k]``, ``[E]``, or
+    ``[E, S]`` (size-1 axes broadcast). Falls back to 32-wide K groups when
+    either stage has < 2 ``block_k`` groups, since 1 group hits the kernel's
+    post-K-loop path where folded FP8 bias underflows.
     """
     block_n, block_k = weight_block_size
+    weights = {name: getattr(layer, f"{name}_weight").data for name in ("w13", "w2")}
+    scale_tensors = {
+        name: getattr(layer, f"{name}_{scales}").data for name in ("w13", "w2")
+    }
+    single_k_scale = all(s.dim() < 3 or s.shape[2] == 1 for s in scale_tensors.values())
+    group_k = 128 if single_k_scale else block_k
+    if any(w.shape[2] % group_k or w.shape[2] < 2 * group_k for w in weights.values()):
+        group_k = 32
+    if group_k not in (32, 128):
+        raise ValueError(
+            f"FP8 Marlin MoE kernels take 32- or 128-wide K groups, got {group_k}"
+        )
 
     def repack(
-        weight: torch.Tensor, scale_inv: torch.Tensor
+        weight: torch.Tensor, scale: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         num_experts, size_n, size_k = weight.shape
         if weight.dtype != torch.float8_e4m3fn:
             raise ValueError(f"FP8 Marlin MoE needs float8_e4m3fn, got {weight.dtype}")
-        if size_k % block_k or size_n % 64:
+        if scale.dtype in (torch.uint8, torch.float8_e8m0fnu):
+            scale = scale.view(torch.float8_e8m0fnu)
+        if scale.dim() < 3:
+            scale = scale.reshape(num_experts, -1, 1)
+        rows, cols = scale.shape[1:]
+        groups = size_k // group_k
+        groups_per_scale = groups if cols == 1 else block_k // group_k
+        expected_rows = -(-size_n // block_n)
+        # Kernel tiles N by 128.
+        if (
+            size_k % group_k
+            or (cols > 1 and block_k % group_k)
+            or cols * groups_per_scale != groups
+            or rows not in (1, expected_rows)
+            or size_n % 128
+        ):
             raise ValueError(
-                f"FP8 Marlin MoE needs k % {block_k} == 0 and n % 64 == 0, "
-                f"got [n, k] = [{size_n}, {size_k}]"
+                f"FP8 Marlin MoE needs k % {block_k} == 0 (% 32 with one scale "
+                f"along k), n % 128 == 0, and 1 or {expected_rows} scale rows, "
+                f"got [n, k] = [{size_n}, {size_k}] with [{rows}, {cols}] scales"
             )
-        scales = torch.empty(
-            (num_experts, size_k // block_k, size_n),
-            dtype=scale_dtype,
-            device=weight.device,
+        # Fold the bias in FP32 and cast on the compact checkpoint scales before
+        # repeating them along K and N so tiny scales survive and work stays minimal.
+        folded = fp8_fused_exponent_bias_into_scales(
+            scale.float(), output_dtype=scale_dtype
+        )
+        if not folded.isfinite().all():
+            raise ValueError(
+                f"FP8 Marlin MoE scales leave the {scale_dtype} range once the FP8 "
+                "exponent bias is folded in"
+            )
+        marlin_scales = torch.empty(
+            (num_experts, groups, size_n), dtype=scale_dtype, device=weight.device
         )
         for e in range(num_experts):
-            # [ceil(n / block_n), k / block_k] -> [k / block_k, n]
-            group_scales = scale_inv[e].T.repeat_interleave(block_n, dim=1)
-            scales[e] = fp8_fused_exponent_bias_into_scales(
-                marlin_permute_scales(
-                    s=group_scales[:, :size_n].to(scale_dtype),
-                    size_k=size_k,
-                    size_n=size_n,
-                    group_size=block_k,
-                )
+            # [rows, cols] -> [k / group_k, n]
+            group_scales = (
+                folded[e]
+                .T.repeat_interleave(groups_per_scale, dim=0)
+                .repeat_interleave(size_n if rows == 1 else block_n, dim=1)
             )
-        return _repack_moe_fp8_weight_for_marlin(weight), scales
+            marlin_scales[e] = marlin_permute_scales(
+                s=group_scales[:, :size_n],
+                size_k=size_k,
+                size_n=size_n,
+                group_size=group_k,
+            )
+        return _repack_moe_fp8_weight_for_marlin(weight), marlin_scales
 
-    w13, w13_scale = repack(layer.w13_weight.data, layer.w13_weight_scale_inv.data)
-    w2, w2_scale = repack(layer.w2_weight.data, layer.w2_weight_scale_inv.data)
-    layer.w13_weight = torch.nn.Parameter(w13, requires_grad=False)
-    layer.w2_weight = torch.nn.Parameter(w2, requires_grad=False)
-    layer.w13_weight_scale = torch.nn.Parameter(w13_scale, requires_grad=False)
-    layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
-    del layer.w13_weight_scale_inv
-    del layer.w2_weight_scale_inv
-
-
-def marlin_fp8_scales_to_bf16(
-    scales: torch.Tensor, *, name: str = "scales"
-) -> torch.Tensor:
-    """Compensate before the BF16 cast to preserve tiny scales."""
-    scales = scales.to(torch.float32)
-    if not bool(torch.isfinite(scales).all()):
-        raise ValueError(f"FP8 Marlin {name} must be finite")
-    limit = torch.finfo(torch.bfloat16).max / _FP8_SCALE_COMPENSATION[torch.bfloat16]
-    largest = float(scales.abs().amax()) if scales.numel() else 0.0
-    if largest > limit:
-        raise ValueError(
-            f"FP8 Marlin {name} exceed the BF16 range after exponent compensation: "
-            f"largest absolute scale {largest:.4g} > {limit:.6g}"
+    # Repack both stages before mutating the layer.
+    repacked = {
+        name: repack(weights[name], scale_tensors[name]) for name in ("w13", "w2")
+    }
+    for name, (qweight, marlin_scales) in repacked.items():
+        setattr(
+            layer, f"{name}_weight", torch.nn.Parameter(qweight, requires_grad=False)
         )
-    return fp8_fused_exponent_bias_into_scales(scales, output_dtype=torch.bfloat16)
-
-
-def marlin_moe_fp8_channel_scales(scales: torch.Tensor) -> torch.Tensor:
-    """[E, N, 1] per-output-row scales as Marlin's [E, 1, N] channel-wise groups."""
-    return scales.reshape(scales.shape[0], 1, -1)
-
-
-def marlin_moe_fp8_tensor_scales(scales: torch.Tensor, *, size_n: int) -> torch.Tensor:
-    """Repeat each expert or shard scale over its own output channels."""
-    scales = scales.to(torch.float32)
-    if scales.ndim == 1:
-        scales = scales[:, None]
-    experts, shards = scales.shape
-    return scales.repeat_interleave(size_n // shards, dim=1).reshape(experts, 1, size_n)
-
-
-def marlin_moe_fp8_block_scales(
-    scales: torch.Tensor, *, size_n: int, block_n: int
-) -> torch.Tensor:
-    """Expand block scales along N into Marlin [E, K / block_k, N] order."""
-    scales = scales.transpose(1, 2).repeat_interleave(block_n, dim=2)
-    return scales[:, :, :size_n].contiguous()
-
-
-def marlin_moe_mxfp8_scales(scales: torch.Tensor) -> torch.Tensor:
-    """[E, N, K / 32] E8M0 bytes as [E, K / 32, N] FP32 values 2 ** (e - 127)."""
-    return scales.view(torch.float8_e8m0fnu).float().transpose(1, 2).contiguous()
-
-
-def marlin_fp8_moe_group_size(
-    w13_scales: torch.Tensor,
-    w2_scales: torch.Tensor,
-    *,
-    hidden_size: int,
-    intermediate_size: int,
-) -> int:
-    """Use multiple K groups so Marlin scales before the MMA,
-    avoiding underflow from the E4M3 exponent shift.
-    """
-    present = [
-        size_k // scales.shape[1]
-        for scales, size_k in (
-            (w13_scales, hidden_size),
-            (w2_scales, intermediate_size),
+        if scales != "weight_scale":
+            delattr(layer, f"{name}_{scales}")
+        setattr(
+            layer,
+            f"{name}_weight_scale",
+            torch.nn.Parameter(marlin_scales, requires_grad=False),
         )
-        if scales.shape[1] > 1
-    ]
-    group_size = min(present) if present else 128
-    # The MoE kernel instantiates E4M3 weights for these group sizes only.
-    if group_size not in (32, 128):
-        raise NotImplementedError(
-            f"the Marlin FP8 MoE kernels take 32- or 128-wide K groups, got {group_size}"
-        )
-    if group_size == 128 and not all(
-        k % 128 == 0 and k >= 256 for k in (hidden_size, intermediate_size)
-    ):
-        group_size = 32
-    return group_size
-
-
-def marlin_fp8_scales_at_group(
-    scales: torch.Tensor, *, size_k: int, group_size: int
-) -> torch.Tensor:
-    """Expand scales from [E, groups, N] to the kernel's K group width."""
-    groups = size_k // group_size
-    if scales.shape[1] == groups:
-        return scales
-    if groups % scales.shape[1] == 0:
-        return scales.repeat_interleave(groups // scales.shape[1], dim=1)
-    raise ValueError(
-        f"{scales.shape[1]} K groups over {size_k} cannot be served with "
-        f"{group_size}-wide groups"
-    )
 
 
 def check_lora_marlin_fp8_moe_layer(
@@ -349,95 +303,6 @@ def check_lora_marlin_fp8_moe_layer(
             "--moe-runner-backend lora_marlin serves FP8 MoE experts without expert "
             "biases, and this layer has them"
         )
-
-
-def repack_moe_fp8_layer_for_marlin(
-    layer: torch.nn.Module,
-    layout: str,
-    *,
-    scales: str = "weight_scale",
-    block_n: int | None = None,
-) -> None:
-    converted = []
-    for name in ("w13", "w2"):
-        scale = getattr(layer, f"{name}_{scales}")
-        size_n = getattr(layer, f"{name}_weight").shape[1]
-        match layout:
-            case "block":
-                converted.append(
-                    marlin_moe_fp8_block_scales(scale, size_n=size_n, block_n=block_n)
-                )
-            case "mxfp8":
-                converted.append(marlin_moe_mxfp8_scales(scale))
-            case "channel":
-                converted.append(marlin_moe_fp8_channel_scales(scale))
-            case "tensor":
-                converted.append(marlin_moe_fp8_tensor_scales(scale, size_n=size_n))
-            case _:
-                raise ValueError(f"unknown FP8 weight-scale layout {layout!r}")
-    prepare_moe_fp8_layer_for_lora_marlin(
-        layer,
-        w13_scales=converted[0],
-        w2_scales=converted[1],
-    )
-
-
-def prepare_moe_fp8_layer_for_lora_marlin(
-    layer: torch.nn.Module,
-    *,
-    w13_scales: torch.Tensor,
-    w2_scales: torch.Tensor,
-) -> None:
-    """Repack E4M3 weights and FP32 [E, groups, N] scales for Marlin W8A16."""
-    hidden_size = layer.w13_weight.shape[2]
-    intermediate_size = layer.w2_weight.shape[2]
-    group_size = marlin_fp8_moe_group_size(
-        w13_scales,
-        w2_scales,
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-    )
-    w13_scales = marlin_fp8_scales_at_group(
-        w13_scales, size_k=hidden_size, group_size=group_size
-    )
-    w2_scales = marlin_fp8_scales_at_group(
-        w2_scales, size_k=intermediate_size, group_size=group_size
-    )
-    # The kernel tiles N in 128s; without a gate, gate/up N is the intermediate size.
-    if (
-        not check_moe_marlin_supports_layer(layer, group_size)
-        or layer.w13_weight.shape[1] % 128
-    ):
-        raise ValueError(
-            "this FP8 MoE layer does not satisfy the Marlin constraints: "
-            "hidden_size % 128 == 0, intermediate_size % "
-            f"{max(64, group_size)} == 0 (% 128 without a gate), SiLU/SiTU or ReLU2 "
-            "without router weights on the input"
-        )
-    stages = (("w13", w13_scales), ("w2", w2_scales))
-    # Validate both scale tensors before modifying either expert weight.
-    converted = {
-        name: marlin_fp8_scales_to_bf16(scales, name=f"{name} scales")
-        for name, scales in stages
-    }
-    for name, scales in converted.items():
-        weight = getattr(layer, f"{name}_weight")
-        _, size_n, size_k = weight.shape
-        qweight = _repack_moe_fp8_weight_for_marlin(weight)
-        marlin_scales = marlin_moe_permute_scales(
-            s=scales, size_k=size_k, size_n=size_n, group_size=group_size
-        )
-        setattr(
-            layer, f"{name}_weight", torch.nn.Parameter(qweight, requires_grad=False)
-        )
-        setattr(
-            layer,
-            f"{name}_weight_scale",
-            torch.nn.Parameter(marlin_scales, requires_grad=False),
-        )
-    for stale in ("w13_weight_scale_inv", "w2_weight_scale_inv"):
-        if hasattr(layer, stale):
-            delattr(layer, stale)
 
 
 def pack_fp8_to_int32(

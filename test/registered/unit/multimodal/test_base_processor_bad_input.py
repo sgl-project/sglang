@@ -12,10 +12,12 @@ import asyncio
 import base64
 import binascii
 import io
+import threading
 import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import requests
 from PIL import Image
@@ -149,9 +151,13 @@ class TestBadInputDoesNotLeakMedia(CustomTestCase):
     def test_encoder_redacts_decoder_details(self):
         from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
         from sglang.srt.disaggregation.encoder.server import BadRequestError
+        from sglang.srt.multimodal.encoder_preprocessing import (
+            EncoderMediaProcessorConfig,
+        )
 
         processor = object.__new__(EncoderPreprocessor)
         processor.use_image_processor_gpu = False
+        processor.encoder_media_processor_config = EncoderMediaProcessorConfig()
         with (
             patch(
                 "sglang.srt.disaggregation.encoder.preprocessor.load_image",
@@ -207,6 +213,173 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
                         image_data=[Image.new("RGB", (8, 8))],
                     )
                 )
+
+    def test_glm_v_requires_placeholders_only_for_real_images(self):
+        """Reject dropped images while accepting video-only batch items."""
+        import torch
+
+        from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
+
+        processor = object.__new__(Glm4vImageProcessor)
+        processor.hf_config = SimpleNamespace()
+        processor.IMAGE_TOKEN = "<|image|>"
+        processor._processor = SimpleNamespace()
+        processor.video_config = {}
+        processor.skip_tokenizer_init = False
+        processor.mm_tokens = MultimodalSpecialTokens(
+            image_token="<|image|>",
+            image_token_id=99,
+            video_token="<|video|>",
+            video_token_id=100,
+        ).build(None)
+        image = Image.new("RGB", (8, 8))
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as processor.io_executor,
+            patch.object(
+                processor,
+                "process_and_combine_mm_data_async",
+                new=AsyncMock(
+                    return_value=([], torch.tensor([100]), SimpleNamespace())
+                ),
+            ),
+            patch(
+                "sglang.srt.multimodal.processors.glm4v.MRotaryEmbedding.get_rope_index_glm4v",
+                return_value=(torch.zeros(3, 1, 1), torch.zeros(1)),
+            ),
+        ):
+            with self.subTest("real image without a placeholder"):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"Received 1 image\(s\), but the prompt has no <\|image\|>",
+                ):
+                    asyncio.run(
+                        processor.process_mm_data_async(
+                            image_data=[image, None],
+                            input_text="Describe this image.",
+                            request_obj=SimpleNamespace(video_data=None),
+                        )
+                    )
+
+            with self.subTest("video-only batch item"):
+                output = asyncio.run(
+                    processor.process_mm_data_async(
+                        image_data=[None],
+                        input_text="Describe this video: <|video|>",
+                        request_obj=SimpleNamespace(
+                            video_data=[{"format": "processor_output"}]
+                        ),
+                    )
+                )
+                self.assertEqual(output.input_ids, [100])
+
+
+class TestFailedInputIsReportedWithoutWaiting(CustomTestCase):
+    """An invalid input fails the request without waiting for a slow one."""
+
+    def _load(self, load_mm_data):
+        release = threading.Event()
+
+        def load_single_item(cls, data, modality, *args, **kwargs):
+            if data == "bad":
+                raise ValueError("bad image")
+            release.wait(30)
+            return Image.new("RGB", (8, 8))
+
+        processor = object.__new__(_LoaderStub)
+        tokens = MultimodalSpecialTokens(image_token="<img>").build(None)
+
+        async def load():
+            return await asyncio.wait_for(
+                load_mm_data(
+                    processor,
+                    prompt="a <img> b <img> c",
+                    multimodal_tokens=tokens,
+                    image_data=["bad", "slow"],
+                ),
+                timeout=5,
+            )
+
+        with (
+            patch.object(
+                _LoaderStub, "_load_single_item", classmethod(load_single_item)
+            ),
+            ThreadPoolExecutor(max_workers=2) as processor.io_executor,
+        ):
+            # Release the slow worker before the pool joins it.
+            try:
+                with self.assertRaisesRegex(ValueError, "bad image"):
+                    asyncio.run(load())
+            finally:
+                release.set()
+
+    def test_placeholder_scanning_loader(self):
+        self._load(_LoaderStub.legacy_load_mm_data)
+
+    def test_fast_loader(self):
+        self._load(_LoaderStub.fast_load_mm_data)
+
+
+class TestCancelledLoadCancelsQueuedInputs(CustomTestCase):
+    """A request cancelled while it reads results after an early wake does not
+    leave its queued inputs to occupy the shared loader pool."""
+
+    def _cancel_while_reading(self, load_mm_data):
+        release = threading.Event()
+        loaded = []
+
+        def load_single_item(cls, data, modality, *args, **kwargs):
+            if data == "bad":
+                raise ValueError("bad image")
+            loaded.append(data)
+            release.wait(30)
+            return Image.new("RGB", (8, 8))
+
+        processor = object.__new__(_LoaderStub)
+        tokens = MultimodalSpecialTokens(image_token="<img>").build(None)
+
+        async def cancel_while_reading():
+            task = asyncio.create_task(
+                load_mm_data(
+                    processor,
+                    prompt="a <img> b <img> c <img> d <img>",
+                    multimodal_tokens=tokens,
+                    image_data=["slow", "bad", "slow", "queued"],
+                )
+            )
+
+            # Both workers are busy once "bad" has failed and the second "slow"
+            # started; the loader then reads the first "slow", still running.
+            async def both_slow_inputs_started():
+                while len(loaded) < 2 and not task.done():
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(both_slow_inputs_started(), timeout=10)
+            if task.done():
+                await task  # Raise the loader's own error.
+                self.fail("The load finished before both slow inputs started")
+            await asyncio.sleep(0.05)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        with (
+            patch.object(
+                _LoaderStub, "_load_single_item", classmethod(load_single_item)
+            ),
+            ThreadPoolExecutor(max_workers=2) as processor.io_executor,
+        ):
+            try:
+                asyncio.run(cancel_while_reading())
+            finally:
+                release.set()
+        self.assertEqual(loaded, ["slow", "slow"])
+
+    def test_placeholder_scanning_loader(self):
+        self._cancel_while_reading(_LoaderStub.legacy_load_mm_data)
+
+    def test_fast_loader(self):
+        self._cancel_while_reading(_LoaderStub.fast_load_mm_data)
 
 
 if __name__ == "__main__":
