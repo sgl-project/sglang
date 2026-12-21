@@ -58,6 +58,7 @@ class Attention(VisionAttention):
             projection_size=args.vision_dim,
             use_qkv_parallel=True,
             use_data_parallel=True,
+            flatten_batch=True,
             customized_position_embedding_applier=apply_vision_rotary,
         )
 
@@ -72,6 +73,7 @@ class Attention(VisionAttention):
             super()
             .forward(
                 x,
+                cu_seqlens=metadata.cu_seqlens,
                 position_embeddings=(cos, sin),
                 forward_metadata=metadata,
             )
@@ -129,10 +131,37 @@ class ViT(nn.Module):
             torch.tensor([0, x.shape[0]], dtype=torch.int32),
             x.device,
             max_seqlen=x.shape[0],
+            actual_seq_lengths_cpu=[x.shape[0]],
         )
         for block in self.blocks:
             x = block(x, cos, sin, metadata)
         return self.norm(x)
+
+    def forward_batch(self, patches, grids):
+        """Encode packed images with independent attention and 2D positions."""
+        if not patches or len(patches) != len(grids):
+            raise ValueError("Patch batches and grids must be nonempty and aligned.")
+        lengths = [h * w for h, w in grids]
+        if any(p.shape[0] != n for p, n in zip(patches, lengths)):
+            raise ValueError("Patch count must match the image grid.")
+        x = self.patch_embed(torch.cat(patches, dim=0))
+        positions = [
+            get_vision_cos_sin(h, w, self.rope_dim, self.rope_theta) for h, w in grids
+        ]
+        cos = torch.cat([p[0] for p in positions]).to(x.device)
+        sin = torch.cat([p[1] for p in positions]).to(x.device)
+        offsets = [0]
+        for length in lengths:
+            offsets.append(offsets[-1] + length)
+        metadata = prepare_vision_attention_metadata(
+            torch.tensor(offsets, dtype=torch.int32),
+            x.device,
+            max_seqlen=max(lengths),
+            actual_seq_lengths_cpu=offsets[1:],
+        )
+        for block in self.blocks:
+            x = block(x, cos, sin, metadata)
+        return list(self.norm(x).split(lengths))
 
 
 class Aligner(nn.Module):

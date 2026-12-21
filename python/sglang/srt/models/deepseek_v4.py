@@ -5061,6 +5061,10 @@ def _v41_vision_a2a_supported() -> bool:
     return backend.is_none() or (_is_cuda and backend.is_megamoe())
 
 
+# Bound the packed attention workspace for batched DeepSeek-V4.1 image encoding.
+_VIT_BATCH_PATCH_BUDGET = 8192
+
+
 class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
@@ -5245,13 +5249,43 @@ class DeepseekV4ForCausalLM(
         return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items):
-        """Return complete spans for the shared MM cache and chunk scheduler."""
-
+        """Preserve image boundaries; bound the packed vision workspace."""
+        if not items:
+            raise ValueError("DeepSeek image encoding requires at least one image.")
         spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
+        pending, grids = [], []
+
+        def finish_group():
+            if not pending:
+                return
+            if len(pending) > 1:
+                encoded = self.vision.forward_batch(pending, grids)
+            else:
+                encoded = [self.vision(p, h, w) for p, (h, w) in zip(pending, grids)]
+            for embedding, (h, w) in zip(encoded, grids):
+                features = self.aligner(embedding, h, w)
+                r = self.config.vision_downsample_ratio
+                types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
+                span = torch.empty(
+                    (len(types), self.config.hidden_size), device=device, dtype=dtype
+                )
+                span[types == 0] = self.image_start
+                span[types == 1] = features.to(dtype)
+                span[types == 2] = self.image_newline
+                span[types == 3] = self.image_end
+                spans.append(span)
+            pending.clear()
+            grids.clear()
+
         for item in items:
             item.reconstruct(device.index)
             h, w = int(item.n_vit_h), int(item.n_vit_w)
+            if (
+                pending
+                and sum(a * b for a, b in grids) + h * w > _VIT_BATCH_PATCH_BUDGET
+            ):
+                finish_group()
             pixels = torch.as_tensor(item.feature, device=device)
             plan = item.model_specific_data.get(GPU_PLAN_KEY)
             patches = (
@@ -5259,17 +5293,9 @@ class DeepseekV4ForCausalLM(
                 if plan is not None
                 else pixels.to(dtype)
             )
-            features = self.aligner(self.vision(patches, h, w), h, w)
-            r = self.config.vision_downsample_ratio
-            types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
-            span = torch.empty(
-                (len(types), self.config.hidden_size), device=device, dtype=dtype
-            )
-            span[types == 0] = self.image_start
-            span[types == 1] = features.to(dtype)
-            span[types == 2] = self.image_newline
-            span[types == 3] = self.image_end
-            spans.append(span)
+            pending.append(patches)
+            grids.append((h, w))
+        finish_group()
         return spans
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):
