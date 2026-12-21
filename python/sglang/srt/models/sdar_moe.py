@@ -287,7 +287,7 @@ class SDARMoeAttention(nn.Module):
                     layer=self.attn,
                     forward_batch=forward_batch,
                 )
-                if enable_fused_set_kv_buffer(forward_batch)
+                if enable_fused_set_kv_buffer(forward_batch, rotary_emb=self.rotary_emb)
                 else None
             ),
         )
@@ -301,7 +301,9 @@ class SDARMoeAttention(nn.Module):
             k,
             v,
             forward_batch,
-            save_kv_cache=not enable_fused_set_kv_buffer(forward_batch),
+            save_kv_cache=not enable_fused_set_kv_buffer(
+                forward_batch, rotary_emb=self.rotary_emb
+            ),
         )
         out, _ = self.o_proj(context)
         return out
