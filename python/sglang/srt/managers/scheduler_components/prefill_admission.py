@@ -1599,6 +1599,11 @@ class PrefillAdder:
         ``recompute`` the host hit is left out; ``held_locks`` keeps the prefix
         pinned after return."""
         if self._at_prefill_request_limit():
+            req.time_stats.record_admission_wait(
+                "prefill_max_requests",
+                selected_requests=len(self.can_run_list),
+                max_requests=self.prefill_max_requests,
+            )
             return _Refused(AddReqResult.OTHER)
 
         if self.chunked_req_waits:
@@ -1749,6 +1754,12 @@ class PrefillAdder:
             and self.can_run_list
             and input_tokens >= self.rem_input_tokens
         ):
+            req.time_stats.record_admission_wait(
+                "prefill_input_budget",
+                input_tokens=input_tokens,
+                remaining_input_tokens=self.rem_input_tokens,
+                selected_requests=len(self.can_run_list),
+            )
             return AddReqResult.OTHER
 
         is_chunked = False
