@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import msgspec
 import torch
@@ -31,6 +31,7 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
     verify_num_valid: torch.Tensor
     enable: torch.Tensor
     write_plans: tuple[WritePlan, ...]
+    observations: torch.Tensor | None
     # Per band, the label row of each new token, as the plan resolves it before
     # the forward; the head and the tail both write these rows.
     write_rows: tuple[torch.Tensor, ...]
@@ -63,6 +64,7 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         history_capacity: int = 0,
         enable_write_input_assert: bool = False,
         enable_info: bool = False,
+        observe_prefix: bool = True,
         token_shifts: tuple[int, ...] | None = None,
         write_req_capacity: int,
         write_entry_capacity: int,
@@ -80,6 +82,11 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         shifts = token_shifts or (0,) * num_bands
         lanes = write_req_capacity
         prefix_lens = torch.zeros(lanes, dtype=torch.int64, device=device)
+        observations = (
+            torch.empty((num_bands, lanes, 2), dtype=torch.int64, device=device)
+            if observe_prefix
+            else None
+        )
         return cls(
             req_pool_indices=torch.zeros_like(prefix_lens),
             prefix_lens=prefix_lens,
@@ -101,9 +108,24 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
                 (num_bands, 1), dtype=torch.int32, device=device
             ),
             enable=torch.ones((num_bands, 1), dtype=torch.int32, device=device),
+            observations=observations,
             write_plans=tuple(
-                WritePlan.allocate(write_req_capacity=write_req_capacity, device=device)
-                for _ in range(num_bands)
+                replace(
+                    WritePlan.allocate(
+                        write_req_capacity=write_req_capacity, device=device
+                    ),
+                    observations=(
+                        observations[i]
+                        if observations is not None and not shifts[i]
+                        else None
+                    ),
+                    prefix_lens=(
+                        prefix_lens
+                        if observations is not None and not shifts[i]
+                        else None
+                    ),
+                )
+                for i in range(num_bands)
             ),
             write_rows=tuple(
                 torch.empty(write_entry_capacity, dtype=torch.int64, device=device)
@@ -126,13 +148,15 @@ class ForwardWorkspace(msgspec.Struct, frozen=True, kw_only=True):
         history_capacity: int,
         enable_write_input_assert: bool,
         enable_info: bool,
+        observe_prefix: bool = True,
     ) -> int:
         """Count each backing allocation once, including optional diagnostics."""
         lanes, entries = write_req_capacity, write_entry_capacity
+        obs_per_band = 2 * lanes if observe_prefix else 0
         per_band = (
             ForwardChecks.allocation_bytes(lanes)
             + WritePlan.allocation_bytes(lanes)
-            + (entries) * torch.int64.itemsize
+            + (entries + obs_per_band) * torch.int64.itemsize
         )
         # Three request vectors, history offsets, saved inputs and optional state.
         shared = 3 * lanes + (lanes + 1) + 2 * entries + history_capacity

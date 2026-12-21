@@ -18,6 +18,13 @@ constexpr int64_t kReqPoolIdxPadding = 0;
 // An ID with no valid label row in this band. Never use it as a tensor index.
 constexpr int64_t kUnboundRow = -2;
 
+// Prefix observation states stored in observations[lane, 0]; nonnegative values
+// hold the sealed prefix length.
+constexpr int64_t kObsPadding = -1;
+constexpr int64_t kObsPlanned = -2;
+constexpr int64_t kObsIncomplete = -3;
+constexpr int64_t kObsStamped = -4;
+
 constexpr int kCanaryFieldsPerSlot = 4;
 constexpr int kCanaryFieldToken = 0;
 constexpr int kCanaryFieldPosition = 1;

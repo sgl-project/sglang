@@ -8,6 +8,7 @@ for _mod, _fn, _backend in (
     ("plan.offsets_kernel", "launch_plan_offsets_kernel", KernelBackend.TRITON),
     ("plan.offsets_kernel", "snapshot_stores", KernelBackend.TRITON),
     ("write", "launch_canary_write_kernel", KernelBackend.JIT),
+    ("write", "extend_prefix_host", KernelBackend.JIT),
     ("verify", "launch_canary_verify_kernel", KernelBackend.JIT),
     ("canary_info", "launch_canary_info_kernel", KernelBackend.JIT),
 ):

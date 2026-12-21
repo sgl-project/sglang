@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.ops.kv_canary.consts import (
+    OBS_INCOMPLETE,
+    OBS_PADDING,
+    OBS_PLANNED,
     REQ_POOL_IDX_PADDING,
 )
 from sglang.kernels.ops.kv_canary.plan.utils import (
@@ -37,6 +42,7 @@ def launch_plan_offsets_kernel(
     out_write_num_valid_reqs: torch.Tensor,
     swa_window_size: int,
     verify_capacity: int,
+    observations: Optional[torch.Tensor] = None,
     num_tokens: int = 2**31 - 1,
     rows: PhysicalRows | None = None,
     row_layout: torch.Tensor | None = None,
@@ -63,6 +69,16 @@ def launch_plan_offsets_kernel(
         verify_capacity=verify_capacity,
     )
 
+    if observations is not None:
+        if (
+            observations.shape != (write_req_capacity, 2)
+            or observations.dtype != torch.int64
+            or not observations.is_contiguous()
+            or observations.device != req_pool_indices.device
+        ):
+            raise ValueError(
+                "kv-canary: expected contiguous int64 observations [lanes, 2] on the plan device"
+            )
     if (rows is None) != (row_layout is None):
         raise ValueError("Expected both attention rows and a forward layout")
     if rows is not None and (
@@ -87,6 +103,7 @@ def launch_plan_offsets_kernel(
         out_verify_num_valid,
         out_verify_enable,
         out_write_num_valid_reqs,
+        observations,
         row_layout,
         ids,
         rows.indptr if rows else None,
@@ -108,6 +125,9 @@ def launch_plan_offsets_kernel(
         SWA_WINDOW=int(swa_window_size),
         VERIFY_CAPACITY=verify_capacity,
         REQ_POOL_IDX_PADDING=REQ_POOL_IDX_PADDING,
+        OBS_PADDING=OBS_PADDING,
+        OBS_PLANNED=OBS_PLANNED,
+        OBS_INCOMPLETE=OBS_INCOMPLETE,
     )
 
 
@@ -223,6 +243,7 @@ def _plan_offsets_kernel(
     out_verify_num_valid_ptr,
     out_verify_enable_ptr,
     out_write_num_valid_reqs_ptr,
+    observations,
     row_layout,
     ids,
     indptr,
@@ -246,6 +267,9 @@ def _plan_offsets_kernel(
     SWA_WINDOW: tl.constexpr,
     VERIFY_CAPACITY: tl.constexpr,
     REQ_POOL_IDX_PADDING: tl.constexpr,
+    OBS_PADDING: tl.constexpr,
+    OBS_PLANNED: tl.constexpr,
+    OBS_INCOMPLETE: tl.constexpr,
 ):
     bs_offs = tl.arange(0, BS_BLOCK)  # [BS_BLOCK]
     bs_mask = bs_offs < bs  # [BS_BLOCK] bool
@@ -310,6 +334,18 @@ def _plan_offsets_kernel(
         bs,
         VERIFY_CAPACITY,
     )
+    if observations is not None:
+        # Fresh on every replay, even if HEAD or TAIL never runs. A plan
+        # overflow disables the cached checks, so it cannot certify a lane.
+        state = tl.where(
+            invalid | (total_verify > VERIFY_CAPACITY), OBS_INCOMPLETE, OBS_PLANNED
+        )
+        tl.store(
+            observations + 2 * bs_offs,
+            tl.where(is_active, state, OBS_PADDING),
+            mask=bs_mask,
+        )
+        tl.store(observations + 2 * bs_offs + 1, 0, mask=bs_mask)
     if ids is not None:
         # Read exactly one cached ID per nonempty request. HEAD and TAIL
         # use the same layout to load the remaining labels on demand.
@@ -358,7 +394,11 @@ def _plan_offsets_kernel(
     else:
         # Explicit test plans supply their own seeds.
         seeds = tl.load(out_write_seed_slot_indices_ptr + bs_offs, bs_mask, -1)
-    use_seed = has_prefix & (write_lens > 0) & ~invalid
+    use_seed = (
+        has_prefix
+        if observations is not None
+        else has_prefix & (write_lens > 0) & ~invalid
+    )
     tl.store(
         out_write_seed_slot_indices_ptr + bs_offs,
         tl.where(use_seed, seeds, -1),

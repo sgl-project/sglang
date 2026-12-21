@@ -43,6 +43,10 @@ class WritePlan:
     write_offsets: torch.Tensor
     write_seed_slot_indices: torch.Tensor
     write_num_valid_reqs: torch.Tensor
+    # One target result per lane. Standalone write calls (e.g. fake PD)
+    # have no scheduler step to complete.
+    observations: torch.Tensor | None = None
+    prefix_lens: torch.Tensor | None = None
 
     @staticmethod
     def allocation_bytes(write_req_capacity: int) -> int:
@@ -264,6 +268,8 @@ def launch_canary_write_kernel(
         plan.write_offsets,
         plan.write_seed_slot_indices,
         plan.write_num_valid_reqs,
+        plan.observations,
+        plan.prefix_lens,
         input_ids,
         positions,
         out_cache_loc,
@@ -295,5 +301,15 @@ def _jit_canary_write_module(seal: bool) -> Module:
         cuda_files=["kv_canary/canary_write.cuh"],
         cuda_wrappers=[
             ("canary_write_step_cuda", f"canary::canary_write_step_cuda<{args}>"),
+            ("extend_prefix_host", "canary::extend_prefix_host"),
         ],
+    )
+
+
+def extend_prefix_host(tokens: torch.Tensor, digest: int, start: int) -> int:
+    """Extend the host cursor using the existing write module. No GPU work."""
+    module = _jit_canary_write_module(False)
+    return (
+        int(module.extend_prefix_host(tokens, consts.to_signed_int64(digest), start))
+        & consts.U64_MASK
     )

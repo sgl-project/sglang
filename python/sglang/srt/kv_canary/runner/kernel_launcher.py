@@ -54,6 +54,7 @@ def invoke_plan(
         out_verify_num_valid=verify_plan.verify_num_valid,
         out_verify_enable=verify_plan.enable,
         out_write_num_valid_reqs=write_plan.write_num_valid_reqs,
+        observations=write_plan.observations,
         num_tokens=out_cache_loc.numel(),
         swa_window_size=swa_window_size,
         verify_capacity=verify_plan.reference_limit,

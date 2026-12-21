@@ -18,6 +18,13 @@ TOKEN_TO_KV_SLOT_PADDING: Final[int] = 0
 # An ID with no valid label row in this band. Never use it as a tensor index.
 UNBOUND_ROW: Final[int] = -2
 
+# Prefix observation states stored in observations[lane, 0]; nonnegative values
+# hold the sealed prefix length.
+OBS_PADDING: Final[int] = -1
+OBS_PLANNED: Final[int] = -2
+OBS_INCOMPLETE: Final[int] = -3
+OBS_STAMPED: Final[int] = -4
+
 CANARY_FIELDS_PER_SLOT: Final[int] = 4
 CANARY_FIELD_TOKEN: Final[int] = 0
 CANARY_FIELD_POSITION: Final[int] = 1

@@ -181,6 +181,7 @@ class CanaryManager:
             else 0,
             enable_write_input_assert=config.enable_write_input_assert,
             enable_info=self._canary_info_buf is not None,
+            observe_prefix=not is_eagle_draft_decode,
             token_shifts=tuple(b.kv_token_id_vs_position_offset for b in self._bands),
             num_bands=len(self._bands),
             verify_capacity=launch_capacities.per_forward_verify_capacity,
@@ -209,6 +210,19 @@ class CanaryManager:
             )
             for _ in range(num_sfms)
         )
+
+    @property
+    def num_prefix_bands(self) -> int:
+        return len(self._bands)
+
+    @property
+    def prefix_generation(self) -> int:
+        return self._outer_step_counter
+
+    def prefix_result(self, before: int, lanes: int) -> torch.Tensor | None:
+        if self._workspace.observations is None or self.prefix_generation != before + 1:
+            return None
+        return self._workspace.observations[:, :lanes].contiguous()
 
     def per_forward_workspace_bytes(self) -> int:
         return self._launch_capacities.per_forward_workspace_bytes(
