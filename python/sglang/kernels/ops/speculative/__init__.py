@@ -60,29 +60,16 @@ register_op(
     "speculative.top_p_for_top_k_support", KernelBackend.TRITON, module="top_p_mass"
 )
 
-for _fn in (
-    "corrector_history_attention",
-    "corrector_context_attention",
-    "corrector_draw",
+for _mod, _fn, _caps in (
+    ("domino_corrector", "corrector_history_attention", spec.CUDA_ONLY),
+    ("domino_corrector", "corrector_context_attention", spec.CUDA_ONLY),
+    ("domino_corrector", "corrector_draw", spec.CUDA_ONLY),
+    ("domino_rollout_fused", "corrector_norm_gemm", spec.CUDA_OR_HIP),
+    ("domino_rollout_fused", "corrector_residual", spec.CUDA_OR_HIP),
+    ("domino_rollout_fused", "corrector_head_correction", spec.CUDA_OR_HIP),
 ):
-    register_op(
-        f"speculative.{_fn}",
-        KernelBackend.TRITON,
-        spec.CUDA_ONLY,
-        module="domino_corrector",
-    )
-for _fn in (
-    "corrector_norm_gemm",
-    "corrector_residual",
-    "corrector_head_correction",
-):
-    register_op(
-        f"speculative.{_fn}",
-        KernelBackend.TRITON,
-        capabilities=spec.CUDA_OR_HIP,
-        target=f"sglang.kernels.ops.speculative.domino_rollout_fused:{_fn}",
-    )
-del _fn
+    register_op(f"speculative.{_fn}", KernelBackend.TRITON, _caps, module=_mod)
+del _mod, _fn, _caps
 
 # Checked bitwise against the stock tree sampler on SM 10.x only.
 register_op(
@@ -109,7 +96,7 @@ register_op(
 register_op(
     "speculative.resolve_draft_params_by_slot_triton",
     KernelBackend.TRITON,
-    target="sglang.kernels.ops.speculative.dspark.draft_params:resolve_draft_params_by_slot_triton",
+    module="dspark.draft_params",
 )
 
 # SM100 only: multicast push-plane publish (K1), clusters and st.async (K2).
@@ -120,6 +107,13 @@ for _fn in ("dflash_local_topk", "dflash_select_walk"):
         module="dflash_select",
         capabilities=spec.CUDA_SM100_TO_SM103,
     )
+
+register_op(
+    "speculative.plan_dfly_inputs",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="dfly",
+)
 
 register_op(
     "speculative.chain_speculative_sampling_target_only_mlu",
