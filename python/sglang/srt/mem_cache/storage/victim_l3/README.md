@@ -37,7 +37,8 @@ shared directory.
    different nodes). Each rank waits up to `wait_s` seconds for `lenders` lender files, claims a slot by creating
    `claim-NNNN` in the registry, and uses its slot's share (1 / `sharers`) of every lender. A rank removes its claim on a
    clean shutdown. With no slot free, a rank takes over a claim whose holder process on the same host has exited, so a
-   server killed and restarted on the same nodes and registry gets its slots back.
+   server killed and restarted on the same nodes and registry gets its slots back. A claim records its holder's PID and
+   start time, so a newer process that reuses the PID does not keep the slot.
 
 If the tier cannot start (no lender, a failed connection, or the path check below), the server logs
 `victim_l3 disabled (...)` and serves without L3.

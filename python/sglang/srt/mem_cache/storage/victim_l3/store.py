@@ -28,7 +28,6 @@ import concurrent.futures
 import ctypes
 import logging
 import os
-import socket
 import threading
 import time
 from typing import List, Optional
@@ -56,6 +55,7 @@ from sglang.srt.mem_cache.storage.victim_l3.index import (
 from sglang.srt.mem_cache.storage.victim_l3.registry import (
     LenderInfo,
     claim_slot,
+    holder_ident,
     read_lenders,
     release_slot,
     route_ip,
@@ -274,7 +274,7 @@ class VictimL3Storage(HiCacheStorage):
     def _rank_ident(self) -> str:
         c = self.cfg
         return (
-            f"{socket.gethostname()} pid={os.getpid()} tp={c.tp_rank}/{c.tp_size} "
+            f"{holder_ident(os.getpid())} tp={c.tp_rank}/{c.tp_size} "
             f"pp={c.pp_rank}/{c.pp_size} dp={c.dp_rank} cp={c.attn_cp_rank}"
         )
 

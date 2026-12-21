@@ -30,6 +30,7 @@ from unittest import mock
 
 import msgspec
 import numpy as np
+import psutil
 import torch
 
 from sglang.srt.mem_cache.hicache_storage import (
@@ -84,6 +85,12 @@ class _DyingFile:
 
     def fileno(self):
         return self._f.fileno()
+
+
+def _psutil_start_ticks(pid: int) -> int:
+    """A process's start in clock ticks since boot, from psutil."""
+    proc = psutil.Process(pid)
+    return round((proc.create_time() - psutil.boot_time()) * os.sysconf("SC_CLK_TCK"))
 
 
 def _claim_dying_at_write(registry: str, nth: int) -> None:
@@ -535,12 +542,17 @@ class TestVictimL3Storage(unittest.TestCase):
         host = socket.gethostname()
         dead = f"{host} pid={child.pid} tp=0/1"
         me = f"{host} pid={os.getpid()} tp=0/1"
+        ticks = _psutil_start_ticks(os.getpid())
+        mine = f"{host} pid={os.getpid()} start={ticks} tp=0/1"
+        reused = f"{host} pid={os.getpid()} start={ticks + 1} tp=0/1"
         cases = (
             ("exited", dead, False, True),
             ("empty", "", False, True),
             ("empty, being taken over", "", True, False),
             ("being taken over", dead, True, False),
             ("live", me, False, False),
+            ("live, same start", mine, False, False),
+            ("PID now held by a newer process", reused, False, True),
             ("other host", f"x{host} pid={child.pid} tp=0/1", False, False),
         )
         for name, holder, marker, taken in cases:
@@ -557,6 +569,34 @@ class TestVictimL3Storage(unittest.TestCase):
                         self.assertEqual(f.read(), me)
                 with self.assertRaises(RuntimeError):
                     claim_slot(registry=d, sharers=1, ident=me)
+
+    def test_a_rank_claim_names_its_pid_and_start_time(self):
+        """The claim a rank writes names its PID and start time,
+        which a takeover needs to tell it from a newer process with that PID."""
+        with tempfile.TemporaryDirectory() as d:
+            rank = _make_backend(slot=None, registry=d, sharers=1)[0]
+            with open(os.path.join(d, "claim-0000")) as f:
+                words = f.read().split()
+            rank.close()
+        pid = os.getpid()
+        self.assertEqual(
+            words[1:3], [f"pid={pid}", f"start={_psutil_start_ticks(pid)}"]
+        )
+
+    def test_a_pid_taken_over_before_is_taken_over_again(self):
+        """Two exited holders that had the same PID at different times
+        are each taken over once:
+        the first takeover does not block the second."""
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        host = socket.gethostname()
+        me = f"{host} pid={os.getpid()} tp=0/1"
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "claim-0000")
+            for start in (100, 200):
+                with open(path, "w") as f:
+                    f.write(f"{host} pid={child.pid} start={start} tp=0/1")
+                self.assertEqual(claim_slot(registry=d, sharers=1, ident=me), 0)
 
     def test_a_rank_killed_at_any_write_leaves_no_ownerless_claim(self):
         """A rank killed at any write while claiming a free slot,

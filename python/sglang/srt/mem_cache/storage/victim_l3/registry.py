@@ -87,21 +87,47 @@ def _read_claim(path: str) -> str:
         return ""
 
 
-def _dead_local_holder_pid(ident: str) -> int:
-    # A claim reads "<host> pid=<pid> ..." (VictimL3Storage._rank_ident).
+def _start_ticks(pid: int) -> int:
+    # Clock ticks from boot to the start of pid (/proc/<pid>/stat field 22), or 0;
+    # unlike a wall-clock start time, it does not move when the clock is stepped.
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            stat = f.read()
+    except OSError:
+        return 0
+    # Field 2, the command name, may hold spaces; count fields after its ")".
+    return int(stat[stat.rindex(b")") + 2 :].split()[19])
+
+
+def holder_ident(pid: int) -> str:
+    """The start of a claim: "<host> pid=<pid> start=<ticks>".
+    With the start, a takeover tells an exited holder
+    from a live process that reuses its PID."""
+    return f"{socket.gethostname()} pid={pid} start={_start_ticks(pid)}"
+
+
+def _exited_holder_key(ident: str) -> str:
+    # The marker key of a claim whose holder on this host has exited, else "".
     words = ident.split()
-    if len(words) < 2 or words[0] != socket.gethostname():
-        return 0
-    pid = words[1].removeprefix("pid=")
-    if not words[1].startswith("pid=") or not pid.isdigit() or int(pid) <= 0:
-        return 0
+    if not words or words[0] != socket.gethostname():
+        return ""
+    fields = dict(word.split("=", 1) for word in words[1:] if "=" in word)
+    pid, start = fields.get("pid", ""), fields.get("start", "")
+    if not pid.isdigit() or int(pid) <= 0:
+        return ""
+    if not start.isdigit():
+        start = ""  # a claim of an earlier version, keyed by its PID alone
+    key = f"{pid}-{start}" if start else pid
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
-        return int(pid)
+        return key
     except PermissionError:
-        return 0
-    return 0
+        pass  # a live process of another user
+    # A live process that started at other ticks reuses the PID of an exited holder;
+    # 0 ticks means unknown.
+    now = _start_ticks(int(pid))
+    return key if start and int(start) and now and now != int(start) else ""
 
 
 def _stale_holder(path: str) -> str:
@@ -116,13 +142,13 @@ def _stale_holder(path: str) -> str:
         # An empty claim (a rank of an earlier version died mid-claim) names no holder;
         # its inode keys the marker, so each empty file is taken over once.
         return f"empty-{inode}"
-    dead = _dead_local_holder_pid(holder)
-    return str(dead) if dead else ""
+    return _exited_holder_key(holder)
 
 
 def _take_over_claim(path: str, ident: str) -> bool:
     stale = _stale_holder(path)
-    # The exclusive marker lets only one restarted rank take over each exited holder.
+    # The exclusive marker, keyed by the holder's PID and start,
+    # lets only one restarted rank take over each exited holder.
     if not stale or not _create_claim(path=f"{path}.takeover-{stale}", ident=ident):
         return False
     os.replace(_write_owner_file(path=path, ident=ident), path)
@@ -132,7 +158,8 @@ def _take_over_claim(path: str, ident: str) -> bool:
 def claim_slot(registry: str, sharers: int, ident: str) -> int:
     """Claim the lowest free slot by linking in a claim file that names its owner;
     with none free, take over an empty claim
-    or one held by an exited process on this host.
+    or one whose holder process on this host has exited,
+    including one whose PID a newer process now has.
     Every rank that shares the lenders holds one slot,
     counting prefill workers x PP stages x TP ranks,
     and slot i owns the i-th 1/sharers of each lender."""
