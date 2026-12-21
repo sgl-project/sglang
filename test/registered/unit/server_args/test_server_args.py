@@ -1774,6 +1774,78 @@ class TestInt8MambaCheckpointCompatibility(unittest.TestCase):
             ServerArgs(model_path="dummy", enable_unified_memory=True)
         )
 
+    def test_accepts_hicache_production_combinations(self):
+        """L1 INT8 checkpoint pool composes with HiCache across write_back/write_through,
+        direct/kernel IO, FP32/BF16, L3 storage, ReplaySSM, DFlash, and DCP."""
+        handle_int8_mamba_checkpoint(
+            ServerArgs(
+                model_path="dummy",
+                enable_int8_mamba_checkpoint=True,
+                enable_hierarchical_cache=True,
+                hicache_write_policy="write_back",
+                hicache_io_backend="direct",
+                hicache_mem_layout="page_first_direct",
+                hicache_storage_backend="file",
+                mamba_ssm_dtype="float32",
+                mamba_radix_cache_strategy="extra_buffer_lazy",
+                enable_linear_replayssm_spec=True,
+                tp_size=8,
+                ep_size=2,
+            )
+        )
+        handle_int8_mamba_checkpoint(
+            ServerArgs(
+                model_path="dummy",
+                enable_int8_mamba_checkpoint=True,
+                enable_hierarchical_cache=True,
+                hicache_write_policy="write_through",
+                hicache_io_backend="kernel",
+                hicache_mem_layout="page_first",
+                mamba_ssm_dtype="bfloat16",
+            )
+        )
+
+    def test_rejects_unsupported_hicache_combinations(self):
+        with self.assertRaisesRegex(ValueError, "PD disaggregation"):
+            handle_int8_mamba_checkpoint(
+                ServerArgs(
+                    model_path="dummy",
+                    enable_int8_mamba_checkpoint=True,
+                    enable_hierarchical_cache=True,
+                    disaggregation_mode="prefill",
+                )
+            )
+        with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+            handle_int8_mamba_checkpoint(
+                ServerArgs(
+                    model_path="dummy",
+                    enable_int8_mamba_checkpoint=True,
+                    enable_hierarchical_cache=True,
+                    pp_size=2,
+                )
+            )
+        with self.assertRaisesRegex(
+            ValueError, "--enable-unified-cache-external-linker"
+        ):
+            handle_int8_mamba_checkpoint(
+                ServerArgs(
+                    model_path="dummy",
+                    enable_int8_mamba_checkpoint=True,
+                    enable_unified_cache_external_linker=True,
+                )
+            )
+        with patch.dict(os.environ, {"SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT": "1"}):
+            with self.assertRaisesRegex(
+                ValueError, "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"
+            ):
+                handle_int8_mamba_checkpoint(
+                    ServerArgs(
+                        model_path="dummy",
+                        enable_int8_mamba_checkpoint=True,
+                        enable_hierarchical_cache=True,
+                    )
+                )
+
 
 class TestKV4Compatibility(unittest.TestCase):
     def setUp(self):

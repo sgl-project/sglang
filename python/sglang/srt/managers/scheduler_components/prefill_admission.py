@@ -540,6 +540,14 @@ class PrefillAdder:
             return 0
         slots = self.memory_budget.request_state_slots(req)
         if include_host_hit and req.mamba_host_hit_length > 0:
+            if (
+                isinstance(self.tree_cache, UnifiedRadixCache)
+                and self.tree_cache.supports_mamba()
+                and self.tree_cache.kv_storage().quantizes_checkpoints("mamba")
+            ):
+                # Restored INT8 checkpoints land in the separate checkpoint pool,
+                # not in the active state pool priced by memory_budget.
+                return slots
             linker = (
                 self.tree_cache.linker
                 if isinstance(self.tree_cache, UnifiedRadixCache)

@@ -934,7 +934,7 @@ class MambaComponent(TreeComponent):
         storage, sub_pool = self._state()
         return storage.quantizes_checkpoints(sub_pool)
 
-    def _alloc_int8_ckpt_slot(self) -> torch.Tensor:
+    def _alloc_int8_ckpt_slot(self) -> Optional[torch.Tensor]:
         storage, sub_pool = self._state()
         slot = storage.take_checkpoint_slot(sub_pool)
         if slot is None:
@@ -942,13 +942,22 @@ class MambaComponent(TreeComponent):
             # allocation demand reads: free one cached state outright.
             self.cache.evict(EvictParams(mamba_num=1))
             slot = storage.take_checkpoint_slot(sub_pool)
-            assert slot is not None, "Can not alloc int8 mamba checkpoint slot"
+        # In-flight HiCache transfers may temporarily lock every checkpoint
+        # slot; skip caching rather than aborting or donating the request slot.
         return slot
 
-    def _commit_int8_checkpoint(self, active_slots: torch.Tensor) -> torch.Tensor:
+    def _commit_int8_checkpoint(
+        self, active_slots: torch.Tensor
+    ) -> Optional[torch.Tensor]:
         ckpt_slot = self._alloc_int8_ckpt_slot()
+        if ckpt_slot is None:
+            return None
         storage, sub_pool = self._state()
-        storage.store_checkpoint(sub_pool, active_slots, ckpt_slot)
+        try:
+            storage.store_checkpoint(sub_pool, active_slots, ckpt_slot)
+        except Exception:
+            storage.free_checkpoints(sub_pool, ckpt_slot)
+            raise
         return ckpt_slot
 
     def _free_mamba_value(self, mamba_value: torch.Tensor) -> None:
@@ -1101,6 +1110,8 @@ class MambaComponent(TreeComponent):
                 return cache_len
             if self.quantizes_checkpoints:
                 insert_params.mamba_value = self._commit_int8_checkpoint(active_value)
+                if insert_params.mamba_value is None:
+                    return 0
             else:
                 insert_params.mamba_value = active_value
             return cache_len
@@ -1131,18 +1142,45 @@ class MambaComponent(TreeComponent):
             # Donate the mamba index to the radix cache instead of copying.
             if self.quantizes_checkpoints:
                 if self.cache.enable_mamba_extra_buffer:
-                    new_slot = self._try_alloc_mamba_slot(req)
-                    if new_slot is None:
+                    ckpt_slot = self._alloc_int8_ckpt_slot()
+                    if ckpt_slot is None:
                         insert_params.mamba_checkpoint_dropped = True
                         return 0
                     storage, sub_pool = self._state()
+                    new_slot = None
+                    try:
+                        new_slot = self._try_alloc_mamba_slot(req)
+                        if new_slot is None:
+                            storage.free_checkpoints(sub_pool, ckpt_slot)
+                            insert_params.mamba_checkpoint_dropped = True
+                            return 0
+                        keep_idx = (
+                            self.cache.req_to_token_pool.get_mamba_ping_pong_keep_idx(
+                                req
+                            )
+                        )
+                        src_active = (
+                            req.kv.mamba_ping_pong_track_buffer[keep_idx]
+                            .unsqueeze(0)
+                            .clone()
+                        )
+                        # Quantize before donating so failure preserves request ownership.
+                        storage.store_checkpoint(sub_pool, src_active, ckpt_slot)
+                    except Exception:
+                        storage.free_checkpoints(sub_pool, ckpt_slot)
+                        if new_slot is not None:
+                            storage.free_state_slots(sub_pool, new_slot)
+                        raise
                     src_active = storage.donate_tracking_slot(sub_pool, req, new_slot)
-                    mamba_value_donated = self._commit_int8_checkpoint(src_active)
+                    mamba_value_donated = ckpt_slot
                     storage.free_state_slots(sub_pool, src_active)
                 else:
                     mamba_value_donated = self._commit_int8_checkpoint(
                         req.kv.mamba_pool_idx.view(-1)
                     )
+                    if mamba_value_donated is None:
+                        insert_params.mamba_checkpoint_dropped = True
+                        return 0
             elif self.cache.enable_mamba_extra_buffer:
                 new_slot = self._try_alloc_mamba_slot(req)
                 if new_slot is None:
@@ -1298,13 +1336,15 @@ class MambaComponent(TreeComponent):
         *,
         req: Optional[Req] = None,
     ) -> PrepareLoadBackResult:
-        if (
-            req is None
-            or req.kv.holds_mamba
-            or not self.tree_core.component_has_host_value_only(
-                node_id, self.component_type
-            )
+        if req is None or not self.tree_core.component_has_host_value_only(
+            node_id, self.component_type
         ):
+            return PrepareLoadBackResult()
+        if self.quantizes_checkpoints:
+            # H->D restores into the node's INT8 checkpoint pool; the request
+            # decodes into its active slot via deferred CoW after wait_for_part.
+            return PrepareLoadBackResult(node_id=node_id)
+        if req.kv.holds_mamba:
             return PrepareLoadBackResult()
         dst = self._alloc_request_state_slot(req)
         assert dst is not None, "Cannot alloc mamba for load_back"
@@ -1320,12 +1360,30 @@ class MambaComponent(TreeComponent):
             req.kv.mamba_pool_idx = dst[0]
         return dst
 
+    def _adopt_loaded_int8_checkpoint(
+        self, req: Req, checkpoint: Optional[torch.Tensor]
+    ) -> None:
+        if checkpoint is None:
+            return
+        if req.kv.holds_mamba:
+            storage, sub_pool = self._state()
+            storage.restart_replay(sub_pool, req.kv.mamba_pool_idx.unsqueeze(0))
+        req.kv.mamba_cow_src_index = checkpoint
+        req.kv.mamba_needs_clear = False
+
     def finalize_load_back(
         self, req: Optional[Req], prep: PrepareLoadBackResult, success: bool
     ) -> None:
         if req is None:
             return
         if success:
+            if self.quantizes_checkpoints:
+                if prep.node_id is not None:
+                    checkpoint = self.tree_core.get_component_device_value(
+                        prep.node_id, self.component_type
+                    )
+                    self._adopt_loaded_int8_checkpoint(req, checkpoint)
+                return
             # A host checkpoint may have filled a slot kept from an earlier
             # match. A KV-only load must preserve a pending device copy.
             if req.mamba_host_hit_length > 0 and req.kv.holds_mamba:
@@ -1362,7 +1420,7 @@ class MambaComponent(TreeComponent):
             and node_copy.host_indices.numel() == 1
         ), "Mamba buffer load-back requires one staged checkpoint"
         prep = PrepareLoadBackResult()
-        if not req.kv.holds_mamba:
+        if not self.quantizes_checkpoints and not req.kv.holds_mamba:
             dst = self._alloc_request_state_slot(req)
             if dst is None:
                 return None
@@ -1659,17 +1717,26 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
         self.node_copy = node_copy
         self.prep = prep
         self.load_xfers = (
-            PoolTransfer(
-                name=PoolName.MAMBA,
-                host_indices=node_copy.host_indices,
-                device_indices=req.kv.mamba_pool_idx.unsqueeze(0),
-            ),
+            ()
+            if component.quantizes_checkpoints
+            else (
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    host_indices=node_copy.host_indices,
+                    device_indices=req.kv.mamba_pool_idx.unsqueeze(0),
+                ),
+            )
         )
 
     def finalize_allocation(self, success: bool) -> None:
         req = self.req
         if not success:
             self.component.finalize_load_back(req, self.prep, success=False)
+            return
+        if self.component.quantizes_checkpoints:
+            self.component._adopt_loaded_int8_checkpoint(
+                req, self.node_copy.device_indices
+            )
             return
         self.component._adopt_loaded_state(req)
 
@@ -1679,7 +1746,17 @@ class _MambaBufferLoadBackContext(BufferLoadBackContext):
     def get_redundant_device_slots(
         self, insert_result: InsertResult
     ) -> list[tuple[PoolName, torch.Tensor]]:
-        # A SWA-only repair can keep the tail's existing checkpoint.
+        # A SWA-only repair or concurrent restore can keep the tail's existing
+        # checkpoint; repoint deferred CoW before releasing the redundant slot.
         if not insert_result.mamba_exist:
             return []
+        if (
+            self.component.quantizes_checkpoints
+            and insert_result.last_device_node is not None
+        ):
+            existing = self.component.tree_core.get_component_device_value(
+                insert_result.last_device_node, self.component.component_type
+            )
+            if existing is not None:
+                self.req.kv.mamba_cow_src_index = existing
         return [(PoolName.MAMBA, self.node_copy.device_indices)]

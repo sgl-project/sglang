@@ -137,10 +137,15 @@ def _estimate_hicache_bytes(
             for buffer in info.buffer_info.buffers
         )
     if params.req_to_token_pool.holds_state_slots:
-        total += _state_pool_bytes(
-            params.token_to_kv_pool_allocator.state.pool,
-            mamba_dtype=mamba_dtype,
-        )
+        state = params.token_to_kv_pool_allocator.state
+        ckpt_pool = getattr(state, "ckpt_pool", None)
+        if ckpt_pool is not None:
+            total += ckpt_pool.mem_usage_bytes()
+        else:
+            total += _state_pool_bytes(
+                state.pool,
+                mamba_dtype=mamba_dtype,
+            )
     drafts = params.mtp_draft_device_pools
     if draft_plan is not None and draft_plan.mode == "sidecar":
         drafts = draft_plan.device_pools

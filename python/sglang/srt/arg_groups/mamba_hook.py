@@ -72,19 +72,11 @@ def handle_mamba_backend(server_args: Any):
 
 
 def handle_int8_mamba_checkpoint(server_args: Any):
-    # The host-offload path (enabled by --enable-hierarchical-cache) and
-    # custom radix-cache backends are NOT int8-aware: they would read int8
-    # checkpoint slots as bf16 active slots (wrong pool / out-of-range).
-    # Reject the combination up front rather than silently corrupting state.
     cfg = resolving_view(server_args)
     if not cfg.enable_int8_mamba_checkpoint:
         return
     if cfg.enable_hierarchical_cache:
-        raise ValueError(
-            "--enable-int8-mamba-checkpoint is not supported together with "
-            "--enable-hierarchical-cache: the host-offload path "
-            "is not int8-aware. Disable one of them."
-        )
+        _validate_int8_mamba_hicache(cfg)
     if cfg.radix_cache_backend is not None:
         raise ValueError(
             "--enable-int8-mamba-checkpoint only supports the built-in mamba "
@@ -96,11 +88,39 @@ def handle_int8_mamba_checkpoint(server_args: Any):
             "--enable-int8-mamba-checkpoint is not supported together with "
             "--enable-lmcache: LMCache is not int8-aware. Disable one of them."
         )
+    if cfg.enable_unified_cache_external_linker:
+        raise ValueError(
+            "--enable-int8-mamba-checkpoint is not supported together with "
+            "--enable-unified-cache-external-linker: external cache linkers "
+            "are not int8-aware. Disable one of them."
+        )
     if cfg.enable_unified_memory:
         raise ValueError(
             "--enable-int8-mamba-checkpoint is not supported together with "
             "--enable-unified-memory: the unified pool keeps no int8 checkpoint "
             "pool, so the flag would have no effect. Disable one of them."
+        )
+
+
+def _validate_int8_mamba_hicache(cfg: Any):
+    """Validate combinations of --enable-int8-mamba-checkpoint with HiCache."""
+    from sglang.srt.environ import envs
+
+    if cfg.disaggregation_mode != "null":
+        raise ValueError(
+            "--enable-int8-mamba-checkpoint with --enable-hierarchical-cache "
+            "does not currently support PD disaggregation."
+        )
+    if (cfg.pp_size or 1) > 1:
+        raise ValueError(
+            "--enable-int8-mamba-checkpoint with --enable-hierarchical-cache "
+            "does not currently support pipeline parallelism (pp_size > 1)."
+        )
+    if envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.get():
+        raise ValueError(
+            "--enable-int8-mamba-checkpoint is incompatible with "
+            "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT=1: host-only checkpoints "
+            "keep no GPU checkpoint slots."
         )
 
 
