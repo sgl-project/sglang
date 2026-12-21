@@ -156,6 +156,7 @@ _REPLICATED_STATE_TYPES = frozenset(
         StateType.DRAFT_RING,
         StateType.CORRECTOR_RING,
         StateType.REQUEST_ROW,
+        StateType.CACHE_ORIGIN,
     }
 )
 
@@ -2697,6 +2698,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.CORRECTOR_RING,
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
+            StateType.CACHE_ORIGIN,
             StateType.BLOCK_SCALE,
             StateType.BLOCK_SCALE_SWA,
             StateType.DSV4_C128,
@@ -2712,6 +2714,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.CORRECTOR_RING,
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
+            StateType.CACHE_ORIGIN,
             StateType.DSV4_C128,
         )
 

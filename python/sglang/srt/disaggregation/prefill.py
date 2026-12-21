@@ -373,6 +373,15 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         ]
         return state_page_indices(kv_indices_full)
 
+    def _cache_origin_payload():
+        return state_page_indices(
+            scheduler.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                scheduler.req_to_token_pool.req_to_token[
+                    req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
+                ]
+            )
+        )
+
     def _block_scale_suffix_payload():
         # Block scales follow the KV pages they describe: send only the
         # pages past the decode's cached prefix (decode_prefix_len,
@@ -468,6 +477,7 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         StateType.REQUEST_ROW: _request_row_payload,
         StateType.BLOCK_SCALE: _block_scale_suffix_payload,
         StateType.BLOCK_SCALE_SWA: _swa_payload,
+        StateType.CACHE_ORIGIN: _cache_origin_payload,
     }
     if _is_npu and isinstance(
         scheduler.token_to_kv_pool_allocator.get_kvcache(),
