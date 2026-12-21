@@ -27,6 +27,9 @@ try:
         _select_recurrent_launch_config,
         fused_sigmoid_gating_delta_rule_update,
     )
+    from sglang.kernels.ops.attention.linear.gdn_verify_lowrank_sm90 import (
+        _select_sm90_lowrank_config,
+    )
 
     KERNELS_AVAILABLE = True
 except ImportError:
@@ -627,6 +630,340 @@ def test_fused_recurrent_update_rejects_unpacked_state_slots():
     with pytest.raises(ValueError, match="updated in place"):
         fused_recurrent_gated_delta_rule_update(**kwargs)
     assert torch.count_nonzero(pool) == 0
+
+
+def _gdn_verify_fp64_reference(
+    A_log,
+    a,
+    dt_bias,
+    q,
+    k,
+    v,
+    b,
+    initial_state_source,
+    initial_state_indices,
+    cu_seqlens,
+    *,
+    scale,
+    use_qk_l2norm_in_kernel=True,
+    softplus_beta=1.0,
+    softplus_threshold=20.0,
+    round_beta_to_input_dtype=False,
+):
+    """Exact FP64 reference for read-only uniform-W GDN verify."""
+    N = len(cu_seqlens) - 1 if cu_seqlens is not None else q.shape[0]
+    H, K = q.shape[-2], q.shape[-1]
+    HV, V = v.shape[-2], v.shape[-1]
+    total = q.shape[1] if cu_seqlens is not None else q.shape[0] * q.shape[1]
+    W = total // N
+    q_f = q.reshape(N, W, H, K).double().repeat_interleave(HV // H, dim=2)
+    k_f = k.reshape(N, W, H, K).double().repeat_interleave(HV // H, dim=2)
+    v_f = v.reshape(N, W, HV, V).double()
+    a_f = a.reshape(N, W, HV).double()
+    b_f = b.reshape(N, W, HV).double()
+    A_f = A_log.double()
+    dt_f = dt_bias.double()
+
+    h = torch.zeros(N, HV, V, K, dtype=torch.float64, device=q.device)
+    if initial_state_source is not None:
+        valid = initial_state_indices >= 0
+        if valid.any():
+            h[valid] = initial_state_source[
+                initial_state_indices[valid].long()
+            ].double()
+
+    out = torch.zeros(N, W, HV, V, dtype=torch.float64, device=q.device)
+    for t in range(W):
+        qt = q_f[:, t]
+        kt = k_f[:, t]
+        if use_qk_l2norm_in_kernel:
+            qt = qt / torch.sqrt((qt * qt).sum(dim=-1, keepdim=True) + 1e-6)
+            kt = kt / torch.sqrt((kt * kt).sum(dim=-1, keepdim=True) + 1e-6)
+        qt = qt * scale
+        x = a_f[:, t] + dt_f
+        bx = softplus_beta * x
+        sp = torch.where(
+            bx <= softplus_threshold,
+            (1.0 / softplus_beta) * torch.log1p(torch.exp(bx)),
+            x,
+        )
+        g = -torch.exp(A_f) * sp
+        beta = torch.sigmoid(b_f[:, t])
+        if round_beta_to_input_dtype:
+            beta = beta.to(b.dtype).double()
+        h = h * torch.exp(g)[:, :, None, None]
+        hk = (h * kt[:, :, None, :]).sum(dim=-1)
+        u = beta[:, :, None] * (v_f[:, t] - hk)
+        h = h + u[:, :, :, None] * kt[:, :, None, :]
+        out[:, t] = (h * qt[:, :, None, :]).sum(dim=-1)
+    return out.reshape(v.shape)
+
+
+@_requires_sm90
+def test_sm90_lowrank_w4_config_buckets():
+    assert _select_sm90_lowrank_config(1, 32) == (16, 1)
+    assert _select_sm90_lowrank_config(4, 32) == (16, 1)
+    assert _select_sm90_lowrank_config(8, 32) == (8, 2)
+    assert _select_sm90_lowrank_config(16, 32) == (16, 4)
+    assert _select_sm90_lowrank_config(32, 32) == (8, 8)
+    assert _select_sm90_lowrank_config(8, 48) == (16, 4)
+    assert _select_sm90_lowrank_config(16, 48) == (8, 8)
+
+
+@_requires_sm90
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize(
+    "N,H,HV,use_l2norm,varlen,round_beta",
+    [
+        (1, 16, 32, True, True, False),
+        (8, 16, 32, True, True, False),
+        (16, 16, 32, True, True, False),
+        (32, 16, 32, True, True, False),
+        (16, 16, 48, True, True, False),
+        (8, 16, 32, False, True, False),
+        (16, 16, 32, True, False, False),
+        (8, 16, 32, True, True, True),
+    ],
+)
+def test_sm90_lowrank_w4_replayssm_verify_accuracy_and_ring_bit_exact(
+    N: int,
+    H: int,
+    HV: int,
+    use_l2norm: bool,
+    varlen: bool,
+    round_beta: bool,
+    monkeypatch,
+):
+    """SM90 W=4 low-rank verify matches FP64 reference closely and writes
+    ReplaySSM rings bit-identically to the generic recurrent kernel.
+    """
+    T, K, V = 4, 128, 128
+    L = 16
+    scale = K**-0.5
+    inputs, state, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V, seed=1234 + N + HV
+    )
+    A_log, dt_bias, q, k, v, a, b = inputs
+    if not varlen:
+        q = q.view(N, T, H, K)
+        k = k.view(N, T, H, K)
+        v = v.view(N, T, HV, V)
+        a = a.view(N, T, HV)
+        b = b.view(N, T, HV)
+        cu_seqlens = None
+
+    # Exercise negative padding slot and separate non-contiguous ring/state strides.
+    num_slots = N + 4
+    padded_state = torch.randn(
+        num_slots, 2, HV, V, K, dtype=torch.float32, device="cuda"
+    )
+    state_view = padded_state[:, 1]  # strided along dim 0
+    state_view[:N] = state
+    h0_indices = indices.clone()
+    ring_indices = torch.arange(2, 2 + N, dtype=torch.int32, device="cuda")
+    if N >= 4:
+        h0_indices[-1] = -1
+        ring_indices[-1] = -1
+
+    def make_rings():
+        # Strided along dim 0 to verify envelope-strided ring addressing.
+        rawv = torch.full(
+            (num_slots, 2, HV, L, V), -7.0, dtype=torch.bfloat16, device="cuda"
+        )
+        rawk = torch.full(
+            (num_slots, 2, H, L, K), -7.0, dtype=torch.bfloat16, device="cuda"
+        )
+        rg = torch.full((num_slots, 2, HV, L), -7.0, dtype=torch.float32, device="cuda")
+        rbeta = torch.full(
+            (num_slots, 2, HV, L), -7.0, dtype=torch.float32, device="cuda"
+        )
+        return rawv[:, 1], rawk[:, 1], rg[:, 1], rbeta[:, 1]
+
+    rv_lr, rk_lr, rg_lr, rb_lr = make_rings()
+    rv_ref, rk_ref, rg_ref, rb_ref = make_rings()
+
+    common = dict(
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        q=q,
+        k=k,
+        v=v,
+        b=b,
+        initial_state_source=state_view,
+        initial_state_indices=h0_indices,
+        scale=scale,
+        use_qk_l2norm_in_kernel=use_l2norm,
+        cu_seqlens=cu_seqlens,
+        is_kda=False,
+        disable_state_update=True,
+        cache_ring=True,
+        ring_indices=ring_indices,
+        round_beta_to_input_dtype=round_beta,
+    )
+
+    state_before = padded_state.clone()
+    out_lr = fused_sigmoid_gating_delta_rule_update(
+        **common,
+        replayssm_rawv=rv_lr,
+        replayssm_rawk=rk_lr,
+        replayssm_g=rg_lr,
+        replayssm_beta=rb_lr,
+    )
+    # State must remain completely untouched (read-only).
+    assert torch.equal(padded_state, state_before)
+
+    # Compare against the generic Triton kernel by disabling the SM90 fast path.
+    monkeypatch.setattr(recurrent_module, "_is_sm90", False)
+    out_stock = fused_sigmoid_gating_delta_rule_update(
+        **common,
+        replayssm_rawv=rv_ref,
+        replayssm_rawk=rk_ref,
+        replayssm_g=rg_ref,
+        replayssm_beta=rb_ref,
+    )
+
+    # Ring writes must be bit-identical to the generic kernel.
+    assert torch.equal(rv_lr, rv_ref)
+    assert torch.equal(rk_lr, rk_ref)
+    assert torch.equal(rg_lr, rg_ref)
+    assert torch.equal(rb_lr, rb_ref)
+
+    # Output accuracy vs FP64 reference (comparable to stock Triton).
+    out_fp64 = _gdn_verify_fp64_reference(
+        A_log,
+        a,
+        dt_bias,
+        q,
+        k,
+        v,
+        b,
+        state_view,
+        h0_indices,
+        cu_seqlens,
+        scale=scale,
+        use_qk_l2norm_in_kernel=use_l2norm,
+        round_beta_to_input_dtype=round_beta,
+    )
+    err_lr = (out_lr.double() - out_fp64).abs().max().item()
+    err_stock = (out_stock.double() - out_fp64).abs().max().item()
+    torch.testing.assert_close(out_lr, out_stock, rtol=2e-2, atol=2e-2)
+    assert err_lr <= max(err_stock * 3.0, 5e-2), (
+        f"err_lr={err_lr} vs err_stock={err_stock}"
+    )
+
+
+@_requires_sm90
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+def test_sm90_lowrank_w4_heterogeneous_varlen_and_cuda_graph(monkeypatch):
+    """Varlen batches with 0-length graph padding or heterogeneous lengths
+    (still summing to 4*N) and CUDA graph replay stay exact without host sync.
+    """
+    H, HV, K, V, L = 16, 32, 128, 128, 16
+    N, T = 4, 4
+    inputs, state, indices, _ = _make_tensors(N, T, H, HV, K, V, seed=777)
+    A_log, dt_bias, q, k, v, a, b = inputs
+    # Heterogeneous lengths summing to 16 (including a 0-length CUDA graph pad slot)
+    cu = torch.tensor([0, 4, 10, 10, 12], dtype=torch.int32, device="cuda")
+
+    def run_once(enable_fast):
+        monkeypatch.setattr(recurrent_module, "_is_sm90", enable_fast)
+        rv = torch.zeros(N, HV, L, V, dtype=torch.bfloat16, device="cuda")
+        rk = torch.zeros(N, H, L, K, dtype=torch.bfloat16, device="cuda")
+        rg = torch.zeros(N, HV, L, dtype=torch.float32, device="cuda")
+        rb = torch.zeros(N, HV, L, dtype=torch.float32, device="cuda")
+        out = fused_sigmoid_gating_delta_rule_update(
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            softplus_beta=1.0,
+            softplus_threshold=20.0,
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            initial_state_source=state,
+            initial_state_indices=indices,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu,
+            is_kda=False,
+            disable_state_update=True,
+            cache_ring=True,
+            replayssm_rawv=rv,
+            replayssm_rawk=rk,
+            replayssm_g=rg,
+            replayssm_beta=rb,
+        )
+        return out, rv, rk, rg, rb
+
+    out_lr, rv_lr, rk_lr, rg_lr, rb_lr = run_once(True)
+    out_ref, rv_ref, rk_ref, rg_ref, rb_ref = run_once(False)
+    torch.testing.assert_close(out_lr, out_ref, rtol=2e-2, atol=2e-2)
+    # Trailing graph-pad tokens [12:16] must be zeroed just like the stock kernel.
+    assert torch.count_nonzero(out_lr[:, 12:]) == 0
+    assert torch.equal(rv_lr, rv_ref)
+    assert torch.equal(rk_lr, rk_ref)
+    assert torch.equal(rg_lr, rg_ref)
+    assert torch.equal(rb_lr, rb_ref)
+
+    # CUDA Graph capture + replay with uniform W=4
+    monkeypatch.setattr(recurrent_module, "_is_sm90", True)
+    cu_w4 = torch.arange(0, N * T + 1, T, dtype=torch.int32, device="cuda")
+    rv_g = torch.zeros(N, HV, L, V, dtype=torch.bfloat16, device="cuda")
+    rk_g = torch.zeros(N, H, L, K, dtype=torch.bfloat16, device="cuda")
+    rg_g = torch.zeros(N, HV, L, dtype=torch.float32, device="cuda")
+    rb_g = torch.zeros(N, HV, L, dtype=torch.float32, device="cuda")
+    out_eager = fused_sigmoid_gating_delta_rule_update(
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        q=q,
+        k=k,
+        v=v,
+        b=b,
+        initial_state_source=state,
+        initial_state_indices=indices,
+        use_qk_l2norm_in_kernel=True,
+        cu_seqlens=cu_w4,
+        is_kda=False,
+        disable_state_update=True,
+        cache_ring=True,
+        replayssm_rawv=rv_g,
+        replayssm_rawk=rk_g,
+        replayssm_g=rg_g,
+        replayssm_beta=rb_g,
+    )
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out_graph = fused_sigmoid_gating_delta_rule_update(
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            softplus_beta=1.0,
+            softplus_threshold=20.0,
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            initial_state_source=state,
+            initial_state_indices=indices,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=cu_w4,
+            is_kda=False,
+            disable_state_update=True,
+            cache_ring=True,
+            replayssm_rawv=rv_g,
+            replayssm_rawk=rk_g,
+            replayssm_g=rg_g,
+            replayssm_beta=rb_g,
+        )
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_graph, out_eager)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.attention.linear.gdn_verify_lowrank_sm90 import (
+    _select_sm90_lowrank_config,
+    fused_sigmoid_gating_delta_rule_verify_lowrank_w4_kernel,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_device_sm,
@@ -776,8 +780,6 @@ def fused_sigmoid_gating_delta_rule_update(
     else:
         assert scale > 0, "scale must be positive"
 
-    o = q.new_empty(NK, *v.shape)
-
     # Prepare retrieve_parent_token strides
     if retrieve_parent_token is not None:
         stride_retrieve_parent_token_seq = retrieve_parent_token.stride(0)
@@ -837,6 +839,95 @@ def fused_sigmoid_gating_delta_rule_update(
     # already launches dependents. Bit-exact (scheduling only) — benefits both
     # KDA and GDN recurrent paths.
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if use_pdl else {}
+
+    # SM90 low-rank W=4 Tensor Core verify fast path (FP32 read-only / ReplaySSM).
+    is_w4_verify = (cu_seqlens is None and T == 4) or (
+        cu_seqlens is not None and B == 1 and N > 0 and T == N * 4
+    )
+    if (
+        _is_sm90
+        and not _is_hip
+        and q.device.type == "cuda"
+        and disable_state_update
+        and not is_kda
+        and lower_bound is None
+        and not match_cutedsl_decode
+        and intermediate_states_buffer is None
+        and u_states_buffer is None
+        and retrieve_parent_token is None
+        and is_w4_verify
+        and K == 128
+        and V == 128
+        and HV % H == 0
+        and (
+            initial_state_source is None or initial_state_source.dtype == torch.float32
+        )
+    ):
+        lr_bv, lr_nv = _select_sm90_lowrank_config(N, HV)
+        o_lr = q.new_empty(v.shape)
+        fused_sigmoid_gating_delta_rule_verify_lowrank_w4_kernel[
+            (V // (lr_bv * lr_nv), N, HV)
+        ](
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            softplus_beta=softplus_beta,
+            softplus_threshold=softplus_threshold,
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            o=o_lr,
+            h0_source=initial_state_source,
+            h0_indices=initial_state_indices,
+            stride_h0_source=(
+                initial_state_source.stride(0)
+                if initial_state_source is not None
+                else 0
+            ),
+            cu_seqlens=cu_seqlens,
+            replayssm_rawv=replayssm_rawv,
+            replayssm_rawk=replayssm_rawk,
+            replayssm_g=replayssm_g,
+            replayssm_beta=replayssm_beta,
+            stride_rawv_slot=stride_rawv_slot,
+            stride_rawk_slot=stride_rawk_slot,
+            stride_g_slot=stride_g_slot,
+            stride_beta_slot=stride_beta_slot,
+            ring_indices=(
+                ring_indices if ring_indices is not None else initial_state_indices
+            ),
+            scale=scale,
+            total_tokens=T if cu_seqlens is not None else B * T,
+            stride_a=stride_a,
+            stride_q=stride_q,
+            stride_k=stride_k,
+            stride_v=stride_v,
+            stride_b=stride_b,
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BK=128,
+            BV=lr_bv,
+            NV=lr_nv,
+            MAX_CACHE_LEN=max_cache_len,
+            USE_INITIAL_STATE=initial_state_source is not None,
+            USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+            IS_VARLEN=cu_seqlens is not None,
+            CACHE_RING=cache_ring,
+            SEPARATE_RING_INDEX=ring_indices is not None,
+            ROUND_BETA_TO_INPUT_DTYPE=round_beta_to_input_dtype,
+            num_warps=1,
+            num_stages=2,
+            # Keep BV=8 at <=128 regs/thread (16 CTAs/SM on SM90) so the cold
+            # heterogeneous-varlen fallback branch does not reduce occupancy.
+            maxnreg=128 if lr_bv == 8 else None,
+            **pdl_kwargs,
+        )
+        return o_lr
+
+    o = q.new_empty(NK, *v.shape)
 
     # CuTeDSL specializes on the persisted state dtype. Its BF16 decode path
     # writes BF16 after every token and reloads FP32 for the next recurrence;
