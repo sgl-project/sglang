@@ -26,7 +26,7 @@ from sglang.srt.managers.io_struct import (
     BaseBatchReq,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
-    unwrap_object_fields_from_pickle,
+    decode_object_fields,
 )
 
 # Preserve the existing initialization import for downstream callers.
@@ -40,7 +40,7 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.multimodal.cache.digest import structured_digest
+from sglang.srt.multimodal.cache.digest import structured_digest, structured_digests
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
@@ -1075,6 +1075,18 @@ def hash_feature_digest(value) -> bytes:
     return structured_digest(_identity_data(value))
 
 
+_DEFAULT_HASH_FEATURE_DIGEST = hash_feature_digest
+
+
+def hash_feature_digests(values) -> list[bytes]:
+    """Hash multiple transport payloads with one batched GPU digest sync."""
+    if not values:
+        return []
+    if len(values) == 1 or hash_feature_digest is not _DEFAULT_HASH_FEATURE_DIGEST:
+        return [hash_feature_digest(value) for value in values]
+    return structured_digests([_identity_data(value) for value in values])
+
+
 def hash_feature(value) -> int:
     """Legacy scalar hash. Embedding and prefix caches use the full digest."""
     return int.from_bytes(hash_feature_digest(value)[:8], "big")
@@ -1944,7 +1956,7 @@ def discard_shm_features(obj) -> None:
     if not isinstance(obj.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)):
         return
     if isinstance(obj.mm_inputs, MultimodalProcessorOutput):
-        obj.mm_inputs = unwrap_object_fields_from_pickle(obj.mm_inputs)
+        obj.mm_inputs = decode_object_fields(obj.mm_inputs)
     for item in obj.mm_inputs.mm_items:
         _discard_tensor_or_list(item.feature)
         _discard_tensor_or_list(item.precomputed_embeddings)
