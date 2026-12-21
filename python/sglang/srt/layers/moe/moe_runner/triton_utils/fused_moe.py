@@ -23,11 +23,11 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     act_and_mul_triton,
     invoke_fused_moe_kernel,
     invoke_fused_moe_splitk_fp8_gemm1_swiglu_quant,
-    is_fp8_fnuz,
     moe_sum_reduce_triton,
     select_triton_moe_splitk_fp8,
     support_tensor_descriptor,
 )
+from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -308,9 +308,9 @@ def _maybe_select_splitk_fp8(
         ):
             return 1
         if w2 is not None:
-            expected_w2_sn = (w2.shape[1] + down_block_shape[0] - 1) // down_block_shape[
-                0
-            ]
+            expected_w2_sn = (
+                w2.shape[1] + down_block_shape[0] - 1
+            ) // down_block_shape[0]
             if w2_scale.shape[1] != expected_w2_sn:
                 return 1
     device_index = hidden_states.device.index or 0

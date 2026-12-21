@@ -446,7 +446,9 @@ class TestTritonMoeSplitKFp8Gating(CustomTestCase):
         # 3. w2_scale.format_ue8m0=True -> scale_ue8m0=True
         w2_s_tagged = torch.ones((4, 1, 1), dtype=torch.float32)
         w2_s_tagged.format_ue8m0 = True
-        fake_layer_w2_ue = SimpleNamespace(**{**fake_layer.__dict__, "w2_weight_scale_inv": w2_s_tagged})
+        fake_layer_w2_ue = SimpleNamespace(
+            **{**fake_layer.__dict__, "w2_weight_scale_inv": w2_s_tagged}
+        )
         qi_w2_ue = Fp8MoEMethod.get_triton_quant_info(m_plain, fake_layer_w2_ue)
         self.assertTrue(qi_w2_ue.scale_ue8m0)
 
@@ -467,12 +469,16 @@ class TestTritonMoeSplitKFp8Gating(CustomTestCase):
             captured_core.update(kwargs)
             return torch.zeros((1, 128), dtype=torch.bfloat16)
 
-        with mock.patch.object(fused_moe, "_fused_moe_kernel_sequence", side_effect=_fake_seq):
+        with mock.patch.object(
+            fused_moe, "_fused_moe_kernel_sequence", side_effect=_fake_seq
+        ):
             core.run(dummy_in, qi_ue8m0, {"config": {"BLOCK_SIZE_M": 16}})
         self.assertTrue(captured_core["scale_ue8m0"])
 
         # 5. fused_experts_none_to_triton forwards scale_ue8m0 to fused_experts
-        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
         from sglang.srt.layers.moe.topk import StandardTopKOutput
 
         dispatch_out = StandardDispatchOutput(
@@ -490,7 +496,9 @@ class TestTritonMoeSplitKFp8Gating(CustomTestCase):
             captured_fused.update(kwargs)
             return torch.zeros((1, 128), dtype=torch.bfloat16)
 
-        with mock.patch.object(fused_moe, "fused_experts", side_effect=_fake_fused_experts):
+        with mock.patch.object(
+            fused_moe, "fused_experts", side_effect=_fake_fused_experts
+        ):
             fused_experts_none_to_triton(dispatch_out, qi_ue8m0, cfg)
         self.assertTrue(captured_fused["scale_ue8m0"])
 
@@ -959,7 +967,9 @@ class TestTritonMoeSplitKFp8Accuracy(CustomTestCase):
                 with mock.patch.object(
                     fused_moe,
                     "invoke_fused_moe_splitk_fp8_gemm1_swiglu_quant",
-                    side_effect=AssertionError("Split-K must not run when scale_ue8m0=True"),
+                    side_effect=AssertionError(
+                        "Split-K must not run when scale_ue8m0=True"
+                    ),
                 ):
                     out_ue = fused_experts_impl(
                         hidden,
