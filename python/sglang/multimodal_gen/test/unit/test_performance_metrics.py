@@ -8,7 +8,7 @@ import torch
 
 import sglang.multimodal_gen.runtime.managers.gpu_worker as gpu_worker_module
 import sglang.multimodal_gen.runtime.managers.memory_managers.component_manager as component_manager_module
-import sglang.multimodal_gen.runtime.utils.perf_logger as perf_logger_module
+import sglang.multimodal_gen.runtime.observability.perf_logger as perf_logger_module
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
     _deserialize_request_metrics,
@@ -24,6 +24,13 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
+    MemorySnapshot,
+    PerformanceLogger,
+    RequestMetrics,
+    RequestPerfRecord,
+    StageProfiler,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
@@ -37,13 +44,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
     TextEncodingStage,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
-    MemorySnapshot,
-    PerformanceLogger,
-    RequestMetrics,
-    RequestPerfRecord,
-    StageProfiler,
-)
 from sglang.multimodal_gen.test.server.conftest import _write_results_json
 from sglang.multimodal_gen.test.server.test_server_utils import PerformanceValidator
 from sglang.multimodal_gen.test.server.testcase_configs import (

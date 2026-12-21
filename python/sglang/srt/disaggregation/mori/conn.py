@@ -605,41 +605,47 @@ class MoriKVManager(CommonKVManager):
 
     def _on_transfer(self, transfer_info: TransferInfo) -> None:
         with self.transfer_lock:
-            # Accept metadata when room is not yet created (None) or
-            # in Bootstrapping. Reject for active/terminal states where
-            # the worker may already be using transfer_infos.
-            # None is allowed because metadata can arrive from decode
-            # before the prefill scheduler creates the MoriKVSender.
-            current = self.request_status.get(transfer_info.room)
-            if current is not None and current != KVPoll.Bootstrapping:
-                logger.debug(
-                    "Ignoring stale transfer info for room %s (status=%s)",
-                    transfer_info.room,
-                    current,
-                )
-                return
-            infos = self.transfer_infos.setdefault(transfer_info.room, {})
-            infos[transfer_info.engine_key] = transfer_info
-
-            if len(infos) >= transfer_info.required_dst_info_num:
-                chosen_prefix_len = self._on_transfer_info_ready(transfer_info.room)
-                # 0 means "no prefix hit", which is the same as "feature off".
-                if chosen_prefix_len > 0:
-                    # Surface incremental KV transfer at INFO so it's
-                    # visible without bumping the global log level.
-                    logger.info(
-                        "MoriKV incremental: room=%s prefix_len=%s peers=%s",
-                        transfer_info.room,
-                        chosen_prefix_len,
-                        len(infos),
-                    )
-                else:
+            with self._status_lock:
+                # Accept metadata when room is not yet created (None) or
+                # in Bootstrapping. Reject for active/terminal states where
+                # the worker may already be using transfer_infos.
+                # None is allowed because metadata can arrive from decode
+                # before the prefill scheduler creates the MoriKVSender.
+                current = self.request_status.get(transfer_info.room)
+                if current is not None and current != KVPoll.Bootstrapping:
                     logger.debug(
-                        "Bootstrap room %s got enough transfer info (%s), "
-                        "decode_prefix_len=0",
+                        "Ignoring stale transfer info for room %s (status=%s)",
                         transfer_info.room,
-                        len(infos),
+                        current,
                     )
+                    return
+                chosen_prefix_len = self._record_transfer_info_locked(
+                    transfer_info.room,
+                    transfer_info.engine_key,
+                    transfer_info,
+                    transfer_info.required_dst_info_num,
+                )
+                if chosen_prefix_len is None:
+                    return
+                num_infos = len(self.transfer_infos[transfer_info.room])
+
+            # 0 means "no prefix hit", which is the same as "feature off".
+            if chosen_prefix_len > 0:
+                # Surface incremental KV transfer at INFO so it's
+                # visible without bumping the global log level.
+                logger.info(
+                    "MoriKV incremental: room=%s prefix_len=%s peers=%s",
+                    transfer_info.room,
+                    chosen_prefix_len,
+                    num_infos,
+                )
+            else:
+                logger.debug(
+                    "Bootstrap room %s got enough transfer info (%s), "
+                    "decode_prefix_len=0",
+                    transfer_info.room,
+                    num_infos,
+                )
 
     def _on_abort_notification(self, notification: AbortNotification) -> None:
         """Handle ABORT and defer its ACK until this rank's writes drain."""
