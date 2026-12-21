@@ -115,22 +115,12 @@ fn parse_effective_max_pixels(mm_process_config: Option<&Value>) -> EffectiveMax
     if val.is_null() {
         return EffectiveMaxPixels::Known(None);
     }
-    // Python's `smart_resize` compares `area > max_pixels` directly as a JSON
-    // number (int or finite positive float); string values raise TypeError in
-    // Python and must NOT be treated as exact.
-    if let Some(v) = val.as_u64() {
-        return if v > 0 {
-            EffectiveMaxPixels::Known(Some(v))
-        } else {
-            EffectiveMaxPixels::Unknown
-        };
+    // Python's full image processor requires an integer `max_pixels` (floats
+    // like `156800.0` and strings like `"156800"` are rejected).
+    match val.as_u64() {
+        Some(v) if v > 0 => EffectiveMaxPixels::Known(Some(v)),
+        _ => EffectiveMaxPixels::Unknown,
     }
-    if let Some(f) = val.as_f64() {
-        if f.is_finite() && f > 0.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) {
-            return EffectiveMaxPixels::Known(Some(f as u64));
-        }
-    }
-    EffectiveMaxPixels::Unknown
 }
 
 /// Exact MiniMax-M3 visual token count (grid tokens + 2 boundary tokens), or
@@ -496,7 +486,7 @@ mod tests {
             width: 2240,
             height: 1120,
         });
-        for raw in [json!(156800), json!(156800.0)] {
+        for raw in [json!(156800)] {
             let mm_cfg = json!({"image": {"max_pixels": raw}});
             let cfg = MiniMaxM3VisionConfig {
                 patch_size: 14,
@@ -506,6 +496,7 @@ mod tests {
             assert_eq!(compute(size, None, &cfg), TokenComputation::Exact(202));
         }
         for invalid in [
+            json!(156800.0),
             json!("156800"),
             json!(156800.5),
             json!("bad"),

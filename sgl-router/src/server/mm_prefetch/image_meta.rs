@@ -46,7 +46,7 @@ impl ImageMetadata {
 
 /// Summary of image references and aggregated visual token count in a chat
 /// request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestImageTokenEstimate {
     pub image_count: usize,
     pub estimated_tokens: usize,
@@ -56,6 +56,9 @@ pub struct RequestImageTokenEstimate {
     pub exact_tokens: usize,
     /// `true` iff every image in the request produced `TokenComputation::Exact`.
     pub all_exact: bool,
+    /// Ordered per-image `(tokens, is_exact)` breakdown for mixed caller
+    /// `input_ids` placeholder expansion.
+    pub per_image: Vec<(usize, bool)>,
 }
 
 impl Default for RequestImageTokenEstimate {
@@ -66,6 +69,7 @@ impl Default for RequestImageTokenEstimate {
             exact_image_count: 0,
             exact_tokens: 0,
             all_exact: true,
+            per_image: Vec::new(),
         }
     }
 }
@@ -105,6 +109,7 @@ pub fn compute_request_image_tokens(
     let mut exact_image_count = 0usize;
     let mut exact_tokens = 0usize;
     let mut all_exact = true;
+    let mut per_image = Vec::new();
     for message in messages {
         let Some(parts) = message.get("content").and_then(Value::as_array) else {
             continue;
@@ -129,9 +134,11 @@ pub fn compute_request_image_tokens(
             });
             let computed = profile.compute_image_tokens(size, options);
             let tokens = computed.estimated();
+            let is_exact = computed.is_exact();
             image_count += 1;
             estimated_tokens = estimated_tokens.saturating_add(tokens);
-            if computed.is_exact() {
+            per_image.push((tokens, is_exact));
+            if is_exact {
                 exact_image_count += 1;
                 exact_tokens = exact_tokens.saturating_add(tokens);
             } else {
@@ -145,6 +152,7 @@ pub fn compute_request_image_tokens(
         exact_image_count,
         exact_tokens,
         all_exact,
+        per_image,
     }
 }
 
