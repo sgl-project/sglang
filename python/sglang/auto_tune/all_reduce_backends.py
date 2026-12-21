@@ -1,9 +1,12 @@
-"""Common all-reduce backend interface and family adapters for ``all_reduce_worker``.
+"""Common all-reduce backend interface, family adapters, and AITER/SGLang scan constants.
 
-Each scanned communicator family is wrapped by one subclass of ``AllReduceBackend``. The
-scanner (``scan_comms.py``) decides ``params["kind"]`` once, and ``open_backend`` looks up
-the matching adapter in ``BACKEND_FOR_KIND`` without re-inferring the family from method
-names.
+All AITER- and SGLang-specific knowledge lives here: the source directories to scan
+(``SCAN_DIRS``), skipped classes (``SKIP_CLASSES``), quantization/env patterns, the
+default callable method allowlist (``CALLABLE_METHODS``), and the ``BACKEND_FOR_METHOD``
+dispatch table mapping each method name to its ``AllReduceBackend`` adapter.
+
+``torch`` is imported lazily-safe so ``scan_comms.py`` can import the constants without
+requiring ``torch`` or a GPU.
 """
 
 from __future__ import annotations
@@ -13,8 +16,10 @@ import functools
 import importlib
 import inspect
 import os
+import re
 from abc import ABC, abstractmethod
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     ContextManager,
@@ -25,11 +30,91 @@ from typing import (
     Tuple,
 )
 
-import torch
-import torch.distributed as dist
-from torch.distributed import ProcessGroup
+if TYPE_CHECKING:
+    import torch
+    from torch.distributed import ProcessGroup
 
-from sglang.auto_tune.scan_comms import ScannedParams
+    from sglang.auto_tune.scan_comms import ScannedParams
+
+try:
+    import torch
+    import torch.distributed as dist
+except ImportError:  # pragma: no cover - CPU-only scan_comms import
+    torch = None  # type: ignore[assignment]
+    dist = None  # type: ignore[assignment]
+
+# Where the communicators live. Each entry is a directory or a file, relative
+# to the AITER tree (``--aiter-dir``) or to the directory that contains the
+# ``sglang`` package (``--sglang-dir``); a tree is read for the entries it has
+# and ignores the others. An entry may use ``*``. The rest of each tree is
+# kernels.
+# FlyDSL all-reduce is whichever ``quick_allreduce*.py`` that revision ships:
+# ``quick_allreduce.py`` on current AITER, ``quick_allreduce_int4.py`` on
+# older trees such as 90596736. The scan reads the files that exist.
+SCAN_DIRS: Tuple[str, ...] = (
+    "aiter/dist/device_communicators",
+    "aiter/ops/flydsl",
+    "sglang/srt/distributed/device_communicators",
+)
+
+SKIP_CLASSES = frozenset(
+    {
+        "FlyDSLQuickAllReduce",  # wrapper around ops.flydsl.quick_allreduce.FlyQuickAllReduce
+        "DeviceCommunicatorBase",  # abstract base class
+    }
+)
+
+# The constructor keyword a class takes its quantization regime from, whose default is the
+# regime it runs when the tuner does not pass one.
+QUANT_PARAMETER = "quantization"
+
+COMM_NAME = re.compile(r"(AllReduce|Allreduce|Communicator)$")
+
+QUANT_CLASS = re.compile(r"QuickAllReduce(Int4|INT4|INT8|INT6|INT3|FP8|FP)$")
+
+# The environment variables a QuickReduce module reads to pick its regime and to decide
+# whether bf16 is cast to fp16. AITER spells them ``AITER_QUICK_REDUCE_...`` and SGLang
+# ``ROCM_QUICK_REDUCE_...``, and each module ignores the other's spelling, so the names a
+# module reads are taken from that module.
+QR_ENV = re.compile(r"[A-Z_]*QUICK_REDUCE_QUANTIZATION")
+QR_CAST_ENV = re.compile(r"[A-Z_]*QUICK_REDUCE_CAST_BF16_TO_FP16")
+
+# AST symbol names and special method names recognised in AITER / SGLang communicator modules.
+QR_REGIME_CLASS = "QuickReduceRegime"
+FLY_QUANTIZATIONS_VAR = "FLY_QUANTIZATIONS"
+HIP_QR_METHOD = "quick_all_reduce"
+LAMPORT_METHOD = "lamport_all_reduce"
+
+
+def select_methods(methods: Sequence[str]) -> Tuple[str, ...]:
+    """Select the competition method(s) for a scanned communicator class.
+
+    - If an ``outplace*`` method exists alongside others, pick it.
+    - Otherwise preserve specialized entry points (``quick_all_reduce``, ``custom_all_reduce``)
+      before falling back to ``all_reduce`` or the first surviving method, so the worker
+      dispatches the same path the server uses (env setup, cap lifting, graph registration).
+    - Keep ``lamport_all_reduce`` as a separate gfx1250 entry when present.
+    """
+    out: list[str] = []
+    lamport = [m for m in methods if m == LAMPORT_METHOD]
+    rest = [m for m in methods if m != LAMPORT_METHOD]
+    if rest:
+        if len(rest) > 1:
+            outplace = [m for m in rest if m.lower().startswith("outplace")]
+            if outplace:
+                out.append(outplace[0])
+            elif HIP_QR_METHOD in rest:
+                out.append(HIP_QR_METHOD)
+            elif "custom_all_reduce" in rest:
+                out.append("custom_all_reduce")
+            elif "all_reduce" in rest:
+                out.append("all_reduce")
+            else:
+                out.append(rest[0])
+        else:
+            out.append(rest[0])
+    out.extend(lamport)
+    return tuple(out)
 
 
 def agree(ok: bool, group: ProcessGroup) -> bool:
@@ -292,7 +377,8 @@ class PlainARBackend(AllReduceBackend):
 
     def __init__(self, comm: Any, params: ScannedParams) -> None:
         super().__init__(comm, params)
-        self._outplace = params["kind"] == "outplace"
+        self._method = params["method"]
+        self._outplace = self._method == "outplace_all_reduce"
         self._has_symm_mem_check = hasattr(comm, "should_torch_symm_mem_allreduce")
         self._has_mscclpp_check = hasattr(comm, "should_mscclpp_allreduce")
         self._has_custom_ar_check = hasattr(comm, "should_custom_ar")
@@ -311,9 +397,7 @@ class PlainARBackend(AllReduceBackend):
         return None
 
     def _reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
-        if self._outplace:
-            return self.comm.outplace_all_reduce(tensor)
-        return self.comm.all_reduce(tensor)
+        return getattr(self.comm, self._method)(tensor)
 
 
 class LamportARBackend(AllReduceBackend):
@@ -332,16 +416,19 @@ class LamportARBackend(AllReduceBackend):
         return self.comm.lamport_all_reduce(tensor)
 
 
-BACKEND_FOR_KIND: Dict[str, type[AllReduceBackend]] = {
-    "custom": CustomARBackend,
-    "quick": QuickARBackend,
-    "quant": QuantARBackend,
-    "fly": FlyDSLBackend,
-    "pcie": PcieIpcBackend,
-    "outplace": PlainARBackend,
-    "plain": PlainARBackend,
-    "lamport": LamportARBackend,
+BACKEND_FOR_METHOD: Dict[str, type[AllReduceBackend]] = {
+    "custom_all_reduce": CustomARBackend,
+    "quick_all_reduce": QuickARBackend,
+    "allreduce": QuantARBackend,
+    "fly_ar": FlyDSLBackend,
+    "pcie_ipc_all_reduce": PcieIpcBackend,
+    "outplace_all_reduce": PlainARBackend,
+    "all_reduce": PlainARBackend,
+    "lamport_all_reduce": LamportARBackend,
 }
+
+# Default callable all-reduce method names recognised by ``scan_comms.py`` (override with ``--callable``).
+CALLABLE_METHODS: Tuple[str, ...] = tuple(BACKEND_FOR_METHOD)
 
 
 def _constructor_parameters(cls: type) -> Dict[str, inspect.Parameter]:
@@ -425,9 +512,12 @@ def open_backend(
     on all of them. Environment variables requested by the adapter's ``env(params)`` are set
     before importing the module and restored afterwards.
     """
-    adapter_cls = BACKEND_FOR_KIND.get(params["kind"])
+    method = params["method"]
+    if not method:
+        return None, "no callable method in params"
+    adapter_cls = BACKEND_FOR_METHOD.get(method)
     if adapter_cls is None:
-        return None, f"unknown backend kind {params['kind']!r}"
+        adapter_cls = QuantARBackend if params["quant_suffix"] else PlainARBackend
 
     qualname = params["qualname"]
     backend: Optional[AllReduceBackend] = None
