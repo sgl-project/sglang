@@ -945,20 +945,16 @@ class TestPyramidDcpPrefillTopkTrim(CustomTestCase):
                 (2, 2048),
             )
 
-    def test_forward_dsa_prepare_applies_pyramid_trim_after_dcp_remap(self):
-        remapped = (
-            torch.arange(2048, dtype=torch.int32)
-            .unsqueeze(0)
-            .expand(_TOKENS, -1)
-            .clone()
-        )
-        m = _module(layer_id=30, is_nextn=False)
-        m.indexer = MagicMock(return_value=remapped)
+    def _run_prepare(self, m, remapped, fb, *, prev_topk=None):
         dcp_backend = SimpleNamespace(
-            uses_dcp_partial_attention=lambda fb: True, page_size=1
+            uses_dcp_partial_attention=lambda batch: True, page_size=1
         )
         parallel = SimpleNamespace(attn_dcp_size=2, attn_dcp_rank=0)
-        fb = _forward_batch(forward_mode=ForwardMode.EXTEND)
+        captured = []
+
+        def _capture(lid, tk):
+            captured.append((lid, tk))
+            return tk
 
         with (
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
@@ -986,26 +982,142 @@ class TestPyramidDcpPrefillTopkTrim(CustomTestCase):
                 "all_gather_q_for_mla_decode",
                 side_effect=lambda q_nope, q_pe: (q_nope, q_pe),
             ),
-            patch.object(
-                mod, "maybe_capture_indexer_topk", side_effect=lambda lid, tk: tk
-            ),
+            patch.object(mod, "maybe_capture_indexer_topk", side_effect=_capture),
             patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)),
             patch.object(
                 mod.envs.SGLANG_NPU_PYRAMID_PREFILL_TOPK, "get", return_value=1024
             ),
         ):
-            result = mod.forward_dsa_prepare_npu(
+            inner_state = mod.forward_dsa_prepare_npu(
                 m,
                 positions=torch.arange(_TOKENS),
                 hidden_states=_zeros(_TOKENS, 8),
                 forward_batch=fb,
                 zero_allocator="zero",
                 input_on_attn_tp_slices=False,
-                prev_topk_indices=None,
+                prev_topk_indices=prev_topk,
             )
+        return inner_state, captured
 
-        self.assertEqual(tuple(result[4].shape), (_TOKENS, 1024))
-        self.assertTrue(torch.equal(result[4], remapped[:, :1024]))
+    def _run_core(self, m, inner_state):
+        dcp_backend = SimpleNamespace(
+            uses_dcp_partial_attention=lambda batch: True, page_size=1
+        )
+        parallel = SimpleNamespace(attn_dcp_size=2, attn_dcp_rank=0)
+        seen_attn_topk = []
+
+        def _run_attention(*args, **kwargs):
+            seen_attn_topk.append(kwargs["topk_indices"])
+            return _zeros(_TOKENS, _HEADS, _KV_LORA)
+
+        with (
+            patch.object(mod, "_dsa_dcp_extend_gathers_kv", return_value=False),
+            patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
+            patch.object(
+                mod.forward_context,
+                "get_attn_backend",
+                return_value=SimpleNamespace(page_size=1),
+            ),
+            patch.object(mod, "get_mla_dcp_backend", return_value=dcp_backend),
+            patch.object(mod.runtime_context, "get_parallel", return_value=parallel),
+            patch.object(mod, "forward_mla_attention_npu", side_effect=_run_attention),
+            patch.object(
+                mod,
+                "batch_matmul_transpose",
+                MagicMock(
+                    side_effect=lambda x, w, **kw: _zeros(_TOKENS, _HEADS, _V_DIM)
+                ),
+            ),
+            patch.object(mod, "get_token_to_kv_pool", return_value=self._pool(61)),
+            patch.object(
+                mod.envs.SGLANG_NPU_PYRAMID_PREFILL_TOPK, "get", return_value=1024
+            ),
+        ):
+            result = mod.forward_dsa_core_npu(m, *inner_state)
+        return result, seen_attn_topk[0]
+
+    def test_forward_dsa_prepare_keeps_unsliced_topk_and_core_trims_for_attention(self):
+        remapped = (
+            torch.arange(2048, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(_TOKENS, -1)
+            .clone()
+        )
+        m = _module(layer_id=30, is_nextn=False, next_skip_topk=False)
+        m.indexer = MagicMock(return_value=remapped)
+        fb = _forward_batch(forward_mode=ForwardMode.EXTEND)
+
+        inner_state, captured = self._run_prepare(m, remapped, fb)
+        self.assertIs(inner_state[4], remapped)
+        self.assertEqual(tuple(captured[0][1].shape), (_TOKENS, 2048))
+
+        (output, next_topk), attn_topk = self._run_core(m, inner_state)
+        self.assertEqual(tuple(output.shape), (_TOKENS, 6))
+        self.assertIsNone(next_topk)
+        self.assertEqual(tuple(attn_topk.shape), (_TOKENS, 1024))
+        self.assertTrue(torch.equal(attn_topk, remapped[:, :1024]))
+
+    def test_skip_topk_outside_pyramid_range_reuses_unsliced_indices(self):
+        remapped = (
+            torch.arange(2048, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(_TOKENS, -1)
+            .clone()
+        )
+        fb = _forward_batch(forward_mode=ForwardMode.EXTEND)
+
+        # Layer 56 (inside L24..L56) trims for its own attention but forwards
+        # the unsliced width-2048 indices to layer 57.
+        m56 = _module(layer_id=56, is_nextn=False, skip_topk=False, next_skip_topk=True)
+        m56.indexer = MagicMock(return_value=remapped)
+        state56, _ = self._run_prepare(m56, remapped, fb)
+        (_, forwarded_topk), attn_topk_56 = self._run_core(m56, state56)
+
+        self.assertEqual(tuple(attn_topk_56.shape), (_TOKENS, 1024))
+        self.assertTrue(torch.equal(attn_topk_56, remapped[:, :1024]))
+        self.assertIs(forwarded_topk, remapped)
+        self.assertEqual(tuple(forwarded_topk.shape), (_TOKENS, 2048))
+
+        # Layer 57 (outside L24..L56) is a skip_topk layer and retains full width.
+        m57 = _module(layer_id=57, is_nextn=False, skip_topk=True, next_skip_topk=False)
+        m57.indexer = MagicMock(side_effect=AssertionError("indexer must not run"))
+        state57, _ = self._run_prepare(m57, remapped, fb, prev_topk=forwarded_topk)
+        (_, next_topk_57), attn_topk_57 = self._run_core(m57, state57)
+
+        self.assertIsNone(next_topk_57)
+        self.assertIs(attn_topk_57, remapped)
+        self.assertEqual(tuple(attn_topk_57.shape), (_TOKENS, 2048))
+        m57.indexer.assert_not_called()
+
+    def test_skip_topk_inside_pyramid_range_trims_and_preserves_unsliced_reuse(self):
+        remapped = (
+            torch.arange(2048, dtype=torch.int32)
+            .unsqueeze(0)
+            .expand(_TOKENS, -1)
+            .clone()
+        )
+        fb = _forward_batch(forward_mode=ForwardMode.EXTEND)
+
+        # Layer 23 (outside L24..L56) runs full width and shares unsliced indices.
+        m23 = _module(layer_id=23, is_nextn=False, skip_topk=False, next_skip_topk=True)
+        m23.indexer = MagicMock(return_value=remapped)
+        state23, _ = self._run_prepare(m23, remapped, fb)
+        (_, forwarded_23), attn_topk_23 = self._run_core(m23, state23)
+
+        self.assertIs(attn_topk_23, remapped)
+        self.assertIs(forwarded_23, remapped)
+
+        # Layer 24 (inside L24..L56, skip_topk=True) trims for its own attention
+        # while still forwarding the unsliced tensor onward.
+        m24 = _module(layer_id=24, is_nextn=False, skip_topk=True, next_skip_topk=True)
+        m24.indexer = MagicMock(side_effect=AssertionError("indexer must not run"))
+        state24, _ = self._run_prepare(m24, remapped, fb, prev_topk=forwarded_23)
+        (_, forwarded_24), attn_topk_24 = self._run_core(m24, state24)
+
+        self.assertEqual(tuple(attn_topk_24.shape), (_TOKENS, 1024))
+        self.assertTrue(torch.equal(attn_topk_24, remapped[:, :1024]))
+        self.assertIs(forwarded_24, remapped)
+        m24.indexer.assert_not_called()
 
 
 if __name__ == "__main__":

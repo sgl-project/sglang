@@ -628,13 +628,6 @@ def forward_dsa_prepare_npu(
                 parallel.attn_dcp_size,
                 parallel.attn_dcp_rank,
             )
-            topk_indices = _maybe_trim_pyramid_dcp_prefill_topk(
-                topk_indices,
-                m.layer_id,
-                m.is_nextn,
-                forward_batch,
-                parallel.attn_dcp_size,
-            )
     else:
         topk_indices = prev_topk_indices
 
@@ -965,6 +958,20 @@ def forward_dsa_core_npu(
     # the query gather, so a forward never takes both paths.
     dsa_token_shard_plan = get_dsa_token_shard_plan(forward_batch)
     if dsa_token_shard_plan is None:
+        if (
+            not dcp_gathers_kv
+            and envs.SGLANG_NPU_PYRAMID_PREFILL_TOPK.get() > 0
+            and backend.uses_dcp_partial_attention(forward_batch)
+        ):
+            # Keep ``topk_indices`` unsliced so a following ``skip_topk`` layer
+            # outside the pyramid range retains full-width indices.
+            attn_topk_indices = _maybe_trim_pyramid_dcp_prefill_topk(
+                attn_topk_indices,
+                m.layer_id,
+                m.is_nextn,
+                forward_batch,
+                runtime_context.get_parallel().attn_dcp_size,
+            )
         attn_output = forward_mla_attention_npu(
             m,
             backend,
