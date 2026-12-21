@@ -905,14 +905,10 @@ class TestSymmEPConfig(CustomTestCase):
             valid_cfg = SimpleNamespace(
                 dtype=torch.bfloat16,
                 hidden_size=4096,
-                hf_config=SimpleNamespace(
-                    n_routed_experts=64, num_experts_per_tok=8
-                ),
+                hf_config=SimpleNamespace(n_routed_experts=64, num_experts_per_tok=8),
             )
             validate_symm_ep(
-                _make_server_args(
-                    moe_runner_backend="triton", model_config=valid_cfg
-                )
+                _make_server_args(moe_runner_backend="triton", model_config=valid_cfg)
             )
             validate_symm_ep(
                 _make_server_args(
@@ -1096,7 +1092,7 @@ class TestSymmEPConfig(CustomTestCase):
                                         out,
                                         torch.full_like(out, expected),
                                     ),
-                                    f"rank {rank} got {out[0,0].item()} != {expected}",
+                                    f"rank {rank} got {out[0, 0].item()} != {expected}",
                                 )
 
     def test_single_chunk_and_chunk0_collective_failure_poisons_dispatcher(self):
@@ -1223,9 +1219,7 @@ class TestSymmEPConfig(CustomTestCase):
         cfg = _make_runner_config(hidden_size=128, top_k=2)
         cfg.runner_backend = MoeRunnerBackend.DEEP_GEMM
         with (
-            patch.object(
-                symm_ep_dispatcher, "SymmEPCommunicator", _StubCommunicator
-            ),
+            patch.object(symm_ep_dispatcher, "SymmEPCommunicator", _StubCommunicator),
             patch.object(
                 symm_ep_dispatcher,
                 "uses_speculative_a2a_workspace",
@@ -1302,9 +1296,7 @@ class TestSymmEPConfig(CustomTestCase):
             ),
             self.assertRaisesRegex(ValueError, "enable-fused-moe-sum-all-reduce"),
         ):
-            validate_symm_ep(
-                _make_server_args(enable_fused_moe_sum_all_reduce=True)
-            )
+            validate_symm_ep(_make_server_args(enable_fused_moe_sum_all_reduce=True))
 
         import pathlib
 

@@ -347,8 +347,7 @@ def create_moe_dispatcher(
                 f"num_experts ({moe_runner_config.num_experts})."
             )
         if (
-            quant_method is not None
-            or moe_runner_config.runner_backend is not None
+            quant_method is not None or moe_runner_config.runner_backend is not None
         ) and (
             moe_runner_config.runner_backend is None
             or not (

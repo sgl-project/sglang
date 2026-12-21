@@ -544,7 +544,15 @@ def validate_symm_ep(server_args: Any) -> None:
     # incompatible models (e.g. FP16 checkpoints or hidden_size % 128 != 0)
     # fail loudly at startup rather than on the first forward pass.
     explicit_dtype = getattr(view, "dtype", None)
-    if explicit_dtype in ("float16", "half", "fp16", "float32", "float", torch.float16, torch.float32):
+    if explicit_dtype in (
+        "float16",
+        "half",
+        "fp16",
+        "float32",
+        "float",
+        torch.float16,
+        torch.float32,
+    ):
         raise ValueError(
             "SymmEP (--moe-a2a-backend symm_ep) requires BF16 activations "
             f"(no FP16 fallback), got dtype={explicit_dtype!r}."

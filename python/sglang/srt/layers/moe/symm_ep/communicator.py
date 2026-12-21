@@ -83,9 +83,7 @@ class SymmEPCommunicator:
                 f"SymmEP requires hidden_size ({config.hidden_size}) to be a positive multiple of 128."
             )
         if not (1 <= config.top_k <= 32):
-            raise ValueError(
-                f"SymmEP requires 1 <= top_k <= 32, got {config.top_k}."
-            )
+            raise ValueError(f"SymmEP requires 1 <= top_k <= 32, got {config.top_k}.")
 
         slot_bytes = symm_ep_push_slot_bytes(
             max_tokens_per_rank=config.max_tokens_per_rank,

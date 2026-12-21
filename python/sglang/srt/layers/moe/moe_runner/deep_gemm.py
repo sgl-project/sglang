@@ -1257,7 +1257,12 @@ def pre_permute_standard_to_deep_gemm(
     # is supplied; reject explicitly instead of silently corrupting outputs.
     if pre_quant is None:
         sm120_input = deep_gemm_sm120.maybe_pre_permute(
-            hidden_states, topk_ids, topk_weights, quant_info, runner_config, running_state
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            quant_info,
+            runner_config,
+            running_state,
         )
         if sm120_input is not None:
             return sm120_input
