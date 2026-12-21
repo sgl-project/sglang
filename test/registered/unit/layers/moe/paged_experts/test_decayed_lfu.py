@@ -164,7 +164,10 @@ def _simulate_precopy_plan_decayed_lfu_kernel(
         if e < 0:
             continue
         sl = expert_slot[e] if e < num_experts else -1
-        if sl >= 0 and slot_lastuse[sl] > then:
+        was_used = sl >= 0 and (
+            slot_lastuse[sl] > 0 if then > now else slot_lastuse[sl] > then
+        )
+        if was_used:
             tally_used += 1
         else:
             tally_wasted += 1
@@ -1560,6 +1563,86 @@ class TestDecayedLFUCudaKernels(CustomTestCase):
         self.assertEqual(int(lru_state.dst[0].item()), 3)  # oldest slot 3 evicted
         self.assertGreater(int(lru_state.step.item()), 0)
         self.assertLess(int(lru_state.step.item()), STEP_RENORM_THRESHOLD)
+
+        # 4. Precopy tally across step clock renormalization: a precopied expert
+        # that was used on the renormalization step (then == STEP_RENORM_THRESHOLD,
+        # now == 1, slot_lastuse == 1) must be tallied as used (counts[1]), not wasted.
+        from sglang.kernels.ops.moe.paged_experts import (
+            paged_experts_precopy_plan_decayed_lfu,
+        )
+
+        pc_state = DeviceResidency(
+            num_experts=16,
+            num_slots=4,
+            device="cuda",
+            replacement_policy="decayed_lfu",
+            decay_half_life=half_life,
+        )
+        pc_state.step.fill_(STEP_RENORM_THRESHOLD)
+        pc_state.priority_base.fill_(STEP_RENORM_THRESHOLD - 4)
+        pc_state.slot_lastuse.copy_(
+            torch.tensor(
+                [
+                    STEP_RENORM_THRESHOLD,
+                    STEP_RENORM_THRESHOLD - 1,
+                    STEP_RENORM_THRESHOLD - 2,
+                    STEP_RENORM_THRESHOLD - 3,
+                ],
+                dtype=torch.int32,
+                device="cuda",
+            )
+        )
+        # Simulate previous precopy plan having placed expert 0 at last_stamp=STEP_RENORM_THRESHOLD,
+        # followed by decide() hitting expert 0 (triggering renorm: step -> 1, slot_lastuse[0] -> 1).
+        last = torch.tensor([0, -1, -1, -1], dtype=torch.int32, device="cuda")
+        last_stamp = torch.tensor(
+            [STEP_RENORM_THRESHOLD], dtype=torch.int32, device="cuda"
+        )
+        counts = torch.zeros(4, dtype=torch.int32, device="cuda")
+        topk0 = torch.tensor([0], dtype=torch.int32, device="cuda")
+        w0 = torch.ones(1, dtype=torch.float32, device="cuda")
+        r_ids = torch.empty(1, dtype=torch.int32, device="cuda")
+        r_w = torch.empty(1, dtype=torch.float32, device="cuda")
+        paged_experts_decide_decayed_lfu(
+            topk0,
+            w0,
+            pc_state.step,
+            pc_state.slot_expert,
+            pc_state.expert_slot,
+            pc_state.slot_lastuse,
+            pc_state.slot_priority,
+            pc_state.priority_base,
+            half_life,
+            pc_state.src,
+            pc_state.dst,
+            pc_state.count,
+            r_ids,
+            r_w,
+        )
+        self.assertEqual(int(pc_state.step.item()), 1)
+        self.assertEqual(int(pc_state.slot_lastuse[0].item()), 1)
+
+        logits = torch.zeros(16, dtype=torch.bfloat16, device="cuda")
+        paged_experts_precopy_plan_decayed_lfu(
+            logits,
+            1,
+            0.5,
+            1,
+            pc_state.step,
+            pc_state.slot_expert,
+            pc_state.expert_slot,
+            pc_state.slot_lastuse,
+            pc_state.slot_priority,
+            pc_state.src,
+            pc_state.dst,
+            pc_state.count,
+            last,
+            last_stamp,
+            counts,
+        )
+        # counts = [planned, used, wasted, skipped]
+        self.assertEqual(int(counts[1].item()), 1)
+        self.assertEqual(int(counts[2].item()), 0)
 
 
 if __name__ == "__main__":
