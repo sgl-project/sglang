@@ -15,6 +15,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <type_traits>
 
 namespace sglang {
 
@@ -36,9 +37,14 @@ struct Compress2DecodeParams {
   const int64_t* __restrict__ req;         // [num_tokens], req_pool_idx per token
   const void* __restrict__ raw_out_loc;    // [num_tokens] LocT, the FULL slot; 0 marks a padded row
   uint8_t* __restrict__ kvcache;           // [npages, kPageBytes] uint8
-  bf16_t* __restrict__ finished_output;    // optional [num_tokens, kHeadDim], before persistent KV quantization
   fast_mod_div_u32_t ring_size;            // Positions per request slot in the pair-state ring.
   float eps;
+};
+
+/// \brief `Compress2DecodeParams` of the native-output variant: `kvcache` is unused and
+/// the finished row goes to `finished_output`, `[num_tokens, kHeadDim]` bf16.
+struct Compress2NativeParams : Compress2DecodeParams {
+  bf16_t* __restrict__ finished_output;
 };
 
 /// Elements per thread; 256 threads per token measured fastest on B200 decode batches.
@@ -69,6 +75,8 @@ enum class C2Mode {
 ///
 /// kLayout is the cache's page format: V4 and V41 store the fake-quantized value; V41_FP4
 /// stores the e2m1 codes and their e4m3 scales directly, so the fp4 rounding happens once.
+/// kNativeOutput writes the finished (post-RoPE, fake-quantized) bf16 row to
+/// `finished_output` instead of a cache page, for the native MXFP4 store that follows.
 template <
     C2Mode kMode,
     int64_t kHeadDim,
@@ -78,8 +86,9 @@ template <
     typename LocT,
     deepseek_v4::KVLayout kLayout,
     bool kUsePDL,
-    bool kNativeOutput>
-__global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(const Compress2DecodeParams params) {
+    bool kNativeOutput = false,
+    typename Params = std::conditional_t<kNativeOutput, Compress2NativeParams, Compress2DecodeParams>>
+__global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(const Params params) {
   using namespace device;
   using deepseek_v4::KVLayout;
   using deepseek_v4::fp8::cast_to_ue8m0;
@@ -258,9 +267,8 @@ __global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(
   }
 
   if constexpr (kNativeOutput) {
-    // Emit exactly the original fused compressor's post-RoPE/per-16 fake-
-    // quantized values. Pair-state publication and pre-RoPE index latents
-    // above remain identical; the persistent native store is a later kernel.
+    // The finished row as the cache store would see it; pair-state publication
+    // and the pre-RoPE latent above are unchanged.
     bf16_vec_t finished;
 #pragma unroll
     for (uint32_t i = 0; i < kVecSize / 2; ++i) {
@@ -341,6 +349,8 @@ __global__ __launch_bounds__(kHeadDim / 2) void c2_prefill_store_kernel(
   buf.store(params.kv_state + dst_row * kStride, threadIdx.x);
 }
 
+/// With kNativeOutput the `kvcache` argument is the `[num_tokens, kHeadDim]` bf16
+/// finished-row output; the legacy instantiation and its params are unchanged.
 template <
     int64_t kHeadDim,
     int64_t kRopeDim,
@@ -514,7 +524,7 @@ struct FlashCompress2Kernel {
     CHECK_HOST(!is_verify || num_tokens % draft_len == 0);
     CHECK_HOST(!is_verify || ring_size > draft_len)
         << "the pair-state ring (" << ring_size << ") must be wider than the draft length (" << draft_len << ")";
-    const auto params = Compress2DecodeParams{
+    const auto base = Compress2DecodeParams{
         .kv_input = static_cast<const float*>(kv_input.data_ptr()),
         .kv_state = static_cast<float*>(kv_state.data_ptr()),
         .kv_output = static_cast<bf16_t*>(kv_output.data_ptr()),
@@ -524,10 +534,16 @@ struct FlashCompress2Kernel {
         .req = static_cast<const int64_t*>(req.data_ptr()),
         .raw_out_loc = raw_out_loc.data_ptr(),
         .kvcache = kNativeOutput ? nullptr : static_cast<uint8_t*>(kvcache.data_ptr()),
-        .finished_output = kNativeOutput ? static_cast<bf16_t*>(kvcache.data_ptr()) : nullptr,
         .ring_size = static_cast<fast_mod_div_u32_t>(ring_size),
         .eps = eps,
     };
+    const auto params = [&] {
+      if constexpr (kNativeOutput) {
+        return Compress2NativeParams{base, static_cast<bf16_t*>(kvcache.data_ptr())};
+      } else {
+        return base;
+      }
+    }();
     // `LaunchKernel` is move-only, so each arm builds its own.
     const auto pos_i32 = pos_dtype.is_type<int32_t>();
     const auto loc_i32 = loc_dtype.is_type<int32_t>();
@@ -539,7 +555,7 @@ struct FlashCompress2Kernel {
       const auto store = select_store(pos_i32, loc_i32);
       const auto grid = dim3{static_cast<uint32_t>(ring_size), requests->num_reqs};
       LaunchKernel(grid, kHeadDim / 2, device_.unwrap())  //
-          .enable_pdl(kUsePDL)(store, params, requests->extend_start_loc, requests->extend_seq_lens);
+          .enable_pdl(kUsePDL)(store, base, requests->extend_start_loc, requests->extend_seq_lens);
     } else if (is_verify) {
       const auto block = static_cast<uint32_t>(draft_len);
       const auto k = select<C2Mode::Verify>(pos_i32, loc_i32);

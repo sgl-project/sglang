@@ -959,7 +959,7 @@ class DeepseekV4HipRadixBackend(
 
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool: DeepSeekV4TokenToKVPool = model_runner.token_to_kv_pool
-        if self.token_to_kv_pool.is_native_mxfp4:
+        if getattr(self.token_to_kv_pool, "is_native_mxfp4", False):
             from sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache import dispatch
 
             logger.info("MXFP4 KV attention: %s", dispatch.describe())
@@ -3588,7 +3588,7 @@ class DeepseekV4HipRadixBackend(
         token_to_kv_pool = self.token_to_kv_pool
         assert isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
 
-        if token_to_kv_pool.is_native_mxfp4:
+        if getattr(token_to_kv_pool, "is_native_mxfp4", False):
             if save_kv_cache:
                 self.store_cache(layer_id, swa_k, forward_batch)
             return mxfp4_backend_hip.forward_mxfp4_attention(
@@ -3853,7 +3853,7 @@ class DeepseekV4HipRadixBackend(
         projected=None,
         compressor_ops=None,
     ) -> None:
-        if not self.token_to_kv_pool.is_native_mxfp4:
+        if not getattr(self.token_to_kv_pool, "is_native_mxfp4", False):
             return DeepseekV4AttnBackend._low_ratio_compress_fused(
                 self,
                 layer,
@@ -3881,7 +3881,7 @@ class DeepseekV4HipRadixBackend(
     def _low_ratio_write_group(
         self, layer, pooled, slots, group_pos, *, fuse_index_store=False
     ) -> None:
-        if not self.token_to_kv_pool.is_native_mxfp4:
+        if not getattr(self.token_to_kv_pool, "is_native_mxfp4", False):
             return DeepseekV4AttnBackend._low_ratio_write_group(
                 self,
                 layer,

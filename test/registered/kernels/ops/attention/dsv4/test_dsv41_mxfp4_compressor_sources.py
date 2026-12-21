@@ -18,8 +18,11 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope_hip import (
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.low_ratio_compress import (
+    c1_decode_norm_rope_finished,
     c1_decode_norm_rope_store,
+    c2_decode_norm_rope_finished,
     c2_decode_norm_rope_store,
+    c2_prefill_norm_rope_finished,
     c2_prefill_norm_rope_store,
 )
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import _rope_fq4
@@ -134,9 +137,7 @@ class TestMXFP4CompressorSources(CustomTestCase):
         finished = torch.full_like(kv, 13)
         args = (kv, self.weight, positions, raw_loc, 1e-6, self.freqs)
         c1_decode_norm_rope_store(*args, cache, page_size=64, out=latent)
-        c1_decode_norm_rope_store(
-            *args, None, page_size=64, out=native_latent, finished=finished
-        )
+        c1_decode_norm_rope_finished(*args, finished, page_size=64, out=native_latent)
         self._assert_sources(
             latent, native_latent, finished, cache, positions, raw_loc, 1
         )
@@ -178,7 +179,7 @@ class TestMXFP4CompressorSources(CustomTestCase):
             native_latent = torch.full_like(latent, 27)
             finished = torch.full_like(latent, 13)
             args = (values, self.weight, positions, req, raw_loc, 1e-6, self.freqs)
-            kwargs = dict(page_size=32, ring_size=ring, layout=KVLayout.V4)
+            kwargs = dict(page_size=32, ring_size=ring)
             if mode == "prefill":
                 starts = torch.tensor(
                     [0, *torch.tensor(counts).cumsum(0).tolist()[:-1]],
@@ -187,31 +188,43 @@ class TestMXFP4CompressorSources(CustomTestCase):
                 )
                 lens = torch.tensor(counts, device="cuda", dtype=torch.int32)
                 c2_prefill_norm_rope_store(
-                    args[0], state, *args[1:], cache, starts, lens, out=latent, **kwargs
+                    args[0],
+                    state,
+                    *args[1:],
+                    cache,
+                    starts,
+                    lens,
+                    out=latent,
+                    layout=KVLayout.V4,
+                    **kwargs,
                 )
-                c2_prefill_norm_rope_store(
+                c2_prefill_norm_rope_finished(
                     args[0],
                     native_state,
                     *args[1:],
-                    None,
+                    finished,
                     starts,
                     lens,
                     out=native_latent,
-                    finished=finished,
                     **kwargs,
                 )
             else:
                 kwargs["draft_len"] = 5 if mode == "verify" else 1
                 c2_decode_norm_rope_store(
-                    args[0], state, *args[1:], cache, out=latent, **kwargs
+                    args[0],
+                    state,
+                    *args[1:],
+                    cache,
+                    out=latent,
+                    layout=KVLayout.V4,
+                    **kwargs,
                 )
-                c2_decode_norm_rope_store(
+                c2_decode_norm_rope_finished(
                     args[0],
                     native_state,
                     *args[1:],
-                    None,
+                    finished,
                     out=native_latent,
-                    finished=finished,
                     **kwargs,
                 )
             self.assertTrue(torch.equal(state, native_state))
@@ -245,7 +258,7 @@ class TestMXFP4CompressorSources(CustomTestCase):
             count = tokens.shape[0]
             out = torch.full((count, 512), 77, device="cuda", dtype=torch.bfloat16)
             finished = torch.full_like(out, 99)
-            c2_decode_norm_rope_store(
+            c2_decode_norm_rope_finished(
                 tokens,
                 state,
                 weight,
@@ -258,13 +271,11 @@ class TestMXFP4CompressorSources(CustomTestCase):
                 ),
                 1e-6,
                 self.freqs,
-                None,
+                finished,
                 page_size=32,
                 ring_size=ring,
                 draft_len=count if count > 1 else 1,
-                layout=KVLayout.V4,
                 out=out,
-                finished=finished,
             )
             return out, finished
 

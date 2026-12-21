@@ -8,6 +8,7 @@
 #include <sgl_kernel/tensor.h>
 
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
@@ -214,11 +215,7 @@ __global__ __launch_bounds__(kNormThreads) void norm_rope_store_kernel(const Nor
   uint8_t* destination = p.cache + slot * p.cache_stride;
   const uint32_t a = std::bit_cast<uint32_t>(n0), b = std::bit_cast<uint32_t>(n1);
   uint32_t maximum = (a & 0x7fffffffu) > (b & 0x7fffffffu) ? (a & 0x7fffffffu) : (b & 0x7fffffffu);
-#pragma unroll
-  for (int delta = 8; delta > 0; delta >>= 1) {
-    const uint32_t other = __shfl_xor(maximum, delta, 16);
-    maximum = maximum > other ? maximum : other;
-  }
+  maximum = device::warp::reduce_max<16>(maximum);
   const float cos_v = cos_e, sin_v = sin_e;
   if (!check_row) {
     // Every value of the row is finite and below 6 * 2^30: write it directly.
@@ -316,11 +313,7 @@ __global__ __launch_bounds__(kStoreThreads) void store_kernel(const StoreParams 
     const uint32_t absolute = v[k] & 0x7fffffffu;
     maximum = maximum > absolute ? maximum : absolute;
   }
-#pragma unroll
-  for (int delta = 2; delta > 0; delta >>= 1) {
-    const uint32_t other = __shfl_xor(maximum, delta, 4);
-    maximum = maximum > other ? maximum : other;
-  }
+  maximum = device::warp::reduce_max<4>(maximum);
   uint16_t rope_bits[8];
   bool invalid = false;
   if (rope) {

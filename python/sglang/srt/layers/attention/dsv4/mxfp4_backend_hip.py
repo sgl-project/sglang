@@ -11,11 +11,10 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
-from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.low_ratio_compress import (
-    c1_decode_norm_rope_store,
-    c2_decode_norm_rope_store,
-    c2_prefill_norm_rope_store,
+    c1_decode_norm_rope_finished,
+    c2_decode_norm_rope_finished,
+    c2_prefill_norm_rope_finished,
 )
 from sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache.attention import (
     dsv41_mxfp4_decode,
@@ -97,22 +96,18 @@ def low_ratio_compress_fused(
         device=x.device,
         dtype=torch.bfloat16,
     )
-    # Same C1/C2 kernels as the FP8 path; only the final cache store differs.
-    store_kwargs = dict(
-        page_size=pool.get_extra_key_page_size(layer.layer_id),
-        layout=KVLayout.V4,
-        finished=finished,
-    )
+    # Same C1/C2 source math as the FP8 path; only the final cache store differs.
+    page_size = pool.get_extra_key_page_size(layer.layer_id)
     if layer.compress_ratio == 1:
-        latent = c1_decode_norm_rope_store(
+        latent = c1_decode_norm_rope_finished(
             kv_input=compressor.wkv(x) if projected is None else projected,
             norm_weight=compressor.norm.weight.data,
             positions=pos,
             out_loc=core_metadata.raw_out_loc,
             eps=compressor.norm.eps,
             freqs_cis=freqs,
-            k_cache=None,
-            **store_kwargs,
+            finished=finished,
+            page_size=page_size,
         )
         out_loc = core_metadata.c1_out_loc
     elif layer.compress_ratio == 2:
@@ -126,15 +121,15 @@ def low_ratio_compress_fused(
             raw_out_loc=core_metadata.raw_out_loc,
             eps=compressor.norm.eps,
             freqs_cis=freqs,
-            k_cache=None,
+            finished=finished,
+            page_size=page_size,
             ring_size=state.ring_size,
-            **store_kwargs,
         )
         if extend_offsets is None:
-            latent = c2_decode_norm_rope_store(draft_len=draft_len, **c2_kwargs)
+            latent = c2_decode_norm_rope_finished(draft_len=draft_len, **c2_kwargs)
         else:
             extend_start_loc, extend_seq_lens = extend_offsets
-            latent = c2_prefill_norm_rope_store(
+            latent = c2_prefill_norm_rope_finished(
                 extend_start_loc=extend_start_loc,
                 extend_seq_lens=extend_seq_lens,
                 **c2_kwargs,

@@ -43,9 +43,11 @@ from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
 from sglang.srt.layers.attention.hip_flash_mla import (
     flash_mla_with_kvcache_entrypoint,
 )
+from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=60, stage="base-a-jit-kernel-benchmark", runner_config="amd")
+# The MXFP4 kernels are gfx950-only; the base-a JIT benchmark job runs on MI300.
+register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 HEADS = 32
 PAGE_SIZE = 256
@@ -257,6 +259,9 @@ def _prefill(rows: int, extra: int, impl: str):
 )
 @marker.benchmark("impl", ["mxfp4", "fp8"])
 def benchmark(phase: str, rows: int, extra: int, impl: str):
+    # Skip before `_pools` allocates and fills the serving-size pools.
+    if not is_gfx95_supported():
+        marker.skip("gfx950 required")
     if phase == "decode":
         return _decode(rows, extra, impl)
     return _prefill(rows, extra, impl)

@@ -15,6 +15,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <type_traits>
 
 namespace sglang {
 
@@ -31,8 +32,13 @@ struct Compress1DecodeParams {
   const void* __restrict__ positions;      // [num_tokens] PosT
   const void* __restrict__ out_loc;        // [num_tokens] LocT compressed slot; 0 marks a padded row
   uint8_t* __restrict__ kvcache;           // [npages, kPageBytes] uint8
-  bf16_t* __restrict__ finished_output;    // optional [num_tokens, kHeadDim], before persistent KV quantization
   float eps;
+};
+
+/// \brief `Compress1DecodeParams` of the native-output variant: `kvcache` is unused and
+/// the finished row goes to `finished_output`, `[num_tokens, kHeadDim]` bf16.
+struct Compress1NativeParams : Compress1DecodeParams {
+  bf16_t* __restrict__ finished_output;
 };
 
 /// Elements per thread; 256 threads per token measured fastest on B200 decode batches.
@@ -48,6 +54,8 @@ constexpr uint32_t kC1VecSize = 2;
 ///
 /// kLayout is the cache's page format: V4 and V41 store the fake-quantized value; V41_FP4
 /// stores the e2m1 codes and their e4m3 scales directly, so the fp4 rounding happens once.
+/// kNativeOutput writes the finished (post-RoPE, fake-quantized) bf16 row to
+/// `finished_output` instead of a cache page, for the native MXFP4 store that follows.
 template <
     int64_t kHeadDim,
     int64_t kRopeDim,
@@ -56,9 +64,9 @@ template <
     typename LocT,
     deepseek_v4::KVLayout kLayout,
     bool kUsePDL,
-    bool kNativeOutput>
-__global__ __launch_bounds__(kHeadDim / kC1VecSize) void flash_c1_decode_kernel(
-    const __grid_constant__ Compress1DecodeParams params) {
+    bool kNativeOutput = false,
+    typename Params = std::conditional_t<kNativeOutput, Compress1NativeParams, Compress1DecodeParams>>
+__global__ __launch_bounds__(kHeadDim / kC1VecSize) void flash_c1_decode_kernel(const __grid_constant__ Params params) {
   using namespace device;
   using deepseek_v4::KVLayout;
   using deepseek_v4::fp8::cast_to_ue8m0;
@@ -189,9 +197,7 @@ __global__ __launch_bounds__(kHeadDim / kC1VecSize) void flash_c1_decode_kernel(
   }
 
   if constexpr (kNativeOutput) {
-    // Preserve the original source math, including the intrinsic per-16
-    // E4M3/E2M1 round-trip. The persistent native quantizer consumes these
-    // finished BF16 values; no legacy FP8/FP4 cache is allocated or touched.
+    // The finished row as the cache store would see it (post-RoPE, fp4 fake-quantized).
     bf16_vec_t finished;
 #pragma unroll
     for (uint32_t j = 0; j < kVecSize / 2; ++j) {
@@ -241,6 +247,9 @@ __global__ __launch_bounds__(kHeadDim / kC1VecSize) void flash_c1_decode_kernel(
 }
 
 /// \brief Host side of `flash_c1_decode_kernel`.
+///
+/// With kNativeOutput the `kvcache` argument is the `[num_tokens, kHeadDim]` bf16
+/// finished-row output; the legacy instantiation and its params are unchanged.
 template <
     int64_t kHeadDim,
     int64_t kRopeDim,
@@ -317,7 +326,7 @@ struct FlashCompress1Kernel {
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
 
-    const auto params = Compress1DecodeParams{
+    const auto base = Compress1DecodeParams{
         .kv_input = static_cast<const bf16_t*>(kv_input.data_ptr()),
         .kv_output = static_cast<bf16_t*>(kv_output.data_ptr()),
         .norm_weight = static_cast<const bf16_t*>(norm_weight.data_ptr()),
@@ -325,10 +334,16 @@ struct FlashCompress1Kernel {
         .positions = positions.data_ptr(),
         .out_loc = out_loc.data_ptr(),
         .kvcache = kNativeOutput ? nullptr : static_cast<uint8_t*>(kvcache.data_ptr()),
-        .finished_output = kNativeOutput ? static_cast<bf16_t*>(kvcache.data_ptr()) : nullptr,
         .eps = eps,
     };
     const auto k = select(pos_dtype.is_type<int32_t>(), loc_dtype.is_type<int32_t>());
+    const auto params = [&] {
+      if constexpr (kNativeOutput) {
+        return Compress1NativeParams{base, static_cast<bf16_t*>(kvcache.data_ptr())};
+      } else {
+        return base;
+      }
+    }();
     LaunchKernel(num_tokens, kBlockSize, device_.unwrap())  //
         .enable_pdl(kUsePDL)(k, params);
   }

@@ -106,7 +106,6 @@ struct Args {
   float* part;
   float* stat;
   int nsplit;
-  int rot_done;  // split partials already carry the inverse RoPE (combine skips it)
 };
 
 __device__ __forceinline__ long ldi(const char* p, long i, int is64) {
@@ -132,8 +131,12 @@ __device__ __forceinline__ int slot_of(const char* row, int is64, int col, int l
 }
 
 // Decode QK runs in BF16 (K NoPE dequantized from E2M1 + UE8, exact in BF16;
-// Q stays BF16). Split decode partitions tiles by index-table width and
-// applies the inverse RoPE in its own epilogue.
+// Q stays BF16). Split decode partitions tiles by index-table width; the
+// combine kernel applies the inverse RoPE after rounding to BF16, as the
+// unsplit epilogue does.
+
+// Padded row stride (uint16 elements) of the BF16 output staged in LDS.
+constexpr int kOutStride = 520;
 
 // Wait until at most `pending` KV tile issues (6 loads per thread each) remain.
 __device__ __forceinline__ void wait_tiles(int pending) {
@@ -169,7 +172,16 @@ __device__ __forceinline__ void mx_body(const Args& a) {
   __shared__ __attribute__((aligned(16))) uint8_t q8[QB ? 1 : 2][16][QB ? 16 : 528];
   __shared__ __attribute__((aligned(16))) uint8_t qsc[QB ? 1 : 2][16][16];
   __shared__ __attribute__((aligned(16))) uint16_t qb[QB ? 16 : 1][QB ? 456 : 8];
-  __shared__ __attribute__((aligned(16))) uint8_t kv[KB][64][256];
+  // The unsplit epilogue stages 16 output rows of kOutStride BF16 values over
+  // the KV tile buffers; with one buffer (KB == 1) the tiles alone are smaller.
+  union KvStage {
+    uint8_t kv[KB][64][256];
+    uint16_t out[16][kOutStride];
+  };
+  static_assert(kOutStride >= 512 && kOutStride % 8 == 0, "output rows are 512 BF16 values, 16-byte aligned");
+  static_assert(sizeof(KvStage) >= sizeof(uint16_t[16][kOutStride]) && sizeof(KvStage) >= sizeof(uint8_t[KB][64][256]));
+  __shared__ __attribute__((aligned(16))) KvStage kvs;
+  auto& kv = kvs.kv;
   __shared__ __attribute__((aligned(16))) uint8_t ro[KB][64][128];
   __shared__ __attribute__((aligned(16))) float sct[16][64];
   __shared__ __attribute__((aligned(16))) float sS[16][68];
@@ -225,11 +237,6 @@ __device__ __forceinline__ void mx_body(const Args& a) {
   const long loc_v = (a.loc && meta_row) ? ldi(a.loc, token, a.loc64) : 1;
   const long l0_v = meta_row ? ldi(a.len0, (long)token * a.ls0, a.len64_0) : 0;
   const long l1_v = (meta_row && a.has_extra) ? ldi(a.len1, (long)token * a.ls1, a.len64_1) : 0;
-  // Split decode applies the inverse RoPE in its epilogue: the position is
-  // loaded with the row metadata and the cos/sin row right after, so neither
-  // is on the critical path (the combine kernel then skips both loads).
-  constexpr bool EROT = DEC && SPLIT;
-  const long rpos_v = (EROT && a.freqs && meta_row) ? ldi(a.pos, token, a.pos64) : -1;
   const int live_count = (int)(act_v < 0 ? 0 : (act_v > a.n ? a.n : act_v));
   bool live = token < live_count && meta_row;
   if (a.loc) live = live && loc_v > 0;
@@ -239,10 +246,6 @@ __device__ __forceinline__ void mx_body(const Args& a) {
     if (a.has_extra) len1 = (int)(l1_v < 0 ? 0 : (l1_v > a.width1 ? a.width1 : l1_v));
   }
   const int nb0 = (len0 + 63) >> 6, NB = nb0 + ((len1 + 63) >> 6);
-  float4 rcs = make_float4(1.f, 0.f, 1.f, 0.f);
-  if constexpr (EROT) {
-    if (a.freqs && w == 3 && rpos_v >= 0 && rpos_v < a.fn) rcs = *(const float4*)(a.freqs + rpos_v * a.fs + 4 * c);
-  }
   // tiles below pb index the primary stream
   const int pb = wpart ? nbw0 : nb0;
   // Decode splits the tile range of a row across blockIdx.z.
@@ -623,14 +626,6 @@ __device__ __forceinline__ void mx_body(const Args& a) {
 #pragma unroll
       for (int f = 0; f < 8; ++f)
         v8[f] = acc[f][r] * inv;
-      if (EROT && a.freqs && w == 3) {
-        // dims 448 + 4c .. + 3: pairs (448+4c, +1) and (+2, +3)
-        const float e0 = v8[4], o0 = v8[5], e1 = v8[6], o1 = v8[7];
-        v8[4] = fmaf(e0, rcs.x, o0 * rcs.y);
-        v8[5] = fmaf(o0, rcs.x, (-e0) * rcs.y);
-        v8[6] = fmaf(e1, rcs.z, o1 * rcs.w);
-        v8[7] = fmaf(o1, rcs.z, (-e1) * rcs.w);
-      }
 #pragma unroll
       for (int f = 0; f < 8; ++f)
         part_st(a.part, base + head, (w == 3 && f >= 4) ? 448 + 4 * c + (f - 4) : 128 * w + 16 * f + c, v8[f]);
@@ -641,7 +636,7 @@ __device__ __forceinline__ void mx_body(const Args& a) {
     }
     return;
   }
-  uint16_t* stg = (uint16_t*)&kv[0][0][0];
+  uint16_t* stg = &kvs.out[0][0];
 #pragma unroll
   for (int r = 0; r < 4; ++r) {
     const int hl = 4 * g + r, head = h0 + hl;
@@ -660,7 +655,7 @@ __device__ __forceinline__ void mx_body(const Args& a) {
     const float inv = (keep && l > 0.f) ? factor / l : 0.f;
 #pragma unroll
     for (int f = 0; f < 8; ++f)
-      stg[hl * 520 + ((w == 3 && f >= 4) ? 448 + 4 * c + (f - 4) : 128 * w + 16 * f + c)] =
+      stg[hl * kOutStride + ((w == 3 && f >= 4) ? 448 + 4 * c + (f - 4) : 128 * w + 16 * f + c)] =
           __builtin_bit_cast(uint16_t, (__bf16)(acc[f][r] * inv));
   }
   __syncthreads();
@@ -668,7 +663,7 @@ __device__ __forceinline__ void mx_body(const Args& a) {
     const int hr = T >> 4, cq = (T & 15) * 32, head = h0 + hr;
     if (head < a.H) {
       v4u v[4];
-      const v4u* sv = (const v4u*)(stg + hr * 520 + cq);
+      const v4u* sv = (const v4u*)(stg + hr * kOutStride + cq);
 #pragma unroll
       for (int k = 0; k < 4; ++k)
         v[k] = sv[k];
@@ -800,7 +795,9 @@ __global__ __launch_bounds__(64 * 1) void dsv41_mx_combine(const Args a) {
 #pragma unroll
       for (int j = 0; j < 8; ++j)
         o[j] = 0.f;
-    } else if (d0 >= 448 && !a.rot_done) {
+    } else if (d0 >= 448) {
+      // Same order as the unsplit epilogue: round the attention output to
+      // BF16 first, then rotate.
       const float* fr = a.freqs + pos * a.fs + (d0 - 448);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -896,7 +893,6 @@ struct DSV41MXFP4AttentionKernel {
       return;
     }
     set_split(a, nsplit, part, stat);
-    a.rot_done = 1;  // the split epilogue applies the inverse RoPE
     host::LaunchKernel(dim3(a.n, (a.H + 15) / 16, a.nsplit), 256, q.device())(dsv41_mx_decode<true, 1>, a);
     launch_combine(a, q);
   }
@@ -988,7 +984,6 @@ struct DSV41MXFP4AttentionKernel {
     a.part = nullptr;
     a.stat = nullptr;
     a.nsplit = 1;
-    a.rot_done = 0;
     return a;
   }
 

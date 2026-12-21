@@ -1165,6 +1165,7 @@ def _validate_deepseek_v41_mxfp4(view: Any) -> None:
         # The fused Q/K norm-rope path writes FP8 rows into the SWA buffer.
         ("q_head_norm checkpoints", hf.q_head_norm),
         ("PD disaggregation", view.disaggregation_mode != "null"),
+        ("hierarchical cache", view.enable_hierarchical_cache),
         ("HiSparse", view.enable_hisparse),
         ("encoder SWA replay", view.enable_encoder_swa_bounded_replay),
         ("unified memory", view.enable_unified_memory),
@@ -1632,6 +1633,12 @@ def _mla_kv_cache_dtype_checks(view: Any) -> dict:
     """Validate resolved KV-cache dtype for the TRTLLM MLA backend."""
     if view.kv_cache_dtype == "mxfp4_dsv41":
         _validate_deepseek_v41_mxfp4(view)
+    elif view.dsv4_attn_backend == "mxfp4_sparse_mla":
+        # The backend only exists for the native cache; reject it here as well so
+        # non-DeepSeek-V4 and CUDA servers fail at argument resolution.
+        raise ValueError(
+            "--dsv4-attn-backend mxfp4_sparse_mla requires --kv-cache-dtype mxfp4_dsv41"
+        )
     if (
         view.attention_backend == "trtllm_mla"
         or view.decode_attention_backend == "trtllm_mla"

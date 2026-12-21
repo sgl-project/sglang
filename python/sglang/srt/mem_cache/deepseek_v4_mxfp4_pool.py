@@ -2,8 +2,8 @@
 
 Each owner layer gets a uint8 [physical_rows, 368] buffer of row368 MXFP4 rows
 (E2M1 NoPE with UE8M0/32 scales, then BF16 RoPE). ``kv_buffer`` views the same
-bytes as whole pages, so allocation accounting, HiCache host mirrors and page
-copies treat it like any other paged KV buffer. The allocator owns token
+bytes as whole pages, so allocation accounting and page copies treat it like
+any other paged KV buffer. The allocator owns token
 lifetimes; stores mask allocator padding (location <= 0) on device.
 """
 
@@ -150,9 +150,8 @@ class DSV41MXFP4RowPool:
 class DeepSeekV41MXFP4KVPool(KVCache):
     """Native row368 MXFP4 bytes (NoPE E2M1 + UE8M0/32 scales, BF16 RoPE).
 
-    ``kv_buffer`` holds whole-page byte rows, so allocation accounting and the
-    HiCache host mirror copy pages exactly like the FP8 pool; attention reads
-    ``get_mxfp4_views``.
+    ``kv_buffer`` holds whole-page byte rows, so allocation accounting sees
+    pages exactly like the FP8 pool; attention reads ``get_mxfp4_views``.
     """
 
     is_native_mxfp4 = True

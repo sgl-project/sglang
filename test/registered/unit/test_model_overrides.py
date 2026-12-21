@@ -1796,9 +1796,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             kv_dtype(blackwell=False, kv_cache_dtype="fp4_e4m3_block16")
 
     def test_mxfp4_admission_is_limited_to_the_native_v41_cache(self):
-        """mxfp4_dsv41 routes only DeepSeek-V4.1 TP2 on gfx950 with its backend; HiCache is admitted."""
+        """mxfp4_dsv41 routes only DeepSeek-V4.1 TP2 on gfx950 with its backend."""
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import (
-            ResolvedView,
             _deepseek_v4_kv_cache_dtype,
             _mla_kv_cache_dtype_checks,
         )
@@ -1840,11 +1840,10 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         ):
             self.assertEqual(_deepseek_v4_kv_cache_dtype(view()), {})
             self.assertEqual(
-                _mla_kv_cache_dtype_checks(view(enable_hierarchical_cache=True)), {}
-            )
-            self.assertEqual(
                 _mla_kv_cache_dtype_checks(view(speculative_algorithm="DSPARK")), {}
             )
+            with self.assertRaisesRegex(ValueError, "hierarchical cache"):
+                _mla_kv_cache_dtype_checks(view(enable_hierarchical_cache=True))
             for changes in (
                 {"dsv4_attn_backend": "flashmla"},
                 {"tp_size": 4},
@@ -1885,6 +1884,29 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 self.assertRaisesRegex(ValueError, "selectors"),
             ):
                 _mla_kv_cache_dtype_checks(view())
+        # The backend alone (FP8/auto cache, any platform or model) is rejected
+        # at argument resolution, before /server_info can describe it.
+        llama = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="llama", architectures=["LlamaForCausalLM"]
+            )
+        )
+        for is_hip in (True, False):
+            for kv_cache_dtype in ("auto", "fp8_e4m3"):
+                with (
+                    self.subTest(is_hip=is_hip, kv_cache_dtype=kv_cache_dtype),
+                    override_platform(is_hip=is_hip),
+                    self.assertRaisesRegex(ValueError, "mxfp4_dsv41"),
+                ):
+                    _mla_kv_cache_dtype_checks(
+                        view(kv_cache_dtype=kv_cache_dtype, _model_config=llama)
+                    )
+        self.assertEqual(
+            _mla_kv_cache_dtype_checks(
+                view(kv_cache_dtype="auto", dsv4_attn_backend="auto")
+            ),
+            {},
+        )
 
     def test_mxfp4_storage_marker_preserves_the_draft_runner_dtype(self):
         """Resolving a draft's own dtype must not overwrite the target stamp."""

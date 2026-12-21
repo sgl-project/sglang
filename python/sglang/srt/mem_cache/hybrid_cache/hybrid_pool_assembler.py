@@ -1193,9 +1193,6 @@ def build_deepseek_v4_hicache_stack(
     logical_host_pool = LogicalHostPool(
         num_host_pages * page_size, page_size, layout=get_memory().hicache_mem_layout
     )
-    if kvcache.is_native_mxfp4:
-        # Keys L3 pages by format so FP8 and MXFP4 runs never read each other's pages.
-        logical_host_pool.storage_format_tag = "dsv41-mxfp4-row368-v4"
     entries = [
         build_pool_entry(
             name=PoolName.KV,

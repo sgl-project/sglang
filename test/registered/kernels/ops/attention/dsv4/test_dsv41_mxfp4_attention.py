@@ -228,6 +228,120 @@ class TestDSV41MXFP4Attention(CustomTestCase):
         finally:
             attention_hip._DECODE_SPLIT_TARGET = original
 
+    def test_full_head_tile_epilogue_on_one_kv_buffer(self):
+        """4096-row prefill and unsplit compressed decode stage all 16 heads of a tile."""
+        from sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache import attention_hip
+
+        cpu_k, _, cache = self._literal_cache(300)
+        cpu_e, _, extra = self._literal_cache(200)
+        rows, heads = 4096, 32
+        q = (torch.randn((rows, heads, 512), device="cuda") * 0.2).bfloat16()
+        indices = torch.randint(0, 300, (rows, 128), device="cuda", dtype=torch.int32)
+        lengths = torch.randint(1, 129, (rows,), device="cuda", dtype=torch.int32)
+        extra_indices = torch.randint(
+            0, 200, (rows, 64), device="cuda", dtype=torch.int32
+        )
+        extra_lengths = torch.randint(0, 65, (rows,), device="cuda", dtype=torch.int32)
+        sink = torch.linspace(-2, 2, heads, device="cuda")
+        angles = torch.randn(rows, 32, device="cuda")
+        freqs = torch.stack((angles.cos(), angles.sin()), dim=-1).reshape(rows, 64)
+        positions = torch.arange(rows, device="cuda")
+        keys = _decode_literal_rows(cpu_k[:, :368])
+        extra_keys = _decode_literal_rows(cpu_e[:, :368])
+
+        def check(operation, n):
+            expected = _oracle(
+                q[:n],
+                keys,
+                indices[:n],
+                lengths[:n],
+                sink,
+                extra_keys=extra_keys,
+                extra_indices=extra_indices[:n],
+                extra_lengths=extra_lengths[:n],
+                inv_rope=(freqs, positions[:n]),
+            )
+            out = operation(
+                q[:n],
+                cache,
+                indices[:n],
+                lengths[:n],
+                sink,
+                extra_cache=extra,
+                extra_indices=extra_indices[:n],
+                extra_lengths=extra_lengths[:n],
+                inv_rope=(freqs, positions[:n]),
+            )
+            torch.testing.assert_close(out.cpu(), expected, rtol=0.015, atol=0.02)
+
+        self.assertEqual(attention_hip.prefill_splits(rows, heads, 128, 64), 1)
+        check(dsv41_mxfp4_prefill, rows)
+        original = attention_hip._DECODE_SPLIT_TARGET
+        try:
+            attention_hip._DECODE_SPLIT_TARGET = 1
+            self.assertEqual(attention_hip.decode_splits(64, heads, 128, 64), 1)
+            check(dsv41_mxfp4_decode, 64)
+        finally:
+            attention_hip._DECODE_SPLIT_TARGET = original
+
+    def test_split_and_unsplit_round_to_bf16_before_inverse_rope(self):
+        """Two equal keys, RoPE pair (1, 0), zero logits and sink, angle 1."""
+        from sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache import attention_hip
+
+        def one_key_cache():
+            raw = torch.zeros((1, 368), dtype=torch.uint8)
+            raw[:, 224:238] = 127
+            rope = torch.zeros((1, 64), dtype=torch.bfloat16)
+            rope[0, 0] = 1
+            raw[:, 240:368] = rope.view(torch.uint8)
+            return make_dsv41_mxfp4_views(raw.cuda())
+
+        heads = 16
+        q = torch.zeros((1, heads, 512), device="cuda", dtype=torch.bfloat16)
+        indices = torch.zeros((1, 64), device="cuda", dtype=torch.int32)
+        lengths = torch.ones(1, device="cuda", dtype=torch.int32)
+        sink = torch.zeros(heads, device="cuda")
+        freqs = torch.zeros((1, 64), device="cuda")
+        freqs[0, 0::2] = 1
+        freqs[0, 0] = math.cos(1.0)
+        freqs[0, 1] = math.sin(1.0)
+        positions = torch.zeros(1, device="cuda", dtype=torch.int32)
+        kwargs = dict(
+            extra_cache=one_key_cache(),
+            extra_indices=indices,
+            extra_lengths=lengths,
+            inv_rope=(freqs, positions),
+        )
+        # Attention gives 2/3 at dim 448 (BF16 0.66796875); rotating that by
+        # cos(1) gives 0.361328125, rotating FP32 2/3 first gives 0.359375.
+        expected = torch.zeros((1, heads, 512), dtype=torch.bfloat16)
+        expected[..., 448] = 0.361328125
+        expected[..., 449] = (torch.tensor(-0.66796875) * freqs[0, 1].cpu()).bfloat16()
+        originals = (
+            attention_hip._DECODE_SPLIT_TARGET,
+            attention_hip._PREFILL_SPLIT_TARGET,
+        )
+        try:
+            for target in (1, 512):
+                attention_hip._DECODE_SPLIT_TARGET = target
+                attention_hip._PREFILL_SPLIT_TARGET = target
+                for operation, splits in (
+                    (dsv41_mxfp4_decode, attention_hip.decode_splits),
+                    (dsv41_mxfp4_prefill, attention_hip.prefill_splits),
+                ):
+                    with self.subTest(operation=operation.__name__, target=target):
+                        self.assertEqual(splits(1, heads, 64, 64) > 1, target == 512)
+                        out = operation(
+                            q, one_key_cache(), indices, lengths, sink, **kwargs
+                        )
+                        self.assertEqual(out[0, 0, 448].item(), 0.361328125)
+                        self.assertTrue(torch.equal(out.cpu(), expected))
+        finally:
+            (
+                attention_hip._DECODE_SPLIT_TARGET,
+                attention_hip._PREFILL_SPLIT_TARGET,
+            ) = originals
+
     def test_live_locations_fold_padding_holes_and_short_or_long_metadata(self):
         """In-kernel padding: rows past metadata or with location <= 0 write zero."""
         cpu_k, _, cache = self._literal_cache(50)

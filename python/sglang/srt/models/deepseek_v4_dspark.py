@@ -241,7 +241,7 @@ class DSparkAttention(MqaAttentionBase):
         q_out: Optional[torch.Tensor] = None
         # Native MXFP4 attention takes the exact per-rank head count; padding
         # would only add uninitialized heads that are computed and discarded.
-        native_mxfp4 = pool.is_native_mxfp4
+        native_mxfp4 = getattr(pool, "is_native_mxfp4", False)
         if (
             pool.uniform_fp8
             and not self.q_head_norm
