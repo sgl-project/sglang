@@ -108,6 +108,33 @@ Each output directory contains raw generations, per-answer grades, and
 target-model forwards in each cycle: the diffusion-pathway draft and
 AR-pathway verification forwards.
 
+## Compare AR and linear UNO on Ascend
+
+Use a CANN-enabled SGLang installation and the local adapter trained for the
+target checkpoint. Reuse the shell functions above and add Ascend attention
+to their common arguments.
+
+```bash
+export UNO_LORA_PATH=/path/to/uno-qwen3-8b/adapter
+COMMON_ARGS+=(--attention-backend ascend)
+
+run_ar         gsm8k   1 64 ascend-ar-gsm8k-c64
+run_linear_uno gsm8k   1 64 ascend-uno-gsm8k-c64
+run_ar         math500 1 64 ascend-ar-math500-c64
+run_linear_uno math500 1 64 ascend-uno-math500-c64
+```
+
+For throughput, run the following commands on the same device. The evaluator
+records generation time separately from startup and grading.
+
+```bash
+COMMON_ARGS+=(--max-tokens 100)
+for concurrency in 1 2; do
+  run_ar         math500 1 "$concurrency" "ascend-ar-perf-c$concurrency"
+  run_linear_uno math500 1 "$concurrency" "ascend-uno-perf-c$concurrency"
+done
+```
+
 ## Other speculative decoders
 
 The runner uses the same public option names as `sglang serve`. For example,
