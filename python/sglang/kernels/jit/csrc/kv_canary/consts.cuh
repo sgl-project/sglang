@@ -15,6 +15,9 @@ constexpr uint64_t kU64Mask = 0xFFFFFFFFFFFFFFFFULL;
 constexpr int64_t kTokenToKvSlotPadding = 0;
 constexpr int64_t kReqPoolIdxPadding = 0;
 
+// An ID with no valid label row in this band. Never use it as a tensor index.
+constexpr int64_t kUnboundRow = -2;
+
 constexpr int kCanaryFieldsPerSlot = 4;
 constexpr int kCanaryFieldToken = 0;
 constexpr int kCanaryFieldPosition = 1;
