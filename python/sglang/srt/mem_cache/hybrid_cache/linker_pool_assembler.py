@@ -527,6 +527,56 @@ def _build_dsa_device_pool_group(
     return DevicePoolGroup(entries, num_layers, page_size, rank_replicated=True)
 
 
+def _mha_rows_are_pages(pool: Any, page_size: int) -> bool:
+    """Whether one physical buffer row is one whole page.
+
+    HND and vectorized_5d put pages on the leading axis, so device indices map
+    to page rows and one transfer span is a single physical page. NHD rows are
+    token slots and use the token index directly.
+    """
+    layout = getattr(pool, "kv_cache_layout", "nhd")
+    if layout == "nhd":
+        return False
+    if layout not in ("hnd", "vectorized_5d"):
+        raise ValueError(
+            "The direct external linker does not support MHA KV layout "
+            f"{layout!r}."
+        )
+    if getattr(pool, "page_size", page_size) != page_size:
+        raise ValueError(
+            "MHA physical page size must match the logical transfer page size: "
+            f"{pool.page_size} != {page_size}."
+        )
+    for kind, buffers in (("K", pool.k_buffer), ("V", pool.v_buffer)):
+        for buffer in buffers:
+            if layout == "hnd":
+                # [pages, heads, page_size, head_dim]
+                if buffer.ndim != 4 or buffer.shape[2] != page_size:
+                    raise ValueError(
+                        "HND MHA KV buffers must be [pages, heads, page_size, "
+                        f"head_dim]; got {tuple(buffer.shape)}."
+                    )
+            else:
+                # K: [pages, heads, head_dim // X, page_size, X]
+                # V: [pages, heads, page_size // X, head_dim, X]
+                if buffer.ndim != 5:
+                    raise ValueError(
+                        "vectorized_5d MHA KV buffers must be 5-D; got "
+                        f"{kind} shape {tuple(buffer.shape)}."
+                    )
+                page_extent = (
+                    buffer.shape[3]
+                    if kind == "K"
+                    else buffer.shape[2] * buffer.shape[4]
+                )
+                if page_extent != page_size:
+                    raise ValueError(
+                        "vectorized_5d MHA KV buffers must hold one page per "
+                        f"leading row; got {kind} shape {tuple(buffer.shape)}."
+                    )
+    return True
+
+
 def _with_draft_buffers(
     layer_mapping: dict[int, int | tuple[int, ...]],
     draft_buffer_indices: Sequence[int],
@@ -597,7 +647,7 @@ def _mha_device_pool_entry(
             draft_buffer_indices,
         ),
         page_size=page_size,
-        rows_are_pages=False,
+        rows_are_pages=_mha_rows_are_pages(pool, page_size),
     )
 
 
@@ -754,6 +804,7 @@ def _build_mamba_device_pool_group(
     from sglang.srt.mem_cache.memory_pool import (
         DSATokenToKVPool,
         HybridLinearKVPool,
+        MHATokenToKVPool,
         MLATokenToKVPool,
     )
 
@@ -761,10 +812,16 @@ def _build_mamba_device_pool_group(
     if type(kvcache) is not HybridLinearKVPool or type(full_kv_pool) not in (
         MLATokenToKVPool,
         DSATokenToKVPool,
+        MHATokenToKVPool,
     ):
         raise ValueError(
             "The direct external linker supports FULL + MAMBA models only with a "
-            "plain MLA or DSA pool."
+            "plain MLA, MHA or DSA pool."
+        )
+    if params.mtp_draft_device_pools and type(full_kv_pool) is MHATokenToKVPool:
+        raise ValueError(
+            "The direct external linker does not support packed draft KV with an "
+            "MHA full pool yet."
         )
     draft_pools = [
         draft.layer_router.wrapped_view() or draft
@@ -798,10 +855,21 @@ def _build_mamba_device_pool_group(
     full_mapping = _stage_local_layer_mapping(
         kvcache.full_attention_layer_id_mapping, kvcache.start_layer
     )
-    full_buffers = full_kv_pool.kv_buffer
-    draft_buffers = [buffer for draft in draft_pools for buffer in draft.kv_buffer]
-    entries = [
-        DevicePoolEntry(
+    if type(full_kv_pool) is MHATokenToKVPool:
+        # MHA keeps a K and a V buffer per layer, each TP-sharded. DCP would
+        # need the widened-index mapping the plain-KV builder does not have.
+        if dcp_sharded:
+            raise ValueError(
+                "The direct external linker does not support DCP with an MHA "
+                "full pool yet."
+            )
+        full_entry = _mha_device_pool_entry(
+            PoolName.KV, full_kv_pool, full_mapping, page_size
+        )
+    else:
+        full_buffers = full_kv_pool.kv_buffer
+        draft_buffers = [buffer for draft in draft_pools for buffer in draft.kv_buffer]
+        full_entry = DevicePoolEntry(
             name=PoolName.KV,
             indices_from_pool=PoolName.KV,
             device_pool=full_kv_pool,
@@ -815,7 +883,9 @@ def _build_mamba_device_pool_group(
             tp_replicated=True,
             dcp_sharded=dcp_sharded,
             index_mapper=dcp_mapper,
-        ),
+        )
+    entries = [
+        full_entry,
         _mamba_device_pool_entry(
             params.token_to_kv_pool_allocator.state,
             kvcache.start_layer,
@@ -866,6 +936,9 @@ def _build_mamba_device_pool_group(
                     layer_mapping=indexer_mapping,
                     page_size=page_size // dcp_size,
                     rows_are_pages=True,
+                    # Indexer bytes are identical across attention TP ranks, so
+                    # one shared object serves them all; only the DCP split
+                    # decides the key suffix.
                     tp_replicated=True,
                     dcp_sharded=dcp_sharded,
                     index_mapper=dcp_mapper,
@@ -984,6 +1057,57 @@ def _build_minimax_m3_nvfp4_device_pool_group(
     # Not rank_replicated: the KV heads are TP-sharded.
     return DevicePoolGroup(
         entries, main_pool.layer_num, page_size, restores_sidecar_drafts=True
+    )
+
+
+def _build_plain_kv_device_pool_group(
+    kvcache: Any, params: Any, page_size: int
+) -> DevicePoolGroup:
+    """One full-attention pool, no side components: MLA or plain MHA KV."""
+    from sglang.srt.mem_cache.memory_pool import (
+        MHATokenToKVPool,
+        MLATokenToKVPool,
+    )
+
+    # TODO: DCP splits one logical page across ranks and packed MTP draft KV
+    # carries its own page size; neither has a device-pool layout here yet.
+    if get_parallel().attn_dcp_size > 1:
+        raise ValueError(
+            "The direct external linker does not support DCP on a plain KV pool."
+        )
+    if params.mtp_draft_device_pools:
+        raise ValueError(
+            "The direct external linker does not support packed draft KV on a "
+            "plain KV pool yet."
+        )
+
+    layer_mapping = {layer: layer for layer in range(kvcache.layer_num)}
+    if isinstance(kvcache, MLATokenToKVPool):
+        if kvcache.kv_scale_buffer is not None:
+            raise ValueError(
+                "The direct external linker does not support scaled MLA KV yet."
+            )
+        entry = DevicePoolEntry(
+            name=PoolName.KV,
+            indices_from_pool=PoolName.KV,
+            device_pool=kvcache,
+            components=[kvcache.kv_buffer],
+            layer_mapping=layer_mapping,
+            page_size=page_size,
+            rows_are_pages=False,
+        )
+        # MLA latent KV is replicated across TP ranks, so keys carry no tp rank.
+        rank_replicated = True
+    elif isinstance(kvcache, MHATokenToKVPool):
+        entry = _mha_device_pool_entry(PoolName.KV, kvcache, layer_mapping, page_size)
+        rank_replicated = False
+    else:
+        raise ValueError(
+            "The direct external linker supports plain MLA and MHA KV pools; "
+            f"got {type(kvcache).__name__}."
+        )
+    return DevicePoolGroup(
+        [entry], kvcache.layer_num, page_size, rank_replicated=rank_replicated
     )
 
 
