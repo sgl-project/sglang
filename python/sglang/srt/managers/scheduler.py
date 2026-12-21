@@ -4465,10 +4465,7 @@ class Scheduler(
         self.invariant_checker.expect_output(req)
         added_to_grammar_queue = self.grammar_manager.process_req_with_grammar(req)
         if not added_to_grammar_queue:
-            should_retire = getattr(
-                self.grammar_manager, "should_retire_rejected", None
-            )
-            if callable(should_retire) and should_retire(req):
+            if GrammarManager.should_retire_rejected(req):
                 self._retire_rejected_grammar_request(req)
             else:
                 self._add_request_to_queue(req)
@@ -5526,7 +5523,7 @@ class Scheduler(
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
             for req in ready_grammar_requests:
-                if self.grammar_manager.should_retire_rejected(req):
+                if GrammarManager.should_retire_rejected(req):
                     self._retire_rejected_grammar_request(req)
                 else:
                     self._add_request_to_queue(req)

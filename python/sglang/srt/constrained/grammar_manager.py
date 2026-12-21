@@ -112,11 +112,9 @@ class GrammarManager:
     def should_retire_rejected(req: Req) -> bool:
         """Return True once for a grammar request rejected in lockstep across
         all ranks so the scheduler retires it before waiting_queue admission."""
-        if getattr(req, "pp_agreed_grammar_rejected", False):
+        if req.pp_agreed_grammar_rejected:
             req.pp_agreed_grammar_rejected = False
-            return getattr(req, "to_finish", None) is not None or (
-                callable(getattr(req, "finished", None)) and req.finished()
-            )
+            return req.to_finish is not None or req.finished()
         return False
 
     def _active_sync_groups(self) -> list[tuple[object, int]]:
@@ -171,87 +169,23 @@ class GrammarManager:
                     outcome = prev
                 else:
                     copied = prev.grammar.copy()
-                    copied.maybe_init_reasoning(
-                        getattr(req, "require_reasoning", False)
-                    )
+                    copied.maybe_init_reasoning(req.require_reasoning)
                     outcome = _ResolvedGrammar(copied, None, False)
-            else:
-                compile_sync = (
-                    getattr(self.grammar_backend, "get_or_compile_sync", None)
-                    if self.pp_rank > 0
-                    else None
-                )
-                if callable(compile_sync):
-                    try:
-                        grammar_obj = compile_sync(
-                            req.grammar_key, getattr(req, "require_reasoning", False)
-                        )
-                    except GrammarCompilationQueueFullError as retry_err:
-                        logger.error(
-                            "Grammar compilation rejected by full queue during sync "
-                            "recovery: %s, key_type=%s, rid=%s",
-                            retry_err,
-                            req.grammar_key[0],
-                            req.rid,
-                        )
-                        grammar_obj = InvalidGrammarObject(
-                            f"Grammar compilation failed: {retry_err}"
-                        )
-                        outcome = _ResolvedGrammar(
-                            grammar_obj,
-                            grammar_obj.error_message,
-                            False,
-                            HTTPStatus.SERVICE_UNAVAILABLE,
-                        )
-                    except Exception as retry_err:
-                        logger.error(
-                            "Grammar compilation raised an exception during sync "
-                            "recovery: %s, key_type=%s, rid=%s",
-                            retry_err,
-                            req.grammar_key[0],
-                            req.rid,
-                        )
-                        grammar_obj = InvalidGrammarObject(
-                            f"Grammar compilation failed: {retry_err}"
-                        )
-                        outcome = _ResolvedGrammar(
-                            grammar_obj, grammar_obj.error_message, False
-                        )
-                    else:
-                        if isinstance(grammar_obj, InvalidGrammarObject):
-                            outcome = _ResolvedGrammar(
-                                grammar_obj, grammar_obj.error_message, True
-                            )
-                            if recovered_by_key is not None:
-                                recovered_by_key[req.grammar_key] = outcome
-                        elif recovered_by_key is not None:
-                            # Keep grammar_obj as the single pristine template
-                            # reused for duplicate waiters and set_cache().
-                            recovered_by_key[req.grammar_key] = _ResolvedGrammar(
-                                grammar_obj, None, False
-                            )
-                            copied = grammar_obj.copy()
-                            copied.maybe_init_reasoning(
-                                getattr(req, "require_reasoning", False)
-                            )
-                            outcome = _ResolvedGrammar(copied, None, False)
-                        else:
-                            outcome = _ResolvedGrammar(grammar_obj, None, False)
-                    if (
-                        recovered_by_key is not None
-                        and req.grammar_key not in recovered_by_key
-                    ):
-                        recovered_by_key[req.grammar_key] = outcome
-                else:
+            elif self.pp_rank > 0:
+                try:
+                    grammar_obj = self.grammar_backend.get_or_compile_sync(
+                        req.grammar_key, req.require_reasoning
+                    )
+                except GrammarCompilationQueueFullError as retry_err:
                     logger.error(
-                        "Grammar compilation rejected by full queue: %s, "
-                        "key_type=%s, rid=%s",
-                        e,
+                        "Grammar compilation rejected by full queue during sync "
+                        "recovery: %s, key_type=%s, rid=%s",
+                        retry_err,
                         req.grammar_key[0],
                         req.rid,
                     )
                     grammar_obj = InvalidGrammarObject(
-                        f"Grammar compilation failed: {e}"
+                        f"Grammar compilation failed: {retry_err}"
                     )
                     outcome = _ResolvedGrammar(
                         grammar_obj,
@@ -259,6 +193,58 @@ class GrammarManager:
                         False,
                         HTTPStatus.SERVICE_UNAVAILABLE,
                     )
+                except Exception as retry_err:
+                    logger.error(
+                        "Grammar compilation raised an exception during sync "
+                        "recovery: %s, key_type=%s, rid=%s",
+                        retry_err,
+                        req.grammar_key[0],
+                        req.rid,
+                    )
+                    grammar_obj = InvalidGrammarObject(
+                        f"Grammar compilation failed: {retry_err}"
+                    )
+                    outcome = _ResolvedGrammar(
+                        grammar_obj, grammar_obj.error_message, False
+                    )
+                else:
+                    if isinstance(grammar_obj, InvalidGrammarObject):
+                        outcome = _ResolvedGrammar(
+                            grammar_obj, grammar_obj.error_message, True
+                        )
+                        if recovered_by_key is not None:
+                            recovered_by_key[req.grammar_key] = outcome
+                    elif recovered_by_key is not None:
+                        # Keep grammar_obj as the single pristine template
+                        # reused for duplicate waiters and set_cache().
+                        recovered_by_key[req.grammar_key] = _ResolvedGrammar(
+                            grammar_obj, None, False
+                        )
+                        copied = grammar_obj.copy()
+                        copied.maybe_init_reasoning(req.require_reasoning)
+                        outcome = _ResolvedGrammar(copied, None, False)
+                    else:
+                        outcome = _ResolvedGrammar(grammar_obj, None, False)
+                if (
+                    recovered_by_key is not None
+                    and req.grammar_key not in recovered_by_key
+                ):
+                    recovered_by_key[req.grammar_key] = outcome
+            else:
+                logger.error(
+                    "Grammar compilation rejected by full queue: %s, "
+                    "key_type=%s, rid=%s",
+                    e,
+                    req.grammar_key[0],
+                    req.rid,
+                )
+                grammar_obj = InvalidGrammarObject(f"Grammar compilation failed: {e}")
+                outcome = _ResolvedGrammar(
+                    grammar_obj,
+                    grammar_obj.error_message,
+                    False,
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
         except Exception as e:
             logger.error(
                 "Grammar compilation raised an exception: %s, key_type=%s, rid=%s",
@@ -536,7 +522,7 @@ class GrammarManager:
                             f"Failed to compile {key[0]} grammar: {value.error_message}"
                         )
                         req.set_finish_with_abort(error_msg)
-                        if not getattr(value, "pp_local_error", False):
+                        if not value.pp_local_error:
                             self._mark_pp_agreed_rejected(req)
                     else:
                         self._apply_request_reasoning_config(req)
@@ -696,7 +682,6 @@ class GrammarManager:
             pp0_uncached_ready_idxs: set[int] = set()
             pp0_invalid_ready_idxs: set[int] = set()
             if pp_sync_enabled:
-                can_cache = getattr(self.grammar_backend, "can_cache", None)
                 for i in ordered_ready_idxs:
                     req = grammar_queue[i]
                     if req.finished() or req.grammar is None:
@@ -706,7 +691,7 @@ class GrammarManager:
                         pp0_invalid_ready_idxs.add(i)
                     if resolved.error_msg is not None and not resolved.is_cacheable:
                         pp0_uncached_ready_idxs.add(i)
-                    elif callable(can_cache) and not can_cache(
+                    elif not self.grammar_backend.can_cache(
                         req.grammar_key, resolved.grammar
                     ):
                         pp0_uncached_ready_idxs.add(i)

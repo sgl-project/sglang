@@ -630,20 +630,19 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
     ):
         # This wrapper owns the cache the scheduler fills, so it takes the
         # wrapped backend's bounds unless given one explicitly.
-        def _inherit_bound(attr: str) -> Optional[int]:
-            val = getattr(grammar_backend, attr, None)
-            return val if isinstance(val, int) and not isinstance(val, bool) else None
-
-        if cache_limit_bytes is None:
-            cache_limit_bytes = _inherit_bound("cache_limit_bytes")
-        super().__init__(
-            cache_limit_bytes=cache_limit_bytes,
-            cache_max_size=_inherit_bound("cache_max_size"),
-            max_cache_entry_bytes=_inherit_bound("max_cache_entry_bytes"),
-            max_workers=_inherit_bound("max_workers"),
-            max_pending_compilations=_inherit_bound("max_pending_compilations"),
-            max_input_bytes=_inherit_bound("max_input_bytes"),
-        )
+        if isinstance(grammar_backend, BaseGrammarBackend):
+            if cache_limit_bytes is None:
+                cache_limit_bytes = grammar_backend.cache_limit_bytes
+            super().__init__(
+                cache_limit_bytes=cache_limit_bytes,
+                cache_max_size=grammar_backend.cache_max_size,
+                max_cache_entry_bytes=grammar_backend.max_cache_entry_bytes,
+                max_workers=grammar_backend.max_workers,
+                max_pending_compilations=grammar_backend.max_pending_compilations,
+                max_input_bytes=grammar_backend.max_input_bytes,
+            )
+        else:
+            super().__init__(cache_limit_bytes=cache_limit_bytes)
         self.grammar_backend = grammar_backend
         self._budget_variant_keys: OrderedDict[Tuple[str, str], None] = OrderedDict()
         think_end_ids = reasoning_parser.detector.get_think_end_token_ids(tokenizer)
