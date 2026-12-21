@@ -8,6 +8,7 @@ import torch
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
+from sglang.kernels.ops.kv_canary.label_rows import as_label_rows
 from sglang.kernels.ops.kv_canary.verify import (
     VerifyOrWriteContext,
     _assert_contiguous,
@@ -102,14 +103,14 @@ def launch_canary_write_kernel(
     - ``slot`` = ``out_cache_loc[i]`` (caller-pre-translated for SWA groups; entries set to -1 are skipped).
     - ``token / position`` = ``input_ids[i] / positions[i]``.
     - ``real_kv_hash`` = ``real_kv_fold_sources(real_kv_sources, slot)`` if ``real_kv_hash_mode != NONE`` else 0.
-    - Store 4 int64s ``(token, position, running_prev_hash, real_kv_hash)`` into ``canary_buf[slot]``.
+    - Store ``(token, position, running_prev_hash, real_kv_hash)`` in the slot's label row.
     - Advance ``running_prev_hash = splitmix64_mix3(prev, token, position)``, where
       splitmix64_mix3 folds each input via ``acc = splitmix64(acc ^ next)`` starting from ``splitmix64(prev)``.
       ``real_kv_hash`` is intentionally not folded into the chain — see ``compute_slot_hash`` in
       ``csrc/kv_canary/canary_common.cuh`` for the radix-folding rationale.
 
     Initial ``running_prev_hash`` when ``seed_slot_idx >= 0``: load (token, position, prev_hash) from
-    ``canary_buf[plan.write_seed_slot_indices[r]]`` and set
+    the seed slot's label row and set
     ``running_prev_hash = splitmix64_mix3(seed.prev_hash, seed.token, seed.position)``
     (i.e. apply the same advance step that produced ``seed``'s successor — this keeps slot[0]'s stored
     ``prev_hash`` consistent with the chain link). Else
@@ -159,7 +160,7 @@ def launch_canary_write_kernel(
           entry_count = plan.write_offsets[r+1] - entry_start, seed_slot_idx = plan.write_seed_slot_indices[r] into
           registers.
         - Initialize running_prev_hash: if seed_slot_idx >= 0, load (token, position, prev_hash) from
-          canary_buf[seed_slot_idx] and set running_prev_hash = splitmix64_mix3(prev_hash, token, position);
+          the seed label and set running_prev_hash = splitmix64_mix3(prev_hash, token, position);
           else running_prev_hash = splitmix64(kCanaryChainAnchor).
         - Serial chain loop `for j in range(entry_count)`:
               i = entry_start + j;
@@ -171,7 +172,7 @@ def launch_canary_write_kernel(
               if enable_write_input_assert:
                   if token != expected_input_tokens[i] or position != expected_input_positions[i]:
                       record_violation();  // chain still advances on the ACTUAL (token, position) below
-              store (token, position, running_prev_hash, real_kv_hash) to canary_buf[slot] as 4 int64 fields;
+              store (token, position, running_prev_hash, real_kv_hash) in the slot's label row;
               running_prev_hash = splitmix64_mix3(running_prev_hash, token, position);
         - All chain state lives in the block's single thread's registers. No shared memory, no cross-block
           coordination.
@@ -220,7 +221,7 @@ def launch_canary_write_kernel(
         )
         return
 
-    _assert_contiguous(canary_buf, "canary_buf")
+    label_rows = as_label_rows(canary_buf)
     _assert_contiguous(plan.write_offsets, "plan.write_offsets")
     _assert_contiguous(plan.write_seed_slot_indices, "plan.write_seed_slot_indices")
     _assert_contiguous(plan.write_num_valid_reqs, "plan.write_num_valid_reqs")
@@ -253,7 +254,7 @@ def launch_canary_write_kernel(
 
     module = _jit_canary_write_module()
     module.canary_write_step_cuda(
-        canary_buf,
+        label_rows,
         plan.write_offsets,
         plan.write_seed_slot_indices,
         plan.write_num_valid_reqs,
