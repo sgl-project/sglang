@@ -29,18 +29,24 @@ class ExchangePlan(NamedTuple):
 
 
 class RotationPlan(ExchangePlan):
-    """Each participating rank replaces its one outgoing slot with one incoming row."""
+    """Participating ranks replace singleton experts in place."""
 
 
-def plan_rotation(source, target, rank, world_size, local) -> RotationPlan | None:
+def plan_rotation(
+    source, target, rank, world_size, local, *, packed_rows=1
+) -> RotationPlan | None:
     """Recognize a permutation of singleton experts from the shared CPU layout."""
     old, new = source.numpy(), target.numpy()
     changed = np.flatnonzero(old != new)
     # Keep small swaps on P2P. All ranks, including idle ones, must agree.
-    if not world_size // 2 < len(changed) <= world_size:
+    paired = packed_rows >= 2 and len(changed) == 2 * world_size
+    if not paired and not world_size // 2 < len(changed) <= world_size:
         return None
     ranks = (changed // local).tolist()
-    if len(set(ranks)) != len(ranks):
+    if paired:
+        if any(owner != i // 2 for i, owner in enumerate(ranks)):
+            return None
+    elif len(set(ranks)) != len(ranks):
         return None
     outgoing, incoming = old[changed], new[changed]
     if (np.bincount(old)[outgoing] != 1).any():
@@ -52,7 +58,25 @@ def plan_rotation(source, target, rank, world_size, local) -> RotationPlan | Non
 
     send, recv = [0] * world_size, [0] * world_size
     indices, rows = [], []
-    if rank in ranks:
+    if paired:
+        # Reject local copies on every rank before building the local plan.
+        if any(owners[e] == dst for e, dst in destinations.items()):
+            return None
+
+        # Group by peer and use the expert ID to break ties on both ends.
+        def ordered_slots(experts, peers):
+            return sorted(
+                (peers[experts[i]], experts[i], int(changed[i]) % local)
+                for i in (2 * rank, 2 * rank + 1)
+            )
+
+        for peer, _, slot in ordered_slots(outgoing, destinations):
+            send[peer] += 1
+            indices.append(slot)
+        for peer, _, slot in ordered_slots(incoming, owners):
+            recv[peer] += 1
+            rows.append((len(rows), slot))
+    elif rank in ranks:
         index = int(changed[ranks.index(rank)])
         send[destinations[old[index]]] = 1
         recv[owners[new[index]]] = 1
@@ -64,7 +88,7 @@ def plan_rotation(source, target, rank, world_size, local) -> RotationPlan | Non
 
 
 class RotationBuffers(NamedTuple):
-    """Two disjoint byte rows borrowed from the largest staging field."""
+    """Disjoint send and receive views borrowed from the largest staging field."""
 
     send: torch.Tensor
     recv: torch.Tensor
@@ -77,15 +101,32 @@ class RotationBuffers(NamedTuple):
         scratch = max(staging, key=torch.Tensor.numel).view(-1)
         if len(widths) < 2 or scratch.numel() < 2 * width:
             return None
-        send, recv = scratch[: 2 * width].view(2, width).split(1)
+        rows = min(2, scratch.numel() // (2 * width))
+        send, recv = scratch[: 2 * rows * width].view(2 * rows, width).split(rows)
         return cls(send, recv, recv.split(widths, dim=1))
 
-    def pack(self, weights, plan: RotationPlan) -> ExchangePlan:
-        if not plan.indices:
-            return plan
-        (slot,) = plan.indices
-        torch.cat([w[slot : slot + 1] for w in weights], dim=1, out=self.send)
-        return plan._replace(indices=[0])
+    def stage(self, weights, plan: RotationPlan, group, on_submitted):
+        """Pack all outgoing fields in peer order for one collective."""
+        count = len(plan.indices)
+        send = self.send[:count]
+        if count:
+            fields = [w[i : i + 1] for i in plan.indices for w in weights]
+            torch.cat(fields, dim=1, out=send.view(1, -1))
+
+        (step,) = plan.rounds
+        work = dist.all_to_all_single(
+            self.recv[:count],
+            send,
+            step.recv_splits,
+            step.send_splits,
+            group=group,
+            async_op=True,
+        )
+        try:
+            on_submitted()
+        finally:
+            work.wait()
+        return plan.rows
 
 
 def _ordered_moves(comm_ranks, world_size, by_pair):

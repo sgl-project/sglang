@@ -494,7 +494,15 @@ class NpuEplbRuntime:
     ) -> ExchangePlan | _P2PPlan:
         local = self.spec.local_experts
         if self.use_all_to_all:
-            rotation = plan_rotation(source, target, self.rank, self.world_size, local)
+            buffers = self._rotation_buffers
+            rotation = plan_rotation(
+                source,
+                target,
+                self.rank,
+                self.world_size,
+                local,
+                packed_rows=buffers.send.size(0) if buffers is not None else 0,
+            )
             if rotation is not None:
                 return rotation
 
@@ -532,21 +540,20 @@ class NpuEplbRuntime:
                 submitted.set_result(None)
             device_rows.copy_from(host_rows)
 
-        send, recv, fields = weights, self._weight_staging, self._weight_staging
         buffers = self._rotation_buffers
         if isinstance(plan, RotationPlan) and buffers is not None:
-            plan = buffers.pack(weights, plan)
-            send, recv, fields = [buffers.send], [buffers.recv], buffers.fields
+            rows = buffers.stage(weights, plan, self.migration_group, on_submitted)
+            return _make_weight_writeback(weights, buffers.fields, rows)
 
         rows = stage_all_to_all(
-            send,
-            recv,
+            weights,
+            self._weight_staging,
             plan,
             self.migration_group,
             gather_indices=self._gather_indices,
             on_submitted=on_submitted,
         )
-        return _make_weight_writeback(weights, fields, rows)
+        return _make_weight_writeback(weights, self._weight_staging, rows)
 
     def _stage_p2p(self, weights, plan: _P2PPlan, work_handles) -> WeightWriteback:
         """Pack narrow fields and submit matching batches through the shared updater."""

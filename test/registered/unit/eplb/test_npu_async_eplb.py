@@ -1056,14 +1056,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
             self.assertEqual(packed.send.data_ptr(), staging[0].data_ptr())
             self.assertIsNone(exchange.RotationBuffers.create([s[:2] for s in staging]))
             with patch.object(exchange.dist, "all_to_all_single") as transfer:
-                rows = exchange.stage_all_to_all(
-                    [packed.send],
-                    [packed.recv],
-                    packed.pack(weights, plan),
-                    None,
-                    gather_indices=torch.empty(0, dtype=torch.int32),
-                    on_submitted=Mock(),
-                )
+                rows = packed.stage(weights, plan, None, Mock())
             transfer.assert_called_once()
             recv, send, _, _ = transfer.call_args.args
             self.assertTrue(torch.equal(send, torch.cat(weights, 1)[plan.indices]))
@@ -1071,6 +1064,53 @@ class TestAsyncEplbTransport(unittest.TestCase):
             _make_weight_writeback(weights, packed.fields, rows)()
             for result, expected in zip(weights, target, strict=True):
                 self.assertTrue(torch.equal(result, expected))
+
+    def test_two_row_rotation_orders_peers_and_experts(self):
+        from sglang.srt.hardware_backend.npu.eplb import exchange
+        from sglang.srt.hardware_backend.npu.eplb.weights import _make_weight_writeback
+
+        # Ranks 0/1 exchange both experts in reverse order. Ranks 2/3/4
+        # each send to two distinct peers. Leave a third slot untouched.
+        old = torch.arange(15)
+        new = torch.tensor([4, 3, 2, 1, 0, 5, 12, 10, 8, 7, 13, 11, 9, 6, 14])
+        plans = [
+            exchange.plan_rotation(old, new, r, 5, 3, packed_rows=2) for r in range(5)
+        ]
+        sends, receives, installs = [], [], []
+        for rank, plan in enumerate(plans):
+            ids = old[3 * rank : 3 * rank + 3, None].byte()
+            fields = [ids.repeat(1, 3), ids + 32]
+            packed = exchange.RotationBuffers.create(
+                [torch.empty(6, w.size(1), dtype=w.dtype) for w in fields]
+            )
+            with patch.object(exchange.dist, "all_to_all_single") as transfer:
+                submitted = Mock()
+                rows = packed.stage(fields, plan, None, submitted)
+                submitted.assert_called_once()
+                transfer.return_value.wait.assert_called_once()
+            recv, send, recv_splits, send_splits = transfer.call_args.args
+            sends.append(send.split(send_splits))
+            receives.append(recv.split(recv_splits))
+            installs.append(
+                (fields, _make_weight_writeback(fields, packed.fields, rows))
+            )
+
+        for dst, (fields, install) in enumerate(installs):
+            for src, block in enumerate(receives[dst]):
+                block.copy_(sends[src][dst])
+            install()
+            ids = new[3 * dst : 3 * dst + 3, None].byte()
+            self.assertTrue(torch.equal(fields[0], ids.repeat(1, 3)))
+            self.assertTrue(torch.equal(fields[1], ids + 32))
+
+        # Insufficient scratch or a local pair on any rank must fall back globally.
+        local = new.clone()
+        local[:6] = torch.tensor([1, 0, 2, 4, 3, 5])
+        for rank in range(5):
+            self.assertIsNone(exchange.plan_rotation(old, new, rank, 5, 3))
+            self.assertIsNone(
+                exchange.plan_rotation(old, local, rank, 5, 3, packed_rows=2)
+            )
 
     def test_rotation_requires_one_singleton_per_participating_rank(self):
         from sglang.srt.hardware_backend.npu.eplb.exchange import plan_rotation
