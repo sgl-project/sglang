@@ -1625,6 +1625,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         logical_indices: torch.Tensor,
         metadata: QwenSparseAttnMetadata,
         row_slice: Optional[slice] = None,
+        *,
+        is_prefill: bool = False,
     ) -> torch.Tensor:
         sequence_ids = metadata.token_to_batch_idx
         if row_slice is not None:
@@ -1647,15 +1649,28 @@ class QwenSparseAttnBackend(AttentionBackend):
             request_ids = metadata.row_req_pool_indices.long().index_select(
                 0, sequence_ids
             )
-            safe = logical_indices.clamp(
-                min=0, max=metadata.req_to_token.shape[1] - 1
-            ).long()
-            slots = metadata.req_to_token[request_ids[:, None], safe]
+            slot_table = metadata.req_to_token
         else:
-            safe = logical_indices.clamp(
-                min=0, max=metadata.token_slot_table.shape[1] - 1
-            ).long()
-            slots = metadata.token_slot_table[sequence_ids[:, None], safe]
+            request_ids = sequence_ids
+            slot_table = metadata.token_slot_table
+        safe = logical_indices.clamp(min=0, max=slot_table.shape[1] - 1).long()
+        if (
+            is_prefill
+            and logical_indices.device.type == "npu"
+            and not metadata.is_cuda_graph
+            and slot_table.is_contiguous()
+            and logical_indices.shape[0] >= 32
+        ):
+            # Large NPU advanced-indexing lookups fall back to AI CPU. A flat
+            # gather avoids that path; small and paged lookups keep the default.
+            offsets = request_ids[:, None] * slot_table.shape[1] + safe
+            slots = (
+                slot_table.view(-1)
+                .index_select(0, offsets.reshape(-1))
+                .view_as(logical_indices)
+            )
+        else:
+            slots = slot_table[request_ids[:, None], safe]
         return torch.where(valid, slots, torch.full_like(slots, -1)).to(torch.int32)
 
     @staticmethod
@@ -1868,6 +1883,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 metadata,
                 layout.attention_slice if layout is not None else None,
+                is_prefill=True,
             )
             if layout is not None:
                 local_rows = layout.num_kv_groups * layout.rows_per_rank

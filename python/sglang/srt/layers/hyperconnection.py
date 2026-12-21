@@ -282,7 +282,8 @@ class GatedResidual(nn.Module):
                 and (self.hidden_size // 8) % (vecs // 8) == 0
             )
             if (
-                self.hc_count == 4
+                not _is_npu
+                and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
                 and config.params_dtype == torch.bfloat16

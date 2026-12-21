@@ -458,13 +458,24 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         else:
             graph_ctx = torch.npu.graph
 
-        with graph_ctx(
-            graph,
-            pool=self._pool,
-            stream=self._capture_stream,
-            auto_dispatch_capture=True,
-        ):
-            out = forward_fn()
+        try:
+            with graph_ctx(
+                graph,
+                pool=self._pool,
+                stream=self._capture_stream,
+                auto_dispatch_capture=True,
+            ):
+                out = forward_fn()
+        except RuntimeError as e:
+            if (
+                "Cannot run aclop operators during NPU graph capture" in str(e)
+                and envs.SGLANG_NPU_ALLOW_INTERNAL_FORMAT.get()
+            ):
+                raise RuntimeError(
+                    f"{e}\nTry setting SGLANG_NPU_ALLOW_INTERNAL_FORMAT=0 "
+                    "before starting the server."
+                ) from e
+            raise
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
