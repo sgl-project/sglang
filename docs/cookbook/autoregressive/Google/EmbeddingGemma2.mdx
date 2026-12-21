@@ -29,7 +29,7 @@ SGLang detects the `EmbeddingGemma2Model` architecture and configures it automat
 
 ## Prerequisites
 
-- An NVIDIA CUDA GPU or Intel Xeon CPU. The model weighs about 1.5 GB in BF16.
+- An NVIDIA CUDA GPU, Intel Xeon CPU, or Intel Arc Pro B-Series GPU (codename: BMG / Battlemage). The model weighs about 1.5 GB in BF16.
 - A Transformers build that includes EmbeddingGemma 2 (`model_type: embedding_gemma2`). Older releases fail at startup with `Transformers does not recognize this architecture`.
 - An SGLang build that includes EmbeddingGemma 2 support:
 
@@ -54,6 +54,18 @@ sglang serve \
   --model-path google/embeddinggemma-2 \
   --device cpu \
   --disable-overlap-schedule \
+  --host 0.0.0.0
+```
+
+### Intel Arc Pro B-Series GPUs (BMG)
+
+```bash
+sglang serve \
+  --model-path google/embeddinggemma-2 \
+  --device xpu \
+  --attention-backend intel_xpu \
+  --is-embedding \
+  --mem-fraction-static 0.85 \
   --host 0.0.0.0
 ```
 
