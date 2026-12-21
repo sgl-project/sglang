@@ -3,6 +3,7 @@
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
+    ResolvedView,
     _register_for,
     get_default_attn_backend,
     mamba_extra_buffer_of,
@@ -36,10 +37,21 @@ def _qwen3_5_hybrid_overrides(server_args: Any, hf_config: Any) -> dict:
         use_mla_backend=use_mla_backend(server_args),
         model_config=model_config_of(server_args),
     )
-    # The Mamba radix-cache pass has already resolved the strategy.
+    # PD decode changes its own radix-cache policy, but the transferred KV
+    # must use the same page size as prefill with the same user flags. Select
+    # the layout from the prefill policy without changing decode's cache.
+    page_size_cfg = resolved_view(server_args)
+    if cfg.disaggregation_mode == "decode":
+        page_size_cfg = ResolvedView(
+            page_size_cfg,
+            overlay={
+                "disaggregation_mode": "prefill",
+                "disable_radix_cache": server_args.disable_radix_cache,
+            },
+        )
     if default_attn_backend == "trtllm_mha" and not (
-        not mamba_extra_buffer_of(resolved_view(server_args))
-        and not cfg.disable_radix_cache
+        not mamba_extra_buffer_of(page_size_cfg)
+        and not page_size_cfg.disable_radix_cache
         and cfg.speculative_algorithm is None
     ):
         sm100_default_attn_backend = "trtllm_mha"
