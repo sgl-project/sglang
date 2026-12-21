@@ -675,6 +675,12 @@ class Envs:
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
+    # Run the Mistral Large 4 DSpark draft's BF16 projections as block-FP8 copies
+    # built at load (SM100 DeepGEMM UE8M0).
+    SGLANG_DSPARK_DRAFT_FP8 = EnvBool(True)
+    # Mistral Large 4 DSpark with the draft KV ring: static verify epilogue, fused
+    # accept tail and sampling accept graph.
+    SGLANG_ML4_DSPARK_STATIC_RUNTIME = EnvBool(True)
     # Walk a vanilla rank-256 markov head with the fused int8 kernel in the folded
     # draft graph (sm_90, graph buckets bs <= 64); near-tie draft tokens can differ
     # from the bf16 walk.
@@ -1511,6 +1517,9 @@ class Envs:
     # ===================================================================
     SGLANG_INT4_WEIGHT = EnvBool(False)
     SGLANG_CPU_QUANTIZATION = EnvBool(False)
+    # Enable CPU MXFP4 W4A8 optimization (VNNI4 per-channel folded INT8 via
+    # AMX-INT8 / AVX-512 VNNI). Set to 0 to fall back to MXFP4 W4A16 (VNNI2 BF16).
+    SGLANG_ENABLE_CPU_MXFP4_W4A8 = EnvBool(True)
     SGLANG_FORCE_FP8_MARLIN = EnvBool(False)
     # Cache BF16 expansions of Hopper group32 FP8 weights for larger GEMMs.
     # Disable to save the additional weight memory or allow online updates.
@@ -2086,7 +2095,8 @@ class Envs:
     # on by default wherever it is supported.
     SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
-    # startup to off where it does not fit, unless set explicitly.
+    # startup to off where it does not fit, unless set explicitly (also on for
+    # Mistral Large 4 DSpark on SM100 trtllm_mha outside PD).
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)
     # DFLASH sampled verify on each row's top-k support, all-gathered from the
     # target's vocab shards instead of the full logits; batches the support
