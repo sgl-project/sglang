@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,19 +26,26 @@ collect_ignore = [
 ]
 
 
+@contextmanager
+def single_process_model_parallel_context():
+    if model_parallel_is_initialized():
+        yield
+        return
+    env = dict(
+        MASTER_ADDR="127.0.0.1",
+        MASTER_PORT=str(get_free_port_below_ephemeral()),
+        RANK="0",
+        LOCAL_RANK="0",
+        WORLD_SIZE="1",
+    )
+    with patch.dict(os.environ, env):
+        maybe_init_distributed_environment_and_model_parallel(tp_size=1, sp_size=1)
+        yield
+
+
 @pytest.fixture(scope="module")
 def single_process_model_parallel():
-    with pytest.MonkeyPatch.context() as patch:
-        if not model_parallel_is_initialized():
-            for key, value in dict(
-                MASTER_ADDR="127.0.0.1",
-                MASTER_PORT=str(get_free_port_below_ephemeral()),
-                RANK="0",
-                LOCAL_RANK="0",
-                WORLD_SIZE="1",
-            ).items():
-                patch.setenv(key, value)
-            maybe_init_distributed_environment_and_model_parallel(tp_size=1, sp_size=1)
+    with single_process_model_parallel_context():
         yield
 
 
