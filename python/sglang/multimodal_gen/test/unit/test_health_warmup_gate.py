@@ -22,7 +22,6 @@ import zmq.asyncio
 from fastapi import FastAPI, Response
 
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime import server_warmup
 from sglang.multimodal_gen.runtime.disaggregation.orchestrator import DiffusionServer
 from sglang.multimodal_gen.runtime.entrypoints import http_server
 from sglang.multimodal_gen.runtime.entrypoints.http_server import (
@@ -30,7 +29,10 @@ from sglang.multimodal_gen.runtime.entrypoints.http_server import (
     health_generate,
     liveness,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    AsyncSchedulerClient,
+)
+from sglang.multimodal_gen.runtime.warmup import server as server_warmup
 from sglang.multimodal_gen.test.server.test_server_utils import ServerManager
 from sglang.test.test_utils import CustomTestCase
 
