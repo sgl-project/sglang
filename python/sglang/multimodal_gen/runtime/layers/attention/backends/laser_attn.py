@@ -47,7 +47,7 @@ class LaserAttentionImpl(AttentionImpl):
             )
         if torch.npu.get_soc_version() >= 260:
             raise NotImplementedError(
-                "Laser attention is not supported on Ascend 910 or Ascend FA"
+                "Laser attention is supported only on Ascend 910"
             )
         self.softmax_scale = (
             head_size**-0.5 if softmax_scale is None else float(softmax_scale)

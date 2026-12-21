@@ -584,10 +584,15 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         return self.forward_native(inputs)
 
     def forward_npu(self, inputs: torch.Tensor) -> torch.Tensor:
+        if inputs.dtype != torch.bfloat16:
+            return self.forward_native(inputs)
+
         device = inputs.device
         weight = self._cached_fp32_param("_weight_fp32_cache", self.weight, device)
         bias = self._cached_fp32_param("_bias_fp32_cache", self.bias, device)
 
+        # CANN accepts BF16 activations with FP32 affine parameters. Disable
+        # autocast to avoid allocating an FP32 copy of the input.
         with torch.autocast(device_type=inputs.device.type, enabled=False):
             return F.layer_norm(
                 inputs,

@@ -124,7 +124,7 @@ class NPUPlatformBase(Platform):
                 logger.error(f"Failed to import Ascend sparse attention backend: {e}")
                 raise ImportError(
                     "Ascend Sparse Attention requires a compatible MindIE-SD build. "
-                    "Install it with 'pip install mindiesd>=3.3.3'."
+                    "Install it with 'pip install mindiesd>=3.3.4'."
                 ) from e
         elif selected_backend == AttentionBackendEnum.LASER_ATTN:
             try:
@@ -139,7 +139,7 @@ class NPUPlatformBase(Platform):
                 logger.error(f"Failed to import Laser Attention backend: {e}")
                 raise ImportError(
                     "Laser Attention requires a compatible MindIE-SD build. "
-                    "Install it with 'pip install mindiesd>=3.3.3'."
+                    "Install it with 'pip install mindiesd>=3.3.4'."
                 ) from e
 
         logger.info("Using Torch SDPA backend.")
