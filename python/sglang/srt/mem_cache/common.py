@@ -467,7 +467,7 @@ def backup_kv_cache(
         return True
     assert req.inflight_steps == 0, "Cannot snapshot a request with a pending result"
     if backend == "cpu_tensor":
-        backup_to_cpu(req, req_to_token_pool, token_to_kv_pool_allocator)
+        req.offload_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
         return True
     if req.seqlen <= 1:
         return True
@@ -486,7 +486,7 @@ def restore_kv_cache(
     backend: str,
 ) -> None:
     if backend == "cpu_tensor":
-        restore_from_cpu(req, req_to_token_pool, token_to_kv_pool_allocator)
+        req.load_kv_cache(req_to_token_pool, token_to_kv_pool_allocator)
         return
     if backend != "host_pool":
         raise ValueError(f"Unknown retraction backup backend: {backend}")
