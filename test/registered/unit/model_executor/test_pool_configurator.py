@@ -522,6 +522,55 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertEqual(config.swa_max_total_num_tokens, 110)
         self.assertLessEqual(_actual_memory_used(mr, config), available)
 
+    def test_swa_request_cap_accounts_for_token_metadata(self):
+        """Request-capped hybrid SWA full sizing must include per-token metadata bytes."""
+        token_metadata_bytes = 16
+        page_size = 4
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0],
+            swa_attention_layer_ids=[1],
+            swa_num_kv_heads=4,
+            disable_radix_cache=True,
+            chunked_prefill_size=4,
+            sliding_window_size=8,
+            page_size=page_size,
+            max_running_requests=2,
+            disable_overlap_schedule=True,
+        )
+        mr.token_metadata_bytes = token_metadata_bytes
+        full_pt = _full_per_token(mr)
+        swa_pt = _swa_per_token(mr)
+
+        with mock_cpu_env():
+            from sglang.srt.model_executor.pool_configurator import (
+                SWARequestCapPoolConfigurator,
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+            self.assertIsInstance(cfg, SWARequestCapPoolConfigurator)
+            swa_tokens = 48
+            tight_available = swa_tokens * swa_pt + 100 * full_pt
+            tight = cfg.calculate_pool_sizes(tight_available, page_size=page_size)
+            exact_available = swa_tokens * swa_pt + 100 * (
+                full_pt + token_metadata_bytes
+            )
+            exact = cfg.calculate_pool_sizes(exact_available, page_size=page_size)
+            one_under = cfg.calculate_pool_sizes(
+                exact_available - 1, page_size=page_size
+            )
+
+        self.assertEqual(tight.swa_max_total_num_tokens, swa_tokens)
+        self.assertEqual(tight.full_max_total_num_tokens, 96)
+        tight_used = _actual_memory_used(mr, tight) + (
+            tight.full_max_total_num_tokens * token_metadata_bytes
+        )
+        self.assertLessEqual(tight_used, tight_available)
+        self.assertEqual(exact.full_max_total_num_tokens, 100)
+        self.assertEqual(one_under.full_max_total_num_tokens, 96)
+
 
 class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
     """--kv-cache-dtype-skip-layers: FP8 full rows beside BF16 sliding-window rows."""

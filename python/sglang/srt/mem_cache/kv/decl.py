@@ -72,6 +72,15 @@ class MHAGeometry(msgspec.Struct, frozen=True, kw_only=True):
     v_head_dim: int
     kv_cache_dtype: torch.dtype
     is_mxfp8: bool = False
+    has_token_origins: bool = False
+
+    def __repr__(self) -> str:
+        origin = ", has_token_origins=True" if self.has_token_origins else ""
+        return (
+            f"MHAGeometry(head_num={self.head_num!r}, head_dim={self.head_dim!r}, "
+            f"v_head_dim={self.v_head_dim!r}, kv_cache_dtype={self.kv_cache_dtype!r}, "
+            f"is_mxfp8={self.is_mxfp8!r}{origin})"
+        )
 
 
 # The stored latent row format of FP8 MLA with per-block scales: the FP8 NoPE

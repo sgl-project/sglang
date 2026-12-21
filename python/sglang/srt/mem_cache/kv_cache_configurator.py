@@ -506,6 +506,7 @@ class KVCacheConfigurator:
     sparse_kv_budget_plan: Optional[BudgetPlan] = field(default=None, init=False)
     kv_cache_dtype_str: Optional[str] = None
     extra_mamba_cache_bytes_per_req: int = 0
+    token_metadata_bytes: int = 0
     extra_mamba_cache_bytes_per_request_row: int = 0
     allocate_intermediate_ssm: bool = True
     mambaish_config: Optional[Any] = field(init=False)
@@ -1269,8 +1270,15 @@ class KVCacheConfigurator:
                 for i in self.mambaish_config.full_attention_layer_ids
                 if start <= i < end
             ]
+        has_token_origins = bool(self.token_metadata_bytes and not self.is_draft_worker)
+        if has_token_origins and self.token_metadata_bytes != 16:
+            raise ValueError("Unified KV token metadata must be 16 bytes per token")
         full_layer_parts = ()
         if self.use_mla_backend:
+            if has_token_origins:
+                raise ValueError(
+                    "Unified KV token metadata requires an MHA full sub-pool"
+                )
             sparse = self._unified_sparse_attention(full_layer_ids)
             full_geometry = MLAGeometry(
                 kv_lora_rank=self.model_config.kv_lora_rank,
@@ -1295,6 +1303,7 @@ class KVCacheConfigurator:
                 v_head_dim=geometry.v_head_dim,
                 kv_cache_dtype=self.kv_cache_dtype,
                 is_mxfp8=self.kv_cache_dtype_str == "mxfp8",
+                has_token_origins=has_token_origins,
             )
         else:
             full_geometry = MHAGeometry(
@@ -1305,6 +1314,7 @@ class KVCacheConfigurator:
                 v_head_dim=self.model_config.v_head_dim,
                 kv_cache_dtype=self.kv_cache_dtype,
                 is_mxfp8=self.kv_cache_dtype_str == "mxfp8",
+                has_token_origins=has_token_origins,
             )
         window = {}
         if has_window:

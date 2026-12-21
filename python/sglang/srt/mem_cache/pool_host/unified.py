@@ -69,6 +69,7 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         *,
         mtp_draft_device_pools: Sequence = (),
         pool_label: str = "kv",
+        exact_pages: int | None = None,
         _shared_backing: _SharedPageEnvelopeHostBacking | None = None,
         _buffer_info: PageEnvelopeBufferInfo | None = None,
     ):
@@ -116,6 +117,11 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
                 pin_memory=pin_memory,
                 device=device,
                 allocator_type=allocator_type,
+                exact_pages=exact_pages,
+            )
+        elif exact_pages is not None:
+            raise ValueError(
+                "exact_pages cannot be combined with a shared host backing."
             )
 
         self.device_pool = device_pool

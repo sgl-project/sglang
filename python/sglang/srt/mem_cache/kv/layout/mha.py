@@ -1,7 +1,7 @@
 """The MHA layout: per-layer K and V rows in one token-major entry, and the
 typed view that reads and stores them over a band of a `KVArena`."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, ClassVar, List, Optional, Tuple
 
@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.layout.token_major import (
     store_dtype_for,
 )
 from sglang.srt.mem_cache.memory_pool import (
+    KVCacheCPUCopy,
     KVWriteLoc,
     _set_kv_buffer_impl,
     _set_mha_kv_buffer_prefix_valid,
@@ -76,6 +77,7 @@ class MHASubPoolSpec(SubPoolSpec):
     kv_cache_dtype: Optional[torch.dtype] = None
     v_head_dim: Optional[int] = None
     is_mxfp8: bool = False
+    has_token_origins: bool = field(default=False, repr=False)
 
     def __post_init__(self):
         super().__post_init__()
@@ -113,7 +115,10 @@ class MHASubPoolSpec(SubPoolSpec):
 
     def host_entry_bytes(self) -> int:
         """Host (target-only) bytes for one slot, before any draft parts."""
-        return self.layer_num * self.layer_entry_bytes()
+        base = self.layer_num * self.layer_entry_bytes()
+        if not self.has_token_origins or not self.layer_num:
+            return base
+        return align_part_offset(base) + 16
 
     def scale_row_bytes(self) -> int:
         return self.head_num * (self.head_dim // 32)
@@ -182,7 +187,18 @@ class MHASubPoolSpec(SubPoolSpec):
                 for i, name in enumerate(("k_scale", "v_scale"))
             )
         if not self.layer_num:
-            parts = ()
+            return ()
+        if self.has_token_origins:
+            parts += (
+                DensePart(
+                    name="token_origins",
+                    offset_bytes=align_part_offset(self.layer_num * layer_stride),
+                    layer_stride_bytes=0,
+                    layer_num=1,
+                    row_shape=(2,),
+                    dtype=torch.int64,
+                ),
+            )
         return parts
 
     def layout(self) -> DenseEntryLayout:
@@ -287,6 +303,11 @@ class MHAView(MHAKVView):
                 [x.view(torch.float8_e8m0fnu) for x in family]
                 for family in spec.views(arena, ("k_scale", "v_scale"))
             )
+        self.token_origins = (
+            spec.views(arena, ("token_origins",))[0][0]
+            if spec.has_token_origins and spec.layer_num
+            else None
+        )
         self._has_draft_parts = spec.draft_part is not None
         k_buffer, v_buffer = spec.views(arena)
         self._bind(
@@ -616,10 +637,14 @@ class MHAView(MHAKVView):
 
     # -- host transfer and PD --
 
-    def host_layout(self):
+    def host_layout(self, *, separate_origin_host: bool = False):
         from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
 
-        if self._has_draft_parts or self.is_mxfp8:
+        if (
+            self._has_draft_parts
+            or self.is_mxfp8
+            or (self.token_origins is not None and not separate_origin_host)
+        ):
             return page_envelope_host_layout(
                 self._arena,
                 self._sub_pool_name,
@@ -637,6 +662,7 @@ class MHAView(MHAKVView):
             start_layer=self.start_layer,
             end_layer=self.end_layer,
             write_back_staging=self.hicache_write_back_staging,
+            token_origins=self.token_origins,
         )
 
     def get_device_pool_infos(self) -> "tuple[DevicePoolInfo, ...]":
@@ -733,6 +759,10 @@ class MHAView(MHAKVView):
                         for family in self._row_buffers()
                     ]
                 )
+        if self.token_origins is not None:
+            kv_cache_cpu = KVCacheCPUCopy(
+                kv_cache_cpu, self.token_origins[indices].to("cpu", non_blocking=True)
+            )
         current_platform.synchronize()
         return kv_cache_cpu
 
@@ -740,6 +770,17 @@ class MHAView(MHAKVView):
         self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
         current_platform.synchronize()
+        if isinstance(kv_cache_cpu, KVCacheCPUCopy):
+            if self.token_origins is None:
+                raise ValueError(
+                    "KV backup contains unsupported computation identities"
+                )
+            self.token_origins[indices] = kv_cache_cpu.origins.to(
+                self.token_origins.device, non_blocking=True
+            )
+            kv_cache_cpu = kv_cache_cpu.kv
+        elif self.token_origins is not None:
+            raise ValueError("KV backup is missing computation identities")
         chunk_size = self.cpu_offloading_chunk_size
         for layer_id in range(self.layer_num):
             for i in range(0, len(indices), chunk_size):
@@ -834,6 +875,7 @@ class MHAHostLayout(msgspec.Struct, frozen=True, kw_only=True):
     start_layer: int
     end_layer: int
     write_back_staging: object = None
+    token_origins: object = None
 
     @property
     def device_layer_num(self) -> int:
@@ -874,5 +916,6 @@ class MHAHostLayout(msgspec.Struct, frozen=True, kw_only=True):
             write_back_staging=self.write_back_staging,
             page_unified_layout=page_layout,
             head_group_num=1 if page_layout is None else page_layout.head_group_num,
+            token_origins=self.token_origins,
             io_backend=options.io_backend,
         )

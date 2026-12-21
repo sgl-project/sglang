@@ -29,6 +29,8 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.kv import HostPoolOptions
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
+from sglang.srt.mem_cache.kv.layout.page import page_envelope_host_layout
 from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4PagedHostPool,
     DeepSeekV4StateHostPool,
@@ -36,7 +38,11 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
-from sglang.srt.mem_cache.pool_host.common import get_allocator_type
+from sglang.srt.mem_cache.pool_host.base import host_memory_preflight
+from sglang.srt.mem_cache.pool_host.common import (
+    get_allocator_class_from_storage,
+    get_allocator_type,
+)
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.mem_cache.pool_host.mha import (
@@ -201,7 +207,15 @@ def build_kv_host_pool(
             target_layer_num=geometry.target_layer_num,
         )
     else:
+        from sglang.srt.mem_cache.kv.memory.views import KVLayoutView
+        from sglang.srt.mem_cache.memory_pool import KVCache
+
         kwargs.update(mha_kwargs)
+        if (
+            isinstance(kv_pool, (KVCache, KVLayoutView))
+            and kv_pool.token_origins is not None
+        ):
+            kwargs["token_origins"] = kv_pool.token_origins
     if parallel.dcp_enabled:
         assert use_mla, (
             "HiCache + DCP is only wired for the MLA host pool; the MHA host "
@@ -1698,6 +1712,72 @@ def _evict_for_host_load(
     cache.evict_for_alloc(demand)
 
 
+def _auto_size_standalone_envelopes(
+    storage: KVStorage,
+    sub_pools,
+    standalone_envelope_pools: set[str],
+) -> dict[str, int]:
+    allocator_cls = get_allocator_class_from_storage(_get_allocator_type())
+    device = storage.allocator.arena.raw.device
+    available_bytes = host_memory_preflight(
+        allocator=allocator_cls, device=device, book=False
+    ).available_bytes
+    shares = _split_hicache_size(
+        available_bytes, tuple(storage.view(s.name) for s in sub_pools)
+    )
+    entries = [
+        (s.name, share_bytes, storage.allocator.arena.band(s.name).unit_bytes)
+        for s, share_bytes in zip(sub_pools, shares, strict=True)
+        if s.name in standalone_envelope_pools
+    ]
+    pages_list = [
+        int(share_bytes) // item_bytes for _, share_bytes, item_bytes in entries
+    ]
+    unit = host_memory_preflight(
+        [1], allocator=allocator_cls, device=device, book=False
+    ).allocation_bytes
+    if unit > 1:
+        lengths = [
+            max(pages, 1) * item_bytes
+            for pages, (_, _, item_bytes) in zip(pages_list, entries, strict=True)
+        ]
+        check = host_memory_preflight(
+            lengths, allocator=allocator_cls, device=device, book=False
+        )
+        total_units = int(sum(sh for _, sh, _ in entries)) // unit
+        min_units = [-(-item_bytes // unit) for _, _, item_bytes in entries]
+        if check.allocation_bytes > check.available_bytes and total_units >= sum(
+            min_units
+        ):
+            exact = [sh / unit for _, sh, _ in entries]
+            units = [max(int(e), m) for e, m in zip(exact, min_units, strict=True)]
+            while sum(units) > total_units:
+                idx = max(
+                    (
+                        i
+                        for i, (u, m) in enumerate(zip(units, min_units, strict=True))
+                        if u > m
+                    ),
+                    key=units.__getitem__,
+                )
+                units[idx] -= 1
+            order = sorted(
+                range(len(units)),
+                key=lambda i: exact[i] - int(exact[i]),
+                reverse=True,
+            )
+            for idx in order[: total_units - sum(units)]:
+                units[idx] += 1
+            pages_list = [
+                (u * unit) // item_bytes
+                for u, (_, _, item_bytes) in zip(units, entries, strict=True)
+            ]
+    return {
+        name: max(pages, 1)
+        for pages, (name, _, _) in zip(pages_list, entries, strict=True)
+    }
+
+
 def build_unified_host_stack(
     *,
     storage: KVStorage,
@@ -1742,6 +1822,7 @@ def build_unified_host_stack(
             )
             owner_id_drafts += by_owner_ids
     envelope = storage.page_envelope_pair()
+    standalone_envelope_pools = set()
     if envelope is not None and (
         any(token_drafts.values())
         or owner_id_drafts
@@ -1750,8 +1831,15 @@ def build_unified_host_stack(
         )
     ):
         envelope = None
+    # Origin bytes can inflate _SharedPageEnvelopeHostBacking's math.lcm alignment;
+    # separate backings trade cross-pool borrowing for bounded allocation.
+    if envelope is not None and storage.view(owner).token_origins is not None:
+        if memory.hicache_storage_backend is None:
+            standalone_envelope_pools = set(envelope)
+        envelope = None
 
     host_sizes = {s.name: 0 if s.holds_state else None for s in sub_pools}
+    standalone_host_pages: dict[str, int] = {}
     if memory.hicache_size > 0 and envelope is None:
         host_sizes = dict(
             zip(
@@ -1761,6 +1849,14 @@ def build_unified_host_stack(
                     tuple(storage.view(s.name) for s in sub_pools),
                 ),
             )
+        )
+    elif (
+        standalone_envelope_pools
+        and memory.hicache_size == 0
+        and memory.hicache_ratio == 0
+    ):
+        standalone_host_pages = _auto_size_standalone_envelopes(
+            storage, sub_pools, standalone_envelope_pools
         )
     if owner_id_drafts and host_sizes[owner]:
         host_sizes[owner] = _reserve_draft_swa_share(
@@ -1772,7 +1868,27 @@ def build_unified_host_stack(
     parallel = get_parallel()
 
     def build_host(name, drafts):
-        layout = storage.host_layout(name)
+        owner_view = storage.view(owner) if name == owner else None
+        if name in standalone_envelope_pools:
+            view = storage.view(name)
+            layout = page_envelope_host_layout(
+                storage.allocator.arena,
+                name,
+                view.size
+                if view.host_capacity_tokens is None
+                else view.host_capacity_tokens,
+                page_size,
+            )
+        elif (
+            memory.hicache_storage_backend is not None
+            and isinstance(owner_view, MHAView)
+            and owner_view.token_origins is not None
+            and not owner_view._has_draft_parts
+            and not owner_view.is_mxfp8
+        ):
+            layout = owner_view.host_layout(separate_origin_host=True)
+        else:
+            layout = storage.host_layout(name)
         options = HostPoolOptions(
             ratio=memory.hicache_ratio,
             size=memory.hicache_size if host_sizes[name] is None else host_sizes[name],
@@ -1783,6 +1899,7 @@ def build_unified_host_stack(
             dcp_size=parallel.attn_dcp_size if parallel.dcp_enabled else 1,
             dcp_rank=parallel.attn_dcp_rank if parallel.dcp_enabled else 0,
             io_backend=memory.hicache_io_backend,
+            exact_pages=standalone_host_pages.get(name),
         )
         return layout.build(
             options,
