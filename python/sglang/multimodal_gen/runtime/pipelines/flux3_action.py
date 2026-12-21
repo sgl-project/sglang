@@ -6,7 +6,6 @@ from __future__ import annotations
 import os
 
 import torch
-from safetensors.torch import load_file
 
 from sglang.multimodal_gen.configs.pipeline_configs.flux3_action import (
     Flux3ActionPipelineConfig,
@@ -21,6 +20,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     get_memory_usage_of_component,
     set_default_torch_dtype,
 )
+from sglang.multimodal_gen.runtime.loader.weight_utils import load_safetensors_file
 from sglang.multimodal_gen.runtime.models.dits.flux3 import (
     Flux3Transformer,
     load_fp8r_checkpoint,
@@ -123,7 +123,8 @@ class Flux3ActionPipeline(ComposedPipelineBase):
             # Offloaded (e.g. layerwise) components start on the host.
             on_cpu = server_args.should_start_component_on_cpu("transformer")
             load_fp8r_checkpoint(
-                transformer, load_file(weights, device="cpu" if on_cpu else str(device))
+                transformer,
+                load_safetensors_file(weights, device="cpu" if on_cpu else device),
             )
             return transformer
         return maybe_load_fsdp_model(
@@ -153,7 +154,9 @@ class Flux3ActionPipeline(ComposedPipelineBase):
         with torch.device("meta"):
             vae = Flux3VideoVAE(config.vae_config)
         vae.load_checkpoint(
-            load_file(_resolve_file(spec, VIDEO_VAE_FILENAME), device=str(device))
+            load_safetensors_file(
+                _resolve_file(spec, VIDEO_VAE_FILENAME), device=device
+            )
         )
         return vae.to(resolve_component_precision(server_args, "vae"))
 

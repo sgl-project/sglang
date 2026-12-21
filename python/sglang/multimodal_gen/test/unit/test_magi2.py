@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from itertools import product
 from types import SimpleNamespace
 from unittest import mock
 
@@ -76,6 +77,7 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_refiner import (
     build_mask_mod,
     cached_block_mask,
 )
+from sglang.multimodal_gen.runtime.models.vaes.magi2_turbo_vae import pad_time_replicate
 from sglang.multimodal_gen.runtime.pipelines.magi2 import Magi2Pipeline
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2 import (
@@ -101,7 +103,28 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     build_timesteps,
 )
 from sglang.multimodal_gen.runtime.server_args import set_global_server_args
-from sglang.multimodal_gen.runtime.warmup_request_builder import lighten_warmup_req
+from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
+
+
+class TestTurboVAEPadTimeReplicate(unittest.TestCase):
+    def test_matches_explicit_padding(self):
+        for t, kernel_t, dtype, contiguous in product(
+            (1, 2, 5), (1, 3, 5), (torch.float32, torch.bfloat16), (True, False)
+        ):
+            with self.subTest(
+                t=t, kernel_t=kernel_t, dtype=dtype, contiguous=contiguous
+            ):
+                x = torch.randn(2, t + 1, 3, 4, 5, dtype=dtype)[:, :t].transpose(1, 2)
+                if contiguous:
+                    x = x.contiguous()
+                out = pad_time_replicate(x, kernel_t)
+                if kernel_t == 1:
+                    self.assertIs(out, x)
+                    continue
+                pad = (kernel_t - 1) // 2
+                left = x[:, :, :1].repeat(1, 1, pad, 1, 1)
+                right = x[:, :, -1:].repeat(1, 1, pad, 1, 1)
+                self.assertTrue(torch.equal(out, torch.cat([left, x, right], dim=2)))
 
 
 class TestPerTokenTimesteps(unittest.TestCase):
@@ -746,6 +769,23 @@ class TestBlockMaskWidth(unittest.TestCase):
         grid = _grid(0, 0)
         mask = cached_block_mask(grid=grid, device=torch.device("cpu"))
         self.assertEqual(mask.kv_indices.shape[-1], grid.num_tiles)
+
+    def test_pure_padding_tiles_are_pruned(self):
+        device = torch.device("cpu")
+        # 256 video tokens, five tail tokens, then a mixed tile and two pure pad tiles.
+        grid = _grid(5, 379)
+        keep = cached_block_mask(grid=grid, device=device).to_dense()[0, 0].bool()
+        self.assertEqual(tuple(keep.shape), (5, 5))
+        self.assertFalse(keep[:, 3:].any())
+        self.assertTrue(keep[3:, 0].all())
+        self.assertFalse(keep[3:, 1:].any())
+
+        positions = torch.arange(grid.num_valid_tokens)
+        required = build_mask_mod(grid=grid, device=device)(
+            None, None, positions[:, None], positions[None, :]
+        )
+        kept = keep[positions[:, None] // 128, positions[None, :] // 128]
+        self.assertTrue(kept[required].all())
 
 
 class TestCompileRegions(unittest.TestCase):
@@ -1599,6 +1639,44 @@ class TestKernelEntryGuards(unittest.TestCase):
                 self.assertIsNone(
                     magi2_route_tokens(tokens, gate3, None, 2, 1.0, True, 1e-12)
                 )
+
+
+class TestGuidanceOffPipeline(unittest.TestCase):
+    """A pipeline config without guidance (a distilled checkpoint) must serve
+    requests whose sampling params still carry a guidance scale above 1."""
+
+    def test_no_guidance_pipeline_clears_the_cfg_flag(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+            DenoisingStage,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.encoding import (
+            Magi2TextEncodingStage,
+        )
+
+        stage = Magi2TextEncodingStage(
+            text_encoder=None, tokenizer=None, tokenizer_kwargs={}, skip_layer=0
+        )
+        batch = SimpleNamespace(
+            prompt="a cat on a sofa",
+            negative_prompt="blurry",
+            negative_prompt_embeds=[],
+            do_classifier_free_guidance=True,
+            extra={"magi2_ref_patch_counts": []},
+        )
+        server_args = SimpleNamespace(
+            pipeline_config=SimpleNamespace(should_use_guidance=False)
+        )
+        with mock.patch.object(
+            stage, "_encode_and_share", return_value=[torch.zeros(3, 4)]
+        ) as encode:
+            stage.forward(batch, server_args)
+
+        encode.assert_called_once_with(["a cat on a sofa"])
+        self.assertFalse(batch.do_classifier_free_guidance)
+        self.assertEqual(batch.negative_prompt_embeds, [])
+        # the denoise stage's negative-prompt check then accepts the request
+        validator = DenoisingStage._get_negative_prompt_embeds_validator(None, batch)
+        self.assertTrue(validator(batch.negative_prompt_embeds))
 
 
 if __name__ == "__main__":

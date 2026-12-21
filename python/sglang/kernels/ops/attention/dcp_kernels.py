@@ -682,7 +682,8 @@ def _dcp_lse_combine_kernel(
             global_lse = tl.log(weight_sum) + lse_max
         else:
             global_lse = tl.log2(weight_sum) + lse_max
-        out_lse_offset = batch_idx * recv_lse_stride_B + head_idx * recv_lse_stride_H
+        # out_lse is freshly allocated contiguous (B, H_local) and grid = (B, H_local).
+        out_lse_offset = batch_idx * tl.num_programs(1) + head_idx
         tl.store(out_lse_ptr + out_lse_offset, global_lse)
 
 

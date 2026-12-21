@@ -31,6 +31,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     set_forward_context,
 )
+from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
+    _plan_key as _adaln_plan_key,
+)
 
 MINIMAX_H3_IMGVID_COND_TIMESTEP = 0.999
 # ref2va audio reference anchor timestep
@@ -517,6 +520,9 @@ def minimax_h3_denoise_loop(
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
     rollout_ctx=None,
     renoise_generator: torch.Generator | None = None,
+    on_denoised: Callable[[int, torch.Tensor], None] | None = None,
+    adaln_prewarm_sigmas_video: Sequence[float] | None = None,
+    adaln_prewarm_sigmas_audio: Sequence[float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -529,6 +535,9 @@ def minimax_h3_denoise_loop(
     independently testable with a plain callable. ``renoise_generator``
     switches both modalities from the Euler blend to the few-step re-noising
     update, drawing each step's fresh noise from it, video rows first.
+    ``on_denoised`` receives each step's video target rows of the denoised
+    estimate (the updated rows where the update keeps no estimate), valid
+    only until the next step.
     """
     if len(sigmas_video) != len(sigmas_audio):
         raise ValueError("video/audio sigma schedules must have equal length")
@@ -599,10 +608,43 @@ def minimax_h3_denoise_loop(
         imgvid_cond_noise_aug=float(imgvid_cond_noise_aug_for_inference),
         audio_ref_cond_noise_aug=float(audio_cond_noise_aug_for_inference),
     )
-    # Every step's timesteps are settled by now. Rebuilding AdaLN reads all
-    # 24.2 GiB of adaln_proj whatever is missing, so fill the whole request in
-    # one pass here instead of topping up step by step inside the loop.
-    adaln_plan_slots = model.prepare_adaln_plans([entry[0] for entry in timestep_plan])
+    # Every step's timesteps are settled by now. Rebuilding AdaLN streams all
+    # adaln_proj layers whatever is missing, so fill the whole request (or
+    # during warmup, the full default serving schedule too) in one pass when it
+    # fits the GPU slab, or chunk in windows of <= max_plans for longer
+    # schedules so VRAM stays O(1) bounded.
+    all_step_plans = [entry[0] for entry in timestep_plan]
+    adaln_cache = getattr(model, "adaln_cache", None)
+    online_cache = (
+        adaln_cache
+        if adaln_cache is not None and adaln_cache.weight_files is not None
+        else None
+    )
+    chunk_plans = online_cache.max_plans if online_cache is not None else None
+    adaln_plan_slots: torch.Tensor | None = None
+    if (
+        online_cache is not None
+        and adaln_prewarm_sigmas_video is not None
+        and adaln_prewarm_sigmas_audio is not None
+        and len(adaln_prewarm_sigmas_video) == len(adaln_prewarm_sigmas_audio)
+        and len(adaln_prewarm_sigmas_video) >= 2
+    ):
+        prewarm_plan = positive.prepare_timestep_plan(
+            video_timesteps=[1.0 - float(s) for s in adaln_prewarm_sigmas_video[:-1]],
+            audio_timesteps=[1.0 - float(s) for s in adaln_prewarm_sigmas_audio[:-1]],
+            imgvid_cond_noise_aug=float(imgvid_cond_noise_aug_for_inference),
+            audio_ref_cond_noise_aug=float(audio_cond_noise_aug_for_inference),
+        )
+        combined_plans = all_step_plans + [entry[0] for entry in prewarm_plan]
+        if len({_adaln_plan_key(t) for t in combined_plans}) <= online_cache.max_plans:
+            prepared_slots = model.prepare_adaln_plans(combined_plans)
+            adaln_plan_slots = (
+                None if prepared_slots is None else prepared_slots[:num_steps]
+            )
+    chunked_adaln = chunk_plans is not None and num_steps > chunk_plans
+    if adaln_plan_slots is None and not chunked_adaln:
+        adaln_plan_slots = model.prepare_adaln_plans(all_step_plans)
+    chunk_slots: torch.Tensor | None = None
 
     # match the scheduler's device-fp32 math once, then reuse one denoised
     # scratch per modality instead of allocating intermediates every step
@@ -625,6 +667,18 @@ def minimax_h3_denoise_loop(
         video_target = video_rows[video_target_slice]
         rollout_ctx.collector.record_initial(video_target.detach().clone())
     for step in range(num_steps):
+        if chunked_adaln:
+            assert chunk_plans is not None
+            chunk_offset = step % chunk_plans
+            if chunk_offset == 0:
+                chunk_slots = model.prepare_adaln_plans(
+                    all_step_plans[step : step + chunk_plans]
+                )
+            step_adaln_slot = None if chunk_slots is None else chunk_slots[chunk_offset]
+        else:
+            step_adaln_slot = (
+                None if adaln_plan_slots is None else adaln_plan_slots[step]
+            )
         step_cm = step_profiler(step) if step_profiler is not None else nullcontext()
         with step_cm:
             s_v = sigmas_video[step]
@@ -637,9 +691,7 @@ def minimax_h3_denoise_loop(
                 video_rows=video_rows,
                 audio_rows=audio_rows,
                 step_timesteps=timestep_plan[step],
-                adaln_slot=(
-                    None if adaln_plan_slots is None else adaln_plan_slots[step]
-                ),
+                adaln_slot=step_adaln_slot,
             )
             if attn_metadata is not None and hasattr(attn_metadata, "current_timestep"):
                 attn_metadata.current_timestep = step
@@ -701,6 +753,13 @@ def minimax_h3_denoise_loop(
                         sigma_ratio=video_sigma_ratios[step],
                         one_minus_sigma_ratio=video_one_minus_sigma_ratios[step],
                         denoised_scratch=video_denoised_scratch,
+                    )
+                if on_denoised is not None:
+                    on_denoised(
+                        step,
+                        video_target
+                        if rollout_ctx is not None or renoise_generator is not None
+                        else video_denoised_scratch,
                     )
 
                 audio_target = audio_rows[audio_target_slice]
