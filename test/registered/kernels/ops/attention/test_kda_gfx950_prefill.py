@@ -157,9 +157,7 @@ class TestGfx950KDAPrefill(CustomTestCase):
             )
         )
 
-    @torch.inference_mode()
-    def test_triton_extend_runs_the_hip_kernel(self):
-        inputs = _inputs((193, 137))
+    def _assert_hip_extend(self, inputs):
         with patch.object(
             kda_triton,
             "chunk_kda",
@@ -176,6 +174,11 @@ class TestGfx950KDAPrefill(CustomTestCase):
                 beta_is_raw=True,
             )
         self.assertIsInstance(result, torch.Tensor)
+
+    @torch.inference_mode()
+    def test_triton_extend_runs_the_hip_kernel(self):
+        inputs = _inputs((193, 137))
+        self._assert_hip_extend(inputs)
 
     @torch.inference_mode()
     def test_uncovered_inputs_fall_back(self):
@@ -356,22 +359,7 @@ class TestGfx950KDAPrefill(CustomTestCase):
     @torch.inference_mode()
     def test_bf16_state_pool_runs_the_hip_kernel(self):
         inputs = _bf16_state(_inputs((193, 137)))
-        with patch.object(
-            kda_triton,
-            "chunk_kda",
-            side_effect=AssertionError("unexpected fallback to Triton chunk_kda"),
-        ):
-            result = kda_triton.TritonKDAKernel().extend(
-                *_args(inputs),
-                ssm_states=inputs["ssm_states"],
-                cache_indices=inputs["cache_indices"],
-                query_start_loc=inputs["query_start_loc"],
-                A_log=inputs["A_log"],
-                dt_bias=inputs["dt_bias"],
-                lower_bound=-5.0,
-                beta_is_raw=True,
-            )
-        self.assertIsInstance(result, torch.Tensor)
+        self._assert_hip_extend(inputs)
 
     @torch.inference_mode()
     def test_bf16_state_matches_the_fp32_kernel_rounded(self):
