@@ -86,6 +86,23 @@ if envs.SGLANG_ENABLE_TORCH_COMPILE.get():
     torch._dynamo.config.suppress_errors = True
 
 
+# FlashInfer's MergeState CUDA kernel uses blockDim = (head_dim/vec_size, num_heads).
+# When num_heads is large (e.g. with DP attention where attention_tp_size=1), the
+# total threads per block can exceed CUDA's limit of 1024 and the kernel launch fails
+# with `invalid configuration argument`. Fall back to the in-tree Triton implementation,
+# which uses (token, head) as the launch grid and is therefore unaffected.
+_MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK = 1024
+
+
+def _merge_state_max_safe_num_heads(head_dim: int, element_size: int) -> int:
+    # Mirrors flashinfer's vec_size selection in include/flashinfer/attention/cascade.cuh.
+    vec_size = max(16 // element_size, head_dim // 32)
+    bdx = head_dim // vec_size
+    if bdx <= 0:
+        return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK
+    return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK // bdx
+
+
 if is_flashinfer_available():
     from flashinfer import (
         BatchDecodeWithPagedKVCacheWrapper,
@@ -96,21 +113,6 @@ if is_flashinfer_available():
     from flashinfer.cascade import merge_state
 
     from sglang.kernels.ops.attention.merge_state import merge_state_triton
-
-    # FlashInfer's MergeState CUDA kernel uses blockDim = (head_dim/vec_size, num_heads).
-    # When num_heads is large (e.g. with DP attention where attention_tp_size=1), the
-    # total threads per block can exceed CUDA's limit of 1024 and the kernel launch fails
-    # with `invalid configuration argument`. Fall back to the in-tree Triton implementation,
-    # which uses (token, head) as the launch grid and is therefore unaffected.
-    _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK = 1024
-
-    def _merge_state_max_safe_num_heads(head_dim: int, element_size: int) -> int:
-        # Mirrors flashinfer's vec_size selection in include/flashinfer/attention/cascade.cuh.
-        vec_size = max(16 // element_size, head_dim // 32)
-        bdx = head_dim // vec_size
-        if bdx <= 0:
-            return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK
-        return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK // bdx
 
     def _safe_merge_state(
         v_a: torch.Tensor,
@@ -360,6 +362,7 @@ class FlashInferAttnBackend(AttentionBackend):
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+    uses_cascade_merge_state: bool = True
 
     def __init__(
         self,
@@ -661,6 +664,42 @@ class FlashInferAttnBackend(AttentionBackend):
             List[BatchPrefillWithPagedKVCacheWrapper]
         ] = None
         self.full_cg_prefill_swa_out_cache_loc: Optional[torch.Tensor] = None
+        self._warm_up_cascade_module(model_runner)
+
+    def _warm_up_cascade_module(self, model_runner: ModelRunner) -> None:
+        """Build FlashInfer's cascade module before the first prefixed extend."""
+        if (
+            not is_flashinfer_available()
+            or not self.uses_cascade_merge_state
+            or self.skip_prefill
+            or self.is_multimodal
+            or self.enable_mis
+            or self.enable_deterministic
+            or self.use_paged
+        ):
+            return
+
+        dtype = model_runner.dtype
+        if dtype not in (torch.float16, torch.bfloat16):
+            return
+
+        num_heads = (
+            model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size
+        )
+        head_dim = model_runner.model_config.head_dim
+        if num_heads <= 0 or head_dim <= 0:
+            return
+        max_heads = _merge_state_max_safe_num_heads(
+            head_dim, torch.finfo(dtype).bits // 8
+        )
+        if num_heads > max_heads:
+            return
+
+        v = torch.zeros(
+            (1, num_heads, head_dim), dtype=dtype, device=model_runner.device
+        )
+        s = torch.zeros((1, num_heads), dtype=torch.float32, device=model_runner.device)
+        _safe_merge_state(v, s, v, s)
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:
         """Why zigzag prefill CP cannot run on this backend, or None if it can.

@@ -1,5 +1,6 @@
 """CUDA graph variants must retain the metadata storage replay refreshes."""
 
+import contextlib
 import unittest
 from functools import partial
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.layers.attention import flashinfer_backend as fi
 from sglang.srt.layers.attention import flashinfer_mla_backend as mla
 from sglang.srt.layers.attention import trtllm_mla_backend as trtllm_mla
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
@@ -218,6 +220,168 @@ class TestTRTLLMMLAGraphMetadata(unittest.TestCase):
             backend.forward_decode_metadata.seq_lens_k.data_ptr(),
             captured[0].data_ptr(),
         )
+
+
+class TestFlashInferCascadeWarmup(CustomTestCase):
+    def _construct_backend(
+        self,
+        *,
+        skip_prefill=False,
+        use_paged=False,
+        enable_mis=False,
+        deterministic=False,
+        flashinfer_available=True,
+        dtype=torch.bfloat16,
+        num_heads=8,
+        head_dim=128,
+        attn_tp_size=1,
+        backend_cls=FlashInferAttnBackend,
+    ):
+        model_runner = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(row_width=8, size=4),
+            token_to_kv_pool=SimpleNamespace(
+                get_kv_cache_quant_method=lambda: SimpleNamespace(
+                    resolve_attention_access=lambda *_: None
+                )
+            ),
+            runner_ids=object(),
+            server_args=object(),
+            prefill_attention_backend_str="fa2",
+            decode_attention_backend_str="fa2",
+            kv_cache_dtype=torch.float16,
+            model_config=SimpleNamespace(
+                num_attention_heads=num_heads,
+                head_dim=head_dim,
+                v_head_dim=head_dim,
+                is_multimodal=False,
+                is_encoder_decoder=False,
+                hf_config=SimpleNamespace(architectures=[]),
+                get_num_kv_heads=lambda *_: 8,
+            ),
+            page_size=16,
+            sliding_window_size=None,
+            device="cpu",
+            dtype=dtype,
+        )
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(fi.envs.SGLANG_FLASHINFER_USE_PAGED.override(use_paged))
+            stack.enter_context(
+                patch.object(fi, "resolve_window_kv_pool", return_value=None)
+            )
+            stack.enter_context(
+                patch.object(fi, "resolve_window_id_space", return_value=None)
+            )
+            stack.enter_context(
+                patch.object(
+                    fi,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        features=SimpleNamespace(enable_mis=enable_mis),
+                        deterministic=SimpleNamespace(
+                            enable_deterministic_inference=deterministic
+                        ),
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(fi.DllmConfig, "from_server_args", return_value=None)
+            )
+            stack.enter_context(
+                patch.object(fi, "should_use_tensor_core", return_value=False)
+            )
+            stack.enter_context(
+                patch.object(
+                    fi,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        attn_tp_size=attn_tp_size, attn_dcp_size=1
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    fi,
+                    "get_buffer",
+                    return_value=torch.empty(1, dtype=torch.uint8),
+                )
+            )
+            stack.enter_context(
+                patch.object(fi, "get_cuda_graph_max_batch_size", return_value=1)
+            )
+            stack.enter_context(
+                patch.object(
+                    fi,
+                    "get_platform",
+                    return_value=SimpleNamespace(is_sm100=False),
+                )
+            )
+            for name in (
+                "BatchDecodeWithPagedKVCacheWrapper",
+                "BatchPrefillWithPagedKVCacheWrapper",
+                "BatchPrefillWithRaggedKVCacheWrapper",
+                "FlashInferIndicesUpdaterPrefill",
+                "FlashInferIndicesUpdaterDecode",
+            ):
+                stack.enter_context(
+                    patch.object(fi, name, create=True, return_value=object())
+                )
+            stack.enter_context(
+                patch.object(
+                    fi, "is_flashinfer_available", return_value=flashinfer_available
+                )
+            )
+            merge_state = stack.enter_context(
+                patch.object(fi, "_safe_merge_state", create=True, return_value=None)
+            )
+            backend = backend_cls(model_runner, skip_prefill=skip_prefill)
+        return backend, merge_state
+
+    def test_init_warms_cascade_with_the_model_shape_and_dtype(self):
+        """Startup loads cascade before the first prefixed extend can need it."""
+        _, merge_state = self._construct_backend(
+            dtype=torch.bfloat16,
+            num_heads=16,
+            head_dim=128,
+            attn_tp_size=2,
+        )
+
+        merge_state.assert_called_once()
+        v_a, s_a, v_b, s_b = merge_state.call_args.args
+        self.assertEqual(tuple(v_a.shape), (1, 8, 128))
+        self.assertEqual(v_a.dtype, torch.bfloat16)
+        self.assertEqual(tuple(s_a.shape), (1, 8))
+        self.assertEqual(s_a.dtype, torch.float32)
+        self.assertIs(v_a, v_b)
+        self.assertIs(s_a, s_b)
+
+    def test_init_skips_cascade_when_merge_state_is_unreachable(self):
+        """Unsupported paths must not pay to compile a module they never call."""
+
+        class _NoCascadeBackend(FlashInferAttnBackend):
+            uses_cascade_merge_state = False
+
+        cases = {
+            "skip_prefill": {"skip_prefill": True},
+            "paged": {"use_paged": True},
+            "multi_item_scoring": {"enable_mis": True},
+            "deterministic": {"deterministic": True},
+            "flashinfer_unavailable": {"flashinfer_available": False},
+            "unsupported_dtype": {"dtype": torch.float32},
+            "no_heads": {"num_heads": 0},
+            # At head_dim=128 and 16-bit values, FlashInfer allows 64 heads.
+            "triton_fallback": {"num_heads": 65},
+            "subclass_without_cascade": {"backend_cls": _NoCascadeBackend},
+        }
+        for name, overrides in cases.items():
+            with self.subTest(name=name):
+                _, merge_state = self._construct_backend(**overrides)
+                merge_state.assert_not_called()
+
+    def test_trtllm_mha_opts_out_of_cascade_warmup(self):
+        from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
+
+        self.assertFalse(TRTLLMHAAttnBackend.uses_cascade_merge_state)
 
 
 if __name__ == "__main__":
