@@ -506,17 +506,9 @@ class MLUDSABackend(MLUMLABackend):
                     self._build_dsa_paged_mqa_schedule_metadata(seq_lens[start:end])
                 )
 
-    def forward(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs):
-        if forward_batch.forward_mode.is_idle():
-            return super().forward(
-                q=q,
-                k=k,
-                v=v,
-                layer=layer,
-                forward_batch=forward_batch,
-                save_kv_cache=save_kv_cache,
-                **kwargs,
-            )
+    def _forward_sparse(
+        self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs
+    ):
         validate_attention(layer=layer, sinks=kwargs.get("sinks"))
         topk_indices = kwargs.get("topk_indices")
 
@@ -585,3 +577,7 @@ class MLUDSABackend(MLUMLABackend):
         )
         padded_out[:active_token_count].copy_(out)
         return padded_out
+
+    # HybridLinearAttnBackend calls these entry points directly.
+    forward_decode = _forward_sparse
+    forward_extend = _forward_sparse
