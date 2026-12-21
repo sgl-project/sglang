@@ -122,9 +122,6 @@ class AscendKVManager(MooncakeKVManager):
         dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
     ):
         layout = peer.layout
-        dst_layer_ids = layout.kv_layer_ids
-        dst_kv_item_len = layout.kv_item_len
-        dst_attn_tp_size = layout.attn_tp_size
         if dst_device_kv_indices is not None:
             raise NotImplementedError(
                 "Ascend PD transfer does not support HiSparse "
@@ -132,7 +129,7 @@ class AscendKVManager(MooncakeKVManager):
             )
         num_dst_kv_entries = len(peer.keys.kv)
         self._validate_envelope_kv_layout(
-            num_dst_kv_entries, dst_kv_item_len, dst_attn_tp_size
+            num_dst_kv_entries, layout.kv_item_len, layout.attn_tp_size
         )
         # Hybrid MLA prefill stages expose PP-local entries, while a PP=1
         # decode peer registers all model layers. Pair only this layout by
@@ -147,7 +144,7 @@ class AscendKVManager(MooncakeKVManager):
                 dst_data_indices=dst_kv_indices,
                 executor=executor,
                 src_layer_ids=self.kv_args.kv_layer_ids,
-                dst_layer_ids=dst_layer_ids,
+                dst_layer_ids=layout.kv_layer_ids,
                 src_keys=self._local_keys.kv,
                 dst_keys=peer.keys.kv,
             )

@@ -77,26 +77,26 @@ def _int_or(msg: List[bytes], index: int, default):
 # ======== REGISTER ========
 
 
-def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
+def encode_register(registration: KVArgsRegisterInfo) -> List[bytes]:
     """The decode rank's own registration, as REGISTER frames."""
-    layout = info.layout
+    layout = registration.layout
     if layout.staging_total_size < 0:
         raise ValueError(
             f"REGISTER has a negative staging size: {layout.staging_total_size}"
         )
-    staging = info.has_staging
-    bases = info.desc.bases
+    staging = registration.has_staging
+    bases = registration.desc.bases
     if staging:
         if not bases:
             raise ValueError("Staging registration has no exported buffers")
-        kv, aux, state = info.keys.unflatten(bases[:-1])
+        kv, aux, state = registration.keys.unflatten(bases[:-1])
     else:
-        kv, aux, state = info.keys.unflatten(bases)
+        kv, aux, state = registration.keys.unflatten(bases)
     return [
         _LEGACY_REGISTER_ROOM,
-        info.endpoint.encode("ascii"),
-        _ascii(info.dst_port),
-        info.session_id.encode("ascii"),
+        registration.endpoint.encode("ascii"),
+        _ascii(registration.dst_port),
+        registration.session_id.encode("ascii"),
         _pack_u64s(kv),
         _pack_u64s(aux),
         # Always sent, empty unless the decode exchanges aux item lengths.
@@ -109,7 +109,7 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         pack_int_lists(layout.state_dim_per_tensor, "I"),
         struct.pack(f"{len(layout.kv_layer_ids)}I", *layout.kv_layer_ids),
         pack_int_lists(layout.state_layer_ids, "I"),
-        struct.pack("Q", info.desc.bases[-1]) if staging else b"",
+        struct.pack("Q", registration.desc.bases[-1]) if staging else b"",
         _ascii(layout.staging_total_size) if staging else b"",
         _ascii(layout.dcp_size),
         _ascii(layout.dcp_rank),

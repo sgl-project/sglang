@@ -768,11 +768,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         staging_buffer=None,
     ) -> int:
         """Transfer KV cache via staging buffers (gather -> bulk RDMA -> scatter on decode)."""
-        layout = peer.layout
-        dst_tp_rank = layout.tp_rank
-        dst_attn_tp_size = layout.attn_tp_size
-        dst_layer_ids = layout.kv_layer_ids
-        dst_slot_layer_ids = layout.staging_slot_layer_ids
         from sglang.srt.disaggregation.common.staging_buffer import (
             compute_head_slice_params,
             compute_staging_layout,
@@ -782,6 +777,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if self.kv_buffer_tensors is None or staging_buffer is None:
             return -1
 
+        layout = peer.layout
         k_buffers = self.kv_buffer_tensors["k_buffers"]
         v_buffers = self.kv_buffer_tensors["v_buffers"]
         page_size = self.kv_buffer_tensors["page_size"]
@@ -794,9 +790,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         local_tp_rank = self.kv_args.engine_rank % self.attn_tp_size
         src_head_start, num_heads_to_send, _, _ = compute_head_slice_params(
             self.attn_tp_size,
-            dst_attn_tp_size,
+            layout.attn_tp_size,
             local_tp_rank,
-            dst_tp_rank,
+            layout.tp_rank,
             total_kv_heads,
         )
 
@@ -811,7 +807,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self.kv_buffer_tensors.get("slot_layer_ids")
                 or self.kv_args.kv_layer_ids
             )
-            dst_slot_ids = dst_slot_layer_ids or dst_layer_ids
+            dst_slot_ids = layout.staging_slot_layer_ids or layout.kv_layer_ids
             if src_slot_ids or dst_slot_ids:
                 pairs = build_transfer_entry_pairs(
                     src_slot_ids,
@@ -848,8 +844,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         num_writers, writer_rank_bytes, total_staging_needed = compute_staging_layout(
             self.attn_tp_size,
-            dst_attn_tp_size,
-            dst_tp_rank,
+            layout.attn_tp_size,
+            layout.tp_rank,
             total_kv_heads,
             num_tokens,
             head_dim * dtype_size,
@@ -1070,30 +1066,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
         return None
 
-    def _publish_peer_registration(
-        self, registration: KVArgsRegisterInfo
-    ) -> Optional[str]:
-        """Replace this decode's registration with a new Peer. Returns the
-        layout rejection reason, if any."""
-        peer = self._import_peer(registration)
-        kv_layout_mismatch = self._kv_layout_mismatch(peer)
-        fully_checked, state_mismatch = self._validate_peer_state_layout(peer)
-        mismatch = kv_layout_mismatch or state_mismatch
-        self.check_peer_aux_buffer_count(peer.session_id, len(peer.keys.aux))
-        peer = msgspec.structs.replace(
-            peer,
-            layout_rejection=mismatch,
-            state_strides_validated=mismatch is None and fully_checked,
-        )
-        with self.session_lock:
-            previous = self._peers.get(peer.session_id)
-            self._peers[peer.session_id] = peer
-            # Rooms still bound to the previous Peer keep its failure and
-            # rejection state; only probing it stops.
-            if previous is not None:
-                self.failed_peer_probes.pop(previous, None)
-        return mismatch
-
     def _reject_decode_without_fan_in(
         self, peer: MooncakePeer, required_dst_info_num: int
     ) -> None:
@@ -1113,49 +1085,97 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             mismatch,
         )
 
-    def _import_peer(self, registration: KVArgsRegisterInfo) -> MooncakePeer:
-        """Import a registration as a Peer not yet layout-checked."""
-        layout = registration.layout
-        dcp_token_item_lens = None
-        if self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank):
-            num_entries = len(self.kv_args.kv_item_lens)
-            num_draft = self.kv_args.num_draft_entries
-            dst_item_lens: List[Optional[int]] = [layout.kv_item_len] * (
-                num_entries - num_draft
-            ) + [None] * num_draft
-            if is_npu() and layout.kv_item_lens:
-                dst_item_lens = layout.kv_item_lens
-                if self.kv_args.kv_layer_ids or layout.kv_layer_ids:
-                    dst_indices = resolve_dcp_dst_entry_indices(
-                        self.kv_args.kv_layer_ids,
-                        layout.kv_layer_ids,
-                        num_entries,
-                        len(dst_item_lens),
-                    )
-                    dst_item_lens = [dst_item_lens[j] for j in dst_indices]
-                else:
-                    _, dst_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
-                        self.kv_args.kv_item_lens, dst_item_lens
-                    )
-            dcp_token_item_lens = self.prepare_dcp_token_item_lens(
-                dst_item_lens,
-                layout.dcp_size,
-                draft_rows_collapsed=layout.draft_rows_dcp_collapsed,
+    def _on_register(self, registration: KVArgsRegisterInfo) -> None:
+        peer = self._import_peer(registration)
+        peer = self._validate_peer(peer)
+        self._publish_peer(peer)
+
+        if peer.layout_rejection is not None:
+            logger.error(
+                "Rejecting transfers to decode session %s: %s",
+                peer.session_id,
+                peer.layout_rejection,
             )
-            self._init_dcp_pack_buffers_once(layout.dcp_size, include_draft=True)
+        else:
+            logger.debug("Registered KVArgs from %s", peer.session_id)
+
+    def _import_peer(self, registration: KVArgsRegisterInfo) -> MooncakePeer:
+        layout = registration.layout
+        dcp_token_item_lens = self._prepare_dcp_layout(layout)
+        remote = self.transport.import_buffers(
+            registration.desc, registration.export_keys
+        )
         return MooncakePeer(
             addr=registration.addr,
             session_id=registration.session_id,
-            remote=self.transport.import_buffers(
-                registration.desc, registration.export_keys
-            ),
-            layout_rejection=None,
-            layout=layout,
+            remote=remote,
             keys=registration.keys,
+            layout=layout,
             has_elided_kv=0 in layout.kv_item_lens,
             dcp_token_item_lens=dcp_token_item_lens,
+            layout_rejection=None,
             state_strides_validated=False,
         )
+
+    def _validate_peer(self, peer: MooncakePeer) -> MooncakePeer:
+        """Keep the layout verdict on the registration used by each room."""
+        kv_mismatch = self._kv_layout_mismatch(peer)
+        fully_checked, state_mismatch = self._validate_peer_state_layout(peer)
+        mismatch = kv_mismatch or state_mismatch
+        self.check_peer_aux_buffer_count(peer.session_id, len(peer.keys.aux))
+        return msgspec.structs.replace(
+            peer,
+            layout_rejection=mismatch,
+            state_strides_validated=mismatch is None and fully_checked,
+        )
+
+    def _publish_peer(self, peer: MooncakePeer) -> None:
+        with self.session_lock:
+            previous = self._peers.get(peer.session_id)
+            self._peers[peer.session_id] = peer
+            # Rooms still bound to the previous Peer keep its failure and
+            # rejection state; only probing it stops.
+            if previous is not None:
+                self.failed_peer_probes.pop(previous, None)
+
+        # Versioned TRANSFER and staging messages look up the session by address.
+        if self.peer_wire_version(*peer.addr).header_ver:
+            self._peer_sessions[peer.addr] = peer.session_id
+        else:
+            self._peer_sessions.pop(peer.addr, None)
+
+    def _prepare_dcp_layout(self, layout: PeerLayout) -> Optional[List[int]]:
+        """Return token widths in prefill entry order when decode needs relayout."""
+        if not self.requires_dcp_relayout(layout.dcp_size, layout.dcp_rank):
+            return None
+
+        num_entries = len(self.kv_args.kv_item_lens)
+        dst_item_lens: List[Optional[int]]
+        if is_npu() and layout.kv_item_lens:
+            if self.kv_args.kv_layer_ids or layout.kv_layer_ids:
+                dst_indices = resolve_dcp_dst_entry_indices(
+                    self.kv_args.kv_layer_ids,
+                    layout.kv_layer_ids,
+                    num_entries,
+                    len(layout.kv_item_lens),
+                )
+                dst_item_lens = [layout.kv_item_lens[j] for j in dst_indices]
+            else:
+                _, dst_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
+                    self.kv_args.kv_item_lens, layout.kv_item_lens
+                )
+        else:
+            num_draft = self.kv_args.num_draft_entries
+            num_target = num_entries - num_draft
+            dst_item_lens = [layout.kv_item_len] * num_target + [None] * num_draft
+
+        token_item_lens = self.prepare_dcp_token_item_lens(
+            dst_item_lens,
+            layout.dcp_size,
+            draft_rows_collapsed=layout.draft_rows_dcp_collapsed,
+        )
+        self._init_dcp_pack_buffers_once(layout.dcp_size, include_draft=True)
+        return token_item_lens
 
     def _kv_layout_mismatch(self, peer: MooncakePeer) -> Optional[str]:
         """Reject a decode peer whose KV page stride differs from ours.
@@ -1169,10 +1189,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         Checked for MLA pools, pools that publish KV layer ids, and plain MHA
         pools at the same attn TP size; not for TP-sliced MHA.
         """
-        info = peer.layout
+        layout = peer.layout
         if (
             not self.kv_args.kv_item_lens
-            or not info.kv_item_lens
+            or not layout.kv_item_lens
             or peer.requires_dcp_relayout
             # `_validate_envelope_kv_layout` checks the unified-memory envelope.
             or get_memory().enable_unified_memory
@@ -1181,7 +1201,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             or not (
                 self.is_mla_backend
                 or self.is_hybrid_mla_backend
-                or self.attn_tp_size == info.attn_tp_size
+                or self.attn_tp_size == layout.attn_tp_size
             )
         ):
             return None
@@ -1189,7 +1209,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if _uses_flat_entry_layout(
                 mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
                 force_flat=False,
-                has_layer_ids=bool(self.kv_args.kv_layer_ids or info.kv_layer_ids),
+                has_layer_ids=bool(self.kv_args.kv_layer_ids or layout.kv_layer_ids),
                 state_type=None,
                 num_src_entries=len(self.kv_args.kv_data_ptrs),
                 num_dst_entries=len(peer.keys.kv),
@@ -1198,9 +1218,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     num_src_entries=len(self.kv_args.kv_data_ptrs),
                     num_dst_entries=len(peer.keys.kv),
                     item_lens=self.kv_args.kv_item_lens,
-                    dst_item_lens=info.kv_item_lens,
+                    dst_item_lens=layout.kv_item_lens,
                     src_layer_ids=self.kv_args.kv_layer_ids,
-                    dst_layer_ids=info.kv_layer_ids,
+                    dst_layer_ids=layout.kv_layer_ids,
                 )
             else:
                 mismatch = self._mha_kv_stride_mismatch(peer)
@@ -1262,9 +1282,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         a reason rejects the peer, ``fully_checked`` retires the per-transfer
         check.
         """
-        registration_info = peer.layout
+        layout = peer.layout
         if self.kv_shard_state_peer_only:
-            mismatch = self._kv_shard_peer_mismatch(registration_info.attn_tp_size)
+            mismatch = self._kv_shard_peer_mismatch(layout.attn_tp_size)
             if mismatch is not None:
                 return False, mismatch
         if (
@@ -1272,8 +1292,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Bootstrap runs concurrently with temporary draft TP scopes.
             # Use the manager's captured target layout, not scoped CP flags.
             and self.state_tp_size != self.attn_tp_size
-            and registration_info.attn_tp_size != self.state_tp_size
-            and not registration_info.draft_rows_dcp_collapsed
+            and layout.attn_tp_size != self.state_tp_size
+            and not layout.draft_rows_dcp_collapsed
             # A DFLASH draft KV ring has no draft KV entries to reslice: it
             # sends its replicated window rows as a DRAFT_RING state instead.
             and StateType.DRAFT_RING not in self.kv_args.state_types
@@ -1286,16 +1306,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             num_draft = self.kv_args.num_draft_entries
             draft_ids = self.kv_args.kv_layer_ids[-num_draft:]
             src_lens = self.kv_args.kv_item_lens[-num_draft:]
-            dst_ids = registration_info.kv_layer_ids
-            dst_lens = registration_info.kv_item_lens[-num_draft:]
-            dst_page_scale = (
-                registration_info.dcp_size if peer.requires_dcp_relayout else 1
-            )
+            dst_lens = layout.kv_item_lens[-num_draft:]
+            dst_page_scale = layout.dcp_size if peer.requires_dcp_relayout else 1
             replicated_draft = (
                 num_draft > 0
                 and len(draft_ids) == len(set(draft_ids)) == num_draft
-                and dst_ids[-num_draft:] == draft_ids
-                and not set(draft_ids).intersection(dst_ids[:-num_draft])
+                and layout.kv_layer_ids[-num_draft:] == draft_ids
+                and not set(draft_ids).intersection(layout.kv_layer_ids[:-num_draft])
                 and len(src_lens) == len(dst_lens) == num_draft
                 and all(
                     src > 0 and dst == src * dst_page_scale
@@ -1306,7 +1323,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 return False, (
                     "CP/TP-sharing DFLASH PD requires the same physical TP size: "
                     f"prefill={self.state_tp_size}, "
-                    f"decode={registration_info.attn_tp_size}"
+                    f"decode={layout.attn_tp_size}"
                 )
         state_types = getattr(self.kv_args, "state_types", [])
         if StateType.DRAFT_RING in state_types and self.kv_args.draft_kv_ring_paged:
@@ -1315,20 +1332,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # pairs its TP rank r with CP rank r, whose plain-TP draft holds
             # head shard r.
             registered_attn_tp_size = self.attn_tp_size
-            if registration_info.attn_tp_size != registered_attn_tp_size:
+            if layout.attn_tp_size != registered_attn_tp_size:
                 (registered_attn_tp_size, _), _ = self._registered_attn_tp_cp()
             if (
-                registration_info.attn_tp_size != registered_attn_tp_size
+                layout.attn_tp_size != registered_attn_tp_size
                 and not self._gathers_head_slices_of(
                     state_types.index(StateType.DRAFT_RING),
                     StateType.DRAFT_RING,
-                    registration_info,
+                    layout,
                 )
             ):
                 return False, (
                     "A DFLASH MHA draft KV ring needs the same attention TP size: "
                     f"prefill={registered_attn_tp_size}, "
-                    f"decode={registration_info.attn_tp_size}"
+                    f"decode={layout.attn_tp_size}"
                 )
         fully_checked = True
         for i, st in enumerate(state_types):
@@ -1337,15 +1354,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 continue
             dst_keys = peer.keys.state[i] if i < len(peer.keys.state) else ()
             dst_item_lens = (
-                registration_info.state_item_lens[i]
-                if i < len(registration_info.state_item_lens)
-                else []
+                layout.state_item_lens[i] if i < len(layout.state_item_lens) else []
             )
             if not dst_keys or not dst_item_lens:
                 # Nothing published for this component; let the send path report it.
                 fully_checked = False
                 continue
-            if self._gathers_head_slices_of(i, st, registration_info):
+            if self._gathers_head_slices_of(i, st, layout):
                 # A decode item is a head slice of a prefill item; a ring's
                 # heads are the draft's, so check they split.
                 if st == StateType.DRAFT_RING:
@@ -1356,7 +1371,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             dst_item=dst_item_lens[0],
                             tokens_per_item=1,
                             src_tp=self.attn_tp_size,
-                            dst_tp=registration_info.attn_tp_size,
+                            dst_tp=layout.attn_tp_size,
                             target_total_heads=0,
                             ring_heads_per_rank=self.kv_args.draft_kv_ring_head_num,
                         )
@@ -1380,8 +1395,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         else []
                     ),
                     dst_layer_ids=(
-                        registration_info.state_layer_ids[i]
-                        if i < len(registration_info.state_layer_ids)
+                        layout.state_layer_ids[i]
+                        if i < len(layout.state_layer_ids)
                         else []
                     ),
                 )
@@ -1722,13 +1737,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
     ):
         layout = peer.layout
-        dst_layer_ids = layout.kv_layer_ids
-        dst_kv_item_len = layout.kv_item_len
-        dst_attn_tp_size = layout.attn_tp_size
-        dst_num_draft_entries = layout.num_draft_entries
         num_dst_kv_entries = len(peer.keys.kv)
         self._validate_envelope_kv_layout(
-            num_dst_kv_entries, dst_kv_item_len, dst_attn_tp_size
+            num_dst_kv_entries, layout.kv_item_len, layout.attn_tp_size
         )
         dst_device_entries = None
         if dst_device_kv_indices is not None:
@@ -1747,8 +1758,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # registers no local draft entries and must take the boundary
                 # from the destination's registration.
                 num_draft_entries = (
-                    dst_num_draft_entries
-                    if dst_num_draft_entries is not None
+                    layout.num_draft_entries
+                    if layout.num_draft_entries is not None
                     else self.kv_args.num_draft_entries
                 )
                 if not 0 < num_draft_entries < num_dst_kv_entries:
@@ -1766,7 +1777,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             executor=executor,
             force_flat=get_memory().enable_unified_memory,
             src_layer_ids=self.kv_args.kv_layer_ids,
-            dst_layer_ids=dst_layer_ids,
+            dst_layer_ids=layout.kv_layer_ids,
             dst_item_lens=layout.kv_item_lens if peer.has_elided_kv else None,
             dst_device_data_indices=dst_device_kv_indices,
             dst_device_entries=dst_device_entries,
@@ -1844,7 +1855,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def dsa_index_k_dcp_entries(self, peer: MooncakePeer) -> Optional[_DcpIndexK]:
         if not self._dsa_index_k_relayout:
             return None
-        registration_info = peer.layout
         state_types = self.kv_args.state_types
         if StateType.DSA not in state_types:
             return None
@@ -1858,7 +1868,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         src_lens, dst_lens, _ = self.get_mla_kv_ptrs_with_pp(
             self.kv_args.state_item_lens[i],
-            registration_info.state_item_lens[i],
+            peer.layout.state_item_lens[i],
             StateType.DSA,
         )
         pairs = [
@@ -1905,43 +1915,35 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> int:
         layout = peer.layout
         dcp_token_item_lens = peer.dcp_token_item_lens
-        dst_dcp_size = layout.dcp_size
-        dst_dcp_rank = layout.dcp_rank
-        dst_layer_ids = layout.kv_layer_ids
-        dst_kv_item_lens = layout.kv_item_lens
-        dst_tp_rank = layout.tp_rank
-        dst_attn_tp_size = layout.attn_tp_size
-        draft_rows_collapsed = layout.draft_rows_dcp_collapsed
         physical_page_size = self.kv_args.page_size
         num_dst_kv_entries = len(peer.keys.kv)
 
-        if dst_kv_item_lens and len(dst_kv_item_lens) != num_dst_kv_entries:
+        if layout.kv_item_lens and len(layout.kv_item_lens) != num_dst_kv_entries:
             raise ValueError("PD DCP destination KV lengths must match its buffers")
+        mapped_kv_item_lens = layout.kv_item_lens
         src_layer_ids = self.kv_args.kv_layer_ids
-        if src_layer_ids or dst_layer_ids:
-            dst_indices = resolve_dcp_dst_entry_indices(
+        if src_layer_ids or layout.kv_layer_ids:
+            dst_entries = resolve_dcp_dst_entry_indices(
                 src_layer_ids,
-                dst_layer_ids,
+                layout.kv_layer_ids,
                 len(self.kv_args.kv_data_ptrs),
                 num_dst_kv_entries,
             )
             src_entries = list(range(len(self.kv_args.kv_data_ptrs)))
-            dst_entries = list(dst_indices)
-            if dst_kv_item_lens:
-                dst_kv_item_lens = [dst_kv_item_lens[j] for j in dst_indices]
+            if mapped_kv_item_lens:
+                mapped_kv_item_lens = [layout.kv_item_lens[j] for j in dst_entries]
         else:
             src_entries, dst_entries, _ = self.get_mla_kv_ptrs_with_pp(
                 list(range(len(self.kv_args.kv_data_ptrs))),
                 list(range(num_dst_kv_entries)),
             )
-            if dst_kv_item_lens:
-                _, dst_kv_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
-                    self.kv_args.kv_item_lens, dst_kv_item_lens
+            if mapped_kv_item_lens:
+                _, mapped_kv_item_lens, _ = self.get_mla_kv_ptrs_with_pp(
+                    self.kv_args.kv_item_lens, mapped_kv_item_lens
                 )
         src_kv_ptrs = [self.kv_args.kv_data_ptrs[i] for i in src_entries]
         src_keys = [self._local_keys.kv[i] for i in src_entries]
-        peer_kv_keys = peer.keys.kv
-        dst_keys = [peer_kv_keys[j] for j in dst_entries]
+        dst_keys = [peer.keys.kv[j] for j in dst_entries]
         num_draft = self.kv_args.num_draft_entries
         num_target = len(src_kv_ptrs) - num_draft
 
@@ -1949,12 +1951,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             prefill_kv_indices,
             dst_kv_indices,
             physical_page_size=physical_page_size,
-            dcp_size=dst_dcp_size,
-            dcp_rank=dst_dcp_rank,
+            dcp_size=layout.dcp_size,
+            dcp_rank=layout.dcp_rank,
             src_page_offset=src_page_offset,
             decode_prefix_len=decode_prefix_len,
             num_kv_tokens=num_kv_tokens,
-            draft_rows_collapsed=draft_rows_collapsed,
+            draft_rows_collapsed=layout.draft_rows_dcp_collapsed,
         )
         if plan.empty():
             return 0
@@ -1986,14 +1988,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 plan=plan,
                 draft_entries=range(num_target, num_target + num_draft),
                 token_bytes=dcp_token_item_lens,
-                dst_kv_item_lens=dst_kv_item_lens,
-                dst_dcp_size=dst_dcp_size,
-                dst_tp_rank=dst_tp_rank,
-                dst_attn_tp_size=dst_attn_tp_size,
-                draft_rows_collapsed=draft_rows_collapsed,
+                mapped_kv_item_lens=mapped_kv_item_lens,
+                layout=layout,
                 src_keys=src_keys,
                 dst_keys=dst_keys,
-                pack_collapsed=draft_rows_collapsed and pack_buffer is not None,
+                pack_collapsed=layout.draft_rows_dcp_collapsed
+                and pack_buffer is not None,
             )
             entry_copies += draft_copies
             # Equal-width slices only exist to be packed (collapsed draft).
@@ -2111,11 +2111,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         plan,
         draft_entries: Sequence[int],
         token_bytes: Sequence[int],
-        dst_kv_item_lens: Optional[List[int]],
-        dst_dcp_size: int,
-        dst_tp_rank: int,
-        dst_attn_tp_size: Optional[int],
-        draft_rows_collapsed: bool,
+        mapped_kv_item_lens: Optional[List[int]],
+        layout: PeerLayout,
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
         pack_collapsed: bool = False,
@@ -2125,7 +2122,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         equal-width entries become full-width slices so a collapsed draft, which
         takes the target's strided rows, packs with the target instead of
         copying one block per token."""
-        if not dst_kv_item_lens and dst_attn_tp_size not in (None, self.attn_tp_size):
+        if not mapped_kv_item_lens and layout.attn_tp_size not in (
+            None,
+            self.attn_tp_size,
+        ):
             raise ValueError(
                 "PD DCP with different draft TP sizes requires destination KV lengths"
             )
@@ -2136,11 +2136,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         for entry in draft_entries:
             src_width = token_bytes[entry]
             dst_width = src_width
-            if dst_kv_item_lens:
+            if mapped_kv_item_lens:
                 draft_page_scale = self.kv_args.page_size * (
-                    1 if draft_rows_collapsed else dst_dcp_size
+                    1 if layout.draft_rows_dcp_collapsed else layout.dcp_size
                 )
-                dst_width, remainder = divmod(dst_kv_item_lens[entry], draft_page_scale)
+                dst_width, remainder = divmod(
+                    mapped_kv_item_lens[entry], draft_page_scale
+                )
                 if remainder or dst_width <= 0:
                     raise ValueError("Invalid PD DCP draft destination token width")
             if src_width == dst_width:
@@ -2175,16 +2177,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             copy_width = min(src_width, dst_width)
             if max(src_width, dst_width) % copy_width:
                 raise ValueError("PD DCP draft KV head shards must divide evenly")
-            if dst_attn_tp_size is None:
+            if layout.attn_tp_size is None:
                 raise ValueError(
                     "PD DCP draft head slicing requires destination TP size"
                 )
             src_span = src_width * self.attn_tp_size
-            dst_span = dst_width * dst_attn_tp_size
+            dst_span = dst_width * layout.attn_tp_size
             src_rank = (self.kv_args.engine_rank % self.attn_tp_size) // max(
                 1, src_span // dst_span
             )
-            dst_rank = dst_tp_rank // max(1, dst_span // src_span)
+            dst_rank = layout.tp_rank // max(1, dst_span // src_span)
             slices.append(
                 _DcpDraftSlice(
                     entry=entry,
@@ -2252,16 +2254,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         each page to ensure correctness for any page_size and head-slicing configuration.
         This may introduce performance overhead (increased TTFT) for long sequences.
         """
-        layout = peer.layout
-        dst_tp_rank = layout.tp_rank
-        dst_attn_tp_size = layout.attn_tp_size
-        dst_kv_item_len = layout.kv_item_len
-        dst_layer_ids = layout.kv_layer_ids
         from sglang.srt.disaggregation.common.staging_buffer import (
             compute_head_slice_params,
         )
 
-        # Extract configuration
+        layout = peer.layout
         src_kv_item_len = self.kv_args.kv_item_lens[0]
         page_size = self.kv_args.page_size
 
@@ -2271,10 +2268,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if total_kv_heads <= 0:
             total_kv_heads = self.kv_args.kv_head_num * self.attn_tp_size
 
-        dst_heads_per_rank = max(1, total_kv_heads // dst_attn_tp_size)
-        bytes_per_head_slice_to_send = (
-            dst_kv_item_len // page_size // dst_heads_per_rank
-        )
+        dst_heads_per_rank = max(1, total_kv_heads // layout.attn_tp_size)
+        bytes_per_token_on_decode = layout.kv_item_len // page_size
+        bytes_per_head_slice_to_send = bytes_per_token_on_decode // dst_heads_per_rank
 
         (
             src_head_start_offset,
@@ -2283,15 +2279,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             _,
         ) = compute_head_slice_params(
             self.attn_tp_size,
-            dst_attn_tp_size,
+            layout.attn_tp_size,
             self.kv_args.engine_rank,
-            dst_tp_rank,
+            layout.tp_rank,
             total_kv_heads,
         )
 
         src_data_ptrs = self.kv_args.kv_data_ptrs
         src_layer_ids = self.kv_args.kv_layer_ids
-        if src_layer_ids or dst_layer_ids:
+        if src_layer_ids or layout.kv_layer_ids:
             # Draft buffers break the flat [K block, V block] layout, so pair by
             # layer ID instead of the half-split used by get_mha_kv_ptrs_with_pp.
             if any(
@@ -2304,7 +2300,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 return -1
             entry_pairs = build_transfer_entry_pairs(
                 src_layer_ids,
-                dst_layer_ids or [],
+                layout.kv_layer_ids or [],
                 len(src_data_ptrs),
                 len(peer.keys.kv),
                 allow_positional_fallback=self.pp_size == 1,
@@ -2324,12 +2320,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_head_slice_offset = dst_head_start_offset * bytes_per_head_slice_to_send
         heads_bytes_per_token_to_send = num_heads_to_send * bytes_per_head_slice_to_send
 
-        # Sanity check: The data sub-slice to be sent should fit into the dst buffer.
-        # This means heads_bytes_per_token_to_send <= (dst_kv_item_len // page_size)
-        if heads_bytes_per_token_to_send > (dst_kv_item_len // page_size):
+        if heads_bytes_per_token_to_send > bytes_per_token_on_decode:
             logger.error(
                 f"[{peer.session_id}] slice size ({heads_bytes_per_token_to_send}) exceeds "
-                f"target token slot size ({dst_kv_item_len // page_size})"
+                f"target token slot size ({bytes_per_token_on_decode})"
             )
             return -1
 
@@ -2337,7 +2331,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         decode_page_indices = dst_kv_indices.reshape(-1, 1).astype(np.int64)
         tokens_per_page = np.arange(page_size, dtype=np.int64).reshape(1, -1)
         bytes_per_token_on_prefill = src_kv_item_len // page_size
-        bytes_per_token_on_decode = dst_kv_item_len // page_size
         src_token_slot_offsets = (
             tokens_per_page * bytes_per_token_on_prefill + src_head_slice_offset
         )
@@ -2349,14 +2342,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             prefill_page_indices * src_kv_item_len + src_token_slot_offsets
         ).reshape(-1)
         dst_slice_offsets = (
-            decode_page_indices * dst_kv_item_len + dst_token_slot_offsets
+            decode_page_indices * layout.kv_item_len + dst_token_slot_offsets
         ).reshape(-1)
         slice_ranges = np.empty((src_slice_offsets.size, 3), dtype=np.uint64)
         slice_ranges[:, 0] = src_slice_offsets
         slice_ranges[:, 1] = dst_slice_offsets
         slice_ranges[:, 2] = heads_bytes_per_token_to_send
-
-        peer_kv_keys = peer.keys.kv
 
         def process_layer_tp_aware(src_entry: int, dst_entry: int) -> int:
             return self._transfer_copies(
@@ -2364,7 +2355,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 [
                     Copy(
                         src=self._local_keys.kv[src_entry],
-                        dst=peer_kv_keys[dst_entry],
+                        dst=peer.keys.kv[dst_entry],
                         ranges=slice_ranges,
                     )
                 ],
@@ -2410,11 +2401,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         Draft KV is sent only for this chunk's pages from `draft_start` on.
         """
-        layout = peer.layout
-        dst_tp_rank = layout.tp_rank
-        dst_attn_tp_size = layout.attn_tp_size
-        dst_kv_item_lens = layout.kv_item_lens
-        dst_layer_ids = layout.kv_layer_ids
         from sglang.srt.disaggregation.common.head_slice_layout import (
             paged_segment_ranges,
         )
@@ -2422,11 +2408,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         try:
             segment_jobs, draft_segment_jobs, draft_jobs = (
                 self._plan_head_sliced_entries(
-                    dst_keys=peer.keys.kv,
-                    dst_tp_rank=dst_tp_rank,
-                    dst_attn_tp_size=dst_attn_tp_size,
-                    dst_kv_item_lens=dst_kv_item_lens,
-                    dst_layer_ids=dst_layer_ids,
+                    dst_keys=peer.keys.kv, layout=peer.layout
                 )
             )
             # Built lazily: its staging allocation and registration can fail,
@@ -2480,10 +2462,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self,
         *,
         dst_keys: Sequence[MooncakeBufferKey],
-        dst_tp_rank: int,
-        dst_attn_tp_size: int,
-        dst_kv_item_lens: list[int],
-        dst_layer_ids: List[int],
+        layout: PeerLayout,
     ):
         """Byte segments for target entries, and for draft entries either GPU pack
         jobs or token-major byte segments.
@@ -2507,9 +2486,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         draft_total_heads = self.kv_args.draft_kv_head_num * self.attn_tp_size
         tp_args = dict(
             src_attn_tp_size=self.attn_tp_size,
-            dst_attn_tp_size=dst_attn_tp_size,
+            dst_attn_tp_size=layout.attn_tp_size,
             src_tp_rank=self.kv_args.engine_rank,
-            dst_tp_rank=dst_tp_rank,
+            dst_tp_rank=layout.tp_rank,
         )
         main_segments, src_row_bytes, dst_row_bytes = page_row_head_segments(
             total_kv_heads=self.kv_args.total_kv_head_num,
@@ -2518,38 +2497,39 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             **tp_args,
         )
         pack_draft = (
-            self.draft_kv_tensors is not None and dst_attn_tp_size >= self.attn_tp_size
+            self.draft_kv_tensors is not None
+            and layout.attn_tp_size >= self.attn_tp_size
         )
         segment_jobs, draft_segment_jobs, draft_jobs = [], [], []
         for i, j in build_transfer_entry_pairs(
-            self.kv_args.kv_layer_ids, dst_layer_ids, len(src_ptrs), len(dst_keys)
+            self.kv_args.kv_layer_ids, layout.kv_layer_ids, len(src_ptrs), len(dst_keys)
         ):
             if i < num_target_entries:
                 if (
                     src_item_lens[i] != src_row_bytes
-                    or dst_kv_item_lens[j] != dst_row_bytes
+                    or layout.kv_item_lens[j] != dst_row_bytes
                 ):
                     raise ValueError(
                         f"page row width mismatch at entry {i}: local "
                         f"{src_item_lens[i]} vs {src_row_bytes}, peer "
-                        f"{dst_kv_item_lens[j]} vs {dst_row_bytes}"
+                        f"{layout.kv_item_lens[j]} vs {dst_row_bytes}"
                     )
                 jobs = segment_jobs
                 segments = main_segments
             elif pack_draft:
                 head_start, num_heads, _, _ = compute_head_slice_params(
                     self.attn_tp_size,
-                    dst_attn_tp_size,
+                    layout.attn_tp_size,
                     self.kv_args.engine_rank,
-                    dst_tp_rank,
+                    layout.tp_rank,
                     draft_total_heads,
                 )
                 head_bytes = (
                     src_item_lens[i] // page_size // self.kv_args.draft_kv_head_num
                 )
-                if dst_kv_item_lens[j] != page_size * num_heads * head_bytes:
+                if layout.kv_item_lens[j] != page_size * num_heads * head_bytes:
                     raise ValueError(
-                        f"draft entry {i}: peer page {dst_kv_item_lens[j]} is not "
+                        f"draft entry {i}: peer page {layout.kv_item_lens[j]} is not "
                         f"{num_heads} heads of {head_bytes} bytes"
                     )
                 draft_jobs.append(
@@ -2566,7 +2546,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 segments = token_major_head_segments(
                     total_kv_heads=draft_total_heads,
                     src_item_len=src_item_lens[i],
-                    dst_item_len=dst_kv_item_lens[j],
+                    dst_item_len=layout.kv_item_lens[j],
                     page_size=page_size,
                     **tp_args,
                 )
@@ -2575,7 +2555,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     src_key=self._local_keys.kv[i],
                     dst_key=dst_keys[j],
                     src_page_bytes=src_item_lens[i],
-                    dst_page_bytes=dst_kv_item_lens[j],
+                    dst_page_bytes=layout.kv_item_lens[j],
                     segments=segments,
                 )
             )
@@ -2675,7 +2655,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
 
     def _get_dsa_cache_transfer_skip_flags(
-        self, info: Optional[PeerLayout]
+        self, layout: Optional[PeerLayout]
     ) -> Tuple[bool, bool]:
         skip_kv = False
         skip_state = False
@@ -2693,9 +2673,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if not self.is_hybrid_mla_backend:
             return skip_kv, skip_state
 
-        if info is not None and self.attn_tp_size > info.attn_tp_size:
+        if layout is not None and self.attn_tp_size > layout.attn_tp_size:
             sub_rank = (self.kv_args.engine_rank % self.attn_tp_size) % (
-                self.attn_tp_size // info.attn_tp_size
+                self.attn_tp_size // layout.attn_tp_size
             )
             if sub_rank != 0:
                 skip_kv = True
@@ -3046,8 +3026,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             elif st in (StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV):
                 # Compacted per-stage layer lists pair by global layer id; under
                 # PP, build_transfer_entry_pairs rejects a peer without ids.
-                dst_attn_tp_size = layout.attn_tp_size
-                if dst_attn_tp_size != self.attn_tp_size:
+                if layout.attn_tp_size != self.attn_tp_size:
                     if st == StateType.MINIMAX_DENSE_KV:
                         raise RuntimeError(
                             "PD disagg: heterogeneous TP not supported for MiniMax "
@@ -3056,9 +3035,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     # The index state is replicated per rank: with fewer decode
                     # ranks, one of the prefill ranks feeding a decode rank sends it.
                     if (
-                        self.attn_tp_size > dst_attn_tp_size
+                        self.attn_tp_size > layout.attn_tp_size
                         and self.kv_args.engine_rank
-                        % (self.attn_tp_size // dst_attn_tp_size)
+                        % (self.attn_tp_size // layout.attn_tp_size)
                     ):
                         continue
                 src_indices = list(indices)
@@ -4028,22 +4007,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             accept_abort_ack=self.enable_deferred_decode_kv_release,
             parse_kv_status=self.parse_legacy_kv_status,
         )
-
-    def _on_register(self, info: KVArgsRegisterInfo) -> None:
-        mismatch = self._publish_peer_registration(info)
-        address = info.addr
-        if self.peer_wire_version(*address).header_ver:
-            self._peer_sessions[address] = info.session_id
-        else:
-            self._peer_sessions.pop(address, None)
-        if mismatch is not None:
-            logger.error(
-                "Rejecting transfers to decode session %s: %s",
-                info.session_id,
-                mismatch,
-            )
-        else:
-            logger.debug("Registered KVArgs from %s", info.session_id)
 
     def _on_transfer(self, info: TransferInfo) -> None:
         room = info.room

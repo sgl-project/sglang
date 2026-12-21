@@ -458,33 +458,33 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.fan_in_rejections = {previous: "fan-in mismatch"}
         manager.transport = MooncakeTransport(engine=Mock())
         manager._peers = {"decode": previous}
+        manager._peer_sessions = {}
 
         def register(dst_item_len):
-            info = _registration(
+            registration = _registration(
                 state=[[0x2000]],
                 state_item_lens=[[dst_item_len]],
                 state_layer_ids=[[]],
             )
             with get_context().override_server_args(enable_unified_memory=False):
-                return info, manager._publish_peer_registration(info)
+                manager._on_register(registration)
+            peer = manager._peers[registration.session_id]
+            self.assertIs(peer.layout, registration.layout)
+            return peer
 
-        good, mismatch = register(32)
-        self.assertIsNone(mismatch)
-        self.assertTrue(manager._peers["decode"].state_strides_validated)
-        self.assertIsNone(manager._peers["decode"].layout_rejection)
-        self.assertIs(manager._peers["decode"].layout, good.layout)
+        good = register(32)
+        self.assertTrue(good.state_strides_validated)
+        self.assertIsNone(good.layout_rejection)
         # Rooms still bound to the previous registration keep failing fast:
         # registering again stops only its probe.
         self.assertEqual(manager.failed_peers, {previous})
         self.assertEqual(manager.fan_in_rejections, {previous: "fan-in mismatch"})
         self.assertFalse(manager.failed_peer_probes)
 
-        bad, mismatch = register(64)
-        self.assertIn("item length mismatch", mismatch)
+        bad = register(64)
+        self.assertIn("item length mismatch", bad.layout_rejection)
         # The new Peer does not inherit the previous one's stride clearance.
-        self.assertFalse(manager._peers["decode"].state_strides_validated)
-        self.assertEqual(manager._peers["decode"].layout_rejection, mismatch)
-        self.assertIs(manager._peers["decode"].layout, bad.layout)
+        self.assertFalse(bad.state_strides_validated)
 
     def _validate_dflash_layout(self, manager, peer):
         with get_context().override_server_args(
@@ -622,14 +622,16 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.fan_in_rejections = {}
         manager.transport = MooncakeTransport(engine=Mock())
         manager._peers = {}
-        info = _registration(
+        manager._peer_sessions = {}
+        registration = _registration(
             kv=[0x2000 + i for i in range(len(dst_lens))],
             kv_item_lens=dst_lens,
             kv_layer_ids=layer_ids,
             attn_tp_size=dst_tp,
         )
         with get_context().override_server_args(enable_unified_memory=False):
-            return manager._publish_peer_registration(info)
+            manager._on_register(registration)
+        return manager._peers[registration.session_id].layout_rejection
 
     def test_mooncake_rejects_a_decode_kv_page_stride_at_registration(self):
         """A decode KV pool with another page stride is rejected at registration.
@@ -1375,10 +1377,10 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
                         )
                         # The CP-replicated skip is off, so no rank drops the
                         # state for another reason.
-                        info = SimpleNamespace(tp_rank=dst_rank, attn_tp_size=n)
+                        layout = SimpleNamespace(tp_rank=dst_rank, attn_tp_size=n)
                         for prefill in prefills:
                             self.assertEqual(
-                                prefill._get_dsa_cache_transfer_skip_flags(info),
+                                prefill._get_dsa_cache_transfer_skip_flags(layout),
                                 (False, False),
                             )
 

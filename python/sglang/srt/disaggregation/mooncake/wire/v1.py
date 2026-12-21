@@ -68,28 +68,30 @@ def decode_export(buf: bytes) -> MooncakeExport:
 # ======== REGISTER ========
 
 
-def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]]:
+def encode_register(
+    registration: KVArgsRegisterInfo,
+) -> Tuple[WireRegister, List[bytes]]:
     """The decode rank's own registration: the body and its export blob."""
-    layout = info.layout
+    layout = registration.layout
     if layout.staging_total_size < 0:
         raise ValueError(
             f"REGISTER has a negative staging size: {layout.staging_total_size}"
         )
-    if len(info.desc.bases) != len(info.export_keys):
+    if len(registration.desc.bases) != len(registration.export_keys):
         raise ValueError(
-            f"REGISTER exports {len(info.desc.bases)} buffers, "
-            f"its keys say {len(info.export_keys)}"
+            f"REGISTER exports {len(registration.desc.bases)} buffers, "
+            f"its keys say {len(registration.export_keys)}"
         )
     register = WireRegister(
-        host=info.endpoint,
-        port=info.dst_port,
+        host=registration.endpoint,
+        port=registration.dst_port,
         export=0,
         tp_rank=layout.tp_rank,
         attn_tp_size=layout.attn_tp_size,
         kv_item_len=layout.kv_item_len,
-        num_kv_buffers=len(info.keys.kv),
-        num_aux_buffers=len(info.keys.aux),
-        num_state_buffers=[len(keys) for keys in info.keys.state],
+        num_kv_buffers=len(registration.keys.kv),
+        num_aux_buffers=len(registration.keys.aux),
+        num_state_buffers=[len(keys) for keys in registration.keys.state],
         kv_item_lens=list(layout.kv_item_lens),
         aux_item_lens=(
             None if layout.aux_item_lens is None else list(layout.aux_item_lens)
@@ -106,7 +108,9 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         staging_total_size=layout.staging_total_size,
         staging_slot_layer_ids=layout.staging_slot_layer_ids,
     )
-    export = MooncakeExport(session_id=info.desc.session_id, bases=info.desc.bases)
+    export = MooncakeExport(
+        session_id=registration.desc.session_id, bases=registration.desc.bases
+    )
     return register, [encode_export(export)]
 
 
