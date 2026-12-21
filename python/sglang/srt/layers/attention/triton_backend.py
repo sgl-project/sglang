@@ -697,6 +697,15 @@ class TritonAttnBackend(AttentionBackend):
         kv_indptr[1:] = torch.cumsum(seq_lens, dim=0)
         if kv_indices is None:
             return kv_indptr
+        if getattr(self, "_kv_rail_by_requests", False) and (
+            kv_indices is self.cuda_graph_kv_indices
+        ):
+            # Each request packs at most max_kv_len ids (its req_to_token row), so bs
+            # rows of max_kv_len bound the packed total (host ints, graph-safe).
+            assert bs * self.max_kv_len <= kv_indices.numel(), (
+                f"kv_indices rail holds {kv_indices.numel()} ids, "
+                f"{bs} requests x {self.max_kv_len} need more"
+            )
         # gfx950: one program per request crawls its whole row, so tile the gather
         tiling = {"num_token_blocks": None} if is_gfx95_supported() else {}
         self.runner_ids.pack_read_stream(
@@ -1453,6 +1462,17 @@ class TritonAttnBackend(AttentionBackend):
             rail_tokens = (
                 0 if self.mla_dcp_window_verify is not None else max_num_tokens
             )
+            self._kv_rail_by_requests = (
+                envs.SGLANG_INKLING2_KVX_RAIL_BS.get()
+                and rail_tokens > 0
+                and self.dcp_size == 1
+            )
+            if self._kv_rail_by_requests:
+                # Every graph mode packs this rail per request, so max_bs rows
+                # bound it; max_num_tokens rows (verify: max_bs x draft tokens)
+                # make it 4 GiB at a 1M context, past Triton's 2 GiB AMD
+                # buffer-load limit. DCP decode fills it elsewhere: token-sized.
+                rail_tokens = min(rail_tokens, max_bs)
             self.cuda_graph_kv_indices = torch.zeros(
                 (rail_tokens * self.max_kv_len),
                 dtype=torch.int64,
