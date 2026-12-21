@@ -17,6 +17,7 @@ import zmq
 import zmq.asyncio
 
 import sglang.multimodal_gen.runtime.disaggregation.deployment.launch as deployment_launch
+import sglang.multimodal_gen.runtime.disaggregation.deployment.worker as deployment_worker
 import sglang.multimodal_gen.runtime.entrypoints.launch_server as launch_module
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.sample.wan import WanT2V_1_3B_SamplingParams
@@ -42,6 +43,7 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.transport import rp
 from sglang.multimodal_gen.runtime.disaggregation.deployment.worker import (
     DeploymentWorker,
     run_partition,
+    run_stage_worker,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
     SlotHandle,
@@ -598,6 +600,29 @@ def test_empty_partition_error_is_not_success():
         run_partition(scheduler, SimpleNamespace(extra={}), device_module)
         == "RuntimeError"
     )
+
+
+def test_non_root_stage_rank_runs_partition_on_its_device(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        deployment_worker.current_platform, "get_device", lambda local_rank: "cpu"
+    )
+    monkeypatch.setattr(
+        deployment_worker, "broadcast_request", lambda scheduler, req: "req"
+    )
+    monkeypatch.setattr(
+        deployment_worker,
+        "run_partition",
+        lambda scheduler, req, device_module: calls.append((req, device_module)),
+    )
+    pending = iter([object(), None])
+    scheduler = SimpleNamespace(
+        gpu_id=1,
+        worker=SimpleNamespace(local_rank=1),
+        _broadcast_to_all_ranks=lambda _: next(pending),
+    )
+    run_stage_worker(scheduler)
+    assert calls == [("req", torch.cpu)]
 
 
 @pytest.mark.parametrize("error", ["invalid encoder input", ""])

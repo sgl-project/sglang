@@ -115,8 +115,11 @@ def run_stage_worker(scheduler):
     if scheduler.gpu_id == 0:
         asyncio.run(DeploymentWorker(scheduler).run())
         return
+    device_module = torch.get_device_module(
+        current_platform.get_device(scheduler.worker.local_rank)
+    )
     while scheduler._broadcast_to_all_ranks(None) is not None:
-        run_partition(scheduler, broadcast_request(scheduler, None))
+        run_partition(scheduler, broadcast_request(scheduler, None), device_module)
 
 
 class DeploymentWorker:
