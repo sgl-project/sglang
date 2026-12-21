@@ -253,6 +253,40 @@ class TestHandlerRequestSemantics(CustomTestCase):
             chat._process_messages(request, False).prompt_ids, reference.prompt_ids
         )
 
+    def test_text_parts_continue_like_the_string(self):
+        """A prefix sent as text parts renders after `</think>`, so its continuation
+        must be parsed as the answer, not as reasoning."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+
+        def run(content, **fields):
+            fields = {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": content},
+                ],
+                "chat_template_kwargs": {"thinking": True},
+                **fields,
+            }
+            prompt = chat._process_messages(ChatCompletionRequest(**fields), False)
+            return prompt.prompt_ids, self._parse(chat, " world", **fields)[:2]
+
+        parts = [{"type": "text", "text": text} for text in ("Hello", "there")]
+        for name, fields, parsed in (
+            ("continued", {"continue_final_message": True}, (None, " world")),
+            (
+                "continued after a task token",
+                {"continue_final_message": True, "task": "action"},
+                (None, " world"),
+            ),
+            ("resent as a user turn", {}, (" world", "")),
+        ):
+            with self.subTest(name):
+                reference = run("Hello\n\nthere", **fields)
+                self.assertEqual(reference[1], parsed)
+                self.assertEqual(run(parts, **fields), reference)
+
     def test_logprob_bytes_are_the_token_bytes(self):
         """The vocabulary is byte-level even though its first ids are special tokens,
         also behind fastokens' backend, whose decoder carries no type, and when the

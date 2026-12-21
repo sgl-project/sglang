@@ -140,7 +140,8 @@ class DeepSeekRecipeChatEncodingAdapter:
                 wire_messages[-1] = {"role": "user", "content": last["content"]}
             elif request.task is not None:
                 # A task renders its own tail, so the prefix follows it.
-                task_prefix = wire_messages.pop()["content"]
+                wire_messages.pop()
+                task_prefix = last["content"]
                 continue_final = False
             else:
                 wire_messages[-1] = last
@@ -514,9 +515,16 @@ def _trailing_assistant_turn(
     re-sends as a user turn (as `_handle_last_assistant_message`), without the
     tool calls SGLang discards."""
     last = messages[-1] if messages else None
-    if last and last["role"] == "assistant" and isinstance(last.get("content"), str):
-        return {key: value for key, value in last.items() if key != "tool_calls"}
-    return None
+    if last is None or last["role"] != "assistant":
+        return None
+    content = last.get("content")
+    if isinstance(content, list) and all(part["type"] == "text" for part in content):
+        # As recipe joins text parts.
+        content = "\n\n".join(part["text"] for part in content)
+    if not isinstance(content, str):
+        return None
+    turn = {key: value for key, value in last.items() if key != "tool_calls"}
+    return {**turn, "content": content}
 
 
 def _numeric_effort(
