@@ -34,6 +34,10 @@ from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
+from sglang.srt.layers.attention.qsa.kernel import (
+    gather_qsa_rows,
+    gather_qsa_rows_pair,
+)
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
@@ -1931,18 +1935,19 @@ class Qwen4ExpLayerExtensionMixin:
             use_mix=True,
             use_combine=True,
         )
+        self._gated_residual_state = GatedResidualState(
+            expand=self._widen_streams,
+            attn_mix=self._attn_mix,
+            ffn_mix=self._ffn_mix,
+            attn_combine=self._attn_combine,
+            ffn_combine=self._ffn_combine,
+            # The PLE embedding is computed for every row.
+            attn_reads_every_row=_has_ple(layer_id, config),
+        )
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
             layer_id,
-            GatedResidualState(
-                expand=self._widen_streams,
-                attn_mix=self._attn_mix,
-                ffn_mix=self._ffn_mix,
-                attn_combine=self._attn_combine,
-                ffn_combine=self._ffn_combine,
-                # The PLE embedding is computed for every row.
-                attn_reads_every_row=_has_ple(layer_id, config),
-            ).residual_ops(),
+            self._gated_residual_state.residual_ops(),
             linear_attention=linear_attention,
         )
 
@@ -2050,6 +2055,27 @@ class Qwen4ExpLayerExtensionMixin:
             captured.capture(hidden_states)
         return hidden_states
 
+    def _select_residual_rows(
+        self, forward_batch: ForwardBatch, query_select_index: torch.Tensor
+    ) -> None:
+        """Prune the active hyper-connection residual and stage coefficients to
+        ``query_select_index`` so downstream combines and FFN run only on those rows."""
+        stream = residual_batch.stream_of(forward_batch)
+        if stream.pending is not None:
+            raise RuntimeError(
+                "cannot select residual rows while a residual update is pending"
+            )
+        if stream.residual is None:
+            raise RuntimeError(
+                "cannot select residual rows without an active residual stream"
+            )
+        select_rows = query_select_index.to(
+            device=stream.residual.device, dtype=torch.long
+        ).reshape(-1)
+        stream.residual = self._gated_residual_state.select_rows(
+            select_rows, residual=stream.residual
+        )
+
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
@@ -2134,6 +2160,10 @@ class Qwen4ExpLinearDecoderLayer(
         hidden_states: torch.Tensor,
         **kwargs,
     ):
+        if kwargs.get("query_select_index") is not None:
+            raise ValueError(
+                "query_select_index is not supported for linear attention layers"
+            )
         forward_batch = kwargs.get("forward_batch", None)
 
         hidden_states = self._prepare_attn_stage(
@@ -2204,8 +2234,13 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        query_select_index: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if is_in_breakable_cuda_graph() and forward_batch.forward_mode.is_extend():
+            if query_select_index is not None:
+                raise ValueError(
+                    "query_select_index is not supported inside breakable prefill CUDA graphs"
+                )
             rows = hidden_states.shape[0]
             bridges = self._qsa_prefill_topk_bridges
             output = (
@@ -2229,6 +2264,7 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             positions=positions,
             forward_batch=forward_batch,
+            query_select_index=query_select_index,
         )
 
     def _compute_qsa_topk_indices_eager(
@@ -2236,16 +2272,32 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
+        query_select_index: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.srt.layers.attention.qsa.glue import get_qsa_indexer_metadata
 
         sparse_backend = get_attn_backend().resolve(forward_batch.forward_mode)
         should_reuse = getattr(sparse_backend, "should_reuse_mtp_sparse_indices", None)
         if should_reuse is not None and should_reuse(forward_batch):
+            if query_select_index is not None:
+                raise ValueError(
+                    "query_select_index cannot be combined with reused MTP sparse indices"
+                )
             # MTP decode steps reuse the draft-extend's target-aligned
             # selection; the indexer never runs inside the decode graph.
             return sparse_backend.lookup_mtp_sparse_indices(
                 forward_batch, self.layer_id
+            )
+        should_capture = getattr(
+            sparse_backend, "should_capture_mtp_sparse_indices", None
+        )
+        if (
+            query_select_index is not None
+            and should_capture is not None
+            and should_capture(forward_batch)
+        ):
+            raise ValueError(
+                "query_select_index cannot be combined with MTP sparse index capture"
             )
         indexer_metadata = get_qsa_indexer_metadata(
             sparse_backend, self.layer_id, forward_batch
@@ -2260,15 +2312,14 @@ class Qwen4ExpAttentionDecoderLayer(
                 if positions.ndim == 2
                 else forward_batch.positions
             )
+        if query_select_index is not None:
+            indexer_kwargs["query_select_index"] = query_select_index
         topk_indices = self.indexer(
             hidden_states,
             positions,
             forward_batch,
             indexer_metadata,
             **indexer_kwargs,
-        )
-        should_capture = getattr(
-            sparse_backend, "should_capture_mtp_sparse_indices", None
         )
         if should_capture is not None and should_capture(forward_batch):
             sparse_backend.capture_mtp_sparse_indices(
@@ -2281,7 +2332,12 @@ class Qwen4ExpAttentionDecoderLayer(
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        query_select_index: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if query_select_index is not None and not self.is_qsa:
+            raise ValueError(
+                "query_select_index is only supported for QSA attention layers"
+            )
         overlap_indexer = (
             self.is_qsa
             and self.alt_stream is not None
@@ -2309,7 +2365,10 @@ class Qwen4ExpAttentionDecoderLayer(
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
                 topk_indices = self._compute_qsa_topk_indices(
-                    hidden_states, positions, forward_batch
+                    hidden_states,
+                    positions,
+                    forward_batch,
+                    query_select_index=query_select_index,
                 )
             current_stream.wait_stream(self.alt_stream)
             # Allocated on alt_stream, consumed by attention on the current
@@ -2324,8 +2383,21 @@ class Qwen4ExpAttentionDecoderLayer(
                     self.attn, k, v, forward_batch
                 )
             attention_kwargs["topk_indices"] = self._compute_qsa_topk_indices(
-                hidden_states, positions, forward_batch
+                hidden_states,
+                positions,
+                forward_batch,
+                query_select_index=query_select_index,
             )
+
+        if query_select_index is not None:
+            select_rows = query_select_index.to(
+                device=q.device, dtype=torch.long
+            ).reshape(-1)
+            if gate is not None:
+                q, gate = gather_qsa_rows_pair(q, gate, select_rows)
+            else:
+                q = gather_qsa_rows(q, select_rows)
+            attention_kwargs["selected_rows"] = select_rows
 
         if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
             attention_kwargs["output_gate"] = gate
@@ -2347,6 +2419,7 @@ class Qwen4ExpAttentionDecoderLayer(
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        query_select_index: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ):
         hidden_states = self._prepare_attn_stage(
@@ -2358,6 +2431,10 @@ class Qwen4ExpAttentionDecoderLayer(
 
         if not forward_batch.forward_mode.is_idle():
             if get_forward().sp_active:
+                if query_select_index is not None:
+                    raise ValueError(
+                        "query_select_index is not supported with sequence parallelism"
+                    )
                 hidden_states = layernorm_sp.run_replicated_token_rows(
                     hidden_states,
                     lambda full_tokens: self.self_attention(
@@ -2373,7 +2450,10 @@ class Qwen4ExpAttentionDecoderLayer(
                     positions=positions,
                     hidden_states=hidden_states,
                     forward_batch=forward_batch,
+                    query_select_index=query_select_index,
                 )
+            if query_select_index is not None:
+                self._select_residual_rows(forward_batch, query_select_index)
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         return self._run_ffn_stage(hidden_states, forward_batch)
@@ -2459,7 +2539,22 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         forward_batch: ForwardBatch,
         inputs_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        query_select_index: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], PPProxyTensors]:
+        if query_select_index is not None:
+            if (
+                not self.pp_group.is_first_rank
+                or not self.pp_group.is_last_rank
+                or self.end_layer - self.start_layer != 1
+            ):
+                raise ValueError(
+                    "query_select_index is only supported for single-layer models "
+                    "without pipeline parallelism"
+                )
+            if _shards_rows_over_cp(forward_batch):
+                raise ValueError(
+                    "query_select_index is not supported with prefill context parallelism"
+                )
         if self.pp_group.is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -2539,6 +2634,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                             if getattr(layer, "_is_layer_to_capture", False)
                             else None
                         ),
+                        query_select_index=query_select_index,
                     )
 
                 prepared_norm = norms.output

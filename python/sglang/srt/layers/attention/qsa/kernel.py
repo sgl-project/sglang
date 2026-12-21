@@ -433,10 +433,285 @@ def qsa_sparse_attention_reference(
     return torch.stack(outputs)
 
 
+@triton.jit
+def _gather_rows_kernel(
+    src_ptr,
+    dst_ptr,
+    idx_ptr,
+    stride_row,
+    row_elems,
+    BLOCK_D: tl.constexpr,
+):
+    row_id = tl.program_id(0)
+    col_block = tl.program_id(1)
+    src_row = tl.load(idx_ptr + row_id).to(tl.int64)
+    dst_row = row_id.to(tl.int64)
+    offs = col_block * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = offs < row_elems
+    vals = tl.load(src_ptr + src_row * stride_row + offs, mask=mask)
+    tl.store(dst_ptr + dst_row * stride_row + offs, vals, mask=mask)
+
+
+@triton.jit
+def _gather_rows_pair_kernel(
+    src_a_ptr,
+    src_b_ptr,
+    dst_a_ptr,
+    dst_b_ptr,
+    idx_ptr,
+    stride_row,
+    row_elems,
+    BLOCK_D: tl.constexpr,
+):
+    row_id = tl.program_id(0)
+    col_block = tl.program_id(1)
+    src_row = tl.load(idx_ptr + row_id).to(tl.int64)
+    dst_row = row_id.to(tl.int64)
+    offs = col_block * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = offs < row_elems
+    a_vals = tl.load(src_a_ptr + src_row * stride_row + offs, mask=mask)
+    b_vals = tl.load(src_b_ptr + src_row * stride_row + offs, mask=mask)
+    tl.store(dst_a_ptr + dst_row * stride_row + offs, a_vals, mask=mask)
+    tl.store(dst_b_ptr + dst_row * stride_row + offs, b_vals, mask=mask)
+
+
+@triton.jit
+def _gather_qsa_decode_select_metadata_kernel(
+    page_table_ptr,
+    out_page_table_ptr,
+    comp_len_ptr,
+    out_comp_len_ptr,
+    pos_ptr,
+    out_pos_ptr,
+    seq_len_ptr,
+    out_seq_len_ptr,
+    idx_ptr,
+    pt_stride_row,
+    out_pt_stride_row,
+    num_cols,
+    BLOCK_C: tl.constexpr,
+):
+    row_id = tl.program_id(0)
+    col_block = tl.program_id(1)
+    src_row = tl.load(idx_ptr + row_id).to(tl.int64)
+    dst_row = row_id.to(tl.int64)
+    if col_block == 0:
+        tl.store(out_comp_len_ptr + dst_row, tl.load(comp_len_ptr + src_row))
+        tl.store(out_pos_ptr + dst_row, tl.load(pos_ptr + src_row))
+        tl.store(out_seq_len_ptr + dst_row, tl.load(seq_len_ptr + src_row))
+    if num_cols > 0:
+        offs = col_block * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask = offs < num_cols
+        vals = tl.load(page_table_ptr + src_row * pt_stride_row + offs, mask=mask)
+        tl.store(
+            out_page_table_ptr + dst_row * out_pt_stride_row + offs,
+            vals,
+            mask=mask,
+        )
+
+
+@triton.jit
+def _gather_qsa_1d_metadata_kernel(
+    a_ptr,
+    out_a_ptr,
+    b_ptr,
+    out_b_ptr,
+    c_ptr,
+    out_c_ptr,
+    idx_ptr,
+    num_rows,
+    HAS_B: tl.constexpr,
+    HAS_C: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask = offs < num_rows
+    src = tl.load(idx_ptr + offs, mask=mask, other=0).to(tl.int64)
+    tl.store(out_a_ptr + offs, tl.load(a_ptr + src, mask=mask), mask=mask)
+    if HAS_B:
+        tl.store(out_b_ptr + offs, tl.load(b_ptr + src, mask=mask), mask=mask)
+    if HAS_C:
+        tl.store(out_c_ptr + offs, tl.load(c_ptr + src, mask=mask), mask=mask)
+
+
+def gather_qsa_rows(x: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """Gather rows along dim 0 with a single vectorized Triton kernel on CUDA."""
+    num_rows = indices.numel()
+    if (
+        num_rows == 0
+        or not x.is_cuda
+        or not x.is_contiguous()
+        or not indices.is_contiguous()
+    ):
+        return x.index_select(0, indices)
+    row_elems = x[0].numel()
+    if row_elems == 0:
+        return x.index_select(0, indices)
+    out = torch.empty((num_rows, *x.shape[1:]), dtype=x.dtype, device=x.device)
+    block_d = min(1024, triton.next_power_of_2(max(row_elems, 128)))
+    _gather_rows_kernel[(num_rows, triton.cdiv(row_elems, block_d))](
+        x,
+        out,
+        indices,
+        row_elems,
+        row_elems,
+        BLOCK_D=block_d,
+    )
+    return out
+
+
+def gather_qsa_rows_pair(
+    a: torch.Tensor, b: torch.Tensor, indices: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather matching-shape rows of ``(a, b)`` along dim 0 in one CUDA kernel."""
+    num_rows = indices.numel()
+    if (
+        num_rows == 0
+        or not a.is_cuda
+        or not b.is_cuda
+        or a.shape != b.shape
+        or a.dtype != b.dtype
+        or not a.is_contiguous()
+        or not b.is_contiguous()
+        or not indices.is_contiguous()
+    ):
+        return gather_qsa_rows(a, indices), gather_qsa_rows(b, indices)
+    row_elems = a[0].numel()
+    if row_elems == 0:
+        return a.index_select(0, indices), b.index_select(0, indices)
+    out_a = torch.empty((num_rows, *a.shape[1:]), dtype=a.dtype, device=a.device)
+    out_b = torch.empty((num_rows, *b.shape[1:]), dtype=b.dtype, device=b.device)
+    block_d = min(1024, triton.next_power_of_2(max(row_elems, 128)))
+    _gather_rows_pair_kernel[(num_rows, triton.cdiv(row_elems, block_d))](
+        a,
+        b,
+        out_a,
+        out_b,
+        indices,
+        row_elems,
+        row_elems,
+        BLOCK_D=block_d,
+    )
+    return out_a, out_b
+
+
+def gather_qsa_decode_select_metadata(
+    page_table: torch.Tensor,
+    compressed_lengths: torch.Tensor,
+    logical_positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse the 4 indexer decode metadata row gathers into one Triton kernel."""
+    num_rows = indices.numel()
+    if (
+        num_rows == 0
+        or not page_table.is_cuda
+        or page_table.ndim != 2
+        or page_table.stride(1) != 1
+        or not compressed_lengths.is_contiguous()
+        or not logical_positions.is_contiguous()
+        or not seq_lens.is_contiguous()
+        or not indices.is_contiguous()
+    ):
+        return (
+            page_table.index_select(0, indices),
+            compressed_lengths.index_select(0, indices),
+            logical_positions.index_select(0, indices),
+            seq_lens.index_select(0, indices),
+        )
+    num_cols = page_table.shape[1]
+    dev = page_table.device
+    out_pt = torch.empty((num_rows, num_cols), dtype=page_table.dtype, device=dev)
+    out_comp = torch.empty((num_rows,), dtype=compressed_lengths.dtype, device=dev)
+    out_pos = torch.empty((num_rows,), dtype=logical_positions.dtype, device=dev)
+    out_seq = torch.empty((num_rows,), dtype=seq_lens.dtype, device=dev)
+    block_c = 256
+    grid_cols = triton.cdiv(max(num_cols, 1), block_c)
+    _gather_qsa_decode_select_metadata_kernel[(num_rows, grid_cols)](
+        page_table,
+        out_pt,
+        compressed_lengths,
+        out_comp,
+        logical_positions,
+        out_pos,
+        seq_lens,
+        out_seq,
+        indices,
+        page_table.stride(0),
+        out_pt.stride(0),
+        num_cols,
+        BLOCK_C=block_c,
+    )
+    return out_pt, out_comp, out_pos, out_seq
+
+
+def gather_qsa_1d_metadata(
+    first: torch.Tensor,
+    second: Optional[torch.Tensor],
+    indices: torch.Tensor,
+    third: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Gather up to three 1D metadata tensors along dim 0 in one Triton launch."""
+    num_rows = indices.numel()
+    can_fuse = (
+        num_rows > 0
+        and first.is_cuda
+        and first.ndim == 1
+        and first.is_contiguous()
+        and indices.is_contiguous()
+        and (
+            second is None
+            or (second.is_cuda and second.ndim == 1 and second.is_contiguous())
+        )
+        and (
+            third is None
+            or (third.is_cuda and third.ndim == 1 and third.is_contiguous())
+        )
+    )
+    if not can_fuse:
+        return (
+            first.index_select(0, indices),
+            second.index_select(0, indices) if second is not None else None,
+            third.index_select(0, indices) if third is not None else None,
+        )
+    dev = first.device
+    out_a = torch.empty((num_rows,), dtype=first.dtype, device=dev)
+    out_b = (
+        torch.empty((num_rows,), dtype=second.dtype, device=dev)
+        if second is not None
+        else None
+    )
+    out_c = (
+        torch.empty((num_rows,), dtype=third.dtype, device=dev)
+        if third is not None
+        else None
+    )
+    block_m = 128
+    _gather_qsa_1d_metadata_kernel[(triton.cdiv(num_rows, block_m),)](
+        first,
+        out_a,
+        second if second is not None else first,
+        out_b if out_b is not None else out_a,
+        third if third is not None else first,
+        out_c if out_c is not None else out_a,
+        indices,
+        num_rows,
+        HAS_B=second is not None,
+        HAS_C=third is not None,
+        BLOCK_M=block_m,
+    )
+    return out_a, out_b, out_c
+
+
 __all__ = [
     "average_pool_qsa_keys",
     "expand_qsa_block_indices",
+    "gather_qsa_1d_metadata",
     "gather_qsa_compressed_keys",
+    "gather_qsa_decode_select_metadata",
+    "gather_qsa_rows",
+    "gather_qsa_rows_pair",
     "torch_expand_qsa_block_indices",
     "triton_expand_qsa_block_indices",
     "qsa_fast_topk",
