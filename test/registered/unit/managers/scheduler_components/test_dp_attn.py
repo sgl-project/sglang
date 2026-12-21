@@ -20,7 +20,11 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs  # noqa: E402
+from sglang.srt.managers import io_struct  # noqa: E402
 from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
+from sglang.srt.managers.scheduler_components import (  # noqa: E402
+    expert_distribution_control as edc,
+)
 from sglang.srt.model_executor.cuda_graph_config import Backend  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
@@ -632,6 +636,176 @@ class TestDPShutdownVote(CustomTestCase):
         self.assertEqual(info._get_fallback_tensor(device="cpu")[11].item(), 0)
         info.finalize_local()
         self.assertTrue(info.any_shutting_down)
+
+
+class TestDPExpertDistributionVote(CustomTestCase):
+    """Each DP group receives an expert-distribution request in its own step;
+    no rank may start, stop or dump alone, since the dump all-reduces over WORLD
+    and a rank that dumps on receipt deadlocks against its peers' forward."""
+
+    @staticmethod
+    def _rank():
+        events = Mock()
+        control = edc.ExpertDistributionControl(
+            agree_through_gather=True,
+            wait_for_launched_forward=events.fence,
+            send_output=events.send,
+        )
+        adapter = dp_attn.SchedulerDPAttnAdapter(
+            model_runner=SimpleNamespace(
+                prefill_cuda_graph_runner=None,
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+                model_config=object(),
+            ),
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=None,
+            tree_cache=None,
+            offload_tags=set(),
+            model_config=None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            get_require_mlp_sync=lambda: True,
+            **control.dp_vote_callbacks(),
+        )
+        return SimpleNamespace(control=control, adapter=adapter, events=events)
+
+    @staticmethod
+    def _gather(rank, *, peer_pending: int):
+        tbo_preparer = Mock()
+        tbo_preparer.prepare_all_gather.return_value = (True, ForwardMode.IDLE.value)
+        tbo_preparer.compute_output.return_value = (None, ForwardMode.IDLE)
+
+        def fake_exchange(output, local, group, **_):
+            peer = local.clone()
+            peer[15] = peer_pending
+            output.copy_(torch.stack([local, peer]).flatten())
+
+        with (
+            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
+            patch.object(dp_attn, "TboDPAttentionPreparer", return_value=tbo_preparer),
+            patch.object(dp_attn, "world_dp_gather_enabled", return_value=False),
+            patch.object(
+                dp_attn,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    num_dp_ranks=2,
+                    attn_dp_size=2,
+                    pp_size=1,
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    dwdp_size=1,
+                    tp_group=SimpleNamespace(
+                        device_group=object(),
+                        device="cpu",
+                        cpu_group=object(),
+                        active_ranks_cpu=torch.ones(2, dtype=torch.int64),
+                    ),
+                ),
+            ),
+            patch.object(dp_attn, "check_cuda_graph_backend", return_value=False),
+            patch.object(dp_attn, "cuda_graph_fully_disabled", return_value=True),
+            patch.object(dp_attn, "require_mlp_tp_gather", return_value=True),
+            patch.object(
+                dp_attn,
+                "get_schedule",
+                return_value=SimpleNamespace(
+                    runs_ahead_of_forwards=False, disable_overlap_schedule=True
+                ),
+            ),
+            patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),
+            patch.object(
+                edc,
+                "get_global_expert_distribution_recorder",
+                return_value=rank.events.recorder,
+            ),
+        ):
+            rank.adapter.prepare_mlp_sync_batch(None)
+
+    def _step(self, ranks):
+        """One scheduler step: every rank gathers the counts held at its start."""
+        held = [r.adapter.get_num_pending_expert_distribution_reqs() for r in ranks]
+        for rank, peer_pending in zip(ranks, reversed(held)):
+            rank.events.reset_mock()
+            self._gather(rank, peer_pending=peer_pending)
+
+    def test_ranks_apply_only_requests_every_rank_holds_in_order(self):
+        early, late = self._rank(), self._rank()
+        start, dump = (
+            io_struct.ExpertDistributionReq(action=action)
+            for action in (
+                io_struct.ExpertDistributionReqType.START_RECORD,
+                io_struct.ExpertDistributionReqType.DUMP_RECORD,
+            )
+        )
+        for req in (start, dump):
+            self.assertIsNone(early.control.handle(req))
+        self._step([early, late])
+        for rank in (early, late):
+            self.assertEqual(rank.events.mock_calls, [])
+
+        self.assertIsNone(late.control.handle(start))
+        self._step([early, late])
+        for rank in (early, late):
+            self.assertEqual(
+                [name for name, *_ in rank.events.mock_calls],
+                ["fence", "recorder.start_record", "send"],
+            )
+
+        self.assertIsNone(late.control.handle(dump))
+        self._step([early, late])
+        for rank in (early, late):
+            # The fence orders the all-reduce after the launched forward.
+            self.assertEqual(
+                [name for name, *_ in rank.events.mock_calls],
+                ["fence", "recorder.dump_record", "send"],
+            )
+            self.assertIs(rank.events.send.call_args.args[1], dump)
+
+    def test_requests_wait_for_a_vote_only_with_per_step_gathers(self):
+        # Queued without a gather that carries the vote, a request is never answered.
+        for name, overrides, agrees in (
+            ("attention DP", {}, True),
+            ("one attention-DP rank", dict(attn_dp_size=1, num_dp_ranks=1), False),
+            ("pipeline parallel", dict(pp_size=2), False),
+            ("elastic EP", dict(elastic_ep_backend="mooncake"), False),
+            ("gather skipped by configuration", dict(skip_gather=True), False),
+        ):
+            with self.subTest(name):
+                config = (
+                    dict(
+                        attn_dp_size=2,
+                        num_dp_ranks=2,
+                        pp_size=1,
+                        elastic_ep_backend=None,
+                        skip_gather=False,
+                    )
+                    | overrides
+                )
+                with (
+                    envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(
+                        config["skip_gather"]
+                    ),
+                    patch.object(
+                        dp_attn,
+                        "get_parallel",
+                        return_value=SimpleNamespace(
+                            attn_dp_size=config["attn_dp_size"],
+                            num_dp_ranks=config["num_dp_ranks"],
+                            pp_size=config["pp_size"],
+                        ),
+                    ),
+                    patch.object(
+                        dp_attn,
+                        "get_exec",
+                        return_value=SimpleNamespace(
+                            moe=SimpleNamespace(
+                                elastic_ep_backend=config["elastic_ep_backend"]
+                            )
+                        ),
+                    ),
+                ):
+                    self.assertEqual(
+                        dp_attn.control_requests_agree_through_gather(), agrees
+                    )
 
 
 class TestDPStepCounter(CustomTestCase):
