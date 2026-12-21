@@ -211,6 +211,8 @@ def run_point(a, num_requests, flush):
                         rows_with_history=int((history > 0).sum()),
                     )
                 )
+            else:
+                graphs[compensated].replay()
             commit()
         mean = {key: statistics.mean(s[key] for s in steps) for key in steps[0]}
         mean["step"] = mean["verify"] + mean["commit"]
