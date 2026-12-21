@@ -112,6 +112,7 @@ from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
 from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
+from sglang.srt.kernel_plugins.npu import install_npu_megakernel
 from sglang.srt.kernel_plugins.nvidia.binding import (
     install_megakernel,
     megakernel_state,
@@ -1283,6 +1284,7 @@ class ModelRunner:
 
         self.init_routed_experts_capturer()
         self.init_indexer_capturer()
+        install_npu_megakernel(self)
 
         self.graph_shared_output = None
         # Set once real decode CUDA graphs are captured (makes on-flip role-switch
