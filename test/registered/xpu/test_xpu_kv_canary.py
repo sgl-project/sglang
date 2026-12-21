@@ -1,13 +1,12 @@
 """KV-canary end-to-end on Intel XPU.
 
 Exercises ``--kv-canary`` on ``--device xpu``, where the write / verify /
-plan-entries kernels are CUDA-JIT only, so they route to their torch references
-via ``kv_canary._dispatch.use_torch_reference`` and the D2H stream/event
-machinery runs through ``torch.xpu``.
+plan-entries / info kernels come from sgl-kernel-xpu and decode runs as a
+captured graph.
 
 Both directions are needed: a dispatch shim that silently no-oped would pass the
 baseline too, so only an injected corruption going *undetected* separates a
-working fallback from a dead one.
+working kernel from a dead one.
 """
 
 from __future__ import annotations
@@ -20,29 +19,27 @@ from sglang.test.kv_canary.e2e_base import CanaryE2EBase
 
 register_xpu_ci(est_time=600, suite="extra-test-1-gpu-xpu")
 
-# --disable-decode-cuda-graph --disable-prefill-cuda-graph is mandatory, not tuning: install_canary refuses a captured decode
-# on a device that routes to the torch reference (host work and D2H, so replay checks nothing).
+# XPU decode graphs are opt-in, and the canary must be checked under graph replay.
 _XPU_SERVER_ARGS = (
     "--device",
     "xpu",
-    "--disable-decode-cuda-graph",
     "--disable-prefill-cuda-graph",
+    "--cuda-graph-backend-decode",
+    "full",
 )
 
 
 class _XPUCanaryE2EBase(CanaryE2EBase):
     """Shared XPU server config for the cases below.
 
-    The torch reference folds the chain slot-by-slot on the host, so it runs orders
-    of magnitude slower than the CUDA kernels; this subclass shrinks the workload
-    rather than the shared base, which stays on its CUDA-tuned defaults.
+    The workload is smaller than the CUDA-tuned defaults on the shared base so the
+    case fits the XPU CI time budget.
     """
 
     model_mode = "mha"
     kv_canary_mode = CanaryMode.LOG
     extra_server_args = _XPU_SERVER_ARGS
-    # Enough decode steps for the chain to span several forwards; measured at roughly
-    # 3 tok/s on the reference path, so the timeout is generous rather than tight.
+    # Enough decode steps for the chain to span several forwards.
     default_parallel_n = 2
     default_max_new_tokens = 32
     default_request_timeout = 120.0
@@ -57,10 +54,10 @@ class TestXPUCanaryBaseline(_XPUCanaryE2EBase):
 
 
 class TestXPUCanaryRealKvBaseline(_XPUCanaryE2EBase):
-    """Clean run with real-KV fingerprinting on, the reference's other fold path.
+    """Clean run with real-KV fingerprinting on, the kernels' other fold path.
 
     ``--kv-canary-real-data partial`` is what makes verify/write read the KV pool
-    itself; without a case that sets it, the reference's real-KV gather stays
+    itself; without a case that sets it, the real-KV gather stays
     unexecuted on XPU no matter how many chain-only cases pass.
     """
 
@@ -75,7 +72,7 @@ class TestXPUCanaryPerturbDetected(_XPUCanaryE2EBase):
     """Injected req_to_token corruption must be detected on XPU."""
 
     extra_env = {
-        # Every forward, so the short reference workload cannot end before it fires.
+        # Every forward, so the short workload cannot end before it fires.
         "SGLANG_KV_CANARY_PERTURB_REQ_TO_TOKEN_PROB": "1.0",
         "SGLANG_KV_CANARY_PERTURB_WARMUP_STEPS": "0",
         # Corrupting the slot mapping looks like a pool leak to the on-idle checker.
