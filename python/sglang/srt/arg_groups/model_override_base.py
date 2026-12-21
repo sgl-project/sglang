@@ -222,19 +222,20 @@ def has_routed_experts(model_config: Any) -> bool:
         return bool(getattr(text_config, "enable_moe_block", False))
     # A checkpoint that says `use_moe: false` is saying it builds no MoE layer,
     # whatever counts it carries: ERNIE 4.5 VL reads this field ahead of its
-    # per-tower counts (models/ernie45_moe_vl.py:371) and returns not-an-MoE for
+    # per-tower counts (models/ernie45_moe_vl.py, in `is_moe_layer`) and returns not-an-MoE for
     # every layer id. Only that family defines it on a config today.
     for config in (text_config, model_config.hf_config):
         if getattr(config, "use_moe", None) is False:
             return False
     # Whether a count of one still builds an FusedMoE is family-specific, so the
     # bar moves rather than the rule. HunYuan is the family that treats one expert
-    # as dense: models/hunyuan.py:60-67 builds the MoE block only above one, for
+    # as dense: models/hunyuan.py, in _is_moe, builds the MoE block only above one, for
     # both the int and the per-tower list spelling, and the dense arch ships
     # `num_experts: [1, 1]`. Everyone else builds the layer at one --
-    # models/qwen3_moe.py:243 only refuses when tp exceeds the count and :256
-    # passes it straight to FusedMoE, and models/ernie45_vl.py:714 feeds
-    # max(moe_num_experts) in -- so there a positive count is a routed model.
+    # models/qwen3_moe.py, whose guard only refuses
+    # when tp exceeds the count and which passes config.num_experts straight to
+    # FusedMoE, and models/ernie45_vl.py, which feeds max(config.moe_num_experts)
+    # in -- so there a positive count is a routed model.
     arch = (getattr(model_config.hf_config, "architectures", None) or [""])[0]
     threshold = 1 if arch.startswith("HunYuan") else 0
     for config in (text_config, model_config.hf_config):
@@ -248,7 +249,7 @@ def has_routed_experts(model_config: Any) -> bool:
             if isinstance(value, int) and value > threshold:
                 return True
             # ERNIE 4.5 VL carries a per-tower count, not one number, and builds
-            # both halves from it (models/ernie45_vl.py takes max(), [0] and [1]).
+            # both halves from it (models/ernie45_vl.py and models/ernie45_moe_vl.py both read the field as a pair).
             if isinstance(value, (list, tuple)):
                 if any(isinstance(v, int) and v > threshold for v in value):
                     return True
