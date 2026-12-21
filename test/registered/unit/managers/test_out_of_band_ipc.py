@@ -202,7 +202,9 @@ class TestOutOfBandSend(_Sockets):
 
         received = asyncio.run(receive())
 
-        self.assertEqual([_pickled(r) for r in received], [_pickled(o) for o in outputs])
+        self.assertEqual(
+            [_pickled(r) for r in received], [_pickled(o) for o in outputs]
+        )
 
 
 class TestRowsOutliveTheRequest(_Sockets):
@@ -216,7 +218,12 @@ class TestRowsOutliveTheRequest(_Sockets):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         layers, width = 2, 512
         cache = indexer_topk_mod.NvmeMmapHostCache(
-            2 * self.TOKENS, layers, width, "test", cache_dir=tmp, evict_interval_bytes=0
+            2 * self.TOKENS,
+            layers,
+            width,
+            "test",
+            cache_dir=tmp,
+            evict_interval_bytes=0,
         )
         self.addCleanup(cache.destroy)
         capturer = indexer_topk_mod.IndexerTopkCapturer.__new__(
