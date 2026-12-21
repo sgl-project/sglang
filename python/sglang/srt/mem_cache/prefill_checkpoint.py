@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal, Optional
 import msgspec
 
 from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
-    PrefillSnapshots,
+    SnapshotGrid,
 )
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -64,7 +64,7 @@ class PrefillCheckpoint(msgspec.Struct, frozen=True):
 
 
 def _select_checkpoint(
-    req: Req, *, tree_page: int, snapshots: PrefillSnapshots
+    req: Req, *, tree_page: int, snapshots: SnapshotGrid
 ) -> PrefillCheckpoint:
     prefix = req.prefix_len
     end = req.extend_end
@@ -112,7 +112,7 @@ def _select_checkpoint(
 
 
 def prepare_checkpoint(
-    req: Req, *, tree_page: int, snapshots: PrefillSnapshots, pool, allocator
+    req: Req, *, tree_page: int, snapshots: SnapshotGrid, pool, allocator
 ) -> PrefillCheckpoint:
     row = _select_checkpoint(req, tree_page=tree_page, snapshots=snapshots)
     if row.depth is not None:
@@ -133,7 +133,7 @@ def prepare_checkpoint(
 
 class PrefillCheckpoints(msgspec.Struct, frozen=True):
     rows: list[PrefillCheckpoint]
-    snapshots: PrefillSnapshots
+    snapshots: SnapshotGrid
 
 
 def prepare_prefill_checkpoints(
@@ -142,7 +142,7 @@ def prepare_prefill_checkpoints(
     """Bind only the extends that actually made it into the batch."""
     if not get_exec().mamba.enable_mamba_extra_buffer:
         return None
-    snapshots = PrefillSnapshots.for_model(model_config)
+    snapshots = SnapshotGrid.for_model(model_config)
     rows = [
         prepare_checkpoint(
             req,

@@ -22,33 +22,36 @@ if TYPE_CHECKING:
     )
 
 
-class PrefillSnapshots(msgspec.Struct, frozen=True):
-    """State boundaries available from one model's prefill kernel."""
+class SnapshotGrid(msgspec.Struct, frozen=True):
+    """Prefix-relative state boundaries supplied by the model's prefill kernel."""
 
     chunk_size: int
 
     @classmethod
-    def for_model(cls, model_config) -> "PrefillSnapshots":
+    def for_model(cls, model_config) -> "SnapshotGrid":
         return cls(getattr(model_config.hf_text_config, "mamba_chunk_size", 64))
 
     def last_complete(self, prefix: int, end: int) -> int:
         return prefix + (end - prefix) // self.chunk_size * self.chunk_size
 
-    def encode_track_seqlen(self, row: "PrefillCheckpoint", req: "Req") -> int:
-        """Encode a cache depth for both host and device row selection."""
-        if row.depth is None:
-            return -1
-        if row.origin == "streaming":
-            return exact_track_seqlen(row.depth)
-        if row.origin == "extend" and row.depth == self.last_complete(
-            req.prefix_len, req.extend_end
-        ):
-            # An aligned end selects the final state. A partial last chunk
-            # selects the snapshot immediately before it.
-            return req.extend_end
-        # An aligned interior selector would pick the final state. Point
-        # into the next chunk to recover the intermediate snapshot instead.
-        return row.depth + 1
+
+def encode_track_seqlen(
+    row: "PrefillCheckpoint", req: "Req", *, snapshots: "SnapshotGrid"
+) -> int:
+    """Encode a cache depth for both host and device row selection."""
+    if row.depth is None:
+        return -1
+    if row.origin == "streaming":
+        return exact_track_seqlen(row.depth)
+    if row.origin == "extend" and row.depth == snapshots.last_complete(
+        req.prefix_len, req.extend_end
+    ):
+        # An aligned end selects the final state. A partial last chunk
+        # selects the snapshot immediately before it.
+        return req.extend_end
+    # An aligned interior selector would pick the final state. Point
+    # into the next chunk to recover the intermediate snapshot instead.
+    return row.depth + 1
 
 
 class PrefillTrackMetadata(msgspec.Struct, frozen=True):
@@ -63,7 +66,7 @@ def build_prefill_track_metadata(
 ) -> PrefillTrackMetadata:
     mask = [row.depth is not None for row in checkpoints.rows]
     lengths = [
-        checkpoints.snapshots.encode_track_seqlen(row, req)
+        encode_track_seqlen(row, req, snapshots=checkpoints.snapshots)
         for row, req in zip(checkpoints.rows, reqs, strict=True)
     ]
     return PrefillTrackMetadata(

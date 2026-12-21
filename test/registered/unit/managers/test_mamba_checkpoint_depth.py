@@ -21,8 +21,9 @@ from sglang.kernels.ops.mamba.sconv_tracking import (
     track_window_ends,
 )
 from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
-    PrefillSnapshots,
+    SnapshotGrid,
     build_prefill_track_plan,
+    encode_track_seqlen,
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
@@ -95,7 +96,7 @@ def _prepare_extend(
         entry = prepare_checkpoint(
             req,
             tree_page=tree_page,
-            snapshots=PrefillSnapshots(state_chunk_size),
+            snapshots=SnapshotGrid(state_chunk_size),
             pool=pool,
             allocator=SimpleNamespace(storage=None),
         )
@@ -130,7 +131,7 @@ class TestMambaCheckpointDepth(unittest.TestCase):
                     remaining=rest,
                 )
                 self.assertEqual(req.kv.mamba_last_track_seqlen, depth)
-                length = PrefillSnapshots(CHUNK).encode_track_seqlen(row, req)
+                length = encode_track_seqlen(row, req, snapshots=SnapshotGrid(CHUNK))
                 self.assertEqual(length, wire)
                 plan = build_prefill_track_plan(
                     [True], [length], [extend], [0], CHUNK, mamba2=False
@@ -150,7 +151,7 @@ class TestMambaCheckpointDepth(unittest.TestCase):
             cache_chunk_size=256,
         )
         self.assertEqual(req.kv.mamba_last_track_seqlen, 512)
-        length = PrefillSnapshots(256).encode_track_seqlen(row, req)
+        length = encode_track_seqlen(row, req, snapshots=SnapshotGrid(256))
         self.assertEqual(length, 513)
         plan = build_prefill_track_plan(
             [False, True], [-1, length], [37, 1280], [0, 0], 256, mamba2=True
@@ -453,7 +454,7 @@ class TestStreamingTurnSharesOnThePageGrid(unittest.TestCase):
             tree_page=256, prefix_len=300, extend_len=579, share_history=True
         )
         self.assertIsNotNone(entry.depth)
-        wire = PrefillSnapshots(CHUNK).encode_track_seqlen(entry, req)
+        wire = encode_track_seqlen(entry, req, snapshots=SnapshotGrid(CHUNK))
         self.assertEqual(wire, exact_track_seqlen(768))
         self.assertEqual(entry.depth, 768)
         self.assertEqual(req.kv.mamba_last_track_seqlen, 768)

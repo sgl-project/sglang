@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.layers.attention.mamba.prefill_track_metadata import PrefillSnapshots
+from sglang.srt.layers.attention.mamba.prefill_track_metadata import SnapshotGrid
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -157,7 +157,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
                         prepare_checkpoint(
                             req,
                             tree_page=cache.page_size,
-                            snapshots=PrefillSnapshots(4),
+                            snapshots=SnapshotGrid(4),
                             pool=pool,
                             allocator=allocator,
                         )

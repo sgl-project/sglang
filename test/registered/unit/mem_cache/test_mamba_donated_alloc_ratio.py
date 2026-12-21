@@ -1158,7 +1158,8 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
 
         # Prefill Mamba track end caps at bidir_prefix_len.
         from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
-            PrefillSnapshots,
+            SnapshotGrid,
+            encode_track_seqlen,
         )
         from sglang.srt.mem_cache.prefill_checkpoint import prepare_checkpoint
 
@@ -1190,13 +1191,13 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             entry = prepare_checkpoint(
                 req_pref,
                 tree_page=1,
-                snapshots=PrefillSnapshots(64),
+                snapshots=SnapshotGrid(64),
                 pool=pool,
                 allocator=SimpleNamespace(),
             )
         self.assertEqual(entry.depth, 64)
         self.assertEqual(
-            PrefillSnapshots(64).encode_track_seqlen(entry, req_pref),
+            encode_track_seqlen(entry, req_pref, snapshots=SnapshotGrid(64)),
             65,
         )
 
