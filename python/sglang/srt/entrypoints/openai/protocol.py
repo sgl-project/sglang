@@ -1146,6 +1146,7 @@ class ChatCompletionRequest(PDRoutingFields):
     stop_token_ids: Optional[List[int]] = None
     stop_regex: Optional[Union[str, List[str]]] = None
     no_stop_trim: bool = False
+    ignore_stop_in_reasoning: bool = False
     ignore_eos: bool = False
     continue_final_message: bool = False
     skip_special_tokens: bool = True
@@ -1313,6 +1314,28 @@ class ChatCompletionRequest(PDRoutingFields):
 
     @model_validator(mode="before")
     @classmethod
+    def map_deepseek_prefix_completion(cls, values):
+        # The DeepSeek API spells prefix completion as a final assistant message
+        # carrying `prefix: true`; SGLang spells it `continue_final_message`.
+        messages = values.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return values
+        last = messages[-1]
+        if not isinstance(last, dict):
+            return values
+        role = last.get("role")
+        # Raw input: the role is lowercased only later, by `_normalize_role`.
+        if (
+            isinstance(role, str)
+            and role.lower() == "assistant"
+            and last.get("prefix") is True
+        ):
+            # An explicit prefix wins over continue_final_message=False.
+            values["continue_final_message"] = True
+        return values
+
+    @model_validator(mode="before")
+    @classmethod
     def set_json_schema(cls, values):
         response_format = values.get("response_format")
         if not response_format:
@@ -1414,6 +1437,7 @@ class ChatCompletionRequest(PDRoutingFields):
             "ebnf": self.ebnf,
             "n": self.n,
             "no_stop_trim": self.no_stop_trim,
+            "ignore_stop_in_reasoning": self.ignore_stop_in_reasoning,
             "ignore_eos": self.ignore_eos,
             "skip_special_tokens": self.skip_special_tokens,
             "logit_bias": self.logit_bias,

@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 class ScheduleVerifyLensTopk:
     @classmethod
     def execute(cls, *args, **kwargs) -> torch.Tensor:
-        # Accelerator inputs take triton(), which sends NPU to its deterministic
-        # pure-PyTorch NPU path; CPU inputs take the bit-exact torch reference.
+        # Accelerator inputs take triton(), which sends NPU to its sgl_kernel_npu
+        # kernel; CPU inputs take the bit-exact torch reference.
         if inputs_on_cuda(*args, **kwargs) or (
             _is_npu
             and any(
@@ -53,54 +53,16 @@ class ScheduleVerifyLensTopk:
         cfg: DSparkScheduleConfig,
     ) -> torch.Tensor:
         if _is_npu:
-            return _schedule_verify_lens_topk_npu(
+            from sgl_kernel_npu.operators.sample import (
+                schedule_verify_lens_topk_triton as npu_schedule_verify_lens_topk,
+            )
+
+            return npu_schedule_verify_lens_topk(
                 confidence=confidence, budget=budget, cfg=cfg
             )
         return schedule_verify_lens_topk_triton(
             confidence=confidence, budget=budget, cfg=cfg
         )
-
-
-def _schedule_verify_lens_topk_npu(
-    *,
-    confidence: torch.Tensor,
-    budget: int,
-    cfg: DSparkScheduleConfig,
-) -> torch.Tensor:
-    """Zero-JIT pure-PyTorch NPU top-k budget scheduler (avoids Triton recompilation
-    across dynamic (num_requests, budget) pairs during compact verify)."""
-    survival_probs = torch.cumprod(confidence.to(torch.float32), dim=1)
-    num_requests, gamma = survival_probs.shape
-    max_len = cfg.resolved_max_verify_len()
-    cols = min(gamma, max_len)
-    device = survival_probs.device
-    selected_extra = torch.zeros(num_requests, dtype=torch.int32, device=device)
-    if budget > 0 and num_requests > 0 and cols > 0:
-        cand = survival_probs[:, :cols]
-        valid = cand >= cfg.survival_eps
-        take = min(int(budget), cand.numel())
-        if take >= cand.numel():
-            selected_extra = valid.sum(dim=1, dtype=torch.int32)
-        else:
-            # Transpose to [cols, num_requests] so flat order is (position ASC,
-            # request ASC), matching _value_independent_descending_order on ties.
-            cand_t = cand.transpose(0, 1).contiguous()
-            valid_t = valid.transpose(0, 1).contiguous()
-            neg_key = torch.where(
-                valid_t,
-                -cand_t.to(torch.float32),
-                torch.full_like(cand_t, float("inf"), dtype=torch.float32),
-            ).reshape(-1)
-            order = torch.argsort(neg_key, stable=True)
-            chosen = order[:take]
-            chosen_reqs = (chosen % num_requests).to(torch.int64)
-            chosen_valid = valid_t.reshape(-1)[chosen].to(torch.int32)
-            selected_extra.scatter_add_(0, chosen_reqs, chosen_valid)
-    lower_bound = max(cfg.min_verify_len, 1)
-    verify_lens = torch.clamp(
-        selected_extra + int(cfg.min_verify_len), min=lower_bound, max=max_len
-    )
-    return verify_lens.to(torch.int32)
 
 
 def compute_sort_survival(confidence: torch.Tensor) -> torch.Tensor:

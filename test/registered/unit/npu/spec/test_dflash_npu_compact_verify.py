@@ -790,6 +790,371 @@ class TestDFlashNPUCompactVerifyContracts(unittest.TestCase):
             self.assertLessEqual(int(num_corr[1].item()), cutoff_vals[1] - 1)
             self.assertEqual(float(worker._draft_probs_buf.abs().max().item()), 0.0)
 
+    def test_eager_selector_fallback_narrowed_draft_block_size(self):
+        """When adaptive draft width narrows draft_block_size < self.block_size
+        and graph replay is unavailable, eager draft forward and
+        _propose_selector_block must carry the active width with zero shape
+        mismatch and pad acceptance estimator tensors to self.block_size - 1."""
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.speculative import dflash_worker_v2 as mod
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+        from sglang.srt.speculative.online_acceptance_estimator import (
+            OnlineAcceptanceEstimator,
+        )
+
+        bs, full_block, narrow_block, hidden_dim, top_k = 3, 16, 10, 8, 4
+        mask_id = 999
+        torch.manual_seed(11)
+
+        class _FakeSelector:
+            def __init__(self):
+                self.top_k = top_k
+
+            def build_lattice(
+                self, *, candidate_ids, unary_logits, hidden_states, anchor_token_ids
+            ):
+                b, n_pred, k = candidate_ids.shape
+                assert hidden_states.shape == (b, n_pred, hidden_dim)
+                assert anchor_token_ids.shape == (b,)
+                return unary_logits.unsqueeze(2).expand(b, n_pred, k, k).clone()
+
+            def sample_path(
+                self,
+                *,
+                candidate_ids,
+                scores,
+                uniforms,
+                temperatures,
+                greedy_mask,
+            ):
+                b, n_pred, k = candidate_ids.shape
+                assert uniforms.shape == (b, n_pred)
+                tokens = candidate_ids[:, :, 0].clone()
+                q_rows = torch.softmax(scores[:, :, 0, :].float(), dim=-1)
+                return tokens, q_rows
+
+        class _FakeDraftModel:
+            def __init__(self):
+                self.block_size = full_block
+                self.shift_label = False
+                self.lm_head = object()
+                self.candidate_selector = _FakeSelector()
+
+            def set_block_size(self, width: int):
+                self.block_size = int(width)
+
+            def compute_candidates(self, flat_hidden: torch.Tensor):
+                n = flat_hidden.shape[0]
+                cand_ids = (
+                    torch.arange(top_k, dtype=torch.int64).unsqueeze(0).expand(n, top_k)
+                    + 10
+                ).contiguous()
+                logits = torch.linspace(2.0, 0.5, top_k).unsqueeze(0).expand(n, top_k)
+                return cand_ids, logits.contiguous()
+
+        estimator = OnlineAcceptanceEstimator(
+            num_positions=full_block - 1,
+            device=torch.device("cpu"),
+            log_rank=False,
+        )
+
+        # 1) Direct _propose_selector_block contract with narrowed draft_block_size.
+        for all_greedy in (True, False):
+            with self.subTest(all_greedy=all_greedy):
+                draft_model = _FakeDraftModel()
+                worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+                worker.block_size = full_block
+                worker.draft_model = draft_model
+                worker.selector = draft_model.candidate_selector
+                worker._fused_select = None
+                worker._selector_sampling_enabled = True
+                worker._selector_sample = None
+                worker._acceptance_estimator = estimator
+                worker._draft_feature = None
+                worker._draft_confidence = None
+
+                sinfo = SimpleNamespace(
+                    temperatures=torch.full((bs, 1), 0.8, dtype=torch.float32),
+                    top_ks=torch.full(
+                        (bs,), 1 if all_greedy else 32, dtype=torch.int32
+                    ),
+                    facts=SimpleNamespace(all_greedy=all_greedy),
+                )
+                narrow_hidden = torch.randn(bs * narrow_block, hidden_dim)
+                draft_next = worker._propose_selector_block(
+                    draft_logits_output=LogitsProcessorOutput(
+                        next_token_logits=None, hidden_states=narrow_hidden
+                    ),
+                    bs=bs,
+                    lm_head=draft_model.lm_head,
+                    anchor_token_ids=torch.arange(bs, dtype=torch.int64) + 1,
+                    sampling_info=sinfo,
+                    draft_block_size=narrow_block,
+                )
+                self.assertEqual(draft_next.shape, (bs, narrow_block - 1))
+                self.assertEqual(worker._draft_feature.shape, (bs, full_block - 1))
+                self.assertEqual(worker._draft_confidence.shape, (bs, full_block - 1))
+                self.assertTrue(
+                    torch.equal(
+                        worker._draft_feature[:, narrow_block - 1 :],
+                        torch.zeros(bs, full_block - narrow_block),
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        worker._draft_confidence[:, narrow_block - 1 :],
+                        torch.zeros(bs, full_block - narrow_block),
+                    )
+                )
+                if all_greedy:
+                    self.assertIsNone(worker._selector_sample)
+                else:
+                    cand_ids, q_rows = worker._selector_sample
+                    self.assertEqual(cand_ids.shape, (bs, narrow_block - 1, top_k))
+                    self.assertEqual(q_rows.shape, (bs, narrow_block - 1, top_k))
+                # Acceptance estimator observe() accepts the zero-padded features cleanly.
+                estimator.observe(
+                    features=worker._draft_feature,
+                    num_correct_drafts=torch.tensor([2, 0, 5], dtype=torch.int32),
+                    num_graded_drafts=torch.full(
+                        (bs,), narrow_block - 1, dtype=torch.int32
+                    ),
+                )
+
+        # 2) End-to-end narrowed eager fallback in forward_batch_generation up to bind_verify.
+        class _StopAfterDraft(Exception):
+            pass
+
+        observed_in_forward = {}
+        captured_draft_tokens = {}
+        draft_model = _FakeDraftModel()
+        draft_attn_backend = SimpleNamespace(speculative_num_draft_tokens=full_block)
+
+        def _fake_draft_forward(fb):
+            observed_in_forward["model_block_size"] = draft_model.block_size
+            observed_in_forward["attn_draft_tokens"] = (
+                draft_attn_backend.speculative_num_draft_tokens
+            )
+            observed_in_forward["input_ids_len"] = int(fb.input_ids.numel())
+            observed_in_forward["input_embeds_shape"] = tuple(fb.input_embeds.shape)
+            return SimpleNamespace(
+                can_run_graph=False,
+                logits_output=LogitsProcessorOutput(
+                    next_token_logits=None,
+                    hidden_states=torch.randn(bs * narrow_block, hidden_dim),
+                ),
+            )
+
+        class _FakePlan:
+            def bind(self, fb, translator, cols=None):
+                observed_in_forward["bound_cols"] = cols
+                fb.out_cache_loc = torch.arange(bs * narrow_block, dtype=torch.int64)
+
+        class _FakeRunnerIds:
+            def plan(self, **kwargs):
+                return _FakePlan()
+
+        class _FakeSamplingPipeline:
+            def bind_verify(self, batch, verify_rows):
+                captured_draft_tokens["tokens"] = verify_rows.draft_tokens.clone()
+                raise _StopAfterDraft()
+
+        fake_embed = torch.nn.Embedding(1024, hidden_dim)
+        fake_lm_head = SimpleNamespace(weight=torch.zeros(1024, hidden_dim))
+        fake_target_runner = SimpleNamespace(
+            model=SimpleNamespace(
+                embed_tokens=fake_embed,
+                lm_head=fake_lm_head,
+                get_input_embeddings=lambda: fake_embed,
+            ),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.arange(4 * 64, dtype=torch.int32).view(4, 64)
+            ),
+            runner_ids=_FakeRunnerIds(),
+            sampling_pipeline=_FakeSamplingPipeline(),
+        )
+
+        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
+        worker._hosts_draft = True
+        worker._megakernel_dflash_runtime = None
+        worker._validate_phase1_sampling_support = lambda _batch: None
+        worker.device = "cpu"
+        worker.block_size = full_block
+        worker._mask_token_id = mask_id
+        worker._info_dumper = SimpleNamespace(begin_step=lambda: None)
+        worker._target_worker = SimpleNamespace(model_runner=fake_target_runner)
+        worker.model_runner = fake_target_runner
+        worker.draft_model = draft_model
+        worker.selector = draft_model.candidate_selector
+        worker.corrector = None
+        worker.lilicorr = None
+        worker._is_domino = False
+        worker._corrector_sampling_enabled = False
+        worker._fused_select = None
+        worker._selector_sampling_enabled = True
+        worker._acceptance_estimator = estimator
+        worker._sampling_lm_head = fake_lm_head
+        worker._use_triton_prepare_block = False
+        worker._block_pos_offsets = torch.arange(full_block, dtype=torch.int64).view(
+            1, full_block
+        )
+        worker._draft_block_ids_buf = torch.empty((bs, full_block), dtype=torch.int64)
+        worker._draft_block_positions_buf = torch.empty(
+            (bs, full_block), dtype=torch.int64
+        )
+        worker._draft_block_tokens_buf = torch.empty(
+            (bs, full_block), dtype=torch.int64
+        )
+        worker._draft_verify_out_cache_loc_buf = torch.empty(
+            (bs, full_block), dtype=torch.int64
+        )
+        worker._draft_block_end_buf = torch.empty((bs,), dtype=torch.int64)
+        worker._draft_seq_lens_cpu_buf = torch.empty((bs,), dtype=torch.int32)
+        worker._ensure_draft_block_buffers = lambda _bs: None
+        worker._fill_draft_block = lambda _batch, _ids: None
+        worker._resolve_adaptive_draft_block_size = lambda **kw: narrow_block
+        worker._draft_block_spec_infos = {}
+        worker._draft_block_spec_info = None
+        worker._full_embed_gpu = None
+        worker._noise_embed_scale = 1.0
+        worker._condition_draft_embeds = lambda x: x
+        worker.use_compact_draft_cache = False
+        worker.draft_kv_ring = None
+        worker._draft_sampler = SimpleNamespace(prepare_step=lambda **kw: None)
+        worker._join_aux = lambda: None
+        worker._batched_small_copy = None
+        worker.draft_parallel_layout = SimpleNamespace(
+            attn_tp_group=None, tp_group=None, pp_group=None
+        )
+        worker.draft_model_runner = SimpleNamespace(
+            runner_ids=_FakeRunnerIds(),
+            attn_backend=draft_attn_backend,
+            forward=_fake_draft_forward,
+        )
+
+        class _SeqLens(torch.Tensor):
+            def record_stream(self, _stream):
+                return None
+
+        draft_input = mod.DFlashDraftInputV2.__new__(mod.DFlashDraftInputV2)
+        draft_input.bonus_tokens = torch.tensor([1, 2, 3], dtype=torch.int64)
+        draft_input.nxt_kv_lens_cpu = None
+        draft_input.nxt_kv_lens_sum = 0
+
+        seq_lens = torch.tensor([4, 6, 8], dtype=torch.int64).as_subclass(_SeqLens)
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(
+                is_extend=lambda: False, is_idle=lambda: False
+            ),
+            is_extend_in_batch=False,
+            spec_info=draft_input,
+            seq_lens=seq_lens,
+            seq_lens_cpu=torch.tensor([4, 6, 8], dtype=torch.int32),
+            req_pool_indices=torch.tensor([0, 1, 2], dtype=torch.int64),
+            can_run_decode_cuda_graph=True,
+            sampling_info=SimpleNamespace(
+                temperatures=torch.full((bs, 1), 0.7, dtype=torch.float32),
+                top_ks=torch.full((bs,), 16, dtype=torch.int32),
+                facts=SimpleNamespace(all_greedy=False, watermark=False),
+            ),
+            reqs=[],
+        )
+
+        with (
+            mock.patch.object(
+                mod.torch,
+                "get_device_module",
+                return_value=SimpleNamespace(current_stream=lambda: None),
+            ),
+            mock.patch.object(
+                mod,
+                "assign_extend_cache_locs_func",
+                return_value=torch.arange(bs * full_block, dtype=torch.int64),
+            ),
+            mock.patch.object(
+                mod,
+                "draft_tp_context",
+                return_value=mock.MagicMock(
+                    __enter__=lambda s: None, __exit__=lambda *a: False
+                ),
+            ),
+            mock.patch.object(mod, "enable_num_token_non_padded", return_value=False),
+        ):
+            with self.assertRaises(_StopAfterDraft):
+                DFlashWorkerV2.forward_batch_generation(worker, batch)
+
+        self.assertEqual(observed_in_forward["model_block_size"], narrow_block)
+        self.assertEqual(observed_in_forward["attn_draft_tokens"], narrow_block)
+        self.assertEqual(observed_in_forward["input_ids_len"], bs * narrow_block)
+        self.assertEqual(
+            observed_in_forward["input_embeds_shape"], (bs * narrow_block, hidden_dim)
+        )
+        self.assertEqual(observed_in_forward["bound_cols"], slice(0, narrow_block))
+        # Restored cleanly after forward_batch_generation exits.
+        self.assertEqual(draft_model.block_size, full_block)
+        self.assertEqual(draft_attn_backend.speculative_num_draft_tokens, full_block)
+        tokens = captured_draft_tokens["tokens"]
+        self.assertEqual(tokens.shape, (bs, full_block))
+        self.assertEqual(tokens[:, 0].tolist(), [1, 2, 3])
+        self.assertTrue(
+            torch.equal(
+                tokens[:, narrow_block:],
+                torch.full((bs, full_block - narrow_block), mask_id, dtype=torch.int64),
+            )
+        )
+        self.assertEqual(worker._draft_feature.shape, (bs, full_block - 1))
+        self.assertEqual(worker._draft_confidence.shape, (bs, full_block - 1))
+        self.assertEqual(
+            worker._selector_sample[0].shape, (bs, narrow_block - 1, top_k)
+        )
+
+    def test_schedule_verify_lens_delegates_npu_to_sgl_kernel_npu(self):
+        """ScheduleVerifyLensTopk delegates NPU execution directly to
+        sgl_kernel_npu without duplicating a second NPU implementation."""
+        import sys
+
+        from sglang.kernels.ops.speculative.dspark import dspark_schedule as sched
+        from sglang.srt.speculative.dspark_components.dspark_planner import (
+            DSparkScheduleConfig,
+        )
+
+        self.assertFalse(hasattr(sched, "_schedule_verify_lens_topk_npu"))
+        called = {}
+        expected = torch.tensor([3, 2], dtype=torch.int32)
+
+        def _fake_npu_kernel(*, confidence, budget, cfg):
+            called["shape"] = tuple(confidence.shape)
+            called["budget"] = budget
+            called["cfg"] = cfg
+            return expected
+
+        fake_sample_mod = SimpleNamespace(
+            schedule_verify_lens_topk_triton=_fake_npu_kernel
+        )
+        fake_ops_mod = SimpleNamespace(sample=fake_sample_mod)
+        fake_pkg = SimpleNamespace(operators=fake_ops_mod)
+        cfg = DSparkScheduleConfig(gamma=6, min_verify_len=1)
+        conf = torch.ones((2, 6), dtype=torch.float32)
+
+        with (
+            mock.patch.object(sched, "_is_npu", True),
+            mock.patch.dict(
+                sys.modules,
+                {
+                    "sgl_kernel_npu": fake_pkg,
+                    "sgl_kernel_npu.operators": fake_ops_mod,
+                    "sgl_kernel_npu.operators.sample": fake_sample_mod,
+                },
+            ),
+        ):
+            got = sched.ScheduleVerifyLensTopk.triton(
+                confidence=conf, budget=3, cfg=cfg
+            )
+        self.assertTrue(torch.equal(got, expected))
+        self.assertEqual(called["shape"], (2, 6))
+        self.assertEqual(called["budget"], 3)
+        self.assertIs(called["cfg"], cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

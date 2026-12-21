@@ -158,7 +158,6 @@ from sglang.srt.speculative.online_acceptance_estimator import (
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     RaggedVerifyMode,
-    npu_adaptive_draft_block_size,
     npu_adaptive_draft_width_enabled,
     npu_static_verify_max_bs,
     read_ragged_verify_mode,
@@ -2310,6 +2309,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         lm_head,
         anchor_token_ids: torch.Tensor,
         sampling_info,
+        draft_block_size: Optional[int] = None,
     ) -> torch.Tensor:
         """The eager fallback for batches the draft graph cannot take."""
         draft_model = self.draft_model
@@ -2319,8 +2319,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_hidden = draft_logits_output.hidden_states
         if draft_hidden is None:
             raise RuntimeError("DFLASH selector draft returned no hidden states.")
-        draft_hidden = draft_hidden.view(bs, int(self.block_size), -1)
-        num_pred = int(self.block_size) - 1
+        full_block_size = int(self.block_size)
+        active_block_size = (
+            full_block_size if draft_block_size is None else int(draft_block_size)
+        )
+        draft_hidden = draft_hidden.view(bs, active_block_size, -1)
+        num_pred = active_block_size - 1
+        full_gamma = full_block_size - 1
 
         device = draft_hidden.device
         # Clamped like DSpark so greedy rows don't divide by zero.
@@ -2358,7 +2363,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._selector_sampling_enabled and not sampling_info.facts.all_greedy:
             self._selector_sample = (candidate_ids, q_rows)
         if self._acceptance_estimator is not None:
-            self._draft_feature, self._draft_confidence = _walked_confidence(
+            features, confidence = _walked_confidence(
                 self._acceptance_estimator,
                 candidate_ids=candidate_ids,
                 scores=scores,
@@ -2366,6 +2371,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 temperatures=temperatures,
                 greedy_mask=greedy_mask,
             )
+            if num_pred < full_gamma:
+                padded_features = features.new_zeros((bs, full_gamma))
+                padded_confidence = confidence.new_zeros((bs, full_gamma))
+                padded_features[:, :num_pred].copy_(features)
+                padded_confidence[:, :num_pred].copy_(confidence)
+                features, confidence = padded_features, padded_confidence
+            self._draft_feature, self._draft_confidence = features, confidence
         return tokens.view(bs, num_pred)
 
     def _selector_sampling_accept(
@@ -3938,8 +3950,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         prefix_lens = batch.seq_lens
         positions_2d = self._draft_block_positions_buf[:bs]
         verify_out_cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
+        ring_block_locs = None
         if self._use_triton_prepare_block:
             try:
+                ring_kwargs = {}
+                if self.draft_kv_ring is not None:
+                    ring_block_locs = torch.empty(
+                        bs * block_size, dtype=torch.int64, device=device
+                    )
+                    ring_kwargs = self.draft_kv_ring.prepare_block_kwargs(
+                        ring_block_locs
+                    )
                 _prepare_dflash_draft_block_unchecked(
                     bonus_tokens=draft_input.bonus_tokens.view(-1),
                     prefix_lens=prefix_lens.view(-1),
@@ -3949,8 +3970,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     positions_out=positions_2d,
                     cache_loc_out=verify_out_cache_loc_2d,
                     mask_token_id=int(self._mask_token_id),
+                    **ring_kwargs,
                 )
             except Exception as e:
+                ring_block_locs = None
                 self._use_triton_prepare_block = False
                 logger.warning(
                     "DFLASH Triton prepare_block failed; falling back to eager path: %s",
@@ -4138,11 +4161,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_translator,
             cols=slice(0, draft_block_size) if draft_block_size < block_size else None,
         )
-        ring_block_locs = None
         if self.draft_kv_ring is not None:
-            ring_block_locs = self.draft_kv_ring.block_locs(
-                batch.req_pool_indices, positions, block_size
-            )
+            if ring_block_locs is None:
+                ring_block_locs = self.draft_kv_ring.block_locs(
+                    batch.req_pool_indices, positions, block_size
+                )
             forward_batch.out_cache_loc = ring_block_locs
             forward_batch.out_cache_loc_virtual = None
 
@@ -4158,11 +4181,35 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_sampler.prepare_step(bs=bs, sampling_info=batch.sampling_info)
 
         self._join_aux()
-        with (
-            torch.inference_mode(),
-            draft_tp_context(self.draft_parallel_layout),
-        ):
-            draft_out = self.draft_model_runner.forward(forward_batch)
+        narrow_draft_override = draft_block_size < block_size
+        saved_draft_block_size = getattr(self.draft_model, "block_size", None)
+        draft_attn_backend = getattr(self.draft_model_runner, "attn_backend", None)
+        saved_draft_attn_tokens = (
+            getattr(draft_attn_backend, "speculative_num_draft_tokens", None)
+            if draft_attn_backend is not None
+            else None
+        )
+        if narrow_draft_override:
+            if hasattr(self.draft_model, "set_block_size"):
+                self.draft_model.set_block_size(draft_block_size)
+            if saved_draft_attn_tokens is not None:
+                draft_attn_backend.speculative_num_draft_tokens = draft_block_size
+        try:
+            with (
+                torch.inference_mode(),
+                draft_tp_context(self.draft_parallel_layout),
+            ):
+                draft_out = self.draft_model_runner.forward(forward_batch)
+        finally:
+            if narrow_draft_override:
+                if saved_draft_block_size is not None and hasattr(
+                    self.draft_model, "set_block_size"
+                ):
+                    self.draft_model.set_block_size(saved_draft_block_size)
+                if saved_draft_attn_tokens is not None:
+                    draft_attn_backend.speculative_num_draft_tokens = (
+                        saved_draft_attn_tokens
+                    )
         draft_logits_output = draft_out.logits_output
 
         if (
@@ -4271,6 +4318,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self._draft_sampler.q_out[:bs],
                 )
         elif self.selector is not None:
+            selector_kwargs = (
+                {"draft_block_size": draft_block_size}
+                if draft_block_size < block_size
+                else {}
+            )
             with draft_tp_context(self.draft_parallel_layout):
                 draft_next = self._propose_selector_block(
                     draft_logits_output=draft_logits_output,
@@ -4278,6 +4330,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                     anchor_token_ids=block_ids[:, 0],
                     sampling_info=batch.sampling_info,
+                    **selector_kwargs,
                 )
         elif self.lilicorr is not None:
             if (
@@ -4317,14 +4370,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_hidden = draft_logits_output.hidden_states
             if draft_hidden is None:
                 raise RuntimeError("DFLASH draft model returned no hidden states.")
-            draft_hidden = draft_hidden.view(bs, int(self.block_size), -1)
+            draft_hidden = draft_hidden.view(bs, draft_block_size, -1)
             with draft_tp_context(self.draft_parallel_layout):
                 draft_next = self._greedy_sample_from_vocab_parallel_head(
                     hidden_states=draft_hidden[:, 1:, :].reshape(
                         -1, draft_hidden.shape[-1]
                     ),
                     lm_head=lm_head,
-                ).view(bs, int(self.block_size) - 1)
+                ).view(bs, draft_block_size - 1)
 
         draft_tokens = self._draft_block_tokens_buf[:bs]
         if draft_block_size < block_size:
