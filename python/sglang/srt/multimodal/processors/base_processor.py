@@ -1285,9 +1285,12 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             mm_token_id = 3
             return result = [(2,4),(6,7)]
         """
+        if input_ids.numel() == 0:
+            return []
         mask = input_ids == mm_token_id
-        start_positions = (mask & ~torch.roll(mask, 1)).nonzero(as_tuple=True)[0]
-        end_positions = (mask & ~torch.roll(mask, -1)).nonzero(as_tuple=True)[0]
+        padded = torch.nn.functional.pad(mask, (1, 1), value=False)
+        start_positions = (mask & ~padded[:-2]).nonzero(as_tuple=True)[0]
+        end_positions = (mask & ~padded[2:]).nonzero(as_tuple=True)[0]
         return list(zip(start_positions.tolist(), end_positions.tolist()))
 
     @staticmethod
