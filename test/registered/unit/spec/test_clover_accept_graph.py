@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -22,11 +22,14 @@ class TestCloverAcceptGraph(CustomTestCase):
         self._check_replay("threshold")
 
     def _check_replay(self, rule):
-        worker = CloverWorker.__new__(CloverWorker)
-        worker.accept_rule = rule
-        worker.accept_ratio, worker.accept_delta = 0.6, 0.3
-        worker._accept_graph = worker._accept_graph_key = None
-        worker._sync = lambda x: x
+        spec = SimpleNamespace(
+            speculative_num_draft_tokens=16,
+            speculative_clover_accept_rule=rule,
+            speculative_clover_accept_ratio=0.6,
+            speculative_clover_accept_delta=0.3,
+        )
+        with patch("sglang.srt.speculative.clover_worker.get_spec", return_value=spec):
+            worker = CloverWorker(None, 0, None, Mock(device="cuda"))
         logits = torch.empty(1, 16, 128, device="cuda")
         with patch(
             "sglang.srt.speculative.clover_worker.get_parallel",

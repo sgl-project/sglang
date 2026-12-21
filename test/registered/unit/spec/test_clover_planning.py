@@ -8,7 +8,6 @@ import torch
 
 from sglang.srt.layers.attention.flashinfer_backend import (
     FlashInferAttnBackend,
-    FlashInferIndicesUpdaterPrefill,
     fast_prefill_plan,
 )
 from sglang.srt.layers.attention.linear.clover_backend import CloverGDNAttnBackend
@@ -22,19 +21,88 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
+def make_worker(width):
+    from sglang.srt.speculative.clover_worker import CloverWorker
+
+    target = Mock(device="cpu")
+    with patch("sglang.srt.speculative.clover_worker.get_spec") as get_spec:
+        get_spec.return_value.speculative_num_draft_tokens = width
+        return CloverWorker(None, 0, None, target)
+
+
+def attention_exec_config():
+    return SimpleNamespace(
+        features=SimpleNamespace(enable_mis=False),
+        deterministic=SimpleNamespace(enable_deterministic_inference=False),
+    )
+
+
+def make_flashinfer_backend(backend_type=FlashInferAttnBackend):
+    """Use real planner and updater objects with CPU buffers and no CUDA wrappers."""
+    from sglang.srt.layers.attention import flashinfer_backend as fi
+
+    runner = Mock(
+        device="cpu",
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        sliding_window_size=None,
+        page_size=1,
+        max_running_requests=2,
+    )
+    runner.req_to_token_pool.size = 2
+    runner.model_config.num_attention_heads = 16
+    runner.model_config.get_max_num_attention_heads.return_value = 16
+    runner.model_config.get_num_kv_heads.return_value = 2
+    runner.model_config.head_dim = 128
+    runner.model_config.is_encoder_decoder = False
+    runner.model_config.hf_config.architectures = ["CloverMoeModelLM"]
+    quant = runner.token_to_kv_pool.get_kv_cache_quant_method.return_value
+    quant.resolve_attention_access.return_value = None
+    quant.needs_global_scale.return_value = False
+    with (
+        patch.object(fi.DllmConfig, "from_server_args", return_value=None),
+        patch.multiple(
+            fi,
+            resolve_window_kv_pool=Mock(return_value=None),
+            resolve_window_id_space=Mock(return_value=None),
+            get_parallel=Mock(
+                return_value=SimpleNamespace(attn_tp_size=1, attn_dcp_size=1)
+            ),
+            get_exec=attention_exec_config,
+            get_platform=Mock(return_value=SimpleNamespace(is_sm100=False)),
+            get_buffer=Mock(return_value=torch.empty(0)),
+            get_cuda_graph_max_batch_size=Mock(return_value=2),
+            should_use_tensor_core=Mock(return_value=False),
+            BatchPrefillWithRaggedKVCacheWrapper=Mock(),
+            BatchPrefillWithPagedKVCacheWrapper=Mock(),
+            BatchDecodeWithPagedKVCacheWrapper=Mock(),
+            create=True,
+        ),
+    ):
+        if backend_type is CloverPreviewFlashInferBackend:
+            return backend_type(runner, 16)
+        return backend_type(runner)
+
+
 class TestCloverPlanning(CustomTestCase):
     def test_verify_preplan_marker_and_shape_change(self):
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
         from sglang.srt.speculative.clover_info import CloverVerifyInput
 
-        verify = CloverVerifyInput.__new__(CloverVerifyInput)
+        verify = CloverVerifyInput(draft_token=None, positions=None, draft_token_num=16)
         for mode, ready in [
             (ForwardMode.TARGET_VERIFY, True),
             (ForwardMode.IDLE, False),
         ]:
-            fb = ForwardBatch.__new__(ForwardBatch)
-            fb.batch_size = 1
-            fb.input_ids = torch.empty(16, dtype=torch.int64)
+            fb = ForwardBatch(
+                forward_mode=mode,
+                batch_size=1,
+                input_ids=torch.arange(16),
+                req_pool_indices=torch.tensor([0]),
+                seq_lens=torch.tensor([16]),
+                out_cache_loc=torch.arange(16),
+                seq_lens_sum=16,
+            )
             with patch(
                 "sglang.srt.speculative.clover_info.DFlashVerifyInput.prepare_for_verify",
                 return_value=(fb, True),
@@ -72,7 +140,7 @@ class TestCloverPlanning(CustomTestCase):
                 impl=impl,
                 dispatch=dispatch,
             ):
-                backend = backend_type.__new__(backend_type)
+                backend = make_flashinfer_backend(backend_type)
                 regular = Mock()
                 wrapper = SimpleNamespace(begin_forward=regular)
                 backend.prefill_cuda_graph_metadata = {1: [wrapper]}
@@ -80,8 +148,6 @@ class TestCloverPlanning(CustomTestCase):
                 backend.prefill_backend = impl
                 backend.dispatch_reason = dispatch
                 backend.use_paged = paged
-                backend.dllm_config = SimpleNamespace(block_size=16)
-                backend.use_sliding_window_kv_pool = False
                 backend._prepare_cuda_graph_metadata = Mock()
 
                 def update(*args, **kwargs):
@@ -143,14 +209,10 @@ class TestCloverPlanning(CustomTestCase):
 
     def test_preview_worker_and_capture_share_width_contract(self):
         from sglang.srt.speculative.clover_draft import CloverDraftCudaGraphRunner
-        from sglang.srt.speculative.clover_worker import CloverWorker
 
         # Worker and capture batches must agree when a capture bucket pads.
         width, bs = 16, 2
-        worker = CloverWorker.__new__(CloverWorker)
-        worker.block_size = width
-        worker.device = "cpu"
-        worker.model_runner = SimpleNamespace(runner_ids=None)
+        worker = make_worker(width)
         prefixes = torch.arange(bs) * 7 + 7
         batch = SimpleNamespace(
             batch_size=lambda: bs,
@@ -167,10 +229,10 @@ class TestCloverPlanning(CustomTestCase):
             torch.arange(bs * width),
             SimpleNamespace(bind=lambda *args: None),
         )
-        runner = CloverDraftCudaGraphRunner.__new__(CloverDraftCudaGraphRunner)
-        runner.captured_req_width = width
-        padded_bs = 4 if bs == 3 else bs
-        for spec in (fb.spec_info, runner.get_spec_info(padded_bs * width)):
+        capture = CloverDraftCudaGraphRunner.get_spec_info(
+            SimpleNamespace(captured_req_width=width), 4 * width
+        )
+        for spec in (fb.spec_info, capture):
             self.assertIsInstance(spec, CloverPreviewInput)
             self.assertTrue(spec.is_draft_input())
             self.assertEqual(spec.num_tokens_per_req, width)
@@ -187,21 +249,11 @@ class TestCloverPlanning(CustomTestCase):
 
     def test_preview_host_layout_uses_batch_speculative_width(self):
         # Preview KV lengths include the block, and host CSR must refresh per call.
-        updater = FlashInferIndicesUpdaterPrefill.__new__(
-            FlashInferIndicesUpdaterPrefill
+        updater = make_flashinfer_backend().indices_updater_prefill
+        updater.attn_backend.runner_ids = SimpleNamespace(
+            reads_are_translated=False,
+            pack_read_stream=lambda plan, **kwargs: kwargs["out"].zero_(),
         )
-        updater.attn_backend = SimpleNamespace(
-            runner_ids=SimpleNamespace(
-                reads_are_translated=False,
-                pack_read_stream=lambda plan, **kwargs: kwargs["out"].zero_(),
-            ),
-            dq_paged_kernel_lens=None,
-        )
-        updater.num_qo_heads = 16
-        updater.num_kv_heads = 2
-        updater.head_dim = 128
-        updater.q_data_type = updater.data_type = torch.bfloat16
-        updater.kv_last_page_len = torch.ones(2, dtype=torch.int32)
         snapshots = []
 
         def capture(wrapper, qo, kv, *args, **kwargs):
@@ -249,39 +301,57 @@ class TestCloverPlanning(CustomTestCase):
 
 
 def make_backend(device="cpu", block_size=4):
-    backend = object.__new__(CloverGDNAttnBackend)
-    backend.device = device
-    backend.pad_slot_id = -1
-    backend.topk = 1
-    backend._fused_state_indices_ok = False
-    backend._graph_seq_len_fill_value = 1
+    from sglang.srt.layers.attention import hybrid_linear_attn_backend as hybrid
+    from sglang.srt.layers.attention.linear import gdn_backend as gdn
+    from sglang.srt.layers.attention.linear.utils import (
+        LinearAttnBackends,
+        LinearAttnKernelBackend,
+    )
+
     mapping = torch.tensor([0, 2, 1, 3], device=device, dtype=torch.int32)
     physical = torch.tensor([0, 3, 2, 1], device=device, dtype=torch.int32)
-    backend.req_to_token_pool = SimpleNamespace(
-        get_mamba_indices=lambda reqs: mapping[reqs.long()],
-    )
-    backend._state_ids = SimpleNamespace(
-        ids=lambda slots: physical[slots.long()],
-    )
-    backend.state_pool = SimpleNamespace(
+    runner = Mock(device=device, is_draft_worker=False)
+    runner.server_args.enable_mis = False
+    runner.spec_algorithm.supports_ragged_verify.return_value = False
+    runner.req_to_token_pool.size = 16
+    runner.req_to_token_pool.get_mamba_indices.side_effect = lambda reqs: mapping[
+        reqs.long()
+    ]
+    runner.runner_ids.state_ids.return_value.ids.side_effect = lambda slots: physical[
+        slots.long()
+    ]
+    runner.model_config.hf_config.gdn_round_beta_to_input_dtype = False
+    runner.token_to_kv_pool.layer_router.part_view.return_value = SimpleNamespace(
         size=4,
         enable_linear_replayssm=False,
         replayssm_request_ring=False,
-        mamba_cache=None,
+        mamba_cache=SimpleNamespace(
+            temporal=torch.zeros(4, 1, 4, 4), conv=[torch.zeros(4, 12, 3)]
+        ),
     )
-    backend._ring_ids = SimpleNamespace(ids=lambda reqs: reqs)
-    backend.replayssm_write_pos_list = None
-    backend.replayssm_force_flush_list = None
-    backend.replayssm_ring_indices_list = None
-    backend.mamba_track_indices_buf = None
-    for name in (
-        "state_indices_list",
-        "query_start_loc_list",
-        "retrieve_next_token_list",
-        "retrieve_next_sibling_list",
-        "retrieve_parent_token_list",
+    triton = LinearAttnKernelBackend.TRITON
+    with (
+        patch.object(
+            hybrid, "get_spec", return_value=SimpleNamespace(speculative_eagle_topk=1)
+        ),
+        patch.object(
+            hybrid,
+            "get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ),
+        patch.object(gdn, "get_exec", attention_exec_config),
+        patch.object(
+            gdn,
+            "bound_linear_attn_backends",
+            return_value=LinearAttnBackends(triton, triton, triton),
+        ),
+        patch.object(
+            gdn,
+            "build_verify_intermediate_state_indices",
+            return_value=torch.arange(16, dtype=torch.int32),
+        ),
     ):
-        setattr(backend, name, [])
+        backend = CloverGDNAttnBackend(runner)
     backend.init_cuda_graph_state(3, 3 * block_size)
     return backend, mapping, physical
 
@@ -345,17 +415,12 @@ def test_replay_refreshes_reordered_restored_and_padded_state_slots():
 def test_flashinfer_context_and_preview_have_distinct_attention_masks(
     monkeypatch, mode, causal
 ):
-    from unittest.mock import Mock
-
-    from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+    from sglang.srt.layers import radix_attention
     from sglang.srt.layers.radix_attention import AttentionType
+    from sglang.srt.models import clover_moe
 
-    backend = object.__new__(FlashInferAttnBackend)
+    backend = make_flashinfer_backend()
     backend.is_dllm_model = True
-    backend.prefill_uses_dequant_workspace = False
-    backend.dispatch_reason = None
-    backend.kv_cache_quant_method = SimpleNamespace(needs_global_scale=lambda: False)
-    backend._get_wrapper_idx = lambda layer: 0
     wrapper = SimpleNamespace(forward=Mock(return_value=torch.zeros(4, 1, 8)))
     backend.prefill_wrapper_ragged = wrapper
     backend.forward_metadata = SimpleNamespace(
@@ -374,21 +439,35 @@ def test_flashinfer_context_and_preview_have_distinct_attention_masks(
             layer=lambda layer_id: layer_view,
         )
     )
-    from sglang.srt.layers import radix_attention
-    from sglang.srt.models.clover_moe import CloverAttentionDecoderLayer
 
     qkv = torch.zeros(4, 8)
-    model_layer = object.__new__(CloverAttentionDecoderLayer)
-    torch.nn.Module.__init__(model_layer)
-    model_layer.attn = radix_attention.RadixAttention(
-        1, 8, 8**-0.5, num_kv_heads=1, layer_id=0
+
+    config = SimpleNamespace(
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        head_dim=8,
+        hidden_size=8,
+        attn_output_gate=False,
+        max_position_embeddings=16,
+        partial_rotary_factor=1.0,
+        rms_norm_eps=1e-6,
     )
-    model_layer.attn_preview = radix_attention.RadixAttention(
-        1, 8, 8**-0.5, num_kv_heads=1, layer_id=0, attn_type=AttentionType.ENCODER_ONLY
-    )
-    model_layer.attn_output_gate = False
+    with patch.multiple(
+        clover_moe,
+        get_parallel=Mock(
+            return_value=SimpleNamespace(attn_tp_size=1, attn_dcp_size=1)
+        ),
+        resolve_linear_parallel_group=Mock(return_value=(0, 1)),
+        get_rope_config=Mock(return_value=(10000, None)),
+        get_rope=Mock(),
+        QKVParallelLinear=Mock(),
+        RowParallelLinear=Mock(),
+        _build_moe=Mock(),
+        _build_stages=Mock(return_value=(None, None)),
+    ):
+        model_layer = clover_moe.CloverAttentionDecoderLayer(config, layer_id=0)
     model_layer._prepare_qkv_gate = lambda **kw: (qkv, qkv, qkv, None)
-    model_layer.o_proj = lambda output: (output, None)
+    model_layer.o_proj.return_value = (qkv, None)
     monkeypatch.setattr(radix_attention, "get_attn_backend", lambda: backend)
     forward_batch = SimpleNamespace(
         forward_mode=mode,
@@ -405,30 +484,28 @@ def test_flashinfer_context_and_preview_have_distinct_attention_masks(
 
 def test_clover_worker_memory_pool_and_draft_graph_spec_info():
     from sglang.srt.speculative.clover_draft import CloverDraftCudaGraphRunner
-    from sglang.srt.speculative.clover_worker import CloverWorker
 
     req_pool, kv_alloc, sampling_pool = object(), object(), object()
-    worker = object.__new__(CloverWorker)
-    worker.block_size = 16
-    worker.device = "cpu"
-    worker._target_worker = SimpleNamespace(
-        get_memory_pool=lambda: (req_pool, kv_alloc, sampling_pool)
+    worker = make_worker(16)
+    worker.target_worker.get_memory_pool.return_value = (
+        req_pool,
+        kv_alloc,
+        sampling_pool,
     )
     worker.alloc_memory_pool()
     assert worker.req_to_token_pool is req_pool
     assert worker.token_to_kv_pool_allocator is kv_alloc
     assert worker.offsets.tolist() == list(range(16))
 
-    runner = object.__new__(CloverDraftCudaGraphRunner)
-    runner.captured_req_width = 16
-    spec_info = runner.get_spec_info(32, ragged_verify_layout=True)
+    spec_info = CloverDraftCudaGraphRunner.get_spec_info(
+        SimpleNamespace(captured_req_width=16), 32, ragged_verify_layout=True
+    )
     assert isinstance(spec_info, CloverPreviewInput)
     assert spec_info.num_tokens_per_req == 16
 
 
 def test_clover_gdn_verify_forwards_request_unit_scratch_and_arena(monkeypatch):
     from sglang.srt.layers.attention.linear import clover_backend
-    from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 
     width, bs = 16, 2
     raw = torch.zeros(bs * width, 12, dtype=torch.bfloat16)
@@ -445,15 +522,9 @@ def test_clover_gdn_verify_forwards_request_unit_scratch_and_arena(monkeypatch):
         conv_calls.update(kwargs)
         return x
 
-    backend = object.__new__(CloverGDNAttnBackend)
-    backend.kernel_dispatcher = SimpleNamespace(
-        verify_kernel=object.__new__(TritonGDNKernel),
-        target_verify=target_verify,
-    )
-    backend.mis_metadata = None
-    backend.req_to_token_pool = SimpleNamespace(size=16)
-    backend.verify_intermediate_state_indices = torch.tensor([0, 1], dtype=torch.int32)
-    backend.state_pool = SimpleNamespace(verify_scratch_by_request_unit=True)
+    backend, _, _ = make_backend(block_size=width)
+    backend.kernel_dispatcher.target_verify = target_verify
+    backend.state_pool.verify_scratch_by_request_unit = True
     backend.forward_metadata = SimpleNamespace(
         mamba_cache_indices=slots,
         query_start_loc=torch.tensor([0, width, bs * width], dtype=torch.int32),

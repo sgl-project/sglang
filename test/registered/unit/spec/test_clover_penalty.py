@@ -6,7 +6,7 @@ import itertools
 import unittest
 import weakref
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -29,6 +29,19 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+def make_worker():
+    target = Mock(device="cpu")
+    target.model_runner.model_config.hf_config.mask_token_id = 0
+    spec = SimpleNamespace(
+        speculative_num_draft_tokens=2,
+        speculative_clover_accept_rule="exact",
+        speculative_clover_accept_ratio=1.0,
+        speculative_clover_accept_delta=0.6,
+    )
+    with patch("sglang.srt.speculative.clover_worker.get_spec", return_value=spec):
+        return CloverWorker(None, 0, None, target)
 
 
 def make_step_penalties(reqs, device="cpu", vocab_size=8, pool=None, *, reset=True):
@@ -324,32 +337,20 @@ class TestCloverPenalties(CustomTestCase):
         )
         pool, rows = make_step_penalties([req], device="cpu", vocab_size=8)
         sampling_info = SamplingBatchInfo(vocab_size=8, device="cpu", penalties=rows)
-        worker = object.__new__(CloverWorker)
-        worker.block_size = 2
-        worker.device = "cpu"
-        worker.mask_id = 0
-        worker.accept_rule = "exact"
-        worker.accept_ratio = 1.0
-        worker.accept_delta = 0.6
-        worker.verify_graph_replay_ct = 0
-        worker.offsets = torch.arange(2, dtype=torch.int64)
-        worker._penalty_state = CloverPenaltyState()
-        worker._sync = lambda tensor: tensor
-        worker.req_to_token_pool = SimpleNamespace(req_to_token=torch.zeros(2, 8))
-        worker.model_runner = SimpleNamespace(
-            runner_ids=SimpleNamespace(
-                plan=lambda **_: SimpleNamespace(bind=lambda *_: None)
-            ),
-            sampler=lambda *args, **kwargs: torch.tensor([5], dtype=torch.int64),
+        worker = make_worker()
+        worker.target_worker.get_memory_pool.return_value = (
+            SimpleNamespace(req_to_token=torch.zeros(2, 8)),
+            None,
+            pool,
         )
+        worker.alloc_memory_pool()
+        worker.model_runner.sampler.return_value = torch.tensor([5], dtype=torch.int64)
         verify_logits = torch.zeros(2, 8)
         verify_logits[0, 3] = 5.0
         verify_logits[1, 5] = 5.0
-        worker._target_worker = SimpleNamespace(
-            forward_batch_generation=lambda *args, **kwargs: SimpleNamespace(
-                can_run_cuda_graph=False,
-                logits_output=SimpleNamespace(next_token_logits=verify_logits),
-            )
+        worker.target_worker.forward_batch_generation.return_value = SimpleNamespace(
+            can_run_cuda_graph=False,
+            logits_output=SimpleNamespace(next_token_logits=verify_logits),
         )
         seen_penalties = []
 
@@ -375,6 +376,10 @@ class TestCloverPenalties(CustomTestCase):
             reqs=[req],
         )
         with (
+            patch(
+                "sglang.srt.speculative.clover_worker.get_parallel",
+                return_value=SimpleNamespace(tp_size=1),
+            ),
             patch(
                 "sglang.srt.speculative.clover_worker.assign_extend_cache_locs_func",
                 return_value=torch.tensor([1, 2], dtype=torch.int64),
@@ -422,8 +427,7 @@ class TestCloverPenalties(CustomTestCase):
         active_req.output_ids = [1, 6]
         finished_ref = weakref.ref(finished_req)
         active_ref = weakref.ref(active_req)
-        worker = object.__new__(CloverWorker)
-        worker._penalty_state = CloverPenaltyState()
+        worker = make_worker()
         logits = torch.zeros(2, 2, 8)
         visible = torch.tensor([[1, 2], [1, 2]])
         _apply_clover_penalties(
