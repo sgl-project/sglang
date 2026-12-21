@@ -3,6 +3,7 @@
 import logging
 import threading
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -32,6 +33,7 @@ def align_up(value: int, alignment: int) -> int:
     return ((value + alignment - 1) // alignment) * alignment
 
 
+@lru_cache(maxsize=1)
 def _driver_modules():
     from cuda.bindings import driver as cuda
 
@@ -167,6 +169,11 @@ class PoolLease:
 class StreamOrderedMmFeaturePool:
     """Bounded GPU pool with generation-safe producer/consumer leases."""
 
+    # class defaults keep __new__-constructed unit test stubs free of getattr checks
+    _recycle_stream: Optional[torch.cuda.Stream] = None
+    _control_words_host: Optional[torch.Tensor] = None
+    _recycle_lock: Optional[threading.Lock] = None
+
     def __init__(
         self,
         *,
@@ -231,6 +238,15 @@ class StreamOrderedMmFeaturePool:
         self._slot_generations = [0] * max_inflight_slices
         self._occupied: dict[int, PoolLease] = {}
         self._lock = threading.Lock()
+        # strictly ordered outside self._lock so CUDA polling never blocks allocators
+        self._recycle_lock = threading.Lock()
+        # dedicated stream + pinned mirror avoid default-stream barriers and GPU kernels
+        self._recycle_stream = torch.cuda.Stream(device=device_id)
+        self._control_words_host = torch.empty(
+            (max_inflight_slices, self.control_words_per_slot),
+            dtype=torch.int32,
+            pin_memory=True,
+        )
         self._recycle_interval = recycle_interval
         self._recycler_stop_event = threading.Event()
         self._recycle_thread = threading.Thread(
@@ -300,33 +316,68 @@ class StreamOrderedMmFeaturePool:
         if not self._occupied:
             return
         leases = list(self._occupied.values())
-        slot_indices = torch.tensor(
-            [lease.slot for lease in leases],
-            dtype=torch.long,
-            device=f"cuda:{self.device_id}",
+        row_count = max(lease.slot for lease in leases) + 1
+        words = (
+            self._control_words[:row_count].cpu().numpy()
+            if self._control_words.is_cuda
+            else self._control_words[:row_count].numpy()
         )
-        expected = torch.tensor(
-            [lease.generation for lease in leases],
-            dtype=torch.int32,
-            device=f"cuda:{self.device_id}",
-        ).unsqueeze(1)
-        completed = (
-            (self._control_words.index_select(0, slot_indices) == expected)
-            .all(dim=1)
-            .cpu()
-            .tolist()
-        )
-        for lease, is_complete in zip(leases, completed):
-            if is_complete:
+        released = False
+        for lease in leases:
+            if bool((words[lease.slot] == lease.generation).all()):
                 self._release_locked(lease)
-        self._merge_ranges_locked()
+                released = True
+        if released:
+            self._merge_ranges_locked()
+
+    def _recycle_ready_leases(self) -> None:
+        """Poll control words via copy-engine DMA off self._lock and the default stream."""
+        if self._recycle_lock is None or self._recycle_stream is None:
+            with self._lock:
+                self._recycle_ready_leases_locked()
+            return
+
+        with self._recycle_lock:
+            # 1. snapshot active leases briefly under allocator lock
+            with self._lock:
+                if not self._occupied:
+                    return
+                leases = tuple(self._occupied.values())
+
+            # 2. DMA active control-word prefix to pinned host without launching GPU kernels
+            row_count = max(lease.slot for lease in leases) + 1
+            host_view = self._control_words_host[:row_count]
+            with (
+                torch.cuda.device(self.device_id),
+                torch.cuda.stream(self._recycle_stream),
+            ):
+                host_view.copy_(self._control_words[:row_count], non_blocking=True)
+                self._recycle_stream.synchronize()
+
+            words = host_view.numpy()
+            completed = [
+                lease
+                for lease in leases
+                if bool((words[lease.slot] == lease.generation).all())
+            ]
+            if not completed:
+                return
+
+            # 3. release only leases still occupying their slot at the same generation
+            with self._lock:
+                released = False
+                for lease in completed:
+                    if self._occupied.get(lease.slot) == lease:
+                        self._release_locked(lease)
+                        released = True
+                if released:
+                    self._merge_ranges_locked()
 
     def _recycle_loop(self) -> None:
         torch.cuda.set_device(self.device_id)
         while not self._recycler_stop_event.is_set():
             try:
-                with self._lock, torch.cuda.device(self.device_id):
-                    self._recycle_ready_leases_locked()
+                self._recycle_ready_leases()
             except Exception:
                 logger.warning(
                     "%s multimodal pool recycle failed",
