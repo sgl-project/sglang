@@ -725,6 +725,20 @@ class InputMessageConstructionTestCase(CustomTestCase):
             eq((res.message.content, seen_ids[-1][-len(tail) :]), ("ok", tail))
 
 
+class Hy4DFlyResponsesSamplingTestCase(CustomTestCase):
+    def test_hy4_dfly_sampling_defaults_and_explicit_policy(self):
+        serving = make_serving()
+        serving.default_sampling_params = {"temperature": 0.9, "top_k": -1}
+        serving.tokenizer_manager.model_config.hf_config.architectures = [
+            "HYV4VLForConditionalGeneration"
+        ]
+        with get_context().override_server_args(speculative_algorithm="DFLY"):
+            for options, expected in [({}, (0, 1)), ({"temperature": 0.9}, (0.9, -1))]:
+                request = ResponsesRequest(model="x", input="answer", **options)
+                params = serving._turn_sampling_params(request, None)
+                self.assertEqual((params["temperature"], params["top_k"]), expected)
+
+
 class ResponseTemplateRequiredToolTestCase(CustomTestCase):
     # Every field is delimited, so the template gives no field to the JSON.
     TEMPLATE = {
@@ -1287,9 +1301,8 @@ class OutputItemsTestCase(CustomTestCase):
         serving.template_manager.chat_template_name = None
         tokenizer = serving.tokenizer_manager.tokenizer
         tokenizer.apply_chat_template.return_value = [4, 5, 6]
-        tokenize = OpenAIServingTokenize.__new__(OpenAIServingTokenize)
+        tokenize = OpenAIServingTokenize(serving.tokenizer_manager)
         tokenize.chat_serving = serving
-        tokenize.tokenizer_manager = serving.tokenizer_manager
 
         low = {"reasoning_effort": "low"}
         for defaults, template_kwargs, native_effort in (
@@ -1745,13 +1758,14 @@ def _browsing_serving(browser, *turns, stream=False):
     serving.use_harmony = True
     serving.supports_browsing = True
     serving.tool_server = _FakeToolServer(browser)
+    serving.tokenizer_manager.preferred_sampling_params = None
     remaining = list(turns)
 
     async def generate_request(adapted_request, raw_request=None):
         for chunk in _harmony_turn_chunks(remaining.pop(0), stream=stream):
             yield chunk
 
-    serving.tokenizer_manager.generate_request = generate_request
+    serving.tokenizer_manager.generate_request = Mock(side_effect=generate_request)
     return serving
 
 
@@ -1839,6 +1853,24 @@ def test_an_undispatched_tool_call_is_not_reported_as_completed():
         assert browser.calls == [], fields
 
 
+def test_harmony_continuation_spends_only_the_remaining_output_budget():
+    browser = _FakeBrowserTool()
+    call = _browser_call_ids("browser.search", {"query": "sglang"})
+    serving = _browsing_serving(browser, call, call)
+    serving.tokenizer_manager.preferred_sampling_params = {"min_new_tokens": len(call)}
+    request = _browse_request(max_output_tokens=2 * len(call))
+
+    response = asyncio.run(serving.create_responses(request))
+
+    assert response.status == "incomplete"
+    assert response.incomplete_details == {"reason": "max_output_tokens"}
+    continuation = serving.tokenizer_manager.generate_request.call_args.args[0]
+    assert continuation.sampling_params["max_new_tokens"] == len(call)
+    assert continuation.sampling_params["min_new_tokens"] == 0
+    assert response.output[-1].status == "failed"
+    assert browser.calls == ["browser.search"]
+
+
 def test_streaming_stops_at_max_tool_calls_without_claiming_completion():
     """max_tool_calls=1 against a model that searches and then opens a page:
     the second call never runs, so the stream must not report it completed."""
@@ -1869,13 +1901,13 @@ def test_streaming_stops_at_max_tool_calls_without_claiming_completion():
     assert browser.calls == ["browser.search"]
 
 
-def test_web_search_filters_are_rejected_instead_of_dropped():
-    """The built-in browser cannot honor filters.allowed_domains, so a request
-    carrying one must fail instead of searching the whole web."""
+@pytest.mark.parametrize(
+    "option, value",
+    [("filters", {"allowed_domains": ["sglang.io"]}), ("external_web_access", False)],
+)
+def test_harmony_rejects_unsupported_web_search_options(option, value):
     serving = _browsing_serving(_FakeBrowserTool())
-    request = _browse_request(
-        tools=[{"type": "web_search", "filters": {"allowed_domains": ["sglang.io"]}}]
-    )
+    request = _browse_request(tools=[{"type": "web_search", option: value}])
 
     response = asyncio.run(serving.create_responses(request))
 
@@ -1883,7 +1915,7 @@ def test_web_search_filters_are_rejected_instead_of_dropped():
     assert response.status_code == 400
     error = meteorjson.loads(response.body)["error"]
     assert error["param"] == "tools"
-    assert "filters" in error["message"]
+    assert option in error["message"]
 
 
 def test_responses_auto_tools_with_json_schema_composes_or_tag_and_guards_quoted_markers():
@@ -2083,6 +2115,32 @@ def test_web_tools_run_on_the_server_but_namespaced_calls_go_to_the_client(strea
     assert (call.name, call.model_extra["namespace"]) == ("web_search", "local")
     # Each tool result reaches the turn after it.
     assert "Hit" in rendered[1] and "Body" in rendered[2]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_serial_web_search_retry_completes(response_serving, stream):
+    """A second search refused for one turn can succeed on the next turn."""
+    serving = response_serving()
+    serving.tool_call_parser = "qwen"
+    search = AsyncMock(return_value={"results": []})
+    serving.web_search_backend = Mock(search=search)
+    call = '<tool_call>\n{"name":"web_search","arguments":{"query":"%s"}}\n</tool_call>'
+    # Three calls exceed the request budget of two, but only one runs this turn.
+    turns = iter(["\n".join(call % q for q in "abc"), call % "b", "done"])
+
+    async def generate(*args, **kwargs):
+        yield engine_chunk(next(turns), finish=True)
+
+    serving.tokenizer_manager.generate_request = generate
+    request = _browse_request(
+        stream=stream, parallel_tool_calls=False, max_tool_calls=2
+    )
+    response = asyncio.run(create_response_result(serving, request))
+
+    assert response.status == "completed"
+    assert [c.args[0] for c in search.await_args_list] == ["a", "b"]
+    assert response.output[1].status == "failed"
+    assert response.output[-1].content[0].text == "done"
 
 
 def test_unservable_web_tool_requests_fail_before_any_turn():
