@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
+    _OngoingBufferLoadBack,
     _StagedPrefetch,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
@@ -891,6 +892,52 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
         collector = cache.storage_metrics_collector
         collector.log_storage_prefetch_unfulfilled_tokens.assert_called_once_with(
             6, "unservable_prefix"
+        )
+
+    def test_try_finish_load_back_logs_at_debug_level(self):
+        """Per-request fill commit is hot-path telemetry and must not spam
+        INFO across every PP/TP/CP rank."""
+        cache, pipeline, _ = _staged_fixture()
+        cache._finish_storage_prefetch = Mock()
+        pipeline._free_staging_now = Mock()
+        pipeline.anchor_locked_tokens_ = 4
+        cache.cache_controller.prefetch_tokens_occupied = 12
+        load_back = _OngoingBufferLoadBack(
+            request=_REQ,
+            num_tokens=6,
+            occupied_tokens=6,
+            aux_xfers=[],
+            host_indices=torch.arange(6, dtype=torch.int64),
+            hash_values=[],
+            aux_device_releases=[],
+            device_indices=torch.arange(6, dtype=torch.int64),
+            load_transfers=[],
+            load_contexts=[],
+        )
+        pipeline.ongoing_buffer_load_back[1] = load_back
+        pipeline.ongoing_buffer_load_back[2] = load_back
+
+        logger_name = "sglang.srt.mem_cache.buffer_mode.pipeline"
+        with self.assertNoLogs(logger_name, level="INFO"):
+            self.assertTrue(pipeline.try_finish_load_back(1))
+
+        self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 6)
+        cache._finish_storage_prefetch.assert_called_once_with(
+            _REQ, fulfilled_tokens=6, reason=None
+        )
+
+        with self.assertLogs(logger_name, level="DEBUG") as cm:
+            self.assertTrue(pipeline.try_finish_load_back(2))
+
+        self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 0)
+        self.assertTrue(
+            any(
+                "DEBUG:" in entry
+                and "HiCache prefetch fill committed req=r filled=6 occupied=0 locked=4"
+                in entry
+                for entry in cm.output
+            ),
+            cm.output,
         )
 
 

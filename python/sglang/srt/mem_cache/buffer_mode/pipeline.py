@@ -2371,7 +2371,7 @@ class BufferModePipeline:
             self._stream.finish_load_back(f)
             return True
 
-        logger.info(
+        logger.debug(
             "HiCache prefetch fill committed req=%s filled=%d occupied=%d locked=%d",
             f.request.rid,
             f.num_tokens,
