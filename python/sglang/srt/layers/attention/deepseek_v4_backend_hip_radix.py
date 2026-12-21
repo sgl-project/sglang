@@ -963,6 +963,9 @@ class DeepseekV4HipRadixBackend(
             from sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache import dispatch
 
             logger.info("MXFP4 KV attention: %s", dispatch.describe())
+            # Bound once here so the FP8 C1/C2 path keeps the plain base aliases.
+            self._low_ratio_compress_fused = self._native_low_ratio_compress_fused
+            self._low_ratio_write_group = self._native_low_ratio_write_group
         # The C4 state ring is addressed per SWA page, so a page holds whole windows.
         assert self.token_to_kv_pool.swa_page_size % SWA_WINDOW == 0
         self.hisparse_coordinator = model_runner.hisparse_coordinator
@@ -3841,7 +3844,7 @@ class DeepseekV4HipRadixBackend(
                 f"low-ratio indexer for {forward_batch.forward_mode} on HIP"
             )
 
-    def _low_ratio_compress_fused(
+    def _native_low_ratio_compress_fused(
         self,
         layer,
         x,
@@ -3853,18 +3856,6 @@ class DeepseekV4HipRadixBackend(
         projected=None,
         compressor_ops=None,
     ) -> None:
-        if not getattr(self.token_to_kv_pool, "is_native_mxfp4", False):
-            return DeepseekV4AttnBackend._low_ratio_compress_fused(
-                self,
-                layer,
-                x,
-                req,
-                pos,
-                draft_len=draft_len,
-                extend_offsets=extend_offsets,
-                projected=projected,
-                compressor_ops=compressor_ops,
-            )
         # Plugin compressor ops store FP8 rows, so native rows keep the stock kernels.
         mxfp4_backend_hip.low_ratio_compress_fused(
             pool=self.token_to_kv_pool,
@@ -3878,18 +3869,9 @@ class DeepseekV4HipRadixBackend(
             projected=projected,
         )
 
-    def _low_ratio_write_group(
+    def _native_low_ratio_write_group(
         self, layer, pooled, slots, group_pos, *, fuse_index_store=False
     ) -> None:
-        if not getattr(self.token_to_kv_pool, "is_native_mxfp4", False):
-            return DeepseekV4AttnBackend._low_ratio_write_group(
-                self,
-                layer,
-                pooled,
-                slots,
-                group_pos,
-                fuse_index_store=fuse_index_store,
-            )
         mxfp4_backend_hip.low_ratio_write_group(
             pool=self.token_to_kv_pool,
             layer=layer,

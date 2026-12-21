@@ -195,25 +195,19 @@ class TestDSV41MXFP4PoolGraph(CustomTestCase):
             )
 
     def test_real_hip_attention_uses_tail_metadata_and_replayed_holes(self):
-        """A trimmed query batch uses selected metadata, not the full FB's first rows.
+        """A trimmed query batch attends with its selected rows' metadata.
 
         TP2/EP1 has no num_token_non_padded scalar. Ragged verify may also have
         internal raw-location-zero holes, so a prefix count is insufficient.
         All sparse indices and positions remain valid while those holes move.
         """
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
-        from sglang.srt.layers.attention.deepseek_v4_backend import LateLayerTail
         from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
-            DeepseekV4HipRadixBackend,
             DSV4AttnMetadata,
-            DSV4Metadata,
         )
-        from sglang.srt.layers.radix_attention import RadixAttention
+        from sglang.srt.layers.attention.dsv4 import mxfp4_backend_hip
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-        from sglang.srt.model_executor.forward_batch_info import (
-            ForwardBatch,
-            ForwardMode,
-        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
         from sglang.srt.runtime_context import get_context
 
         override = get_context().override_server_args(
@@ -283,50 +277,25 @@ class TestDSV41MXFP4PoolGraph(CustomTestCase):
         )
         core.c2_sparse_page_indices = indices.clone()
         core.c2_sparse_topk_lengths = lengths.clone()
-        metadata = DSV4Metadata(core_attn_metadata=core, indexer_metadata=None)
-        metadata.late_layer_tail = LateLayerTail(
-            token_indices=selected,
-            positions=positions,
-            extend_seq_lens=torch.tensor([2, 2], dtype=torch.int32, device="cuda"),
-            extend_seq_lens_cpu=[2, 2],
-            swa_out_cache_loc=raw_locations.int(),
-        )
-        backend = object.__new__(DeepseekV4HipRadixBackend)
-        backend.mtp_enabled = False
-        backend.token_to_kv_pool = pool
-        backend.forward_metadata = metadata
-        backend.softmax_scale = 512**-0.5
-        layer = RadixAttention(2, 512, backend.softmax_scale, 1, 3)
-        fb = ForwardBatch(
-            forward_mode=ForwardMode.EXTEND,
-            batch_size=2,
-            input_ids=torch.zeros(8, dtype=torch.int64, device="cuda"),
-            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64, device="cuda"),
-            seq_lens=torch.tensor([4, 4], dtype=torch.int32, device="cuda"),
-            out_cache_loc=full_locations,
-            seq_lens_sum=8,
-            positions=full_positions,
-        )
-        self.assertIsNone(fb.num_token_non_padded)
         q = torch.zeros((4, 2, 512), dtype=torch.bfloat16, device="cuda")
-        kv = torch.zeros((4, 512), dtype=torch.bfloat16, device="cuda")
         sink = torch.full((2,), 0.6931471805599453, device="cuda")
         freqs = torch.tensor(
             [[1, 0], [1, 0], [1, 0], [0, 1], [1, 0], [-1, 0], [1, 0], [0, -1]],
             dtype=torch.float32,
             device="cuda",
         ).repeat(1, 32)
+        mode = ForwardMode.EXTEND
 
         def attend():
-            return backend._forward_attention(
-                q,
-                kv,
-                kv,
-                layer,
-                fb,
+            return mxfp4_backend_hip.forward_mxfp4_attention(
+                q=q,
+                pool=pool,
+                core_attn_metadata=core,
+                layer_id=3,
                 compress_ratio=2,
-                save_kv_cache=False,
+                is_prefill=mode.is_extend_without_speculative(),
                 attn_sink=sink,
+                softmax_scale=512**-0.5,
                 inv_rope=(freqs, positions),
             )
 
@@ -336,7 +305,6 @@ class TestDSV41MXFP4PoolGraph(CustomTestCase):
         expected_live[3, :, 448::2] = -1
         # Separate public phases share the same metadata/lifetime contract.
         for mode in (ForwardMode.EXTEND, ForwardMode.TARGET_VERIFY):
-            fb.forward_mode = mode
             attend()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -361,7 +329,7 @@ class TestDSV41MXFP4PoolGraph(CustomTestCase):
 )
 class TestDSV41HipLegacyDelegation(CustomTestCase):
     def test_non_native_compressor_uses_real_base_implementation(self):
-        """A legacy C1 write and grouped finish reach both borrowed base methods."""
+        """FP8 C1/C2 writes use the base methods as plain class aliases."""
         from types import SimpleNamespace
 
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
@@ -377,6 +345,11 @@ class TestDSV41HipLegacyDelegation(CustomTestCase):
         from sglang.srt.runtime_context import get_context
 
         self.assertNotIn(DeepseekV4AttnBackend, DeepseekV4HipRadixBackend.__mro__)
+        for name in ("_low_ratio_compress_fused", "_low_ratio_write_group"):
+            self.assertIs(
+                getattr(DeepseekV4HipRadixBackend, name),
+                getattr(DeepseekV4AttnBackend, name),
+            )
         override = get_context().override_server_args(page_size=64)
         override.install()
         self.addCleanup(override.restore)
@@ -426,11 +399,12 @@ class TestDSV41HipLegacyDelegation(CustomTestCase):
             rope_head_dim=64,
         )
         raw_out_loc = torch.tensor([64], dtype=torch.int64, device="cuda")
-        backend = object.__new__(DeepseekV4HipRadixBackend)
-        backend.token_to_kv_pool = LegacyPool()
-        backend.forward_metadata = SimpleNamespace(
-            core_metadata=SimpleNamespace(
-                raw_out_loc=raw_out_loc, c1_out_loc=raw_out_loc
+        backend = SimpleNamespace(
+            token_to_kv_pool=LegacyPool(),
+            forward_metadata=SimpleNamespace(
+                core_metadata=SimpleNamespace(
+                    raw_out_loc=raw_out_loc, c1_out_loc=raw_out_loc
+                ),
             ),
         )
         values = torch.randn(1, 512, device="cuda", dtype=torch.bfloat16)
@@ -450,7 +424,9 @@ class TestDSV41HipLegacyDelegation(CustomTestCase):
         )
         page_sentinel = torch.full_like(cache[0], 0xA5)
         self.assertIsNone(
-            backend._low_ratio_compress_fused(layer, values, req, positions)
+            DeepseekV4HipRadixBackend._low_ratio_compress_fused(
+                backend, layer, values, req, positions
+            )
         )
         self.assertTrue(torch.equal(cache, legacy_cache))
         self.assertTrue(torch.equal(cache[0], page_sentinel))
@@ -460,7 +436,9 @@ class TestDSV41HipLegacyDelegation(CustomTestCase):
         pooled = torch.randn(1, 512, device="cuda", dtype=torch.bfloat16)
         backend.token_to_kv_pool.layout = KVLayout.V41_FP4
         self.assertIsNone(
-            backend._low_ratio_write_group(layer, pooled, slots, positions)
+            DeepseekV4HipRadixBackend._low_ratio_write_group(
+                backend, layer, pooled, slots, positions
+            )
         )
         self.assertEqual(len(grouped), 1)
         layer_id, loc, finished, stored_freqs = grouped[0]
