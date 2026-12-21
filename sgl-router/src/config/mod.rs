@@ -98,10 +98,6 @@ impl Config {
         }
         match &self.discovery {
             DiscoveryBackend::StaticUrls(s) => {
-                ensure!(
-                    !s.urls.is_empty(),
-                    "discovery.static_urls.urls must be a non-empty list"
-                );
                 // Normalize URLs before deduplication so trailing slashes cannot register a worker twice.
                 let mut seen = std::collections::HashSet::new();
                 for raw in &s.urls {
@@ -340,9 +336,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_static_urls_list() {
-        let err = cfg("qwen3", &[]).validate().unwrap_err().to_string();
-        assert!(err.contains("non-empty"), "got: {err}");
+    fn accepts_empty_static_urls_list() {
+        cfg("qwen3", &[]).validate().unwrap();
     }
 
     #[test]

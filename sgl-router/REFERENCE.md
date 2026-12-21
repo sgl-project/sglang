@@ -228,7 +228,12 @@ client sent. The router picks the first of these that applies:
 
 1. A hash of the sticky routing key or session id, so a conversation keeps
    its rank and router replicas agree.
-2. The rank with the deepest cached prefix in the local KV tree.
+2. The rank with the deepest cached prefix in the local KV tree. Under
+   `--policy cache_aware`, a rank's prefix counts only when it passes the
+   same hit thresholds worker selection uses
+   (`--cache-affinity-min-matched-tokens`, default 1024, and
+   `--cache-affinity-min-match-ratio`), so a short shared system or tool
+   preamble does not pin every new session onto the one rank that holds it.
 3. The rank with the fewest requests this router has in flight on it; with
    `--dp-rank-policy round_robin`, the worker's ranks in turn; or with
    `--dp-rank-policy least_tokens`, the rank expected to hold the fewest KV
