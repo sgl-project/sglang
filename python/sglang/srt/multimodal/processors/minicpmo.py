@@ -64,6 +64,14 @@ class MiniCPMOMultimodalProcessor(MiniCPMV4_7MultimodalProcessor):
     async def process_mm_data_async(
         self, image_data, audio_data, input_text, request_obj, **kwargs
     ):
+        video_data = getattr(request_obj, "video_data", None) or kwargs.get(
+            "video_data"
+        )
+        if video_data:
+            raise ValueError(
+                "MiniCPM-o5 video input is not supported yet; "
+                f"received {len(video_data)} video item(s)."
+            )
         return await super().process_mm_data_async(
             image_data,
             audio_data,
@@ -80,11 +88,7 @@ class MiniCPMOMultimodalProcessor(MiniCPMV4_7MultimodalProcessor):
     ) -> str:
         h0, w0 = tgt_sizes[0]
         n_src = (h0 * w0) // pad_divisor
-        out = (
-            self.image_start_token
-            + self._PAD_TOKEN * n_src
-            + self.image_end_token
-        )
+        out = self.image_start_token + self._PAD_TOKEN * n_src + self.image_end_token
         if len(tgt_sizes) > 1 and grid and grid[0] > 0 and grid[1] > 0:
             grid_y, grid_x = int(grid[0]), int(grid[1])
             h_s, w_s = tgt_sizes[1]
@@ -110,16 +114,58 @@ class MiniCPMOMultimodalProcessor(MiniCPMV4_7MultimodalProcessor):
         return f"{self.image_id_start_token}{index}{self.image_id_end_token}{body}"
 
     def _splice_expansions(self, prompt, image_expansions, video_expansions):
-        image_expansions = list(image_expansions)
-        index = 0
-        while index < len(image_expansions) and self._IMAGE_MARKER in prompt:
-            prompt = prompt.replace(self._IMAGE_MARKER, image_expansions[index], 1)
-            index += 1
+        prefix, suffix = self._IMAGE_MARKER.split(self.image_token)
+        for expansion in image_expansions:
+            pos = prompt.find(self.image_token)
+            if pos < 0:
+                break
+            start, end = pos, pos + len(self.image_token)
+            if (
+                start >= len(prefix)
+                and prompt[start - len(prefix) : start] == prefix
+                and prompt[end : end + len(suffix)] == suffix
+            ):
+                start -= len(prefix)
+                end += len(suffix)
+            prompt = prompt[:start] + expansion + prompt[end:]
         for expansion in video_expansions:
             if self.video_token not in prompt:
                 break
             prompt = prompt.replace(self.video_token, expansion, 1)
         return prompt
+
+    def _find_pad_runs(self, input_ids, pad_token_id):
+        """Pad runs inside ``<image>...</image>`` / ``<slice>...</slice>`` only."""
+        bounds = []
+        for start_id, end_id in (
+            (self.image_start_id, self.image_end_id),
+            (self.slice_start_id, self.slice_end_id),
+        ):
+            if start_id is None or end_id is None:
+                continue
+            bounds.extend(self.get_mm_items_offset_by_pair(input_ids, start_id, end_id))
+        runs = []
+        for start, end in sorted(bounds):
+            if end < start:
+                continue
+            pad_indices = (
+                (input_ids[start : end + 1] == pad_token_id)
+                .nonzero()
+                .flatten()
+                .tolist()
+            )
+            if not pad_indices:
+                continue
+            run_start = pad_indices[0]
+            prev = pad_indices[0]
+            for index in pad_indices[1:]:
+                if index == prev + 1:
+                    prev = index
+                    continue
+                runs.append((start + run_start, start + prev))
+                run_start = prev = index
+            runs.append((start + run_start, start + prev))
+        return runs
 
 
 __all__ = ["MiniCPMOMultimodalProcessor"]

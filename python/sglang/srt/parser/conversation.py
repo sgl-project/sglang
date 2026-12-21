@@ -1222,14 +1222,23 @@ def match_minicpm(model_path: str):
         return None
     # MiniCPM-o5 shares model_type "minicpmo" with 2.6/4.5 but ships the
     # Qwen3.5-style chat_template.jinja (enable_thinking, <|image_pad|>).
+    raw_version = config.get("version")
+    try:
+        version = (
+            tuple(int(part) for part in str(raw_version).split("."))
+            if raw_version is not None
+            else None
+        )
+    except ValueError:
+        version = None
     if model_type == "minicpmo" and (
         config.get("text_model_type") == "qwen3_5_moe_text"
-        or str(config.get("version")) in ("4.6", "4.7")
+        or (version is not None and version >= (4, 6))
     ):
         return None
     # For HF-hub paths (where config.json isn't on local disk yet), fall back
     # to a path-version check: exclude 4.6 and later, match only legacy 2.x/4.0/4.5.
-    if re.search(r"minicpm-(v|o)-(4[._][67]|5)", model_path, re.IGNORECASE):
+    if re.search(r"minicpm-(v|o)-?(4[._][67]|5)", model_path, re.IGNORECASE):
         return None
     # 4.5 shares model_type "minicpmv" with 2.6 and 4.0; its config says version 4.5.
     if (model_type == "minicpmv" and str(config.get("version")) == "4.5") or re.search(

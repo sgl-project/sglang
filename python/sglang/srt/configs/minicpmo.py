@@ -203,11 +203,7 @@ class MiniCPMOConfig(PretrainedConfig):
             WhisperConfig,
             drop_keys=("_attn_implementation_autoset",),
         )
-        self.tts_config = (
-            PretrainedConfig()
-            if tts_config is None
-            else PretrainedConfig(**tts_config)
-        )
+        self.tts_config = _sub_config(tts_config, PretrainedConfig, drop_keys=())
         self.slice_config = (
             MiniCPMVSliceConfig(max_slice_nums=1)
             if slice_config is None

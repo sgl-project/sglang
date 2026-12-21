@@ -1788,15 +1788,25 @@ class MiniCPMO4_5(MiniCPMBaseModel):
                 weight_loader(param, loaded_weight)
 
 
+_MINICPMO5_SKIP_WEIGHT_PREFIXES = ("apm.", "audio_projection_layer.", "tts.")
+
+
 class MiniCPMO5(MiniCPMV4_7):
     """MiniCPM-o5 vision-language path.
 
     Runs the MiniCPM-V 4.6/4.7 vision stack (SigLIP + mid-ViT window merger +
     MLP merger) and Qwen3.5 hybrid MoE LLM with canvas M-RoPE. The checkpoint
     uses the 4.7 weight layout (``llm.model.`` / ``vpm.`` / ``vit_merger.`` /
-    ``resampler.``). Audio/TTS weights are not loaded yet; the base loader
-    skips keys that have no parameter.
+    ``resampler.``); audio/TTS weights are skipped before the base loader
+    buffers vision weights.
     """
+
+    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+        return super().load_weights(
+            (name, weight)
+            for name, weight in weights
+            if not name.startswith(_MINICPMO5_SKIP_WEIGHT_PREFIXES)
+        )
 
 
 class MiniCPMO:
