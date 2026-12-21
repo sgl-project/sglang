@@ -8,10 +8,12 @@ from unittest import mock
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from sglang.kernels.ops.quantization import fp8_kernel
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import dsa_indexer, dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.dsa_indexer import _IndexerTpSplit
 from sglang.srt.layers.attention.dsa.dsa_indexer_hip import (
+    FlyDSLLogitsInputs,
     tp_split_gather_topk,
     tp_split_topk_rows,
 )
@@ -694,11 +696,152 @@ class TestGetTopkRaggedTpSplitGfx942(CustomTestCase):
         self.assertEqual(ran.all_gathers, [[TP * 43]] * TP)
 
 
+FNUZ = torch.float8_e4m3fnuz  # gfx942's fp8: act_quant's queries, the pool's index-K
+
+
+def _kernel_stand_in(name, calls):
+    """An aiter fp8_mqa_logits stand-in for [rows, heads, head_dim] fp8 queries:
+    _fake_fp8_mqa_logits's scores inside each row's key window and NaN outside it,
+    where clean_logits=False leaves them unspecified; records (kernel, rows)."""
+
+    def kernel(q, kv, scale, weights, ks, ke, *, clean_logits):
+        assert not clean_logits
+        calls.append((name, len(q)))
+        # a row's id, the integer _fake_fp8_mqa_logits scores: its query's first byte
+        row_ids = q.view(torch.uint8)[:, :1, :1].long()
+        scores = _fake_fp8_mqa_logits(
+            row_ids, kv, scale, weights, ks, ke, clean_logits=clean_logits
+        )
+        keys = torch.arange(len(kv))
+        return scores.where((keys >= ks[:, None]) & (keys < ke[:, None]), torch.nan)
+
+    return kernel
+
+
+class TestGetTopkRaggedFlyDSLGfx942(CustomTestCase):
+    def _prefill(
+        self,
+        built=True,
+        k_fnuz=True,
+        weights_dtype=torch.float32,
+        weights_stride=1,
+        windows_dtype=torch.int32,
+    ):
+        """An Indexer told to build FlyDSL, as a GLM model tells it at load on gfx942
+        (the build answers ``built``), then the ragged extend scored whole and split
+        across the TP ranks: the builds asked for, each pass's kernel calls and top-k."""
+        calls = []
+        warmup = mock.Mock(return_value=built)
+        inputs, pool = _ragged_extend_inputs([(RAGGED_CACHED, RAGGED_NEW)])
+        with (
+            published_topology(tp_size=TP),
+            forward_context(
+                ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
+            ),
+            mock.patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=False
+            ),
+            mock.patch.object(dsa_indexer, "is_cp_active", return_value=False),
+        ):
+            indexer = _indexer(None)  # built before the platform is faked
+            with (
+                # bound at import on gfx950 and on gfx942 with aiter only
+                mock.patch.object(
+                    dsa_indexer, "dsa_indexer_hip", dsa_indexer_hip, create=True
+                ),
+                mock.patch.object(fp8_kernel, "fp8_dtype", FNUZ),
+                mock.patch.object(
+                    dsa_indexer_hip, "warmup_flydsl_prefill_logits", warmup
+                ),
+            ):
+                indexer.build_flydsl_prefill_logits()
+            # queries and head weights of the indexer's shape, as gfx942 makes them
+            queries = torch.zeros(
+                RAGGED_NEW, indexer.n_heads, indexer.head_dim, dtype=torch.uint8
+            )
+            queries[:, 0, 0] = torch.arange(1, RAGGED_NEW + 1)
+            inputs["q_fp8"] = queries.view(FNUZ).as_subclass(_OnDevice0)
+            inputs["weights"] = torch.ones(
+                RAGGED_NEW, indexer.n_heads * weights_stride, 1, dtype=weights_dtype
+            )[:, ::weights_stride]
+            ks, ke = inputs["metadata"].get_indexer_kvcache_range()
+            inputs["metadata"].get_indexer_kvcache_range = lambda: (
+                ks.to(windows_dtype),
+                ke.to(windows_dtype),
+            )
+            with (
+                _gfx942_with_aiter(_kernel_stand_in("triton", calls)),
+                mock.patch.object(dsa_indexer, "_is_fp8_fnuz", k_fnuz),
+                mock.patch.object(
+                    dsa_indexer_hip,
+                    "_prefill_mqa_logits_fn",
+                    lambda: _kernel_stand_in("flydsl", calls),
+                ),
+            ):
+                whole_topk = indexer._get_topk_ragged(**inputs)
+                whole = calls.copy()
+                indexer.tp_split_min_rows = 64  # the extend has 101 rows
+                wire = _wire(TP)
+                # every rank sends its slots, then every rank gathers
+                for _ in range(2):
+                    calls.clear()
+                    rank_topks = []
+                    for rank in range(TP):
+                        with get_parallel().override(
+                            tp_rank=rank,
+                            attn_tp_rank=rank,
+                            attn_tp_group=_WireTpGroup(wire=wire, rank_in_group=rank),
+                        ):
+                            rank_topks.append(indexer._get_topk_ragged(**inputs))
+        return warmup.call_args_list, whole, calls, whole_topk, rank_topks
+
+    def test_prefill_scores_with_flydsl_only_as_built_at_load(self):
+        """build_flydsl_prefill_logits builds FlyDSL for what the dense scoring call
+        gets; a whole and a TP-split prefill then score with it and gather one top-k,
+        and score with Triton when the build was refused or a call is not as built."""
+        build = mock.call(
+            inputs=FlyDSLLogitsInputs(
+                num_heads=4, head_dim=128, q_dtype=FNUZ, kv_dtype=FNUZ
+            ),
+            clean_logits=False,
+        )
+        cases = [
+            ("built", dict(), "flydsl"),
+            ("build_refused", dict(built=False), "triton"),
+            # the pool's index-K viewed as e4m3fn
+            ("keys_not_as_built", dict(k_fnuz=False), "triton"),
+            ("weights_not_fp32", dict(weights_dtype=torch.float64), "triton"),
+            ("weights_not_contiguous", dict(weights_stride=2), "triton"),
+            ("windows_not_int32", dict(windows_dtype=torch.int64), "triton"),
+        ]
+        for case, facts, kernel in cases:
+            with self.subTest(case=case):
+                builds, whole, split, whole_topk, rank_topks = self._prefill(**facts)
+                self.assertEqual(builds, [build])
+                self.assertEqual(whole, [(kernel, RAGGED_NEW)])
+                self.assertEqual({call[0] for call in split}, {kernel})
+                self.assertEqual(
+                    sum(rows for _, rows in split),
+                    RAGGED_NEW,
+                    f"every row is scored once, got {split}",
+                )
+                # a real top-k of the scores in the windows: min(keys seen, TOPK) picks
+                picks = (whole_topk >= 0).sum(1)
+                self.assertEqual(picks.tolist(), ROW_NUM_KEYS.clamp(max=TOPK).tolist())
+                for rank, topk in enumerate(rank_topks):
+                    self.assertTrue(torch.equal(topk, whole_topk), f"rank {rank}")
+
+
 # the real Indexer's rotary embedding takes get_rope_cpu here, which needs rope_scaling
 class _StubIndexer(torch.nn.Module):
-    def __init__(self, **kwargs):
+    # the real build, on the two fields it reads
+    build_flydsl_prefill_logits = dsa_indexer.Indexer.build_flydsl_prefill_logits
+
+    def __init__(self, index_n_heads, index_head_dim, **kwargs):
         super().__init__()
         self.tp_split_min_rows = None
+        self.n_heads, self.head_dim = index_n_heads, index_head_dim
+        self._flydsl_logits_inputs = None
 
 
 # IndexerKPool has no row split, so no tp_split_min_rows either
@@ -728,6 +871,13 @@ class TestGlmDsaDefaultsTheSplitOnGfx942(CustomTestCase):
         with (
             mock.patch.object(deepseek_v2, "_use_aiter_gfx942", gfx942),
             mock.patch.object(deepseek_v2, "dsa_indexer_cls", lambda: _StubIndexer),
+            # bound at import on gfx950 and on gfx942 with aiter only
+            mock.patch.object(
+                dsa_indexer, "dsa_indexer_hip", dsa_indexer_hip, create=True
+            ),
+            mock.patch.object(
+                dsa_indexer_hip, "warmup_flydsl_prefill_logits", return_value=True
+            ),
             mock.patch.object(deepseek_v2, "IndexerKPool", _StubIndexerKPool),
             mock.patch.object(deepseek_v2, "get_rope_wrapper", lambda *a, **k: None),
         ):
@@ -752,6 +902,23 @@ class TestGlmDsaDefaultsTheSplitOnGfx942(CustomTestCase):
         self.assertEqual(self._min_rows("GlmMoeDsaForCausalLM"), 64)
         # the NextN draft head builds its own indexer through the same layer class
         self.assertEqual(self._min_rows("GlmMoeDsaForCausalLMNextN", is_nextn=True), 64)
+
+    def _flydsl_inputs(self, arch, **kwargs):
+        return self._indexer_of(arch, **kwargs)._flydsl_logits_inputs
+
+    def test_only_glm_dsa_on_gfx942_builds_flydsl_prefill_logits(self):
+        built = FlyDSLLogitsInputs(
+            num_heads=4,
+            head_dim=128,
+            q_dtype=fp8_kernel.fp8_dtype,
+            kv_dtype=fp8_kernel.fp8_dtype,
+        )
+        self.assertEqual(self._flydsl_inputs("GlmMoeDsaForCausalLM"), built)
+        # the NextN draft head builds its own indexer through the same layer class
+        nextn = self._flydsl_inputs("GlmMoeDsaForCausalLMNextN", is_nextn=True)
+        self.assertEqual(nextn, built)
+        self.assertIsNone(self._flydsl_inputs("DeepseekV32ForCausalLM"))
+        self.assertIsNone(self._flydsl_inputs("GlmMoeDsaForCausalLM", gfx942=False))
 
     def test_other_models_other_platforms_and_kpool_set_nothing(self):
         self.assertIsNone(self._min_rows("DeepseekV32ForCausalLM"))

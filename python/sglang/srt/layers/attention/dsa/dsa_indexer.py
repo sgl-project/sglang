@@ -214,6 +214,7 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.runner import get_is_capture_mode
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.dsa.dsa_indexer_hip import FlyDSLLogitsInputs
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
 
@@ -355,6 +356,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     rocm_nope_prologue = None
     # gfx950 prefill top-k without the logits matrix (filter_topk_usable)
     _filter_topk = False
+    # gfx942: the prefill logits inputs FlyDSL is built for at load; None: Triton
+    _flydsl_logits_inputs: Optional[FlyDSLLogitsInputs] = None
     # One measured budget per device for the process lifetime.
     _mqa_logits_budget_bytes: Dict[int, int] = {}
 
@@ -791,6 +794,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     @property
     def _indexer_cos_sin_cache(self) -> torch.Tensor:
         return self.rotary_emb.cos_sin_cache
+
+    def build_flydsl_prefill_logits(self) -> None:
+        """gfx942 with aiter: build AITER's FlyDSL fp8_mqa_logits for the ragged
+        prefill's scoring call; Triton keeps it when the build is refused or fails."""
+        self._flydsl_logits_inputs = dsa_indexer_hip.dense_flydsl_logits_inputs(
+            num_heads=self.n_heads, head_dim=self.head_dim
+        )
 
     def prepare_merged_k_gate(self) -> None:
         # Post-load, before graph capture: the bf16-head-gate decode reads x once
@@ -2365,6 +2375,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             ),
             rocm=_is_hip,
         )
+        flydsl_logits_fn = None
+        if self._flydsl_logits_inputs is not None:
+            # asked once: a row slice keeps the dtypes and the contiguity;
+            # None for rows other than built for at load, which keep Triton
+            flydsl_logits_fn = dsa_indexer_hip.flydsl_prefill_logits_fn(
+                inputs=self._flydsl_logits_inputs,
+                q=q_fp8,
+                kv=kv_fp8[0],
+                weights=weights,
+                ks=ks,
+                ke=ke,
+            )
 
         if not need_chunk and not split and tp_split is None:
             assert q_fp8[:q_offset].shape[0] != 0
@@ -2382,7 +2404,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     # transform masks invalid positions via ks/ke/lengths, so the
                     # -inf pre-fill of the [tokens x seq_len_kv] logits buffer is
                     # redundant and grows quadratically with context length.
-                    logits = fp8_mqa_logits(
+                    logits = (flydsl_logits_fn or fp8_mqa_logits)(
                         q_fp8[:q_offset],
                         kv,
                         scale,
@@ -2490,7 +2512,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
                     kv, scale = kv_fp8
                     # clean_logits=False: topk transform handles masking (see above)
-                    logits_chunk = fp8_mqa_logits(
+                    logits_chunk = (flydsl_logits_fn or fp8_mqa_logits)(
                         q_fp8[start:end],
                         kv,
                         scale,

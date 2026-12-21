@@ -2593,6 +2593,9 @@ class DeepseekV2AttentionMLA(
                     # MI300X, GLM-5.3 TP8, 100k keys: level at 250 rows, 3.6x at 6,000;
                     # 64 is Kimi-K3's gfx950 value, not tuned below 250 rows
                     self.indexer.tp_split_min_rows = 64
+                    # same setup: FlyDSL scores a rank's 750 rows in 1.05 ms, Triton in
+                    # 2.75; the first token of 18,000 new ones comes at 1.33 s, not 1.85
+                    self.indexer.build_flydsl_prefill_logits()
 
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,

@@ -813,6 +813,22 @@ def kpool_flydsl_logits_inputs(
     return inputs if built else None
 
 
+def dense_flydsl_logits_inputs(
+    *, num_heads: int, head_dim: int
+) -> Optional[FlyDSLLogitsInputs]:
+    """gfx942: the dense indexer's prefill logits inputs, built for FlyDSL now;
+    None when the build is refused or fails (the indexer keeps Triton)."""
+    from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+
+    # as Indexer._get_topk_ragged gets them: act_quant's queries, K viewed as fp8_dtype
+    inputs = FlyDSLLogitsInputs(
+        num_heads=num_heads, head_dim=head_dim, q_dtype=fp8_dtype, kv_dtype=fp8_dtype
+    )
+    # clean_logits=False, as the dense call asks: its top-k masks outside the windows
+    built = warmup_flydsl_prefill_logits(inputs=inputs, clean_logits=False)
+    return inputs if built else None
+
+
 def flydsl_prefill_logits_fn(
     *,
     inputs: FlyDSLLogitsInputs,

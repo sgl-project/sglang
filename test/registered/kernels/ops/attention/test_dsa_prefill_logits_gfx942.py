@@ -1,5 +1,6 @@
-"""gfx942 DSA prefill indexer logits: AITER's FlyDSL fp8_mqa_logits,
-built when the k-pool indexer is constructed, against the Triton kernel it replaces."""
+"""gfx942 DSA prefill indexer logits: AITER's FlyDSL fp8_mqa_logits, built at load
+for the k-pool indexer and for the dense one of GLM-5.x, against the Triton kernel
+it replaces."""
 
 import contextlib
 import sys
@@ -10,16 +11,19 @@ import pytest
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
-from sglang.srt.layers.attention.dsa import dsa_indexer_kpool
+from sglang.srt.layers.attention.dsa import dsa_indexer, dsa_indexer_kpool
+from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.attention.dsa.dsa_indexer_hip import FlyDSLLogitsInputs
 from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_gfx942_supported
+from sglang.srt.utils.aiter import use_aiter_gfx942
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import published_topology
 
 # backend-specific: the gfx942 (MI300X) build of AITER's FlyDSL fp8_mqa_logits.
-register_amd_ci(est_time=35, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=40, stage="base-b", runner_config="1-gpu-small-amd")
 
 HEADS, HEAD_DIM, TOPK = 32, 128, 2048
 HIDDEN, Q_LORA = 4096, 1024
@@ -71,10 +75,10 @@ def _queries_and_weights(indexer, rows: int, seed: int):
     return q_fp8, weights
 
 
-def _keys(keys: int, seed: int):
+def _keys(keys: int, seed: int, dtype: torch.dtype = FN):
     """Index K bytes and their scales, as a pool hands them out."""
     gen = torch.Generator().manual_seed(seed)
-    k_fp8 = (torch.randn(keys, HEAD_DIM, generator=gen) * 0.5).cuda().to(FN)
+    k_fp8 = (torch.randn(keys, HEAD_DIM, generator=gen) * 0.5).cuda().to(dtype)
     return k_fp8.view(torch.uint8), (torch.rand(keys, generator=gen) * 0.05).cuda()
 
 
@@ -218,6 +222,134 @@ def test_kpool_indexer_scores_prefill_with_its_load_time_flydsl_build(
     window = _window(keys, ks, ke)
     assert bool(torch.isneginf(got[~window]).all())
     _assert_scores_match(got, ref, window)
+
+
+def _dense_windows(requests):
+    """The dense plan's key windows for requests of (cached, new) tokens in one batch:
+    a request's keys follow the one before, and a row sees the tokens up to its own."""
+    ks, ke, keys_before = [], [], 0
+    for cached, new in requests:
+        ks.append(torch.full((new,), keys_before))
+        ke.append(keys_before + cached + 1 + torch.arange(new))
+        keys_before += cached + new
+    return torch.cat(ks).int().cuda(), torch.cat(ke).int().cuda(), keys_before
+
+
+def _dense_logits(
+    *, indexer, requests, q_fp8, weights, k_u8, k_scale, ks, ke, chunk_rows
+):
+    """The logits Indexer's ragged prefill hands its top-k,
+    scored in one call or in chunks of ``chunk_rows`` rows."""
+    keys = k_u8.shape[0]
+    seq_lens = torch.tensor([cached + new for cached, new in requests])
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        seq_lens_cpu=seq_lens,
+        extend_seq_lens_cpu=[new for _, new in requests],
+    )
+    scored = []
+
+    def topk(logits, topk, **kwargs):
+        scored.append(logits.clone())
+        return torch.zeros(logits.shape[0], topk, dtype=torch.int32, device="cuda")
+
+    metadata = SimpleNamespace(
+        attn_metadata=SimpleNamespace(topk_indices_offset=ks),
+        get_logical_page_table=lambda: torch.zeros(len(requests), 1, dtype=torch.int32),
+        get_indexer_kvcache_range=lambda: (ks, ke),
+        get_indexer_kvcache_start_cpu=lambda: None,
+        get_indexer_seq_len=lambda: None,
+        get_indexer_seq_len_cpu=lambda: seq_lens,
+        get_seqlens_expanded=lambda: ke - ks,
+        get_token_to_batch_idx=lambda: None,
+        topk_transform=topk,
+    )
+    pool = SimpleNamespace(
+        index_page_size=PAGE,
+        get_index_k_scale_buffer=lambda *args: (k_u8, k_scale.view(keys, 1)),
+    )
+    chunk_bytes = (chunk_rows or 0) * keys * Indexer._MQA_LOGITS_BYTES_PER_ELEM
+    with (
+        published_topology(),
+        forward_context(
+            ForwardContext(attn_backend=SimpleNamespace(token_to_kv_pool=pool))
+        ),
+        mock.patch.object(
+            dsa_indexer,
+            "mqa_logits_should_chunk",
+            lambda **kwargs: (chunk_rows is not None, chunk_bytes),
+        ),
+    ):
+        indexer._get_topk_ragged(
+            forward_batch=batch,
+            layer_id=0,
+            q_fp8=q_fp8,
+            weights=weights,
+            metadata=metadata,
+        )
+    return torch.cat(scored)
+
+
+# AITER's FlyDSL variant on gfx942 by rows x keys: r1 below 2**19 (odd rows: below
+# 2**21), r2 below 2**21, else r4; w2 from 2,048 rows over 8,192 keys, else w4
+@pytest.mark.skipif(not use_aiter_gfx942(), reason="the dense indexer needs aiter")
+@pytest.mark.parametrize(
+    "requests,chunk_rows",
+    [
+        # 2,100 x 36,000: mfma_r4_w2
+        pytest.param([(33900, 2100)], None, id="whole_batch"),
+        # the loop of the row chunks and the TP row split, 500 x 36,000: mfma_r4_w4
+        pytest.param([(33900, 2100)], 500, id="row_chunks"),
+        # the second request's windows start past zero; 2,700 x 36,600: mfma_r4_w2
+        pytest.param([(33900, 2100), (0, 600)], None, id="two_requests"),
+        # short extends, the keys split over the CUs; 8 x 100,008: mfma_r2_w4
+        pytest.param([(100000, 8)], None, id="short_extend"),
+        # 7 x 30,007: mfma_r1_w4
+        pytest.param([(30000, 7)], None, id="short_extend_few_keys"),
+    ],
+)
+def test_dense_indexer_scores_prefill_with_its_load_time_flydsl_build(
+    requests, chunk_rows
+):
+    """A dense Indexer scores a prefill batch with its load-time FlyDSL build:
+    Triton's scores to rounding inside each row's key window."""
+    from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
+
+    _skip_without_flydsl_logits()
+    with published_topology():
+        # rope_head_dim=0: no rotary table is built, and the scoring call reads none
+        indexer = Indexer(**_indexer_kwargs(), rope_head_dim=0)
+        indexer.build_flydsl_prefill_logits()
+    assert indexer._flydsl_logits_inputs == FlyDSLLogitsInputs(
+        num_heads=HEADS, head_dim=HEAD_DIM, q_dtype=fp8_dtype, kv_dtype=fp8_dtype
+    )
+    ks, ke, keys = _dense_windows(requests)
+    q_fp8, weights = _queries_and_weights(indexer, ks.shape[0], seed=len(requests))
+    k_u8, k_scale = _keys(keys, seed=keys, dtype=fp8_dtype)
+
+    with _only_the_load_time_build():
+        got = _dense_logits(
+            indexer=indexer,
+            requests=requests,
+            q_fp8=q_fp8,
+            weights=weights,
+            k_u8=k_u8,
+            k_scale=k_scale,
+            ks=ks,
+            ke=ke,
+            chunk_rows=chunk_rows,
+        )
+
+    ref = fp8_mqa_logits(
+        q_fp8,
+        k_u8.view(fp8_dtype),
+        k_scale,
+        weights.squeeze(-1),
+        ks,
+        ke,
+        clean_logits=False,
+    )
+    _assert_scores_match(got, ref, _window(keys, ks, ke))
 
 
 if __name__ == "__main__":
