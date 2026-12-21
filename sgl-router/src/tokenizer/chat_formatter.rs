@@ -529,7 +529,9 @@ impl ChatFormatter {
                 .context("render chat");
         }
         let kwargs = self.template_kwargs(request, mistral_common)?;
-        let continuing = request["continue_final_message"] == true;
+        let continuing = sglang_processor::continues_final_message(request)
+            .map_err(anyhow::Error::msg)
+            .context("continue_final_message")?;
         let mut messages: Vec<JsonValue> = request["messages"]
             .as_array()
             .context("messages must be an array")?
@@ -1543,6 +1545,24 @@ mod tests {
                 {"role": "user", "content": "again"}
             ])
         );
+    }
+
+    /// The DeepSeek `prefix: true` spelling renders as `continue_final_message`
+    /// on the Jinja fallback too, so routing tokens match the engine's prompt.
+    #[test]
+    fn prefix_spells_continue_final_message() {
+        let formatter = jinja(json!({"chat_template":
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}"}));
+        let mut flagged = request(json!([
+            {"role":"user","content":"hi"}, {"role":"assistant","content":"b"}
+        ]));
+        let mut spelled = flagged.clone();
+        flagged["continue_final_message"] = json!(true);
+        spelled["messages"][1]["prefix"] = json!(true);
+        let flagged = formatter.render_parts(&flagged, false).unwrap();
+        let spelled = formatter.render_parts(&spelled, false).unwrap();
+        assert_eq!(spelled.1, flagged.1);
+        assert_eq!(spelled.0.into_text(), flagged.0.into_text());
     }
 
     #[test]
