@@ -4347,6 +4347,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
                 self._release_lora_once(state)
 
+            dumpable = (
+                state.finished and state.obj.log_metrics and not state.prompt_released
+            )
+            # Dump before notifying: setting the event hands control to a caller
+            # that may shut the engine down, and the token map record counts only
+            # what dump_request_list already holds.
+            if self.dump_requests_folder and dumpable:
+                self.dump_requests(state, out_dict)
+
             if out_dict is not None:
                 state.out_list.append(out_dict)
                 pending_notify[rid] = state
@@ -4359,11 +4368,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if self.enable_metrics and state.obj.log_metrics:
                 self.collect_metrics(state, recv_obj, i, request_stats)
-            dumpable = (
-                state.finished and state.obj.log_metrics and not state.prompt_released
-            )
-            if self.dump_requests_folder and dumpable:
-                self.dump_requests(state, out_dict)
             if self.crash_dump_folder and dumpable:
                 self.record_request_for_crash_dump(state, out_dict)
 

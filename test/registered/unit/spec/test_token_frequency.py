@@ -245,6 +245,43 @@ def test_records_merge_and_blend_only_within_one_tokenizer():
         merge_records([a, make_record(torch.tensor([1, 2]), [], "tok")])
 
 
+def test_a_prior_ranks_the_list_without_entering_the_counts_file(tmp_path):
+    """--prior must not reach the counts file: blend_prior returns shares scaled
+    by 1e9, and merge_records reads a counts file back as occurrences.
+
+    Writing the blend there inflated every later merge -- ten occurrences of one
+    id became a count of 1e9, even at --prior-weight 0 -- so a counts file from a
+    blended run silently outvoted every unblended one merged with it.
+    """
+    dump = tmp_path / "d.pkl"
+    with open(dump, "wb") as f:
+        pickle.dump({"requests": [(None, _out([1] * 10, 10), 0.0, 1.0)]}, f)
+    tok = _hf_tokenizer(special=(5,))
+    prior = tmp_path / "prior.counts.pt"
+    torch.save(
+        make_record(torch.tensor([0, 0, 7, 0, 0, 0]), [], tokenizer_fingerprint(tok)),
+        prior,
+    )
+
+    out = str(tmp_path / "token_map.pt")
+    with mock.patch(
+        "sglang.srt.hf_transformers.tokenizer.get_tokenizer", return_value=tok
+    ):
+        token_frequency.main(
+            [
+                *("--model-path", "m", "--vocab-size", "6"),
+                *("--request-dumps", str(dump)),
+                *("--prior", str(prior), "--prior-weight", "1"),
+                *("--size", "3", "--output", out),
+            ]
+        )
+
+    # The counts file holds what was generated, so a later merge is not outvoted.
+    assert load_record(counts_path(out))["counts"].tolist() == [0, 10, 0, 0, 0, 0]
+    # The blend still ranks: id 2 is in the list only because the prior has it.
+    assert torch.load(out, weights_only=True).tolist() == [1, 2, 5]
+
+
 def test_cli_writes_a_plain_token_map_and_its_counts(tmp_path):
     dump = tmp_path / "d.pkl"
     with open(dump, "wb") as f:

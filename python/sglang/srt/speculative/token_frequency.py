@@ -394,7 +394,12 @@ def merge_records(records: Sequence[dict]) -> dict:
 
 def blend_prior(record: dict, prior: dict, weight: float) -> dict:
     """``share + weight * prior_share``: tokens the logged traffic never produced
-    but a corpus says are common can still enter the table."""
+    but a corpus says are common can still enter the table.
+
+    The result ranks ids; its "counts" are shares scaled to integers, not
+    occurrences, so it is never written to a counts file that ``merge_records``
+    would later read back as counts.
+    """
     check_compatible([record, prior])
     counts = record["counts"].double()
     counts = counts / max(float(counts.sum()), 1.0)
@@ -577,8 +582,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     records = [make_record(counts, special_ids, tokenizer_fingerprint(tokenizer))]
     records += [load_record(p) for p in args.counts]
     record = merge_records(records)
+    # The blend is shares scaled to integers, not counts, so it only ranks; the
+    # counts file keeps the raw merged counts that merge_records can read back.
+    ranking = record
     if args.prior:
-        record = blend_prior(record, load_record(args.prior), args.prior_weight)
+        ranking = blend_prior(record, load_record(args.prior), args.prior_weight)
     if covers_whole_vocabulary(record, args.size):
         save_token_map(args.output, None, record)
         print(
@@ -587,7 +595,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             )
         )
         return
-    token_map = token_map_from_record(record, args.size)
+    token_map = token_map_from_record(ranking, args.size)
     save_token_map(args.output, token_map, record)
     print(
         f"{args.output}: {token_map.numel()} ids; counts in {counts_path(args.output)}: "
