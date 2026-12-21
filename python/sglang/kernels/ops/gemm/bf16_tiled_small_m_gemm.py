@@ -60,6 +60,10 @@ ROW_MAJOR = {
     (2048, 8192, 32): (64, 128, 8, 4, 3),
     (2048, 8192, 64): (32, 256, 4, 4, 3),
     (2048, 8192, 128): (64, 128, 8, 4, 3),
+    # TP8 DFlash2 context KV projection [1280, 8192] (fused_kv_materialize; eager, 12-11: 15.6 vs 17.0 at 8, 16.9 vs
+    # 24.3 at 16, 17.2 vs 17.7 hipBLASLt at 32); the [1024, 40960] context fc stays on hipBLASLt (28 vs 20 us),
+    (1280, 8192, 16): (16, 256, 1, 4, 3),
+    (1280, 8192, 32): (16, 256, 1, 8, 3),
     # QKV [2560, 8192] (12.6 vs 14.6 at 32, 15.4 vs 15.8 at 64, 20.1 vs 21.1 at 128); at 1 and 9..16 rows the
     # alternative is aiter's tuned FlyDSL split-K kernel, whose bf16 atomic adds make the draft run-to-run
     # nondeterministic (FP32 partials summed in order here),

@@ -71,6 +71,7 @@ register_op(
     frozenset({spec.CapabilityRequirement.cuda(min_sm=(10, 7), max_sm=(10, 7))}),
 )
 
+register_op("communication.peer_embedding", KernelBackend.TRITON, spec.HIP_ONLY)
 register_op("communication.engram_gather_peer", KernelBackend.TRITON)
 
 
@@ -94,6 +95,24 @@ register_cuda_fused_op(
     KernelBackend.CUTE_DSL,
     KernelBackend.HELION,
 )
+# gfx950 TLX collectives; see "TLX kernel backend" in kernels/README.md. The TP all-reduce
+# (SGLANG_USE_TLX_ALLREDUCE) and the Muse Spark sequence-parallel prefill collectives.
+for _fn in (
+    "all_reduce",
+    "all_gather",
+    "all_gather_columns",
+    "push_all_gather",
+    "reduce_scatter",
+    "all_to_all",
+    "mm_all_reduce_norm_residual_norm",
+):
+    register_op(
+        f"communication.tlx_{_fn}",
+        KernelBackend.TLX,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.communication.tlx:{_fn}",
+    )
+del _fn
 
 # DSA prefill ShardQ exchange: peer pushes into symmetric-memory buffers.
 for _fn in ("push_rows_to_peers", "push_cols_to_peers"):

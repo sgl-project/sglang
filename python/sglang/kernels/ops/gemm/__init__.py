@@ -632,6 +632,7 @@ del _mod, _fn
 # gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
 for _op, _target in (
     ("tlx_linear", "tlx:linear"),
+    ("tlx_mm_fp8", "tlx:mm_fp8"),
     ("router_gemm_tlx", "router_gemm_fp32:router_gemm_tlx"),
     (
         "unpool_gemm_norm_residual",

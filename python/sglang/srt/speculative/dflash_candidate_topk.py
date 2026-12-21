@@ -14,6 +14,7 @@ from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.environ import envs
 from sglang.srt.layers.communication import k3_ar_fusion
+from sglang.srt.layers.communication import muse_spark_decode_gathers as decode_gathers
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.layers.quantization.unquant import (
     bf16_gemm_dispatch,
@@ -24,6 +25,7 @@ from sglang.srt.speculative.dflash_utils import is_dense_head_weight
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
 _is_gfx95 = is_hip() and is_gfx95_supported()
+_TRITON_LMHEAD = envs.SGLANG_ROCM_MUSE_TRITON_LMHEAD.get()
 
 
 def _gfx1250_try_gfx95():
@@ -67,6 +69,16 @@ def _project_candidate_logits(
             w = weight[:num_org]
             if applies(h.contiguous(), w):
                 return lmhead_fp32(h.contiguous(), w, out_dtype=weight.dtype)
+        if _is_gfx95 and _TRITON_LMHEAD and h.dim() == 2:
+            # gfx950: the split-K GEMV beats hipBLASLt's pick at decode widths (0.82x at 8 rows, BF16 out).
+            from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
+                gfx950_applies,
+                gfx950_lmhead,
+            )
+
+            w = weight[:num_org]
+            if gfx950_applies(h.contiguous(), w):
+                return gfx950_lmhead(h.contiguous(), w, out_dtype=weight.dtype)
         # Tuned bf16 dispatch (kernel chosen by GEMM shape); bf16 CUDA only.
         backend = get_bf16_gemm_backend()
         if (
@@ -203,7 +215,14 @@ def candidate_topk(
     if merged_unary_transform is not None and not tp and not with_partition:
         multiplier, softcap = merged_unary_transform
         start = int(lm_head.shard_indices.org_vocab_start_index)
-        gathered = lm_head.tp_group.all_gather(topk_packed(logits, k, start), dim=-1)
+        # The packed candidates land in the TLX decode-gather workspace when it takes them (no staging copy, and
+        # the column gather replaces the aiter all-gather + rank-major permute); else the group's all-gather.
+        rows = logits.shape[0]
+        staged = decode_gathers.staging_view(rows, 2 * k, torch.float32)
+        packed = topk_packed(logits, k, start, out=staged)
+        gathered = decode_gathers.gather_columns(packed)
+        if gathered is None:
+            gathered = lm_head.tp_group.all_gather(packed, dim=-1)
         ids, vals = merge_candidates(
             gathered, k, multiplier=multiplier, softcap=softcap
         )

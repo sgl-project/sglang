@@ -1195,6 +1195,14 @@ class Envs:
     # gfx950: BF16/FP16 unquantized linears without bias run the vendored tlx.ops.mm
     # (sglang.kernels.ops.gemm.tlx) ahead of every other dense GEMM path. Needs TLX (uTLX or fbtriton).
     SGLANG_USE_TLX_GEMM = EnvBool(False)
+    # gfx950 Muse Spark decode / verify (1-64 rows, no sequence parallelism): the attention output projection, its TP
+    # all-reduce and the attention boundary run as one persistent TLX launch (communication.tlx
+    # .mm_all_reduce_norm_residual_norm) instead of three. It needs every CU resident and a Triton that keeps volatile
+    # spin loops (uTLX 3.9.0.post8 or later, or fbtriton).
+    SGLANG_USE_TLX_FUSED_O_PROJ = EnvBool(False)
+    # gfx950: the FP8 prefill dense GEMMs (QKV + gate, O, expert pooler / unpooler; kernels/ops/gemm/fp8_prefill_gemm.py)
+    # run the vendored tlx.ops.mm_fp8 instead of aiter's CK a8w8 kernel. Needs TLX (uTLX or fbtriton).
+    SGLANG_USE_TLX_FP8_PREFILL_GEMM = EnvBool(False)
     # gfx950 ROCm Muse Spark: residual-stream boundaries that need no FP8 or router copy of their output run the
     # vendored tlx.ops.norm_residual_norm (sglang.kernels.ops.layernorm.tlx) instead of the fused Triton kernel,
     # and the fused unpooler + FFN boundary (2-16 rows) runs the TLX mm before it. Needs TLX (uTLX or fbtriton).
@@ -1202,6 +1210,43 @@ class Envs:
     # gfx950 ROCm Muse Spark: FP32 MoE router logits outside the shared router + pooler front run the vendored
     # tlx.ops.router_gemm (plain Triton) on an [E, K] copy of each router weight, 8 MiB per MoE layer.
     SGLANG_USE_TLX_ROUTER_GEMM = EnvBool(False)
+    # gfx950 ROCm Muse Spark fused split-K projections (SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK): the GEMM main loop on
+    # TLX direct-to-LDS loads; =0 runs the Triton tl.dot loop. Same bits either way, so this is a pure A/B switch.
+    # Falls back to Triton without TLX (uTLX or fbtriton).
+    SGLANG_USE_TLX_SPLITK_LOOP = EnvBool(True)
+    # gfx950 ROCm, 2/4/8-rank groups: bf16 out-of-place all-reduces up to SGLANG_TLX_ALLREDUCE_MAX_BYTES run the
+    # vendored tlx.ops one-stage all-reduce (srt/distributed/device_communicators/tlx_all_reduce.py) instead of
+    # aiter's custom all-reduce (ar_ll_gfx9 / cross_device_reduce_1stage / 2stage). Larger messages stay on aiter.
+    # Needs TLX that keeps volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton); otherwise aiter stays on.
+    SGLANG_USE_TLX_ALLREDUCE = EnvBool(False)
+    SGLANG_TLX_ALLREDUCE_MAX_BYTES = EnvInt(128 * 1024)
+    # gfx950 ROCm sequence-parallel prefill (rocm_muse_spark/sequence_parallel.py): the Ulysses all-to-alls, the expert
+    # output reduce-scatters and the token-shard all-gathers up to SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES per rank run the
+    # vendored tlx.ops collectives (kernels/ops/communication/tlx_collectives_*) instead of RCCL / aiter. Their symmetric
+    # workspace holds SGLANG_TLX_SP_WORKSPACE_MB of input per rank (twice that allocated): 160 fits the reduce-scatter
+    # of a 16K-token chunk. Larger transfers stay on RCCL / aiter. From 1 MiB per rank the pull gives each program
+    # one peer (~375 GB/s inbound on 8 x MI355X, ahead of RCCL and aiter's custom all-gather at 16-32 MB).
+    SGLANG_USE_TLX_SP_COLLECTIVES = EnvBool(False)
+    # gfx950 Muse Spark decode steps: the FP32 vocab-shard logits gather before the final softcap (target verify of
+    # sampled batches) and the DFlash context fc's column-slice gather run pulled TLX all-gathers on their own workspace
+    # (srt/layers/communication/muse_spark_decode_gathers.py) instead of aiter's custom all-gather (+ the permute copy).
+    # Needs TLX that keeps volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton).
+    SGLANG_USE_TLX_DECODE_GATHERS = EnvBool(False)
+    # ROCm Muse Spark: every TP rank keeps its embedding shard in symmetric memory and reads each token's row from its
+    # owner (srt/layers/communication/muse_spark_peer_embedding.py, a Triton peer-load kernel), replacing the
+    # reduce-scatter (sequence-parallel prefill) or all-reduce (decode / verify) of zero-padded local lookups.
+    SGLANG_ROCM_MUSE_PEER_EMBEDDING = EnvBool(False)
+    SGLANG_TLX_SP_WORKSPACE_MB = EnvInt(160)
+    SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(32 << 20)
+    # gfx950 with SGLANG_USE_TLX_FP8_PREFILL_GEMM: the MoE pooler / unpooler use their FP8 weight copies from 129 rows
+    # (as QKV / O do) on measured tlx.ops.mm_fp8 tiles, 0.53-0.88x of the BF16 hipBLASLt GEMM incl. the row quant,
+    # instead of BF16 hipBLASLt below 2048 rows. Opt-in: it changes the prefill numerics of prompts over 128 rows per
+    # rank (BF16 -> FP8 for those two projections).
+    SGLANG_USE_TLX_FP8_PREFILL_POOLER_SMALL_M = EnvBool(False)
+    # With SGLANG_USE_TLX_SP_COLLECTIVES, the larger token-shard all-gathers (the MXFP4 MoE input rows) run the TLX push
+    # all-gather (kernels/ops/communication/tlx_push_all_gather.py, an 8 MB-per-rank uncached receive slot) instead of
+    # aiter's custom all-gather.
+    SGLANG_USE_TLX_SP_PUSH_ALL_GATHER = EnvBool(False)
     # Set by someone bisecting a numerical or performance regression to an
     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
     # without rebuilding. The tile is on by default because hipBLASLt ships no
@@ -1424,6 +1469,11 @@ class Envs:
 
     # DSV4 Aiter flags
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)
+    # ROCm: SiluAndMul runs the Triton kernel (kernels/ops/activation/silu_and_mul_triton.py) instead of sgl-kernel's.
+    SGLANG_USE_TRITON_SILU_AND_MUL = EnvBool(False)
+    # ROCm (aiter): RMSNorm, with or without a residual add, runs kernels/ops/layernorm/add_rmsnorm_triton.py instead of
+    # aiter's rmsnorm2d_fwd(_with_add) (same rounding points; the sum of squares runs in another order).
+    SGLANG_USE_TRITON_ADD_RMSNORM = EnvBool(False)
     # Unified KV wired the fused qk-norm-rope kernel to decode only, so MTP
     # target-verify kept running the norm+RoPE as separate kernels. Set to 0 to
     # go back to the unfused chain on the verify path.
@@ -2729,6 +2779,20 @@ class Envs:
     # Target verify full layers on the FlyDSL kernel (exact BF16, 4.75 TB/s at TP4 n8) when flydsl is importable;
     # =0 keeps the Triton pair kernel (SGLANG_ROCM_MUSE_VERIFY_FULL_V2 / _FP8).
     SGLANG_ROCM_MUSE_VERIFY_FLYDSL = EnvBool(True)
+    # Target verify full layers on the vendored tlx.ops paged decode (kernels/ops/attention/muse_verify_tlx.py) ahead of
+    # the FlyDSL kernel; FP8 K / V dequantized to the MFMA type, so close to but not bitwise equal to exact BF16.
+    SGLANG_ROCM_MUSE_VERIFY_TLX = EnvBool(False)
+    # Full-layer extend (prefill) on kernels/ops/attention/muse_extend_tlx.py (TLX port of the Gluon kernel, FP8 Q / P)
+    # instead of the FlyDSL kernel; MI355X, per 16K chunk: 1.05-1.10x the FlyDSL time with a uTLX that has a wave-local
+    # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.
+    # gfx950: the LM head and the DFlash candidate projection at 1-64 rows, and the DFlash draft's decode-width context
+    # KV projection and fc slice, run the split-K Triton GEMV (kernels/ops/gemm/lmhead_splitk_fp32.py) instead of
+    # hipBLASLt (0.83x at 8 rows, parity at 32-64 for the heads; 0.55-0.85x for the draft GEMMs).
+    SGLANG_ROCM_MUSE_TRITON_LMHEAD = EnvBool(False)
+    SGLANG_ROCM_MUSE_EXTEND_TLX = EnvBool(False)
+    # With SGLANG_ROCM_MUSE_EXTEND_TLX, the sliding-window layers too run muse_extend_tlx (its window path) instead of the
+    # Gluon kernel; MI355X, 16K chunk, window 2048: 0.77-0.81x the Gluon time at prefixes 0-160K, closer to FP32.
+    SGLANG_ROCM_MUSE_EXTEND_TLX_SWA = EnvBool(False)
     # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
     # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
@@ -2756,6 +2820,10 @@ class Envs:
     # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
     # the projection of the gathered captures; draft context only).
     SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
+    # gfx950: the attention QKV + gate projection (1-32 rows) and the joint router / pooler front (8 and 16 rows) as
+    # one launch each, the split-K GEMM fused with its epilogue (sglang.kernels.ops.gemm.splitk_tile); bitwise equal
+    # to the two-launch path. Main loop: SGLANG_USE_TLX_SPLITK_LOOP.
+    SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK = EnvBool(True)
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)

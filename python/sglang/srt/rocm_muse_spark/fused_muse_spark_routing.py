@@ -642,6 +642,9 @@ class FusedMuseSparkRouting(BaseFusedOp):
         # Set per-forward by MuseSparkMoE.forward; reset to None otherwise so
         # backends that don't expect -1 expert ids never see them.
         self.num_valid_tokens: torch.Tensor | None = None
+        # Optional (weights, ids) destinations for the Triton router (e.g. a collective's staging buffers), set
+        # around one call by the owning MoE; used when they hold the rows and the SoL capture is off.
+        self.topk_out: tuple[torch.Tensor, torch.Tensor] | None = None
         super().__init__()
 
     def set_local_expert_mapping(self, mapping: torch.Tensor | None) -> None:
@@ -722,6 +725,11 @@ class FusedMuseSparkRouting(BaseFusedOp):
         cap = self.sol_topk_out
         if cap is not None and gating_output.shape[0] > cap.shape[0]:
             cap = None
+        weights_out = None
+        if cap is None and self.topk_out is not None:
+            weights_out, cap = self.topk_out
+            if weights_out.shape != (gating_output.shape[0], topk):
+                weights_out = cap = None
         topk_weights, topk_ids = fused_muse_spark_routing(
             gating_output.float().contiguous(),
             self.expert_bias,
@@ -730,6 +738,7 @@ class FusedMuseSparkRouting(BaseFusedOp):
             router_output_multiplier=self.router_output_multiplier,
             router_score_normalization=self.router_score_normalization,
             router_score_division_eps=self.router_score_division_eps,
+            topk_weights=weights_out,
             topk_ids=cap,
             local_expert_mapping=self.local_expert_mapping,
             num_valid_tokens=self.num_valid_tokens,
