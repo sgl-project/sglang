@@ -1,20 +1,96 @@
-"""GPU unit tests for HiSparseGlobalLRUBuffer."""
+"""HiSparseGlobalLRUBuffer tests for CUDA and the Triton CPU interpreter."""
 
 from __future__ import annotations
 
+import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-from sglang.srt.mem_cache.hisparse_global_lru import HiSparseGlobalLRUBuffer
-from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, ReqToTokenPool
+from sglang.srt.mem_cache.hisparse_global_lru import _HASH_MULT, HiSparseGlobalLRUBuffer
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_cuda
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
+
+
+class TestHiSparseGlobalLRUHostPool(CustomTestCase):
+    def _build(self, index_pages, device="cpu"):
+        pool = SimpleNamespace(
+            page_size=64,
+            size=1024,
+            layer_num=1,
+            start_layer=0,
+            kv_buffer=[torch.zeros((16, 32), dtype=torch.uint8, device=device)],
+            index_k_with_scale_buffer=[torch.zeros((index_pages, 1), device=device)],
+        )
+        reqs = SimpleNamespace(
+            req_to_token=torch.full((2, 4), -1, dtype=torch.int32, device=device)
+        )
+        cache = HiSparseGlobalLRUBuffer(
+            token_to_kv_pool=pool,
+            req_to_token_pool=reqs,
+            top_k=4,
+            pool_slots=torch.arange(16, device=device),
+            max_host_slots=2048,
+            device=device,
+        )
+        rows = torch.zeros((2048, 32), dtype=torch.uint8, pin_memory=device == "cuda")
+        if device == "cpu":
+            # CPU kernels can dereference ordinary host storage directly.
+            self.enterContext(patch.object(rows, "is_pinned", return_value=True))
+        return cache, SimpleNamespace(size=len(rows), data_refs=[rows])
+
+    def test_attach_requires_index_space_for_every_host_page(self):
+        """An undersized expansion must fail before a demotion can write past it."""
+        cache, host = self._build(index_pages=25)
+        with self.assertRaisesRegex(ValueError, "index expansion"):
+            cache.attach_host_pool(host)
+        self.assertIsNone(cache.host_pool)
+
+        # 17 device pages including padding, plus exactly 32 host pages.
+        cache, host = self._build(index_pages=49)
+        cache.attach_host_pool(host)
+        cache.index_buffers[0][1] = 7
+        cache.preserve_index(torch.arange(64, 128), torch.arange(1984, 2048))
+        self.assertEqual(cache.index_buffers[0][-1].item(), 7)
+
+    def test_reuse_after_last_shared_reference(self):
+        """Shared rows stay hot until the host owner recycles their storage."""
+        device = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
+        if device == "cuda" and not is_cuda():
+            self.skipTest("Requires CUDA or TRITON_INTERPRET=1")
+        cache, host = self._build(index_pages=0, device=device)
+        cache.attach_host_pool(host)
+        cache.num_real_reqs.fill_(1)
+        slots = torch.arange(200, 204)
+        cache.host_locs[:] = slots.to(device)
+        sel = torch.arange(4, dtype=torch.int32, device=device)[None]
+
+        def check(req_id, misses):
+            locs = cache.swap_in_selected_pages(
+                torch.tensor([req_id], device=device), None, sel, 0
+            )
+            self.assertEqual(cache.miss_count.item(), misses)
+            self.assertTrue((locs >= 0).all())
+            actual = cache.pool.kv_buffer[0][locs[0].long()].cpu()
+            torch.testing.assert_close(actual, host.data_refs[0][slots])
+
+        host.data_refs[0][slots] = 11
+        check(0, 4)
+        cache.release(0)
+        self.assertTrue((cache.host_locs[0] == -1).all())
+        check(1, 0)
+        cache.release(1)
+        cache.invalidate_host_slots(slots)
+        host.data_refs[0][slots] = 73
+        cache.host_locs[1] = slots.to(device)
+        check(1, 4)
 
 
 class TestHiSparseGlobalLRUBuffer(CustomTestCase):
@@ -34,6 +110,8 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
         guard_epochs: int = 1,
         unified_cross_layer: bool = False,
     ):
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, ReqToTokenPool
+
         pool = DSATokenToKVPool(
             size=pool_size,
             page_size=page,
@@ -346,7 +424,7 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
         same_bucket = []
         h = 0
         while len(same_bucket) < 9:
-            b = (((h * 11400714819323198485) & ((1 << 64) - 1)) >> 32) & mask
+            b = ((h * _HASH_MULT.value) >> 32) & mask
             if b == 0:
                 same_bucket.append(h)
             h += 1
@@ -387,7 +465,7 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
         same_bucket = []
         h = 0
         while len(same_bucket) < 9:
-            b = (((h * 11400714819323198485) & ((1 << 64) - 1)) >> 32) & mask
+            b = ((h * _HASH_MULT.value) >> 32) & mask
             if b == 0:
                 same_bucket.append(h)
             h += 1
@@ -425,7 +503,7 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
         other_buckets = []
         h = 0
         while len(bucket0) < 10 or len(other_buckets) < 16:
-            b = (((h * 11400714819323198485) & ((1 << 64) - 1)) >> 32) & mask
+            b = ((h * _HASH_MULT.value) >> 32) & mask
             if b == 0 and len(bucket0) < 10:
                 bucket0.append(h)
             elif b != 0 and len(other_buckets) < 16:

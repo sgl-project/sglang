@@ -8,19 +8,25 @@ import torch
 import triton
 import triton.language as tl
 
-_WAYS = 8
+_WAYS = tl.constexpr(8)
 _KEY_HOST_BITS = 32
 _KEY_LAYER_BITS = 10
-_KEY_GEN_SHIFT = _KEY_HOST_BITS + _KEY_LAYER_BITS
-_KEY_HOST_MASK = (1 << _KEY_HOST_BITS) - 1
+_KEY_GEN_SHIFT = tl.constexpr(_KEY_HOST_BITS + _KEY_LAYER_BITS)
+_KEY_HOST_MASK = tl.constexpr((1 << _KEY_HOST_BITS) - 1)
 _KEY_LAYER_MASK = (1 << _KEY_LAYER_BITS) - 1
-_HASH_MULT = 11400714819323198485
+_HASH_MULT = tl.constexpr(11400714819323198485)
 # Sentinel in occ_keys marking a resident token copied into unified_cross_layer_pool.
 _UNIFIED_RESIDENT_KEY = tl.constexpr(-2)
 
 
 def _next_pow2(n: int) -> int:
     return 1 << max(1, (n - 1).bit_length())
+
+
+@triton.jit
+def _directory_base(key, BUCKET_MASK: tl.constexpr):
+    hashed = key.to(tl.uint64) * _HASH_MULT
+    return ((hashed >> 32).to(tl.int64) & BUCKET_MASK) * _WAYS
 
 
 @triton.jit
@@ -91,8 +97,12 @@ def _probe_hits_8way_kernel(
     h_gen = tl.load(
         host_gen_ptr + tl.where(need_lookup, h_loc, 0), mask=need_lookup, other=0
     ).to(tl.int64)
-    # Key bit layout: [62..42]=host_gen, [41..32]=local_layer (unified only), [31..0]=host_loc.
-    key = (h_gen << 42) | layer_key_bits.to(tl.int64) | (h_loc & 0xFFFFFFFF)
+    # Pack the generation above the optional local layer and physical host row.
+    key = (
+        (h_gen << _KEY_GEN_SHIFT)
+        | layer_key_bits.to(tl.int64)
+        | (h_loc & _KEY_HOST_MASK)
+    )
     occ_key = tl.where(need_lookup, key, -1)
     if UNIFIED_MODE:
         occ_key = tl.where(is_resident, _UNIFIED_RESIDENT_KEY, occ_key)
@@ -100,12 +110,9 @@ def _probe_hits_8way_kernel(
 
     hit_slot = tl.full((BLOCK_SIZE,), -1, dtype=tl.int32)
     if tl.sum(need_lookup.to(tl.int32)) > 0:
-        bucket = ((key.to(tl.uint64) * 11400714819323198485) >> 32).to(
-            tl.int64
-        ) & BUCKET_MASK
-        base_dir = bucket * 8
+        base_dir = _directory_base(key, BUCKET_MASK)
         found = ~need_lookup
-        for w in tl.static_range(8):
+        for w in tl.static_range(_WAYS):
             pos = base_dir + w
             active = ~found
             ck = tl.load(dir_keys_ptr + pos, mask=active, other=-2)
@@ -175,7 +182,7 @@ def _claim_misses_8way_kernel(
 
     cur_epoch = tl.load(cur_epoch_ptr)
     cur_call = tl.load(cur_call_ptr)
-    dummy_base = (BUCKET_MASK + 1) * 8
+    dummy_base = (BUCKET_MASK + 1) * _WAYS
     dummy_pos = dummy_base + (idx & 1023)
 
     is_host_miss = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
@@ -183,14 +190,11 @@ def _claim_misses_8way_kernel(
     assigned_dir = tl.full((BLOCK_SIZE,), -1, dtype=tl.int32)
 
     if tl.sum(need_host_insert.to(tl.int32)) > 0:
-        bucket = ((key.to(tl.uint64) * 11400714819323198485) >> 32).to(
-            tl.int64
-        ) & BUCKET_MASK
-        base_dir = bucket * 8
+        base_dir = _directory_base(key, BUCKET_MASK)
         found = ~need_host_insert
 
         # Pass A: deduplicate against concurrent inserters or claim an empty way.
-        for w in tl.static_range(8):
+        for w in tl.static_range(_WAYS):
             still = ~found
             if tl.sum(still.to(tl.int32)) > 0:
                 pos = base_dir + w
@@ -209,7 +213,7 @@ def _claim_misses_8way_kernel(
 
         # Pass B: bucket full; take a cold way only when slot_key[vs] still matches ck
         # so a way Pass A just filled in this call (whose dir_slots is stale) is skipped.
-        for w in tl.static_range(8):
+        for w in tl.static_range(_WAYS):
             still = ~found
             if tl.sum(still.to(tl.int32)) > 0:
                 pos = base_dir + w
@@ -267,7 +271,7 @@ def _claim_misses_8way_kernel(
                             assigned_dir = tl.where(won, pos.to(tl.int32), assigned_dir)
                             found = found | won | (locked_way & (prev == key))
 
-        # All 8 ways hold active cur_call keys; spill into an ephemeral slot so no token drops.
+        # Spill into an ephemeral slot when every way is active in this call.
         need_overflow = ~found
 
     need_ephemeral = need_res_copy | need_overflow
@@ -363,7 +367,7 @@ def _claim_misses_8way_kernel(
 
     # Encode copy source: >= 0 is pinned host row; <= -2 is device kv_buffer row -(v + 2).
     res_dev = tl.load(occ_resident_ptr + idx, mask=need_res_copy, other=-1).to(tl.int64)
-    src_loc = tl.where(need_res_copy, -(res_dev + 2), key & 0xFFFFFFFF)
+    src_loc = tl.where(need_res_copy, -(res_dev + 2), key & _KEY_HOST_MASK)
     dst_phys = tl.load(
         pool_phys_locs_ptr + tl.where(need_claim, cand_slot, 0),
         mask=need_claim,
@@ -416,13 +420,10 @@ def _emit_global_locs_kernel(
         need_dir = need_dir & (res < 0)
 
     if tl.sum(need_dir.to(tl.int32)) > 0:
-        bucket = ((key.to(tl.uint64) * 11400714819323198485) >> 32).to(
-            tl.int64
-        ) & BUCKET_MASK
-        base_dir = bucket * 8
+        base_dir = _directory_base(key, BUCKET_MASK)
         found = ~need_dir
         slot = tl.full((BLOCK_SIZE,), -1, dtype=tl.int32)
-        for w in tl.static_range(8):
+        for w in tl.static_range(_WAYS):
             pos = base_dir + w
             active = ~found
             ck = tl.load(dir_keys_ptr + pos, mask=active, other=-2)
@@ -484,7 +485,13 @@ def _copy_planned_misses_u8_kernel(
 
 
 class HiSparseGlobalLRUBuffer:
-    """Global cross-request (and optionally cross-layer) exact-LRU HiSparse buffer."""
+    """Global cross-request (and optionally cross-layer) exact-LRU HiSparse buffer.
+
+    Request release only drops that request's mappings. Cached host rows can
+    still serve other requests sharing the prefix. The host pool owner must
+    call ``invalidate_host_slots`` on every attached buffer before freed rows
+    are reused, ordered before the next lookup of those rows.
+    """
 
     @torch.inference_mode(False)
     def __init__(
@@ -541,18 +548,19 @@ class HiSparseGlobalLRUBuffer:
                 f"got {self.num_slots}"
             )
 
-        # 8-way directory sized for <= 25% load factor; +1024 tail holds dummy CAS targets.
+        # The extra tail holds dummy CAS targets for inactive lanes.
         self.num_buckets = _next_pow2(max(4, (self.num_slots + 1) // 2))
         self.bucket_mask = self.num_buckets - 1
-        dir_width = self.num_buckets * _WAYS + 1024
+        num_entries = self.num_buckets * _WAYS.value
+        dir_width = num_entries + 1024
 
         self.num_dirs = 1 if unified_cross_layer_pool is not None else layers
         self.dir_keys = torch.full(
             (self.num_dirs, dir_width), -1, dtype=torch.int64, device=device
         )
-        self.dir_keys[:, self.num_buckets * _WAYS :] = -4
+        self.dir_keys[:, num_entries:] = -4
         self.dir_slots = torch.full(
-            (self.num_dirs, self.num_buckets * _WAYS),
+            (self.num_dirs, num_entries),
             -1,
             dtype=torch.int32,
             device=device,
@@ -560,7 +568,7 @@ class HiSparseGlobalLRUBuffer:
         self.dir_call = torch.zeros(
             (self.num_dirs, dir_width), dtype=torch.int64, device=device
         )
-        self.dir_call[:, self.num_buckets * _WAYS :] = -4
+        self.dir_call[:, num_entries:] = -4
         self.slot_dir_idx = torch.full(
             (self.num_dirs, self.num_slots), -1, dtype=torch.int32, device=device
         )
@@ -598,6 +606,13 @@ class HiSparseGlobalLRUBuffer:
         )
 
     def attach_host_pool(self, host_pool, *, layer_offset: int = 0) -> None:
+        if self.index_buffers:
+            required = self.base_pages + triton.cdiv(host_pool.size, self.page_size)
+            if required > self.index_pages:
+                raise ValueError(
+                    f"HiSparse global LRU index expansion needs {required} pages "
+                    f"to cover the host pool, got {self.index_pages}"
+                )
         refs = host_pool.data_refs[layer_offset : layer_offset + self.layer_num]
         if len(refs) != self.layer_num:
             raise ValueError("HiSparse global LRU host/device layer counts differ")
@@ -633,6 +648,7 @@ class HiSparseGlobalLRUBuffer:
             buffer[destination] = buffer[source]
 
     def invalidate_host_slots(self, host_slots: torch.Tensor) -> None:
+        """Retire physical host token rows across all requests and layers."""
         if host_slots.numel() > 0:
             self.host_gen[host_slots.to(device=self.device, dtype=torch.long)] += 1
 
