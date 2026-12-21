@@ -155,7 +155,7 @@ from sglang.srt.speculative.ragged_verify import (
     compute_uniform_extend_lengths,
     read_ragged_verify_mode,
 )
-from sglang.srt.utils import ceil_align, is_cuda, is_xpu
+from sglang.srt.utils import ceil_align, is_cuda, is_sail, is_xpu
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
@@ -1663,6 +1663,22 @@ class DeepseekV4AttnBackend(
             )
         else:
             raise ValueError(f"Unsupported indexer {compress_ratio = }")
+        q_dtype = q_fp8_shape = None
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.attention import (
+                dsv4_indexer_query_dtype,
+            )
+
+            cfg = self.model_runner.model_config.hf_text_config
+            q_dtype = dsv4_indexer_query_dtype(self.enable_deepseek_v4_fp4_indexer)
+            q_fp8_shape = torch.Size(
+                (
+                    c_seq_lens.shape[0] // rows_per_request,
+                    rows_per_request,
+                    int(cfg.index_n_heads),
+                    int(cfg.index_head_dim),
+                )
+            )
         return PagedIndexerMetadata(
             page_size=self.page_size,
             compressed_page_size=index_page_size or self.page_size // compress_ratio,
@@ -1681,7 +1697,11 @@ class DeepseekV4AttnBackend(
             compress_ratio=compress_ratio,
             rows_per_request=rows_per_request,
             # The dsv41 low-ratio indexers call deep_gemm_fp4_paged_mqa_logits.
-            deep_gemm_varlen=compress_ratio != 4 and deep_gemm_paged_varlen(),
+            deep_gemm_varlen=(
+                not is_sail() and compress_ratio != 4 and deep_gemm_paged_varlen()
+            ),
+            q_dtype=q_dtype,
+            q_fp8_shape=q_fp8_shape,
         )
 
     def init_forward_metadata_decode(

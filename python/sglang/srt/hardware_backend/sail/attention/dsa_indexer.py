@@ -656,7 +656,14 @@ class SailIndexer(Indexer):
         return result
 
     def _get_topk_ragged(
-        self, forward_batch, layer_id, q_fp8, weights, metadata, topk_result=None
+        self,
+        forward_batch,
+        layer_id,
+        q_fp8,
+        weights,
+        metadata,
+        topk_result=None,
+        x=None,
     ):
         probe = q_fp8[0] if isinstance(q_fp8, tuple) else q_fp8
         if topk_result is None:
@@ -670,6 +677,17 @@ class SailIndexer(Indexer):
         rows = starts.shape[0]
         if rows == 0:
             return topk_result
+        if self.linear_gate is not None:
+            if x is None:
+                raise ValueError(
+                    "FlashIndexer requires hidden states for ragged prefill"
+                )
+            if isinstance(q_fp8, tuple) or self.use_int8:
+                raise ValueError("SAIL FlashIndexer requires an FP8 or BF16 query")
+            # Select once before slicing the query rows into per-rank chunks.
+            q_fp8, weights = self._select_flashindexer_heads(
+                q_fp8, weights.squeeze(-1), x
+            )
         seq_cpu = metadata.get_indexer_seq_len_cpu()
         max_k = int(seq_cpu.max())
         if _index_k_dcp()[0] > 1:

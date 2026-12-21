@@ -40,6 +40,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
 )
+from sglang.srt.utils.device import get_device_sm, is_sail
 
 if is_cuda():
     try:
@@ -106,6 +107,16 @@ def _slice_rows(
     *, tensor: Optional[torch.Tensor], rows: slice
 ) -> Optional[torch.Tensor]:
     return None if tensor is None else tensor[rows]
+
+
+def _kpool_act_quant_int8(
+    x: torch.Tensor, block_size=None, scale_fmt=None
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    # SAIL int8: act_quant replacement on SAIL 1.0/1.1 (SM80); the fp8 quantizer's
+    # block_size / scale_fmt are ignored, per-token int8 quantization is used.
+    from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
+
+    return per_token_quant_int8(x)
 
 
 def _mqa_logits_row_chunks(
@@ -265,6 +276,14 @@ class IndexerKPool(MultiPlatformOp):
         self.block_size = block_size
         self.scale_fmt = scale_fmt
         self.softmax_scale = self.head_dim**-0.5
+        # SAIL int8: SAIL SM80 devices cannot run DeepGEMM's fp8 indexer path;
+        # select the int8 variant, mirroring dsa_indexer.py's use_int8 flag.
+        self.use_fp8 = 0
+        self.use_int8 = 0
+        if is_sail() and get_device_sm() < 89:
+            self.use_int8 = 1
+        else:
+            self.use_fp8 = 1
 
     def _quantize_query(self, query, act_quant):
         return act_quant(query, self.block_size, self.scale_fmt)
@@ -412,11 +431,8 @@ class IndexerKPool(MultiPlatformOp):
                 return (
                     torch.empty(
                         (0, self.head_dim),
-                        dtype=getattr(
-                            get_token_to_kv_pool(),
-                            "index_k_dtype",
-                            torch.float8_e4m3fn,
-                        ),
+                        # SAIL int8: was torch.float8_e4m3fn
+                        dtype=torch.int8 if self.use_int8 else torch.float8_e4m3fn,
                         device=slot_k.device,
                     ),
                     torch.empty((0,), dtype=torch.float32, device=slot_k.device),
@@ -971,7 +987,21 @@ class IndexerKPool(MultiPlatformOp):
             pool_schedule_metadata = plan.pool_schedule_metadata
             if pool_schedule_metadata is None and build_schedule_metadata:
                 pool_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
-                    pool_context_lens.clamp(min=1), blocksize, self.sm_count
+                    pool_context_lens.clamp(min=1),
+                    blocksize,
+                    self.sm_count,
+                    **(
+                        dict(
+                            metadata_extra=(
+                                1,
+                                self.n_heads,
+                                self.head_dim,
+                                torch.int8 if self.use_int8 else torch.float8_e4m3fn,
+                            )
+                        )
+                        if is_sail()
+                        else {}
+                    ),
                 )
             return (
                 pool_seqlens,
@@ -1011,7 +1041,21 @@ class IndexerKPool(MultiPlatformOp):
         pool_context_lens = pool_seqlens.contiguous().view(-1, 1)
         if pool_schedule_metadata is None and build_schedule_metadata:
             pool_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
-                pool_context_lens.clamp(min=1), blocksize, self.sm_count
+                pool_context_lens.clamp(min=1),
+                blocksize,
+                self.sm_count,
+                **(
+                    dict(
+                        metadata_extra=(
+                            1,
+                            self.n_heads,
+                            self.head_dim,
+                            torch.int8 if self.use_int8 else torch.float8_e4m3fn,
+                        )
+                    )
+                    if is_sail()
+                    else {}
+                ),
             )
 
         return (
@@ -1046,8 +1090,8 @@ class IndexerKPool(MultiPlatformOp):
             return None, attn_metadata.topk_indices_offset, None
         return None, None, None
 
-    @staticmethod
     def _fp8_mqa_logits(
+        self,
         q_fp8: torch.Tensor,
         k_fp8: torch.Tensor,
         k_scale: torch.Tensor,
@@ -1058,6 +1102,17 @@ class IndexerKPool(MultiPlatformOp):
         clean_logits: bool,
     ) -> torch.Tensor:
         """Ragged MQA logits: DeepGEMM on CUDA, AITER's Triton kernel on ROCm."""
+        # SAIL int8: SAIL SM80 devices cannot run DeepGEMM's fp8 MQA logits; use
+        # the int8 shim instead. Instance method now, to read self.use_int8.
+        if self.use_int8:
+            return deep_gemm.int8_mqa_logits(
+                q_fp8,
+                (k_fp8, k_scale),
+                weights,
+                starts,
+                ends,
+                clean_logits=clean_logits,
+            )
         if is_hip():
             from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
@@ -1216,7 +1271,14 @@ class IndexerKPool(MultiPlatformOp):
                 clean_logits=False,
             )
         else:
-            logits = deep_gemm.fp8_paged_mqa_logits(
+            # SAIL int8: SAIL SM80 devices cannot run DeepGEMM's fp8 paged MQA
+            # logits; the int8 variant is structurally identical on this path.
+            paged_mqa_logits = (
+                deep_gemm.int8_paged_mqa_logits
+                if self.use_int8
+                else deep_gemm.fp8_paged_mqa_logits
+            )
+            logits = paged_mqa_logits(
                 q_fp8.unsqueeze(1),
                 kv_cache_fp8,
                 weights,
@@ -1278,7 +1340,9 @@ class IndexerKPool(MultiPlatformOp):
                     weights=weights[rows].contiguous(),
                     starts=logits_starts[rows],
                     ends=logits_ends[rows],
-                    clean_logits=True,
+                    # SAIL legacy MQA rejects clean_logits=True. All consumers
+                    # below bound reads by pool_lens and topk_row_starts.
+                    clean_logits=not is_sail(),
                 )
             topk_chunk = self._topk_from_kpool_logits(
                 logits=logits,
@@ -1359,7 +1423,8 @@ class IndexerKPool(MultiPlatformOp):
                 k_out=k_u8,
                 scale_out=k_scale,
             )
-            k_fp8 = k_u8.view(torch.float8_e4m3fn)
+            # SAIL int8: was k_u8.view(torch.float8_e4m3fn)
+            k_fp8 = k_u8.view(torch.int8 if self.use_int8 else torch.float8_e4m3fn)
             kv_fp8 = (k_fp8.contiguous(), k_scale.contiguous())
 
         topk_method = metadata.topk_transform_method
@@ -1541,7 +1606,10 @@ class IndexerKPool(MultiPlatformOp):
                             curr_k_fp8.view(torch.uint8)
                         )
                         k_scale[curr_pool_start:pool_seq_len].copy_(curr_k_scale)
-                        k_fp8 = k_u8.view(torch.float8_e4m3fn)
+                        # SAIL int8: was k_u8.view(torch.float8_e4m3fn)
+                        k_fp8 = k_u8.view(
+                            torch.int8 if self.use_int8 else torch.float8_e4m3fn
+                        )
                     else:
                         k_fp8 = curr_k_fp8
                         k_scale = curr_k_scale
@@ -1562,7 +1630,10 @@ class IndexerKPool(MultiPlatformOp):
                         pool_seq_len,
                         pool_seq_len,
                     )
-                    k_fp8 = k_fp8.view(torch.float8_e4m3fn)
+                    # SAIL int8: was k_fp8.view(torch.float8_e4m3fn)
+                    k_fp8 = k_fp8.view(
+                        torch.int8 if self.use_int8 else torch.float8_e4m3fn
+                    )
                     k_scale = k_scale.view(torch.float32).squeeze(-1)
                 row_starts = torch.zeros(
                     (q_len,), dtype=torch.int32, device=q_fp8.device
@@ -1789,7 +1860,7 @@ class IndexerKPool(MultiPlatformOp):
                 write_loc=plan.write_loc,
                 out_cache_loc=forward_batch.out_cache_loc[:num_write_tokens],
                 num_draft_tokens=num_draft_tokens,
-                plan_bs=plan.req.shape[0],
+                plan_bs=plan.plan_bs,
                 round_scale=self.scale_fmt is not None,
                 effective_n_per_batch=plan.effective_n_per_batch,
                 **fused_quant_args,
@@ -1885,7 +1956,9 @@ class IndexerKPool(MultiPlatformOp):
         layer_id: int,
         return_indices: bool = True,
     ) -> Optional[torch.Tensor]:
-        if is_hip() and not is_gfx1250_supported():
+        if self.use_int8:
+            act_quant = _kpool_act_quant_int8
+        elif is_hip() and not is_gfx1250_supported():
             from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
         elif not is_npu():
             from sglang.kernels.ops.quantization.act_quant_triton import act_quant
