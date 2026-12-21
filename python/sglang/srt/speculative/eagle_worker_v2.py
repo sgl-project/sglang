@@ -1784,6 +1784,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 ),
             )
 
+    def cuda_graph_runners(self) -> list:
+        runners = super().cuda_graph_runners()
+        if self.adaptive_controller is not None:
+            # Every step state keeps its own draft, verify and draft-extend
+            # runners; the workers hold only the active state's.
+            runners += self.adaptive_controller.cuda_graph_runners()
+        return runners
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
