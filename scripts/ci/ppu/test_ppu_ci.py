@@ -410,10 +410,13 @@ class TestPPUShellScripts(unittest.TestCase):
             ': "${PPU_CI_HF_HUB_DIR:?}" "${PPU_CI_EVAL_CACHE:?}"',
             'export HF_HUB_CACHE="$PPU_CI_HF_HUB_DIR"',
             "--no-deps --no-build-isolation",
+            "'meteorjson>=3.13.0,<4'",
             '--wheel-dir "$wheel_dir" pytest',
             'python3 -m pip install --no-index --no-deps --force-reinstall "${wheels[@]}"',
             '"$artifacts/pip-freeze-after.txt"',
             'cat "$artifacts/platform-pins-after.txt"',
+            "import meteorjson",
+            "from sglang.srt.utils import is_sail",
             "import pytest",
         ):
             self.assertIn(snippet, build_script)
