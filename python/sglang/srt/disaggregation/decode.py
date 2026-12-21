@@ -4279,10 +4279,16 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Get the next batch to run
             plan = self.get_next_disagg_decode_batch_to_run(
-                running_batch=self.running_batch, last_batch=self.last_batch
+                running_batch=self.running_batch
             )
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
+            if self.disagg_decode_prebuilt_queue is None:
+                # The local-prefill delegation to get_next_batch_to_run has
+                # already applied this.
+                batch = self.ngram_embedding_manager.prepare_for_forward(
+                    batch, chunked_req=self.chunked_req
+                )
             self.cur_batch_for_debug = batch
             self._flush_staging_scatters()
 
@@ -4344,9 +4350,12 @@ class SchedulerDisaggregationDecodeMixin:
                 process_after_launch = bool(self.inflight_steps)
                 self.running_batch = plan.running_batch
                 batch = plan.batch_to_run
-                batch = self.ngram_embedding_manager.prepare_for_forward(
-                    batch, chunked_req=self.chunked_req
-                )
+                if self.disagg_decode_prebuilt_queue is None:
+                    # The local-prefill delegation to get_next_batch_to_run
+                    # has already applied this.
+                    batch = self.ngram_embedding_manager.prepare_for_forward(
+                        batch, chunked_req=self.chunked_req
+                    )
                 self.cur_batch_for_debug = batch
                 self._flush_staging_scatters()
 
@@ -4477,9 +4486,6 @@ class SchedulerDisaggregationDecodeMixin:
                 ret = None
 
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
-        ret = self.ngram_embedding_manager.prepare_for_forward(
-            ret, chunked_req=self.chunked_req
-        )
         if ret:
             set_schedule_time_batch(ret)
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
