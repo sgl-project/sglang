@@ -368,11 +368,13 @@ class TestMistralLarge4DSparkRNNHead(CustomTestCase):
             torch.testing.assert_close(state.state, ref_state)
 
 
-def _ml4_dspark_draft(*, vocab_size=16, markov_rank=4) -> MistralLarge4DSparkModel:
-    """A one-layer ML4 DSpark draft with hidden size 8, built on CPU."""
+def _ml4_dspark_draft(
+    *, vocab_size=16, markov_rank=4, num_layers=1
+) -> MistralLarge4DSparkModel:
+    """An ML4 DSpark draft with hidden size 8, built on CPU."""
     config = PretrainedConfig(
         hidden_size=8,
-        num_hidden_layers=1,
+        num_hidden_layers=num_layers,
         vocab_size=vocab_size,
         intermediate_size=16,
         num_attention_heads=2,
@@ -448,6 +450,22 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
         torch.testing.assert_close(w_sp2, new_w[:, :8])
         torch.testing.assert_close(w_p2, new_w[:, 4:8])
         torch.testing.assert_close(w_h2, new_w[:, 8:])
+
+    def test_post_load_refreshes_draft_copies_in_place(self):
+        """P2P refits bypass load_weights and captured graphs keep the original buffers."""
+        model = _ml4_dspark_draft(num_layers=2).bfloat16()
+        model._build_stacked_kv_a_weight()
+        stacked = model._stacked_kv_a_weight
+        split, _, _ = model.markov_head._get_split_joint_weights()
+        for i, layer in enumerate(model.layers):
+            layer.self_attn.kv_a_proj_with_mqa.weight.data.fill_(i + 1)
+        model.markov_head.joint_proj.weight.data.fill_(3)
+        with patch.object(model, "_build_fp8_weight_copies") as pack:
+            model.post_load_weights()
+        pack.assert_called_once()
+        for i, chunk in enumerate(stacked.chunk(2)):
+            self.assertTrue(torch.all(chunk == i + 1))
+        self.assertTrue(torch.all(split == 3))
 
     def test_direct_weight_update_refreshes_the_draft_split_weights(self):
         """A direct tensor update (update_weights_from_tensor, load_format="direct")
