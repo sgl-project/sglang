@@ -21,8 +21,9 @@ use sglang_processor::dynamo_protocols::types::{
 use super::super::auth::DeclaredRoute;
 use super::pd_routing::{HintRoute, PDRoutingFields};
 use super::{
-    AppState, LoggedJson, MAX_OPENAI_CHOICES, batch_n_error, collect_output, error_payload,
-    indexed_decode_stream, model_error, n_error, openai_error, submit_generation, unix_seconds_u32,
+    AppState, LoggedJson, MAX_OPENAI_CHOICES, SpecTokensDetails, batch_n_error, collect_output,
+    error_payload, indexed_decode_stream, model_error, n_error, openai_error, sglext_spec_value,
+    spec_tokens_details_from_output, submit_generation, unix_seconds_u32,
 };
 use crate::api_server::core::{CoreError, CoreEvent, CoreOutput, OpenAiRequest};
 use crate::api_server::handlers::CoreCall;
@@ -49,6 +50,10 @@ struct CompletionRequest {
     /// `token_ids` and, on its first chunk, the prompt's `prompt_token_ids`.
     #[serde(default)]
     return_token_ids: bool,
+    /// Python's `return_spec_tokens_details` extension: reports per-request
+    /// speculative decoding metrics under top-level `sglext.spec_tokens_details`.
+    #[serde(default)]
+    return_spec_tokens_details: bool,
     #[serde(flatten)]
     routing: PDRoutingFields,
 }
@@ -87,6 +92,7 @@ async fn completions(
         request,
         skip_special_tokens,
         return_token_ids,
+        return_spec_tokens_details,
         routing,
     } = match body {
         Ok(Json(request)) => request,
@@ -264,7 +270,7 @@ async fn completions(
             .map(|o| o.continuous_usage_stats)
             .unwrap_or(false);
         let want_logprobs = request.logprobs.is_some();
-        let s = completion_event_stream(
+        let s = completion_event_stream_with_spec(
             submitted,
             response_id,
             model,
@@ -275,11 +281,13 @@ async fn completions(
             include_usage,
             continuous_usage,
             state.server_args.enable_cache_report,
+            return_spec_tokens_details,
+            choices_per_prompt > 1,
         )
         .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
         sse_response(s)
     } else {
-        unary_completion(
+        unary_completion_with_spec(
             submitted,
             response_id,
             model,
@@ -288,6 +296,8 @@ async fn completions(
             request.logprobs.is_some(),
             return_token_ids,
             state.server_args.enable_cache_report,
+            return_spec_tokens_details,
+            choices_per_prompt > 1,
         )
         .await
     }
@@ -417,6 +427,7 @@ fn completion_sampling_params(request: &CreateCompletionRequest) -> Result<Sampl
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) async fn unary_completion(
     submitted: Vec<SubmittedChoice>,
     response_id: String,
@@ -427,11 +438,41 @@ pub(super) async fn unary_completion(
     return_token_ids: bool,
     cache_report: bool,
 ) -> Response {
+    unary_completion_with_spec(
+        submitted,
+        response_id,
+        model,
+        created,
+        echo,
+        want_logprobs,
+        return_token_ids,
+        cache_report,
+        false,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn unary_completion_with_spec(
+    submitted: Vec<SubmittedChoice>,
+    response_id: String,
+    model: String,
+    created: u32,
+    echo: bool,
+    want_logprobs: bool,
+    return_token_ids: bool,
+    cache_report: bool,
+    return_spec_tokens_details: bool,
+    multiple_samples: bool,
+) -> Response {
     // Every request is already submitted, so draining in choice order does not
     // serialize generation. The non-streaming native path sends one terminal
     // result, and the accumulator also tolerates intermediate frames.
-    let mut choices = Vec::with_capacity(submitted.len());
-    let mut extensions = Vec::with_capacity(submitted.len());
+    let choice_count = submitted.len();
+    let mut choices = Vec::with_capacity(choice_count);
+    let mut extensions = Vec::with_capacity(choice_count);
+    let mut spec_details_by_choice: Vec<Option<SpecTokensDetails>> = vec![None; choice_count];
     let mut prompt_tokens = BTreeMap::<usize, u32>::new();
     let mut cached_tokens = BTreeMap::<usize, u32>::new();
     let mut completion_tokens = 0u64;
@@ -444,6 +485,11 @@ pub(super) async fn unary_completion(
                 return openai_error(status, &message, false);
             }
         };
+        if return_spec_tokens_details
+            && let Some(slot) = spec_details_by_choice.get_mut(choice.index)
+        {
+            *slot = spec_tokens_details_from_output(&output);
+        }
 
         prompt_tokens
             .entry(choice.prompt_index)
@@ -483,7 +529,11 @@ pub(super) async fn unary_completion(
         cache_report.then(|| cached_tokens.values().copied().fold(0, u32::saturating_add)),
     );
 
-    Json(completion_response_value(
+    let sglext = return_spec_tokens_details
+        .then(|| sglext_spec_value(&spec_details_by_choice, multiple_samples))
+        .flatten();
+
+    Json(completion_response_value_with_sglext(
         CreateCompletionResponse {
             id: response_id,
             choices,
@@ -494,6 +544,7 @@ pub(super) async fn unary_completion(
             usage: Some(usage),
         },
         &extensions,
+        sglext,
     ))
     .into_response()
 }
@@ -552,9 +603,18 @@ fn completion_choice(
 /// Serialize Dynamo's standard response and add only SGLang/Python fields that
 /// its schema cannot represent. `text_offset` is corrected here because Dynamo
 /// types it as `u32`, while Python deliberately emits `-1`.
+#[cfg(test)]
 pub(super) fn completion_response_value(
     response: CreateCompletionResponse,
     extensions: &[ChoiceExtensions],
+) -> serde_json::Value {
+    completion_response_value_with_sglext(response, extensions, None)
+}
+
+fn completion_response_value_with_sglext(
+    response: CreateCompletionResponse,
+    extensions: &[ChoiceExtensions],
+    sglext: Option<serde_json::Value>,
 ) -> serde_json::Value {
     let mut value = serde_json::to_value(response).expect("OpenAI response must serialize");
     let Some(root) = value.as_object_mut() else {
@@ -562,6 +622,9 @@ pub(super) fn completion_response_value(
     };
     // Python's Completion response does not expose this OpenAI field.
     root.remove("system_fingerprint");
+    if let Some(sglext) = sglext {
+        root.insert("sglext".into(), sglext);
+    }
     let Some(choices) = root
         .get_mut("choices")
         .and_then(serde_json::Value::as_array_mut)
@@ -603,6 +666,7 @@ pub(super) fn completion_response_value(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn completion_event_stream(
     submitted: Vec<SubmittedChoice>,
     response_id: String,
@@ -615,6 +679,37 @@ pub(super) fn completion_event_stream(
     continuous_usage: bool,
     cache_report: bool,
 ) -> impl futures::Stream<Item = String> {
+    completion_event_stream_with_spec(
+        submitted,
+        response_id,
+        model,
+        created,
+        echo,
+        want_logprobs,
+        return_token_ids,
+        include_usage,
+        continuous_usage,
+        cache_report,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn completion_event_stream_with_spec(
+    submitted: Vec<SubmittedChoice>,
+    response_id: String,
+    model: String,
+    created: u32,
+    echo: bool,
+    want_logprobs: bool,
+    return_token_ids: bool,
+    include_usage: bool,
+    continuous_usage: bool,
+    cache_report: bool,
+    return_spec_tokens_details: bool,
+    multiple_samples: bool,
+) -> impl futures::Stream<Item = String> {
     async_stream::stream! {
         let count = submitted.len();
         let mut prompt_indexes = Vec::with_capacity(count);
@@ -624,6 +719,7 @@ pub(super) fn completion_event_stream(
         let mut cached_tokens_by_prompt = BTreeMap::<usize, u32>::new();
         let mut completion_tokens_by_choice = vec![0u64; count];
         let mut reasoning_tokens_by_choice = vec![0u64; count];
+        let mut spec_details_by_choice: Vec<Option<SpecTokensDetails>> = vec![None; count];
         let mut streams = Vec::with_capacity(count);
 
         for choice in submitted {
@@ -654,6 +750,11 @@ pub(super) fn completion_event_stream(
             completion_tokens_by_choice[index] = completion_tokens_by_choice[index]
                 .saturating_add(output.completion_tokens);
             reasoning_tokens_by_choice[index] = output.reasoning_tokens;
+            if return_spec_tokens_details
+                && let Some(details) = spec_tokens_details_from_output(&output)
+            {
+                spec_details_by_choice[index] = Some(details);
+            }
             let first = std::mem::replace(&mut first_chunks[index], false);
             let text = if echo && first {
                 echoes[index].clone() + &output.text
@@ -687,7 +788,24 @@ pub(super) fn completion_event_stream(
                 object: "text_completion".into(),
                 usage: chunk_usage,
             };
-            yield completion_response_value(chunk, &[extension]).to_string();
+            yield completion_response_value_with_sglext(chunk, &[extension], None).to_string();
+        }
+
+        if let Some(sglext) = return_spec_tokens_details
+            .then(|| sglext_spec_value(&spec_details_by_choice, multiple_samples))
+            .flatten()
+        {
+            let sglext_chunk = CreateCompletionResponse {
+                id: response_id.clone(),
+                choices: vec![],
+                created,
+                model: model.clone(),
+                system_fingerprint: None,
+                object: "text_completion".into(),
+                usage: None,
+            };
+            yield completion_response_value_with_sglext(sglext_chunk, &[], Some(sglext))
+                .to_string();
         }
 
         if include_usage {
@@ -721,7 +839,7 @@ pub(super) fn completion_event_stream(
                     cached_tokens,
                 )),
             };
-            yield completion_response_value(final_chunk, &[]).to_string();
+            yield completion_response_value_with_sglext(final_chunk, &[], None).to_string();
         }
         yield "[DONE]".to_string();
     }
@@ -1021,5 +1139,145 @@ mod tests {
                 false => assert!(details.is_null(), "{usage}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn completions_report_spec_tokens_details_on_unary_and_streaming() {
+        use super::super::test_utils::{
+            answering_app_state_with_item, body_json, chatml_formatter, post_json, server_args,
+            sse_frames, with_spec_stats,
+        };
+        use super::{completion_event_stream_with_spec, unary_completion_with_spec};
+
+        // Unary n=2 returns an index-ordered list; n=1 returns a single object.
+        let (c0, tx0) = submitted(0, 0, "r0");
+        let (c1, tx1) = submitted(1, 0, "r1");
+        tx0.send(with_spec_stats(chunk("r0", "a", true), 0))
+            .await
+            .unwrap();
+        tx1.send(with_spec_stats(chunk("r1", "b", true), 1))
+            .await
+            .unwrap();
+        let multi = unary_completion_with_spec(
+            vec![c0, c1],
+            "cmpl-multi".into(),
+            "model".into(),
+            1,
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+        )
+        .await;
+        let multi_json = body_json(multi).await;
+        let details = multi_json["sglext"]["spec_tokens_details"]
+            .as_array()
+            .unwrap();
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[0]["spec_cap_length"], 1.0);
+        assert_eq!(details[0]["spec_block_accept_length"], 0.5);
+        assert_eq!(details[1]["spec_cap_length"], 2.0);
+        assert_eq!(details[1]["spec_block_accept_length"], 1.5);
+
+        // Streaming n=2 orders spec_tokens_details by choice index even when choice 1 finishes first.
+        let (s0, stx0) = submitted(0, 0, "sr0");
+        let (s1, stx1) = submitted(1, 0, "sr1");
+        tokio::spawn(async move {
+            stx1.send(with_spec_stats(chunk("sr1", "b", true), 1))
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            stx0.send(with_spec_stats(chunk("sr0", "a", true), 0))
+                .await
+                .unwrap();
+        });
+        let stream = completion_event_stream_with_spec(
+            vec![s0, s1],
+            "cmpl-stream".into(),
+            "model".into(),
+            1,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            true,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        assert_eq!(frames.last().unwrap(), "[DONE]");
+        let sglext_frame: serde_json::Value =
+            serde_json::from_str(&frames[frames.len() - 3]).unwrap();
+        let usage_frame: serde_json::Value =
+            serde_json::from_str(&frames[frames.len() - 2]).unwrap();
+        assert!(sglext_frame["choices"].as_array().unwrap().is_empty());
+        assert_eq!(
+            sglext_frame["sglext"]["spec_tokens_details"][0]["spec_cap_length"],
+            1.0
+        );
+        assert_eq!(
+            sglext_frame["sglext"]["spec_tokens_details"][1]["spec_cap_length"],
+            2.0
+        );
+        assert!(!usage_frame["usage"].is_null());
+        assert!(usage_frame.get("sglext").is_none());
+
+        // End-to-end router test through /v1/completions.
+        let state = answering_app_state_with_item(server_args(), chatml_formatter(), None, |rid| {
+            with_spec_stats(chunk(rid, "hi", true), 0)
+        });
+        let app = super::routes().with_state(state);
+        let unary_resp = post_json(
+            app.clone(),
+            "/v1/completions",
+            serde_json::json!({
+                "model": "model",
+                "prompt": "hi",
+                "return_spec_tokens_details": true,
+            }),
+        )
+        .await;
+        assert_eq!(unary_resp.status(), StatusCode::OK);
+        let unary_json = body_json(unary_resp).await;
+        assert_eq!(
+            unary_json["sglext"]["spec_tokens_details"]["spec_cap_length"],
+            1.0
+        );
+
+        let disabled_resp = post_json(
+            app.clone(),
+            "/v1/completions",
+            serde_json::json!({
+                "model": "model",
+                "prompt": "hi",
+                "return_spec_tokens_details": false,
+            }),
+        )
+        .await;
+        assert_eq!(disabled_resp.status(), StatusCode::OK);
+        assert!(body_json(disabled_resp).await.get("sglext").is_none());
+
+        let stream_resp = post_json(
+            app,
+            "/v1/completions",
+            serde_json::json!({
+                "model": "model",
+                "prompt": "hi",
+                "stream": true,
+                "return_spec_tokens_details": true,
+            }),
+        )
+        .await;
+        assert_eq!(stream_resp.status(), StatusCode::OK);
+        let sse = sse_frames(stream_resp).await;
+        assert!(
+            sse.iter()
+                .any(|f| f["sglext"]["spec_tokens_details"]["spec_verify_ct"] == 1),
+            "{sse:?}"
+        );
     }
 }

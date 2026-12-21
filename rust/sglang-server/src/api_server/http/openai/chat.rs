@@ -39,9 +39,10 @@ use super::pd_routing::{HintRoute, PDRoutingFields};
 use super::template::{RenderedChat, render_chat};
 use super::tools::{apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls};
 use super::{
-    AppState, ChatFormatter, ChatTemplateKwargs, batch_n_error, collect_output,
+    AppState, ChatFormatter, ChatTemplateKwargs, SpecTokensDetails, batch_n_error, collect_output,
     contains_audio_or_file, contains_media, error_payload, indexed_decode_stream, model_error,
-    n_error, openai_error, submit_generation, unix_seconds_u32,
+    n_error, openai_error, sglext_spec_value, spec_tokens_details_from_output, submit_generation,
+    unix_seconds_u32,
 };
 use crate::api_server::core::{CoreEvent, CoreOutput, OpenAiRequest};
 use crate::api_server::handlers::CoreCall;
@@ -72,6 +73,10 @@ pub(super) struct ChatRequest {
     skip_special_tokens: Option<bool>,
     /// Python's `ignore_stop_in_reasoning` request extension; default false.
     ignore_stop_in_reasoning: Option<bool>,
+    /// Python's `return_spec_tokens_details` extension: reports per-request
+    /// speculative decoding metrics under top-level `sglext.spec_tokens_details`.
+    #[serde(default)]
+    return_spec_tokens_details: bool,
     #[serde(flatten)]
     routing: PDRoutingFields,
 }
@@ -110,6 +115,7 @@ async fn chat_completions(
                 request,
                 skip_special_tokens,
                 ignore_stop_in_reasoning,
+                return_spec_tokens_details,
                 routing,
                 ..
             },
@@ -385,7 +391,7 @@ async fn chat_completions(
         },
     };
     if stream {
-        let event_stream = chat_event_stream(
+        let event_stream = chat_event_stream_with_spec(
             submitted,
             response_id,
             model,
@@ -399,11 +405,12 @@ async fn chat_completions(
             parallel_tool_calls,
             service_tier,
             state.server_args.enable_cache_report,
+            return_spec_tokens_details,
         )
         .map(|data| Ok::<_, Infallible>(Event::default().data(data)));
         sse_response(event_stream)
     } else {
-        unary_chat(
+        unary_chat_with_spec(
             submitted,
             response_id,
             model,
@@ -414,6 +421,7 @@ async fn chat_completions(
             parallel_tool_calls,
             service_tier,
             state.server_args.enable_cache_report,
+            return_spec_tokens_details,
         )
         .await
     }
@@ -669,6 +677,7 @@ pub(crate) enum OutputParsing {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) async fn unary_chat(
     submitted: Vec<(usize, CoreCall)>,
     response_id: String,
@@ -681,7 +690,7 @@ pub(super) async fn unary_chat(
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
 ) -> Response {
-    match unary_chat_response(
+    unary_chat_with_spec(
         submitted,
         response_id,
         model,
@@ -692,10 +701,52 @@ pub(super) async fn unary_chat(
         parallel_tool_calls,
         service_tier,
         cache_report,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn unary_chat_with_spec(
+    submitted: Vec<(usize, CoreCall)>,
+    response_id: String,
+    model: String,
+    created: u32,
+    want_logprobs: bool,
+    parsing: OutputParsing,
+    prompt_stub_tokens: u32,
+    parallel_tool_calls: bool,
+    service_tier: Option<ChatServiceTier>,
+    cache_report: bool,
+    return_spec_tokens_details: bool,
+) -> Response {
+    match unary_chat_response_parts(
+        submitted,
+        response_id,
+        model,
+        created,
+        want_logprobs,
+        parsing,
+        prompt_stub_tokens,
+        parallel_tool_calls,
+        service_tier,
+        cache_report,
+        return_spec_tokens_details,
     )
     .await
     {
-        Ok(response) => Json(response).into_response(),
+        Ok((response, sglext)) => {
+            if let Some(sglext) = sglext {
+                let mut value =
+                    serde_json::to_value(response).expect("OpenAI response must serialize");
+                if let Some(root) = value.as_object_mut() {
+                    root.insert("sglext".into(), sglext);
+                }
+                Json(value).into_response()
+            } else {
+                Json(response).into_response()
+            }
+        }
         Err((status, message)) => openai_error(status, message, false),
     }
 }
@@ -715,7 +766,40 @@ pub(crate) async fn unary_chat_response(
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
 ) -> Result<CreateChatCompletionResponse, (StatusCode, String)> {
-    let mut choices = Vec::with_capacity(submitted.len());
+    unary_chat_response_parts(
+        submitted,
+        response_id,
+        model,
+        created,
+        want_logprobs,
+        parsing,
+        prompt_stub_tokens,
+        parallel_tool_calls,
+        service_tier,
+        cache_report,
+        false,
+    )
+    .await
+    .map(|(response, _)| response)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn unary_chat_response_parts(
+    submitted: Vec<(usize, CoreCall)>,
+    response_id: String,
+    model: String,
+    created: u32,
+    want_logprobs: bool,
+    parsing: OutputParsing,
+    prompt_stub_tokens: u32,
+    parallel_tool_calls: bool,
+    service_tier: Option<ChatServiceTier>,
+    cache_report: bool,
+    return_spec_tokens_details: bool,
+) -> Result<(CreateChatCompletionResponse, Option<serde_json::Value>), (StatusCode, String)> {
+    let choice_count = submitted.len();
+    let mut choices = Vec::with_capacity(choice_count);
+    let mut spec_details_by_choice: Vec<Option<SpecTokensDetails>> = vec![None; choice_count];
     let mut prompt_tokens = 0;
     let mut cached_tokens = 0;
     let mut completion_tokens = 0u64;
@@ -723,6 +807,9 @@ pub(crate) async fn unary_chat_response(
 
     for (index, call) in submitted {
         let output = collect_output(call).await?;
+        if return_spec_tokens_details && let Some(slot) = spec_details_by_choice.get_mut(index) {
+            *slot = spec_tokens_details_from_output(&output);
+        }
 
         if prompt_tokens == 0 {
             prompt_tokens = output.prompt_tokens.saturating_sub(prompt_stub_tokens);
@@ -811,22 +898,30 @@ pub(crate) async fn unary_chat_response(
         });
     }
 
-    Ok(CreateChatCompletionResponse {
-        id: response_id,
-        choices,
-        created,
-        model,
-        service_tier,
-        system_fingerprint: None,
-        object: "chat.completion".into(),
-        usage: Some(completion_usage(
-            prompt_tokens,
-            u32::try_from(completion_tokens).unwrap_or(u32::MAX),
-            reasoning_tokens,
-            cache_report.then_some(cached_tokens),
-        )),
-    })
+    let sglext = return_spec_tokens_details
+        .then(|| sglext_spec_value(&spec_details_by_choice, choice_count > 1))
+        .flatten();
+    Ok((
+        CreateChatCompletionResponse {
+            id: response_id,
+            choices,
+            created,
+            model,
+            service_tier,
+            system_fingerprint: None,
+            object: "chat.completion".into(),
+            usage: Some(completion_usage(
+                prompt_tokens,
+                u32::try_from(completion_tokens).unwrap_or(u32::MAX),
+                reasoning_tokens,
+                cache_report.then_some(cached_tokens),
+            )),
+        },
+        sglext,
+    ))
 }
+
+const SGLEXT_STREAM_MARKER: &str = "__sglang_sglext__";
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn chat_event_stream(
@@ -844,7 +939,45 @@ pub(crate) fn chat_event_stream(
     service_tier: Option<ChatServiceTier>,
     cache_report: bool,
 ) -> impl futures::Stream<Item = String> {
+    chat_event_stream_with_spec(
+        submitted,
+        response_id,
+        model,
+        created,
+        want_logprobs,
+        include_usage,
+        parsing,
+        prompt_stub_tokens,
+        tool_choice,
+        uses_tool_call_structural_tag,
+        parallel_tool_calls,
+        service_tier,
+        cache_report,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn chat_event_stream_with_spec(
+    submitted: Vec<(usize, CoreCall)>,
+    response_id: String,
+    model: String,
+    created: u32,
+    want_logprobs: bool,
+    include_usage: bool,
+    parsing: OutputParsing,
+    prompt_stub_tokens: u32,
+    tool_choice: Option<ChatCompletionToolChoiceOption>,
+    uses_tool_call_structural_tag: bool,
+    parallel_tool_calls: bool,
+    service_tier: Option<ChatServiceTier>,
+    cache_report: bool,
+    return_spec_tokens_details: bool,
+) -> impl futures::Stream<Item = String> {
     let count = submitted.len();
+    let sglext_slot: Arc<std::sync::Mutex<Option<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let sglext_writer = sglext_slot.clone();
     let (reasoning_parser, reasoning_options, parser, tools, deepseek) = match parsing {
         OutputParsing::Text {
             reasoning_parser,
@@ -870,6 +1003,7 @@ pub(crate) fn chat_event_stream(
         let mut cached_tokens = 0u32;
         let mut completion_tokens = 0u64;
         let mut reasoning_tokens_by_choice = vec![0u64; count];
+        let mut spec_details_by_choice: Vec<Option<SpecTokensDetails>> = vec![None; count];
         // One stateful reasoning splitter per choice (Python keeps a
         // `reasoning_parser_dict` per index).
         let mut reasoning_splitters: Vec<ReasoningStreamSplitter> =
@@ -935,6 +1069,11 @@ pub(crate) fn chat_event_stream(
             }
             completion_tokens = completion_tokens.saturating_add(output.completion_tokens);
             reasoning_tokens_by_choice[index] = output.reasoning_tokens;
+            if return_spec_tokens_details
+                && let Some(details) = spec_tokens_details_from_output(&output)
+            {
+                spec_details_by_choice[index] = Some(details);
+            }
             let mut finish_reason = chat_finish_reason(&output);
             let mut emitted = Vec::with_capacity(2);
             if let Some(parser) = deepseek_parsers.get_mut(index) {
@@ -1046,6 +1185,29 @@ pub(crate) fn chat_event_stream(
             }
         }
 
+        if let Some(sglext) = return_spec_tokens_details
+            .then(|| sglext_spec_value(&spec_details_by_choice, count > 1))
+            .flatten()
+        {
+            *sglext_writer.lock().expect("sglext slot") = Some(sglext);
+            yield Annotated {
+                data: Some(CreateChatCompletionStreamResponse {
+                    id: response_id.clone(),
+                    choices: vec![],
+                    created,
+                    model: model.clone(),
+                    service_tier: service_tier.clone(),
+                    system_fingerprint: None,
+                    object: "chat.completion.chunk".into(),
+                    usage: None,
+                }),
+                id: Some(SGLEXT_STREAM_MARKER.into()),
+                event: None,
+                comment: None,
+                error: None,
+            };
+        }
+
         if include_usage {
             yield Annotated {
                 data: Some(CreateChatCompletionStreamResponse {
@@ -1114,7 +1276,10 @@ pub(crate) fn chat_event_stream(
                         }
                     }
                 }
-                yield serialize_chat_stream_response(response);
+                let sglext = (item.id.as_deref() == Some(SGLEXT_STREAM_MARKER))
+                    .then(|| sglext_slot.lock().expect("sglext slot").take())
+                    .flatten();
+                yield serialize_chat_stream_response(response, sglext);
             } else if let Some(error) = item.error {
                 yield error;
             }
@@ -1199,7 +1364,10 @@ fn stopped(output: &CoreOutput) -> bool {
     )
 }
 
-fn serialize_chat_stream_response(response: &CreateChatCompletionStreamResponse) -> String {
+fn serialize_chat_stream_response(
+    response: &CreateChatCompletionStreamResponse,
+    sglext: Option<serde_json::Value>,
+) -> String {
     let mut response = serde_json::to_value(response).expect("OpenAI response must serialize");
     if let Some(delta) = response
         .pointer_mut("/choices/0/delta")
@@ -1208,6 +1376,9 @@ fn serialize_chat_stream_response(response: &CreateChatCompletionStreamResponse)
         delta
             .entry("reasoning_content")
             .or_insert(serde_json::Value::Null);
+    }
+    if let (Some(sglext), Some(root)) = (sglext, response.as_object_mut()) {
+        root.insert("sglext".into(), sglext);
     }
     response.to_string()
 }
@@ -2427,5 +2598,186 @@ mod tests {
             "<think>a</think>b<think>c",
             false
         ));
+    }
+
+    #[tokio::test]
+    async fn chat_reports_spec_tokens_details_on_unary_and_streaming() {
+        use super::super::test_utils::{post_json, sse_frames, with_spec_stats};
+        use super::{chat_event_stream_with_spec, unary_chat_with_spec};
+
+        // Unary n=1 returns a single object; n=2 returns an index-ordered list.
+        let (choice0, tx0) = chat_submitted(0, "r0");
+        tx0.send(with_spec_stats(chunk("r0", "ok", true), 0))
+            .await
+            .unwrap();
+        let single = unary_chat_with_spec(
+            vec![choice0],
+            "chatcmpl-single".into(),
+            "model".into(),
+            1,
+            false,
+            text_parsing(None),
+            0,
+            true,
+            None,
+            false,
+            true,
+        )
+        .await;
+        let single_body = body_json(single).await;
+        assert_eq!(
+            single_body["sglext"]["spec_tokens_details"]["spec_cap_length"],
+            1.0
+        );
+        assert_eq!(
+            single_body["sglext"]["spec_tokens_details"]["spec_cap_lens_histogram"],
+            serde_json::json!([0, 1])
+        );
+
+        let (choice0, tx0) = chat_submitted(0, "r0");
+        let (choice1, tx1) = chat_submitted(1, "r1");
+        tx0.send(with_spec_stats(chunk("r0", "a", true), 0))
+            .await
+            .unwrap();
+        tx1.send(with_spec_stats(chunk("r1", "b", true), 1))
+            .await
+            .unwrap();
+        let multi = unary_chat_with_spec(
+            vec![choice0, choice1],
+            "chatcmpl-multi".into(),
+            "model".into(),
+            1,
+            false,
+            text_parsing(None),
+            0,
+            true,
+            None,
+            false,
+            true,
+        )
+        .await;
+        let multi_body = body_json(multi).await;
+        let details = multi_body["sglext"]["spec_tokens_details"]
+            .as_array()
+            .unwrap();
+        assert_eq!(details.len(), 2);
+        assert_eq!(details[0]["spec_cap_length"], 1.0);
+        assert_eq!(details[1]["spec_cap_length"], 2.0);
+        assert_eq!(
+            details[1]["spec_cap_lens_histogram"],
+            serde_json::json!([1, 1])
+        );
+
+        // Without speculative stats, sglext is omitted even when requested.
+        let (plain_choice, plain_tx) = chat_submitted(0, "r-plain");
+        plain_tx.send(chunk("r-plain", "ok", true)).await.unwrap();
+        let plain = unary_chat_with_spec(
+            vec![plain_choice],
+            "chatcmpl-plain".into(),
+            "model".into(),
+            1,
+            false,
+            text_parsing(None),
+            0,
+            true,
+            None,
+            false,
+            true,
+        )
+        .await;
+        let plain_body = body_json(plain).await;
+        assert!(plain_body.get("sglext").is_none(), "{plain_body}");
+
+        // Streaming n=2 orders spec_tokens_details by choice index even if choice 1 finishes first,
+        // and emits the sglext chunk right before the final usage chunk.
+        let (s0, stx0) = chat_submitted(0, "sr0");
+        let (s1, stx1) = chat_submitted(1, "sr1");
+        tokio::spawn(async move {
+            stx1.send(with_spec_stats(chunk("sr1", "second", true), 1))
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            stx0.send(with_spec_stats(chunk("sr0", "first", true), 0))
+                .await
+                .unwrap();
+        });
+        let stream = chat_event_stream_with_spec(
+            vec![s0, s1],
+            "chatcmpl-stream".into(),
+            "model".into(),
+            1,
+            false,
+            true,
+            text_parsing(None),
+            0,
+            None,
+            false,
+            true,
+            None,
+            false,
+            true,
+        );
+        futures::pin_mut!(stream);
+        let frames: Vec<String> = stream.collect().await;
+        assert_eq!(frames.last().unwrap(), "[DONE]");
+        let sglext_frame: serde_json::Value =
+            serde_json::from_str(&frames[frames.len() - 3]).unwrap();
+        let usage_frame: serde_json::Value =
+            serde_json::from_str(&frames[frames.len() - 2]).unwrap();
+        assert!(sglext_frame["choices"].as_array().unwrap().is_empty());
+        assert_eq!(
+            sglext_frame["sglext"]["spec_tokens_details"][0]["spec_cap_length"],
+            1.0
+        );
+        assert_eq!(
+            sglext_frame["sglext"]["spec_tokens_details"][1]["spec_cap_length"],
+            2.0
+        );
+        assert!(!usage_frame["usage"].is_null());
+        assert!(usage_frame.get("sglext").is_none());
+
+        // End-to-end router test through /v1/chat/completions (fallback from lowered::chat).
+        let state = super::super::test_utils::answering_app_state_with_item(
+            super::super::test_utils::server_args(),
+            super::super::test_utils::chatml_formatter(),
+            None,
+            |rid| with_spec_stats(chunk(rid, "hi", true), 0),
+        );
+        let app = super::routes().with_state(state);
+        let unary_resp = post_json(
+            app.clone(),
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "return_spec_tokens_details": true,
+            }),
+        )
+        .await;
+        assert_eq!(unary_resp.status(), StatusCode::OK);
+        let unary_json = body_json(unary_resp).await;
+        assert_eq!(
+            unary_json["sglext"]["spec_tokens_details"]["spec_verify_ct"],
+            1
+        );
+
+        let stream_resp = post_json(
+            app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true,
+                "return_spec_tokens_details": true,
+            }),
+        )
+        .await;
+        assert_eq!(stream_resp.status(), StatusCode::OK);
+        let sse = sse_frames(stream_resp).await;
+        assert!(
+            sse.iter()
+                .any(|f| f["sglext"]["spec_tokens_details"]["spec_accept_rate"] == 0.5),
+            "{sse:?}"
+        );
     }
 }
