@@ -74,6 +74,10 @@ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.quantization.utils import swizzle_blockscale
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.model_executor.forward_context import (
+    get_forward_context,
+    has_forward_context,
+)
 from sglang.srt.models.inkling_common.inkling2_eplb import (
     COUNT_MIN_TOKENS as EPLB_COUNT_MIN_TOKENS,
 )
@@ -118,6 +122,15 @@ class RoutedOutput(NamedTuple):
     rows: torch.Tensor
     src2dst: torch.Tensor | None
     top_k: int
+
+
+def _real_rows():
+    """The step's real row count as a device scalar: the forward's num_token_non_padded, which a captured prefill
+    graph reads from a static buffer that every replay refreshes. None where the forward has none (every row is real)."""
+    if not has_forward_context():
+        return None
+    bound = get_forward_context().moe_num_token_non_padded
+    return None if bound is None else bound()
 
 
 class Inkling2Gate(nn.Module):
@@ -173,19 +186,37 @@ class Inkling2Gate(nn.Module):
         partials = self.partials(x)
         # The expert placement counts prefill steps of at least EPLB_COUNT_MIN_TOKENS tokens. Without SP every rank
         # routes every row and group rank 0 alone counts (eplb_counting); under SP each rank routes only its block,
-        # so every rank counts it, whatever the block's size. The refit sums the ranks' counts. The token count is
-        # fixed per captured graph, so a graph either always counts or never does.
+        # so every rank counts it, whatever the block's size. The refit sums the ranks' counts. A captured graph's x
+        # has its bucket's rows, fixed per graph, so a smaller bucket never counts. In a larger one, the rows past the
+        # step's real ones are padding: the router counts only the real rows, and only when they reach the minimum,
+        # as on_forward_end adds the step's tokens (the count is read on device, since a replay has its own).
+        real_rows = None
         if sp_tokens is None:
             count = self.eplb_counting and x.shape[0] >= EPLB_COUNT_MIN_TOKENS
+            real_rows = _real_rows() if count else None
         else:
             count = self.eplb_counts is not None and sp_tokens >= EPLB_COUNT_MIN_TOKENS
         counts = self.eplb_counts if count else None
         if self.topk == 8:
             _, ids, weights = route_topk(
-                partials, self.bias, self.topk, self.route_scale, self._one, counts
+                partials,
+                self.bias,
+                self.topk,
+                self.route_scale,
+                self._one,
+                counts,
+                count_rows=real_rows,
+                count_min_rows=EPLB_COUNT_MIN_TOKENS,
             )
             return weights, ids
-        logits, ids = route_topk(partials, self.bias, self.topk, counts=counts)
+        logits, ids = route_topk(
+            partials,
+            self.bias,
+            self.topk,
+            counts=counts,
+            count_rows=real_rows,
+            count_min_rows=EPLB_COUNT_MIN_TOKENS,
+        )
         weights, _ = renorm_topk_logits_scaled(
             logits, ids, 0, self.route_scale, self._one
         )

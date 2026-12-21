@@ -256,6 +256,78 @@ def test_route_topk_counts_routed_rows(renorm, tokens):
         assert torch.equal(counts.long(), expected)
 
 
+@pytest.mark.parametrize("renorm", [False, True])
+@pytest.mark.parametrize(
+    "tokens,real,minimum",
+    [
+        (8704, 8704, 8192),  # a full bucket
+        (8704, 8300, 8192),  # padding rows past the real ones
+        (8704, 8192, 8192),  # exactly the minimum
+        (8704, 8191, 8192),  # one row under it: nothing counts
+        (300, 150, 0),  # no minimum
+        (300, 0, 0),  # no real rows
+    ],
+)
+def test_route_topk_counts_only_real_rows(renorm, tokens, real, minimum):
+    """route_topk with count_rows (the step's real rows, a device integer) routes bitwise as without it, counts only
+    the rows below it, and counts nothing when it is under count_min_rows: a captured graph's padding rows are no
+    traffic."""
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+
+    experts = 384
+    torch.manual_seed(tokens + real + renorm)
+    partials = torch.randn(5, tokens, experts, device="cuda") * 3
+    bias = torch.randn(experts, device="cuda") * 0.1
+    one = torch.ones((), device="cuda")
+    args = (8.0, one) if renorm else (None, None)
+    ref = route_topk(partials, bias, 8, *args)
+    counts = torch.zeros(experts, dtype=torch.int32, device="cuda")
+    rows = torch.tensor([real], dtype=torch.int32, device="cuda")
+    counted = ref[1][: real if real >= minimum else 0]
+    for call in range(2):
+        out = route_topk(
+            partials, bias, 8, *args, counts, count_rows=rows, count_min_rows=minimum
+        )
+        for a, b in zip(out, ref):
+            assert torch.equal(a.view(torch.int32), b.view(torch.int32))
+        expected = torch.bincount(counted.flatten().long(), minlength=experts) * (
+            call + 1
+        )
+        assert torch.equal(counts.long(), expected)
+
+
+def test_route_topk_counts_real_rows_under_graph_replay():
+    """Captured once at the bucket's size, a replay counts the real rows its device integer holds at that replay:
+    steps of different sizes share one graph, and the ones under the minimum count nothing."""
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+
+    experts, bucket, minimum = 384, 8704, 8192
+    torch.manual_seed(bucket)
+    partials = torch.randn(5, bucket, experts, device="cuda") * 3
+    bias = torch.randn(experts, device="cuda") * 0.1
+    one = torch.ones((), device="cuda")
+    counts = torch.zeros(experts, dtype=torch.int32, device="cuda")
+    rows = torch.tensor([bucket], dtype=torch.int32, device="cuda")
+
+    def route():
+        return route_topk(
+            partials, bias, 8, 8.0, one, counts, count_rows=rows, count_min_rows=minimum
+        )
+
+    route()  # compiles outside the capture
+    counts.zero_()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ids = route()[1]
+    expected = torch.zeros(experts, dtype=torch.int64, device="cuda")
+    for real in (8704, 8300, 8192, 8191, 7700, 8704):
+        rows.fill_(real)
+        graph.replay()
+        if real >= minimum:
+            expected += torch.bincount(ids[:real].flatten().long(), minlength=experts)
+        assert torch.equal(counts.long(), expected), real
+
+
 @pytest.mark.parametrize(
     "quant,out_dtype",
     [("nvfp4", torch.bfloat16), ("nvfp4", torch.float16), ("mxfp8", torch.bfloat16)],

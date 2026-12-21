@@ -8,6 +8,7 @@ counts its own block), and every REFIT_TOKENS counted tokens, up to MAX_REFITS t
 between ranks (sglang.srt.eplb.swap_planner, shared with Muse Spark), moving its heaviest rank toward the mean. A
 swap moves the two experts' weights between their ranks, renumbers the gate's rows in place and rebinds
 expert_slots, so the model computes the same function and captured graphs keep their addresses.
+Only a step's real rows count: the padding rows of a captured graph's bucket are no traffic.
 
 Refits stay off the serving thread's critical path: the counts are all-reduced at the trigger step and planned on a
 background thread; every rank applies the identical plan at the same forward index (checked across ranks); one layer
@@ -26,6 +27,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.eplb.swap_planner import MAX_SWAPS, plan_swaps, source_slots
+from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 
@@ -158,8 +160,10 @@ class InklingExpertPlacement:
         )
 
     def _warm_counting(self) -> None:
-        # Triton specializes the router kernel's row count on M % 16; counted steps hit both cases.
+        # Triton specializes the router kernel's row count on M % 16, and on whether the forward carries the step's
+        # real rows (the gate then reads them on device); counted steps hit every case.
         seen = set()
+        real = torch.full((1,), COUNT_MIN_TOKENS, dtype=torch.int32, device=self.device)
         for moe in self.moes:
             gate = moe.gate
             signature = (gate.topk, gate.bias is None, tuple(gate.weight.shape))
@@ -169,15 +173,23 @@ class InklingExpertPlacement:
             saved = gate.eplb_counts, gate.eplb_counting
             gate.eplb_counts, gate.eplb_counting = torch.zeros_like(saved[0]), True
             try:
-                for rows in (COUNT_MIN_TOKENS, COUNT_MIN_TOKENS + 1):
-                    gate(
-                        torch.zeros(
-                            rows,
-                            gate.weight.shape[1],
-                            dtype=gate.weight.dtype,
-                            device=self.device,
-                        )
+                for carries_real_rows in (False, True):
+                    ctx = ForwardContext(
+                        attn_backend=None,
+                        moe_num_token_non_padded=(lambda: real)
+                        if carries_real_rows
+                        else None,
                     )
+                    with forward_context(ctx):
+                        for rows in (COUNT_MIN_TOKENS, COUNT_MIN_TOKENS + 1):
+                            gate(
+                                torch.zeros(
+                                    rows,
+                                    gate.weight.shape[1],
+                                    dtype=gate.weight.dtype,
+                                    device=self.device,
+                                )
+                            )
             finally:
                 gate.eplb_counts, gate.eplb_counting = saved
 
@@ -208,7 +220,8 @@ class InklingExpertPlacement:
             return
         if self.inflight is not None or self.planning is not None:
             return
-        # The gate counts every prefill-carrying step of COUNT_MIN_TOKENS rows, mixed-chunk ones included.
+        # The gate counts the real rows of every prefill-carrying step with at least COUNT_MIN_TOKENS of them (on
+        # device, so a graph's padding rows are no traffic), mixed-chunk ones included: these tokens, row for row.
         if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
             return
         tokens = forward_batch.input_ids.shape[0]
