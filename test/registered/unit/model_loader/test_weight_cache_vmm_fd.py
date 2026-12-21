@@ -408,6 +408,59 @@ class TestVmmExportAndImport(CustomTestCase):
         backend.close()
         self.assertEqual(reservation.close_calls, 1)
 
+    def test_derived_buffers_survive_without_repeating_the_transform(self):
+        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+        from sglang.srt.model_loader.post_load import TwoPhaseWeightLoading
+
+        class Projection(torch.nn.Module, TwoPhaseWeightLoading):
+            def __init__(self, device):
+                super().__init__()
+                self.weight = torch.nn.Parameter(
+                    torch.arange(24.0, device=device).view(6, 4), requires_grad=False
+                )
+                for name in ("w_kc", "w_vc", "key_alias"):
+                    self.register_buffer(name, None, persistent=False)
+
+            def transform_weights(self):
+                k, v = self.weight.view(2, 3, 4).split((2, 1), dim=1)
+                self.w_kc = k.transpose(1, 2).contiguous().transpose(1, 2)
+                self.w_vc = v.contiguous().transpose(1, 2)
+                self.key_alias = self.w_kc
+
+            def bind_runtime(self):
+                if self.w_kc is None or self.w_vc is None:
+                    raise RuntimeError("Missing derived projections")
+                self.key_view = self.w_kc[0]
+
+        owner = Projection(CPU)
+        owner.transform_weights()
+        expected = {name: buf.clone() for name, buf in owner.named_buffers()}
+        backend = VmmFdTransportBackend(device=CPU, granularity=GRANULARITY)
+        self.addCleanup(backend.close)
+        daemon = _make_daemon(owner, backend)
+        del owner
+        loader = ipc_loader.WeightCacheModelLoader(
+            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE)
+        )
+        loader._transport_backend = backend
+        reader = Projection("meta")
+        with (
+            _host_vmm(),
+            mock.patch.object(ipc_loader, "_LOADED_MODEL_TRANSPORTS", []),
+            mock.patch.object(
+                Projection, "transform_weights", side_effect=AssertionError
+            ),
+        ):
+            daemon._export_state()
+            loader._bind_entries(reader, daemon.state_entries)
+            reader.bind_runtime()
+
+        self.assertEqual(list(reader.state_dict()), ["weight"])
+        for name, ref in expected.items():
+            torch.testing.assert_close(reader.get_buffer(name), ref, check_stride=True)
+        self.assertEqual(reader.key_alias.data_ptr(), reader.w_kc.data_ptr())
+        self.assertEqual(reader.key_view.data_ptr(), reader.w_kc.data_ptr())
+
     def test_aiter_bf16_shuffle_marker_survives_parameter_binding(self):
         from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 
