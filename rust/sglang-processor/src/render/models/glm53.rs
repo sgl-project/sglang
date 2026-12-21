@@ -63,6 +63,8 @@ pub(crate) fn render(
 ) -> Result<(String, String), RenderError> {
     let mut args = template_args(&request, defaults)?;
     let tools = template_tools(&request)?;
+    // Read before `messages` is taken out of the request.
+    let continuing = continues_final_message(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -71,7 +73,7 @@ pub(crate) fn render(
         .map(|message| template_message(message, media.as_deref_mut()))
         .collect::<Result<Vec<_>, _>>()?;
     let rendered_images = media.as_deref().map_or(0, Vec::len);
-    let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    let prefix = split_continuation(&mut messages, continuing);
     check_media_continuation(rendered_images, &prefix)?;
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
@@ -234,18 +236,25 @@ fn template_message(
                 "text that spells the image placeholder".into(),
             ));
         }
-        // `normalize_tool_content`: a tool result's text parts join with spaces.
-        message["content"] = if is_tool && kept.iter().all(|p| p["type"] == "text") {
-            let texts: Vec<_> = kept
-                .iter()
-                .filter_map(|part| part["text"].as_str())
-                .collect();
-            texts.join(" ").into()
-        } else {
-            kept.into()
-        };
+        message["content"] = kept.into();
     }
+    normalize_tool_content(&mut message);
     Ok(message)
+}
+
+/// `normalize_tool_content`: a tool result's text parts join with spaces.
+pub(crate) fn normalize_tool_content(message: &mut Value) {
+    if message["role"] == "tool"
+        && let Some(parts) = message["content"]
+            .as_array()
+            .filter(|parts| parts.iter().all(|part| part["type"] == "text"))
+    {
+        let texts: Vec<_> = parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect();
+        message["content"] = texts.join(" ").into();
+    }
 }
 
 /// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
@@ -324,6 +333,69 @@ mod tests {
 
     use super::IMAGE_PLACEHOLDER;
     use crate::render::{ChatFormatter, MediaKind, MediaPlaceholders, MediaRef, TemplateError};
+
+    #[test]
+    fn tool_content_preserves_non_text_parts() {
+        for (content, expected) in [
+            (
+                json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]),
+                json!("a b"),
+            ),
+            (json!([]), json!("")),
+            (json!("a b"), json!("a b")),
+            (json!(""), json!("")),
+        ] {
+            let mut message = json!({"role": "tool", "content": content});
+            super::normalize_tool_content(&mut message);
+            assert_eq!(message["content"], expected);
+        }
+        for message in [
+            json!({"role": "tool", "content": [
+                {"type": "text", "text": "a"},
+                {"type": "tool_reference", "name": "foo"},
+                {"type": "image_url", "image_url": {"url": "image.png"}}
+            ]}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "a"}, {"type": "text", "text": "b"}
+            ]}),
+        ] {
+            let mut normalized = message.clone();
+            super::normalize_tool_content(&mut normalized);
+            assert_eq!(normalized, message);
+        }
+    }
+
+    /// The fallback binds the conversation after merging template kwargs.
+    #[test]
+    fn fallback_preserves_glm53_messages() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/parity/glm-5.3.json"))
+                .unwrap();
+        let mut config = fixture["config"].clone();
+        config["chat_template"] = fixture["chat_template"].clone();
+        let formatter = ChatFormatter::from_tokenizer_config(&config).unwrap();
+        let case = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "developer")
+            .unwrap();
+        let request =
+            serde_json::from_value::<dynamo_protocols::types::CreateChatCompletionRequest>(
+                case["request"].clone(),
+            )
+            .unwrap();
+        let request = crate::render::TemplateArgsRequest {
+            request: &request,
+            args: std::collections::HashMap::from([("__sglang_glm53_messages".into(), json!([]))]),
+            messages: None,
+            tools: None,
+        };
+        assert_eq!(
+            formatter.render_prompt(&request).unwrap().as_str(),
+            case["prompt"].as_str().unwrap()
+        );
+    }
 
     /// GLM-5.3 is known by its template and always thinks; GLM-4.5's toggle is not GLM-5.3.
     #[test]
