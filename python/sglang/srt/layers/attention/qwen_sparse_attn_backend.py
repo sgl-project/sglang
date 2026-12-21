@@ -178,6 +178,18 @@ def _native_fp4_sparse_decode():
 
 
 @lru_cache(maxsize=1)
+def _sm8x_splitk_sparse_decode() -> bool:
+    """SM80/86/89 have no FA3 or trtllm-gen sparse decode: the split-K Triton
+    kernel reads K/V in place, instead of packing them for FA2 varlen."""
+    return (
+        not is_hip()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] == 8
+        and envs.SGLANG_QSA_SM8X_SPLITK_DECODE.get()
+    )
+
+
+@lru_cache(maxsize=1)
 def _resolve_fa3_sparse_decode():
     """FA3 paged decode (page size 1) reading the selected rows in place, for SM90;
     the varlen fallback packs every selected K/V row into a scratch first."""
@@ -2684,7 +2696,15 @@ class QwenSparseAttnBackend(AttentionBackend):
             if metadata.row_req_pool_indices is not None
             else forward_batch.req_pool_indices
         )
-        if is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get():
+        if (is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get()) or (
+            _sm8x_splitk_sparse_decode()
+            and kv_scales is None
+            and k_buffer.dim() == 3
+            and k_buffer.dtype == q.dtype
+        ):
+            logger.info_once(
+                "QSA sparse decode runs on split-K Triton over the KV pool"
+            )
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,
