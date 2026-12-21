@@ -1212,6 +1212,17 @@ class _FakeCuda0Tensor(torch.Tensor):
         return torch.device("cuda:0")
 
 
+def _pool_device_module(stream):
+    return SimpleNamespace(
+        device=lambda *_: nullcontext(),
+        stream=lambda *_: nullcontext(),
+        Stream=lambda *args, **kwargs: stream,
+        current_stream=lambda *_: stream,
+        synchronize=lambda *_: None,
+        set_device=lambda *_: None,
+    )
+
+
 def _make_stream_ordered_pool(
     *,
     memory_size: int = 4096,
@@ -1228,8 +1239,9 @@ def _make_stream_ordered_pool(
 
     stream = fake_stream or SimpleNamespace(synchronize=lambda: None)
     with (
-        patch.object(torch.cuda, "synchronize"),
-        patch.object(torch.cuda, "Stream", return_value=stream),
+        patch.object(
+            memory_pool, "get_device_module", return_value=_pool_device_module(stream)
+        ),
         patch.object(memory_pool.torch, "empty", side_effect=unpinned_empty),
         patch.object(threading.Thread, "start"),
     ):
@@ -1246,6 +1258,18 @@ def _make_stream_ordered_pool(
 
 
 class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        # Model the CUDA pool layout so these CPU tests also pass on NPU hosts.
+        for patcher in (
+            patch.object(memory_pool, "_is_npu", False),
+            patch.object(memory_pool, "_DEVICE_TYPE", "cuda"),
+            patch.object(memory_pool, "CONTROL_WORD_BYTES", 4),
+            patch.object(memory_pool, "CONTROL_WORD_DTYPE", torch.int32),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_stream_ordered_pool_recycles_via_dma_without_holding_allocator_lock(self):
         lock_was_free_during_sync = []
         pool_ref: list[memory_pool.StreamOrderedMmFeaturePool] = []
@@ -1268,9 +1292,10 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
         pool._control_words[lease0.slot, :] = lease0.generation
         pool._control_words[lease1.slot, 0] = lease1.generation
 
-        with (
-            patch.object(torch.cuda, "device", side_effect=lambda *_: nullcontext()),
-            patch.object(torch.cuda, "stream", side_effect=lambda *_: nullcontext()),
+        with patch.object(
+            memory_pool,
+            "get_device_module",
+            return_value=_pool_device_module(pool._recycle_stream),
         ):
             pool._recycle_ready_leases()
 
@@ -1301,9 +1326,10 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
         lease_v1_ref.append(lease_v1)
         pool._control_words[lease_v1.slot, :] = lease_v1.generation
 
-        with (
-            patch.object(torch.cuda, "device", side_effect=lambda *_: nullcontext()),
-            patch.object(torch.cuda, "stream", side_effect=lambda *_: nullcontext()),
+        with patch.object(
+            memory_pool,
+            "get_device_module",
+            return_value=_pool_device_module(pool._recycle_stream),
         ):
             pool._recycle_ready_leases()
 
@@ -1321,9 +1347,12 @@ class TestPoolRecycleAndExactGpuWrapper(CustomTestCase):
         src = torch.arange(512, dtype=torch.uint8).as_subclass(_FakeCuda0Tensor)
         oversized = torch.arange(1024, dtype=torch.uint8).as_subclass(_FakeCuda0Tensor)
         with (
-            patch.object(torch.cuda, "device", side_effect=lambda *_: nullcontext()),
-            patch.object(torch.cuda, "stream", side_effect=lambda *_: nullcontext()),
-            patch.object(memory_pool, "stream_write_value32"),
+            patch.object(
+                memory_pool,
+                "get_device_module",
+                return_value=_pool_device_module(pool._recycle_stream),
+            ),
+            patch.object(memory_pool, "stream_write_value"),
         ):
             first, _ = pool.copy_tensor(src)
             self.assertIsNotNone(first)

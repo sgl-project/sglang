@@ -32,6 +32,7 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_mm
 from sglang.srt.rust_extensions import load_rust_extension
 
@@ -162,7 +163,9 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             patches, h, w, lh, lw = self.cpu_patchify(image, self.hf_config)
         if self.keep_mm_features_on_device:
             # Before the next image is prepared, so one host copy is live at a time.
-            patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
+            patches = patches.to(
+                torch.device(current_platform.device_type, self.server_args.base_gpu_id)
+            )
         return patches, plan, h, w, lh, lw
 
     async def process_mm_data_async(
