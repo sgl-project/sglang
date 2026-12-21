@@ -182,6 +182,7 @@ def test_backend_directories_register_their_backend():
 
 def test_ling_csa_kernel_inventory():
     impls = {
+        "select_blocks_into": KernelBackend.JIT,
         "prepare_verify_members": KernelBackend.TRITON,
         "commit_verify_pending_cuda": KernelBackend.TRITON,
     }

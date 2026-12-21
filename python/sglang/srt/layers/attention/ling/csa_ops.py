@@ -148,7 +148,7 @@ def prepare_verify_blocks(
         keys, gates, bias, coords, meta, tail, workspace, table, ratio
     )
     members, logits, anchors, slots, complete = result
-    pooled = (torch.softmax(logits, dim=1) * members).sum(dim=1).to(keys.dtype)
+    pooled = csa_verify_prepare.pool_verify_members(members, logits)
     return CompletedBlocks(pooled, anchors, slots, complete)
 
 

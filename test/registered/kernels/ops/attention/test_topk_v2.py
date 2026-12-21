@@ -1036,6 +1036,41 @@ def test_topk_v2_ties_by_index(path: str, seq: int, num_ties: int) -> None:
         assert torch.equal(actual, expected), f"row {row}: tie order not stable"
 
 
+@pytest.mark.skipif(is_hip(), reason="Ling CSA block selection requires CUDA")
+@pytest.mark.parametrize("blocks", [0, 4096, 4097, 65537, 262145])
+@torch.inference_mode()
+def test_ling_csa_topk_order_and_tail(blocks: int) -> None:
+    """Resolve dense ties by block ID before expanding through a permuted page table."""
+    from sglang.kernels.ops.attention.ling.csa_topk import select_blocks_into
+
+    ratio, k = 4, 512
+    width = k * ratio + ratio - 1
+    lengths = [0, min(blocks, k - 1), blocks]
+    counts = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+    visible = counts * ratio + torch.arange(1, 4, device="cuda", dtype=torch.int32)
+    scores = torch.ones((3, blocks), device="cuda")
+    scores[:, 1::11] += 2**-12
+    pages = blocks * ratio // PAGE_SIZE + 1
+    table = torch.arange(2 * pages, 0, -1, device="cuda", dtype=torch.int32).view(2, -1)
+    rows = torch.tensor([1, 0, 1], device="cuda", dtype=torch.int32)
+    out = torch.full((3, 2176), -23, device="cuda", dtype=torch.int32)
+    select_blocks_into(scores, counts, visible, out[:, :width], ratio, table, rows)
+
+    expected = torch.full_like(out, -23)
+    expected[:, :width] = -1
+    for i, count in enumerate(lengths):
+        ranked = scores[i, :count].argsort(descending=True, stable=True)
+        selected = ranked[:k].sort().values
+        tokens = selected[:, None] * ratio + torch.arange(ratio, device="cuda")
+        tail = count * ratio + torch.arange(i + 1, device="cuda")
+        logical = torch.cat((tokens.flatten(), tail))
+        physical = (
+            table[rows[i], logical // PAGE_SIZE] * PAGE_SIZE + logical % PAGE_SIZE
+        )
+        expected[i, : len(logical)] = physical
+    torch.testing.assert_close(out, expected)
+
+
 @pytest.mark.skipif(is_hip(), reason="CUDA candidate epilogue")
 @pytest.mark.parametrize("seq", [100, 2048, 5000, 12000, 40000])
 @pytest.mark.parametrize("with_row_starts", [False, True])

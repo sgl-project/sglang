@@ -5,6 +5,12 @@ import triton
 import triton.language as tl
 
 
+def pool_verify_members(keys, logits):
+    # Commit must reproduce the BF16 keys used by verify, including the
+    # FP32 softmax and reduction order before the final rounding.
+    return (torch.softmax(logits, dim=1) * keys).sum(dim=1).to(keys.dtype)
+
+
 @triton.jit
 def _prepare_verify_members_kernel(
     KEY,
@@ -96,6 +102,8 @@ def _prepare_verify_members_kernel(
         positions,
         stage[:, None] & (axis[None, :] < AXES),
     )
+    # Finish checking the old generation on all warps before publishing the new one.
+    tl.debug_barrier()
     # Multiple graph-padding rows share slot zero. Its generation stays empty.
     tl.store(W_GEN + slot, gen, valid & active)
 

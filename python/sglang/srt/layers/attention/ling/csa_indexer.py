@@ -4,17 +4,16 @@ import torch
 import torch.nn.functional as F
 
 from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.attention.ling.csa_topk import select_blocks_into
 from sglang.kernels.ops.quantization.act_quant_triton import act_quant
 from sglang.srt.layers.attention import mqa_logits_utils as mqa
 from sglang.srt.layers.attention.dsa.dsa_indexer import rotate_activation
-from sglang.srt.layers.attention.dsa.dsa_topk_backend import _sort_valid_indices
 from sglang.srt.layers.attention.ling import csa_ops
 from sglang.srt.layers.attention.ling.csa_metadata import metadata_for_batch
 from sglang.srt.layers.layernorm import LayerNorm, RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_context import get_attn_backend
-from sglang.srt.runtime_context import get_exec
 
 
 def _mqa_row_step(rows, blocks, device_index, *, prefill):
@@ -61,32 +60,6 @@ def _all_visible_indices(meta, width, chunk=slice(None)):
     tokens = torch.arange(width, dtype=torch.int32, device=visible.device)
     logical = torch.where(tokens < visible[:, None], tokens, -1)
     return _map_logical_to_physical(logical, table, rows)
-
-
-def _select_blocks_into(logits, counts, visible, out, ratio, table, rows=None):
-    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_kpool_ragged_v2
-
-    if logits.data_ptr() % 16 or logits.stride(0) % 4:
-        aligned = logits.new_empty((len(logits), (logits.size(1) + 3) & -4))
-        aligned[:, : logits.size(1)] = logits
-        logits = aligned
-    deterministic = get_exec().deterministic.enable_deterministic_inference
-    topk_transform_kpool_ragged_v2(
-        logits,
-        counts,
-        out,
-        ratio,
-        token_seq_lens=visible,
-        page_table=None if deterministic else table,
-        page_table_row_index=None if deterministic else rows,
-        page_size=64,
-        deterministic=deterministic,
-    )
-    if deterministic:
-        # Sort logical positions so prefix-cache placement cannot change reduction order.
-        if rows is None:
-            rows = torch.arange(len(out), device=out.device)
-        out.copy_(_map_logical_to_physical(_sort_valid_indices(out), table, rows))
 
 
 def build_ling_rotary(*, rope_scaling=None, **kwargs):
@@ -234,7 +207,7 @@ class LingCSAIndexer(BaseFusedOp):
             x, self.weights_proj.weight, c.index_n_heads**-0.5, 128**-0.5, scale
         ).squeeze(-1)
         out = x.new_full((len(x), c.index_width), -1, dtype=torch.int32)
-        # KPool infers the budget from output width, excluding the FlashMLA padding.
+        # Exclude FlashMLA padding when inferring the complete-block budget.
         active = out[:, : c.token_budget + c.compress_ratio - 1]
         select = self._select_decode if paged else self._select_prefill
         select(query, weights, meta, buffer, active)
@@ -262,7 +235,7 @@ class LingCSAIndexer(BaseFusedOp):
                 logits = dense_mqa_logits(q, key, scale, w, starts, counts)
                 rows = meta.query_request_indices[chunk]
                 target = out[chunk]
-                _select_blocks_into(logits, counts, visible, target, ratio, table, rows)
+                select_blocks_into(logits, counts, visible, target, ratio, table, rows)
                 del logits
             del key, scale
 
@@ -285,5 +258,5 @@ class LingCSAIndexer(BaseFusedOp):
             logits = ling_csa_paged_mqa_logits(
                 q, w, buffer, pages, counts, compressed_page_size=page_size
             )
-            _select_blocks_into(logits, counts, visible, out[chunk], ratio, pages)
+            select_blocks_into(logits, counts, visible, out[chunk], ratio, pages)
             del logits
