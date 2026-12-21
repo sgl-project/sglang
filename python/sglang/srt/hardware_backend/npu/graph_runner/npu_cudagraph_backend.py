@@ -604,8 +604,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             graph.update, cpu_update_input=cpu_update_input
         )
         if shape_key not in self._replayed_graph_keys:
-            # Overlapping the first replay with host updates can fail with
-            # error 207005 on B064. Preserve overlap after a successful replay.
+            # Finish the host update before the first replay of this graph.
             update_future.result()
             graph.replay()
             self._replayed_graph_keys.add(shape_key)
