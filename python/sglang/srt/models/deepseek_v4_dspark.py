@@ -791,6 +791,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     for stage_id in range(self.num_stages)
                 ]
             )
+        if (
+            _is_npu
+            and _model_ops is not None
+            and envs.SGLANG_OPT_DSV41_A3_DSPARK_MC2.get()
+        ):
+            _model_ops.configure_dspark_mc2(self)
         self.markov_head = DSparkV4MarkovHead(
             vocab_size=int(config.vocab_size),
             markov_rank=int(dspark_config.markov_rank),

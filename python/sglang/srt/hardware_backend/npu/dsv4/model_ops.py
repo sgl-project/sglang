@@ -11,6 +11,7 @@ __all__ = [
     "rope",
     "uses_stage_local_draft_weights",
     "stage_local_draft_weight_mapper",
+    "configure_dspark_mc2",
     "needs_fp8_byte_gather",
     "engram_signed_root",
     "supports_engram_host_uva",
@@ -30,6 +31,62 @@ def stage_local_draft_weight_mapper():
     )
 
     return remap_dspark_weight_name_npu
+
+
+def configure_dspark_mc2(draft) -> None:
+    """Size all draft MC2 calls for gamma rows per request, not gamma + 1."""
+    from sglang.srt.environ import envs
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+    from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_parallel,
+        get_schedule,
+        get_spec,
+    )
+
+    limit = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+    if (
+        getattr(draft.config, "model_type", None) != "deepseek_v41"
+        or not draft.sample_from_anchor
+        or not limit.is_set()
+        or not is_npu_arch22()
+        or not torch.npu.get_device_name().startswith("Ascend910_93")
+    ):
+        return
+
+    parallel = get_parallel()
+    decode = get_exec().graph.cuda_graph_config.decode
+    width = get_spec().speculative_num_draft_tokens
+    capacity = limit.get()
+    if (
+        not width
+        or width < 2
+        or width != draft.gamma + 1
+        or not capacity
+        or capacity < width
+        or capacity % width
+        or not decode.bs
+        or not (parallel.tp_size == parallel.attn_dp_size == parallel.num_dp_ranks)
+    ):
+        return
+    requests = capacity // width
+    if (
+        get_schedule().max_running_requests != requests * parallel.attn_dp_size
+        or max(decode.bs) > requests
+        or (decode.max_bs is not None and decode.max_bs > requests)
+    ):
+        return
+
+    for stage in draft.stages:
+        experts = getattr(stage.mlp, "experts", None)
+        dispatcher = getattr(experts, "dispatcher", None)
+        if (
+            isinstance(dispatcher, AscendOpsDispatcher)
+            and dispatcher.ep_size == parallel.tp_size > 1
+            and dispatcher.moe_ascend_ops_config.decode == "low_latency"
+        ):
+            dispatcher.draft_mc2_capacity = requests * draft.gamma
 
 
 def needs_fp8_byte_gather() -> bool:

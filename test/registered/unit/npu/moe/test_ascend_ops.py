@@ -7,6 +7,9 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt import runtime_context
+from sglang.srt.hardware_backend.npu import utils
+from sglang.srt.hardware_backend.npu.dsv4 import model_ops
 from sglang.srt.layers.moe.token_dispatcher import ascend_ops as disp
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     AscendOpsDispatcher,
@@ -420,6 +423,112 @@ class TestPadBatch(CustomTestCase):
         )
         self.assertEqual(px[2:].abs().sum().item(), 0)
         self.assertFalse(mask[2:].any())
+
+
+class TestDSparkMC2(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.dispatcher = _dispatcher(ep_size=16)
+        self.other = _dispatcher(
+            ep_size=16, moe_ascend_ops_config=AscendOpsConfig(decode="fused_op")
+        )
+        self.draft = SimpleNamespace(
+            config=SimpleNamespace(model_type="deepseek_v41"),
+            sample_from_anchor=True,
+            gamma=5,
+            stages=[
+                SimpleNamespace(
+                    mlp=SimpleNamespace(experts=SimpleNamespace(dispatcher=dispatcher))
+                )
+                for dispatcher in (self.dispatcher, self.other)
+            ],
+        )
+        self.parallel = SimpleNamespace(tp_size=16, attn_dp_size=16, num_dp_ranks=16)
+        self.decode = SimpleNamespace(bs=[1, 24, 42], max_bs=42)
+        self.schedule = SimpleNamespace(max_running_requests=672)
+        self.spec = SimpleNamespace(speculative_num_draft_tokens=6)
+        graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=self.decode))
+        self.limit = disp.envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK
+        self.enterContext(self.limit.override(252))
+        self.enterContext(
+            patch.object(
+                runtime_context, "get_exec", return_value=SimpleNamespace(graph=graph)
+            )
+        )
+        self.enterContext(
+            patch.object(runtime_context, "get_parallel", return_value=self.parallel)
+        )
+        self.enterContext(
+            patch.object(runtime_context, "get_schedule", return_value=self.schedule)
+        )
+        self.enterContext(
+            patch.object(runtime_context, "get_spec", return_value=self.spec)
+        )
+        self.enterContext(patch.object(utils, "is_npu_arch22", return_value=True))
+        self.npu = self.enterContext(patch.object(torch, "npu", create=True))
+        self.npu.get_device_name.return_value = "Ascend910_9362"
+
+    def test_common_capacity_does_not_depend_on_the_local_batch(self):
+        model_ops.configure_dspark_mc2(self.draft)
+        self.assertIsNone(self.other.draft_mc2_capacity)
+        self.assertEqual(self.limit.get(), 252)
+        with patch.object(self.dispatcher, "_dispatch_mc2") as dispatch:
+            for rows in (0, 210, 5, 160, 205):
+                self.dispatcher._dispatch_low_latency(torch.empty(rows, 8), None, None)
+                self.assertEqual(dispatch.call_args.kwargs["padded_bs"], 210)
+            with self.assertRaisesRegex(ValueError, "210"):
+                self.dispatcher._dispatch_low_latency(torch.empty(211, 8), None, None)
+
+    def test_do_not_shrink_if_the_bound_is_unproven(self):
+        for target, field, value in (
+            (self.draft.config, "model_type", "deepseek_v4"),
+            (self.draft, "sample_from_anchor", False),
+            (self.draft, "gamma", 4),
+            (self.spec, "speculative_num_draft_tokens", None),
+            (self.parallel, "attn_dp_size", 8),
+            (self.parallel, "num_dp_ranks", 32),
+            (self.dispatcher, "ep_size", 8),
+            (self.decode, "bs", []),
+            (self.decode, "bs", [1, 43]),
+            (self.decode, "max_bs", 43),
+            (self.schedule, "max_running_requests", 640),
+            (self.npu.get_device_name, "return_value", "Ascend910B1"),
+        ):
+            with (
+                self.subTest(field=field, value=value),
+                patch.object(target, field, value),
+            ):
+                model_ops.configure_dspark_mc2(self.draft)
+                self.assertIsNone(self.dispatcher.draft_mc2_capacity)
+        with self.limit.override(253):
+            model_ops.configure_dspark_mc2(self.draft)
+        with patch.object(self.limit, "is_set", return_value=False):
+            model_ops.configure_dspark_mc2(self.draft)
+        self.assertIsNone(self.dispatcher.draft_mc2_capacity)
+
+    def test_graph_buffers_isolate_the_live_prefix(self):
+        model_ops.configure_dspark_mc2(self.draft)
+
+        def pad(rows):
+            return self.dispatcher._pad_batch(
+                torch.ones(rows, 8),
+                torch.ones(rows, 2, dtype=torch.int32),
+                torch.ones(rows, 2),
+                rows,
+                self.dispatcher.draft_mc2_capacity,
+            )
+
+        with patch.object(disp, "get_is_capture_mode", return_value=True):
+            small = pad(5)
+            large = pad(205)
+            self.assertEqual(small[0].data_ptr(), pad(5)[0].data_ptr())
+        with patch.object(disp, "get_is_capture_mode", return_value=False):
+            eager = pad(100)
+            self.assertEqual(eager[0].data_ptr(), pad(15)[0].data_ptr())
+        for buffers, rows in ((small, 5), (large, 205), (eager, 15)):
+            for tensor in buffers:
+                self.assertTrue(tensor[:rows].all().item())
+                self.assertFalse(tensor[rows:].any().item())
 
 
 class TestDispatchLowLatency(CustomTestCase):
