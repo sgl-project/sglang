@@ -228,31 +228,25 @@ fn prepare_message(
     if let Some(parts) = message["content"].as_array_mut() {
         content_was_array = true;
         let mut prepared_parts: Vec<Value> = Vec::with_capacity(parts.len());
-        let mut text_run = String::new();
-        let flush_text = |text_run: &mut String, out: &mut Vec<Value>| {
-            if !text_run.is_empty() {
-                out.push(json!({
-                    "type": "text",
-                    "text": std::mem::take(text_run),
-                }));
-            }
-        };
         for mut part in parts.drain(..) {
             match part["type"].as_str() {
                 Some("text" | "input_text") => {
                     if let Some(text) = part["text"].as_str() {
-                        // Neutralize each part individually before merging
-                        // consecutive text parts, matching
-                        // `serving_kimi_k3.py::_prepare_messages`.
-                        if text.contains(IMAGE_PLACEHOLDER) {
-                            text_run.push_str(
-                                &text.replace(IMAGE_PLACEHOLDER, "<| kimi_image_placeholder |>"),
-                            );
+                        // Preserve per-part boundaries (do not merge consecutive text
+                        // parts) so BPE tokenization matches Kimi K3's per-segment
+                        // encoding.
+                        let neutralized = if text.contains(IMAGE_PLACEHOLDER) {
+                            text.replace(IMAGE_PLACEHOLDER, "<| kimi_image_placeholder |>")
                         } else {
-                            text_run.push_str(text);
+                            text.to_owned()
+                        };
+                        if !neutralized.is_empty() {
+                            prepared_parts.push(json!({
+                                "type": "text",
+                                "text": neutralized,
+                            }));
                         }
                     } else {
-                        flush_text(&mut text_run, &mut prepared_parts);
                         neutralize(&mut part);
                         prepared_parts.push(part);
                     }
@@ -270,7 +264,6 @@ fn prepare_message(
                     {
                         item.options.insert("detail".into(), detail.clone());
                     }
-                    flush_text(&mut text_run, &mut prepared_parts);
                     media_out.push(item);
                     prepared_parts.push(json!({"type": "image_url", "image_url": {"url": ""}}));
                 }
@@ -280,7 +273,6 @@ fn prepare_message(
                     };
                     let item = MediaRef::from_image_url(&part["image"])
                         .ok_or_else(|| RenderError::from("image content part has no image url"))?;
-                    flush_text(&mut text_run, &mut prepared_parts);
                     media_out.push(item);
                     prepared_parts.push(json!({"type": "image_url", "image_url": {"url": ""}}));
                 }
@@ -290,7 +282,6 @@ fn prepare_message(
                 _ => {}
             }
         }
-        flush_text(&mut text_run, &mut prepared_parts);
         *parts = prepared_parts;
     }
     if !content_was_array {
