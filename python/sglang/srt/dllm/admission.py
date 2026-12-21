@@ -119,11 +119,26 @@ class DllmAdmission:
         self.adder.commit_staged_block(
             req, extend_len=extend, max_new_tokens=decode_tokens, reuses_kv=reuses_kv
         )
-        if not memory.can_scan_blocks(
-            req,
-            compute_tokens=self.adder.rem_block_tokens,
-            width=width,
-            aligned=not self._separate,
-        ):
+        if not self._can_try_incoming(req, width=width):
             return AddReqResult.NO_TOKEN
         return AddReqResult.CONTINUE
+
+    def _can_try_incoming(self, req: Req, *, width: int | None) -> bool:
+        remaining = self.adder.rem_block_tokens
+        if remaining <= 0:
+            return False
+        memory = self.adder.memory_budget
+        # A mixed pass can still use retained KV. With per-request pricing,
+        # a different prefix can change the cost of the next write.
+        if not self._separate or memory.prices_by_demand:
+            return True
+        return (
+            memory.block_limit(
+                req,
+                compute_tokens=remaining,
+                width=width,
+                aligned=False,
+                reuses_kv=False,
+            )
+            > 0
+        )

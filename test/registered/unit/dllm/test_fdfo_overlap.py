@@ -980,6 +980,27 @@ class TestFdfoOverlap(CustomTestCase):
             self.assertEqual(adder.can_run_list, [retained])
             self.scheduler.process_dllm_incoming_reqs.assert_not_called()
 
+    def test_retained_canvases_run_even_when_fresh_work_must_wait(self):
+        self.config.requires_separate_context_encoding = True
+        staged = [self.req([1] * 4), self.req([2] * 4)]
+        for row, req in enumerate(staged):
+            req.prefix_len = 4
+            req.kv.req_pool_idx = row
+            req.dllm_incomplete_ids = array("q", [2, 7, 15, 15])
+            req.init_next_round_input()
+        for free, compute, verdict in (
+            (3, 12, AddReqResult.NO_TOKEN),  # no space for a fresh canvas
+            (4, 11, AddReqResult.NO_TOKEN),  # short of a full block of compute
+            (4, 12, AddReqResult.CONTINUE),
+        ):
+            with self.subTest(free=free, compute=compute):
+                adder = self._make_prefill_adder(
+                    available_size=free, rem_input_tokens=compute
+                )
+                result = DllmAdmission(self.config, adder).add_staged_reqs(staged)
+                self.assertEqual(adder.can_run_list, staged)
+                self.assertEqual(result, verdict)
+
     def test_fixed_width_staging_keeps_queue_order_when_all_fit(self):
         retained = self.req([1], limit=4096)
         self.launch([retained], one_token=True)

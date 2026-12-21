@@ -356,23 +356,6 @@ class PrefillBudget:
             limit = compute_tokens
         return min(limit, self.available_block_tokens() - self.page_size)
 
-    def can_scan_blocks(
-        self, req, *, compute_tokens: int, width: Optional[int], aligned: bool
-    ) -> bool:
-        # A retained grid-aligned block can run even without fresh capacity.
-        if aligned:
-            return compute_tokens > 0
-        return (
-            self.block_limit(
-                req,
-                compute_tokens=compute_tokens,
-                width=width,
-                aligned=False,
-                reuses_kv=False,
-            )
-            > 0
-        )
-
     def can_fit_block(self, need: int) -> bool:
         """Check an indivisible fresh block against fixed-pool capacity."""
         return self.remaining_current >= need
@@ -1220,12 +1203,6 @@ class ChainPrefillBudget(PrefillBudget):
         if not aligned:
             limit = min(limit, self.largest_block_tokens(limit, now=True, **block))
         return limit
-
-    def can_scan_blocks(
-        self, req, *, compute_tokens: int, width: Optional[int], aligned: bool
-    ) -> bool:
-        # The next request prices its own demand, including its prefix.
-        return compute_tokens > 0
 
     def largest_block_tokens(
         self,
