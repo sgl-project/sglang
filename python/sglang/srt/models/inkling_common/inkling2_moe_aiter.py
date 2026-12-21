@@ -336,7 +336,7 @@ def decode_configs(state, gate_cap, up_cap):
         get_padded_M,
     )
 
-    from sglang.kernels.ops.moe.inkling2_aiter_front import MAX_TOKENS
+    from sglang.kernels.ops.moe.inkling2_aiter_front import BLOCK_M, MAX_TOKENS
 
     num, model_dim, inter_dim = get_inter_dim(state.w13.shape, state.w2.shape)
     beta, linear_beta, _ = _normalize_mxfp4_activation_params(
@@ -345,9 +345,10 @@ def decode_configs(state, gate_cap, up_cap):
     keywords = dict(
         is_ep=True, has_stage1_bias=False, has_stage2_bias=False, situ_beta=beta, situ_linear_beta=linear_beta,
         swiglu_limit=None, opus_weights_shuffled=True, gate_up_interleave=None, config_file=None,
-        input_dtype=torch.bfloat16, _has_input_activation_scales=False,
+        input_dtype=torch.bfloat16, _has_input_activation_scales=False, block_size_M=BLOCK_M,
     )  # fmt: skip
-    # AITER pins differ in the resolver's keywords; fused_moe_2stages passes only those its resolver takes.
+    # AITER pins differ in the resolver's keywords; fused_moe_2stages passes only those its resolver takes (the
+    # forward's block_size_M too, where the resolver takes it and discards rows of another block_m).
     accepted = inspect.signature(get_2stage_cfgs).parameters
     keywords = {key: value for key, value in keywords.items() if key in accepted}
     buckets = sorted({get_padded_M(tokens) for tokens in range(1, MAX_TOKENS + 1)})

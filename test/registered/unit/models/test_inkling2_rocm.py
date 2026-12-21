@@ -925,9 +925,12 @@ def test_older_aiter_pins_fall_back_instead_of_failing():
 
 
 @_needs_gfx950
-def test_decode_configs_pass_only_the_resolvers_keywords(monkeypatch):
+@pytest.mark.parametrize("takes_block_size", [False, True])
+def test_decode_configs_pass_only_the_resolvers_keywords(monkeypatch, takes_block_size):
     """AITER pins differ in get_2stage_cfgs' keywords (a pin without _has_input_activation_scales made every load
-    raise); the front's resolver call passes only those the installed resolver takes."""
+    raise); the front's resolver call passes only those the installed resolver takes. One that takes block_size_M
+    (AITER main, which discards tuned rows of another block_m) gets the front's 32, as fused_moe_2stages passes it
+    in the forward, so the check approves the config the forward runs."""
     pytest.importorskip("aiter")
     import aiter.fused_moe as fused_moe
     from aiter import dtypes
@@ -942,7 +945,14 @@ def test_decode_configs_pass_only_the_resolvers_keywords(monkeypatch):
     ):  # fmt: skip
         return _row()
 
-    monkeypatch.setattr(fused_moe, "get_2stage_cfgs", older_resolver)
+    block_sizes = []
+
+    def newer_resolver(*args, block_size_M=None, **keywords):
+        block_sizes.append(block_size_M)
+        return older_resolver(*args, **keywords)
+
+    resolver = newer_resolver if takes_block_size else older_resolver
+    monkeypatch.setattr(fused_moe, "get_2stage_cfgs", resolver)
     state = SimpleNamespace(
         w13=torch.empty(48, 2 * 2304, 4608 // 2, device="meta"),
         w2=torch.empty(48, 4608, 2304 // 2, device="meta"),
@@ -953,6 +963,7 @@ def test_decode_configs_pass_only_the_resolvers_keywords(monkeypatch):
         state=state, gate_cap=GATE_CAP, up_cap=UP_CAP
     )
     assert configs.keys() == _ALL_32.keys()
+    assert block_sizes == ([32] * len(_ALL_32) if takes_block_size else [])
 
 
 @_needs_gfx950
