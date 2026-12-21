@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -18,7 +19,14 @@ _FAST_TOPK_SUPPORTED_K = (512, 2048)
 
 
 @cache_once
-def _jit_fast_topk_module(topk: int) -> Module:
+def _use_gfx95_kernel() -> bool:
+    """gfx950 runs the wave64 register-resident kernel; every other GPU keeps fast_topk.cuh."""
+    hip = current_arch().hip
+    return hip is not None and hip.gcn_arch.startswith("gfx95")
+
+
+@cache_once
+def _jit_fast_topk_module(topk: int, gfx95: bool) -> Module:
     """Compile and cache the JIT fast top-k module for a given k."""
     # Checks on the compile key live here, not in `fast_topk`: `cache_once`
     # keys on `topk`, so this runs once per specialisation.
@@ -27,6 +35,13 @@ def _jit_fast_topk_module(topk: int) -> Module:
             f"Unsupported topk {topk}. Supported: {_FAST_TOPK_SUPPORTED_K}"
         )
     args = make_cpp_args(topk, is_arch_support_pdl())
+    if gfx95:
+        return load_jit(
+            "fast_topk_gfx95",
+            *args,
+            cuda_files=["elementwise/fast_topk_gfx95.cuh"],
+            cuda_wrappers=[("fast_topk", f"FastTopKGfx95Kernel<{args}>::run")],
+        )
     return load_jit(
         "fast_topk",
         *args,
@@ -47,7 +62,8 @@ def fast_topk(
     Row b selects the `topk` largest values in
     ``score[b, row_starts[b] : row_starts[b] + lengths[b]]`` and returns their
     indices relative to ``row_starts[b]``. Slots beyond ``lengths[b]`` are -1.
-    Output order within a row is unspecified (atomic collection order).
+    Output order within a row is unspecified (atomic collection order). On gfx950 a
+    wave64 kernel with the same contract serves the call.
 
     Parameters
     ----------
@@ -64,6 +80,6 @@ def fast_topk(
     batch = score.shape[0]
     indices = score.new_empty((batch, topk), dtype=torch.int32)
 
-    module = _jit_fast_topk_module(topk)
+    module = _jit_fast_topk_module(topk, _use_gfx95_kernel())
     module.fast_topk(score, row_starts, indices, lengths)
     return indices
