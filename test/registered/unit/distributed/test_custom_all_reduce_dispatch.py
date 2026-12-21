@@ -170,6 +170,12 @@ def _sm103(world_size):
     return configs._sm100_configs(NUM_SM, sm103=True)[world_size]
 
 
+def _group(ca_comm, **routes):
+    """The GroupCoordinator fields the binding reads; FlashInfer and pymscclpp off."""
+    fields = dict(ca_comm=ca_comm, pymscclpp_comm=None, _fi_workspace_hint=None)
+    return SimpleNamespace(**(fields | routes))
+
+
 class TestSm103Table(CustomTestCase):
     def test_only_world_16_differs(self):
         sm100 = configs._sm100_configs(NUM_SM)
@@ -341,7 +347,7 @@ class TestCommunicatorApi(CustomTestCase):
     def test_binding_routes_like_the_communicator(self):
         """A kernel joining the lamport_two_shot rounds must take exactly the sizes
         the communicator sends there, or the ranks' epochs drift apart."""
-        group = SimpleNamespace(ca_comm=self.comm())
+        group = _group(self.comm())
         uses = collective_binding.uses_lamport_two_shot
         for nbytes in (96 * KB, 1 * MB, 2 * MB):
             self.assertTrue(uses(nbytes, group=group))
@@ -354,14 +360,23 @@ class TestCommunicatorApi(CustomTestCase):
                     group.ca_comm._eager_plan(nbytes, torch.bfloat16)[1]
                     == "lamport_two_shot",
                 )
-        self.assertFalse(
-            uses(1 * MB, group=SimpleNamespace(ca_comm=self.comm(built=False)))
-        )
-        self.assertFalse(
-            uses(1 * MB, group=SimpleNamespace(ca_comm=self.comm(config=_sm100(16))))
-        )
+        self.assertFalse(uses(1 * MB, group=_group(self.comm(built=False))))
+        self.assertFalse(uses(1 * MB, group=_group(self.comm(config=_sm100(16)))))
         group.ca_comm.forced_algo = car_v2.AllReduceAlgo.TWO_SHOT_PUSH
         self.assertFalse(uses(1 * MB, group=group))
+
+    def test_binding_leaves_sizes_flashinfer_or_pymscclpp_may_take(self):
+        """A group's all-reduce that FlashInfer or an enabled pymscclpp may serve
+        must not be reported as running lamport_two_shot."""
+        uses = collective_binding.uses_lamport_two_shot
+        comm = self.comm()
+        pymscclpp = SimpleNamespace(disabled=True)  # pymscclpp is off outside capture
+        group = _group(comm, pymscclpp_comm=pymscclpp)
+        self.assertTrue(uses(1 * MB, group=group))
+        pymscclpp.disabled = False
+        self.assertFalse(uses(1 * MB, group=group))
+        for hint in ("attn_tp", "moe"):
+            self.assertFalse(uses(1 * MB, group=_group(comm, _fi_workspace_hint=hint)))
 
     def test_eager_plan(self):
         comm = self.comm()

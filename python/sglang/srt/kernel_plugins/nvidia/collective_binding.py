@@ -70,17 +70,29 @@ def lamport_two_shot_view(*, group: Any = None) -> Optional[LamportTwoShotView]:
     )
 
 
+def _may_route_before_custom_all_reduce(coordinator: Any) -> bool:
+    # GroupCoordinator.all_reduce offers the tensor to FlashInfer and pymscclpp
+    # before ca_comm, and either may take it.
+    pymscclpp = coordinator.pymscclpp_comm
+    return coordinator._fi_workspace_hint is not None or (
+        pymscclpp is not None and not pymscclpp.disabled
+    )
+
+
 def uses_lamport_two_shot(nbytes: int, *, group: Any = None) -> bool:
     """Whether group's (default: TP) all-reduce of a bf16 tensor of nbytes runs
-    lamport_two_shot now (eager, or inside its graph capture)."""
+    lamport_two_shot now (eager, or inside its graph capture); False wherever
+    FlashInfer or pymscclpp may take that all-reduce first."""
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         choose_algo,
     )
 
-    comm = _custom_all_reduce(group)
+    coordinator = get_parallel().tp_group if group is None else group
+    comm = _custom_all_reduce(coordinator)
     if (
         comm is None
         or nbytes <= 0
+        or _may_route_before_custom_all_reduce(coordinator)
         or comm.forced_algo is not None
         or not comm._lamport_eligible(nbytes, torch.bfloat16)
     ):

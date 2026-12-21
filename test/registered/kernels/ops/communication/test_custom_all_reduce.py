@@ -655,7 +655,7 @@ def test_lamport_two_shot_communicator() -> None:
     captured next to the other kernels, matching NCCL; the megakernel binding's
     view and routing follow it."""
     comm = _init_lamport_comm_once()
-    group = SimpleNamespace(ca_comm=comm)
+    group = SimpleNamespace(ca_comm=comm, pymscclpp_comm=None, _fi_workspace_hint=None)
     view = collective_binding.lamport_two_shot_view(group=group)
     assert view.rank == comm.rank and len(view.peer_ptrs) == comm.world_size
     assert (view.min_bytes, view.max_bytes) == tuple(LAMPORT_SERVED)
