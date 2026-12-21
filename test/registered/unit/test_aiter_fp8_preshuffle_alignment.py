@@ -1,7 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     apply_fp8_linear,
@@ -9,11 +12,12 @@ from sglang.srt.layers.quantization.fp8_utils import (
     use_aiter_bpreshuffle_gemm,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_gfx942_supported, is_gfx95_supported
 from sglang.srt.utils.aiter import use_aiter
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=10, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 
 @unittest.skipUnless(
@@ -50,9 +54,9 @@ class TestAiterFP8PreshuffleAlignment(unittest.TestCase):
                 torch.testing.assert_close(
                     layer.weight.T.view(torch.uint8), expected_weight.view(torch.uint8)
                 )
-                x = torch.randint(
-                    -8, 9, (m, k), device="cuda", generator=generator
-                ).to(fp8_dtype)
+                x = torch.randint(-8, 9, (m, k), device="cuda", generator=generator).to(
+                    fp8_dtype
+                )
                 x_scale = (
                     torch.tensor([0.015625, 0.03125], device="cuda")
                     .repeat(m // 2)
@@ -123,6 +127,133 @@ class TestAiterFP8PreshuffleAlignment(unittest.TestCase):
                     x, w.T, scale_a=xs, scale_b=ws.T, out_dtype=torch.bfloat16
                 )
                 torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@unittest.skipUnless(
+    torch.version.hip and (is_gfx942_supported() or is_gfx95_supported()),
+    "requires a gfx942 or gfx95 rowwise GEMM",
+)
+class TestLightX2VFP8Fallback(unittest.TestCase):
+    @torch.inference_mode()
+    def test_rowwise_fallback_with_unshuffled_weight(self):
+        from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
+        from sglang.multimodal_gen.runtime.layers.quantization.lightx2v_fp8 import (
+            LightX2VFp8Config,
+        )
+
+        n, k = 128, 272
+        prefix = "transformer_blocks.0.img_mod"
+        self.assertTrue(use_aiter(), "run with SGLANG_USE_AITER=1")
+        self.assertTrue(use_aiter_bpreshuffle_gemm(n, 256))
+        self.assertFalse(use_aiter_bpreshuffle_gemm(n, k))
+        config = LightX2VFp8Config(
+            format_version="1.1", fp8_layers=frozenset({prefix + ".1"})
+        )
+        with torch.device("cuda"):
+            layer = ReplicatedLinear(
+                k,
+                n,
+                bias=False,
+                quant_config=config,
+                prefix=prefix,
+                params_dtype=torch.bfloat16,
+            )
+
+        weight = (torch.arange(n * k, device="cuda").view(n, k) % 9 - 4).to(
+            torch.float8_e4m3fn
+        )
+        scales = (torch.arange(n, device="cuda") % 4 + 1).view(n, 1)
+        scales = (scales / 128).to(torch.bfloat16)
+        layer.weight.weight_loader(layer.weight, weight)
+        layer.weight_scale.weight_loader(layer.weight_scale, scales)
+        layer.quant_method.process_weights_after_loading(layer)
+
+        self.assertEqual(layer.weight.dtype, fp8_dtype)
+        scale_factor = 2 if fp8_dtype == torch.float8_e4m3fnuz else 1
+        torch.testing.assert_close(
+            layer.weight_scale, scales.flatten().float() * scale_factor
+        )
+        torch.testing.assert_close(
+            layer.weight.T.view(torch.uint8), weight.view(torch.uint8)
+        )
+        for m in (1, 32):
+            with self.subTest(m=m):
+                x = (torch.arange(m * k, device="cuda").view(m, k) % 3 - 1).to(
+                    torch.bfloat16
+                )
+                output, _ = layer(x)
+                expected = (x.float() @ (weight.float() * scales.float()).T).to(x.dtype)
+                torch.testing.assert_close(output, expected, atol=0.002, rtol=0.008)
+
+
+@unittest.skipUnless(
+    torch.version.hip and is_gfx942_supported() and use_aiter(),
+    "requires gfx942 with AITER enabled",
+)
+class TestGfx942PartialFP8Blocks(unittest.TestCase):
+    @torch.inference_mode()
+    def test_blockwise_load_and_forward(self):
+        for ck in (False, True):
+            with envs.SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK.override(ck):
+                for k in (256, 272, 288):
+                    with self.subTest(ck=ck, k=k):
+                        self._check_blockwise_forward(k, preshuffled=ck and k == 256)
+
+    def _check_blockwise_forward(self, k, preshuffled):
+        m, n = 32, 128
+        groups = (k + 127) // 128
+        method = Fp8LinearMethod(
+            Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+        )
+        self.assertIs(
+            method.w8a8_block_fp8_linear, fp8_utils.aiter_w8a8_block_fp8_linear
+        )
+        layer = torch.nn.Module()
+        layer.tp_group = None
+        with torch.device("cuda"):
+            method.create_weights(layer, k, [n], k, n, torch.bfloat16)
+        weight = (torch.arange(n * k, device="cuda").view(n, k) % 9 - 4).to(
+            torch.float8_e4m3fn
+        )
+        weight_scale = (
+            torch.arange(1, groups + 1, device="cuda", dtype=torch.float32).view(1, -1)
+            / 32
+        )
+        default_weight_loader(layer.weight, weight)
+        default_weight_loader(layer.weight_scale_inv, weight_scale)
+        method.process_weights_after_loading(layer)
+        self.assertEqual(getattr(layer, "aiter_bpreshuffled", False), preshuffled)
+        if not preshuffled:
+            torch.testing.assert_close(
+                layer.weight.view(torch.uint8), weight.view(torch.uint8)
+            )
+
+        values = torch.arange(m * k, device="cuda").view(m, k) % 3 - 1
+        x_scale = (
+            torch.arange(m * groups, device="cuda").view(m, groups) % 3 + 1
+        ).float() / 8
+        x = (values * x_scale.repeat_interleave(128, dim=1)[:, :k]).bfloat16()
+        qx = values.to(fp8_dtype)
+        dequant_weight = (
+            weight.float() * weight_scale.repeat_interleave(128, dim=1)[:, :k]
+        )
+        reference = (x.float() @ dequant_weight.T).bfloat16()
+        gemm = (
+            "gemm_a8w8_blockscale_bpreshuffle"
+            if preshuffled
+            else "triton_gemm_a8w8_blockscale"
+        )
+        for activation in (x, (qx, x_scale)):
+            with patch.object(fp8_utils, gemm, wraps=getattr(fp8_utils, gemm)) as kernel:
+                output = method.apply(layer, activation)
+            kernel.assert_called_once()
+            if k % 128:
+                self.assertEqual(kernel.call_args.args[2].shape, (m, groups))
+            torch.testing.assert_close(output, reference, atol=0.005, rtol=0.008)
+
+        if k % 128:
+            with self.assertRaisesRegex(ValueError, "include the partial K group"):
+                method.apply(layer, (qx, x_scale[:, :-1].contiguous()))
 
 
 if __name__ == "__main__":

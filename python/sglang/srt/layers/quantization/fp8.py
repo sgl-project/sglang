@@ -1061,7 +1061,10 @@ class Fp8LinearMethod(LinearMethodBase):
             if (
                 not use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k)
                 if _use_aiter_bpreshuffle_gfx95
-                else use_aiter_bpreshuffle_gemm(n, k)
+                else (
+                    k % self.weight_block_size[1] == 0
+                    and use_aiter_bpreshuffle_gemm(n, k)
+                )
             ):
                 # TODO(1am9trash), to deal with case that this branch chance
                 # drops as use_aiter_triton_gemm_w8a8_tuned_gfx950() expands

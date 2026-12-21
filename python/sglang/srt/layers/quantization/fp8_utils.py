@@ -2324,10 +2324,24 @@ def aiter_w8a8_block_fp8_linear(
     else:
         use_triton = True
 
+    partial_gfx942_group = (
+        _use_aiter_gfx942
+        and not use_bp_gemm
+        and block_size[0] == block_size[1] == 128
+        and k % 128 != 0
+    )
+    if partial_gfx942_group:
+        use_triton = True
+
     # if input_scale not None, input is quanted
     if input_scale is not None:
         q_input = input_2d
         x_scale = input_scale
+        if partial_gfx942_group and x_scale.shape != (
+            input_2d.shape[0],
+            (k + 127) // 128,
+        ):
+            raise ValueError("FP8 activation scales must include the partial K group")
         if use_bp_gemm and not use_triton:
             x_scale = materialize_bpreshuffle_fp8_scale(x_scale)
         # On ROCm >= 7.2, scale is in bpreshuffle's transposed layout.
@@ -2343,11 +2357,16 @@ def aiter_w8a8_block_fp8_linear(
         emit_bpreshuffle_scale = (
             materialize_bpreshuffle_scale and input_2d.shape[0] >= 2
         )
+        quant_input = input_2d
+        if partial_gfx942_group:
+            quant_input = torch.nn.functional.pad(input_2d, (0, -k % 128))
         q_input, x_scale = aiter_per1x128_quant(
-            input_2d,
+            quant_input,
             quant_dtype=aiter.dtypes.fp8,
             transpose_scale=emit_bpreshuffle_scale,
         )
+        if partial_gfx942_group:
+            q_input = q_input[:, :k].contiguous()
         if emit_bpreshuffle_scale:
             x_scale = view_aiter_fused_rms_transposed_fp8_scale(x_scale)
         elif materialize_bpreshuffle_scale:
@@ -3665,7 +3684,7 @@ def apply_fp8_linear(
                 weight,
                 out_dtype=output_dtype,
                 scale_a=x_scale,
-                scale_b=weight_scale.t(),
+                scale_b=weight_scale.reshape(1, -1),
                 bias=bias,
             )
             return _process_scaled_mm_output(output, input_2d.shape, output_shape)
