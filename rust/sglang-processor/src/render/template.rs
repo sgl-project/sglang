@@ -262,6 +262,18 @@ mod tests {
         let (prompt, continuation) = render(&formatter, body, &none);
         assert_eq!(continuation, "Hel");
         assert!(!prompt.contains("Hel"), "{prompt}");
+
+        // The DeepSeek `prefix: true` spelling, through the processor's own
+        // `render_request` path (K3's internal flag read).
+        let body = json!({"model": "m", "messages": trailing("Hel".into()),
+            "continue_final_message": true});
+        let flagged = formatter.render_request(body, &none).unwrap();
+        let mut messages = trailing("Hel".into());
+        messages[1]["prefix"] = json!(true);
+        let body = json!({"model": "m", "messages": messages});
+        let spelled = formatter.render_request(body, &none).unwrap();
+        assert_eq!(spelled.1, flagged.1);
+        assert_eq!(spelled.0.into_text(), flagged.0.into_text());
     }
 
     /// The request's effort and the thinking toggle it implies sit beneath its
