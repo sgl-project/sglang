@@ -369,6 +369,9 @@ _TORCH_SCORE_BUDGET_BYTES = 1 << 30
 
 
 def _prefill_score_budget_bytes(default: int) -> int:
+    budget_mb = envs.SGLANG_OPT_DSV41_PREFILL_SCORE_BUDGET_MB.get()
+    if budget_mb > 0:
+        return budget_mb << 20
     if envs.SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET.get():
         return 2 << 30
     return default
