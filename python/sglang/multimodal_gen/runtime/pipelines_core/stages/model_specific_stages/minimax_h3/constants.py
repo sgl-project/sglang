@@ -18,6 +18,10 @@ MINIMAX_H3_KEYFRAME_COND_ROWS_EXTRA_KEY = "minimax_h3_keyframe_cond_rows"
 # Direct sigma schedules: {"video": [float], "audio": [float]}; image warmup
 # also carries "full" for AdaLN preparation without extra denoising steps.
 MINIMAX_H3_SIGMAS_EXTRA_KEY = "minimax_h3_sigmas"
+# Full serving sigma schedules stashed during shortened video warmup so online
+# AdaLN can prewarm the serving grid without extra denoising steps:
+# {"video": [float], "audio": [float]}.
+MINIMAX_H3_ADALN_PREWARM_SIGMAS_EXTRA_KEY = "minimax_h3_adaln_prewarm_sigmas"
 # Direct denoise state: {"initial_video_rows", "initial_audio_rows",
 #   "latent_t", "latent_h", "latent_w", "audio_t"}
 MINIMAX_H3_DENOISE_STATE_EXTRA_KEY = "minimax_h3_denoise_state"
