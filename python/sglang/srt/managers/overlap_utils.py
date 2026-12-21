@@ -12,10 +12,12 @@ from sglang.kernels.ops.speculative.gather_spec_extras import (
     gather_spec_extras,
 )
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.step_span_utils import detailed_annotations_enabled
 from sglang.srt.runtime_context import (
     get_exec,
     get_schedule,
     get_spec,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.utils import is_cuda, is_hip, is_npu
 
@@ -56,6 +58,33 @@ def decide_needs_cpu_seq_lens(
     return any(
         getattr(b, "needs_cpu_seq_lens", True) for b in attn_backends if b is not None
     )
+
+
+def seq_lens_cpu_upper_bound(batch: ScheduleBatch) -> Optional[list[int]]:
+    """Host upper bound on a spec-v2 decode batch's ``seq_lens``, without a D2H.
+
+    The committed lengths live on the device (``new_seq_lens_buf``); the host
+    knows a request's length only up to the last processed result. A step that
+    is still in flight is assumed to have accepted every draft, so the bound is
+    exact once the request's results are all processed and otherwise high by
+    the drafts those steps rejected. For profiling labels only.
+
+    Call after the batch's own launch is counted in ``Req.inflight_steps``.
+    """
+    reqs = batch.reqs
+    if len(reqs) != len(batch.seq_lens):
+        return None
+    max_step_tokens = max_speculative_num_draft_tokens() or 1
+    bound = []
+    for req in reqs:
+        if not req.output_ids:
+            # Its prefill is the step in flight, which commits no decode token.
+            bound.append(req.seqlen)
+            continue
+        # The last output token is the pending bonus token, not yet in the KV.
+        earlier_steps = max(req.inflight_steps - 1, 0)
+        bound.append(req.seqlen - 1 + earlier_steps * max_step_tokens)
+    return bound
 
 
 def decide_needs_confidence_relay() -> bool:
@@ -747,6 +776,7 @@ class FutureMap:
         # Lazy pull from new_seq_lens_buf for spec_v2 (accept_lens not known to
         # schedule). The CPU mirror is gated by needs_cpu_seq_lens; backends that
         # opt out take the GPU-only path below. A private D2H stream overlaps the copy.
+        batch.seq_lens_cpu_upper_bound = None
         draft_input = batch.spec_info
         if draft_input is None:
             return
@@ -787,6 +817,8 @@ class FutureMap:
             # skip the .cpu() D2H. Downstream takes the GPU-only path.
             batch.seq_lens_cpu = None
             batch.seq_lens_sum = None
+            if detailed_annotations_enabled():
+                batch.seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound(batch)
             if _DEBUG_ASSERT:
                 # Poison consumed rows: each row must be re-published/seeded
                 # before the next resolve gathers it (safe here: the forward's

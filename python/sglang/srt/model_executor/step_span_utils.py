@@ -79,16 +79,26 @@ def _decode_query_width(forward_batch: ForwardBatch) -> int:
     return width if isinstance(width, int) and width > 0 else 1
 
 
-def build_detailed_annotation_suffix(forward_batch: ForwardBatch) -> str:
+def build_detailed_annotation_suffix(
+    forward_batch: ForwardBatch, use_upper_bound: bool = False
+) -> str:
     """Compute the detailed-annotation aggregates from the batch's CPU-side length mirrors.
 
     All aggregates are emitted, prefixed by the roofline compute-shape bucket:
     ``c_`` for context/extend-shaped work (EXTEND and DRAFT_EXTEND_V2) and ``g_`` for
     single-query generation (DECODE, TARGET_VERIFY), with MIXED emitting both
     groups.
+
+    ``use_upper_bound`` stands ``seq_lens_cpu_upper_bound`` in for a missing
+    length mirror; it is for the steps that get no ``step_lens`` span.
     """
     mode = forward_batch.forward_mode
     seq_lens_cpu = forward_batch.seq_lens_cpu
+    upper_bound = (
+        getattr(forward_batch, "seq_lens_cpu_upper_bound", None)
+        if use_upper_bound
+        else None
+    )
 
     # DECODE (vanilla or spec draft-decode) and TARGET_VERIFY both key off
     # ``seq_lens_cpu`` for N_KV and a uniform per-request query width N_Q, and
@@ -97,10 +107,13 @@ def build_detailed_annotation_suffix(forward_batch: ForwardBatch) -> str:
     #   * TARGET_VERIFY -> N_Q is ``num_tokens_per_req`` (the draft-token count);
     #                      the request is past its prompt (generation phase)
     if mode == ForwardMode.DECODE or mode == ForwardMode.TARGET_VERIFY:
-        if seq_lens_cpu is None:
+        if seq_lens_cpu is not None:
+            nkvs = [int(x) for x in seq_lens_cpu.tolist()]
+        elif upper_bound is not None:
+            nkvs = upper_bound
+        else:
             return ""
         nq = _decode_query_width(forward_batch)
-        nkvs = [int(x) for x in seq_lens_cpu.tolist()]
         nqs = [nq] * len(nkvs)
         sq, sk, sqsq, sqsk = _agg(nqs, nkvs)
         # ``sq`` is always emitted (self-contained suffix): it equals ``bs``
@@ -110,6 +123,14 @@ def build_detailed_annotation_suffix(forward_batch: ForwardBatch) -> str:
 
     ext_seq = forward_batch.extend_seq_lens_cpu
     ext_prefix = forward_batch.extend_prefix_lens_cpu
+    if (
+        ext_prefix is None
+        and ext_seq is not None
+        and upper_bound is not None
+        and mode == ForwardMode.DRAFT_EXTEND_V2
+    ):
+        # The bound is the post-write length, of which the window is the tail.
+        ext_prefix = [max(n - int(q), 0) for n, q in zip(upper_bound, ext_seq)]
     if ext_seq is None or ext_prefix is None:
         return ""
 

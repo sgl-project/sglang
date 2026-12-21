@@ -656,6 +656,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # === Borrowed from ScheduleBatch: host metadata (CPU lists / mirrors) ===
     # Optional seq_lens on cpu (CPU mirror of seq_lens)
     seq_lens_cpu: Optional[torch.Tensor] = None
+    # Host upper bound on seq_lens when a spec-v2 batch has no seq_lens_cpu.
+    # Read only by the profiling step labels, never by a kernel.
+    seq_lens_cpu_upper_bound: Optional[List[int]] = None
     # Fresh only for non-speculative extend; speculative modes use device slots.
     req_pool_indices_cpu: Optional[torch.Tensor] = None
 
@@ -1174,6 +1177,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             ),
             # Inputs aliased by reference from ScheduleBatch
             seq_lens_cpu=seq_lens_cpu,
+            seq_lens_cpu_upper_bound=getattr(batch, "seq_lens_cpu_upper_bound", None),
             max_seq_len_host=getattr(batch, "max_seq_len_host", None),
             req_pool_indices_cpu=(
                 getattr(batch, "req_pool_indices_cpu", None)
