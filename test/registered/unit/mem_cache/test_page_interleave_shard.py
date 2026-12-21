@@ -2554,6 +2554,61 @@ class TestTreeFreesCarryRotationPhase(_TreeCoreBackendCase):
         self._insert_and_evict("cuda")
 
 
+@parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
+class TestShardedHostLeafEviction(_TreeCoreBackendCase):
+    """Sharded host leaves stripe pages cyclically across all N owner classes,
+    so host eviction must evict the whole leaf rather than tail-trimming only
+    the last owner class."""
+
+    def test_sharded_host_eviction_frees_every_owner_class_for_backup_alloc(self):
+        for victim_base in range(N):
+            for new_owner in range(N):
+                with self.subTest(victim_base=victim_base, new_owner=new_owner):
+                    tree, allocator = _sharded_unified_tree("cpu", pages_per_rank=4)
+                    host_pool = _host_pool(0, device_pages=1)
+                    # Fill every host page except 1 page per owner class (N pages total).
+                    filler = host_pool.alloc(
+                        host_pool.available_size() - N * PS, start_owner=0
+                    )
+                    self.assertIsNotNone(filler)
+                    self.assertEqual(host_pool.available_size(), N * PS)
+
+                    core = tree.tree_core
+                    core.set_hicache_enabled()
+                    tokens = list(range(N * PS))
+                    dev = _alloc_extend(
+                        allocator, 0, N * PS, rotation_base=victim_base
+                    )
+                    leaf = _insert(
+                        tree, tokens, rotation_base=victim_base, value=dev
+                    ).last_device_node
+                    host_slots = host_pool.alloc(N * PS, start_owner=victim_base)
+                    self.assertIsNotNone(host_slots)
+                    self.assertEqual(host_pool.available_size(), 0)
+                    self.assertIsNone(host_pool.alloc(PS, start_owner=new_owner))
+
+                    core.commit_backup(leaf, host_slots, {})
+                    core.mark_write_through_pending([leaf], leaf)
+                    core.finish_write_through([leaf], leaf)
+                    tree._demote(leaf, {ComponentType.FULL: 0})
+                    self.assertTrue(core.is_full_device_evicted(leaf))
+                    self.assertTrue(core.is_backuped(leaf))
+
+                    # Incoming 1-page backup asks for PS tokens (needs `new_owner`).
+                    step = core.drive_host_eviction(ComponentType.FULL, PS)
+                    self.assertEqual(step.tracker.get(ComponentType.FULL, 0), N * PS)
+                    self.assertEqual(_match_len(tree, tokens), 0)
+                    for freed in step.host_frees.pop(ComponentType.FULL, []):
+                        host_pool.free(freed)
+
+                    # Whole-leaf eviction freed one page per shard class, so
+                    # allocating on ANY `new_owner` succeeds on the first try.
+                    new_slots = host_pool.alloc(PS, start_owner=new_owner)
+                    self.assertIsNotNone(new_slots)
+                    self.assertEqual(_page_classes(new_slots), [new_owner])
+                    core.sanity_check([], [])
+
+
 class TestGatherWaitsForLayerLoad(CustomTestCase):
     """A HiCache load-back writes pool rows on its own stream; the gather
     reads them directly, not through the waiting getters, so it waits first."""

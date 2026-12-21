@@ -2776,6 +2776,29 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         self._drain_buffer_writes(cache)
         cache.sanity_check()
 
+    @requires_hicache
+    @requires(
+        lambda cfg: cfg.components == (ComponentType.FULL,),
+        "L3 storage guard check on pure Full-KV trees",
+    )
+    def test_hicache_storage_enabled_host_leaf_eviction_does_not_trim_in_place(self):
+        storage_dir = self._make_storage_dir()
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache, storage_backend="file", storage_dir=storage_dir)
+        seq = self._make_seq(1, 4)
+        self._insert(cache, allocator, req_to_token_pool, seq)
+        node = match_prefix(cache, seq).last_device_node
+        self._backup_node(cache, node)
+        self._flush_l3_backups(cache)
+
+        cache.evict(EvictParams(num_tokens=len(seq)))
+        self.assertTrue(cache.tree_core.is_host_evictable_leaf(node))
+
+        evicted = cache.evict_host(self.cfg.page_size)
+        self.assertEqual(evicted, len(seq))
+        self.assertFalse(cache.tree_core.contains_node(node))
+        cache.sanity_check()
+
 
 define_config_test_classes(UnifiedRadixCacheStorageSuite, globals())
 

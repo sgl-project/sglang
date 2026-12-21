@@ -220,6 +220,27 @@ class RadixKey:
         aligned_len = len(self) // page_size * page_size
         return self[:aligned_len]
 
+    def truncate_prefix(self, keep_len: int) -> RadixKey:
+        """Return the first ``keep_len`` logical units, compacting backing
+        storage geometrically so repeated tail trims stay O(1) amortized."""
+        logical_len = len(self)
+        if not (0 < keep_len < logical_len):
+            raise ValueError(
+                f"truncate_prefix: keep_len {keep_len} out of range (0, {logical_len})"
+            )
+        new_raw_len = keep_len + int(self.is_bigram)
+        if len(self.token_ids) > new_raw_len * 2:
+            return self[:keep_len]
+        return RadixKey(
+            self.token_ids,
+            self.extra_key,
+            is_bigram=self.is_bigram,
+            limit=new_raw_len,
+            cache_salt=self.cache_salt,
+            request_cache_salt=self.request_cache_salt,
+            media_identity=self.media_identity.slice(0, new_raw_len),
+        )
+
     def maybe_to_bigram_view(
         self,
         is_eagle: bool,

@@ -49,6 +49,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.events import KVCacheEventRecorder, LoRANameTable
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
+from sglang.srt.multimodal.cache.prefix_identity import (
+    MediaCacheSpan,
+    MediaPrefixIdentity,
+)
 from sglang.srt.utils import get_device
 from sglang.test.test_utils import CustomTestCase
 
@@ -309,6 +313,54 @@ class TestRadixKey(unittest.TestCase):
         long_b = list(range(130))
         long_b[70] = -1
         self._assert_match(long_a, long_b, 64, 64, is_bigram=True)
+
+    def test_truncate_prefix_preserves_bigram_media_and_compacts(self):
+        media = MediaPrefixIdentity.from_spans(
+            [
+                MediaCacheSpan(start=2, end=4, identity=b"a" * 32),
+                MediaCacheSpan(start=6, end=8, identity=b"b" * 32),
+            ]
+        )
+        for is_bigram in (False, True):
+            raw_len = 8 + int(is_bigram)
+            key = RadixKey(
+                array("q", range(100, 100 + raw_len)),
+                extra_key="lora-1",
+                is_bigram=is_bigram,
+                cache_salt="salt-1",
+                request_cache_salt="req-salt-1",
+                media_identity=media,
+            )
+            # 8 -> 6: within 2x, shares backing array via limit.
+            k6 = key.truncate_prefix(6)
+            self.assertEqual(len(k6), 6)
+            self.assertIs(k6.token_ids, key.token_ids)
+            self.assertEqual(k6.limit, 6 + int(is_bigram))
+            self.assertEqual(
+                list(k6.raw_token_ids()),
+                list(range(100, 100 + 6 + int(is_bigram))),
+            )
+            self.assertEqual(k6.match(key, page_size=2), 6)
+            self.assertEqual(
+                k6.child_key_at(4, page_size=2),
+                key.child_key_at(4, page_size=2),
+            )
+            self.assertEqual(k6.extra_key, "lora-1")
+            self.assertEqual(k6.cache_salt, "salt-1")
+            self.assertEqual(k6.request_cache_salt, "req-salt-1")
+            self.assertEqual(k6.media_identity, media.slice(0, 6 + int(is_bigram)))
+
+            # 6 -> 3: crosses 2x threshold, compacts backing array and clears limit.
+            k3 = k6.truncate_prefix(3)
+            self.assertEqual(len(k3), 3)
+            self.assertIsNone(k3.limit)
+            self.assertEqual(len(k3.token_ids), 3 + int(is_bigram))
+            self.assertEqual(
+                list(k3.raw_token_ids()),
+                list(range(100, 100 + 3 + int(is_bigram))),
+            )
+            self.assertEqual(k3.match(key, page_size=1), 3)
+            self.assertEqual(k3.media_identity, media.slice(0, 3 + int(is_bigram)))
 
 
 class TestTreeNode(unittest.TestCase):

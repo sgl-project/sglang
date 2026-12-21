@@ -3809,7 +3809,14 @@ fn host_drive_tail_trim_emits_only_removed_tail_events_and_updates_tlru() {
 
 #[test]
 fn host_drive_tail_trim_respects_storage_linker_and_dma_guards() {
-    for mode in ["storage", "linker", "buffer_only", "pending_write"] {
+    for mode in [
+        "storage",
+        "linker",
+        "buffer_only",
+        "pending_write",
+        "sharded_base0",
+        "sharded_base2",
+    ] {
         let mut tc = paged_hicache_core(2);
         let root = tc.arena.root();
         let leaf = tc
@@ -3827,6 +3834,12 @@ fn host_drive_tail_trim_respects_storage_linker_and_dma_guards() {
             "pending_write" => {
                 tc.arena.node_mut(leaf).write_through_pending_id = Some(999);
             }
+            "sharded_base0" => {
+                tc.arena.node_mut(leaf).rotation_base = Some(0);
+            }
+            "sharded_base2" => {
+                tc.arena.node_mut(leaf).rotation_base = Some(2);
+            }
             _ => unreachable!(),
         }
 
@@ -3835,4 +3848,104 @@ fn host_drive_tail_trim_respects_storage_linker_and_dma_guards() {
         assert_eq!(step.tracker[&FULL], 4, "mode={mode}");
         assert!(!tc.evictable_host_leaves.contains(leaf), "mode={mode}");
     }
+}
+
+#[test]
+fn host_drive_repeated_tail_trims_bound_retained_storage_and_drain_exact_slots() {
+    let page_size = 4usize;
+    let total_pages = 64usize;
+    let total_tokens = total_pages * page_size;
+    let mut tc = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size,
+            enable_kv_cache_events: true,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    tc.set_hicache_enabled();
+
+    let key: Vec<i64> = (1..=total_tokens as i64).collect();
+    let dev_slots: Vec<i64> = (1000..1000 + total_tokens as i64).collect();
+    let host_slots: Vec<i64> = (5000..5000 + total_tokens as i64).collect();
+    let ns = crate::node::KeyNamespaceRef::new(Some("lora-x"), Some("salt-y"));
+    tc.insert(&crate::unified_tree_core::InsertParams {
+        rotation_base: None,
+        key: &key,
+        namespace: ns,
+        value: Tensor::from_slice(&dev_slots),
+        mamba_value: None,
+        mamba_host_value: None,
+        allow_missing_mamba: false,
+        prev_prefix_len: 0,
+        swa_evicted_seqlen: 0,
+        swa_branching_seqlen: None,
+        inserted_len: 0,
+        priority: 0,
+        session_id: None,
+        track_adopted_ranges: false,
+    });
+    let leaf_handle = tc
+        .match_prefix(&MatchPrefixParams {
+            key: &key,
+            namespace: ns,
+        })
+        .best_match_node_id;
+    tc.commit_backup(leaf_handle, Tensor::from_slice(&host_slots), HashMap::new())
+        .unwrap();
+    tc.mark_write_through_pending(vec![leaf_handle], leaf_handle)
+        .unwrap();
+    tc.finish_write_through(vec![leaf_handle], leaf_handle)
+        .unwrap();
+    tc.demote(leaf_handle).unwrap();
+    tc.take_events();
+
+    let leaf_idx = tc.arena.resolve(leaf_handle).unwrap();
+    let mut compactions = 0usize;
+    for remaining_pages in (1..total_pages).rev() {
+        let keep_len = remaining_pages * page_size;
+        let step = tc.drive_host_eviction(FULL, page_size);
+        assert_eq!(step.tracker[&FULL], page_size);
+        assert_eq!(step.host_frees[&FULL].len(), 1);
+        assert!(step.host_frees[&FULL][0].equal(&Tensor::from_slice(
+            &host_slots[keep_len..keep_len + page_size]
+        )));
+
+        let node = tc.arena.node(leaf_idx);
+        assert_eq!(node.key.len(), keep_len);
+        assert!(
+            node.key.capacity() <= keep_len * 2,
+            "key capacity {} exceeded 2x live len {}",
+            node.key.capacity(),
+            keep_len
+        );
+        if node.host_value_backing_len == 0 {
+            compactions += 1;
+        } else {
+            assert!(
+                node.host_value_backing_len <= keep_len * 2,
+                "host_value_backing_len {} exceeded 2x live len {}",
+                node.host_value_backing_len,
+                keep_len
+            );
+        }
+        let hashes = node.hash_value.as_ref().unwrap();
+        assert_eq!(hashes.len(), remaining_pages);
+        assert!(hashes.capacity() <= remaining_pages * 2);
+        let event_hashes = &tc.namespaced_event_hashes[&leaf_handle];
+        assert_eq!(event_hashes.len(), remaining_pages);
+        assert!(event_hashes.capacity() <= remaining_pages * 2);
+    }
+    // 64 -> 1 pages crosses ~6 halving boundaries, proving geometric compaction fired.
+    assert!(
+        compactions >= 5,
+        "expected geometric compactions, got {compactions}"
+    );
+
+    // Final page evicts whole.
+    let final_step = tc.drive_host_eviction(FULL, page_size);
+    assert_eq!(final_step.tracker[&FULL], page_size);
+    assert!(final_step.host_frees[&FULL][0].equal(&Tensor::from_slice(&host_slots[..page_size])));
+    assert!(!tc.evictable_host_leaves.contains(leaf_idx));
+    tc.sanity_check(&[], &[]);
 }

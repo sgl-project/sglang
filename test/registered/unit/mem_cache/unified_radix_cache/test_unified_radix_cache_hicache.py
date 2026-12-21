@@ -1,6 +1,3 @@
-import shutil
-import tempfile
-import time
 import unittest
 from array import array
 from dataclasses import replace
@@ -717,32 +714,50 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
 
     @requires(
         lambda cfg: cfg.components == (ComponentType.FULL,),
-        "L3 storage guard check on pure Full-KV trees",
+        "Host leaf tail trimming applies only to pure Full-KV trees",
     )
-    def test_hicache_storage_enabled_host_leaf_eviction_does_not_trim_in_place(self):
-        storage_dir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, storage_dir, True)
-        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
-        self._init_hicache(cache, storage_backend="file", storage_dir=storage_dir)
-        seq = self._make_seq(1, 4)
+    def test_hicache_repeated_host_leaf_tail_trims_compact_backing_storage(self):
+        cache, allocator, req_to_token_pool = self._build_hicache_fixture()
+        ps = self.cfg.page_size
+        num_pages = 8
+        seq = self._make_seq(1, num_pages)
         self._insert(cache, allocator, req_to_token_pool, seq)
+
         node = match_prefix(cache, seq).last_device_node
+        dev_indices = node_device_value(cache, node, ComponentType.FULL)
+        for page_idx in range(num_pages):
+            page_slice = dev_indices[page_idx * ps : (page_idx + 1) * ps]
+            self._fill_full_kv(allocator, page_slice, marker=float(20 + page_idx * 3))
+        expected_k, expected_v = self._snapshot_full_kv(allocator, dev_indices[:ps])
+
         self._backup_node(cache, node)
-
-        deadline = time.time() + 10.0
-        while cache.ongoing_backup and time.time() < deadline:
-            cache.drain_storage_control_queues()
-            if cache.ongoing_backup:
-                time.sleep(0.01)
-        cache.drain_storage_control_queues()
-        self.assertFalse(cache.ongoing_backup)
-
         cache.evict(EvictParams(num_tokens=len(seq)))
-        self.assertTrue(cache.tree_core.is_host_evictable_leaf(node))
 
-        evicted = cache.evict_host(self.cfg.page_size)
-        self.assertEqual(evicted, len(seq))
-        self.assertFalse(cache.tree_core.contains_node(node))
+        for remaining_pages in range(num_pages - 1, 0, -1):
+            keep_len = remaining_pages * ps
+            evicted = cache.evict_host(ps)
+            self.assertEqual(evicted, ps)
+            self.assertTrue(cache.tree_core.is_host_evictable_leaf(node))
+            self.assertEqual(node_token_ids(cache, node), seq[:keep_len])
+            self.assertEqual(match_prefix(cache, seq).host_hit_length, keep_len)
+            if selected_tree_core_test_backend() == "python":
+                py_node = cache.tree_core.node_by_id(node)
+                self.assertLessEqual(
+                    len(py_node.key.token_ids),
+                    (keep_len + int(py_node.key.is_bigram)) * 2,
+                )
+                host_val = py_node.component_data[ComponentType.FULL].host_value
+                self.assertIsNotNone(host_val)
+                self.assertLessEqual(
+                    host_val.untyped_storage().nbytes(),
+                    keep_len * host_val.element_size() * 2,
+                )
+
+        # Surviving 1-page prefix still loads back exact KV after repeated compactions.
+        loaded_indices = self._load_back_node(cache, node)
+        actual_k, actual_v = self._snapshot_full_kv(allocator, loaded_indices)
+        self.assertTrue(torch.equal(actual_k, expected_k))
+        self.assertTrue(torch.equal(actual_v, expected_v))
         cache.sanity_check()
 
     @requires(

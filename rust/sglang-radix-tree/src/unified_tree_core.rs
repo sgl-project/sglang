@@ -3507,9 +3507,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Whether `node_id` can release a page-aligned host tail slice in place:
-    /// host-L2-only tree (no L3 storage, linker, or buffer-only mode), sole
-    /// native Full component, unlocked H-leaf with settled host KV and no
-    /// in-flight copies.
+    /// host-L2-only unsharded tree (no L3 storage, linker, buffer-only mode,
+    /// or page-interleave sharded chains), sole native Full component, unlocked
+    /// H-leaf with settled host KV and no in-flight copies.
     pub(crate) fn can_trim_host_leaf_tail_(&self, node_id: NodeIdx_) -> bool {
         if !self.enable_hicache
             || self.is_host_memory_buffer_only
@@ -3523,6 +3523,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
         let node = self.arena.node(node_id);
         if !self.is_evictable_host_leaf_(node)
+            || node.rotation_base.is_some()
             || node.write_through_pending_id.is_some()
             || node.write_back_queued
             || node.external_cache_stored
@@ -3581,24 +3582,38 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let node_handle = self.arena.node(node_id).id;
         if let Some(hashes) = self.namespaced_event_hashes.get_mut(&node_handle) {
             hashes.truncate(keep_pages);
-            hashes.shrink_to_fit();
+            if hashes.capacity() > keep_pages.saturating_mul(2) {
+                hashes.shrink_to_fit();
+            }
         }
 
-        let page_size = self.page_size;
         let tlru_bookkeeping = self.tlru_bookkeeping;
         let node = self.arena.node_mut(node_id);
+        let backing_len = if node.host_value_backing_len == 0 {
+            node_len
+        } else {
+            node.host_value_backing_len
+        };
         let value = node.take_host_value(FULL);
-        let head = value.narrow(0, 0, keep_len as i64).copy();
         let tail = value.narrow(0, keep_len as i64, trim_len as i64).copy();
+        let (head, new_backing_len) = if backing_len > keep_len.saturating_mul(2) {
+            (value.narrow(0, 0, keep_len as i64).copy(), 0)
+        } else {
+            (value.narrow(0, 0, keep_len as i64), backing_len)
+        };
 
         node.key.truncate_prefix(keep_len);
-        let (head_hash, _) =
-            crate::node::split_node_hash_value(node.hash_value.take(), keep_len, page_size);
-        node.hash_value = head_hash;
+        if let Some(hashes) = node.hash_value.as_mut() {
+            hashes.truncate(keep_pages);
+            if hashes.capacity() > keep_pages.saturating_mul(2) {
+                hashes.shrink_to_fit();
+            }
+        }
         if tlru_bookkeeping {
             node.tlru_cached_prefix_len -= trim_len;
         }
         node.set_host_value(FULL, head);
+        node.host_value_backing_len = new_backing_len;
 
         host_frees.entry(FULL).or_default().push(tail);
         *tracker.entry(FULL).or_insert(0) += trim_len;
@@ -6488,10 +6503,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     ) -> Result<(), NodeAccessError> {
         let node_id = self.arena.resolve(node_id)?;
         self.assert_component_enabled_(component_type);
-        self.arena
-            .node_mut(node_id)
-            .state_mut_(ValueSlotIdx::host(component_type))
-            .value = value;
+        let node = self.arena.node_mut(node_id);
+        node.state_mut_(ValueSlotIdx::host(component_type)).value = value;
+        if component_type == FULL {
+            node.host_value_backing_len = 0;
+        }
         Ok(())
     }
 

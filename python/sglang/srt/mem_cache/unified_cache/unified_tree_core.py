@@ -2409,9 +2409,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _can_trim_host_leaf_tail(self, node: UnifiedTreeNode) -> bool:
         """Whether ``node`` can release a page-aligned host tail slice in place:
-        host-L2-only tree (no L3 storage, linker, or buffer-only mode), sole
-        built-in Full component, unlocked H-leaf with settled host KV and no
-        in-flight copies."""
+        host-L2-only unsharded tree (no L3 storage, linker, buffer-only mode,
+        or page-interleave sharded chains), sole built-in Full component,
+        unlocked H-leaf with settled host KV and no in-flight copies."""
         if (
             not self.enable_hicache
             or self.is_host_memory_buffer_only
@@ -2424,6 +2424,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return False
         if (
             not self._is_host_leaf(node)
+            or node.rotation_base is not None
             or node.load_back_pending_id is not None
             or node.write_through_pending_id is not None
             or node.write_back_queued
@@ -2479,21 +2480,23 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node, medium=StorageMedium.CPU, start_page=keep_pages
         )
 
-        node.key = node.key[:keep_len]
-        node.hash_value, _ = split_node_hash_value(
-            node.hash_value, keep_len, self.page_size
-        )
-        node.event_hash_value, _ = split_node_hash_value(
-            node.event_hash_value, keep_len, self.page_size
-        )
+        node.key = node.key.truncate_prefix(keep_len)
+        if node.hash_value is not None:
+            del node.hash_value[keep_pages:]
+        if node.event_hash_value is not None:
+            del node.event_hash_value[keep_pages:]
         if self.tlru_bookkeeping:
             node._tlru_cached_prefix_len -= trim_len
 
         cd = node.component_data[BASE_COMPONENT_TYPE]
         host_val = cd.host_value
         assert host_val is not None
-        cd.host_value = host_val[:keep_len].clone()
-        host_frees[BASE_COMPONENT_TYPE].append(host_val[keep_len:].clone())
+        tail = host_val[keep_len:].clone()
+        head = host_val[:keep_len]
+        if head.untyped_storage().nbytes() > keep_len * head.element_size() * 2:
+            head = head.clone()
+        cd.host_value = head
+        host_frees[BASE_COMPONENT_TYPE].append(tail)
         tracker[BASE_COMPONENT_TYPE] += trim_len
 
     def demote(self, node_id: NodeId) -> DemoteResult:
@@ -3040,7 +3043,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 comp_xfers[comp.component_type] = transfers
         return StorageBackupSpec(
             host_value=node.component_data[BASE_COMPONENT_TYPE].host_value,
-            token_ids=node.key.token_ids,
+            token_ids=node.key.raw_token_ids(),
             hash_value=node.hash_value,
             prefix_keys=prefix_keys,
             comp_xfers=comp_xfers,
