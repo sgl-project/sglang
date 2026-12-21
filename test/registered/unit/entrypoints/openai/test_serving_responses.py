@@ -725,6 +725,20 @@ class InputMessageConstructionTestCase(CustomTestCase):
             eq((res.message.content, seen_ids[-1][-len(tail) :]), ("ok", tail))
 
 
+class Hy4DFlyResponsesSamplingTestCase(CustomTestCase):
+    def test_hy4_dfly_sampling_defaults_and_explicit_policy(self):
+        serving = make_serving()
+        serving.default_sampling_params = {"temperature": 0.9, "top_k": -1}
+        serving.tokenizer_manager.model_config.hf_config.architectures = [
+            "HYV4VLForConditionalGeneration"
+        ]
+        with get_context().override_server_args(speculative_algorithm="DFLY"):
+            for options, expected in [({}, (0, 1)), ({"temperature": 0.9}, (0.9, -1))]:
+                request = ResponsesRequest(model="x", input="answer", **options)
+                params = serving._turn_sampling_params(request, None)
+                self.assertEqual((params["temperature"], params["top_k"]), expected)
+
+
 class ResponseTemplateRequiredToolTestCase(CustomTestCase):
     # Every field is delimited, so the template gives no field to the JSON.
     TEMPLATE = {
@@ -1287,9 +1301,8 @@ class OutputItemsTestCase(CustomTestCase):
         serving.template_manager.chat_template_name = None
         tokenizer = serving.tokenizer_manager.tokenizer
         tokenizer.apply_chat_template.return_value = [4, 5, 6]
-        tokenize = OpenAIServingTokenize.__new__(OpenAIServingTokenize)
+        tokenize = OpenAIServingTokenize(serving.tokenizer_manager)
         tokenize.chat_serving = serving
-        tokenize.tokenizer_manager = serving.tokenizer_manager
 
         low = {"reasoning_effort": "low"}
         for defaults, template_kwargs, native_effort in (

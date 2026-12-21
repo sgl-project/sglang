@@ -94,7 +94,14 @@ inline CPUActMethod act_method_from_string(const std::optional<std::string>& act
   TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu");
 }
 
-enum class CPUQuantMethod : int64_t { BF16 = 0, INT8_W8A8 = 1, FP8_W8A16 = 2, INT4_W4A8 = 3, MXFP4 = 4 };
+enum class CPUQuantMethod : int64_t {
+  BF16 = 0,
+  INT8_W8A8 = 1,
+  FP8_W8A16 = 2,
+  INT4_W4A8 = 3,
+  MXFP4_W4A16 = 4,
+  MXFP4_W4A8_INT8 = 5
+};
 
 constexpr bool operator==(CPUQuantMethod a, int64_t b) {
   return static_cast<int64_t>(a) == b;
@@ -114,19 +121,57 @@ constexpr bool operator==(int64_t a, CPUQuantAlgo b) {
   return a == static_cast<int64_t>(b);
 }
 
+// Minimum M * K elements before parallelizing activation quantization (avoids OpenMP barrier overhead on small-M
+// decode).
+constexpr int64_t kActQuantParallelThreshold = 65536;
+
+// K-block group size for MXFP4 W4A8 asymmetric uint8 activation quantization.
+// Multiple of 64 (AMX INT8 tile K) and 32 (MXFP4 weight group size).
+constexpr int64_t kMxfp4W4A8ActGroupSize = 512;
+
+inline int64_t mxfp4_w4a8_num_act_groups(int64_t K) {
+  return div_up(K, kMxfp4W4A8ActGroupSize);
+}
+
+// K-block size for INT4 W4A8 weight scale folding and grouped asymmetric uint8 activation quantization.
+constexpr int64_t kInt4W4A8KBlock = 512;
+
+inline int64_t int4_w4a8_num_k_blocks(int64_t K) {
+  return div_up(K, kInt4W4A8KBlock);
+}
+
+// Per-(Nc, group) metadata bytes in packed_qzeros:
+//   Symmetric (all qzeros == 8): 64B (32 x int16 fixed-point multipliers, 64B cache-line aligned).
+//   Asymmetric: 96B (32B int8 qzeros + 64B int16 fixed-point multipliers).
+constexpr int64_t kInt4GroupMetaSymBytes = block_size_n() * 2;
+constexpr int64_t kInt4GroupMetaAsymBytes = block_size_n() * 3;
+
+inline bool int4_w4a8_moe_use_brgemm(int64_t M) {
+  return M > 8 && can_use_brgemm<int8_t>(M);
+}
+
 inline int64_t get_row_size(CPUQuantMethod quant, int64_t K) {
   switch (quant) {
     case CPUQuantMethod::INT8_W8A8:
       return K + sizeof(int32_t);
-    case CPUQuantMethod::MXFP4:
+    case CPUQuantMethod::MXFP4_W4A16:
       return K >> 1;
+    case CPUQuantMethod::MXFP4_W4A8_INT8:
+      return (K >> 1) + mxfp4_w4a8_num_act_groups(K) * static_cast<int64_t>(sizeof(int32_t));
     default:
       return K;
   }
 }
 
-inline int64_t get_4bit_block_k_size(int64_t group_size) {
-  return group_size > 128 ? 128 : group_size;
+inline int64_t get_act_elem_size(CPUQuantMethod quant) {
+  switch (quant) {
+    case CPUQuantMethod::INT8_W8A8:
+    case CPUQuantMethod::INT4_W4A8:
+    case CPUQuantMethod::MXFP4_W4A8_INT8:
+      return 1;
+    default:
+      return 2;
+  }
 }
 
 template <typename scalar_t>
@@ -183,14 +228,179 @@ inline void copy_add_stub(
   }
 }
 
+// input = input + input2
+inline void add_bias_stub(float* __restrict__ input, const float* __restrict__ input2, int64_t size) {
+  using fVec = at::vec::Vectorized<float>;
+  constexpr int kVecSize = fVec::size();
+  int64_t d;
+#pragma GCC unroll 4
+  for (d = 0; d <= size - kVecSize; d += kVecSize) {
+    fVec x_fvec = fVec::loadu(input + d);
+    fVec y_fvec = fVec::loadu(input2 + d);
+    x_fvec = x_fvec + y_fvec;
+    x_fvec.store(input + d);
+  }
+  for (; d < size; ++d) {
+    input[d] = input[d] + input2[d];
+  }
+}
+
+enum class PostOpScale {
+  None,
+  PerChannel,
+  PerTensor,
+};
+
+// Post-op epilogue for brgemm: converts fp32 `src` (`M x N`, stride `ld_src`) to `out_t` `dst`
+// (stride `ld_dst`) with optional scale and bias. Specialized for `out_t == float` (in-place on `dst`).
+template <typename out_t, PostOpScale scale_mode, bool has_bias>
+struct BrgemmPostOp {
+  static inline void apply(
+      out_t* __restrict__ dst,
+      const float* __restrict__ src,
+      const float* __restrict__ scale,
+      const float* __restrict__ bias,
+      int64_t M,
+      int64_t N,
+      int64_t ld_dst,
+      int64_t ld_src) {
+    using bVec = at::vec::Vectorized<out_t>;
+    using fVec = at::vec::Vectorized<float>;
+    constexpr int kVecSize = bVec::size();
+    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] : 1.0f;
+    const fVec vscale(scalar_scale);
+
+    for (int64_t m = 0; m < M; ++m) {
+      out_t* out_row = dst + m * ld_dst;
+      const float* in_row = src + m * ld_src;
+      int64_t d = 0;
+#pragma GCC unroll 4
+      for (; d <= N - kVecSize; d += kVecSize) {
+        auto [v0, v1] = load_float_vec2(in_row + d);
+        if constexpr (scale_mode == PostOpScale::PerChannel) {
+          auto [s0, s1] = load_float_vec2(scale + d);
+          v0 = v0 * s0;
+          v1 = v1 * s1;
+        } else if constexpr (scale_mode == PostOpScale::PerTensor) {
+          v0 = v0 * vscale;
+          v1 = v1 * vscale;
+        }
+        if constexpr (has_bias) {
+          auto [b0, b1] = load_float_vec2(bias + d);
+          v0 = v0 + b0;
+          v1 = v1 + b1;
+        }
+        convert_from_float_ext<out_t>(v0, v1).store(out_row + d);
+      }
+      for (; d < N; ++d) {
+        float val = in_row[d];
+        if constexpr (scale_mode == PostOpScale::PerChannel) {
+          val *= scale[d];
+        } else if constexpr (scale_mode == PostOpScale::PerTensor) {
+          val *= scalar_scale;
+        }
+        if constexpr (has_bias) {
+          val += bias[d];
+        }
+        out_row[d] = static_cast<out_t>(val);
+      }
+    }
+  }
+};
+
+template <PostOpScale scale_mode, bool has_bias>
+struct BrgemmPostOp<float, scale_mode, has_bias> {
+  static inline void apply(
+      float* __restrict__ dst,
+      const float* __restrict__ /*src*/,
+      const float* __restrict__ scale,
+      const float* __restrict__ bias,
+      int64_t M,
+      int64_t N,
+      int64_t ld_dst,
+      int64_t /*ld_src*/) {
+    if constexpr (scale_mode == PostOpScale::None && !has_bias) {
+      return;
+    }
+    using fVec = at::vec::Vectorized<float>;
+    constexpr int kVecSize = fVec::size();
+    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] : 1.0f;
+    const fVec vscale(scalar_scale);
+
+    for (int64_t m = 0; m < M; ++m) {
+      float* row = dst + m * ld_dst;
+      int64_t d = 0;
+#pragma GCC unroll 4
+      for (; d <= N - kVecSize; d += kVecSize) {
+        fVec v = fVec::loadu(row + d);
+        if constexpr (scale_mode == PostOpScale::PerChannel) {
+          v = v * fVec::loadu(scale + d);
+        } else if constexpr (scale_mode == PostOpScale::PerTensor) {
+          v = v * vscale;
+        }
+        if constexpr (has_bias) {
+          v = v + fVec::loadu(bias + d);
+        }
+        v.store(row + d);
+      }
+      for (; d < N; ++d) {
+        float val = row[d];
+        if constexpr (scale_mode == PostOpScale::PerChannel) {
+          val *= scale[d];
+        } else if constexpr (scale_mode == PostOpScale::PerTensor) {
+          val *= scalar_scale;
+        }
+        if constexpr (has_bias) {
+          val += bias[d];
+        }
+        row[d] = val;
+      }
+    }
+  }
+};
+
+template <typename out_t, PostOpScale scale_mode, bool has_bias, typename scalar_t>
+inline void brgemm_with_post_op(
+    const scalar_t* __restrict__ A,
+    const scalar_t* __restrict__ B,
+    out_t* __restrict__ C,
+    float* __restrict__ Ctmp,
+    const float* __restrict__ scale,
+    const float* __restrict__ bias,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t lda,
+    int64_t ldb,
+    int64_t ldc) {
+  constexpr int64_t BLOCK_N = block_size_n();
+  float* acc = nullptr;
+  int64_t ld_acc = BLOCK_N;
+  if constexpr (std::is_same_v<out_t, float>) {
+    acc = C;
+    ld_acc = ldc;
+  } else {
+    acc = Ctmp;
+  }
+  at::native::cpublas::brgemm(M, N, K, lda, ldb, ld_acc, /* add_C */ false, A, B, acc);
+  BrgemmPostOp<out_t, scale_mode, has_bias>::apply(C, acc, scale, bias, M, N, ldc, ld_acc);
+}
+
 // pack weight to vnni format
 at::Tensor convert_weight_packed(at::Tensor& weight);
+
+// pack mxfp4 e8m0 scales for w4a16
+at::Tensor convert_scale_packed(at::Tensor& scale);
 
 // pack weight to vnni format for int4
 // GPTQ: symmetric uses zero point 8; asymmetric decodes stored zero + 1.
 // AWQ: symmetric is unsupported; asymmetric uses checkpoint zero points.
 std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_weight_packed_scale_zp(
     at::Tensor qweight, at::Tensor qzeros, at::Tensor scales, int64_t quant_method_4bit, bool is_symmetric = false);
+
+// unified mxfp4 weight + scale prepack for w4a16 and w4a8_int8
+std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>>
+convert_mxfp4_weight_packed(at::Tensor& weight, at::Tensor& scale, int64_t quant_method);
 
 // moe implementations for int8 w8a8
 template <typename scalar_t>
@@ -199,7 +409,6 @@ void fused_experts_int8_kernel_impl(
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     uint8_t* __restrict__ A_tmp,
-    float* __restrict__ C_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
     const scalar_t* __restrict__ input,
@@ -222,12 +431,10 @@ void fused_experts_int8_kernel_impl(
 template <typename scalar_t>
 void fused_experts_fp8_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic0,
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     scalar_t* __restrict__ A_tmp,
     scalar_t* __restrict__ B_tmp,
-    float* __restrict__ C_tmp,
     const scalar_t* __restrict__ input,
     const at::Float8_e4m3fn* __restrict__ packed_w1,
     const at::Float8_e4m3fn* __restrict__ packed_w2,
@@ -256,12 +463,10 @@ void fused_experts_fp8_kernel_impl(
 template <typename scalar_t>
 void fused_experts_fp4_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic0,
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     scalar_t* __restrict__ A_tmp,
     scalar_t* __restrict__ B_tmp,
-    float* __restrict__ C_tmp,
     const scalar_t* __restrict__ input,
     const uint8_t* __restrict__ packed_w1,
     const uint8_t* __restrict__ packed_w2,
@@ -285,12 +490,46 @@ void fused_experts_fp4_kernel_impl(
     CPUActMethod act_func,
     bool with_bias);
 
+// moe implementation for mxfp4 w4a8 int8
+template <typename scalar_t>
+void fused_experts_fp4_w4a8_int8_kernel_impl(
+    scalar_t* __restrict__ output,
+    scalar_t* __restrict__ ic1,
+    scalar_t* __restrict__ ic2,
+    uint8_t* __restrict__ A_tmp,
+    uint8_t* __restrict__ Aq_tmp,
+    float* __restrict__ As_tmp,
+    int32_t* __restrict__ Azp_tmp,
+    int8_t* __restrict__ B_tmp,
+    const scalar_t* __restrict__ input,
+    const uint8_t* __restrict__ packed_w1,
+    const uint8_t* __restrict__ packed_w2,
+    const float* __restrict__ w1_bias,
+    const float* __restrict__ w2_bias,
+    const float* __restrict__ w1s,
+    const float* __restrict__ w2s,
+    const uint8_t* __restrict__ w1_shifts,
+    const uint8_t* __restrict__ w2_shifts,
+    const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ sorted_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ offsets,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t E,
+    int64_t topk,
+    int64_t num_tokens_post_pad,
+    float alpha,
+    float limit,
+    CPUActMethod act_func,
+    bool with_bias);
+
 // shared expert implementation for int8 w8a8
 template <typename scalar_t>
 void shared_expert_int8_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic1,
-    float* __restrict__ C_tmp,
+    scalar_t* __restrict__ ic,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
     const scalar_t* __restrict__ input,
@@ -307,13 +546,12 @@ void shared_expert_int8_kernel_impl(
 template <typename scalar_t>
 void fused_experts_int4_w4a8_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic0,
     scalar_t* __restrict__ ic1,
     scalar_t* __restrict__ ic2,
     uint8_t* __restrict__ A_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
-    float* __restrict__ C_tmp,
+    int32_t* __restrict__ Azp_tmp,
     int8_t* __restrict__ dqB_tmp,
     const scalar_t* __restrict__ input,
     const uint8_t* __restrict__ packed_w1,
@@ -323,6 +561,8 @@ void fused_experts_int4_w4a8_kernel_impl(
     const float* __restrict__ w1s,
     const float* __restrict__ w2s,
     int group_size,
+    bool w1_is_sym,
+    bool w2_is_sym,
     const float* __restrict__ topk_weights,
     const int32_t* __restrict__ sorted_ids,
     const int32_t* __restrict__ expert_ids,
@@ -338,10 +578,8 @@ void fused_experts_int4_w4a8_kernel_impl(
 template <typename scalar_t>
 void shared_expert_fp8_kernel_impl(
     scalar_t* __restrict__ output,
-    scalar_t* __restrict__ ic0,
-    scalar_t* __restrict__ ic1,
+    scalar_t* __restrict__ ic,
     scalar_t* __restrict__ B_tmp,
-    float* __restrict__ C_tmp,
     const scalar_t* __restrict__ input,
     const at::Float8_e4m3fn* __restrict__ packed_w1,
     const at::Float8_e4m3fn* __restrict__ packed_w2,
@@ -386,12 +624,18 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg);
 
-// block quantization
-template <typename scalar_t>
+enum class FP8ScaleMode {
+  BlockWise,
+  PerChannel,
+  PerTensor,
+};
+
+// fp8 weight-only quantization (block-wise, per-channel, or per-tensor)
+template <typename scalar_t, typename out_t = scalar_t, FP8ScaleMode scale_mode = FP8ScaleMode::BlockWise>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
     const at::Float8_e4m3fn* __restrict__ B,
-    scalar_t* __restrict__ C,
+    out_t* __restrict__ C,
     scalar_t* __restrict__ Btmp,
     float* __restrict__ Ctmp,
     const float* __restrict__ Bbias,
@@ -403,34 +647,15 @@ void tinygemm_kernel(
     int64_t ldb,
     int64_t ldc,
     bool brg,
-    int64_t block_size_K,
-    bool do_unpack = true);
-
-// per tensor quantization
-template <typename scalar_t>
-void tinygemm_kernel(
-    const scalar_t* __restrict__ A,
-    const at::Float8_e4m3fn* __restrict__ B,
-    scalar_t* __restrict__ C,
-    scalar_t* __restrict__ Btmp,
-    float* __restrict__ Ctmp,
-    const float* __restrict__ Bbias,
-    float scale,
-    int64_t M,
-    int64_t N,
-    int64_t K,
-    int64_t lda,
-    int64_t ldb,
-    int64_t ldc,
-    bool brg,
+    int64_t block_size_K = BLOCK_K,
     bool do_unpack = true);
 
 // mxfp4
-template <typename scalar_t>
+template <typename scalar_t, typename out_t = scalar_t>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
     const uint8_t* __restrict__ B,
-    scalar_t* __restrict__ C,
+    out_t* __restrict__ C,
     scalar_t* __restrict__ Btmp,
     float* __restrict__ Ctmp,
     const float* __restrict__ Bbias,
@@ -445,22 +670,45 @@ void tinygemm_kernel(
     int64_t block_size_K,
     bool do_unpack = true);
 
-template <typename scalar_t>
-void tinygemm_kernel(
-    scalar_t* C,
-    float* C_temp,
-    const uint8_t* A,
-    const float* scales_a,
-    const uint8_t* B,
-    const float* scales_b,
-    const int8_t* qzeros_b,
-    const int32_t* compensation,
-    int8_t* dqB_tmp,
+// mxfp4 w4a8 int8
+template <typename out_t, bool has_bias>
+void tinygemm_kernel_mxfp4_w4a8(
+    const uint8_t* __restrict__ A,
+    const uint8_t* __restrict__ B,
+    out_t* __restrict__ C,
+    int8_t* __restrict__ Btmp,
+    int32_t* __restrict__ Ctmp,
+    const float* __restrict__ As,
+    const int32_t* __restrict__ Azp,
+    const float* __restrict__ Bs,
+    const uint8_t* __restrict__ group_shifts,
+    const float* __restrict__ Bbias,
     int64_t M,
+    int64_t N,
     int64_t K,
     int64_t lda,
-    int64_t ldc_f,
-    int64_t ldc_s,
-    bool store_out,
-    bool use_brgemm,
-    bool do_dequant = true);
+    int64_t ldc,
+    bool brg,
+    bool do_unpack = true);
+
+// int4 w4a8 (K-block=512 scale folding + grouped asymmetric uint8 activation)
+template <typename out_t, bool has_bias, bool is_sym>
+void tinygemm_kernel_int4_w4a8(
+    const uint8_t* __restrict__ A,
+    const uint8_t* __restrict__ B,
+    out_t* __restrict__ C,
+    int8_t* __restrict__ Btmp,
+    int32_t* __restrict__ C32,
+    const float* __restrict__ As,
+    const int32_t* __restrict__ Azp,
+    const float* __restrict__ Bs,
+    const int8_t* __restrict__ Bmeta,
+    const float* __restrict__ Bbias,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t group_size,
+    int64_t lda,
+    int64_t ldc,
+    bool brg,
+    bool do_unpack = true);
