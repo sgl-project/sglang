@@ -264,6 +264,53 @@ curl -sS -L "http://localhost:30010/v1/images/<IMAGE_ID>/content" \
   -o output.png
 ```
 
+**Asynchronous image generation and progress (SGLang extension)**
+
+Set `async_mode` to `true` in the JSON body for image generation or the
+multipart form for image editing. The server validates the request and returns
+HTTP 202 with a job `id`, `status`, and `progress`. The default remains the
+synchronous OpenAI-compatible image response.
+
+```bash
+curl -sS http://localhost:30010/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"A calico cat playing a piano", "size":"1024x1024",
+       "n":2, "async_mode":true, "response_format":"b64_json"}'
+```
+
+You can also submit an image edit as an asynchronous job.
+
+```bash
+curl -sS http://localhost:30010/v1/images/edits \
+  -F "image=@input.png" \
+  -F "prompt=Convert the scene to a watercolor painting" \
+  -F "async_mode=true" \
+  -F "response_format=b64_json"
+```
+
+Poll `GET /v1/images/{image_id}` using the returned ID.
+
+```bash
+curl -sS "http://localhost:30010/v1/images/<IMAGE_ID>"
+```
+
+The job begins at `queued`, changes to `in_progress` when the scheduler
+starts it, and finishes at `completed` or `failed`. Progress estimates
+denoising steps across all outputs and is capped at 99 until the result is
+ready. A completed job returns `progress: 100` and the regular image response
+`data` (one entry per output). A failed job includes an `error` object.
+For `response_format=url`, use the returned URLs or the image content
+endpoint. For `b64_json`, decode `data[].b64_json` as usual.
+
+Like video progress, intermediate updates are best effort and currently
+supported by single-node monolithic serving. Other deployments may report
+`queued` until completion. Job metadata and base64 results are held in the
+HTTP server's memory and are lost on restart. Poll the same HTTP server that
+accepted the job when using independent replicas. Once you have downloaded the
+result, use `DELETE /v1/images/{image_id}` to release the finished job's record
+and any stored base64 payload. This returns HTTP 204 for a completed or failed
+job and HTTP 409 for an unfinished job. Generated files are retained separately.
+
 ### Mesh generation (SGLang extension)
 
 For a mesh-generation model, `POST /v1/meshes` accepts an input image and returns

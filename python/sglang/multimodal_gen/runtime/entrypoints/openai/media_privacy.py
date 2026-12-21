@@ -17,7 +17,7 @@ _MEDIA_PREFIXES = ("/v1/images/", "/v1/videos/", "/v1/meshes/")
 _SAMPLING_FIELDS = frozenset(
     "model prompt negative_prompt seed n size width height num_frames seconds fps "
     "num_inference_steps guidance_scale true_cfg_scale quality response_format "
-    "output_format background".split()
+    "output_format background async_mode".split()
 )
 _UPLOAD_FIELDS = {"image", "image[]", "mask", "input_reference", "video_reference"}
 

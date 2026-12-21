@@ -1,10 +1,12 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
-import contextlib
+import asyncio
 import io
 import os
 import time
-from typing import List, Optional
+from collections.abc import Coroutine
+from contextlib import AsyncExitStack
+from typing import Any, List, Optional
 
 import pybase64
 from fastapi import (
@@ -27,11 +29,14 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     generate_request_id,
 )
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints.local_media import request_media_scope
+from sglang.multimodal_gen.runtime.entrypoints.openai.jobs import BackgroundJobs
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     ImageGenerationsRequest,
+    ImageJobResponse,
     ImageResponse,
     ImageResponseData,
 )
@@ -54,16 +59,27 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     select_output_variant,
     temp_dir_if_disabled,
 )
+from sglang.multimodal_gen.runtime.entrypoints.openai.video_progress import (
+    IMAGE_PROGRESS,
+)
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     async_scheduler_client,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+from sglang.multimodal_gen.runtime.observability.logging import log_generation_failure
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.observability.trace import extract_trace_headers
 from sglang.srt.utils.json_response import orjson_response
 
 router = APIRouter(prefix="/v1/images", tags=["images"])
+logger = init_logger(__name__)
+_IMAGE_JOBS = BackgroundJobs("image")
+
+
+async def shutdown_image_jobs() -> None:
+    await _IMAGE_JOBS.shutdown()
 
 
 def _runtime_sampling_quality(quality: str | None) -> str | None:
@@ -92,9 +108,9 @@ def _b64_encode_images(images: list[bytes]) -> list[str]:
     return [pybase64.b64encode(image).decode("utf-8") for image in images]
 
 
-def _json_response(response: ImageResponse) -> Response:
+def _json_response(response: ImageResponse, status_code: int = 200) -> Response:
     # fastapi's response_model pass would re-encode the multi-MB base64 body
-    return orjson_response(response.model_dump(mode="json"))
+    return orjson_response(response.model_dump(mode="json"), status_code=status_code)
 
 
 def _fallback_image_urls(
@@ -244,7 +260,143 @@ def _build_request_sampling_params(request_id: str, **kwargs):
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
-@router.post("/generations", response_model=ImageResponse)
+async def _dispatch_image_job(
+    request_id: str,
+    job: Coroutine[Any, Any, ImageResponse],
+    resources: AsyncExitStack,
+) -> None:
+    try:
+        await job
+    except asyncio.CancelledError:
+        await IMAGE_STORE.update_fields(
+            request_id,
+            {
+                "status": "failed",
+                "error": {"message": "Image generation interrupted"},
+                "completed_at": int(time.time()),
+            },
+        )
+        raise
+    except Exception as exc:
+        log_generation_failure(logger, "Image", request_id, exc)
+        await IMAGE_STORE.update_fields(
+            request_id,
+            {
+                "status": "failed",
+                "error": {"message": "Image generation failed"},
+                "completed_at": int(time.time()),
+            },
+        )
+    finally:
+        IMAGE_PROGRESS.unregister(request_id)
+        await resources.aclose()
+
+
+async def _submit_image_request(
+    batch: Req,
+    sampling: SamplingParams,
+    request_id: str,
+    prompt: str,
+    resp_format: str,
+    *,
+    resources: AsyncExitStack,
+    async_mode: bool,
+    is_persistent: bool,
+    input_paths: list[str] | None = None,
+    is_input_persistent: bool = False,
+) -> Response:
+    created = int(time.time())
+
+    async def complete() -> ImageResponse:
+        save_file_path_list, result = await process_generation_batch(
+            async_scheduler_client, batch
+        )
+        resize = _get_response_resize(
+            sampling,
+            result.output_image_bytes[0] if result.output_image_bytes else None,
+        )
+        b64_list = (
+            _b64_encode_images(result.output_image_bytes)
+            if resp_format == "b64_json"
+            else None
+        )
+        cloud_urls = await cloud_storage.upload_all_and_cleanup(save_file_path_list)
+        cloud_url = cloud_urls[0] if cloud_urls else None
+        response = ImageResponse(
+            **_build_image_response_kwargs(
+                save_file_path_list,
+                resp_format,
+                prompt,
+                request_id,
+                result,
+                b64_list=b64_list,
+                cloud_urls=cloud_urls,
+                fallback_urls=_fallback_image_urls(
+                    request_id, len(save_file_path_list), is_persistent
+                ),
+                is_persistent=is_persistent,
+                resize=resize,
+            )
+        )
+        item = {
+            "id": request_id,
+            "created_at": created,
+            "created": created,
+            "status": "completed",
+            "progress": 100,
+            "completed_at": int(time.time()),
+            "file_path": (
+                save_file_path_list[0] if is_persistent and not cloud_url else None
+            ),
+            "file_paths": (
+                [
+                    None if url else path
+                    for path, url in zip(save_file_path_list, cloud_urls)
+                ]
+                if is_persistent
+                else None
+            ),
+            "url": cloud_url,
+            "urls": cloud_urls,
+            "num_outputs": len(save_file_path_list),
+        }
+        if input_paths is not None:
+            item["input_image_paths"] = input_paths if is_input_persistent else None
+            item["num_input_images"] = len(input_paths)
+        if async_mode:
+            # Polling must be able to retrieve the same result as a synchronous
+            # call, including base64 output when no persistent path is configured.
+            item.update(response.model_dump(mode="json", exclude={"id", "created"}))
+            await IMAGE_STORE.update_fields(request_id, item)
+        else:
+            await IMAGE_STORE.upsert(request_id, item)
+        return response
+
+    if not async_mode:
+        return _json_response(await complete())
+
+    job = {
+        "id": request_id,
+        "created_at": created,
+        "created": created,
+        "status": "queued",
+        "progress": 0,
+    }
+    await IMAGE_STORE.upsert(request_id, job)
+    IMAGE_PROGRESS.register(request_id, num_outputs=batch.num_outputs_per_prompt)
+    batch.report_progress = True
+    response = ImageJobResponse(**job)
+    _IMAGE_JOBS.start(
+        request_id, _dispatch_image_job(request_id, complete(), resources.pop_all())
+    )
+    return _json_response(response, status_code=202)
+
+
+@router.post(
+    "/generations",
+    response_model=ImageResponse,
+    responses={202: {"model": ImageJobResponse}},
+)
 async def generations(
     request: ImageGenerationsRequest,
     raw_request: Request,
@@ -284,7 +436,11 @@ async def generations(
     write_output_files = (
         server_args.output_path is not None or cloud_storage.is_enabled()
     )
-    with temp_dir_if_disabled(server_args.output_path) as output_dir:
+    async with AsyncExitStack() as resources, AsyncExitStack() as admission:
+        admission.enter_context(request_media_scope(resources))
+        output_dir = resources.enter_context(
+            temp_dir_if_disabled(server_args.output_path)
+        )
         sampling = _build_request_sampling_params(
             request_id,
             prompt=prompt,
@@ -350,64 +506,21 @@ async def generations(
         if request.diffusers_kwargs:
             batch.extra["diffusers_kwargs"] = request.diffusers_kwargs
 
-        save_file_path_list, result = await process_generation_batch(
-            async_scheduler_client, batch
-        )
-        save_file_path = save_file_path_list[0]
-        response_resize = _get_response_resize(
+        return await _submit_image_request(
+            batch,
             sampling,
-            result.output_image_bytes[0] if result.output_image_bytes else None,
-        )
-
-        b64_list = (
-            _b64_encode_images(result.output_image_bytes)
-            if resp_format == "b64_json"
-            else None
-        )
-
-        is_persistent = server_args.output_path is not None
-        cloud_urls = await cloud_storage.upload_all_and_cleanup(save_file_path_list)
-        cloud_url = cloud_urls[0] if cloud_urls else None
-        fallback_urls = _fallback_image_urls(
-            request_id, len(save_file_path_list), is_persistent
-        )
-        await IMAGE_STORE.upsert(
             request_id,
-            {
-                "id": request_id,
-                "created_at": int(time.time()),
-                "file_path": None if cloud_url or not is_persistent else save_file_path,
-                "file_paths": (
-                    None
-                    if not is_persistent
-                    else [
-                        None if url else path
-                        for path, url in zip(save_file_path_list, cloud_urls)
-                    ]
-                ),
-                "url": cloud_url,
-                "urls": cloud_urls,
-                "num_outputs": len(save_file_path_list),
-            },
-        )
-
-        response_kwargs = _build_image_response_kwargs(
-            save_file_path_list,
-            resp_format,
             prompt,
-            request_id,
-            result,
-            b64_list=b64_list,
-            cloud_urls=cloud_urls,
-            fallback_urls=fallback_urls,
-            is_persistent=is_persistent,
-            resize=response_resize,
+            resp_format,
+            resources=resources,
+            async_mode=request.async_mode,
+            is_persistent=server_args.output_path is not None,
         )
 
-    return _json_response(ImageResponse(**response_kwargs))
 
-
-@router.post("/edits", response_model=ImageResponse)
+@router.post(
+    "/edits", response_model=ImageResponse, responses={202: {"model": ImageJobResponse}}
+)
 async def edits(
     raw_request: Request,
     image: Optional[List[UploadFile]] = File(None),
@@ -420,6 +533,7 @@ async def edits(
     model: Optional[str] = Form(None),
     task_type: Optional[str] = Form(None),
     n: Optional[int] = Form(1),
+    async_mode: bool = Form(False),
     allow_dynamic_batching: Optional[bool] = Form(None),
     response_format: Optional[str] = Form(None),
     size: Optional[str] = Form(None),
@@ -476,11 +590,14 @@ async def edits(
 
     image_list = merge_image_input_list(images, urls)
 
-    with contextlib.ExitStack() as stack:
-        uploads_dir = stack.enter_context(
+    async with AsyncExitStack() as resources, AsyncExitStack() as admission:
+        admission.enter_context(request_media_scope(resources))
+        uploads_dir = resources.enter_context(
             temp_dir_if_disabled(server_args.input_save_path)
         )
-        output_dir = stack.enter_context(temp_dir_if_disabled(server_args.output_path))
+        output_dir = resources.enter_context(
+            temp_dir_if_disabled(server_args.output_path)
+        )
 
         input_paths = []
         try:
@@ -555,64 +672,38 @@ async def edits(
             sampling_params=sampling,
             external_trace_header=trace_headers,
         )
-        save_file_path_list, result = await process_generation_batch(
-            async_scheduler_client, batch
-        )
-        save_file_path = save_file_path_list[0]
-        response_resize = _get_response_resize(
+        return await _submit_image_request(
+            batch,
             sampling,
-            result.output_image_bytes[0] if result.output_image_bytes else None,
-        )
-
-        b64_list = (
-            _b64_encode_images(result.output_image_bytes)
-            if resp_format == "b64_json"
-            else None
-        )
-
-        is_persistent = server_args.output_path is not None
-        is_input_persistent = server_args.input_save_path is not None
-        cloud_urls = await cloud_storage.upload_all_and_cleanup(save_file_path_list)
-        cloud_url = cloud_urls[0] if cloud_urls else None
-        fallback_urls = _fallback_image_urls(
-            request_id, len(save_file_path_list), is_persistent
-        )
-        await IMAGE_STORE.upsert(
             request_id,
-            {
-                "id": request_id,
-                "created_at": int(time.time()),
-                "file_path": None if cloud_url or not is_persistent else save_file_path,
-                "file_paths": (
-                    None
-                    if not is_persistent
-                    else [
-                        None if url else path
-                        for path, url in zip(save_file_path_list, cloud_urls)
-                    ]
-                ),
-                "url": cloud_url,
-                "urls": cloud_urls,
-                "input_image_paths": input_paths if is_input_persistent else None,
-                "num_input_images": len(input_paths),
-                "num_outputs": len(save_file_path_list),
-            },
-        )
-
-        response_kwargs = _build_image_response_kwargs(
-            save_file_path_list,
-            resp_format,
             prompt,
-            request_id,
-            result,
-            b64_list=b64_list,
-            cloud_urls=cloud_urls,
-            fallback_urls=fallback_urls,
-            is_persistent=is_persistent,
-            resize=response_resize,
+            resp_format,
+            resources=resources,
+            async_mode=async_mode,
+            is_persistent=server_args.output_path is not None,
+            input_paths=input_paths,
+            is_input_persistent=server_args.input_save_path is not None,
         )
 
-    return _json_response(ImageResponse(**response_kwargs))
+
+@router.get("/{image_id}", response_model=ImageJobResponse)
+async def retrieve_image(image_id: str = Path(...)):
+    item = await IMAGE_STORE.get(image_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    return _json_response(ImageJobResponse(**item))
+
+
+@router.delete("/{image_id}", status_code=204)
+async def delete_image(image_id: str = Path(...)):
+    item = await IMAGE_STORE.get(image_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    if item.get("status") not in ("completed", "failed"):
+        raise HTTPException(status_code=409, detail="Image job is still running")
+    if await IMAGE_STORE.pop(image_id) is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    return Response(status_code=204)
 
 
 @router.get("/{image_id}/content")
@@ -622,6 +713,9 @@ async def download_image_content(
     item = await IMAGE_STORE.get(image_id)
     if not item:
         raise HTTPException(status_code=404, detail="Image not found")
+
+    if item.get("status", "completed") != "completed":
+        raise HTTPException(status_code=404, detail="Image output is not available")
 
     _raise_if_image_variant_not_found(item, variant)
     file_path = select_output_variant(item, variant, "file_paths", "file_path")
