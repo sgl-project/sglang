@@ -2986,6 +2986,7 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
         arch.latent_patch_size = 2
         arch.mrope_section = (2, 3, 3)
 
+        fake_tp_group = types.SimpleNamespace(world_size=1, rank_in_group=0)
         torch.manual_seed(7)
         with (
             mock.patch(
@@ -3001,20 +3002,12 @@ class TestCosmos3RaggedBatchedCFG(unittest.TestCase):
                 _LocalUSPAttention,
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.layers.linear.get_tp_world_size",
-                return_value=1,
+                "sglang.multimodal_gen.runtime.layers.linear.get_tp_group",
+                return_value=fake_tp_group,
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.layers.linear.get_tp_rank",
-                return_value=0,
-            ),
-            mock.patch(
-                "sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding.get_tp_world_size",
-                return_value=1,
-            ),
-            mock.patch(
-                "sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding.get_tp_rank",
-                return_value=0,
+                "sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding.get_tp_group",
+                return_value=fake_tp_group,
             ),
         ):
             model = Cosmos3OmniTransformer(cfg, hf_config={}).eval()
