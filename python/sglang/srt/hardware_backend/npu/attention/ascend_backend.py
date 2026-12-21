@@ -47,6 +47,7 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
     build_dcp_extend_gather_plan,
+    dcp_packed_kv_lens,
 )
 from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
@@ -56,17 +57,23 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
+    dsa_token_shard_cumulative_key_lens,
     dsa_token_shard_cumulative_query_lens,
     dsa_token_shard_key_lens,
     get_dsa_token_shard_plan,
 )
+from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import DsaTokenShardPlan
 from sglang.srt.layers.attention.dsa.utils import (
     dsa_use_prefill_cp,
     is_dsa_enable_prefill_cp,
 )
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
-from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
+from sglang.srt.layers.dcp.layout import (
+    DcpPackedReadPlan,
+    get_dcp_chain_spec_lens,
+    get_dcp_lens,
+)
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -106,6 +113,13 @@ def _is_dflash_verify(spec_info: Optional[SpecInput]) -> bool:
     return (
         spec_info is not None
         and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+    )
+
+
+def _is_ngram_verify(spec_info: Optional[SpecInput]) -> bool:
+    return (
+        spec_info is not None
+        and spec_info.spec_input_type == SpecInputType.NGRAM_VERIFY
     )
 
 
@@ -180,6 +194,8 @@ class ForwardMetadata:
 
     # swa attention mask for graph mode decode
     swa_mask: Optional[torch.Tensor] = None
+
+    ngram_attn_mask: Optional[torch.Tensor] = None
 
     # prefix cache
     prefix_lens: Optional[torch.Tensor] = None
@@ -579,8 +595,13 @@ class AscendAttnBackend(AttentionBackend):
         if not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
             # FIA host IntArrays consume the CPU mirror; keep it on instead of
             # crashing later. Hybrid SWA is allowed through for dsv4 experiments.
-            if self.use_fia and not (
-                self.use_quant_flash_attn or self.use_flash_mla or self.use_paged_mtp
+            if model_runner.spec_algorithm.is_ngram() or (
+                self.use_fia
+                and not (
+                    self.use_quant_flash_attn
+                    or self.use_flash_mla
+                    or self.use_paged_mtp
+                )
             ):
                 logger.warning(
                     "SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0 is ignored: "
@@ -930,6 +951,20 @@ class AscendAttnBackend(AttentionBackend):
                 extend_seq_lens=forward_batch.extend_seq_lens,
             )
             return
+        if (
+            _is_ngram_verify(forward_batch.spec_info)
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            from sgl_kernel_npu.operators.attention import (
+                build_ngram_attention_mask,
+            )
+
+            self.forward_metadata.ngram_attn_mask = build_ngram_attention_mask(
+                forward_batch.spec_info.custom_mask,
+                forward_batch.seq_lens,
+                int(forward_batch.spec_info.draft_token_num),
+                self.forward_metadata.block_tables.shape[1] * self.page_size,
+            )
         if forward_batch.extend_seq_lens is not None:
             self.forward_metadata.extend_seq_lens = forward_batch.extend_seq_lens
             self.forward_metadata.extend_seq_lens_cpu_int = (
@@ -1086,6 +1121,10 @@ class AscendAttnBackend(AttentionBackend):
                     interleave_size=1,
                     device=self.device,
                 )
+                if isinstance(dcp_metadata.extend_gather_plan, DcpPackedReadPlan):
+                    dcp_packed_kv_lens(
+                        forward_batch, dcp_metadata.extend_gather_plan, self.device
+                    )
 
         if (
             self.use_mla
@@ -1677,6 +1716,34 @@ class AscendAttnBackend(AttentionBackend):
                 else:
                     kv_lens = device_kv_lens[:bs]
                 metadata.seq_lens_cpu_list = kv_lens.cpu().int().tolist()
+        if _is_ngram_verify(spec_info):
+            from sgl_kernel_npu.operators.attention import (
+                build_ngram_attention_mask,
+            )
+
+            d = int(spec_info.draft_token_num)
+            kv_len = metadata.block_tables.shape[1] * self.page_size
+            if metadata.ngram_attn_mask is None:
+                # Allocate once per graph bucket; replay updates this storage.
+                metadata.ngram_attn_mask = torch.empty(
+                    (bs, 1, d, kv_len), dtype=torch.bool, device=self.device
+                )
+            # A live batch can have fewer requests than its captured bucket.
+            # Block every key for padding rows and expand only the live trees.
+            mask_bs = min(bs, spec_info.custom_mask.numel() // (d * d))
+            if mask_bs < bs:
+                metadata.ngram_attn_mask[mask_bs:].fill_(True)
+            if mask_bs:
+                build_ngram_attention_mask(
+                    spec_info.custom_mask[: mask_bs * d * d],
+                    seq_lens[:mask_bs],
+                    d,
+                    kv_len,
+                    out=metadata.ngram_attn_mask[:mask_bs],
+                )
+            metadata.seq_lens_cpu_list = attention_kv_lens_cpu.tolist()
+
+        # The graph-bound seq_lens may alias the prefix used by the NGRAM mask.
         if not self.dense_mla_dcp_target:
             metadata.seq_lens[:bs].copy_(device_kv_lens[:bs])
 
@@ -1691,7 +1758,9 @@ class AscendAttnBackend(AttentionBackend):
         topk_indices: Optional[torch.Tensor],
         layer: RadixAttention,
         actual_seq_qlen: torch.Tensor,
+        forward_batch: ForwardBatch,
         dcp_metadata: NPUDecodeContextParallelMetadata,
+        dsa_token_shard_plan: Optional[DsaTokenShardPlan],
     ) -> torch.Tensor:
         """DCP extend over the context the model gathered, one contiguous run
         per request: TND keys, cumulative lengths, no block table.
@@ -1709,6 +1778,34 @@ class AscendAttnBackend(AttentionBackend):
         if topk_indices is not None:
             topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
         seq_lengths_kv = dcp_metadata.dcp_kv_indptr[1:]
+        sparse_mode = 3
+        # Token sharding slices only the query and its top-k; the gathered KV
+        # stays full-width, so a packed read still owns the KV length and causal
+        # mode. In particular, plan.rows includes any rank-padding rows that the
+        # position-ordered dcp_kv_indptr does not.
+        gather_plan = dcp_metadata.extend_gather_plan
+        if isinstance(gather_plan, DcpPackedReadPlan):
+            # C1: the buffer is the all-gather's own rank-major output, so a
+            # row's index no longer says anything about its position -- and
+            # both conventions below are about position. The top-k was remapped
+            # to rows by the model, the whole buffer is one request, and the
+            # operator's causal crop has to go: sparse_mode 3 aligns query i to
+            # key K - Q + i, which is meaningless once the keys are permuted.
+            # Causality is not lost, it moves upstream to the indexer.
+            seq_lengths_kv = dcp_packed_kv_lens(
+                forward_batch, gather_plan, q_nope.device
+            )
+            sparse_mode = 0
+        elif dsa_token_shard_plan is not None:
+            if dcp_metadata.extend_crop_free:
+                # Full per-request KV lengths, no crop: no request's start moves.
+                sparse_mode = 0
+            else:
+                # Lengths double as request boundaries: shortening is safe only
+                # for a single request, and the plan refuses more.
+                seq_lengths_kv = dsa_token_shard_cumulative_key_lens(
+                    forward_batch, dsa_token_shard_plan, q_nope.device
+                )
         attn_out, _, _ = torch_npu.npu_sparse_flash_attention(
             query=q_nope,
             key=key_nope,
@@ -1729,7 +1826,7 @@ class AscendAttnBackend(AttentionBackend):
             # table is omitted, not passed as None: to a tiling function the two
             # are not always the same thing.
             layout_kv="TND",
-            sparse_mode=3,
+            sparse_mode=sparse_mode,
             attention_mode=2,
             return_softmax_lse=False,
         )
@@ -2154,6 +2251,7 @@ class AscendAttnBackend(AttentionBackend):
                 layer,
                 actual_seq_qlen,
                 actual_seq_lengths_kv,
+                block_table=self.forward_metadata.block_tables,
             )
         return self._forward_unquantized_sparse(
             q_nope=q_nope,
@@ -2220,6 +2318,9 @@ class AscendAttnBackend(AttentionBackend):
         layer,
         actual_seq_qlen,
         actual_seq_lengths_kv,
+        *,
+        block_table,
+        tile_size=None,
     ):
         if self.qk_rope_head_dim == 0 and (
             packed_kv.dtype == torch.int8 or is_npu_arch35()
@@ -2238,7 +2339,7 @@ class AscendAttnBackend(AttentionBackend):
                 query_rope=q_pe,
                 packed_kv=packed_kv,
                 sparse_indices=topk_indices,
-                block_table=self.forward_metadata.block_tables,
+                block_table=block_table,
                 actual_seq_lengths_query=actual_seq_qlen.to(
                     device=q_nope.device, dtype=torch.int32
                 ),
@@ -2251,9 +2352,14 @@ class AscendAttnBackend(AttentionBackend):
             return output
 
         assert q_nope.dtype == q_pe.dtype == torch.bfloat16
-        # A packed pool hands back its K buffer in the record's one-byte dtype.
+        query = torch.cat((q_nope, q_pe), dim=-1).contiguous()
+        if tile_size is None:
+            tile_size = (
+                getattr(self.token_to_kv_pool, "quant_block_size", None)
+                or DSA_KV_QUANT_BLOCK_SIZE
+            )
         return kv_quant_sparse_flash_attention_torch_npu(
-            query=torch.cat((q_nope, q_pe), dim=-1).contiguous(),
+            query=query,
             key=packed_kv,
             value=packed_kv,
             sparse_indices=topk_indices,
@@ -2268,17 +2374,14 @@ class AscendAttnBackend(AttentionBackend):
             actual_seq_lengths_kv=actual_seq_lengths_kv.to(
                 device=q_nope.device, dtype=torch.int32
             ),
-            block_table=self.forward_metadata.block_tables,
+            block_table=block_table,
             sparse_block_size=1,
             layout_query="TND",
             layout_kv="PA_BSND",
             sparse_mode=3,
             attention_mode=2,
             quant_scale_repo_mode=1,
-            # The pool's record tile, with a fallback for pool objects
-            # that do not carry the attribute.
-            tile_size=getattr(self.token_to_kv_pool, "quant_block_size", None)
-            or DSA_KV_QUANT_BLOCK_SIZE,
+            tile_size=tile_size,
             rope_head_dim=self.qk_rope_head_dim,
         )
 
@@ -2492,7 +2595,9 @@ class AscendAttnBackend(AttentionBackend):
                     topk_indices,
                     layer,
                     actual_seq_qlen,
+                    forward_batch,
                     dcp_metadata,
+                    dsa_token_shard_plan,
                 )
 
             if topk_indices is not None:
@@ -2529,6 +2634,7 @@ class AscendAttnBackend(AttentionBackend):
                     layer,
                     actual_seq_qlen,
                     actual_seq_lengths_kv,
+                    block_table=self.forward_metadata.block_tables,
                 )
             else:
                 attn_out = self._forward_unquantized_sparse(
@@ -3599,6 +3705,8 @@ class AscendAttnBackend(AttentionBackend):
         sinks: Optional[torch.Tensor] = None,
         q_descale: Optional[torch.Tensor] = None,
     ):
+        """Share KV preparation and FIA dispatch for MTP and NGRAM verification."""
+        is_ngram = _is_ngram_verify(forward_batch.spec_info)
         if save_kv_cache:
             if self.use_mla:
                 k = k.view(-1, layer.tp_k_head_num, self.kv_lora_rank)
@@ -3723,7 +3831,11 @@ class AscendAttnBackend(AttentionBackend):
             ):
                 actual_seq_lengths_kv = actual_seq_lengths_kv[:real_bs]
 
-            if forward_batch.forward_mode.is_draft_extend_v2():
+            if is_ngram:
+                actual_seq_lengths = [self.speculative_num_draft_tokens] * (
+                    query.shape[0] // self.speculative_num_draft_tokens
+                )
+            elif forward_batch.forward_mode.is_draft_extend_v2():
                 extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
                 if not self.graph_mode:
                     extend_seq_lens_cpu = extend_seq_lens_cpu[
@@ -3759,7 +3871,18 @@ class AscendAttnBackend(AttentionBackend):
                 # Drop DP padding rows (see real_bs comment above).
                 block_table = block_table[:real_bs]
 
-            if layer.attn_type == AttentionType.ENCODER_ONLY:
+            input_layout = "TND"
+            if is_ngram:
+                # The paged MHA TND split-fuse path only accepts causal masks.
+                input_layout = "BSH"
+                query = query.reshape(
+                    -1,
+                    self.speculative_num_draft_tokens,
+                    layer.tp_q_head_num * layer.qk_head_dim,
+                )
+                mask = self.forward_metadata.ngram_attn_mask
+                sparse_mode = 0
+            elif layer.attn_type == AttentionType.ENCODER_ONLY:
                 mask = None
                 sparse_mode = 0
             else:
@@ -3775,7 +3898,7 @@ class AscendAttnBackend(AttentionBackend):
                     block_size=self.page_size,
                     num_query_heads=layer.tp_q_head_num,
                     num_key_value_heads=layer.tp_k_head_num,
-                    input_layout="TND",
+                    input_layout=input_layout,
                     atten_mask=mask,
                     softmax_scale=layer.scaling,
                     actual_seq_qlen=actual_seq_lengths,
@@ -3798,7 +3921,7 @@ class AscendAttnBackend(AttentionBackend):
                     block_size=self.page_size,
                     num_heads=layer.tp_q_head_num,
                     num_key_value_heads=layer.tp_k_head_num,
-                    input_layout="TND",
+                    input_layout=input_layout,
                     atten_mask=mask,
                     scale=layer.scaling,
                     actual_seq_lengths=actual_seq_lengths,
@@ -3915,43 +4038,48 @@ class AscendAttnBackend(AttentionBackend):
                 self.q_head_num_padding is not None
                 and self.q_head_num_padding > self.tp_q_head_num
             ):
-                nope_padding = torch.empty(
-                    [
-                        q_nope.shape[0],
-                        self.q_head_num_padding - self.tp_q_head_num,
-                        self.kv_lora_rank,
-                    ],
-                    dtype=self.nope_padding_dtype,
-                    device=q_nope.device,
-                )
-                rope_padding = torch.empty(
-                    [
-                        q_rope.shape[0],
-                        self.q_head_num_padding - self.tp_q_head_num,
-                        self.qk_rope_head_dim,
-                    ],
-                    dtype=(
-                        self.model_dtype
-                        if self.model_dtype is not None
-                        else torch.bfloat16
-                    ),
-                    device=q_rope.device,
-                )
-                q_nope = torch.cat([q_nope, nope_padding], dim=1).contiguous()
-                q_rope = torch.cat([q_rope, rope_padding], dim=1).contiguous()
-                if modelslim_kv_scheme is not None:
-                    q_descale = torch.cat(
+                if is_ngram:
+                    padding = self.q_head_num_padding - self.tp_q_head_num
+                    q_nope = torch.nn.functional.pad(q_nope, (0, 0, 0, padding))
+                    q_rope = torch.nn.functional.pad(q_rope, (0, 0, 0, padding))
+                else:
+                    nope_padding = torch.empty(
                         [
-                            q_descale,
-                            q_descale.new_ones(
-                                (
-                                    q_descale.shape[0],
-                                    self.q_head_num_padding - self.tp_q_head_num,
-                                )
-                            ),
+                            q_nope.shape[0],
+                            self.q_head_num_padding - self.tp_q_head_num,
+                            self.kv_lora_rank,
                         ],
-                        dim=1,
+                        dtype=self.nope_padding_dtype,
+                        device=q_nope.device,
                     )
+                    rope_padding = torch.empty(
+                        [
+                            q_rope.shape[0],
+                            self.q_head_num_padding - self.tp_q_head_num,
+                            self.qk_rope_head_dim,
+                        ],
+                        dtype=(
+                            self.model_dtype
+                            if self.model_dtype is not None
+                            else torch.bfloat16
+                        ),
+                        device=q_rope.device,
+                    )
+                    q_nope = torch.cat([q_nope, nope_padding], dim=1).contiguous()
+                    q_rope = torch.cat([q_rope, rope_padding], dim=1).contiguous()
+                    if modelslim_kv_scheme is not None:
+                        q_descale = torch.cat(
+                            [
+                                q_descale,
+                                q_descale.new_ones(
+                                    (
+                                        q_descale.shape[0],
+                                        self.q_head_num_padding - self.tp_q_head_num,
+                                    )
+                                ),
+                            ],
+                            dim=1,
+                        )
 
             num_query_heads = q_nope.shape[1]
             if self.use_fias_v2_bsnd:
@@ -4063,13 +4191,18 @@ class AscendAttnBackend(AttentionBackend):
                     value_quant_mode=0,
                 )
             else:
+                if is_ngram:
+                    verify_sparse_mode = 0
+                    verify_mask = self.forward_metadata.ngram_attn_mask
+                    verify_pre_tokens = FULL_ATTENTION_WINDOW
+                    verify_next_tokens = 0
                 # DFLASH draft blocks are ENCODER_ONLY: mutually visible
                 # (non-causal) with a per-layer look-back window. sparse_mode=4
                 # bands off the tril diagonal in atten_mask and widens by
                 # pre/next tokens, so the tril mtp_mask with pre=window /
                 # next=FULL yields keys [p - window, end] per row; a maskless
                 # sparse_mode=4 is rejected by the kernel.
-                if layer.attn_type == AttentionType.ENCODER_ONLY:
+                elif layer.attn_type == AttentionType.ENCODER_ONLY:
                     is_swa_verify = layer.sliding_window_size != -1
                     verify_sparse_mode = 4 if is_swa_verify else 0
                     verify_mask = self.mtp_mask if is_swa_verify else None

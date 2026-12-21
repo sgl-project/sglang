@@ -332,9 +332,7 @@ PyTorch's `Conv2d` as an example, the network code looks like:
 **Note**: When the `model` parameter passed to the dump API is `List[torch.nn.Module]` or `Tuple[torch.nn.Module]`,
 module-level names include the index inside the list (`{Module}.{index}.*`). Example: `Module.0.conv1.Conv2d.forward.0`.
 
-<details>
-
-<summary>L0 dump.json</summary>
+<Accordion title="L0 dump.json">
 
 ```json
 {
@@ -490,7 +488,7 @@ module-level names include the index inside the list (`{Module}.{index}.*`). Exa
 }
 ```
 
-</details>
+</Accordion>
 
 #### L1 level
 
@@ -502,9 +500,7 @@ example (`output = torch.nn.functional.relu(input)`), the file contains:
 - `Functional.relu.0.backward`: Backward data of the API. `input` represents the gradients of the forward outputs,
   and `output` represents the gradients that flow back to the forward inputs.
 
-<details>
-
-<summary>L1 dump.json</summary>
+<Accordion title="L1 dump.json">
 
 ```json
 {
@@ -594,7 +590,7 @@ example (`output = torch.nn.functional.relu(input)`), the file contains:
 }
 ```
 
-</details>
+</Accordion>
 
 #### mix level
 
