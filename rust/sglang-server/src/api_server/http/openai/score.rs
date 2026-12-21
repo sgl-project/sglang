@@ -254,10 +254,16 @@ pub(crate) async fn score_request(
         return Err(bad("temperature must be a positive finite number"));
     }
     let rids = match request.rid.as_deref() {
-        Some(rid) => expand_base_rid(rid, prompts.len())?
-            .into_iter()
-            .map(|rid| Rid::from_client(&rid))
-            .collect(),
+        Some(rid) => {
+            if let Some(owner) = server_args.activation_monitor_score_owner.as_deref() {
+                crate::message::monitor_ids::reject_reserved_caller_rid(Some(owner), rid)
+                    .map_err(bad)?;
+            }
+            expand_base_rid(rid, prompts.len())?
+                .into_iter()
+                .map(|rid| Rid::from_client(&rid))
+                .collect()
+        }
         None => (0..prompts.len()).map(|_| Rid::new()).collect::<Vec<_>>(),
     };
     let mut sampling_params = SamplingParams {

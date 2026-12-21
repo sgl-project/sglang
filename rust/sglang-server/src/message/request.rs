@@ -67,6 +67,7 @@ const JSON_TO_HEAP_FACTOR: usize = 8;
 /// on the way in.
 #[derive(Clone, Debug, Default)]
 pub struct GenerationPolicy {
+    pub(super) activation_monitor_score_owner: Option<String>,
     lora_ids: BTreeMap<String, String>,
     enable_strict_thinking: bool,
 }
@@ -74,6 +75,7 @@ pub struct GenerationPolicy {
 impl From<&ServerArgs> for GenerationPolicy {
     fn from(args: &ServerArgs) -> Self {
         Self {
+            activation_monitor_score_owner: args.activation_monitor_score_owner.clone(),
             lora_ids: args.lora_ids.clone(),
             enable_strict_thinking: args.enable_strict_thinking,
         }
@@ -424,13 +426,31 @@ pub fn into_requests(
         }
     };
     let rids: Vec<Rid> = match rid {
-        None => (0..n).map(|_| Rid::default()).collect(),
+        None => {
+            if policy.has_activation_monitor_score_owner() {
+                (0..n)
+                    .map(|_| Rid::from(policy.new_generation_id("")))
+                    .collect()
+            } else {
+                (0..n).map(|_| Rid::default()).collect()
+            }
+        }
         Some(OneOrMany::One(r)) if !is_batch => {
             reject_reserved_rid(&r)?;
+            if policy.has_activation_monitor_score_owner() {
+                policy
+                    .reject_reserved_caller_rid(&r)
+                    .map_err(Error::Validation)?;
+            }
             vec![client_rid(&r)]
         }
         Some(OneOrMany::One(r)) => {
             reject_reserved_rid(&r)?;
+            if policy.has_activation_monitor_score_owner() {
+                policy
+                    .reject_reserved_caller_rid(&r)
+                    .map_err(Error::Validation)?;
+            }
             check_broadcast_budget(r.len(), n, "rid")?;
             // Uniquify AFTER the `_{i}` split, so the split index stays part of
             // the rid the client gets back.
@@ -442,6 +462,13 @@ pub fn into_requests(
                     "rid list length {} does not match batch size {n}",
                     v.len()
                 )));
+            }
+            if policy.has_activation_monitor_score_owner() {
+                for r in &v {
+                    policy
+                        .reject_reserved_caller_rid(r)
+                        .map_err(Error::Validation)?;
+                }
             }
             // Python `_validate_rid_uniqueness`. `from_client` below would make
             // even these unique, so this is parity rather than safety: Python
@@ -1687,6 +1714,7 @@ mod tests {
         let policy = GenerationPolicy {
             lora_ids,
             enable_strict_thinking: true,
+            ..Default::default()
         };
         let (requests, _) = requests_with_policy(
             r#"{"text":"hi","lora_path":"adapter","max_thinking_tokens":23}"#,
