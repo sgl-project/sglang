@@ -70,7 +70,8 @@ std::tuple<at::Tensor, at::Tensor> fused_scale_residual_norm_scale_shift_cpu(
     double eps);
 
 // qwen3_next_rmsnorm_gated
-at::Tensor fused_rmsnorm_gated_cpu(at::Tensor& input, at::Tensor& weight, at::Tensor& gate, double eps);
+at::Tensor fused_rmsnorm_gated_cpu(
+    at::Tensor& input, at::Tensor& weight, at::Tensor& gate, double eps, const std::string& activation);
 
 // fused_add_rmsnorm
 void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps);
@@ -256,6 +257,13 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
     std::optional<at::Tensor> num_token_non_padded,
     double shared_expert_weight);
 
+std::tuple<at::Tensor, at::Tensor> topk_sqrtsoftplus_cpu(
+    const at::Tensor& hidden_states,
+    const at::Tensor& gating_output,
+    int64_t topk,
+    bool renormalize,
+    const std::optional<at::Tensor>& correction_bias);
+
 // attention
 void decode_attention_cpu(
     at::Tensor& query,
@@ -332,8 +340,9 @@ at::Tensor chunk_gated_delta_rule_cpu(
 // weight prepack
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
-// scale prepack for mxfp4
-at::Tensor convert_scale_packed(at::Tensor& scale);
+// unified weight+scale prepack for mxfp4 (w4a16 / w4a8_int8)
+std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>>
+convert_mxfp4_weight_packed(at::Tensor& weight, at::Tensor& scale, int64_t quant_method);
 
 // quant
 std::tuple<at::Tensor, at::Tensor> per_token_quant_int8_cpu(at::Tensor& A);
@@ -375,6 +384,13 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
 // mxfp4 gemm
 at::Tensor mxfp4_scaled_mm_cpu(
     at::Tensor& mat1, at::Tensor& mat2, at::Tensor& scales2, const std::optional<at::Tensor>& bias, bool is_vnni);
+
+at::Tensor mxfp4_w4a8_scaled_mm_cpu(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    at::Tensor& scales2,
+    at::Tensor& shifts2,
+    const std::optional<at::Tensor>& bias);
 
 // quant + igemm
 at::Tensor int8_scaled_mm_with_quant(
@@ -576,6 +592,12 @@ void rotary_embedding_cpu(
     bool is_neox);
 void apply_rotary_pos_emb_cpu(
     at::Tensor& query, at::Tensor& key, at::Tensor& cos, at::Tensor& sin, int64_t unsqueeze_dim);
+void apply_rotary_emb_cpu(
+    at::Tensor& query,
+    std::optional<at::Tensor> key,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    const bool inverse);
 
 // multidimensional rope
 void apply_multidimensional_rope_cpu(at::Tensor& query, at::Tensor& key, at::Tensor& cos, at::Tensor& sin);
@@ -744,7 +766,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("layernorm_cpu", torch::kCPU, &layernorm_cpu);
   m.def("l2norm_cpu(Tensor input, float eps) -> Tensor");
   m.impl("l2norm_cpu", torch::kCPU, &l2norm_cpu);
-  m.def("fused_rmsnorm_gated_cpu(Tensor input, Tensor weight, Tensor gate, float eps) -> Tensor");
+  m.def(
+      "fused_rmsnorm_gated_cpu(Tensor input, Tensor weight, Tensor gate, float eps, str activation=\"silu\") -> "
+      "Tensor");
   m.impl("fused_rmsnorm_gated_cpu", torch::kCPU, &fused_rmsnorm_gated_cpu);
   m.def("fused_add_rmsnorm_cpu(Tensor(a!) input, Tensor(a!) residual, Tensor weight, float eps) -> ()");
   m.impl("fused_add_rmsnorm_cpu", torch::kCPU, &fused_add_rmsnorm_cpu);
@@ -897,6 +921,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor? num_token_non_padded, float shared_expert_weight=1.0) -> (Tensor, Tensor)");
   m.impl("biased_grouped_topk_cpu", torch::kCPU, &biased_grouped_topk_cpu);
 
+  m.def(
+      "topk_sqrtsoftplus_cpu(Tensor hidden_states, Tensor gating_output, int topk, bool renormalize, "
+      "Tensor? correction_bias=None) -> (Tensor, Tensor)");
+  m.impl("topk_sqrtsoftplus_cpu", torch::kCPU, &topk_sqrtsoftplus_cpu);
+
   // decode
   m.def(
       "decode_attention_cpu(Tensor query, Tensor k_cache, Tensor v_cahce, float k_cache_scale, float "
@@ -932,9 +961,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("convert_weight_packed(Tensor weight) -> Tensor");
   m.impl("convert_weight_packed", torch::kCPU, &convert_weight_packed);
 
-  // scale prepack for mxfp4
-  m.def("convert_scale_packed(Tensor scale) -> Tensor");
-  m.impl("convert_scale_packed", torch::kCPU, &convert_scale_packed);
+  // unified weight+scale prepack for mxfp4 (w4a16 / w4a8_int8)
+  m.def("convert_mxfp4_weight_packed(Tensor weight, Tensor scale, int quant_method) -> (Tensor, Tensor, Tensor?)");
+  m.impl("convert_mxfp4_weight_packed", torch::kCPU, &convert_mxfp4_weight_packed);
 
   // quant
   m.def("per_token_quant_int8_cpu(Tensor A) -> (Tensor, Tensor)");
@@ -972,6 +1001,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // mxfp4 gemm
   m.def("mxfp4_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor? bias, bool is_vnni) -> Tensor");
   m.impl("mxfp4_scaled_mm_cpu", torch::kCPU, &mxfp4_scaled_mm_cpu);
+  m.def("mxfp4_w4a8_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor shifts2, Tensor? bias) -> Tensor");
+  m.impl("mxfp4_w4a8_scaled_mm_cpu", torch::kCPU, &mxfp4_w4a8_scaled_mm_cpu);
 
   // quant + igemm
   m.def(
@@ -1108,6 +1139,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "apply_rotary_pos_emb_cpu(Tensor(a!) query, Tensor(b!) key, Tensor cos, Tensor sin, int unsqueeze_dim=1) -> ()");
   m.impl("apply_rotary_pos_emb_cpu", torch::kCPU, &apply_rotary_pos_emb_cpu);
+  m.def(
+      "apply_rotary_emb_cpu(Tensor(a!) query, Tensor(b!)? key, Tensor freqs_cis, Tensor positions, bool inverse=False) "
+      "-> ()");
+  m.impl("apply_rotary_emb_cpu", torch::kCPU, &apply_rotary_emb_cpu);
 
   // multidimensional rope
   m.def("apply_multidimensional_rope_cpu(Tensor(a!) query, Tensor(b!) key, Tensor cos, Tensor sin) -> ()");

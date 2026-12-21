@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import itertools
 import math
-import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
@@ -775,8 +774,11 @@ def _apply_rope(
     return _apply_rope_cos_sin(x, cos, sin)
 
 
+_TENSOR_SIGNATURE_CHUNK_BYTES = 4 * 1024 * 1024
+
+
 def _tensor_value_signature(tensor: torch.Tensor | None) -> tuple | None:
-    """Compact bit-exact digest of a tensor for scoping AdaLN invalidation."""
+    """Exact bit-level digest of a tensor for scoping AdaLN invalidation."""
     if tensor is None:
         return None
     if isinstance(tensor, DTensor):
@@ -789,31 +791,12 @@ def _tensor_value_signature(tensor: torch.Tensor | None) -> tuple | None:
     if flat.numel() == 0:
         return (shape, dtype, b"")
     raw = flat.view(torch.uint8)
-    nbytes = raw.numel()
-    cols = 1024
-    if nbytes <= cols * 4:
-        return (
-            shape,
-            dtype,
-            hashlib.blake2b(raw.cpu().numpy().tobytes(), digest_size=16).digest(),
-        )
-    # Fold 4-byte raw bit words into bounded row/col int64 reductions on-device
-    # (~64 KB scratch for the ~31 MB time_embedder) instead of copying whole
-    # parameter tensors to host.
-    n_words = nbytes // 4
-    words = raw[: n_words * 4].view(torch.int32)
-    n_full = (n_words // cols) * cols
-    mat = words[:n_full].reshape(-1, cols)
     h = hashlib.blake2b(digest_size=16)
-    for vec in (
-        mat.sum(dim=1, dtype=torch.int64),
-        mat.sum(dim=0, dtype=torch.int64),
-        mat[:, 1::2].sum(dim=1, dtype=torch.int64),
-    ):
-        h.update(vec.cpu().numpy().tobytes())
-    tail = raw[n_full * 4 :]
-    if tail.numel() > 0:
-        h.update(tail.cpu().numpy().tobytes())
+    # Hash every raw byte in bounded chunks so no two distinct weights or LoRA
+    # factors can collide while keeping host scratch capped at 4 MiB.
+    for start in range(0, raw.numel(), _TENSOR_SIGNATURE_CHUNK_BYTES):
+        chunk = raw[start : start + _TENSOR_SIGNATURE_CHUNK_BYTES].cpu()
+        h.update(memoryview(chunk.numpy()))
     return (shape, dtype, h.digest())
 
 
@@ -839,16 +822,34 @@ def _time_embedder_signature(module: nn.Module | None) -> tuple | None:
     )
     lora_entries = []
     for name, submod in module.named_modules():
-        if not isinstance(submod, BaseLayerWithLoRA):
+        if not isinstance(submod, BaseLayerWithLoRA) or submod.disable_lora:
             continue
-        if submod.disable_lora:
-            continue
+        lora_list = submod._active_lora_list()
+        if (
+            not submod.merged
+            and len(lora_list) == 1
+            and submod.lora_A is not None
+            and submod.lora_B is not None
+        ):
+            # Mirror BaseLayerWithLoRA._add_lora_delta: single-adapter
+            # attributes are authoritative when updated directly.
+            lora_list = [
+                (
+                    submod.lora_A,
+                    submod.lora_B,
+                    submod.lora_path,
+                    submod.strength,
+                    submod.lora_rank,
+                    submod.lora_alpha,
+                    submod.lora_output_offset,
+                )
+            ]
         active = []
-        for entry in submod._active_lora_list():
-            lora_a, lora_b, lora_path, strength, rank, alpha, offset = entry
+        for lora_a, lora_b, lora_path, strength, rank, alpha, offset in lora_list:
+            effective_offset = offset if submod.has_lora_output_offset else None
             # When merged, only an unmerged output offset still adds to
             # forward; the merged base weight change is captured in ``params``.
-            if submod.merged and offset is None:
+            if submod.merged and effective_offset is None:
                 continue
             active.append(
                 (
@@ -858,7 +859,7 @@ def _time_embedder_signature(module: nn.Module | None) -> tuple | None:
                     alpha,
                     None if submod.merged else _tensor_value_signature(lora_a),
                     None if submod.merged else _tensor_value_signature(lora_b),
-                    _tensor_value_signature(offset),
+                    _tensor_value_signature(effective_offset),
                 )
             )
         if active:
@@ -2846,16 +2847,10 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         if self._adaln_precomputed:
             _reject_adaln_lora(layer_names)
 
-    def validate_weight_update_source(self, *, weights_path: str | None) -> None:
-        """Reject a weight update the AdaLN cache cannot follow.
-
-        Runs before any weight is written: cached AdaLN outputs are derived
-        from adaln_proj, so an update this cache cannot follow would pair new
-        transformer weights with the previous checkpoint's conditioning.
-        """
-        cache = self.adaln_cache
-        if cache is None:
-            return
+    def _resolve_validated_adaln_weight_files(
+        self, cache: MiniMaxH3AdalnCache, *, weights_path: str | None
+    ) -> list[str]:
+        """Validate ``weights_path`` and return the selected rebuild shards."""
         if cache.weight_files is None:
             raise ValueError(
                 "MiniMax H3 was started with a prebuilt AdaLN sidecar "
@@ -2872,11 +2867,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 "adaln_proj tensors have no resident modules to land in); "
                 "use update_weights_from_disk instead"
             )
-        files = (
-            native_adaln_weight_files(weights_path)
-            if os.path.isdir(weights_path)
-            else []
-        )
+        files = native_adaln_weight_files(weights_path)
         if not files:
             # The rebuild streams native tensor names; a Diffusers-layout or
             # quantized export would defer a KeyError to the next request.
@@ -2899,6 +2890,19 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 "rebuilding from the original checkpoint would serve stale "
                 "conditioning"
             )
+        return files
+
+    def validate_weight_update_source(self, *, weights_path: str | None) -> None:
+        """Reject a weight update the AdaLN cache cannot follow.
+
+        Runs before any weight is written: cached AdaLN outputs are derived
+        from adaln_proj, so an update this cache cannot follow would pair new
+        transformer weights with the previous checkpoint's conditioning.
+        """
+        cache = self.adaln_cache
+        if cache is None:
+            return
+        self._resolve_validated_adaln_weight_files(cache, weights_path=weights_path)
 
     def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
         """Drop cached AdaLN plans after a weight swap; retarget the rebuild.
@@ -2912,8 +2916,9 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
         # validate_weight_update_source ran before the weights were written and
         # rejected every source this cannot follow; anything else is a broken
         # call order rather than a deployment the cache can degrade through.
-        self.validate_weight_update_source(weights_path=weights_path)
-        cache.weight_files = native_adaln_weight_files(weights_path)
+        cache.weight_files = self._resolve_validated_adaln_weight_files(
+            cache, weights_path=weights_path
+        )
         cache.invalidate()
         self.__dict__["_adaln_conditioning_epoch"] = conditioning_weights_epoch()
         self.__dict__["_adaln_time_embedder_sig"] = _time_embedder_signature(
