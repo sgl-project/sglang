@@ -9,8 +9,6 @@ from __future__ import annotations
 from typing import List, Optional, Tuple
 
 import msgspec
-import numpy as np
-import numpy.typing as npt
 from mori.io import EngineDesc
 
 from sglang.srt.disaggregation.common import v1 as common_v1
@@ -166,33 +164,19 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
 
 def parse_transfer(inbound: Inbound, *, engine_key: str) -> TransferInfo:
     """``engine_key`` is the one the sender registered under: a WireTransfer
-    names its sender by (host, port) only. A missing aux index reads as -1 and
-    a zero decode prefix as None, as the legacy parse gives them. is_dummy is
+    names its sender by (host, port) only. A dummy rank's aux index reads as -1
+    and a zero decode prefix as None, as the legacy parse gives them. is_dummy is
     the sender's flag, which a legacy TRANSFER infers from its empty fields."""
     transfer: WireTransfer = inbound.body
-    if transfer.is_dummy:
-        kv = np.array([], dtype=np.int32)
-        aux = -1
-        state: List[npt.NDArray[np.int32]] = []
-    else:
-        if transfer.kv_indices is None or transfer.aux_index is None:
-            raise WireError(
-                f"TRANSFER for bootstrap_room {transfer.room} is not dummy "
-                "but has no KV indices or aux index"
-            )
-        kv = inbound.int32s(transfer.kv_indices)
-        aux = transfer.aux_index
-        # Read state blobs as int32 views directly; common_v1.parse_transfer_indices
-        # converts them to Python lists for Mooncake and NIXL.
-        state = [inbound.int32s(ref) for ref in transfer.state_indices]
+    indices = common_v1.parse_transfer_indices(inbound)
     return TransferInfo(
         room=transfer.room,
         endpoint=transfer.host,
         dst_port=transfer.port,
         engine_key=engine_key,
-        dst_kv_indices=kv,
-        dst_aux_index=aux,
-        dst_state_indices=state,
+        dst_kv_indices=indices.kv,
+        dst_aux_index=-1 if indices.aux is None else indices.aux,
+        dst_state_indices=indices.state,
         required_dst_info_num=transfer.required_dst_info_num,
         is_dummy=transfer.is_dummy,
         decode_prefix_len=transfer.decode_prefix_len or None,

@@ -339,6 +339,8 @@ def _run_with_f_b(
     f_a: torch.Tensor,
     f_b_weight: torch.Tensor,
     inputs: Inputs,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return flydsl_kimi_k3_kda_decode_with_f_b(
         f_a=f_a,
@@ -356,6 +358,7 @@ def _run_with_f_b(
         output_gate=inputs.output_gate,
         norm_weight=inputs.norm_weight,
         norm_eps=_NORM_EPS,
+        out=out,
     )
 
 
@@ -428,24 +431,7 @@ def test_kimi_k3_kda_decode_with_f_b_graph_replay() -> None:
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        flydsl_kimi_k3_kda_decode_with_f_b(
-            f_a=f_a,
-            f_b_weight=f_b_weight,
-            x=inputs.x,
-            conv_weight=inputs.conv_weight,
-            conv_bias=None,
-            conv_state=inputs.conv_state,
-            raw_beta=inputs.raw_beta,
-            A_log=inputs.A_log,
-            dt_bias=inputs.dt_bias,
-            lower_bound=_LOWER_BOUND,
-            state=inputs.state,
-            state_indices=inputs.state_indices,
-            output_gate=inputs.output_gate,
-            norm_weight=inputs.norm_weight,
-            norm_eps=_NORM_EPS,
-            out=out,
-        )
+        _run_with_f_b(f_a, f_b_weight, inputs, out=out)
     graph.replay()
     torch.cuda.synchronize()
     assert not torch.isnan(out).any()
