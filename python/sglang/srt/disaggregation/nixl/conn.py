@@ -1635,6 +1635,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     assert room == req.room
                     if req.is_dummy:
                         continue
+                    peer_id = req.agent_name
+                    if peer_id in kv_chunk.completed_peers:
+                        continue
 
                     assert req.agent_name in self.decode_kv_args_table
                     dst_info = self.decode_kv_args_table[req.agent_name]
@@ -1644,6 +1647,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if dst_info.layout_error:
                         raise ValueError(dst_info.layout_error)
                     decode_tp_size = dst_info.decode_tp_size
+                    dcp_pending = False
                     if self.kv_shard_state_peer_only:
                         # Every prefill rank checks, not only the state peer:
                         # a decode that cannot pair would otherwise finish
@@ -1723,6 +1727,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         if kv_handles is None:
                             if is_dcp_transfer:
                                 dcp_reqs.append(req)
+                                dcp_pending = True
                             elif (
                                 self.is_mla_backend
                                 or self.is_hybrid_mla_backend
@@ -1811,6 +1816,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                             dst_info.decode_tp_rank
                         ):
                             # KV pages only; the peer sends state and aux.
+                            if not dcp_pending:
+                                kv_chunk.completed_peers.add(peer_id)
                             continue
                         if kv_chunk.state_indices:
                             state_xfer_handles = self.maybe_send_extra(
@@ -1844,12 +1851,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 )
                             )
 
-                if dcp_reqs and not staging_deferred:
+                    if not dcp_pending:
+                        kv_chunk.completed_peers.add(peer_id)
+
+                if dcp_reqs:
                     if not self._send_kvcache_dcp_windows(
                         kv_chunk, dcp_reqs, worker_index, handles
                     ):
                         settle_timed_out = True
                         raise RuntimeError(f"NIXL DCP transfer for room {room} failed")
+                    for req in dcp_reqs:
+                        kv_chunk.completed_peers.add(req.agent_name)
 
                 settled, _ = self._await_handles(handles, failure_seen=False)
                 if not settled:

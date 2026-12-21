@@ -477,5 +477,109 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
             self.assertFalse(manager.awaits_dequeued_chunk(ROOM))
 
 
+class TestMooncakeStagingFanoutDefer(CustomTestCase):
+    def _make_staging_manager(self):
+        from sglang.srt.disaggregation.common.staging_handler import (
+            PrefillStagingContext,
+        )
+
+        manager = _manager(status=KVPoll.Transferring)
+        manager.enable_trace = False
+        manager.enable_staging = True
+        manager.enable_deferred_decode_kv_release = False
+        manager.is_mla_backend = False
+        manager.is_hybrid_mla_backend = False
+        manager.bootstrap_port = 8998
+        manager.attn_tp_rank = manager.pp_rank = manager.attn_cp_rank = 0
+        manager.attn_tp_size = 1
+        manager.pp_size = manager.attn_cp_size = 1
+        manager._staging_outstanding = defaultdict(int)
+        manager.session_lock = threading.Lock()
+        manager.session_failures = defaultdict(int)
+        manager.failed_session_probes = {}
+        manager.failed_sessions = set()
+        manager.state_layout_rejections = {}
+        manager.req_to_decode_prefix_len = {}
+        manager.kv_args = MagicMock(
+            kv_data_ptrs=[0x1000], aux_data_ptrs=[0] * 8, aux_item_lens=[64] * 8
+        )
+        manager.kv_args.main_kv_page_row = None
+        manager._get_dsa_cache_transfer_skip_flags = lambda info: (False, False)
+        manager.decode_kv_args_table = {}
+        manager.transfer_infos = {ROOM: {}}
+        for i in range(2):
+            session = f"decode-session-{i}"
+            manager.decode_kv_args_table[session] = MagicMock(
+                requires_dcp_relayout=False,
+                dst_tp_rank=i,
+                dst_attn_tp_size=2,
+                dst_aux_ptrs=[0] * 8,
+                dst_aux_item_lens=None,
+                staging_base_ptr=0x8000 + i * 0x1000,
+                staging_total_size=0x1000,
+            )
+            manager.transfer_infos[ROOM][(DECODE_IP, DECODE_PORT + i)] = TransferInfo(
+                room=ROOM,
+                endpoint=DECODE_IP,
+                dst_port=DECODE_PORT + i,
+                mooncake_session_id=session,
+                dst_kv_indices=np.array([1], dtype=np.int32),
+                dst_aux_index=0,
+                dst_state_indices=[[1]],
+                required_dst_info_num=2,
+                is_dummy=False,
+            )
+        manager.send_kvcache = MagicMock(return_value=0)
+        manager.maybe_send_extra = MagicMock(return_value=0)
+        manager.send_aux = MagicMock(return_value=0)
+        manager.send_chunk_ready = MagicMock()
+        manager.conclude_failure = MagicMock()
+        manager.conclude_transfer = MagicMock()
+        manager._staging_ctx = PrefillStagingContext()
+        strategy = SimpleNamespace()
+        ready_calls = defaultdict(int)
+        transfers = []
+
+        def check_ready(req, page_start, num_pages):
+            peer = req.mooncake_session_id
+            ready_calls[peer] += 1
+            ready = not (peer == "decode-session-1" and ready_calls[peer] == 1)
+            return (ready, 0, 0, 0, 0)
+
+        def transfer(session, *args):
+            transfers.append(session)
+            return 0
+
+        strategy.check_ready = check_ready
+        strategy.transfer = transfer
+        manager._try_create_staging_strategy = MagicMock(return_value=strategy)
+        return manager, transfers
+
+    def test_deferred_peer_retry_skips_completed_peer(self):
+        manager, transfers = self._make_staging_manager()
+        chunk = _last_chunk()
+        pending = [chunk]
+
+        class Queue:
+            def get(self):
+                return pending.pop(0) if pending else None
+
+            def put(self, item):
+                pending.append(item)
+
+        manager.transfer_worker(Queue(), MagicMock(), staging_buffer=object())
+
+        self.assertEqual(transfers, ["decode-session-0", "decode-session-1"])
+        self.assertEqual(manager.send_chunk_ready.call_count, 2)
+        self.assertEqual(manager.send_aux.call_count, 2)
+        self.assertEqual(manager.conclude_transfer.call_count, 1)
+        kwargs = manager.conclude_transfer.call_args.kwargs
+        self.assertEqual(kwargs["status"], KVPoll.Success)
+        self.assertEqual(
+            sorted(kwargs["targets"]),
+            [(DECODE_IP, DECODE_PORT), (DECODE_IP, DECODE_PORT + 1)],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

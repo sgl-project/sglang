@@ -938,6 +938,56 @@ class TestNixlTransferWorker(CustomTestCase):
         self.assertNotIn(room, mgr.transfer_infos)
         self.assertNotIn(room, mgr._staging_outstanding)
 
+    def test_staging_fanout_defer_skips_completed_peer(self):
+        room = 28
+        mgr = self._make_manager(room)
+        base_peer = mgr.decode_kv_args_table["agent"]
+        mgr.transfer_infos[room] = {
+            agent: _transfer_info(
+                room, agent, port=5555 + i, kv_index=100 + i, required=2
+            )
+            for i, agent in enumerate(("agent0", "agent1"))
+        }
+        mgr.decode_kv_args_table = {}
+        for i, agent in enumerate(("agent0", "agent1")):
+            peer = SimpleNamespace(**vars(base_peer))
+            peer.decode_tp_size = 2
+            peer.decode_tp_rank = i
+            peer.staging_base_ptr = 0x8000 + i * 0x1000
+            peer.dst_kv_item_len = 16
+            mgr.decode_kv_args_table[agent] = peer
+        mgr.enable_staging = True
+        mgr._staging_ctx = PrefillStagingContext()
+        mgr.transport.status = MagicMock(return_value=DONE)
+        mgr.send_chunk_ready = MagicMock()
+        mgr.send_aux = MagicMock(side_effect=lambda peer, *args: [f"aux-{peer}"])
+        sent_kv_peers = []
+
+        def send_staged(peer, *args, **kwargs):
+            sent_kv_peers.append(peer)
+            return [f"kv-{peer}"]
+
+        mgr.send_kvcache_staged = send_staged
+        ready_calls = defaultdict(int)
+
+        class FakeStrategy:
+            staging_buffer = object()
+
+            def check_ready(self, req, page_start, num_pages, session_id=None):
+                peer = session_id or req.agent_name
+                ready_calls[peer] += 1
+                ready = not (peer == "agent1" and ready_calls[peer] == 1)
+                return (ready, 0, 0, 0, 0)
+
+        mgr._try_create_staging_strategy = MagicMock(return_value=FakeStrategy())
+        chunk = self._make_chunk(room, [1], is_last_chunk=True)
+        self._run_staging_worker(mgr, [chunk])
+
+        self.assertEqual(sent_kv_peers, ["agent0", "agent1"])
+        self.assertEqual(mgr.send_chunk_ready.call_count, 2)
+        self.assertEqual(mgr.send_aux.call_count, 2)
+        self.assertEqual(mgr.request_status[room], KVPoll.Success)
+
     def test_early_send_wait_event_is_synchronized_before_the_staging_gather(self):
         """With staging on, the wait precedes the staging strategy build.
 
