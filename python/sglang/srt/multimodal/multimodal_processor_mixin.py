@@ -163,6 +163,7 @@ class MultimodalProcessorMixin:
     supports_mm_processor_concurrency = True
     # Model dtype that image and video pixel values are cast to before transport.
     _pixel_values_dtype: Optional[torch.dtype] = None
+    _tokenizer_auto_adds_specials: bool = False
     video_preprocessing_device = None
     precompute_hash_before_cpu_transfer = False
     keep_mm_features_on_device = False

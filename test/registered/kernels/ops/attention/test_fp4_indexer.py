@@ -18,6 +18,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
     select_candidate_block_ids_triton,
 )
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+    VerifyWorkspace,
     _fp4_index_k_tile,
     finish_paged_indexer_topk,
     finish_prefill_indexer_topk,
@@ -532,9 +533,9 @@ def test_fp4_paged_logits_replay(batch, ratio, width, masked):
     reason="requires Hopper CUDA",
 )
 @pytest.mark.parametrize("ratio", [1, 2])
-@pytest.mark.parametrize("masked", [False, True])
-def test_verify_reuses_key_tiles_under_replay(ratio, masked):
-    batch, group, width = 12, 6, 261
+@pytest.mark.parametrize("masked,width", [(False, 261), (True, 261), (True, 65543)])
+def test_verify_reuses_key_tiles_under_replay(ratio, masked, width):
+    batch, group = 12, 6
     q, weights, slots, lens, table = _make_logits_case(batch, 32, width)
     req = torch.arange(batch, device=q.device, dtype=torch.int32) // group
     req_table = torch.zeros((2, width * ratio), device=q.device, dtype=torch.int32)
@@ -545,17 +546,37 @@ def test_verify_reuses_key_tiles_under_replay(ratio, masked):
         keep = torch.rand((batch, (width + 7) // 8), device=q.device) < 0.25
         mask = keep.repeat_interleave(8, dim=1)[:, :width].contiguous()
     args = (q, weights, req, req_table, lens, table, PAGE_SIZE, width, ratio, mask)
-    fp4_index_logits_paged(*args, rows_per_request=group)
+
+    def score():
+        workspace = VerifyWorkspace()
+        first = fp4_index_logits_paged(
+            -q, *args[1:], rows_per_request=group, workspace=workspace
+        )
+        second = fp4_index_logits_paged(
+            *args, rows_per_request=group, workspace=workspace
+        )
+        assert (first is second) == (masked and width >= 65536)
+        return second
+
+    score()
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = fp4_index_logits_paged(*args, rows_per_request=group)
-    for offset in (0, 65, width):
+        actual = score()
+    for offset in (0, width, 65, width - 1):
         lens.copy_((offset - torch.arange(batch, device=q.device) % group).clamp_min(0))
+        if masked and offset == width:
+            lens[group:] = 65  # Short and long requests in the same graph.
+        if masked and offset == width - 1:
+            # Rebuild on replay, including a long request with an empty union.
+            mask[:group].logical_not_()
+            mask[group:].zero_()
         graph.replay()
         expected = fp4_index_logits_paged(*args)
         visible = torch.arange(width, device=q.device)[None, :] < lens[:, None]
-        torch.testing.assert_close(actual[visible], expected[visible], atol=0, rtol=0)
+        assert torch.equal(
+            actual[visible].view(torch.int32), expected[visible].view(torch.int32)
+        )
 
 
 @pytest.mark.skipif(_is_xpu, reason="Paged decode uses CUDA persistent kernels")
@@ -731,6 +752,7 @@ def test_hopper_indexer_backends_replay(ratio):
         max_compressed_seq_len=capacity,
         page_table=page_table,
         compressed_page_size=1,
+        rows_per_request=1,  # Replay rolls request ids by one row.
     )
     indexer = SimpleNamespace(
         queries=lambda q, freqs: q, head_weights=lambda x: x, index_topk=topk
