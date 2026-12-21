@@ -348,8 +348,14 @@ class VictimL3Storage(HiCacheStorage):
         if self.conf.rank_devices:
             devs = self.conf.rank_devices
             return devs[local_gpu % len(devs)]
+        gpus = self.conf.gpus_per_node or max(1, torch.cuda.device_count())
+        if not 0 <= local_gpu < gpus:
+            raise ValueError(
+                f"victim_l3: GPU {local_gpu} is outside gpus_per_node={gpus}; "
+                "set gpus_per_node to the GPUs on this node, or set rank_devices"
+            )
         devs = sorted(lenders[0].engines)
-        return devs[(local_gpu * len(devs)) // max(1, self.conf.gpus_per_node)]
+        return devs[(local_gpu * len(devs)) // gpus]
 
     # Host pools
 

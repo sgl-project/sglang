@@ -26,9 +26,10 @@ class VictimL3Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     # so servers that share lenders set it.
     sharers: int = 0
     # RDMA device of each local GPU, indexed by GPU id modulo the list;
-    # empty spreads the lenders' devices over gpus_per_node GPUs.
+    # empty spreads the lenders' devices over gpus_per_node GPUs,
+    # and gpus_per_node 0 means the GPUs this process sees.
     rank_devices: tuple[str, ...] = ()
-    gpus_per_node: int = 4
+    gpus_per_node: int = 0
     # Address this rank's transfer engine binds;
     # empty uses the route to the first lender.
     local_ip: str = ""

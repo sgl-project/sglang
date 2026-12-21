@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import msgspec
 import numpy as np
@@ -504,6 +505,25 @@ class TestVictimL3Storage(unittest.TestCase):
                 )
                 for b in ranks:
                     b.close()
+
+    def test_each_gpu_of_the_node_gets_a_lender_device(self):
+        """With gpus_per_node unset, the 8 GPUs of an 8-GPU node spread one each
+        over a lender's 8 RDMA devices, in order;
+        a GPU id past an explicit gpus_per_node is a config error."""
+        devices = {f"mlx5_{i}": f"127.0.0.1:{17000 + i}" for i in range(8)}
+        lender = LenderInfo(
+            host="h", ip="127.0.0.1", socket=0, base=0, size=1 << 30, engines=devices
+        )
+        backend = _make_backend()[0]
+        with mock.patch.object(torch.cuda, "device_count", return_value=8):
+            picked = [
+                backend._pick_device(local_gpu=gpu, lenders=[lender])
+                for gpu in range(8)
+            ]
+        self.assertEqual(picked, sorted(devices))
+        four = _make_backend(gpus_per_node=4)[0]
+        with self.assertRaises(ValueError):
+            four._pick_device(local_gpu=4, lenders=[lender])
 
     def test_an_exited_holder_slot_is_taken_over_once(self):
         """A killed server leaves its claims behind. On restart,
