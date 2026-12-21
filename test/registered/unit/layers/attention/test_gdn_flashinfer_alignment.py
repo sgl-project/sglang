@@ -379,6 +379,91 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
         torch.testing.assert_close(first_pool, torch.ones_like(first_pool))
         torch.testing.assert_close(second_pool, torch.full_like(second_pool, 2))
 
+    def test_skew_cp_policy_sm_aware(self):
+        from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+            _should_force_skew_cp,
+        )
+
+        skewed = [24576, 2730, 2730, 2729]
+        balanced = [8192, 8192, 8191, 8190]
+
+        self.assertTrue(
+            _should_force_skew_cp(
+                skewed, num_heads=16, num_sms=170, num_state_checkpoints=0
+            )
+        )
+        self.assertTrue(
+            _should_force_skew_cp(
+                skewed, num_heads=32, num_sms=188, num_state_checkpoints=0
+            )
+        )
+        self.assertFalse(
+            _should_force_skew_cp(
+                balanced, num_heads=32, num_sms=188, num_state_checkpoints=0
+            )
+        )
+        self.assertFalse(
+            _should_force_skew_cp(
+                skewed, num_heads=16, num_sms=70, num_state_checkpoints=0
+            )
+        )
+        self.assertFalse(
+            _should_force_skew_cp(
+                skewed, num_heads=32, num_sms=188, num_state_checkpoints=4
+            )
+        )
+        self.assertFalse(
+            _should_force_skew_cp(
+                [24576], num_heads=32, num_sms=188, num_state_checkpoints=0
+            )
+        )
+
+    def test_extend_falls_back_to_auto_when_forced_cp_raises(self):
+        kernel = _make_kernel_without_flashinfer()
+        seen_use_cp = []
+
+        def fake_prefill(**kwargs):
+            seen_use_cp.append(kwargs["use_cp"])
+            if kwargs["use_cp"] is True:
+                raise ValueError("unsupported CP shape")
+            out = kwargs["output"]
+            if out is None:
+                out = torch.zeros_like(kwargs["v"])
+            return out, kwargs["initial_state"].clone()
+
+        kernel._prefill_fn = fake_prefill
+        q = torch.ones((1, 4, 1, 4), dtype=torch.bfloat16)
+        k = torch.ones_like(q)
+        v = torch.ones((1, 4, 2, 4), dtype=torch.bfloat16)
+        g = torch.zeros((1, 4, 2), dtype=torch.bfloat16)
+        beta = torch.ones_like(g)
+        ssm_states = torch.zeros((4, 2, 4, 4), dtype=torch.bfloat16)
+        cache_indices = torch.tensor([0, 1], dtype=torch.int32)
+        qsl = torch.tensor([0, 2, 4], dtype=torch.int32)
+
+        with (
+            mock.patch(
+                "sglang.kernels.ops.attention.fla.l2norm.gdn_prefill_qkv_prepare_fwd",
+                side_effect=lambda q0, k0, v0: (q0, k0, v0),
+            ),
+            mock.patch(
+                "sglang.srt.layers.attention.linear.kernels.gdn_flashinfer._select_prefill_use_cp",
+                return_value=True,
+            ),
+        ):
+            kernel.extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=qsl,
+                extend_seq_lens_cpu=[24576, 2730, 2730, 2729],
+            )
+        self.assertEqual(seen_use_cp, [True, "auto"])
+
 
 if __name__ == "__main__":
     unittest.main()

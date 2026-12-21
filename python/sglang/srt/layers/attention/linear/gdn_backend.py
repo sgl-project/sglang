@@ -1861,6 +1861,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 prefill_metadata=self.kernel_prefill_metadata,
                 layer_id=layer.layer_id,
                 extend_prefix_lens=forward_batch.extend_prefix_lens,
+                extend_seq_lens_cpu=getattr(forward_batch, "extend_seq_lens_cpu", None),
                 track_state=h_track_buf,
                 needs_track_state=(
                     forward_metadata.has_mamba_track_mask
