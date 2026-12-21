@@ -315,11 +315,13 @@ def sglang_flash_attention_forward(
     scaling: float = None,
     attention_instances: Optional[Mapping[int, RadixAttention]] = None,
     forward_batch: Optional[ForwardBatch] = None,
+    softcap: Optional[float] = None,
     **kwargs,
 ):
     self_attn: RadixAttention = attention_instances[module.layer_idx]
     if scaling is not None:
         self_attn.scaling = float(scaling)
+    self_attn.logit_cap = float(softcap) if softcap is not None else 0.0
     hidden = query.shape[-2]
     query, key, value = (x.transpose(1, 2) for x in (query, key, value))
     query, key, value = (x.reshape(hidden, -1) for x in (query, key, value))
