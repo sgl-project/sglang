@@ -71,6 +71,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
+    can_tlx_ff_input,
+    try_tlx_ff_input,
+    try_tlx_grouped_output,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -970,6 +973,12 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             encoder_hidden_states, hidden_states = split_seqs(
                 hidden_states, encoder_hidden_states.shape[1], sp_txt_pad
             )
+            grouped_outputs = try_tlx_grouped_output(
+                hidden_states, encoder_hidden_states, self.to_out[0], self.to_add_out
+            )
+            if grouped_outputs is not None:
+                hidden_states, encoder_hidden_states = grouped_outputs
+                return self.to_out[1](hidden_states), encoder_hidden_states
             if _can_defer_projection(self.to_add_out, encoder_hidden_states):
                 encoder_hidden_states, context_reduction = _project_and_reduce_async(
                     self.to_add_out, encoder_hidden_states
@@ -1504,7 +1513,27 @@ class Flux2TransformerBlock(nn.Module):
         )
 
         image_reduction = None
-        if (
+        # Defer image FF only for the plain TP1 experiment. In particular, keep
+        # the existing TP2 projection/all-reduce overlap in its original order.
+        group_ff_inputs = (
+            not self._fp8_img_ff_norm_quant
+            and not self._fp8_txt_ff_norm_quant
+            and all(
+                type(ff) is Flux2FeedForward
+                and _plain_forward(ff)
+                and "_activate" not in vars(ff)
+                for ff in (self.ff, self.ff_context)
+            )
+            and can_tlx_ff_input(
+                norm_hidden_states,
+                context_attn_output,
+                self.ff.linear_in,
+                self.ff_context.linear_in,
+            )
+        )
+        if group_ff_inputs:
+            ff_output = None
+        elif (
             type(self.ff) is Flux2FeedForward
             and _can_defer_projection(self.ff.linear_out, norm_hidden_states)
             and _plain_forward(self.ff)
@@ -1531,7 +1560,53 @@ class Flux2TransformerBlock(nn.Module):
             gate=c_gate_msa,
         )
 
-        context_ff_output = self.ff_context(norm_encoder_hidden_states)
+        grouped_inputs = (
+            try_tlx_ff_input(
+                norm_hidden_states,
+                norm_encoder_hidden_states,
+                self.ff.linear_in,
+                self.ff_context.linear_in,
+            )
+            if group_ff_inputs
+            else None
+        )
+        if grouped_inputs is not None:
+            image_input, text_input = grouped_inputs
+            image_activated = self.ff.act_fn(image_input)
+            # Moving text activation earlier must not reorder user hooks or
+            # custom/quantized output projections.
+            group_outputs = all(
+                type(ff.act_fn) is Flux2SwiGLU
+                and _plain_forward(ff.act_fn)
+                and type(ff.linear_out) is RowParallelLinear
+                and type(ff.linear_out.quant_method) is UnquantizedLinearMethod
+                and ff.linear_out.tp_size == 1
+                and _plain_forward(ff.linear_out)
+                and "apply_quant_method" not in vars(ff.linear_out)
+                for ff in (self.ff, self.ff_context)
+            )
+            if group_outputs:
+                text_activated = self.ff_context.act_fn(text_input)
+                grouped_outputs = try_tlx_grouped_output(
+                    image_activated,
+                    text_activated,
+                    self.ff.linear_out,
+                    self.ff_context.linear_out,
+                )
+                if grouped_outputs is not None:
+                    ff_output, context_ff_output = grouped_outputs
+                else:
+                    ff_output, _ = self.ff.linear_out(image_activated)
+                    context_ff_output, _ = self.ff_context.linear_out(text_activated)
+            else:
+                ff_output, _ = self.ff.linear_out(image_activated)
+                context_ff_output, _ = self.ff_context.linear_out(
+                    self.ff_context.act_fn(text_input)
+                )
+        else:
+            if group_ff_inputs:
+                ff_output = self.ff(norm_hidden_states)
+            context_ff_output = self.ff_context(norm_encoder_hidden_states)
         if image_reduction is not None:
             image_reduction.wait()
         hidden_states = _defer_gated_residual(hidden_states, ff_output, gate_mlp)

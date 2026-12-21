@@ -207,6 +207,208 @@ the header and the import edits listed here, and update its commit.
 triton-utlx 3.9.0.post4 and post5, its `tl.where` on a `tlx.require_layout`
 tensor and a plain one fails `arith.select` verification on stock Triton.
 
+For gfx1250 diffusion, `SGLANG_USE_TLX_GEMM=1` routes the ten measured FLUX.2
+BF16 linear shapes through `gemm.tlx_linear` to SGLang's own
+`gemm/tlx_mm_gfx1250.py` implementation. It includes the persistent 256×256 and
+128×256 schedules, round-gated row tails, Stream-K, and graph-safe metadata
+preparation from facebookexperimental/triton revision `d353549fbf65`.
+It imports `utlx_plugin` directly and does not require `triton.tlx.ops`.
+
+The full kernel source is copied into SGLang and compiled through uTLX; an
+fbtriton installation or source checkout is not required at runtime. Like the
+copied gfx950 kernels, its upstream formatting is retained. Local adaptations
+use uTLX's TDM API names, explicit AMD LDS allocation layouts, and a standalone
+dense wrapper with the original shape/schedule selection.
+
+The ROCm Dockerfile builds this configuration with Triton 3.9.0 and uTLX
+`c3bfc0538e64`, which includes the merged
+[triton-ext #220](https://github.com/triton-lang/triton-ext/pull/220),
+[#221](https://github.com/triton-lang/triton-ext/pull/221), and
+[#222](https://github.com/triton-lang/triton-ext/pull/222). These fix descriptor
+construction, update result types, and descriptor/LDS layout consistency.
+No uTLX cherry-picks are needed. The kernel uses standard descriptor APIs
+and does not disable the descriptor pass or add frontend compatibility patches.
+
+SGLang handles eligibility and a Torch custom operation with fake output shape.
+Other shapes, bias, dtypes and unsupported layouts retain native dispatch.
+Targeted operands require 16-byte-aligned bases, validated by the vendored operation.
+The flag defaults to off, and the existing vendored gfx950 LLM path is preserved.
+Set the flag before starting SGLang; changing it requires a new process and fresh
+compilation caches for the selected policy. Kernel checks and request/image
+comparisons are separate: passing GEMM numerics does not establish identical
+diffusion outputs for every prompt and seed.
+
+The installed bridge can be used directly for supported operands:
+
+```python
+from sglang.kernels.ops.gemm import tlx
+
+out = tlx.linear(x, weight, use_gfx1250=True)
+```
+
+### Reproduce the gfx1250 comparison
+
+Use one idle **256-WGP gfx1250 MI450**, an authorized local FLUX.2-dev checkpoint,
+and sufficient disk space for a source build (the validated image is about
+54 GB unpacked). The measurements use batch 1, 1280×720, 50 steps, seed 42,
+AITER attention, Torch compile and no CPU offload. Other GPU configurations
+or resolutions can select different schedules or fall outside the TLX shape list.
+
+Clone this PR and build from the **repository root**. `SGL_BRANCH` below pins
+the image's SGLang source to the checked-out commit. uTLX is pinned by the
+Dockerfile to `c3bfc0538e64`, including all three merged descriptor fixes.
+
+```bash
+git clone --branch gfx1250-tlx-mm-integration https://github.com/suryajasper/sglang.git
+cd sglang
+docker build --network=host -f docker/rocm.Dockerfile \
+  --build-arg BASE_IMAGE_ROCM1000=ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 \
+  --build-arg GPU_ARCH=gfx1250-rocm1010 --build-arg BUILD_UTLX=1 \
+  --build-arg SGL_REPO=https://github.com/suryajasper/sglang.git \
+  --build-arg SGL_BRANCH="$(git rev-parse HEAD)" \
+  --build-arg AITER_COMMIT=6114346367b0c467cb70c9580fa1d4194321c962 \
+  --build-arg MOONCAKE_GODEBUG=http2client=0 --build-arg MAX_JOBS=16 \
+  -t sglang-flux2-utlx .
+```
+
+The Go HTTP setting works around module downloads stalling on the validation
+host; it is scoped to the Mooncake build and can be omitted on unaffected hosts.
+The Dockerfile also aligns Mooncake's Go version, supplies the SDK dependency
+and header paths to the profiler build, and bounds source-build concurrency.
+No custom base image, uTLX cherry-picks or fbtriton installation is required.
+AITER's pinned requirements select FlyDSL 0.5.5.
+
+Before starting the container, check host utilization and processes with
+`amd-smi`, and respect the machine's shared GPU lock. Set `GPU` to an unused
+physical GPU and `GPU_BDF` to its PCI address from `amd-smi list`; set
+`MODEL_DIR` and `RESULTS_DIR` to absolute host paths.
+
+```bash
+: "${GPU:?Set an idle physical GPU index}"
+: "${GPU_BDF:?Set its PCI address from amd-smi list}"
+: "${MODEL_DIR:?Set the absolute checkpoint directory}"
+: "${RESULTS_DIR:?Set a fresh absolute results directory}"
+mkdir -p "$RESULTS_DIR"
+docker run --rm -it --init --network host \
+  --device /dev/kfd --device /dev/dri --group-add video \
+  --shm-size 16g --cap-add SYS_NICE \
+  --workdir /sgl-workspace/sglang \
+  -e ROCR_VISIBLE_DEVICES="$GPU" -e EXPECTED_BDF="$GPU_BDF" \
+  -e HIP_FORCE_DEV_KERNARG=1 -e SGLANG_USE_AITER=1 -e ENABLE_CK=0 \
+  -e SGLANG_DIFFUSION_PLATFORM_OVERRIDE=rocm \
+  -e RCCL_DDA_ENABLE=1 -e NCCL_CUMEM_ENABLE=1 -e SGLANG_DIFFUSION_IPC_KV_GATHER=1 \
+  -v "$MODEL_DIR:/models/FLUX.2-dev:ro" -v "$RESULTS_DIR:/results" \
+  sglang-flux2-utlx bash
+```
+
+Run the following commands **inside that container**. First verify the selected
+device, then run the CPU and GPU integration checks:
+
+```bash
+python - <<'PY'
+import os, torch
+p = torch.cuda.get_device_properties(0)
+bdf = f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0"
+assert bdf.lower() == os.environ["EXPECTED_BDF"].lower()
+assert p.gcnArchName.split(":")[0] == "gfx1250" and p.multi_processor_count == 256
+print(p.name, bdf, p.multi_processor_count)
+PY
+ROCR_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= GPU_ARCHS=gfx1250 \
+  SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
+  python -m pytest -q test/registered/unit/multimodal_gen/test_tlx_linear_dispatch.py
+python -m pytest -q test/manual/kernels/test_tlx_diffusion_linear_gfx1250.py
+```
+
+For all ten GEMMs, the existing manual test also provides a benchmark mode.
+It verifies FP32 references, CPU FP64 spots, poisoned outputs and changed-input
+HIP graph replay. Each process alternates AITER/TLX over 21 samples of five
+fresh-output calls per graph, including every metadata/main/partial/reduction/
+tail kernel. Odd trials reverse provider and shape order. A failed correctness
+check prevents the JSON report from being marked `passed`.
+
+```bash
+set -e
+for trial in 0 1 2; do
+  SGLANG_USE_TLX_GEMM=0 python test/manual/kernels/test_tlx_diffusion_linear_gfx1250.py \
+    --benchmark --trial "$trial" --expected-bdf "$EXPECTED_BDF" \
+    --output "/results/gemms-$trial.json"
+done
+```
+
+Each trial writes JSON with raw samples and CSV with the name, M×N×K shape,
+calls per forward, both timings and speedup. Aggregate the three process
+medians as used in the reported table:
+
+```bash
+python - <<'PY'
+import csv, json, statistics
+from pathlib import Path
+runs = [json.loads(Path(f"/results/gemms-{i}.json").read_text()) for i in range(3)]
+assert all(r["status"] == "passed" for r in runs)
+rows = []
+for first in runs[0]["rows"]:
+    matches = [next(r for r in run["rows"] if r["name"] == first["name"]) for run in runs]
+    a = statistics.median(r["aiter_us"] for r in matches)
+    t = statistics.median(r["tlx_us"] for r in matches)
+    rows.append(dict(name=first["name"], shape=first["shape"],
+                     calls_per_forward=first["calls_per_forward"], tlx_us=t,
+                     aiter_us=a, speedup=a/t))
+with open("/results/gemms.csv", "w", newline="") as f:
+    w = csv.DictWriter(f, fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
+print("Weighted milliseconds:", {p: sum(r[p+"_us"]*r["calls_per_forward"]/1000 for r in rows)
+                                 for p in ("aiter", "tlx")})
+PY
+```
+
+For full-model inference, invoke SGLang's standard CLI entry point, importing
+uTLX in both processes to match the measured compiler setup. The loop runs two
+paired trials in independent processes, with separate provider caches. Before the
+first TLX run it copies the native cache to retain unchanged tuning choices
+where graph keys match. Use a fresh results directory for a new campaign.
+
+```bash
+set -e
+for trial in 0 1; do
+  for policy in native tlx_hybrid; do
+    flag=0
+    if [ "$policy" = tlx_hybrid ]; then flag=1; fi
+    if [ "$trial:$policy" = 0:tlx_hybrid ]; then
+      mkdir -p /results/cache/tlx_hybrid
+      cp -a /results/cache/native/. /results/cache/tlx_hybrid/
+    fi
+    out="/results/$policy-model-$trial"
+    mkdir -p "$out"
+    SGLANG_USE_TLX_GEMM="$flag" \
+    SGLANG_DIFFUSION_CACHE_ROOT="/results/cache/$policy" \
+    TORCHINDUCTOR_CACHE_DIR="/results/cache/$policy/inductor" \
+    TRITON_CACHE_DIR="/results/cache/$policy/triton" \
+    python -c 'import utlx_plugin; from sglang.cli.main import main; main()' generate \
+      --model-path /models/FLUX.2-dev \
+      --prompt 'A cat and a dog baking a cake together in a kitchen. The cat is carefully measuring flour, while the dog is stirring the batter with a wooden spoon. The kitchen is cozy, with sunlight streaming through the window.' \
+      --720p --num-inference-steps 50 --seed 42 --num-gpus 1 \
+      --attention-backend aiter --enable-torch-compile true --warmup-mode request \
+      --dit-layerwise-offload false --dit-cpu-offload false \
+      --vae-cpu-offload false --text-encoder-cpu-offload false \
+      --offload-during-compile false --save-output \
+      --output-path "$out" --perf-dump-path "$out/perf.json"
+  done
+done
+python - <<'PY'
+import json
+from pathlib import Path
+for trial in range(2):
+    values = {p: json.loads(Path(f"/results/{p}-model-{trial}/perf.json").read_text())["total_duration_ms"]
+              for p in ("native", "tlx_hybrid")}
+    print(trial, values, "speedup", values["native"]/values["tlx_hybrid"])
+PY
+```
+
+Compare `total_duration_ms` or the CLI's **“Warmed-up request processed”** line.
+Model loading, compilation and warmup can take minutes and are excluded from
+those request times. This workload defaults to `max-autotune-no-cudagraphs`.
+Passing GEMM correctness and one prompt/seed does not establish identical
+images or general model-quality equivalence.
+
 ## How it works
 
 Each `ops.<group>` function is a thin wrapper that forwards to a chosen
