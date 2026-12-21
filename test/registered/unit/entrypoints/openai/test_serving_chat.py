@@ -4990,6 +4990,52 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(chat._engine_prompt(mm, True), ("input_ids", [1]))
         self.assertEqual(got, (True, False, "low", True, q, "tool_calls", "stop", 500))
 
+    def test_qwen4_reasoning_gate_follows_the_prompt(self):
+        """A prompt that already closed its think block must not leave the scheduler
+        waiting for </think>, or the grammar never applies to the answer."""
+        tids = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
+
+        class Qwen4Tokenizer:
+            chat_template = None
+            bos_token_id = None
+
+            def convert_tokens_to_ids(self, token):
+                return tids.get(token)
+
+            def apply_chat_template(self, *args, **kwargs):
+                return [1, 3]
+
+            def encode(self, text, **kwargs):
+                pieces = text.replace("</think>", " </think> ").split()
+                return [tids.get(piece, 9) for piece in pieces]
+
+        self.tm.server_args.reasoning_parser = "qwen4"
+        self.tm.tokenizer = Qwen4Tokenizer()
+        self.template_manager.chat_template_name = None
+        chat = OpenAIServingChat(self.tm, self.template_manager)
+        user = {"role": "user", "content": "hi"}
+
+        def continued(prefix):
+            return {
+                "messages": [user, {"role": "assistant", "content": prefix}],
+                "continue_final_message": True,
+            }
+
+        for name, expected, fields in (
+            ("new turn", True, {}),
+            ("continued reasoning", True, continued("Let me")),
+            ("continued answer", False, continued("Let me</think>Paris")),
+            ("closed input_ids", False, {"input_ids": [1, 3, 9, 4]}),
+            ("open input_ids", True, {"input_ids": [1, 3, 9]}),
+        ):
+            with self.subTest(name):
+                request = ChatCompletionRequest(
+                    model="m",
+                    **{"messages": [user], "regex": "[0-9]+", **fields},
+                )
+                adapted, _ = chat._convert_to_internal_request(request)
+                self.assertIs(adapted.require_reasoning, expected)
+
 
 class TestProcessToolCallsWithRequiredToolChoice(unittest.TestCase):
     """Test _process_tool_calls with tool_choice='required' uses model-specific parser."""

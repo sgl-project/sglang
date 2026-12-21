@@ -3269,7 +3269,8 @@ class OpenAIServingChat(OpenAIServingBase):
         else:
             result = self._apply_conversation_template(request, is_multimodal)
 
-        # Share one prompt-derived state across XGrammar and inline output parsing.
+        # Share one prompt-derived state across XGrammar, the scheduler's reasoning
+        # gate and inline output parsing.
         prompt_opens_reasoning = False
         if self.uses_qwen4_thinking_kwargs:
             start_tok, end_tok = self._inline_think_tokens()
@@ -3460,7 +3461,11 @@ class OpenAIServingChat(OpenAIServingBase):
             result.uses_response_template = True
         result.tool_call_constraint = tool_call_constraint
         result.tool_call_constraint_covers_answer = tool_call_constraint_covers_answer
-        result.require_reasoning = thinking_mode
+        # A continued or pre-tokenized prompt may have closed its think block already;
+        # the scheduler would then hold the grammar for a </think> that never comes.
+        result.require_reasoning = thinking_mode and (
+            prompt_opens_reasoning or not self.uses_qwen4_thinking_kwargs
+        )
         if template_tool_parser is not None and result.uses_response_template:
             self._record_template_tool_call_grammar(
                 request, result, template_tool_parser
