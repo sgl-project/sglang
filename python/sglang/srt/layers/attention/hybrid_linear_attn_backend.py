@@ -41,6 +41,7 @@ from sglang.srt.layers.attention.mamba.replay_state_indices_validator import (
     validate_replay_state_indices_cpu,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv.router import KVLayer
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, MambaPool
@@ -1764,6 +1765,9 @@ class HybridLinearAttnBackend(AttentionBackend):
 
     def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
         return self.full_attn_backend.resolve(forward_mode)
+
+    def physical_rows(self, batch, *, sub_pool: str = IdSpaceKind.FULL):
+        return self.full_attn_backend.physical_rows(batch, sub_pool=sub_pool)
 
     def __init__(
         self,
