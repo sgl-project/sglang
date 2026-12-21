@@ -48,4 +48,22 @@ _MODE_CONFIGS: dict[str, _ModeConfig] = {
             "bfloat16",
         ),
     ),
+    # An EAGLE draft labels its own pool, whose rows ride with the target's.
+    "eagle_mock": _ModeConfig(
+        model_path="Qwen/Qwen3-0.6B",
+        server_args=(
+            "--load-format",
+            "dummy",
+            "--speculative-algorithm",
+            "EAGLE",
+            "--speculative-draft-model-path",
+            "Qwen/Qwen3-0.6B",
+            "--speculative-num-steps",
+            "1",
+            "--speculative-eagle-topk",
+            "1",
+            "--speculative-num-draft-tokens",
+            "2",
+        ),
+    ),
 }

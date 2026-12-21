@@ -9,29 +9,49 @@ import torch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.kv_canary import consts
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
+from sglang.kernels.ops.kv_canary.label_rows import (
+    LABEL_BYTES,
+    as_label_rows,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-# Bytes per canary slot = CANARY_FIELDS_PER_SLOT * 8.
-CANARY_SLOT_BYTES: Final[int] = consts.CANARY_FIELDS_PER_SLOT * 8
+CANARY_SLOT_BYTES: Final[int] = LABEL_BYTES
+
+
+class CanaryPass(IntEnum):
+    """What a launch checks and writes; every pass verifies before it writes.
+
+    - ``HEAD``, before the forward: the prefix rows' identity, then the new
+      rows' identity, their fingerprint unset.
+    - ``TAIL``, after it: the prefix rows' identity and fingerprint, then each
+      new row's identity again before storing its fingerprint.
+    - ``SWEEP``: cached rows' identity and fingerprint; writes nothing.
+    """
+
+    HEAD = 0
+    TAIL = 1
+    SWEEP = 2
 
 
 class CanaryLaunchTag(IntEnum):
-    """Unique tag per (head | tail | sweep) × (K | V) × (FULL | SWA) launch."""
+    """One tag per (pass, band) launch, numbered ``band * len(CanaryPass) + pass``."""
 
-    HEAD_K_FULL = 0
-    HEAD_V_FULL = 1
-    TAIL_K_FULL = 2
-    TAIL_V_FULL = 3
-    SWEEP_K_FULL = 4
-    SWEEP_V_FULL = 5
-    HEAD_K_SWA = 6
-    HEAD_V_SWA = 7
-    TAIL_K_SWA = 8
-    TAIL_V_SWA = 9
-    SWEEP_K_SWA = 10
-    SWEEP_V_SWA = 11
+    HEAD_FULL = 0
+    TAIL_FULL = 1
+    SWEEP_FULL = 2
+    HEAD_SWA = 3
+    TAIL_SWA = 4
+    SWEEP_SWA = 5
+
+    @property
+    def canary_pass(self) -> CanaryPass:
+        return CanaryPass(self.value % len(CanaryPass))
+
+    @classmethod
+    def of(cls, *, canary_pass: CanaryPass, band: int) -> CanaryLaunchTag:
+        return cls(band * len(CanaryPass) + canary_pass)
 
 
 def _assert_contiguous(tensor: torch.Tensor, name: str) -> None:
@@ -43,96 +63,119 @@ def _assert_contiguous(tensor: torch.Tensor, name: str) -> None:
 class RealKvSource:
     """One piece of real KV the canary folds into its fingerprint.
 
-    Slot access invariant (must hold for every source, regardless of underlying layout) — for a given slot_idx,
-    the canary reads exactly these bytes:
+    ``tensor`` holds one row per page of ``page_size`` slots; rows are stepped by
+    ``tensor.stride(0)``, so dim 0 may be a per-layer view into a larger buffer. A slot owns
+    ``num_segments`` byte segments of its row; for slot ``s`` the canary folds, segment by
+    segment, exactly these bytes of the row viewed as uint8:
 
-        tensor[
-            slot_idx // page_size,
-            (slot_idx % page_size) * num_bytes_per_token
-            : ((slot_idx % page_size) + 1) * num_bytes_per_token
-        ]
+        row = s // page_size
+        for g in range(num_segments):
+            start = g * segment_stride_bytes + (s % page_size) * token_stride_bytes
+            tensor[row, start : start + read_bytes_per_segment]
 
-    Note that ``tensor`` may have "holes" in dim 1 — ``tensor.shape[1]`` can exceed ``page_size *
-    num_bytes_per_token``. Trailing bytes of each row are ignored by the canary; this is exactly how the
-    abstraction accommodates pools whose per-row layout interleaves canary-relevant bytes with other metadata
-    (layer-split storage, K/V interleaving, ...). When ``page_size == 1`` the pattern
-    collapses to the simple ``tensor[slot_idx, :num_bytes_per_token]`` case. Rows are stepped by
-    ``tensor.stride(0)``, so dim 0 may be a per-layer view into a larger buffer.
+    ``PARTIAL`` mode folds the first 16 bytes of segment 0 only. Bytes of a row outside every slot's
+    segments (padding, scales, another tensor's rows) are never read.
 
-    A pool may expose multiple RealKvSource instances per (canary buffer × K/V half) — the launch wrappers
-    iterate the source list and fold each into the running real_kv_hash via splitmix64 (one int64 fingerprint
-    per slot, regardless of source count).
+    - A per-slot row is one segment: ``page_size`` slots of ``token_stride_bytes`` bytes.
+    - A static HND pool's K ``[pages, H, P, D]`` is one segment per head, ``P * D`` elements apart.
+    - A ``vectorized_5d`` K ``[pages, H, D // x, P, x]`` (``x`` elements are 16 bytes) is one
+      16-byte segment per head and chunk, ``P * 16`` bytes apart.
 
-    Pool patchers construct sources by:
-    - viewing the underlying KV layer as [num_rows, dim1_bytes] (a view, never a stage-copy: a copy would
-      fingerprint a stale snapshot instead of the live pool),
-    - choosing ``page_size`` and ``num_bytes_per_token`` so that the access pattern above lands on the bytes
-      the canary should fingerprint,
-    - leaving any per-row padding / non-canary bytes in the trailing portion of each row (they will simply be
-      skipped).
+    Both fold a token's K bytes in the order of its NHD row, so the fingerprint does not depend on
+    the layout. Several sources fold into one int64 fingerprint per slot via splitmix64.
 
-    16-byte alignment precondition: the CUDA fold kernel issues 128-bit aligned loads, so ``read_bytes``,
-    ``num_bytes_per_token``, and the row stride (``tensor.stride(0)`` in bytes) must all be positive
-    multiples of 16. There is no "skip this source" sentinel — callers omit the source from their
-    ``real_kv_sources`` tuple entirely (factory helpers return an empty tuple in that case).
+    Pass a view of the pool, never a copy: a copy would fingerprint a stale snapshot. The CUDA fold
+    issues 16-byte aligned loads, so the base address, ``token_stride_bytes``, ``read_bytes_per_segment``,
+    ``segment_stride_bytes`` and the page stride are multiples of 16. There is no "skip this
+    source" sentinel: callers leave the source out of ``real_kv_sources``.
 
     Fields:
-        tensor: The source tensor, any shape such that the access pattern above yields ``num_bytes_per_token``
-            uint8 bytes per slot. Dtype is whatever the underlying pool uses; the canary views the relevant
-            bytes via ``.view(torch.uint8)``.
-        page_size: Number of slots packed into one row of dim 0. ``>= 1``.
-        num_bytes_per_token: Bytes per slot in the dim-1 strip the canary reads. Must be a positive
-            multiple of 16.
-        read_bytes: Leading bytes (out of ``num_bytes_per_token``) per slot folded into the fingerprint.
-            Must be a positive multiple of 16, ``<= num_bytes_per_token``.
+        tensor: A 2-D view with one packed row per page, read as uint8.
+        page_size: Slots per page, ``>= 1``.
+        token_stride_bytes: Bytes between consecutive slots of one segment; a positive multiple of 16.
+        read_bytes_per_segment: Leading bytes of each segment folded in ``ALL`` mode; a positive multiple of 16,
+            ``<= token_stride_bytes``.
+        num_segments: Segments per slot, ``>= 1``.
+        segment_stride_bytes: Bytes between a slot's segments, at least ``page_size *
+            token_stride_bytes`` when there are several; unused with one.
     """
 
     tensor: torch.Tensor
     page_size: int
-    num_bytes_per_token: int
-    read_bytes: int
+    token_stride_bytes: int
+    read_bytes_per_segment: int
+    num_segments: int = 1
+    segment_stride_bytes: int = 0
 
     def __post_init__(self) -> None:
         if self.page_size < 1:
             raise ValueError(
                 f"kv-canary: RealKvSource.page_size must be >= 1, got {self.page_size}"
             )
-        if self.num_bytes_per_token <= 0 or self.num_bytes_per_token % 16 != 0:
+        if self.token_stride_bytes <= 0 or self.token_stride_bytes % 16 != 0:
             raise ValueError(
-                f"kv-canary: RealKvSource.num_bytes_per_token must be a positive multiple of 16, "
-                f"got {self.num_bytes_per_token}"
+                f"kv-canary: RealKvSource.token_stride_bytes must be a positive multiple of 16, "
+                f"got {self.token_stride_bytes}"
             )
         if (
-            self.read_bytes <= 0
-            or self.read_bytes > self.num_bytes_per_token
-            or self.read_bytes % 16 != 0
+            self.read_bytes_per_segment <= 0
+            or self.read_bytes_per_segment > self.token_stride_bytes
+            or self.read_bytes_per_segment % 16 != 0
         ):
             raise ValueError(
-                f"kv-canary: RealKvSource.read_bytes must be a positive multiple of 16 in "
-                f"(0, num_bytes_per_token={self.num_bytes_per_token}], got {self.read_bytes}"
+                f"kv-canary: RealKvSource.read_bytes_per_segment must be a positive multiple of 16 in "
+                f"(0, token_stride_bytes={self.token_stride_bytes}], got {self.read_bytes_per_segment}"
             )
-        if self.tensor.ndim < 2:
+        if self.num_segments < 1:
             raise ValueError(
-                f"kv-canary: RealKvSource.tensor must be at least 2-D, got shape {tuple(self.tensor.shape)}"
+                f"kv-canary: RealKvSource.num_segments must be >= 1, got {self.num_segments}"
             )
-        row_stride_bytes = int(self.tensor.stride(0)) * self.tensor.element_size()
-        if row_stride_bytes % 16 != 0:
+        segment_bytes = self.page_size * self.token_stride_bytes
+        if self.num_segments > 1 and (
+            self.segment_stride_bytes % 16 != 0
+            or self.segment_stride_bytes < segment_bytes
+        ):
             raise ValueError(
-                f"kv-canary: RealKvSource.tensor row stride must be a multiple of 16 bytes, "
-                f"got {row_stride_bytes} bytes (shape={tuple(self.tensor.shape)}, "
+                f"kv-canary: RealKvSource.segment_stride_bytes must be a multiple of 16 of at "
+                f"least page_size x token_stride_bytes={segment_bytes}, so a page's segments do "
+                f"not overlap; got {self.segment_stride_bytes}"
+            )
+        if self.tensor.ndim != 2:
+            raise ValueError(
+                f"kv-canary: RealKvSource.tensor must be 2-D, got shape {tuple(self.tensor.shape)}"
+            )
+        if self.tensor.stride(1) != 1:
+            raise ValueError(
+                f"kv-canary: RealKvSource.tensor rows must be packed, got strides {self.tensor.stride()}"
+            )
+        if self.tensor.data_ptr() % 16:
+            raise ValueError(
+                "kv-canary: RealKvSource.tensor base address must be 16-byte aligned"
+            )
+        page_stride_bytes = int(self.tensor.stride(0)) * self.tensor.element_size()
+        if page_stride_bytes % 16 != 0:
+            raise ValueError(
+                f"kv-canary: RealKvSource.tensor page stride must be a multiple of 16 bytes, "
+                f"got {page_stride_bytes} bytes (shape={tuple(self.tensor.shape)}, "
                 f"strides={tuple(self.tensor.stride())}, dtype={self.tensor.dtype})"
             )
-        # A row is addressed as page_size slots of num_bytes_per_token, unchecked at fold time;
-        # a narrower row hashes fewer bytes than asked and still reports the chain clean. Check the
-        # row's width, not its stride.
-        row_bytes = int(self.tensor.shape[1]) * self.tensor.element_size()
-        min_row_bytes = self.page_size * self.num_bytes_per_token
-        if row_bytes < min_row_bytes:
+        # Check the visible page width separately from the stride. A wider stride
+        # can include another layer's data that the fold must never read.
+        page_bytes = int(self.tensor.shape[1]) * self.tensor.element_size()
+        last_segment = (self.num_segments - 1) * self.segment_stride_bytes
+        min_page_bytes = last_segment + segment_bytes
+        if page_bytes < min_page_bytes:
             raise ValueError(
-                f"kv-canary: RealKvSource.tensor row is {row_bytes} bytes wide but "
-                f"page_size={self.page_size} x num_bytes_per_token={self.num_bytes_per_token} "
-                f"needs {min_row_bytes} (shape={tuple(self.tensor.shape)}, "
-                f"dtype={self.tensor.dtype})"
+                f"kv-canary: RealKvSource.tensor page is {page_bytes} bytes wide but "
+                f"{self.num_segments} segment(s) of page_size={self.page_size} x "
+                f"token_stride_bytes={self.token_stride_bytes} need {min_page_bytes} "
+                f"(shape={tuple(self.tensor.shape)}, dtype={self.tensor.dtype})"
+            )
+        # Only the occupied span matters. A view may include trailing padding.
+        if self.tensor.shape[0] > 1 and page_stride_bytes < min_page_bytes:
+            raise ValueError(
+                f"kv-canary: RealKvSource pages overlap: {page_stride_bytes}-byte "
+                f"stride for a {min_page_bytes}-byte page"
             )
 
 
@@ -141,8 +184,9 @@ class VerifyOrWriteContext:
     """Shared launch context for canary verify/write kernels.
 
     Fields:
-        canary_buf: Canary buffer this launch verifies or writes, shape [num_slots, slot_stride_bytes], uint8.
-            slot_stride_bytes is read from canary_buf.shape[1].
+        canary_buf: Label rows this launch verifies or writes, uint8: a [num_slots, label_bytes] buffer
+            or a [pages, page_size, label_bytes] paged view, with non-overlapping, 8-byte aligned labels (see
+            :func:`sglang.kernels.ops.kv_canary.label_rows.as_label_rows`).
         kernel_kind: CanaryLaunchTag identifying which launch fired. Stamped (as int) into every violation row
             so host can attribute a violation back to its source launch.
         violation_ring: Global append-only sink, shape [ring_capacity, VIOLATION_FIELDS], int64. Shared across
@@ -260,6 +304,7 @@ def launch_canary_verify_kernel(
     context: VerifyOrWriteContext,
     plan: VerifyPlan,
     check_verify_expected_token: bool,
+    check_fingerprint: bool = True,
 ) -> None:
     """Verify one canary buffer against a VerifyPlan.
 
@@ -269,9 +314,9 @@ def launch_canary_verify_kernel(
     splitmix64(CANARY_CHAIN_ANCHOR) for chain heads, signaled by prev_slot_idx == -1), and atomically appends
     any mismatch (chain hash / position / real_kv_hash) to violation_ring. Read-only on canary_buf.
 
-    Canary slot layout: each slot is canary_buf.shape[1] bytes holding 4 int64 fields (token_id, position,
-    prev_hash, real_kv_hash). Chain link: next.prev_hash == splitmix64_mix3(this.prev_hash, this.token_id,
-    this.position), where splitmix64_mix3 folds each input into a running accumulator
+    Each label holds four int64 fields (token_id, position, prev_hash, real_kv_hash).
+    The chain link is next.prev_hash == splitmix64_mix3(this.prev_hash, this.token_id, this.position),
+    where splitmix64_mix3 folds each input into a running accumulator
     via ``acc = splitmix64(acc ^ next)`` starting from ``splitmix64(prev_hash)``. ``real_kv_hash`` is NOT
     folded into the chain (see ``compute_slot_hash`` rationale: keeps chain content-only and immune to
     legitimate radix prefix folding). Chain head anchors on
@@ -283,6 +328,8 @@ def launch_canary_verify_kernel(
         context: Shared verify/write launch context, including canary buffer, launch tag, violation sink,
             health counters, and real KV fingerprint sources.
         plan: Pre-allocated VerifyPlan; addresses baked into cuda-graph capture.
+        check_fingerprint: Compare each row's real_kv_hash with its bytes. Off for the head pass: the
+            rows a forward's head stamps carry no fingerprint until its tail seals them.
 
     Token-to-KV slot 0 is unconditionally skipped by the verify kernel: SGLang's TokenToKVPoolAllocator
     reserves it for padded-token dummy writes, and zero-initialized req_to_token entries therefore point to
@@ -294,13 +341,11 @@ def launch_canary_verify_kernel(
           verify entries `entry_idx ∈ [tid, tid + grid_threads, ...)` until
           `min(plan.verify_num_valid[0], verify_capacity)`.
         - Per thread, gather:
-          (a) self_slot fields: 4 separate ``canary_load_field`` int64 loads from
-              canary_buf[plan.verify_slot_indices[tid]] for (token, position, prev_hash, real_kv_hash).
-          (b) expected_prev_hash = compute_slot_hash(canary_buf, slot_stride_bytes, prev_slot_idx), which
-              folds only (token, position, prev_hash) from canary_buf[plan.verify_prev_slot_indices[tid]];
-              prev_slot_idx == -1 anchors at splitmix64(CANARY_CHAIN_ANCHOR).
-          (c) For each src in real_kv_sources: read src.read_bytes leading bytes from src.tensor[...] (per the
-              RealKvSource access invariant) and splitmix64-fold into running_real_kv_hash.
+          (a) Load the four fields of the current slot through its label view.
+          (b) Compute the chain hash from the predecessor label's token, position and previous
+              hash. A predecessor of -1 starts the chain at splitmix64(CANARY_CHAIN_ANCHOR).
+          (c) For each src in real_kv_sources: read the slot's segments from src.tensor (per the
+              RealKvSource access invariant) and splitmix64-fold them into running_real_kv_hash.
         - Compare expected vs stored (chain hash, position, real_kv_hash) and accumulate fail_reason bits; if
           non-zero → record_violation().
         - record_violation(): idx = atomicAdd(violation_write_index, 1); if idx < ring_capacity, atomic-write
@@ -343,10 +388,11 @@ def launch_canary_verify_kernel(
             context=context,
             plan=plan,
             check_verify_expected_token=check_verify_expected_token,
+            check_fingerprint=check_fingerprint,
         )
         return
 
-    _assert_contiguous(canary_buf, "canary_buf")
+    label_rows = as_label_rows(canary_buf)
     _assert_contiguous(plan.verify_slot_indices, "plan.verify_slot_indices")
     _assert_contiguous(plan.verify_expected_tokens, "plan.verify_expected_tokens")
     _assert_contiguous(plan.verify_expected_positions, "plan.verify_expected_positions")
@@ -362,9 +408,12 @@ def launch_canary_verify_kernel(
         real_kv_sources=real_kv_sources, device=canary_buf.device
     )
 
-    module = _jit_canary_verify_module(check_verify_expected_token)
+    module = _jit_canary_verify_module(
+        check_verify_expected_token,
+        check_fingerprint,
+    )
     module.canary_verify_step_cuda(
-        canary_buf,
+        label_rows,
         plan.verify_slot_indices,
         plan.verify_expected_tokens,
         plan.verify_expected_positions,
@@ -387,8 +436,10 @@ def launch_canary_verify_kernel(
 
 
 @cache_once
-def _jit_canary_verify_module(check_verify_expected_token: bool) -> Module:
-    args = make_cpp_args(check_verify_expected_token)
+def _jit_canary_verify_module(
+    check_verify_expected_token: bool, check_fingerprint: bool
+) -> Module:
+    args = make_cpp_args(check_verify_expected_token, check_fingerprint)
     return load_jit(
         "kv_canary_verify",
         *args,
@@ -415,24 +466,18 @@ def _build_real_kv_source_abi(
     )
 
     for i, source in enumerate(real_kv_sources):
-        # The kernels step rows by stride(0), so only the bytes within a row must be packed.
-        if source.tensor.stride(-1) != 1:
-            raise ValueError(
-                f"kv-canary: real_kv_sources[{i}].tensor rows must be packed "
-                f"(stride(-1) == 1), got strides {tuple(source.tensor.stride())}"
-            )
-        source_u8 = source.tensor.view(torch.uint8)
-        if source_u8.dim() != 2:
-            raise ValueError(
-                f"kv-canary: real_kv_sources[{i}].tensor (viewed as uint8) must be 2-D, "
-                f"got {source_u8.dim()}-D"
-            )
-        padded_bufs.append(source_u8)
+        padded_bufs.append(source.tensor.view(torch.uint8))
         params[i, consts.REAL_KV_SOURCE_FIELD_PAGE_SIZE] = source.page_size
-        params[i, consts.REAL_KV_SOURCE_FIELD_NUM_BYTES_PER_TOKEN] = (
-            source.num_bytes_per_token
+        params[i, consts.REAL_KV_SOURCE_FIELD_TOKEN_STRIDE_BYTES] = (
+            source.token_stride_bytes
         )
-        params[i, consts.REAL_KV_SOURCE_FIELD_READ_BYTES] = source.read_bytes
+        params[i, consts.REAL_KV_SOURCE_FIELD_READ_BYTES_PER_SEGMENT] = (
+            source.read_bytes_per_segment
+        )
+        params[i, consts.REAL_KV_SOURCE_FIELD_NUM_SEGMENTS] = source.num_segments
+        params[i, consts.REAL_KV_SOURCE_FIELD_SEGMENT_STRIDE_BYTES] = (
+            source.segment_stride_bytes
+        )
 
     # Pad bufs (never read by the kernel — num_sources bounds the iteration); params already zero.
     dummy = torch.empty((1, 1), dtype=torch.uint8, device=device)

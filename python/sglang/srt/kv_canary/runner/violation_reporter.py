@@ -131,7 +131,9 @@ def _format_violation(
     )
 
     has_token_check = bool(bits_int & int(_TOKEN_BITS))
-    if is_write:
+    if bits_int & FailReason.WRITE_ROW_UNBOUND:
+        body = ["  address: write destination or predecessor unavailable"]
+    elif is_write:
         running_prev_hash = int(stored_chain_hash) & u64_mask
         body = [
             (

@@ -3,20 +3,23 @@ from __future__ import annotations
 import contextlib
 import logging
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Iterator, Optional, Sequence
+from typing import TYPE_CHECKING, Iterator, Mapping, Optional, Sequence
 
 import torch
 
 from sglang.kernels.ops.kv_canary.canary_info import launch_canary_info_kernel
-from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag
+from sglang.kernels.ops.kv_canary.consts import TOKEN_TO_KV_SLOT_PADDING
+from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, CanaryPass
+from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.environ import envs
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
 from sglang.srt.kv_canary.canary_info.aux_output import CanaryInfoDeviceOutput
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.endpoint import (
     CanaryEndpoint,
     build_endpoints_from_group,
+    is_sweep_tag,
+    launches_for,
 )
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.perturb.manager import PerturbManager
@@ -30,6 +33,7 @@ from sglang.srt.kv_canary.single_forward_manager.manager import (
     _PreOpsMaybeInsideGraphOutput,
 )
 from sglang.srt.kv_canary.state import CanaryDeviceState
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.kv_canary.token_oracle.oracle_manager import TokenOracleManager
 from sglang.srt.managers.auxiliary_output import append_auxiliary_output
 from sglang.srt.utils import create_device_stream
@@ -50,7 +54,7 @@ class CanaryManager:
         *,
         config: CanaryConfig,
         perturb_config: PerturbConfig,
-        buffer_groups: tuple[CanaryBufferGroup, ...],
+        bands: tuple[CanaryBand, ...],
         device: torch.device,
         req_to_token_pool: ReqToTokenPool,
         launch_capacities: CanaryLaunchCapacities,
@@ -68,13 +72,11 @@ class CanaryManager:
         self._active_single_forward_manager_index: Optional[int] = None
         self._model_forward_bracket_depth: int = 0
 
-        self._buffer_groups: tuple[CanaryBufferGroup, ...] = tuple(buffer_groups)
+        self._bands: tuple[CanaryBand, ...] = tuple(bands)
         self._launch_capacities = launch_capacities
         self._is_eagle_draft_decode = is_eagle_draft_decode
         self._canary_info_buf: Optional[torch.Tensor] = (
-            next(
-                (g.k_tail for g in self._buffer_groups if g.kind is PoolKind.FULL), None
-            )
+            next((g.labels for g in self._bands if g.kind is PoolKind.FULL), None)
             if config.enable_info and not is_eagle_draft_decode
             else None
         )
@@ -97,7 +99,7 @@ class CanaryManager:
 
         self._endpoints: tuple[CanaryEndpoint, ...] = tuple(
             endpoint
-            for group in self._buffer_groups
+            for group in self._bands
             for endpoint in build_endpoints_from_group(
                 group=group, device_state=self._device_state
             )
@@ -136,7 +138,7 @@ class CanaryManager:
         self._sweep_orchestrator = SweepOrchestrator(
             config=config,
             device_state=self._device_state,
-            buffer_groups=self._buffer_groups,
+            bands=self._bands,
             endpoints=self._endpoints,
             swa_window_size=self._swa_window_size,
             outer_step_counter_getter=self._get_outer_step_counter,
@@ -144,7 +146,7 @@ class CanaryManager:
         self._perturb_manager = PerturbManager(
             config=perturb_config,
             req_to_token_pool=req_to_token_pool,
-            buffer_groups=self._buffer_groups,
+            bands=self._bands,
             outer_step_counter_getter=self._get_outer_step_counter,
             swa_window_size=self._swa_window_size,
             sweep_interval=config.sweep_interval,
@@ -172,7 +174,7 @@ class CanaryManager:
                 config=config,
                 device=device,
                 device_state=self._device_state,
-                buffer_groups=self._buffer_groups,
+                bands=self._bands,
                 endpoints=self._endpoints,
                 req_to_token_pool=req_to_token_pool,
                 swa_window_size=self._swa_window_size,
@@ -189,7 +191,7 @@ class CanaryManager:
 
     def per_forward_workspace_bytes(self) -> int:
         return self._launch_capacities.per_forward_workspace_bytes(
-            num_buffer_groups=len(self._buffer_groups)
+            num_bands=len(self._bands)
         )
 
     @contextlib.contextmanager
@@ -387,6 +389,106 @@ class CanaryManager:
     def attach_radix_cache(self, radix_cache: BasePrefixCache) -> None:
         self._sweep_orchestrator.attach_radix_cache(radix_cache)
         self._perturb_manager.attach_radix_cache(radix_cache)
+
+    def stamp_prompt_rows(
+        self,
+        *,
+        input_ids: Sequence[int],
+        slots: torch.Tensor,
+        committed_prefix: int,
+        retained_from: Mapping[str, int],
+    ) -> None:
+        """Writes the labels a prefill forward writes for a prompt at positions
+        ``0..len(input_ids)`` in ``slots``, for a PD decode request whose rows
+        arrived without a transfer (a fake-transfer warmup): its next forward
+        then checks them like any other. Returns once they are written.
+
+        Each band stamps only the rows this handoff gave the decode: from the
+        prefix committed to it (``committed_prefix``, rows the decode already
+        held, which keep their own labels) or, for a window, from the cursor
+        ``retained_from`` gives the band's sub-pool (``Req.kv.evicted_seqlens``),
+        whichever is later; a band with nothing past that launches nothing. A
+        row missing inside the interval is reported, as before. The positions
+        before it get no row here, yet the first stamped row must carry the
+        chain a prefill leaves there: the head runs the chain over them into
+        the padding row 0, which no read resolves, and the stamped rows chain
+        on from it. The tail never sees the padding row, whose one label could
+        seal only the last of them."""
+        device = slots.device
+        num_tokens = len(input_ids)
+        tokens = torch.tensor(input_ids, dtype=torch.int64, device=device)
+        positions = torch.arange(num_tokens, dtype=torch.int64, device=device)
+        for band in self._bands:
+            endpoints = [
+                endpoint
+                for endpoint in self._endpoints
+                if not is_sweep_tag(endpoint.kernel_kind)
+                and launches_for(endpoint, band)
+            ]
+            retained = retained_from.get(band.sub_pool, 0)
+            start = min(max(committed_prefix, retained), num_tokens)
+            if start == num_tokens:
+                continue
+            seed = -1
+            if start > 0:
+                self._stamp(
+                    endpoints=[
+                        endpoint
+                        for endpoint in endpoints
+                        if endpoint.kernel_kind.canary_pass is CanaryPass.HEAD
+                    ],
+                    tokens=tokens[:start],
+                    positions=positions[:start],
+                    rows=torch.full(
+                        (start,),
+                        TOKEN_TO_KV_SLOT_PADDING,
+                        dtype=torch.int64,
+                        device=device,
+                    ),
+                    seed=-1,
+                )
+                seed = TOKEN_TO_KV_SLOT_PADDING
+            self._stamp(
+                endpoints=endpoints,
+                tokens=tokens[start:],
+                positions=positions[start:],
+                # Translated once, as the forward's writes translate them.
+                rows=band.resolve_rows(slots[start:num_tokens]),
+                seed=seed,
+            )
+        # The scheduler stream wrote them; the request's forward runs on another.
+        torch.get_device_module(device).current_stream(device).synchronize()
+
+    def _stamp(
+        self,
+        *,
+        endpoints: Sequence[CanaryEndpoint],
+        tokens: torch.Tensor,
+        positions: torch.Tensor,
+        rows: torch.Tensor,
+        seed: int,
+    ) -> None:
+        """One request's ``rows`` written by ``endpoints``, chaining from the
+        label at row ``seed``, or from the anchor when it is -1."""
+        device = tokens.device
+        plan = WritePlan(
+            write_offsets=torch.tensor(
+                [0, tokens.shape[0]], dtype=torch.int64, device=device
+            ),
+            write_seed_slot_indices=torch.full(
+                (1,), seed, dtype=torch.int64, device=device
+            ),
+            write_num_valid_reqs=torch.ones(1, dtype=torch.int32, device=device),
+        )
+        for endpoint in endpoints:
+            endpoint.launch_write(
+                write_plan=plan,
+                input_ids=tokens,
+                positions=positions,
+                write_rows=rows,
+                violation_log=self._device_state.violation_log,
+                real_kv_hash_mode=self.config.real_kv_hash_mode,
+            )
 
     def _get_outer_step_counter(self) -> int:
         return self._outer_step_counter

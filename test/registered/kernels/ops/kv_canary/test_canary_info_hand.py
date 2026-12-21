@@ -132,6 +132,24 @@ def test_three_slot_chain_matches_host_golden() -> None:
     assert out_ref.tolist() == expected
 
 
+def test_layer_major_label_rows_give_the_same_info() -> None:
+    """The prefix hash reads each slot's label through the page arithmetic of
+    (page, layer)-major rows: four 32-byte rows from byte 192 of 320-byte pages."""
+    flat = _stamped_buf()
+    arena = torch.zeros(4, 320, dtype=torch.uint8, device=_DEVICE)
+    paged = arena[:, 192:320].view(4, 4, 32)
+    paged.copy_(flat.view(4, 4, 32))
+    out_kernel, out_ref = _run_per_row(
+        canary_buf=paged,
+        last_slot_indices=[_SLOTS[-1]],
+        next_token_ids=[_TOKEN],
+        sampler=_sampler_tensors(1),
+    )
+    expected = [[to_signed_int64(_golden())]]
+    assert out_kernel.tolist() == expected
+    assert out_ref.tolist() == expected
+
+
 def test_kernel_output_is_accepted_by_checker() -> None:
     params = SamplingParams(
         temperature=0.7, top_p=0.9, top_k=50, min_p=0.05, sampling_seed=1234
