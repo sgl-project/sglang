@@ -55,11 +55,15 @@ def _queue(sent: dict) -> DecodePreallocQueue:
     return queue
 
 
-@pytest.mark.parametrize("cached_pages,l1_pages", [(0, 0), (2, 2), (2, 1)])
-def test_page_state_destinations_skip_the_decode_prefix(cached_pages, l1_pages):
+@pytest.mark.parametrize(
+    "prompt_len,cached_pages,l1_pages",
+    [(16, 0, 0), (16, 2, 2), (16, 2, 1), (16, 4, 2), (13, 2, 1)],
+)
+def test_page_state_destinations_skip_the_decode_prefix(
+    prompt_len, cached_pages, l1_pages
+):
     sent = {}
     queue = _queue(sent)
-    prompt_len = len(PROMPT_PAGES) * PAGE_SIZE
     prefix_len = cached_pages * PAGE_SIZE
     req = SimpleNamespace(
         rid="block-scale",
