@@ -148,11 +148,11 @@ from sglang.srt.managers.io_struct import (
     async_sock_recv,
     async_sock_send,
     build_flat_top_logprobs_arrays,
+    decode_object_fields,
     flat_top_logprobs_layout,
     row_output_ids,
     sock_send,
     unwrap_from_pickle,
-    unwrap_object_fields_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import (
     PushedToRanks,
@@ -256,6 +256,7 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
 )
+from sglang.srt.speculative.dfly_validation import resolve_hy4_dfly_sampling_defaults
 from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
@@ -2614,6 +2615,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "max_new_tokens" not in obj.sampling_params
         ):
             sampling_kwargs["max_new_tokens"] = None
+        if get_spec().speculative_algorithm == "DFLY":
+            sampling_kwargs = resolve_hy4_dfly_sampling_defaults(
+                sampling_kwargs,
+                request_sampling=sampling_kwargs,
+                architectures=self.model_config.hf_config.architectures,
+            )
         if isinstance(obj, GenerateReqInput) and obj.watermark is not None:
             if sampling_kwargs.get("watermark") is not None:
                 raise ValueError(
@@ -2696,6 +2703,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     obj.bidir_prefix_len if obj.bidir_prefix_len is not None else -1
                 ),
                 require_reasoning=obj.require_reasoning,
+                initial_reasoning_state=obj.initial_reasoning_state,
                 return_hidden_states=obj.return_hidden_states,
                 return_routed_experts=obj.return_routed_experts,
                 routed_experts_start_len=obj.routed_experts_start_len,
@@ -3074,7 +3082,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         for tokenized_obj in tokenized_objs:
             if tokenized_obj.mm_inputs is None:
                 continue
-            mm_inputs = unwrap_object_fields_from_pickle(tokenized_obj.mm_inputs)
+            mm_inputs = decode_object_fields(tokenized_obj.mm_inputs)
             for item in mm_inputs.mm_items:
                 for tensor in (item.feature, item.precomputed_embeddings):
                     if isinstance(tensor, CudaIpcTensorTransportProxy):

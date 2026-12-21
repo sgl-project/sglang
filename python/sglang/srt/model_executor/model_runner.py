@@ -367,6 +367,15 @@ def _prefill_cuda_graph_allows_pooled_positions(
     )
 
 
+def _all_ranks(values: list[int], *, op: dist.ReduceOp) -> list[int]:
+    """``values`` reduced with ``op`` over every launch rank (identity alone)."""
+    if get_parallel().launch_world_size == 1 or get_exec().moe.is_ep_offset_joiner:
+        return list(values)
+    reduced = torch.tensor([int(v) for v in values], dtype=torch.int64)
+    dist.all_reduce(reduced, op=op, group=get_parallel().world_group.cpu_group)
+    return reduced.tolist()
+
+
 @dataclass
 class ModelRunnerOutput:
     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
@@ -541,6 +550,8 @@ class ModelRunner:
         self.sampling_prewarm_result = SamplingPrewarmResult()
         self.post_capture_transient_bytes = 0
         self.post_capture_unreplayable_shapes: list[tuple[str, int]] = []
+        # Largest captured decode batch size, recorded with the transient.
+        self.post_capture_decode_max_bs: Optional[int] = None
 
         self.init_startup_observability()
 
@@ -1312,28 +1323,40 @@ class ModelRunner:
             ),
         )
 
-    def replay_post_capture_shape(self, phase: str) -> None:
+    def replay_post_capture_shape(
+        self, phase: str, *, replay_graph: bool = True
+    ) -> None:
         """Replay the largest captured ``"decode"`` batch or ``"prefill"`` bucket once
-        as a served batch."""
+        as a served batch.
+
+        ``replay_graph=False`` replays the prefill chunk eagerly (under DP
+        attention, one rank that cannot replay the prefill graph makes every
+        rank run that step eagerly). Every rank replays a graph probe only when
+        every rank can (MIN over launch ranks), so no rank waits in a
+        collective another skipped."""
         pp_proxy_tensors = None
         if phase == "decode":
             runner = self.decode_cuda_graph_runner
             if not isinstance(runner, DecodeCudaGraphRunner):
                 return
             size = runner.max_bs
-            forward_batch, _, pp_proxy_tensors = runner.capture_prepare(size)
+            self.post_capture_decode_max_bs = size
+            forward_batch, pp_proxy_tensors = runner.served_replay_batch(size)
         else:
             runner = self.prefill_cuda_graph_runner
             if not isinstance(runner, PrefillCudaGraphRunner):
                 return
             size = max(runner.capture_num_tokens)
-            forward_batch, _ = runner.capture_prepare(size)
-            # A served text batch carries token ids only. The capture batch points
-            # input_embeds at the runner's static slot (multimodal-classified
-            # models), which the replay fills itself and which marks the batch
-            # as not replayable.
-            forward_batch.input_embeds = None
-        if not runner.can_run_graph(forward_batch):
+            forward_batch = runner.served_replay_batch(size, replay_graph=replay_graph)
+            if not replay_graph:
+                self.forward(forward_batch)
+                return
+        # A rank that skips a probe the others replay would leave them waiting
+        # in its collectives; replay a shape only where every rank can.
+        (can_run,) = _all_ranks(
+            [runner.can_run_graph(forward_batch)], op=dist.ReduceOp.MIN
+        )
+        if not can_run:
             # Post-capture sizing assumes every shape replays a graph; this one
             # does not, so the resize keeps the eager activation reserve.
             self.post_capture_unreplayable_shapes.append((phase, size))

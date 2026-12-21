@@ -31,6 +31,7 @@ from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 from sglang.srt.layers.moe.mega_gate import run_mega_gate, should_use_mega_gate
 from sglang.srt.layers.moe.mega_moe_sm90 import (
+    build_sm90_mxfp4_mega_moe_experts_weights,
     is_sm90_fp8_mega_moe_available,
     run_sm90_mega_routed,
 )
@@ -257,17 +258,26 @@ def _get_mega_moe_symm_buffer(
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
-            buf = deep_gemm.get_symm_buffer_for_mega_moe(
+            shape = (
                 group,
                 num_experts,
                 num_max_tokens_per_rank,
                 num_topk,
                 hidden,
                 intermediate_hidden,
-                num_shared_experts=num_shared_experts,
-                mma_type=mma_type,
-                activation=activation,
             )
+            if _device_sm == 90 and mma_type == "fp8xfp4":
+                assert num_shared_experts == 0
+                buf = deep_gemm.get_symm_buffer_for_sm90_mega_moe(
+                    *shape, use_fp8_fp4=True, activation=activation
+                )
+            else:
+                buf = deep_gemm.get_symm_buffer_for_mega_moe(
+                    *shape,
+                    num_shared_experts=num_shared_experts,
+                    mma_type=mma_type,
+                    activation=activation,
+                )
             _MEGA_MOE_SYMM_BUFFER[key] = buf
             # Only the SM100 kernels read the SM locality map.
             # Cache it and stop the MLOPart MPS helper, which blocks cuda-checkpoint.
@@ -305,7 +315,7 @@ def is_mega_moe_experts_ready(experts) -> bool:
     if not experts._mega_moe_weights_built:
         return False
     if _device_sm == 90:
-        return is_sm90_fp8_mega_moe_available(experts)
+        return experts._mega_moe_sm90_mxfp4 or is_sm90_fp8_mega_moe_available(experts)
     # The SM100 mega kernels exist for compute capability 10.x only.
     return _device_sm // 10 == 10
 
@@ -333,9 +343,12 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     if max_tokens_per_rank <= cap:
         return True
-    assert not getattr(moe.experts, "_mega_moe_weights_localized", False), (
+    assert not (
+        (_device_sm == 90 and moe.experts._mega_moe_sm90_mxfp4)
+        or getattr(moe.experts, "_mega_moe_weights_localized", False)
+    ), (
         f"mega MoE: {max_tokens_per_rank} tokens per rank exceed "
-        f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={cap}; localized "
+        f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK={cap}; repacked "
         f"weights have no non-mega fallback — raise the env var to cover the "
         f"per-rank rows"
     )
@@ -930,19 +943,11 @@ def build_mega_moe_experts_weights(experts) -> None:
         build_flydsl_mega_moe_weights(experts)
         return
 
-    from deep_gemm import (
-        transform_sf_into_required_layout,
-    )
-
     if getattr(experts, "_mega_moe_weights_built", False):
         return
 
     mma_type = _mega_moe_mma_type(experts)
     w13 = experts.w13_weight.data
-    w13_sf_fp32 = _mega_moe_sf_as_fp32(experts.w13_weight_scale_inv.data)
-    w2 = experts.w2_weight.data
-    w2_sf_fp32 = _mega_moe_sf_as_fp32(experts.w2_weight_scale_inv.data)
-
     num_groups, n1, packed_k1 = w13.shape
     # Packed E2M1 weights hold two K elements per byte; E4M3 holds one.
     k1 = packed_k1 * (1 if mma_type == "fp8xfp8" else 2)
@@ -959,6 +964,18 @@ def build_mega_moe_experts_weights(experts) -> None:
         mma_type=mma_type,
         relu2=relu2,
     )
+    experts._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR
+    if _device_sm == 90 and mma_type == "fp8xfp4":
+        if not is_gated:
+            raise ValueError("SM90 MXFP4 MegaMoE requires SwiGLU experts.")
+        build_sm90_mxfp4_mega_moe_experts_weights(experts)
+        return
+
+    from deep_gemm import transform_sf_into_required_layout
+
+    w13_sf_fp32 = _mega_moe_sf_as_fp32(experts.w13_weight_scale_inv.data)
+    w2 = experts.w2_weight.data
+    w2_sf_fp32 = _mega_moe_sf_as_fp32(experts.w2_weight_scale_inv.data)
     _, n2, packed_k2 = w2.shape
     k2 = packed_k2 * (1 if mma_type == "fp8xfp8" else 2)
 
@@ -1008,7 +1025,6 @@ def build_mega_moe_experts_weights(experts) -> None:
     if relu2:
         # DeepGEMM ReLU2 MegaMoE has no non-mega fallback; drop plain scales.
         w13_sf_interleaved, w2_sf = w13_sf_utccp, w2_sf_utccp
-    experts._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR
     experts.w13_weight.data = w13_interleaved
     experts.w2_weight.data = w2
     experts.w13_weight_scale_inv.data = w13_sf_interleaved

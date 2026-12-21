@@ -377,60 +377,48 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # custom label of that name is overridden on them (`_log_window_gauge`).
         window_labelnames = [name for name in labels if name != "window"] + ["window"]
 
+        def recent_gauge(name: str, documentation: str):
+            return Gauge(
+                name=name,
+                documentation=documentation,
+                labelnames=labels.keys(),
+                multiprocess_mode="mostrecent",
+            )
+
+        def counter(name: str, documentation: str):
+            return Counter(
+                name=name, documentation=documentation, labelnames=labels.keys()
+            )
+
         # =================================================================
         # Basics
         # =================================================================
-        self.num_running_reqs = Gauge(
-            name="sglang:num_running_reqs",
-            documentation="The number of running requests.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_running_reqs = recent_gauge(
+            "sglang:num_running_reqs", "The number of running requests."
         )
-        self.num_queue_reqs = Gauge(
-            name="sglang:num_queue_reqs",
-            documentation="The number of requests in the waiting queue.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_queue_reqs = recent_gauge(
+            "sglang:num_queue_reqs", "The number of requests in the waiting queue."
         )
-        self.num_grammar_queue_reqs = Gauge(
-            name="sglang:num_grammar_queue_reqs",
-            documentation="The number of requests in the grammar waiting queue.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_grammar_queue_reqs = recent_gauge(
+            "sglang:num_grammar_queue_reqs",
+            "The number of requests in the grammar waiting queue.",
         )
-        self.gen_throughput = Gauge(
-            name="sglang:gen_throughput",
-            documentation="The generation throughput (token/s).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.gen_throughput = recent_gauge(
+            "sglang:gen_throughput", "The generation throughput (token/s)."
         )
-        self.cache_hit_rate = Gauge(
-            name="sglang:cache_hit_rate",
-            documentation="The prefix cache hit rate.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.cache_hit_rate = recent_gauge(
+            "sglang:cache_hit_rate", "The prefix cache hit rate."
         )
-        self.decode_sum_seq_lens = Gauge(
-            name="sglang:decode_sum_seq_lens",
-            documentation="The sum of all sequence lengths in decode.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.decode_sum_seq_lens = recent_gauge(
+            "sglang:decode_sum_seq_lens", "The sum of all sequence lengths in decode."
         )
 
         # =================================================================
         # Memory pool usage ratios
         # =================================================================
-        self.token_usage = Gauge(
-            name="sglang:token_usage",
-            documentation="The token usage.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
-        self.full_token_usage = Gauge(
-            name="sglang:full_token_usage",
-            documentation="The token usage for full attention layers.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.token_usage = recent_gauge("sglang:token_usage", "The token usage.")
+        self.full_token_usage = recent_gauge(
+            "sglang:full_token_usage", "The token usage for full attention layers."
         )
         self.window_token_usage = Gauge(
             name="sglang:window_token_usage",
@@ -438,51 +426,34 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=window_labelnames,
             multiprocess_mode="mostrecent",
         )
-        self.swa_token_usage = Gauge(
-            name="sglang:swa_token_usage",
-            documentation="The token usage for SWA layers.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.swa_token_usage = recent_gauge(
+            "sglang:swa_token_usage", "The token usage for SWA layers."
         )
-        self.mamba_usage = Gauge(
-            name="sglang:mamba_usage",
-            documentation="The token usage for Mamba layers.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.mamba_usage = recent_gauge(
+            "sglang:mamba_usage", "The token usage for Mamba layers."
         )
-        self.total_kv_bytes_usage = Gauge(
-            name="sglang:total_kv_bytes_usage",
-            documentation="The share of the unified memory pool's bytes in used (non-evictable) full and SWA pages; only for unified pools of a full band and exactly one SWA band, with no state band.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.total_kv_bytes_usage = recent_gauge(
+            "sglang:total_kv_bytes_usage",
+            "The share of the unified memory pool's bytes in used (non-evictable) full and SWA pages; only for unified pools of a full band and exactly one SWA band, with no state band.",
         )
 
         # =================================================================
         # Absolute token counts
         # =================================================================
-        self.num_used_tokens = Gauge(
-            name="sglang:num_used_tokens",
-            documentation="The number of used tokens.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_used_tokens = recent_gauge(
+            "sglang:num_used_tokens", "The number of used tokens."
         )
-        self.kv_available_tokens = Gauge(
-            name="sglang:kv_available_tokens",
-            documentation="Number of free token slots in the KV cache pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.kv_available_tokens = recent_gauge(
+            "sglang:kv_available_tokens",
+            "Number of free token slots in the KV cache pool.",
         )
-        self.kv_evictable_tokens = Gauge(
-            name="sglang:kv_evictable_tokens",
-            documentation="Number of evictable (radix-cached) token slots in the KV cache pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.kv_evictable_tokens = recent_gauge(
+            "sglang:kv_evictable_tokens",
+            "Number of evictable (radix-cached) token slots in the KV cache pool.",
         )
-        self.kv_used_tokens = Gauge(
-            name="sglang:kv_used_tokens",
-            documentation="Number of actively used token slots in the KV cache pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.kv_used_tokens = recent_gauge(
+            "sglang:kv_used_tokens",
+            "Number of actively used token slots in the KV cache pool.",
         )
         self.window_available_tokens = Gauge(
             name="sglang:window_available_tokens",
@@ -502,41 +473,29 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=window_labelnames,
             multiprocess_mode="mostrecent",
         )
-        self.swa_available_tokens = Gauge(
-            name="sglang:swa_available_tokens",
-            documentation="Number of free token slots in the SWA pool (hybrid-SWA only).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.swa_available_tokens = recent_gauge(
+            "sglang:swa_available_tokens",
+            "Number of free token slots in the SWA pool (hybrid-SWA only).",
         )
-        self.swa_evictable_tokens = Gauge(
-            name="sglang:swa_evictable_tokens",
-            documentation="Number of evictable (radix-cached) token slots in the SWA pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.swa_evictable_tokens = recent_gauge(
+            "sglang:swa_evictable_tokens",
+            "Number of evictable (radix-cached) token slots in the SWA pool.",
         )
-        self.swa_used_tokens = Gauge(
-            name="sglang:swa_used_tokens",
-            documentation="Number of actively used token slots in the SWA pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.swa_used_tokens = recent_gauge(
+            "sglang:swa_used_tokens",
+            "Number of actively used token slots in the SWA pool.",
         )
-        self.mamba_available_tokens = Gauge(
-            name="sglang:mamba_available_tokens",
-            documentation="Number of free state slots in the mamba SSM pool (hybrid-SSM only).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.mamba_available_tokens = recent_gauge(
+            "sglang:mamba_available_tokens",
+            "Number of free state slots in the mamba SSM pool (hybrid-SSM only).",
         )
-        self.mamba_evictable_tokens = Gauge(
-            name="sglang:mamba_evictable_tokens",
-            documentation="Number of evictable (radix-cached) state slots in the mamba SSM pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.mamba_evictable_tokens = recent_gauge(
+            "sglang:mamba_evictable_tokens",
+            "Number of evictable (radix-cached) state slots in the mamba SSM pool.",
         )
-        self.mamba_used_tokens = Gauge(
-            name="sglang:mamba_used_tokens",
-            documentation="Number of actively used state slots in the mamba SSM pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.mamba_used_tokens = recent_gauge(
+            "sglang:mamba_used_tokens",
+            "Number of actively used state slots in the mamba SSM pool.",
         )
 
         # =================================================================
@@ -557,41 +516,28 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Speculative decoding
         # =================================================================
-        self.spec_accept_length = Gauge(
-            name="sglang:spec_accept_length",
-            documentation="Mean acceptance length of speculative decoding (accepted drafts + bonus token per forward).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_accept_length = recent_gauge(
+            "sglang:spec_accept_length",
+            "Mean acceptance length of speculative decoding (accepted drafts + bonus token per forward).",
         )
-        self.spec_accept_rate = Gauge(
-            name="sglang:spec_accept_rate",
-            documentation="Speculative acceptance rate (`accepted drafts / proposed drafts` in batch).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_accept_rate = recent_gauge(
+            "sglang:spec_accept_rate",
+            "Speculative acceptance rate (`accepted drafts / proposed drafts` in batch).",
         )
-        self.spec_cap_length = Gauge(
-            name="sglang:spec_cap_length",
-            documentation="Mean DSpark confidence-scheduled verify window per verify step, incl the bonus slot (0 when no cap is scheduled).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_cap_length = recent_gauge(
+            "sglang:spec_cap_length",
+            "Mean DSpark confidence-scheduled verify window per verify step, incl the bonus slot (0 when no cap is scheduled).",
         )
-        self.spec_block_accept_length = Gauge(
-            name="sglang:spec_block_accept_length",
-            documentation="Mean uncapped full-block accept length per verify step (accept + cap-trimmed drafts; exact only in DSpark cap-accept mode).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_block_accept_length = recent_gauge(
+            "sglang:spec_block_accept_length",
+            "Mean uncapped full-block accept length per verify step (accept + cap-trimmed drafts; exact only in DSpark cap-accept mode).",
         )
-        self.spec_num_steps = Gauge(
-            name="sglang:spec_num_steps",
-            documentation="Currently active speculative_num_steps.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_num_steps = recent_gauge(
+            "sglang:spec_num_steps", "Currently active speculative_num_steps."
         )
-        self.spec_num_draft_tokens = Gauge(
-            name="sglang:spec_num_draft_tokens",
-            documentation="Currently active speculative_num_draft_tokens (decouples from steps under topk>1).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.spec_num_draft_tokens = recent_gauge(
+            "sglang:spec_num_draft_tokens",
+            "Currently active speculative_num_draft_tokens (decouples from steps under topk>1).",
         )
 
         # =================================================================
@@ -609,23 +555,18 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             documentation="Total number of retracted requests.",
             labelnames=labels.keys(),
         )
-        self.num_retracted_input_tokens_total = Counter(
-            name="sglang:num_retracted_input_tokens_total",
-            documentation="Total number of retracted input tokens.",
-            labelnames=labels.keys(),
+        self.num_retracted_input_tokens_total = counter(
+            "sglang:num_retracted_input_tokens_total",
+            "Total number of retracted input tokens.",
         )
-        self.num_retracted_output_tokens_total = Counter(
-            name="sglang:num_retracted_output_tokens_total",
-            documentation="Total number of retracted output tokens.",
-            labelnames=labels.keys(),
+        self.num_retracted_output_tokens_total = counter(
+            "sglang:num_retracted_output_tokens_total",
+            "Total number of retracted output tokens.",
         )
-        self.num_retraction_aborted_reqs_total = Counter(
-            name="sglang:num_retraction_aborted_requests_total",
-            documentation=(
-                "Total number of requests that a retraction aborted with HTTP "
-                "503: no KV backup or recompute can resume them."
-            ),
-            labelnames=labels.keys(),
+        self.num_retraction_aborted_reqs_total = counter(
+            "sglang:num_retraction_aborted_requests_total",
+            "Total number of requests that a retraction aborted with HTTP "
+            "503: no KV backup or recompute can resume them.",
         )
         self.num_paused_reqs = Gauge(
             name="sglang:num_paused_reqs",
@@ -636,61 +577,43 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # PD disaggregation
         # =================================================================
-        self.num_prefill_bootstrap_queue_reqs = Gauge(
-            name="sglang:num_prefill_bootstrap_queue_reqs",
-            documentation="The number of requests in the prefill bootstrap queue.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_prefill_bootstrap_queue_reqs = recent_gauge(
+            "sglang:num_prefill_bootstrap_queue_reqs",
+            "The number of requests in the prefill bootstrap queue.",
         )
-        self.num_prefill_inflight_queue_reqs = Gauge(
-            name="sglang:num_prefill_inflight_queue_reqs",
-            documentation="The number of requests in the prefill inflight queue.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_prefill_inflight_queue_reqs = recent_gauge(
+            "sglang:num_prefill_inflight_queue_reqs",
+            "The number of requests in the prefill inflight queue.",
         )
-        self.num_prefill_bootstrap_reserved_reqs = Gauge(
-            name="sglang:num_prefill_bootstrap_reserved_reqs",
-            documentation="The number of prefill bootstrap requests decode has "
+        self.num_prefill_bootstrap_reserved_reqs = recent_gauge(
+            "sglang:num_prefill_bootstrap_reserved_reqs",
+            "The number of prefill bootstrap requests decode has "
             "reserved KV for, waiting on a prefill metadata buffer.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
         )
-        self.scheduler_iterations = Counter(
-            name="sglang:scheduler_iterations_total",
-            documentation="Cumulative number of scheduler loop iterations.",
-            labelnames=labels.keys(),
+        self.scheduler_iterations = counter(
+            "sglang:scheduler_iterations_total",
+            "Cumulative number of scheduler loop iterations.",
         )
-        self.num_decode_prealloc_queue_reqs = Gauge(
-            name="sglang:num_decode_prealloc_queue_reqs",
-            documentation="The number of requests in the decode prealloc queue.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_decode_prealloc_queue_reqs = recent_gauge(
+            "sglang:num_decode_prealloc_queue_reqs",
+            "The number of requests in the decode prealloc queue.",
         )
-        self.num_decode_transfer_queue_reqs = Gauge(
-            name="sglang:num_decode_transfer_queue_reqs",
-            documentation="The number of requests in the decode transfer queue.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_decode_transfer_queue_reqs = recent_gauge(
+            "sglang:num_decode_transfer_queue_reqs",
+            "The number of requests in the decode transfer queue.",
         )
-        self.num_decode_host_receive_queue_reqs = Gauge(
-            name="sglang:num_decode_host_receive_queue_reqs",
-            documentation="Requests in the decode transfer queue receiving into host memory or waiting for device admission.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_decode_host_receive_queue_reqs = recent_gauge(
+            "sglang:num_decode_host_receive_queue_reqs",
+            "Requests in the decode transfer queue receiving into host memory or waiting for device admission.",
         )
-        self.num_decode_host_receive_reqs = Counter(
-            name="sglang:num_decode_host_receive_reqs_total",
-            documentation="Total requests admitted to receive prefill KV in host memory.",
-            labelnames=labels.keys(),
+        self.num_decode_host_receive_reqs = counter(
+            "sglang:num_decode_host_receive_reqs_total",
+            "Total requests admitted to receive prefill KV in host memory.",
         )
-        self.num_decode_deferred_kv_release_reqs = Gauge(
-            name="sglang:num_decode_deferred_kv_release_reqs",
-            documentation=(
-                "The number of failed decode requests whose KV allocations are "
-                "held pending transfer drain acknowledgement or timeout."
-            ),
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_decode_deferred_kv_release_reqs = recent_gauge(
+            "sglang:num_decode_deferred_kv_release_reqs",
+            "The number of failed decode requests whose KV allocations are "
+            "held pending transfer drain acknowledgement or timeout.",
         )
         self.decode_deferred_kv_release_seconds = Histogram(
             name="sglang:decode_deferred_kv_release_seconds",
@@ -729,17 +652,13 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
             buckets=(1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000),
         )
-        self.pending_prealloc_token_usage = Gauge(
-            name="sglang:pending_prealloc_token_usage",
-            documentation="The token usage for pending preallocated tokens (not preallocated yet).",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.pending_prealloc_token_usage = recent_gauge(
+            "sglang:pending_prealloc_token_usage",
+            "The token usage for pending preallocated tokens (not preallocated yet).",
         )
-        self.prealloc_full_token_usage = Gauge(
-            name="sglang:prealloc_full_token_usage",
-            documentation="Share of the full-attention KV pool held by decode requests whose KV transfer is pending (preallocated, not yet running); same capacity basis as sglang:full_token_usage.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.prealloc_full_token_usage = recent_gauge(
+            "sglang:prealloc_full_token_usage",
+            "Share of the full-attention KV pool held by decode requests whose KV transfer is pending (preallocated, not yet running); same capacity basis as sglang:full_token_usage.",
         )
         self.prealloc_window_token_usage = Gauge(
             name="sglang:prealloc_window_token_usage",
@@ -747,26 +666,20 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=window_labelnames,
             multiprocess_mode="mostrecent",
         )
-        self.prealloc_swa_token_usage = Gauge(
-            name="sglang:prealloc_swa_token_usage",
-            documentation="Share of the SWA KV pool held by decode requests whose KV transfer is pending; same capacity basis as sglang:swa_token_usage.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.prealloc_swa_token_usage = recent_gauge(
+            "sglang:prealloc_swa_token_usage",
+            "Share of the SWA KV pool held by decode requests whose KV transfer is pending; same capacity basis as sglang:swa_token_usage.",
         )
-        self.num_bootstrap_failed_reqs = Counter(
-            name="sglang:num_bootstrap_failed_reqs_total",
-            documentation="The number of bootstrap failed requests.",
-            labelnames=labels.keys(),
+        self.num_bootstrap_failed_reqs = counter(
+            "sglang:num_bootstrap_failed_reqs_total",
+            "The number of bootstrap failed requests.",
         )
-        self.num_transfer_failed_reqs = Counter(
-            name="sglang:num_transfer_failed_reqs_total",
-            documentation="The number of transfer failed requests.",
-            labelnames=labels.keys(),
+        self.num_transfer_failed_reqs = counter(
+            "sglang:num_transfer_failed_reqs_total",
+            "The number of transfer failed requests.",
         )
-        self.num_prefill_retries_total = Counter(
-            name="sglang:num_prefill_retries_total",
-            documentation="Total number of prefill retries.",
-            labelnames=labels.keys(),
+        self.num_prefill_retries_total = counter(
+            "sglang:num_prefill_retries_total", "Total number of prefill retries."
         )
         self.admission_lookahead_total = Counter(
             name="sglang:admission_lookahead_total",
@@ -808,38 +721,24 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Utilization
         # =================================================================
-        self.utilization = Gauge(
-            name="sglang:utilization",
-            documentation="The utilization.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
-        self.fwd_occupancy = Gauge(
-            name="sglang:fwd_occupancy",
-            documentation="Forward pass GPU occupancy percentage.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.utilization = recent_gauge("sglang:utilization", "The utilization.")
+        self.fwd_occupancy = recent_gauge(
+            "sglang:fwd_occupancy", "Forward pass GPU occupancy percentage."
         )
 
         # =================================================================
         # Scheduler policy
         # =================================================================
-        self.new_token_ratio = Gauge(
-            name="sglang:new_token_ratio",
-            documentation="The new token ratio.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.new_token_ratio = recent_gauge(
+            "sglang:new_token_ratio", "The new token ratio."
         )
 
         # =================================================================
         # CUDA graph
         # =================================================================
         # TODO maybe remove this old gauge in favor of the new counter
-        self.is_cuda_graph = Gauge(
-            name="sglang:is_cuda_graph",
-            documentation="Whether the batch is using CUDA graph.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.is_cuda_graph = recent_gauge(
+            "sglang:is_cuda_graph", "Whether the batch is using CUDA graph."
         )
         self.cuda_graph_passes_total = Counter(
             name="sglang:cuda_graph_passes_total",
@@ -851,79 +750,58 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # LoRA pool metrics (only created when LoRA is enabled)
         # =================================================================
         if self.enable_lora:
-            self.lora_pool_slots_used = Gauge(
-                name="sglang:lora_pool_slots_used",
-                documentation="Number of LoRA adapter slots currently occupied in GPU memory.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.lora_pool_slots_used = recent_gauge(
+                "sglang:lora_pool_slots_used",
+                "Number of LoRA adapter slots currently occupied in GPU memory.",
             )
-            self.lora_pool_slots_total = Gauge(
-                name="sglang:lora_pool_slots_total",
-                documentation="Total number of LoRA adapter slots available (max_device_loras).",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.lora_pool_slots_total = recent_gauge(
+                "sglang:lora_pool_slots_total",
+                "Total number of LoRA adapter slots available (max_device_loras).",
             )
-            self.lora_pool_utilization = Gauge(
-                name="sglang:lora_pool_utilization",
-                documentation="LoRA pool utilization ratio (used/total). 1.0 means pool is full.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.lora_pool_utilization = recent_gauge(
+                "sglang:lora_pool_utilization",
+                "LoRA pool utilization ratio (used/total). 1.0 means pool is full.",
             )
 
         # =================================================================
         # HiCache metrics (only created when hierarchical cache is enabled)
         # =================================================================
         if self.enable_hierarchical_cache:
-            self.hicache_host_used_tokens = Gauge(
-                name="sglang:hicache_host_used_tokens",
-                documentation="Number of tokens currently used in the host KV cache.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.hicache_host_used_tokens = recent_gauge(
+                "sglang:hicache_host_used_tokens",
+                "Number of tokens currently used in the host KV cache.",
             )
-            self.hicache_host_total_tokens = Gauge(
-                name="sglang:hicache_host_total_tokens",
-                documentation="Total capacity of the host KV cache in tokens.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.hicache_host_total_tokens = recent_gauge(
+                "sglang:hicache_host_total_tokens",
+                "Total capacity of the host KV cache in tokens.",
             )
-            self.hicache_host_mamba_used_states = Gauge(
-                name="sglang:hicache_host_mamba_used_states",
-                documentation="Number of state slots currently used in the host Mamba cache (hybrid-SSM models only).",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.hicache_host_mamba_used_states = recent_gauge(
+                "sglang:hicache_host_mamba_used_states",
+                "Number of state slots currently used in the host Mamba cache (hybrid-SSM models only).",
             )
-            self.hicache_host_mamba_total_states = Gauge(
-                name="sglang:hicache_host_mamba_total_states",
-                documentation="Total capacity of the host Mamba cache in state slots (hybrid-SSM models only).",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.hicache_host_mamba_total_states = recent_gauge(
+                "sglang:hicache_host_mamba_total_states",
+                "Total capacity of the host Mamba cache in state slots (hybrid-SSM models only).",
             )
 
         # =================================================================
         # Streaming session metrics (only created when streaming sessions are enabled)
         # =================================================================
         if self.enable_streaming_session:
-            self.num_streaming_sessions = Gauge(
-                name="sglang:num_streaming_sessions",
-                documentation="The number of streaming sessions.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.num_streaming_sessions = recent_gauge(
+                "sglang:num_streaming_sessions", "The number of streaming sessions."
             )
-            self.streaming_session_held_tokens = Gauge(
-                name="sglang:streaming_session_held_tokens",
-                documentation="The number of KV tokens currently held by streaming session slots.",
-                labelnames=labels.keys(),
-                multiprocess_mode="mostrecent",
+            self.streaming_session_held_tokens = recent_gauge(
+                "sglang:streaming_session_held_tokens",
+                "The number of KV tokens currently held by streaming session slots.",
             )
 
         # =================================================================
         # Routing key metrics
         # =================================================================
-        self.num_unique_running_routing_keys = Gauge(
-            name="sglang:num_unique_running_routing_keys",
-            documentation="Number of unique routing keys in running batch.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_unique_running_routing_keys = recent_gauge(
+            "sglang:num_unique_running_routing_keys",
+            "Number of unique routing keys in running batch.",
         )
         self.routing_key_running_req_count = GaugeHistogram(
             name="sglang:routing_key_running_req_count",
@@ -1026,25 +904,17 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 240,
             ],
         )
-        self.num_grammar_cache_hit = Counter(
-            name="sglang:num_grammar_cache_hit_total",
-            documentation="Number of grammar cache hits.",
-            labelnames=labels.keys(),
+        self.num_grammar_cache_hit = counter(
+            "sglang:num_grammar_cache_hit_total", "Number of grammar cache hits."
         )
-        self.num_grammar_aborted = Counter(
-            name="sglang:num_grammar_aborted_total",
-            documentation="Number of grammar aborted requests.",
-            labelnames=labels.keys(),
+        self.num_grammar_aborted = counter(
+            "sglang:num_grammar_aborted_total", "Number of grammar aborted requests."
         )
-        self.num_grammar_timeout = Counter(
-            name="sglang:num_grammar_timeout_total",
-            documentation="Number of grammar timeouts.",
-            labelnames=labels.keys(),
+        self.num_grammar_timeout = counter(
+            "sglang:num_grammar_timeout_total", "Number of grammar timeouts."
         )
-        self.num_grammar_total = Counter(
-            name="sglang:num_grammar_total",
-            documentation="Number of the total grammar requests.",
-            labelnames=labels.keys(),
+        self.num_grammar_total = counter(
+            "sglang:num_grammar_total", "Number of the total grammar requests."
         )
         self.grammar_schema_count = Histogram(
             name="sglang:grammar_schema_count",
@@ -1147,14 +1017,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=list(labels.keys()) + ["mode"],
         )
-        self.realtime_spec_verify_calls_total = Counter(
-            name="sglang:realtime_spec_verify_calls_total",
-            documentation=(
-                "Request rows verified by speculative decoding, counted on every "
-                "decode pass (sglang:spec_verify_calls_total counts them when a "
-                "request finishes)."
-            ),
-            labelnames=labels.keys(),
+        self.realtime_spec_verify_calls_total = counter(
+            "sglang:realtime_spec_verify_calls_total",
+            "Request rows verified by speculative decoding, counted on every "
+            "decode pass (sglang:spec_verify_calls_total counts them when a "
+            "request finishes).",
         )
         self.prefill_effective_tokens_total = Counter(
             name="sglang:prefill_effective_tokens_total",
@@ -1178,19 +1045,13 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=list(labels.keys()) + ["category"],
         )
-        self.scheduler_idle_seconds_total = Counter(
-            name="sglang:scheduler_idle_seconds_total",
-            documentation=(
-                "Total wall time while the scheduler has no runnable or queued work."
-            ),
-            labelnames=labels.keys(),
+        self.scheduler_idle_seconds_total = counter(
+            "sglang:scheduler_idle_seconds_total",
+            "Total wall time while the scheduler has no runnable or queued work.",
         )
-        self.scheduler_process_cpu_seconds_total = Counter(
-            name="sglang:scheduler_process_cpu_seconds_total",
-            documentation=(
-                "Total CPU time consumed by the scheduler process across all threads."
-            ),
-            labelnames=labels.keys(),
+        self.scheduler_process_cpu_seconds_total = counter(
+            "sglang:scheduler_process_cpu_seconds_total",
+            "Total CPU time consumed by the scheduler process across all threads.",
         )
         self.scheduler_stage_seconds_total = Counter(
             name="sglang:scheduler_stage_seconds_total",
@@ -1208,29 +1069,20 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             self.scheduler_stage_seconds_total.labels(
                 **labels, category=category, forward_overlap=FORWARD_OVERLAP_NONE
             )
-        self.estimated_flops_per_gpu_total = Counter(
-            name="sglang:estimated_flops_per_gpu_total",
-            documentation=(
-                "Estimated number of floating point operations per GPU "
-                "(for Model FLOPs Utilization calculations)."
-            ),
-            labelnames=labels.keys(),
+        self.estimated_flops_per_gpu_total = counter(
+            "sglang:estimated_flops_per_gpu_total",
+            "Estimated number of floating point operations per GPU "
+            "(for Model FLOPs Utilization calculations).",
         )
-        self.estimated_read_bytes_per_gpu_total = Counter(
-            name="sglang:estimated_read_bytes_per_gpu_total",
-            documentation=(
-                "Estimated number of bytes read from memory per GPU "
-                "(for Model FLOPs Utilization calculations)."
-            ),
-            labelnames=labels.keys(),
+        self.estimated_read_bytes_per_gpu_total = counter(
+            "sglang:estimated_read_bytes_per_gpu_total",
+            "Estimated number of bytes read from memory per GPU "
+            "(for Model FLOPs Utilization calculations).",
         )
-        self.estimated_write_bytes_per_gpu_total = Counter(
-            name="sglang:estimated_write_bytes_per_gpu_total",
-            documentation=(
-                "Estimated number of bytes written to memory per GPU "
-                "(for Model FLOPs Utilization calculations)."
-            ),
-            labelnames=labels.keys(),
+        self.estimated_write_bytes_per_gpu_total = counter(
+            "sglang:estimated_write_bytes_per_gpu_total",
+            "Estimated number of bytes written to memory per GPU "
+            "(for Model FLOPs Utilization calculations).",
         )
 
         self.dp_cooperation_realtime_tokens_total = Counter(
@@ -1405,11 +1257,9 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         # =================================================================
         # Constants (set once at startup via emit_constants)
         # =================================================================
-        self.max_total_num_tokens = Gauge(
-            name="sglang:max_total_num_tokens",
-            documentation="Maximum total number of tokens in the KV cache pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.max_total_num_tokens = recent_gauge(
+            "sglang:max_total_num_tokens",
+            "Maximum total number of tokens in the KV cache pool.",
         )
         self.max_total_num_tokens_window = Gauge(
             name="sglang:max_total_num_tokens_window",
@@ -1417,23 +1267,16 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=window_labelnames,
             multiprocess_mode="mostrecent",
         )
-        self.max_total_num_tokens_swa = Gauge(
-            name="sglang:max_total_num_tokens_swa",
-            documentation="Maximum total number of tokens in the SWA KV cache pool.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.max_total_num_tokens_swa = recent_gauge(
+            "sglang:max_total_num_tokens_swa",
+            "Maximum total number of tokens in the SWA KV cache pool.",
         )
-        self.weight_memory_usage_gb = Gauge(
-            name="sglang:weight_memory_usage_gb",
-            documentation="Memory used by model weights in GB.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.weight_memory_usage_gb = recent_gauge(
+            "sglang:weight_memory_usage_gb", "Memory used by model weights in GB."
         )
-        self.kv_cache_memory_usage_gb = Gauge(
-            name="sglang:kv_cache_memory_usage_gb",
-            documentation="Memory used by the KV cache pools in GB.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.kv_cache_memory_usage_gb = recent_gauge(
+            "sglang:kv_cache_memory_usage_gb",
+            "Memory used by the KV cache pools in GB.",
         )
         self.graph_memory_usage_gb = Gauge(
             name="sglang:graph_memory_usage_gb",
@@ -1441,35 +1284,18 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=list(labels.keys()) + ["phase"],
             multiprocess_mode="mostrecent",
         )
-        self.max_running_requests_under_SLO = Gauge(
-            name="sglang:max_running_requests_under_SLO",
-            documentation="The maximum number of running requests under SLO.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.max_running_requests_under_SLO = recent_gauge(
+            "sglang:max_running_requests_under_SLO",
+            "The maximum number of running requests under SLO.",
         )
-        self.page_size = Gauge(
-            name="sglang:page_size",
-            documentation="KV cache page size in tokens.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.page_size = recent_gauge(
+            "sglang:page_size", "KV cache page size in tokens."
         )
-        self.num_pages = Gauge(
-            name="sglang:num_pages",
-            documentation="Number of KV cache pages.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
-        self.context_len = Gauge(
-            name="sglang:context_len",
-            documentation="Maximum context length.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
-        )
-        self.startup_available_gpu_memory_gb = Gauge(
-            name="sglang:startup_available_gpu_memory_gb",
-            documentation="Available GPU memory in GB at startup.",
-            labelnames=labels.keys(),
-            multiprocess_mode="mostrecent",
+        self.num_pages = recent_gauge("sglang:num_pages", "Number of KV cache pages.")
+        self.context_len = recent_gauge("sglang:context_len", "Maximum context length.")
+        self.startup_available_gpu_memory_gb = recent_gauge(
+            "sglang:startup_available_gpu_memory_gb",
+            "Available GPU memory in GB at startup.",
         )
 
     @classmethod
