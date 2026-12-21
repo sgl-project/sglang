@@ -70,7 +70,7 @@ pub(super) async fn forward_request(
     duration: &Arc<RequestDurationGuard>,
 ) -> Result<HttpDispatched, ApiError> {
     let start = request_started_at;
-    let dispatched = match lowered_rpc(ctx, request)? {
+    let dispatched = match lowered_rpc(ctx, request) {
         Some(rpc) => {
             let streaming = request.streaming;
             let dispatched = dispatch(rpc, ctx, request, workers, headers, start, duration);
@@ -107,17 +107,18 @@ pub(super) async fn forward_request(
 }
 
 /// The request the router lowered, as the engines' gRPC `Generate` with
-/// `stream` set, under `--lower-openai-over-grpc`. Its body is the request:
-/// what a leg adds to the body, [`Additions`] add to the call.
-fn lowered_rpc(ctx: &AppContext, request: &PreparedRequest) -> Result<Option<Grpc>, ApiError> {
-    if !ctx.config.server.lower_openai_over_grpc || request.responder.is_none() {
-        return Ok(None);
+/// `stream` set, under `--lower-openai-over-grpc`. What a leg adds to the
+/// HTTP body, [`Additions`] add to the call.
+fn lowered_rpc(ctx: &AppContext, request: &mut PreparedRequest) -> Option<Grpc> {
+    if !ctx.config.server.lower_openai_over_grpc {
+        return None;
     }
-    let body = &request.body;
-    let rpc = crate::off_worker::run_for_body(body.len(), || serde_json::from_slice(body));
-    let mut rpc: GenerateRequest = rpc.map_err(|error| ApiError::Internal(error.into()))?;
-    rpc.stream = Some(true);
-    Ok(Some(Grpc(Arc::new(rpc))))
+    let rpc = request.lowered.as_mut()?;
+    // Unshared before the first attempt, so this copies nothing.
+    if rpc.stream != Some(true) {
+        Arc::make_mut(rpc).stream = Some(true);
+    }
+    Some(Grpc(Arc::clone(rpc)))
 }
 
 /// [`forward_request`] for a gRPC client: the engines are called with `rpc`.

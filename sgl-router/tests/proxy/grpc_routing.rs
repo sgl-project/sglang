@@ -4,7 +4,8 @@
 //! Native gRPC: each RPC is routed like its HTTP route and sent to the
 //! engine's own RPC.
 
-use crate::common::cache_aware_fixture::{self, MODEL};
+use crate::common::cache_aware_fixture::{self, openai_router, MODEL};
+use crate::common::mock_worker::MockWorker;
 use crate::common::streaming::{collect_body, parse_sse_data};
 use axum::http::{Request as HttpRequest, Response as HttpResponse};
 use futures::future::{ready, BoxFuture, Ready};
@@ -1012,6 +1013,59 @@ async fn an_engine_rejection_of_a_lowered_completion_keeps_its_status() {
         assert_eq!(status, 503);
         let response: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(response["message"], "engine failed");
+    }
+}
+
+/// The typed request sent over gRPC is the body sent over HTTP, apart from
+/// what each call adds: the router's rid and the forced `stream`.
+#[tokio::test]
+async fn a_lowered_request_is_the_same_over_grpc_and_http() {
+    fn comparable(mut request: Value) -> Value {
+        fn drop_nulls(value: &mut Value) {
+            match value {
+                Value::Object(fields) => {
+                    fields.retain(|_, value| !value.is_null());
+                    fields.values_mut().for_each(drop_nulls);
+                }
+                Value::Array(items) => items.iter_mut().for_each(drop_nulls),
+                _ => {}
+            }
+        }
+        drop_nulls(&mut request);
+        let fields = request.as_object_mut().unwrap();
+        fields.remove("rid");
+        fields.remove("stream");
+        request
+    }
+    let tool =
+        json!({"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}});
+    for body in [
+        json!({"model": MODEL, "prompt": "hi", "max_tokens": 7, "temperature": 0.3, "stop": ["a", "b"],
+               "seed": 42, "n": 2, "logit_bias": {"5": 1.5}, "regex": "a+", "stream": true}),
+        json!({"model": MODEL, "prompt": ["hi", "yo"], "stop": "x"}),
+        json!({"model": MODEL, "prompt": [1, 2, 3], "max_tokens": 1}),
+        json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "tools": [tool]}),
+    ] {
+        let chat = body.get("messages").is_some();
+        let uri = ["/v1/completions", "/v1/chat/completions"][usize::from(chat)];
+        let http = MockWorker::start(vec![]).await;
+        let request = HttpRequest::post(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let app = openai_router(&[(&http, WorkerMode::Plain)]);
+        assert_eq!(app.oneshot(request).await.unwrap().status(), 200);
+
+        let (status, _, typed) =
+            lowered_completion(Default::default(), vec![frame("ok", true)], body.clone()).await;
+
+        assert_eq!(status, 200, "{body}");
+        let typed = serde_json::to_value(typed).unwrap();
+        assert_eq!(
+            comparable(typed),
+            comparable(http.captured_json().await),
+            "{body}"
+        );
     }
 }
 

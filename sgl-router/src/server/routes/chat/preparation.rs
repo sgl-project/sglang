@@ -25,6 +25,7 @@ use bytes::Bytes;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Number, Value};
+use sglang_api_types::api::v1::{token_ids_or_list, TokenIds, TokenIdsList, TokenIdsOrList};
 use sglang_processor::openai::{
     has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
     OpenAiSettings, Responder, ROUTING_KEY_HEADER,
@@ -302,6 +303,8 @@ pub(super) struct PreparedRequest {
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
+    /// The typed request `responder` answers, as `body` carries it.
+    pub(super) lowered: Option<Arc<GenerateRequest>>,
     pub(super) prefill_metadata: PrefillMetadata,
 }
 
@@ -345,17 +348,17 @@ impl Preprocessor {
         let with_defaults = append_fields(&body, &defaults).unwrap_or_else(|| body.clone());
         let lowered = self
             .lower_openai(openai_settings, path, &model, headers, &with_defaults)
-            .and_then(|(generate, responder)| {
+            .and_then(|(lowered, responder)| {
                 let generate =
-                    serde_json::to_value(generate).map_err(|_| "generate_serialization")?;
-                Ok((generate, responder))
+                    serde_json::to_value(&lowered).map_err(|_| "generate_serialization")?;
+                Ok((generate, lowered, responder))
             });
         self.metrics
             .record_openai_route(&model.0, lowered.as_ref().err().copied());
         if let (true, Err(reason)) = (strict_lowering, &lowered) {
             return Err(ApiError::OpenAiLowering(reason));
         }
-        if let Ok((mut generate, responder)) = lowered {
+        if let Ok((mut generate, mut lowered, responder)) = lowered {
             // Null fields are `GenerateReqInput`'s defaults; dropping them keeps the
             // router's own `routed_dp_rank` and bootstrap fields from duplicating keys.
             if let Value::Object(fields) = &mut generate {
@@ -365,10 +368,17 @@ impl Preprocessor {
                 self.metrics
                     .record_input_ids_forwarding(&model.0, InputIdsForwarding::Forwarded);
             }
+            let prepared = self.generate_value(model, generate, None)?;
+            // The typed request takes the token ids the body got in place of its text.
+            let ids = prepared.parsed_body.as_ref().map(|body| &body["input_ids"]);
+            if let (Some(_), Some(ids)) = (&lowered.text, ids.and_then(typed_input_ids)) {
+                (lowered.text, lowered.input_ids) = (None, Some(ids));
+            }
             return Ok(PreparedRequest {
                 responder: Some(responder),
+                lowered: Some(Arc::new(lowered)),
                 media: fields.media,
-                ..self.generate_value(model, generate, None)?
+                ..prepared
             });
         }
         // Router-rendered `input_ids` go only into chat; completions are forwarded as sent.
@@ -421,6 +431,7 @@ impl Preprocessor {
             parsed_body,
             sampling_defaults,
             responder: None,
+            lowered: None,
             prefill_metadata: PrefillMetadata {
                 routed_experts_start: merges_routed_experts
                     .then(|| fields.routed_experts_start_len.unwrap_or(0)),
@@ -538,6 +549,7 @@ impl Preprocessor {
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
+            lowered: None,
             prefill_metadata: PrefillMetadata::default(),
         })
     }
@@ -666,6 +678,7 @@ impl Preprocessor {
             forwarding_booked: false,
             engine_body: None,
             responder: None,
+            lowered: None,
             prefill_metadata: PrefillMetadata::default(),
             parsed_body: None,
             cache_namespace: CacheNamespace::default(),
@@ -724,6 +737,7 @@ impl PreparedRequest {
             parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
+            lowered: None,
             prefill_metadata: PrefillMetadata::default(),
         }
     }
@@ -835,6 +849,26 @@ impl PreparedRequest {
         }
         Ok(body)
     }
+}
+
+/// A `/generate` body's `input_ids`, one prompt's or a batch's, as the typed request's.
+fn typed_input_ids(ids: &Value) -> Option<TokenIdsOrList> {
+    let row = |row: &Value| {
+        let ids = row
+            .as_array()?
+            .iter()
+            .map(Value::as_i64)
+            .collect::<Option<_>>()?;
+        Some(TokenIds { ids })
+    };
+    let rows = ids.as_array()?;
+    let value = if rows.first().is_some_and(Value::is_array) {
+        let items = rows.iter().map(row).collect::<Option<_>>()?;
+        token_ids_or_list::Value::Many(TokenIdsList { items })
+    } else {
+        token_ids_or_list::Value::One(row(ids)?)
+    };
+    Some(TokenIdsOrList { value: Some(value) })
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

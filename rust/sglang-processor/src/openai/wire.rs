@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 use sglang_api_types::api::v1::{
-    ErrorBody, FinishReason, GenerateMetaInfo, GenerateResponse, GenerateStreamError, finish_reason,
+    ErrorBody, FinishReason, GenerateMetaInfo, GenerateResponse, GenerateStreamError,
+    LogprobEntries, finish_reason,
 };
 
 use crate::py::python_json;
@@ -426,16 +427,16 @@ fn join_frames(
             &mut meta.output_token_ids_logprobs,
         );
     }
-    meta.input_token_logprobs = meta
-        .input_token_logprobs
-        .take()
-        .or(earlier.input_token_logprobs);
+    let unlisted =
+        |logprobs: &Option<LogprobEntries>| logprobs.as_ref().is_none_or(|l| l.entries.is_empty());
+    if unlisted(&meta.input_token_logprobs) && !unlisted(&earlier.input_token_logprobs) {
+        meta.input_token_logprobs = earlier.input_token_logprobs;
+    }
     keep_earlier(earlier.input_top_logprobs, &mut meta.input_top_logprobs);
     keep_earlier(
         earlier.input_token_ids_logprobs,
         &mut meta.input_token_ids_logprobs,
     );
-    keep_earlier(earlier.hidden_states, &mut meta.hidden_states);
     later
 }
 
@@ -447,7 +448,7 @@ fn keep_earlier<T>(earlier: Vec<T>, later: &mut Vec<T>) {
 
 #[cfg(test)]
 mod tests {
-    use sglang_api_types::api::v1::{FinishAbort, LogprobEntries, TokenIds};
+    use sglang_api_types::api::v1::{FinishAbort, TokenIds};
 
     use super::*;
 
@@ -513,7 +514,11 @@ mod tests {
             entries: vec![Default::default()],
         });
 
-        let choice = fold_stream([Ok(first), Ok(frame(0, "ab", &[1, 2], 0))], false)
+        // A later frame that lists no prompt logprobs does not clear them.
+        let mut last = frame(0, "ab", &[1, 2], 0);
+        last.meta_info.as_mut().unwrap().input_token_logprobs = Some(Default::default());
+
+        let choice = fold_stream([Ok(first), Ok(last)], false)
             .pop()
             .unwrap()
             .unwrap();
