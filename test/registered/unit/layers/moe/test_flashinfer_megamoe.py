@@ -1,6 +1,7 @@
 import importlib.util
 import sys
 import types
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -118,21 +119,11 @@ def _load_weight_binding(monkeypatch, adapter):
 
 
 def _profile_fixture(monkeypatch, *, num_tokens, world_size=1, **settings):
-    import enum
     from dataclasses import dataclass
 
     module = _load_autotune_module(monkeypatch)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    tuner = types.SimpleNamespace(
-        get_namespaced_records=lambda _: {},
-        publish_namespaced_records=lambda *_: None,
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "flashinfer.autotuner",
-        types.SimpleNamespace(AutoTuner=types.SimpleNamespace(get=lambda: tuner)),
-    )
 
     @dataclass
     class Tensors:
@@ -146,28 +137,11 @@ def _profile_fixture(monkeypatch, *, num_tokens, world_size=1, **settings):
         def num_tokens(self):
             return self.hidden_states.shape[0]
 
-    class FinalizeMode(enum.Enum):
-        AUTO = "auto"
-
-    @dataclass
-    class Config:
-        knobs: str | None = None
-        kernel_name: str = "test_backend"
-        input_norm_const: float = 1.0
-        # flashinfer's MegaMoE config carries enum fields such as finalize_mode.
-        finalize_mode: FinalizeMode = FinalizeMode.AUTO
-
     @dataclass
     class Fleet:
         max_tokens_per_rank: int = 4
         num_experts: int = 4
         token_hidden_size: int = 4
-
-    @dataclass
-    class Backend:
-        megakernel: Config
-        transformed_weights: object
-        preprocess_weights: bool = False
 
     tensors = Tensors(
         torch.ones(num_tokens, 4, dtype=torch.bfloat16),
@@ -178,7 +152,11 @@ def _profile_fixture(monkeypatch, *, num_tokens, world_size=1, **settings):
     forward = module.MegaMoeTunedForward(
         types.SimpleNamespace(world_size=world_size, rank=0, process_group=None),
         Fleet(),
-        Backend(Config(), object()),
+        types.SimpleNamespace(
+            megakernel=types.SimpleNamespace(kernel_variant="inference", knobs=None),
+            preprocess_weights=False,
+            transformed_weights=object(),
+        ),
         **settings,
     )
     calls = []
@@ -193,129 +171,153 @@ def _profile_fixture(monkeypatch, *, num_tokens, world_size=1, **settings):
     return module, forward, tensors, Mega(), calls
 
 
-@pytest.mark.parametrize("share,limit", [(False, 4), (True, 4), (True, 1)])
-def test_tuned_scratch_profiles(monkeypatch, share, limit):
+@pytest.mark.parametrize("share_scratch", [False, True])
+def test_megamoe_binds_native_tuning_results_before_forward(monkeypatch, share_scratch):
     module, forward, tensors, mega, calls = _profile_fixture(
-        monkeypatch, num_tokens=1, share_scratch=share
+        monkeypatch, num_tokens=2, share_scratch=share_scratch
     )
-    capacities = [1, 2, 4] if limit == 4 else [1]
-    events = []
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    created = {}
 
-    def tune(inputs, capacity):
+    def create_workspace(max_tokens_per_rank, **kwargs):
+        workspace = object()
+        created[max_tokens_per_rank] = (workspace, kwargs)
+        return workspace
+
+    warmed = []
+
+    def tune_workspace(inputs, capacity, *, kernel_variant):
+        assert kernel_variant == "auto"
         assert inputs.num_tokens == capacity
-        events.append(("tune", capacity))
-        return {"tile": [capacity, 64]}
-
-    def group(profiles):
-        assert profiles == [
-            {"max_tokens_per_rank": n, "knobs": {"tile": (n, 64)}} for n in capacities
-        ]
-        assert events == [("tune", n) for n in capacities]
-        events.append(("group", len(profiles)))
-        return tuple(capacities)
-
-    def separate(capacity, *, knobs):
-        assert knobs == {"tile": (capacity, 64)}
-        return capacity
-
-    forward._tune = tune
-    if share and limit > 1:
-        mega.create_workspace_group = group
-    else:
-        mega.create_workspace = separate
-    mega.warmup = lambda inputs, workspace: events.append(
-        (inputs.num_tokens, workspace)
-    )
-    with module.megamoe_autotune_context(limit, limit, managed=False):
-        forward(mega, tensors)
-    assert [e for e in events if isinstance(e[0], int)] == [(n, n) for n in capacities]
-    assert forward._profile_capacities == tuple(capacities)
-    assert calls[0][1] == 1
-
-
-def test_group_warmup_failure_releases_all_handles(monkeypatch):
-    module, forward, tensors, mega, _ = _profile_fixture(
-        monkeypatch, num_tokens=1, share_scratch=True
-    )
-    released = []
-    handles = [
-        types.SimpleNamespace(destroy=lambda n=n: released.append(n)) for n in (1, 2)
-    ]
-    forward._tune = lambda *_: {"tile_n": 64}
-    mega.create_workspace_group = lambda _: handles
-
-    def fail(*args, **kwargs):
-        raise RuntimeError("warmup failed")
-
-    mega.warmup = fail
-    with module.megamoe_autotune_context(1, 2, managed=False):
-        with pytest.raises(RuntimeError, match="warmup failed"):
-            forward(mega, tensors)
-    assert released == [2, 1]
-    assert not forward.workspaces
-    assert not forward._profile_capacities
-
-
-def test_untuned_decode_and_main_handles_can_share_scratch(monkeypatch):
-    _, forward, tensors, mega, calls = _profile_fixture(
-        monkeypatch,
-        num_tokens=2,
-        decode_max_tokens_per_rank=2,
-        share_scratch=True,
-    )
-    group_args = []
-    handles = (object(), object())
+        return types.SimpleNamespace(
+            kernel_variant="genphase" if capacity <= 2 else "inference",
+            knobs={"tile_n": 128},
+        )
 
     def create_workspace_group(profiles):
-        group_args.append(profiles)
-        return handles
+        assert share_scratch
+        return tuple(create_workspace(**profile) for profile in profiles)
 
+    mega.tune_workspace = tune_workspace
+    mega.create_workspace = create_workspace
     mega.create_workspace_group = create_workspace_group
-    dp = types.ModuleType("sglang.srt.layers.dp_attention")
-    dp.get_is_extend_in_batch = lambda: False
-    monkeypatch.setitem(sys.modules, "sglang.srt.layers.dp_attention", dp)
+
+    def warmup(inputs, *, workspace):
+        torch.testing.assert_close(inputs.hidden_states, tensors.hidden_states[:1])
+        torch.testing.assert_close(inputs.topk_ids, tensors.topk_ids[:1])
+        torch.testing.assert_close(inputs.topk_weights, tensors.topk_weights[:1])
+        assert inputs.fc1_alpha is tensors.fc1_alpha
+        warmed.append(workspace)
+
+    mega.warmup = warmup
+
+    with module.megamoe_autotune_context(
+        decode_num_tokens=2, prefill_num_tokens=4, managed=False
+    ):
+        forward(mega, tensors)
+
+    assert [created[capacity][1] for capacity in (1, 2, 4)] == [
+        {"kernel_variant": "genphase", "knobs": {"tile_n": 128}},
+        {"kernel_variant": "genphase", "knobs": {"tile_n": 128}},
+        {"kernel_variant": "inference", "knobs": {"tile_n": 128}},
+    ]
+    assert warmed == [created[capacity][0] for capacity in (1, 2, 4)]
+    assert calls[-1][1] is created[2][0]
     forward(mega, tensors)
-    dp.get_is_extend_in_batch = lambda: True
-    forward(mega, tensors)
-
-    assert group_args == [[{"max_tokens_per_rank": 2}, {"max_tokens_per_rank": 4}]]
-    assert [workspace for _, workspace in calls] == list(handles)
+    assert calls[-1][1] is created[2][0]
 
 
-@pytest.mark.parametrize("failure", ["warmup", "get_tuned_knobs"])
-def test_megamoe_tuning_failure_destroys_temporary_layer(monkeypatch, failure):
-    _, forward, tensors, _, _ = _profile_fixture(monkeypatch, num_tokens=1)
-    events = []
+def test_megamoe_keeps_retained_knob_tuning(monkeypatch):
+    module, forward, tensors, mega, _ = _profile_fixture(monkeypatch, num_tokens=2)
 
-    class Mega:
-        def __init__(self, **kwargs):
-            pass
+    @dataclass
+    class RetainedConfig:
+        knobs: str | None = None
+
+    @dataclass
+    class Backend:
+        megakernel: RetainedConfig
+
+    forward.backend = Backend(RetainedConfig())
+    calls = []
+
+    class Temporary:
+        def __init__(self, *, bootstrap, fleet_params, weights, backend):
+            assert backend.megakernel.knobs == "auto"
+            assert weights is None
+            calls.append(("create", fleet_params.max_tokens_per_rank))
 
         def warmup(self, inputs):
-            events.append("warmup")
-            if failure == "warmup":
-                raise RuntimeError(failure)
+            calls.append(("warmup", inputs.num_tokens))
 
         def get_tuned_knobs(self):
-            events.append("get_tuned_knobs")
-            raise RuntimeError(failure)
+            return {"tile_n": 128}
 
         def destroy(self):
-            events.append("destroy")
+            calls.append(("destroy",))
 
-    fake_moe = types.ModuleType("flashinfer.moe_ep")
-    fake_moe.MoEEpMegaLayer = Mega
-    monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
-    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe)
+    moe_ep = types.ModuleType("flashinfer.moe_ep")
+    moe_ep.MoEEpMegaLayer = Temporary
+    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", moe_ep)
 
-    with pytest.raises(RuntimeError, match=failure):
-        forward._tune(tensors, capacity=1)
+    from flashinfer.autotuner import AutoTuner
 
-    assert events == (
-        ["warmup", "destroy"]
-        if failure == "warmup"
-        else ["warmup", "get_tuned_knobs", "destroy"]
+    namespaced_records = {}
+    tuner = types.SimpleNamespace(
+        get_namespaced_records=lambda _: {},
+        publish_namespaced_records=lambda _, records: namespaced_records.update(
+            records
+        ),
     )
+    monkeypatch.setattr(AutoTuner, "get", lambda: tuner)
+
+    with module.megamoe_autotune_context(2, 4, managed=False):
+        assert forward._profile_options(mega, tensors, 2) == {"knobs": {"tile_n": 128}}
+        assert forward._profile_options(mega, tensors, 2) == {"knobs": {"tile_n": 128}}
+    assert list(namespaced_records.values()) == [{"tile_n": 128}]
+    assert calls == [("create", 2), ("warmup", 2), ("destroy",)]
+    assert forward.backend.megakernel.knobs is None
+
+
+def test_megamoe_single_capacity_skips_scratch_group(monkeypatch):
+    _, forward, tensors, mega, _ = _profile_fixture(
+        monkeypatch, num_tokens=1, share_scratch=True
+    )
+    handle = object()
+    warmed = []
+    mega.tune_workspace = lambda inputs, capacity, *, kernel_variant: None
+    mega.create_workspace = lambda capacity: handle
+    mega.warmup = lambda inputs, *, workspace: warmed.append(workspace)
+    forward._prepare_profiles(mega, tensors, [1])
+
+    assert forward.workspaces == {1: handle}
+    assert warmed == [handle]
+
+
+@pytest.mark.parametrize("share_scratch", [False, True])
+def test_megamoe_cleans_up_prepared_handles_on_failure(monkeypatch, share_scratch):
+    _, forward, tensors, mega, _ = _profile_fixture(
+        monkeypatch, num_tokens=1, share_scratch=share_scratch
+    )
+    destroyed = []
+    mega.tune_workspace = lambda inputs, capacity, *, kernel_variant: None
+    mega.create_workspace = lambda capacity: types.SimpleNamespace(
+        capacity=capacity, destroy=lambda: destroyed.append(capacity)
+    )
+    mega.create_workspace_group = lambda profiles: tuple(
+        mega.create_workspace(profile["max_tokens_per_rank"]) for profile in profiles
+    )
+
+    def warmup(inputs, *, workspace):
+        if workspace.capacity == 2:
+            raise RuntimeError("warmup failed")
+
+    mega.warmup = warmup
+    with pytest.raises(RuntimeError, match="warmup failed"):
+        forward._prepare_profiles(mega, tensors, [1, 2, 4])
+
+    assert destroyed == ([4, 2, 1] if share_scratch else [2, 1])
+    assert not forward.workspaces
 
 
 def test_tuning_profile_key_includes_fused_shared_expert(monkeypatch):
@@ -356,6 +358,37 @@ def test_tuning_profile_key_includes_fused_shared_expert(monkeypatch):
         "intermediate_size": 256,
         "kind": "mxfp8_e4m3",
     }
+
+
+def test_untuned_decode_and_main_handles_can_share_scratch(monkeypatch):
+    _, forward, tensors, mega, calls = _profile_fixture(
+        monkeypatch,
+        num_tokens=2,
+        world_size=2,
+        decode_max_tokens_per_rank=2,
+        share_scratch=True,
+    )
+    group_args = []
+    handles = (object(), object())
+
+    def create_workspace_group(profiles):
+        group_args.append(profiles)
+        return handles
+
+    mega.create_workspace_group = create_workspace_group
+    dp = types.ModuleType("sglang.srt.layers.dp_attention")
+    dp.get_is_extend_in_batch = lambda: False
+    dp.get_dp_global_num_tokens = lambda: [2, 2]
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.dp_attention", dp)
+    forward(mega, tensors)
+    dp.get_dp_global_num_tokens = lambda: [2, 3]
+    forward(mega, tensors)
+    dp.get_dp_global_num_tokens = lambda: [2, 2]
+    dp.get_is_extend_in_batch = lambda: True
+    forward(mega, tensors)
+
+    assert group_args == [[{"max_tokens_per_rank": 2}, {"max_tokens_per_rank": 4}]]
+    assert [workspace for _, workspace in calls] == [handles[0], handles[1], handles[1]]
 
 
 def test_adapter_keeps_router_ids_int32(monkeypatch):

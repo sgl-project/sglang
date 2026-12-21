@@ -304,7 +304,18 @@ class MegaMoeTunedForward:
             raise RuntimeError("MegaMoE autotune did not return its selected knobs")
         return knobs
 
-    def _profile_knobs(self, profile_inputs, capacity: int) -> dict:
+    def _profile_options(self, mega, inputs, capacity: int) -> dict:
+        if hasattr(self.backend.megakernel, "kernel_variant"):
+            tune_workspace = getattr(mega, "tune_workspace", None)
+            if tune_workspace is None:
+                raise RuntimeError(
+                    "FlashInfer MegaMoE startup tuning requires MoEEpMegaLayer.tune_workspace"
+                )
+            config = tune_workspace(inputs, capacity, kernel_variant="auto")
+            if config is None:
+                return {}
+            return {"kernel_variant": config.kernel_variant, "knobs": config.knobs}
+
         context = _active_context
         assert context is not None
         profile_key = f"{self._geometry_key}:{capacity}"
@@ -313,39 +324,39 @@ class MegaMoeTunedForward:
             context.lookup(profile_key) if self.bootstrap.rank == 0 else None
         )
         if not _valid_knobs(knobs):
-            knobs = self._tune(profile_inputs, capacity)
+            knobs = self._tune(inputs, capacity)
             if self.bootstrap.rank == 0:
                 logger.info("MegaMoE tuned: capacity=%s, knobs=%s", capacity, knobs)
         context.publish(profile_key, knobs)
         # Restore tuple-valued knobs after AutoTuner's JSON round trip, as
         # FlashInfer's native cache loader does.
-        return {
+        knobs = {
             key: tuple(value) if isinstance(value, list) else value
             for key, value in knobs.items()
         }
+        return {"knobs": knobs}
 
     def _prepare_profiles(self, mega, tensors, capacities: list[int]) -> None:
-        num_experts = self.fleet_params.num_experts
         workspaces = {}
         profiles = []
-        share = self._share_scratch and len(capacities) > 1
+        num_experts = self.fleet_params.num_experts
+        warmup_inputs = _profile_inputs(tensors, 1, num_experts)
+        share_scratch = self._share_scratch and len(capacities) > 1
         try:
             for capacity in capacities:
                 inputs = _profile_inputs(tensors, capacity, num_experts)
-                knobs = self._profile_knobs(inputs, capacity)
-                if share:
-                    # FlashInfer 0.7.8 needs fixed knobs for the entire group.
-                    profiles.append({"max_tokens_per_rank": capacity, "knobs": knobs})
+                options = self._profile_options(mega, inputs, capacity)
+                if share_scratch:
+                    profiles.append({"max_tokens_per_rank": capacity, **options})
                 else:
-                    workspace = mega.create_workspace(capacity, knobs=knobs)
+                    workspace = mega.create_workspace(capacity, **options)
                     workspaces[capacity] = workspace
-                    mega.warmup(inputs, workspace=workspace)
-            if share:
+                    mega.warmup(warmup_inputs, workspace=workspace)
+            if share_scratch:
                 handles = _create_workspace_group(mega, profiles)
                 workspaces.update(zip(capacities, handles, strict=True))
-                for capacity, workspace in workspaces.items():
-                    inputs = _profile_inputs(tensors, capacity, num_experts)
-                    mega.warmup(inputs, workspace=workspace)
+                for workspace in workspaces.values():
+                    mega.warmup(warmup_inputs, workspace=workspace)
         except Exception:
             for workspace in reversed(workspaces.values()):
                 workspace.destroy()
