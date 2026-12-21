@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
-
 from sglang.srt.hardware_backend.npu.attention import (
     selective_kv_restore as restore_module,
 )
@@ -71,7 +70,7 @@ class TestSelectiveKVRestore(CustomTestCase):
     def state(self, device_slots, tag, groups=None, prefix_start=4, host_rows=None):
         return restore_module.SelectiveKVRestore(
             self.controller,
-            {0: range(0, 2), 2: range(2, 3)} if groups is None else groups,
+            {0: range(2), 2: range(2, 3)} if groups is None else groups,
             prefix_start=prefix_start,
             host_rows=torch.tensor(
                 [11, 12, 13, 14] if host_rows is None else host_rows,
@@ -82,12 +81,45 @@ class TestSelectiveKVRestore(CustomTestCase):
         )
 
     def test_load_back_transfers_hands_the_host_lock_to_the_request(self):
+        from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
         from sglang.srt.mem_cache.base_prefix_cache import InitLoadBackParams
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.common import discard_unadmitted_restore
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.test.tree_slots import tree_slots_of
 
         # Exercise native admission and capacity checking with a four-row FULL hit.
-        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        kv_pool = MHATokenToKVPool(
+            size=8,
+            page_size=2,
+            dtype=torch.float16,
+            head_num=1,
+            head_dim=8,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        allocator = TokenToKVPoolAllocator(
+            size=8,
+            dtype=torch.float16,
+            device="cpu",
+            kvcache=kv_pool,
+            need_sort=False,
+        )
+        req_pool = ReqToTokenPool(
+            size=2, row_width=8, device="cpu", enable_memory_saver=False
+        )
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=req_pool,
+                token_to_kv_pool_allocator=allocator,
+                page_size=2,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+            )
+        )
         cache.cache_controller = self.controller
         cache.linker = cache.buffer_pipeline = None
         cache.load_back_threshold = 2
@@ -148,13 +180,15 @@ class TestSelectiveKVRestore(CustomTestCase):
         cache.dec_host_lock_ref.assert_called_once_with(2, "pin")
 
         cache.token_to_kv_pool_allocator.free.reset_mock()
-        with patch.object(
-            self.controller.l2_transfer_engine,
-            "submit_host_to_device",
-            side_effect=RuntimeError("transfer failed"),
+        with (
+            patch.object(
+                self.controller.l2_transfer_engine,
+                "submit_host_to_device",
+                side_effect=RuntimeError("transfer failed"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "transfer failed"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "transfer failed"):
-                cache.init_load_back(params)
+            cache.init_load_back(params)
         cache.token_to_kv_pool_allocator.free.assert_called_once_with(slots)
         self.assertIsNone(req.selective_kv_restore)
         self.assertEqual(cache.dec_lock_ref.call_count, 2)

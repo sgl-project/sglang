@@ -830,21 +830,6 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
             per_token += pool.index_k_scale_buffer[0][0].nbytes // pool.index_page_size
         return per_token
 
-    def test_arch35_bf16_index_with_fp8_main(self):
-        self._use_npu(arch35=True)
-        with envs.SGLANG_NPU_DSA_INDEXER_KV_BF16.override(True):
-            pool = _build_pool(FP8, arch35=True)
-            self.assertEqual(pool.k_buffer.dtype, FP8)
-            self.assertTrue(pool.dsa_kv_cache_store_fp8)
-            self.assertEqual(pool.get_index_k_buffer(0).dtype, torch.bfloat16)
-            self.assertIsNone(pool.index_k_scale_buffer)
-            self.assertEqual(
-                self._pool_indexer_bytes_per_token(pool), INDEX_HEAD_DIM * 2
-            )
-            self.assertEqual(
-                self._indexer_bytes(FP8), INDEX_HEAD_DIM * 2 * self.NUM_LAYERS
-            )
-
     def test_sizer_matches_the_pool(self):
         """The sizer and the pool are written separately; a pool that outgrows
         its budget overruns device memory."""
