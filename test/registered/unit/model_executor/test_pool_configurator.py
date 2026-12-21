@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.runtime_context import (
     get_parallel,
@@ -95,35 +97,6 @@ class TestDefaultConfigurator(CustomTestCase):
 
 class TestHybridSWAConfigurator(CustomTestCase):
     """Hybrid SWA: full/swa split, ratio, memory invariant."""
-
-    def test_dspark_hybrid_draft_charges_window_layers_separately(self):
-        from sglang.srt.model_executor import pool_configurator as pool
-
-        draft = SimpleNamespace(
-            hf_config=SimpleNamespace(
-                architectures=["InklingForConditionalGenerationMTP"]
-            ),
-            full_attention_layer_ids=[2],
-            swa_attention_layer_ids=[0, 1, 3, 4],
-        )
-        kvc = SimpleNamespace(
-            spec_algorithm=SimpleNamespace(is_dspark=lambda: True),
-            spec_aux_config=SimpleNamespace(
-                draft_model_config=draft, dflash_draft_num_layers=5
-            ),
-            dflash_draft_loc_space_scale=1,
-        )
-        knob = pool.envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET
-        with (
-            patch.object(pool, "_is_hip", True),
-            patch.object(knob, "get", return_value=True),
-        ):
-            self.assertEqual(pool._dspark_hybrid_draft_swa_cell_size(kvc, 2560), 2048)
-            kvc.dflash_draft_loc_space_scale = 2
-            self.assertEqual(pool._dspark_hybrid_draft_swa_cell_size(kvc, 2560), 0)
-            kvc.dflash_draft_loc_space_scale = 1
-            draft.swa_attention_layer_ids = [0, 1, 2, 4]
-            self.assertEqual(pool._dspark_hybrid_draft_swa_cell_size(kvc, 2560), 0)
 
     def _make_swa_runner(
         self,
@@ -1096,6 +1069,481 @@ class TestDflashDraftKvBudget(CustomTestCase):
             return config.full_max_total_num_tokens
 
         self.assertLess(_tokens(10240), _tokens(None))
+
+
+def _inkling2_draft_model_config():
+    """The ModelConfig of the DSPARK draft a released Inkling-2 checkpoint yields."""
+    import json
+    import os
+    import tempfile
+
+    from sglang.srt.configs.model_config import ModelConfig
+
+    config = {
+        "architectures": ["Inkling2ForConditionalGeneration"],
+        "model_type": "inkling2",
+        "text_config": {
+            "torch_dtype": "bfloat16",
+            "hidden_size": 4608,
+            "num_hidden_layers": 48,
+            "vocab_size": 201024,
+            "num_attention_heads": 48,
+        },
+        "mtp_config": {
+            "hidden_size": 4608,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 48,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "intermediate_size": 18432,
+            "max_position_embeddings": 1048576,
+            "torch_dtype": "bfloat16",
+            "q_bias": False,
+            "o_bias": False,
+            "rms_norm_eps": 1e-06,
+            "rope_theta": 1000000.0,
+            "local_layer_ids": [0, 1, 3, 4],
+            "sliding_window_size": 1024,
+            "block_size": 8,
+            "markov_rank": 256,
+            "markov_head_type": "rnn_hidden",
+            "target_layer_ids": [5, 11, 17, 23, 29, 35, 41, 48],
+        },
+    }
+    with tempfile.TemporaryDirectory() as path:
+        with open(os.path.join(path, "config.json"), "w") as f:
+            json.dump(config, f)
+        return ModelConfig(
+            model_path=path, is_draft_model=True, speculative_algorithm="DSPARK"
+        )
+
+
+class TestDsparkHybridDraftKvBudget(CustomTestCase):
+    """The target's budget for a DSPARK draft with full and window layers charges
+    what the draft pool builder allocates."""
+
+    RATIO = 0.25
+    NUM_LAYERS = 5
+    BF16 = (torch.bfloat16, 2)
+    FP8 = (torch.float8_e4m3fn, 1)
+
+    @staticmethod
+    def _stand_in_draft(*, swa=None, compress=False, heads=8, head_dim=128, v=None):
+        """Layer 2 full, layers 0, 1, 3, 4 window. `swa` is the window layers' own
+        (heads, head_dim, v_head_dim); only a compress layout builds them with it."""
+        v = v or head_dim
+        swa_heads, swa_head_dim, swa_v = swa or (heads, head_dim, v)
+        hf_config = SimpleNamespace(
+            architectures=["InklingForConditionalGenerationMTP"], model_type="llama"
+        )
+        hf_config.get_text_config = lambda: hf_config
+        return SimpleNamespace(
+            attention_arch=AttentionArch.MHA,
+            hf_config=hf_config,
+            linear_attn_registry_result=None,
+            hf_text_config=SimpleNamespace(swa_num_key_value_heads=swa_heads),
+            is_hybrid_swa_compress=compress,
+            full_attention_layer_ids=[2],
+            swa_attention_layer_ids=[0, 1, 3, 4],
+            head_dim=head_dim,
+            v_head_dim=v,
+            swa_head_dim=swa_head_dim,
+            swa_v_head_dim=swa_v,
+            get_num_kv_heads=lambda tp, dcp=1: max(1, heads // tp),
+            get_swa_num_kv_heads=lambda tp: max(1, swa_heads // tp),
+        )
+
+    def _target_runner(self, *, draft=None, draft_cell_size=None, tp=1, **runner):
+        """An Inkling-like target, 8 full and 40 window layers of 8 KV heads, with
+        the DSPARK draft when one is given."""
+        heads = max(1, 8 // tp)
+        mr = _make_model_runner(
+            self,
+            **{
+                **dict(
+                    is_hybrid_swa=True,
+                    full_attention_layer_ids=list(range(8)),
+                    swa_attention_layer_ids=list(range(8, 48)),
+                    num_kv_heads=heads,
+                    swa_num_kv_heads=heads,
+                    head_dim=128,
+                    v_head_dim=128,
+                    swa_full_tokens_ratio=self.RATIO,
+                ),
+                **runner,
+            },
+        )
+        if draft is not None:
+            mr.spec_algorithm.is_dspark.return_value = True
+            mr.spec_algorithm.is_dflash_family.return_value = True
+            mr.spec_algorithm.is_none.return_value = False
+            mr.dflash_draft_cell_size_per_token = draft_cell_size
+            mr.draft_attn_tp_size = tp
+            mr.spec_aux_config.dflash_draft_num_layers = self.NUM_LAYERS
+            mr.spec_aux_config.draft_model_config = draft
+        return mr
+
+    @contextlib.contextmanager
+    def _budget_env(self, *, kv_size, tp=1, knob=True):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor import pool_configurator as pool
+
+        with (
+            mock_cpu_env(kv_size=kv_size, tp_size=tp),
+            patch.object(pool, "_is_hip", True),
+            envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET.override(knob),
+            envs.SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV.override(False),
+        ):
+            yield pool
+
+    def _configurator(self, draft, *, dtype, tp=1, **runner):
+        """The target's pool configurator, with the draft's budget when one is given."""
+        from sglang.srt.speculative.dflash_utils import (
+            dflash_draft_cell_size_per_token,
+        )
+
+        dtype, kv_size = dtype
+        with self._budget_env(kv_size=kv_size, tp=tp) as pool:
+            draft_cell_size = draft and dflash_draft_cell_size_per_token(
+                draft_model_config=draft,
+                draft_num_layers=self.NUM_LAYERS,
+                draft_kv_cache_dtype=dtype,
+                tp_size=tp,
+            )
+            return pool.create_memory_pool_configurator(
+                self._target_runner(
+                    draft=draft, draft_cell_size=draft_cell_size, tp=tp, **runner
+                )
+            )
+
+    def _budgeted(self, draft, *, dtype, tp=1, unified=False):
+        """Bytes per full token the target's budget adds for the draft pool."""
+        with_draft = self._configurator(
+            draft, dtype=dtype, tp=tp, enable_unified_memory=unified
+        )
+        if unified:
+            self.assertEqual(with_draft._draft_swa_cell_size, 0)
+            return with_draft._draft_pool_bytes_per_token()
+        without = self._configurator(None, dtype=dtype, tp=tp)
+        return with_draft._cell_size - without._cell_size
+
+    def _draft_configurator(
+        self, draft, *, dtype=BF16, owns_its_depth=False, window_layer_ids=None
+    ):
+        """The configurator a DSPARK draft worker builds its KV pool with."""
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.model_executor.model_runner_components.layer_setup import (
+            ModelLayerInfo,
+        )
+        from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
+            SpecAuxHiddenStateConfig,
+        )
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        window = (
+            draft.swa_attention_layer_ids
+            if window_layer_ids is None
+            else window_layer_ids
+        )
+        return KVCacheConfigurator(
+            device="cpu",
+            gpu_id=0,
+            attn_dp_size=1,
+            pp_size=1,
+            pp_group=_make_model_runner(self).pp_group,
+            model=None,
+            model_config=draft,
+            server_args=get_server_args(),
+            kv_cache_dtype=dtype[0],
+            model_dtype=torch.bfloat16,
+            page_size=1,
+            sliding_window_size=None,
+            spec_algorithm=SpeculativeAlgorithm.DSPARK,
+            is_draft_worker=True,
+            post_capture_kv_active=False,
+            spec_aux_config=SpecAuxHiddenStateConfig(),
+            draft_parallel_layout=None,
+            is_hybrid_swa=True,
+            is_hybrid_swa_compress=draft.is_hybrid_swa_compress,
+            use_mla_backend=False,
+            layer_info=ModelLayerInfo(
+                start_layer=0,
+                end_layer=self.NUM_LAYERS,
+                num_effective_layers=self.NUM_LAYERS,
+                swa_attention_layer_ids=list(window),
+                full_attention_layer_ids=[
+                    i for i in range(self.NUM_LAYERS) if i not in window
+                ],
+                draft_owns_its_depth=owns_its_depth,
+            ),
+            forward_stream=None,
+            req_to_token_pool=None,
+            sampling_params_pool=None,
+            token_to_kv_pool_allocator=None,
+            memory_pool_config=None,
+        )
+
+    def _pool_bytes(
+        self, draft, *, dtype, tp, full_tokens, window_tokens, owns_its_depth=False
+    ):
+        """Bytes the draft pool builder allocates for these sizes, read off the
+        pool's buffers. The extra page of rows each pool holds is left out: the
+        budget leaves it to the --mem-fraction-static slack."""
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        def allocated(full, window):
+            with mock_cpu_env(kv_size=dtype[1], tp_size=tp):
+                builder = self._draft_configurator(
+                    draft, dtype=dtype, owns_its_depth=owns_its_depth
+                )
+                pool = builder._build_hybrid_swa_kv_pool(
+                    full_max_total_num_tokens=full,
+                    swa_max_total_num_tokens=window,
+                    mha_pool_class=MHATokenToKVPool,
+                )
+            return sum(
+                t.numel() * t.element_size()
+                for sub_pool in (pool.full_kv_pool, pool.swa_kv_pool)
+                for t in (*sub_pool.k_buffer, *sub_pool.v_buffer)
+            )
+
+        return allocated(full_tokens, window_tokens) - allocated(0, 0)
+
+    def _allocated(
+        self, draft, *, dtype, tp=1, at_full_capacity=False, owns_its_depth=False
+    ):
+        """Bytes per full token the draft pool builder allocates."""
+        full_tokens = 512
+        # Under unified virtual ids the draft sizes both sides to the id space.
+        window_tokens = (
+            full_tokens if at_full_capacity else int(full_tokens * self.RATIO)
+        )
+        return (
+            self._pool_bytes(
+                draft,
+                dtype=dtype,
+                tp=tp,
+                full_tokens=full_tokens,
+                window_tokens=window_tokens,
+                owns_its_depth=owns_its_depth,
+            )
+            / full_tokens
+        )
+
+    def test_released_inkling2_draft_window_layers_are_priced_at_the_swa_ratio(self):
+        """BUG REGRESSION. The budget only matched a draft whose architecture is
+        InklingForConditionalGenerationMTP, which the released Inkling-2 draft is
+        not, so it charged all five layers at full capacity."""
+        draft = _inkling2_draft_model_config()
+        self.assertEqual(
+            draft.hf_config.architectures, ["Inkling2ForConditionalGenerationMTP"]
+        )
+        self.assertEqual(draft.full_attention_layer_ids, [2])
+        self.assertEqual(draft.swa_attention_layer_ids, [0, 1, 3, 4])
+        budgeted = self._budgeted(draft, dtype=self.BF16)
+        self.assertEqual(budgeted, self._allocated(draft, dtype=self.BF16))
+        # One full layer, and four window layers at the ratio, of 8 heads x (128 + 128).
+        self.assertEqual(budgeted, 8 * 256 * 2 * (1 + 4 * self.RATIO))
+
+    def test_window_layers_with_their_own_geometry_are_priced_as_allocated(self):
+        """A compress layout builds its window layers with swa_num_key_value_heads,
+        swa_head_dim and swa_v_head_dim, which may exceed or fall below the full
+        layers'; the budget follows them, in the KV dtype in use."""
+        geometries = {
+            "larger window side": dict(swa=(16, 128, 128)),
+            "smaller window side": dict(swa=(2, 64, 32)),
+            "asymmetric K and V": dict(swa=(8, 64, 32), v=64),
+            "same as the full layers": dict(swa=None),
+        }
+        for name, geometry in geometries.items():
+            for dtype in (self.BF16, self.FP8):
+                with self.subTest(window=name, dtype=dtype[0]):
+                    draft = self._stand_in_draft(compress=True, **geometry)
+                    self.assertEqual(
+                        self._budgeted(draft, dtype=dtype),
+                        self._allocated(draft, dtype=dtype),
+                    )
+
+    def test_window_geometry_is_not_priced_when_the_pool_is_not_built_with_it(self):
+        draft = self._stand_in_draft(compress=False, swa=(16, 64, 32))
+        self.assertEqual(
+            self._budgeted(draft, dtype=self.BF16),
+            self._allocated(draft, dtype=self.BF16),
+        )
+
+    def test_full_capacity_conditions_are_priced_as_allocated(self):
+        """Unified virtual ids, and a draft that owns its depth, give the window
+        pool a row per full-pool id; the budget charges that, geometry included."""
+        for swa in (None, (16, 128, 128), (2, 64, 32)):
+            draft = self._stand_in_draft(compress=True, swa=swa)
+            budgeted = self._budgeted(draft, dtype=self.BF16, unified=True)
+            for condition, allocated in (
+                ("unified virtual ids", dict(at_full_capacity=True)),
+                ("owns its depth", dict(owns_its_depth=True)),
+            ):
+                with self.subTest(swa=swa, condition=condition):
+                    self.assertEqual(
+                        budgeted, self._allocated(draft, dtype=self.BF16, **allocated)
+                    )
+
+    def test_pool_builder_gives_the_window_pool_full_capacity_under_the_shared_rule(
+        self,
+    ):
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        draft = self._stand_in_draft(compress=True)
+        target_mapping = torch.arange(4)
+        # (draft owns its depth, window layers on that depth, unified virtual ids,
+        # window pool holds a row per full-pool id)
+        cases = (
+            (False, True, False, False),
+            (False, True, True, True),
+            (True, True, False, True),
+            (True, True, True, True),
+            (True, False, False, False),
+            (True, False, True, False),
+        )
+        for owns_depth, has_window_layers, virtual_ids, at_full_capacity in cases:
+            with self.subTest(
+                owns_depth=owns_depth,
+                has_window_layers=has_window_layers,
+                virtual_ids=virtual_ids,
+            ):
+                builder = self._draft_configurator(
+                    draft,
+                    owns_its_depth=owns_depth,
+                    window_layer_ids=None if has_window_layers else [],
+                )
+                allocator = SimpleNamespace(
+                    has_window_pool=True,
+                    hands_out_virtual_ids=virtual_ids,
+                    full_to_swa_index_mapping=target_mapping,
+                )
+                pool = SWAKVPool(
+                    size=32,
+                    size_swa=16,
+                    page_size=1,
+                    dtype=torch.bfloat16,
+                    head_num=2,
+                    head_dim=8,
+                    swa_attention_layer_ids=[0],
+                    full_attention_layer_ids=[1],
+                    device="cpu",
+                    enable_memory_saver=False,
+                )
+                with mock_cpu_env():
+                    builder._build_token_to_kv_pool_allocator(
+                        sizes=SimpleNamespace(full_max_total_num_tokens=32),
+                        token_to_kv_pool=pool,
+                        is_compressed_kv_model=False,
+                        req_to_token_pool=None,
+                        token_to_kv_pool_allocator=allocator,
+                    )
+                self.assertEqual(pool.swa_uses_full_indices, at_full_capacity)
+                if at_full_capacity:
+                    # Every full-pool id, then the -1 sentinel that maps to -1.
+                    self.assertEqual(
+                        pool.full_to_swa_index_mapping.tolist(), [*range(33), -1]
+                    )
+                elif virtual_ids:
+                    self.assertIsNone(pool.full_to_swa_index_mapping)
+                else:
+                    self.assertIs(pool.full_to_swa_index_mapping, target_mapping)
+
+    def test_target_and_draft_pools_fill_the_available_bytes(self):
+        """BUG REGRESSION. At the sizes the configurator picks, the target pools
+        plus the draft pool the builder allocates must fit the available bytes,
+        and use nearly all of them: an over-charge leaves memory idle, an
+        under-charge overruns --mem-fraction-static."""
+        released = _inkling2_draft_model_config()
+        modes = {
+            "ratio-sized window pool": dict(available=100_000_000),
+            "request-capped window pool": dict(
+                available=400_000_000,
+                disable_radix_cache=True,
+                chunked_prefill_size=4,
+                sliding_window_size=1024,
+                max_running_requests=8,
+            ),
+        }
+        # At TP8 each rank holds one KV head, or two on the larger window side.
+        drafts = {
+            "released draft": released,
+            "larger window side": self._stand_in_draft(
+                compress=True, swa=(16, 128, 128)
+            ),
+            "smaller window side": self._stand_in_draft(compress=True, swa=(8, 64, 32)),
+        }
+        for mode, runner in modes.items():
+            for name, draft in drafts.items():
+                with self.subTest(mode=mode, draft=name):
+                    available = runner["available"]
+                    runner_kwargs = {
+                        k: v for k, v in runner.items() if k != "available"
+                    }
+                    cfg = self._configurator(
+                        draft, dtype=self.BF16, tp=8, **runner_kwargs
+                    )
+                    with mock_cpu_env(tp_size=8):
+                        config = cfg.calculate_pool_sizes(available, 1)
+                    mr = self._target_runner(tp=8, **runner_kwargs)
+                    used = _actual_memory_used(mr, config) + self._pool_bytes(
+                        draft,
+                        dtype=self.BF16,
+                        tp=8,
+                        full_tokens=config.full_max_total_num_tokens,
+                        window_tokens=config.swa_max_total_num_tokens,
+                    )
+                    self.assertLessEqual(used, available)
+                    self.assertGreater(used, available * 0.99)
+
+    def test_drafts_that_are_not_split_pools_keep_the_whole_cell(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.model_executor import pool_configurator as pool
+
+        cell_size = self.NUM_LAYERS * 8 * (128 + 128) * 2
+
+        def sizes(*, draft=None, dspark=True, loc_scale=1, hip=True, knob=True):
+            draft = draft or self._stand_in_draft()
+            kvc = SimpleNamespace(
+                spec_algorithm=SimpleNamespace(is_dspark=lambda: dspark),
+                spec_aux_config=SimpleNamespace(
+                    draft_model_config=draft, dflash_draft_num_layers=self.NUM_LAYERS
+                ),
+                dflash_draft_loc_space_scale=loc_scale,
+                draft_attn_tp_size=1,
+            )
+            with (
+                patch.object(pool, "_is_hip", hip),
+                envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET.override(knob),
+            ):
+                return pool._dspark_hybrid_draft_cell_sizes(
+                    kvc, cell_size, unified_virtual_ids=False
+                )
+
+        # One full and four window layers of the same geometry.
+        self.assertEqual(sizes(), (cell_size // 5, cell_size // 5 * 4))
+        unsplit = (cell_size, 0)
+        mla = self._stand_in_draft()
+        mla.attention_arch = AttentionArch.MLA
+        no_window = self._stand_in_draft()
+        no_window.swa_attention_layer_ids = []
+        gap = self._stand_in_draft()
+        gap.swa_attention_layer_ids = [0, 1, 4]
+        overlap = self._stand_in_draft()
+        overlap.full_attention_layer_ids = [2, 3]
+        for name, got in {
+            "flag off": sizes(knob=False),
+            "not ROCm": sizes(hip=False),
+            "not DSPARK": sizes(dspark=False),
+            "widened ids": sizes(loc_scale=2),
+            "MLA draft": sizes(draft=mla),
+            "no window layers": sizes(draft=no_window),
+            "layer missing from the partition": sizes(draft=gap),
+            "layer in both": sizes(draft=overlap),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(got, unsplit)
 
 
 class TestSWAPoolFloor(CustomTestCase):

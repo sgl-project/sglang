@@ -737,6 +737,10 @@ class Envs:
     # SWA pool) instead of its full-attention slots. Needs draft window <= the
     # target's sliding window; ignored (with the reason logged) where it does not apply.
     SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV = EnvBool(True)
+    # Charge the window layers of a DSPARK draft that has full and window layers to
+    # the target's KV budget by the draft pool's own window geometry and capacity (the
+    # SWA ratio, or full capacity where it holds a row per full-pool id), not as
+    # full-attention layers.
     SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET = EnvBool(False)
 
     # ===================================================================

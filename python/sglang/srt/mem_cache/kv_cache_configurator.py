@@ -75,7 +75,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     select_dsv4_kv_layout,
 )
-from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
+from sglang.srt.mem_cache.draft_kv_budget import (
+    draft_window_at_full_capacity,
+    resolve_dflash_draft_cell_size,
+)
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -3659,11 +3662,10 @@ class KVCacheConfigurator:
                     swa_allocator = token_to_kv_pool_allocator
                 assert swa_allocator.has_window_pool
                 uses_unified_virtual_ids = swa_allocator.hands_out_virtual_ids
-                has_draft_swa_layers = (
-                    not self.draft_owns_its_depth or self.draft_swa_full_capacity
-                )
-                if self.draft_swa_full_capacity or (
-                    uses_unified_virtual_ids and has_draft_swa_layers
+                if draft_window_at_full_capacity(
+                    owns_its_depth=self.draft_owns_its_depth,
+                    swa_full_capacity=self.draft_swa_full_capacity,
+                    unified_virtual_ids=uses_unified_virtual_ids,
                 ):
                     # The draft pool owns independent KV but consumes the target
                     # allocator's virtual ids directly. Size its SWA side for that
