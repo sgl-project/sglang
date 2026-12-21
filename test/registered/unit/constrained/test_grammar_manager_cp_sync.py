@@ -2,8 +2,10 @@
 
 import datetime
 import tempfile
+import threading
 import unittest
 from concurrent.futures import Future
+from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -72,18 +74,26 @@ class _Backend:
 
 
 class _Request:
-    def __init__(self, rid):
+    def __init__(self, rid, *, grammar_key=None, require_reasoning=False):
         self.rid = rid
         self.grammar = Future()
-        self.grammar_key = ("json", rid)
+        self.grammar_key = grammar_key or ("json", rid)
+        self.require_reasoning = require_reasoning
         self.grammar_wait_ct = 0
         self.abort_reason = None
+        self.abort_status_code = None
 
     def finished(self):
         return self.abort_reason is not None
 
-    def set_finish_with_abort(self, reason):
+    def set_finish_with_abort(
+        self,
+        reason,
+        status_code=HTTPStatus.BAD_REQUEST,
+        err_type="BadRequestError",
+    ):
         self.abort_reason = reason
+        self.abort_status_code = status_code
 
 
 def _worker(rank, rendezvous):
@@ -324,30 +334,47 @@ class TestGrammarCpSync(unittest.TestCase):
         self.assertEqual(len(mgr._resolved_futures), 0)
 
     def test_single_rank_compile_exception_does_not_cache(self):
-        """With TP=1 and CP=1, a compiler exception must not poison the cache."""
+        """With TP=1 and CP=1, compiler exceptions do not cache, and queue
+        saturation aborts with HTTP 503."""
         tp = SimpleNamespace(
             cpu_group=object(), world_size=1, first_rank=0, is_first_rank=True
         )
-        mgr = _manager(tp, None, 1, dp_enabled=False)
+        for rid, exc, expected_status in (
+            ("r_exc", RuntimeError("transient compiler error"), HTTPStatus.BAD_REQUEST),
+            (
+                "r_qfull",
+                GrammarCompilationQueueFullError("Grammar compilation queue is full"),
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            ),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                mgr = _manager(tp, None, 1, dp_enabled=False)
+                req = _Request(rid)
+                req.grammar.set_exception(exc)
+                mgr.grammar_queue = [req]
 
-        req = _Request("r_exc")
-        req.grammar.set_exception(RuntimeError("transient compiler error"))
-        mgr.grammar_queue = [req]
-
-        self.assertEqual(mgr.get_ready_grammar_requests(), [req])
-        self.assertTrue(req.finished())
-        self.assertIsInstance(req.grammar, InvalidGrammarObject)
-        self.assertIn("transient compiler error", req.abort_reason)
-        self.assertNotIn(req.grammar_key, mgr.grammar_backend.cache)
+                self.assertEqual(mgr.get_ready_grammar_requests(), [req])
+                self.assertTrue(req.finished())
+                self.assertIsInstance(req.grammar, InvalidGrammarObject)
+                self.assertEqual(req.abort_status_code, expected_status)
+                self.assertNotIn(req.grammar_key, mgr.grammar_backend.cache)
 
     def test_pp0_single_rank_exception_propagates_as_failed_so_both_stages_retry(self):
         """With PP>1 and TP=1/CP=1, a PP0 exception (including queue-full
-        rejection) goes via failed so neither stage caches."""
-        for rid, exc in (
-            ("r_pp0_exc", RuntimeError("pp0 compiler boom")),
+        rejection) goes via failed so neither stage caches, propagating 503 on
+        queue saturation."""
+        for rid, exc, expected_status, expected_sent in (
+            (
+                "r_pp0_exc",
+                RuntimeError("pp0 compiler boom"),
+                HTTPStatus.BAD_REQUEST,
+                [(set(), {0})],
+            ),
             (
                 "r_pp0_qfull",
                 GrammarCompilationQueueFullError("Grammar compilation queue is full"),
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                [(set(), {0}, set(), {0})],
             ),
         ):
             with self.subTest(exc=type(exc).__name__):
@@ -375,8 +402,9 @@ class TestGrammarCpSync(unittest.TestCase):
 
                 self.assertEqual(pp0.get_ready_grammar_requests(), [req0])
                 self.assertTrue(req0.finished())
+                self.assertEqual(req0.abort_status_code, expected_status)
                 self.assertNotIn(req0.grammar_key, pp0.grammar_backend.cache)
-                self.assertEqual(sent, [(set(), {0})])
+                self.assertEqual(sent, expected_sent)
 
                 pp1_group = SimpleNamespace(recv_object=lambda src, tag: sent[0])
                 pp1 = _manager(
@@ -394,17 +422,77 @@ class TestGrammarCpSync(unittest.TestCase):
 
                 self.assertEqual(pp1.get_ready_grammar_requests(), [req1])
                 self.assertTrue(req1.finished())
+                self.assertEqual(req1.abort_status_code, expected_status)
                 self.assertNotIn(req1.grammar_key, pp1.grammar_backend.cache)
+
+    def test_pp0_entry_cap_skip_prevents_pp1_invalid_cache_split(self):
+        """When PP0 skips caching a grammar exceeding max_cache_entry_bytes,
+        PP1+ must not cache a local InvalidGrammarObject for that key."""
+
+        class _SizedGrammar(BaseGrammarObject):
+            def __init__(self, size: int):
+                super().__init__()
+                self._size = size
+
+            def memory_size_bytes(self):
+                return self._size
+
+            def copy(self):
+                return _SizedGrammar(self._size)
+
+        class _CappedBackend(BaseGrammarBackend):
+            def dispatch_json(self, key_string: str) -> BaseGrammarObject:
+                return _SizedGrammar(100)
+
+        tp = SimpleNamespace(
+            cpu_group=object(), world_size=1, first_rank=0, is_first_rank=True
+        )
+        sent = []
+        pp0_group = SimpleNamespace(
+            send_object=lambda data, dst, async_send, tag: (
+                sent.append(data) or [SimpleNamespace(wait=lambda: None)]
+            )
+        )
+        pp0 = _manager(
+            tp, None, 1, dp_enabled=False, pp_rank=0, pp_size=2, pp_group=pp0_group
+        )
+        pp0_backend = _CappedBackend(max_cache_entry_bytes=50)
+        self.addCleanup(pp0_backend.executor.shutdown, wait=True)
+        pp0.grammar_backend = pp0_backend
+
+        req0 = _Request("r_big")
+        req0.grammar.set_result(_SizedGrammar(100))
+        pp0.grammar_queue = [req0]
+        self.assertEqual(pp0.get_ready_grammar_requests(), [req0])
+        self.assertFalse(req0.finished())
+        self.assertNotIn(req0.grammar_key, pp0_backend.cache)
+        self.assertEqual(sent, [({0}, set(), {0}, set())])
+
+        pp1_group = SimpleNamespace(recv_object=lambda src, tag: sent[0])
+        pp1 = _manager(
+            tp, None, 1, dp_enabled=False, pp_rank=1, pp_size=2, pp_group=pp1_group
+        )
+        req1 = _Request("r_big")
+        req1.grammar.set_exception(RuntimeError("pp1 local failure"))
+        pp1.grammar_queue = [req1]
+        self.assertEqual(pp1.get_ready_grammar_requests(), [req1])
+        self.assertTrue(req1.finished())
+        self.assertNotIn(req1.grammar_key, pp1.grammar_backend.cache)
 
     def test_pp1_single_rank_exception_caches_to_match_pp0_admission_path(self):
         """If PP0 already cached a schema and PP1 fails without recovery
         (compiler error or stub backend without sync-compile recovery), PP1
         caches InvalidGrammarObject so retries stay aligned with PP0."""
-        for rid, exc in (
-            ("r_pp1_exc", RuntimeError("pp1 compiler boom")),
+        for rid, exc, expected_status in (
+            (
+                "r_pp1_exc",
+                RuntimeError("pp1 compiler boom"),
+                HTTPStatus.BAD_REQUEST,
+            ),
             (
                 "r_pp1_qfull_symmetry",
                 GrammarCompilationQueueFullError("Grammar compilation queue is full"),
+                HTTPStatus.SERVICE_UNAVAILABLE,
             ),
         ):
             with self.subTest(exc=type(exc).__name__):
@@ -427,6 +515,7 @@ class TestGrammarCpSync(unittest.TestCase):
 
                 self.assertEqual(pp1.get_ready_grammar_requests(), [req])
                 self.assertTrue(req.finished())
+                self.assertEqual(req.abort_status_code, expected_status)
                 self.assertIsInstance(req.grammar, InvalidGrammarObject)
                 self.assertIsInstance(
                     pp1.grammar_backend.cache.get(req.grammar_key),
@@ -434,37 +523,75 @@ class TestGrammarCpSync(unittest.TestCase):
                 )
 
     def test_pp1_queue_full_recovers_via_sync_compile_without_poisoning_cache(self):
-        """When PP0 admits a key and PP1 transiently hit queue saturation, PP1
-        compiles synchronously to match PP0 instead of caching an error."""
+        """When PP0 admits duplicate keys while PP1's bounded queue is
+        saturated, PP1 recovers synchronously once per key and gives each
+        request an independent copy without poisoning the cache."""
 
-        class _SyncBackend(BaseGrammarBackend):
+        class _CopyGrammar(BaseGrammarObject):
+            def __init__(self, tag: str):
+                super().__init__()
+                self.tag = tag
+                self.reasoning_init = None
+
+            def maybe_init_reasoning(self, require_reasoning: bool):
+                self.reasoning_init = require_reasoning
+
+            def copy(self):
+                return _CopyGrammar(self.tag)
+
+        class _SaturatedSyncBackend(BaseGrammarBackend):
+            def __init__(self):
+                super().__init__(max_workers=1, max_pending_compilations=1)
+                self.started = threading.Event()
+                self.release = threading.Event()
+                self.sync_compile_count = 0
+
             def dispatch_json(self, key_string: str) -> BaseGrammarObject:
-                return BaseGrammarObject()
+                if key_string == "blocker":
+                    self.started.set()
+                    self.release.wait(timeout=5)
+                    return _CopyGrammar("blocker")
+                self.sync_compile_count += 1
+                return _CopyGrammar(key_string)
 
         tp = SimpleNamespace(
             cpu_group=object(), world_size=1, first_rank=0, is_first_rank=True
         )
-        pp1_group = SimpleNamespace(recv_object=lambda src, tag: ({0}, set()))
+        pp1_group = SimpleNamespace(recv_object=lambda src, tag: ({0, 1, 2}, set()))
         pp1 = _manager(
             tp, None, 1, dp_enabled=False, pp_rank=1, pp_size=2, pp_group=pp1_group
         )
-        backend = _SyncBackend()
-        self.addCleanup(backend.executor.shutdown, wait=True)
+        backend = _SaturatedSyncBackend()
+        self.addCleanup(
+            lambda: (backend.release.set(), backend.executor.shutdown(wait=True))
+        )
         pp1.grammar_backend = backend
 
-        req = _Request("r_pp1_qfull_recover")
-        req.grammar.set_exception(
-            GrammarCompilationQueueFullError("Grammar compilation queue is full")
-        )
-        pp1.grammar_queue = [req]
+        # Saturate PP1's 1-slot queue so all 3 duplicate requests get rejected.
+        f_block, _ = backend.get_cached_or_future_value(("json", "blocker"), False)
+        self.assertTrue(backend.started.wait(timeout=2))
 
-        self.assertEqual(pp1.get_ready_grammar_requests(), [req])
-        self.assertFalse(req.finished())
-        self.assertIsInstance(req.grammar, BaseGrammarObject)
-        self.assertNotIsInstance(req.grammar, InvalidGrammarObject)
-        cached = backend.cache.get(req.grammar_key)
-        self.assertIsInstance(cached, BaseGrammarObject)
-        self.assertNotIsInstance(cached, InvalidGrammarObject)
+        shared_key = ("json", "shared_recover")
+        reqs = []
+        for idx, rr in enumerate((True, False, True)):
+            fut, hit = backend.get_cached_or_future_value(shared_key, rr)
+            self.assertFalse(hit)
+            r = _Request(f"r_rec_{idx}", grammar_key=shared_key, require_reasoning=rr)
+            r.grammar = fut
+            reqs.append(r)
+        pp1.grammar_queue = reqs
+
+        self.assertEqual(pp1.get_ready_grammar_requests(), reqs)
+        backend.release.set()
+        self.assertEqual(f_block.result(timeout=5).tag, "blocker")
+        self.assertEqual(backend.sync_compile_count, 1)
+        for r, rr in zip(reqs, (True, False, True)):
+            self.assertFalse(r.finished())
+            self.assertIsInstance(r.grammar, _CopyGrammar)
+            self.assertIs(r.grammar.reasoning_init, rr)
+        self.assertIsNot(reqs[0].grammar, reqs[1].grammar)
+        self.assertIsNot(reqs[1].grammar, reqs[2].grammar)
+        self.assertIsInstance(backend.cache.get(shared_key), _CopyGrammar)
 
     def test_real_gloo_admission_timeout_and_dpa_isolation(self):
         with tempfile.TemporaryDirectory(prefix="grammar-cp-sync-") as folder:

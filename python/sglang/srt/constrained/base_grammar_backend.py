@@ -218,20 +218,18 @@ class _InFlightCompilation:
         "key",
         "epoch",
         "initial_require_reasoning",
-        "executor_future",
         "waiters",
+        "running",
         "done",
-        "slot_released",
     )
 
     def __init__(self, key: Tuple[str, str], epoch: int, require_reasoning: bool):
         self.key = key
         self.epoch = epoch
         self.initial_require_reasoning = require_reasoning
-        self.executor_future: Optional[Future] = None
-        self.waiters: List[Tuple[Future[BaseGrammarObject], bool]] = []
+        self.waiters: Dict[Future[BaseGrammarObject], bool] = {}
+        self.running = False
         self.done = False
-        self.slot_released = False
 
 
 class BaseGrammarBackend:
@@ -299,7 +297,15 @@ class BaseGrammarBackend:
         self._completed_entry_bytes: Dict[Tuple[str, str], int] = {}
         self._completed_size_bytes = 0
         self._in_flight: Dict[Tuple[str, str], _InFlightCompilation] = {}
-        self._pending_compilations = 0
+        self._queued_entries: OrderedDict[Tuple[str, str], _InFlightCompilation] = (
+            OrderedDict()
+        )
+        self._active_workers = 0
+
+    @property
+    def _pending_compilations(self) -> int:
+        with self._lock:
+            return self._active_workers + len(self._queued_entries)
 
     def _not_supported(self, key_type: str, key_string: str) -> BaseGrammarObject:
         logger.warning(f"Skip unsupported {key_type=}, {key_string=}")
@@ -371,6 +377,16 @@ class BaseGrammarBackend:
     def _check_input_size(
         self, key_type: str, key_string: str
     ) -> Optional[InvalidGrammarObject]:
+        if not isinstance(key_string, str):
+            logger.warning(
+                "Rejecting non-string %s grammar input (type=%s)",
+                key_type,
+                type(key_string).__name__,
+            )
+            return InvalidGrammarObject(
+                f"Invalid {key_type}: grammar input must be a string, "
+                f"got {type(key_string).__name__}"
+            )
         size_bytes = check_grammar_input_size(key_string, self.max_input_bytes)
         if size_bytes is not None:
             logger.warning(
@@ -419,16 +435,11 @@ class BaseGrammarBackend:
             grammar.grammar_stats.compilation_time = time.perf_counter() - s
         return grammar
 
-    def _release_slot_locked(self, entry: _InFlightCompilation) -> None:
-        if not entry.slot_released:
-            entry.slot_released = True
-            self._pending_compilations = max(0, self._pending_compilations - 1)
-
     def _attach_waiter_locked(
         self, entry: _InFlightCompilation, require_reasoning: bool
     ) -> Future[BaseGrammarObject]:
         waiter: Future[BaseGrammarObject] = Future()
-        entry.waiters.append((waiter, require_reasoning))
+        entry.waiters[waiter] = require_reasoning
 
         def _on_waiter_done(f: Future[BaseGrammarObject]) -> None:
             if f.cancelled():
@@ -445,18 +456,15 @@ class BaseGrammarBackend:
         with self._lock:
             if entry.done:
                 return
-            entry.waiters = [
-                (wf, rr) for wf, rr in entry.waiters if wf is not waiter_future
-            ]
+            entry.waiters.pop(waiter_future, None)
             if entry.waiters:
                 return
-            exec_future = entry.executor_future
-            # shortcut: active C++ compiler threads cannot be force-killed on timeout (bounded by executor workers and max_pending_compilations); upgrade if backends expose native cancel hooks or compile out-of-process.
-            if exec_future is not None and exec_future.cancel():
+            # shortcut: active C++ compiler threads cannot be force-killed on timeout (bounded by max_workers and max_pending_compilations); upgrade if backends expose native cancel hooks or compile out-of-process.
+            if not entry.running:
                 entry.done = True
+                self._queued_entries.pop(entry.key, None)
                 if self._in_flight.get(entry.key) is entry:
                     del self._in_flight[entry.key]
-                self._release_slot_locked(entry)
 
     def _run_compilation(self, entry: _InFlightCompilation) -> None:
         result: Optional[BaseGrammarObject] = None
@@ -471,11 +479,14 @@ class BaseGrammarBackend:
         except BaseException as e:
             exc = e
 
+        failed_submissions: List[
+            Tuple[List[Future[BaseGrammarObject]], BaseException]
+        ] = []
         with self._lock:
             entry.done = True
             if self._in_flight.get(entry.key) is entry:
                 del self._in_flight[entry.key]
-            self._release_slot_locked(entry)
+            self._active_workers = max(0, self._active_workers - 1)
             if (
                 exc is None
                 and template is not None
@@ -483,10 +494,39 @@ class BaseGrammarBackend:
                 and entry.key not in self.cache
             ):
                 self._store_completed_locked(entry.key, template)
-            waiters = list(entry.waiters)
+            waiters = list(entry.waiters.items())
             entry.waiters.clear()
+            while self._active_workers < self.max_workers and self._queued_entries:
+                next_key, next_entry = self._queued_entries.popitem(last=False)
+                if next_entry.done or not next_entry.waiters:
+                    next_entry.done = True
+                    if self._in_flight.get(next_key) is next_entry:
+                        del self._in_flight[next_key]
+                    continue
+                next_entry.running = True
+                self._active_workers += 1
+                try:
+                    self.executor.submit(self._run_compilation, next_entry)
+                except BaseException as submit_exc:
+                    self._active_workers -= 1
+                    next_entry.running = False
+                    next_entry.done = True
+                    if self._in_flight.get(next_key) is next_entry:
+                        del self._in_flight[next_key]
+                    failed_submissions.append(
+                        (list(next_entry.waiters.keys()), submit_exc)
+                    )
+                    next_entry.waiters.clear()
 
         # Resolve waiter Futures outside _lock to avoid callback re-entrancy.
+        for failed_waiters, submit_exc in failed_submissions:
+            for wf in failed_waiters:
+                if not wf.done():
+                    try:
+                        wf.set_exception(submit_exc)
+                    except InvalidStateError:
+                        pass
+
         if exc is not None:
             for wf, _ in waiters:
                 if not wf.done():
@@ -549,21 +589,22 @@ class BaseGrammarBackend:
                 waiter = self._attach_waiter_locked(entry, require_reasoning)
                 return waiter, False
 
+            pending = self._active_workers + len(self._queued_entries)
             if (
                 self.max_pending_compilations > 0
-                and self._pending_compilations >= self.max_pending_compilations
+                and pending >= self.max_pending_compilations
             ):
                 logger.warning(
                     "Rejecting %s grammar compilation: pending queue full (%d/%d)",
                     key_type,
-                    self._pending_compilations,
+                    pending,
                     self.max_pending_compilations,
                 )
                 rejected: Future[BaseGrammarObject] = Future()
                 rejected.set_exception(
                     GrammarCompilationQueueFullError(
                         f"Grammar compilation queue is full "
-                        f"({self._pending_compilations}/{self.max_pending_compilations} pending)"
+                        f"({pending}/{self.max_pending_compilations} pending)"
                     )
                 )
                 return rejected, False
@@ -571,17 +612,21 @@ class BaseGrammarBackend:
             entry = _InFlightCompilation(key, self._epoch, require_reasoning)
             waiter = self._attach_waiter_locked(entry, require_reasoning)
             self._in_flight[key] = entry
-            self._pending_compilations += 1
-            try:
-                entry.executor_future = self.executor.submit(
-                    self._run_compilation, entry
-                )
-            except BaseException:
-                entry.done = True
-                if self._in_flight.get(key) is entry:
-                    del self._in_flight[key]
-                self._release_slot_locked(entry)
-                raise
+            if self._active_workers < self.max_workers:
+                entry.running = True
+                self._active_workers += 1
+                try:
+                    self.executor.submit(self._run_compilation, entry)
+                except BaseException:
+                    self._active_workers -= 1
+                    entry.running = False
+                    entry.done = True
+                    entry.waiters.clear()
+                    if self._in_flight.get(key) is entry:
+                        del self._in_flight[key]
+                    raise
+            else:
+                self._queued_entries[key] = entry
             return waiter, False
 
     def get_or_compile_sync(
@@ -614,7 +659,7 @@ class BaseGrammarBackend:
                 return copied_value
 
             entry = self._in_flight.get(key)
-            if entry is not None:
+            if entry is not None and entry.running:
                 waiter = self._attach_waiter_locked(entry, require_reasoning)
 
         if waiter is not None:
@@ -686,7 +731,7 @@ class BaseGrammarBackend:
                 evicted_key, 0
             )
 
-    def set_cache(self, key: Tuple[str, str], value: BaseGrammarObject):
+    def set_cache(self, key: Tuple[str, str], value: BaseGrammarObject) -> bool:
         with self._lock:
             self._discard_completed_locked(key)
             size = self._charge_bytes(key, value)
@@ -700,7 +745,7 @@ class BaseGrammarBackend:
                     size,
                     self.max_cache_entry_bytes,
                 )
-                return
+                return False
             if key in self._cache_entry_bytes:
                 self.cache_size_bytes -= self._cache_entry_bytes[key]
             self.cache[key] = value
@@ -718,6 +763,7 @@ class BaseGrammarBackend:
                     self.cache_max_size,
                     evicted_key[0],
                 )
+            return True
 
     def discard_cache(self, key: Tuple[str, str]) -> None:
         """Drop one entry (if present) and release its share of the budget."""

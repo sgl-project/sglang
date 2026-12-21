@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import time
 from concurrent import futures
+from http import HTTPStatus
 from typing import TYPE_CHECKING, List, NamedTuple
 
 import torch
@@ -41,6 +42,7 @@ class _ResolvedGrammar(NamedTuple):
     grammar: object
     error_msg: str | None
     is_cacheable: bool
+    status_code: int = HTTPStatus.BAD_REQUEST
 
 
 class GrammarManager:
@@ -117,7 +119,22 @@ class GrammarManager:
             )
         return groups
 
-    def _resolve_future(self, req: Req) -> _ResolvedGrammar:
+    @staticmethod
+    def _abort_req(req: Req, error_msg: str, status_code: int) -> None:
+        if status_code == HTTPStatus.SERVICE_UNAVAILABLE:
+            req.set_finish_with_abort(
+                error_msg,
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                err_type="ServiceUnavailableError",
+            )
+        else:
+            req.set_finish_with_abort(error_msg)
+
+    def _resolve_future(
+        self,
+        req: Req,
+        recovered_by_key: dict[tuple[str, str], _ResolvedGrammar] | None = None,
+    ) -> _ResolvedGrammar:
         assert isinstance(req.grammar, futures.Future) and req.grammar_key
         cached = self._resolved_futures.get(req.grammar)
         if cached is not None:
@@ -125,50 +142,106 @@ class GrammarManager:
         try:
             grammar_obj = req.grammar.result()
         except GrammarCompilationQueueFullError as e:
-            # On PP1+, PP0 already admitted and cached this key; recover by
-            # compiling synchronously so PP1+ stays cache-aligned with PP0
-            # without caching a transient queue-full error.
-            compile_sync = (
-                getattr(self.grammar_backend, "get_or_compile_sync", None)
-                if self.pp_rank > 0
-                else None
-            )
-            if callable(compile_sync):
-                try:
-                    grammar_obj = compile_sync(
-                        req.grammar_key, getattr(req, "require_reasoning", False)
-                    )
-                except Exception as retry_err:
-                    logger.error(
-                        f"Grammar compilation raised an exception: {retry_err}, "
-                        f"grammar_key={req.grammar_key}, {req.rid=}"
-                    )
-                    grammar_obj = InvalidGrammarObject(
-                        f"Grammar compilation failed: {retry_err}"
-                    )
-                    outcome = _ResolvedGrammar(
-                        grammar_obj, grammar_obj.error_message, False
-                    )
+            # On PP1+, PP0 already admitted this key; recover by compiling
+            # synchronously (deduplicated per round) so PP1+ stays aligned with
+            # PP0 without caching a transient queue-full error.
+            if recovered_by_key is not None and req.grammar_key in recovered_by_key:
+                prev = recovered_by_key[req.grammar_key]
+                if (
+                    prev.error_msg is not None
+                    or prev.grammar is None
+                    or isinstance(prev.grammar, InvalidGrammarObject)
+                ):
+                    outcome = prev
                 else:
-                    if isinstance(grammar_obj, InvalidGrammarObject):
+                    copied = prev.grammar.copy()
+                    copied.maybe_init_reasoning(
+                        getattr(req, "require_reasoning", False)
+                    )
+                    outcome = _ResolvedGrammar(copied, None, False)
+            else:
+                compile_sync = (
+                    getattr(self.grammar_backend, "get_or_compile_sync", None)
+                    if self.pp_rank > 0
+                    else None
+                )
+                if callable(compile_sync):
+                    try:
+                        grammar_obj = compile_sync(
+                            req.grammar_key, getattr(req, "require_reasoning", False)
+                        )
+                    except GrammarCompilationQueueFullError as retry_err:
+                        logger.error(
+                            "Grammar compilation rejected by full queue during sync "
+                            "recovery: %s, key_type=%s, rid=%s",
+                            retry_err,
+                            req.grammar_key[0],
+                            req.rid,
+                        )
+                        grammar_obj = InvalidGrammarObject(
+                            f"Grammar compilation failed: {retry_err}"
+                        )
                         outcome = _ResolvedGrammar(
-                            grammar_obj, grammar_obj.error_message, True
+                            grammar_obj,
+                            grammar_obj.error_message,
+                            False,
+                            HTTPStatus.SERVICE_UNAVAILABLE,
+                        )
+                    except Exception as retry_err:
+                        logger.error(
+                            "Grammar compilation raised an exception during sync "
+                            "recovery: %s, key_type=%s, rid=%s",
+                            retry_err,
+                            req.grammar_key[0],
+                            req.rid,
+                        )
+                        grammar_obj = InvalidGrammarObject(
+                            f"Grammar compilation failed: {retry_err}"
+                        )
+                        outcome = _ResolvedGrammar(
+                            grammar_obj, grammar_obj.error_message, False
                         )
                     else:
-                        outcome = _ResolvedGrammar(grammar_obj, None, False)
-            else:
-                logger.error(
-                    f"Grammar compilation rejected by full queue: {e}, "
-                    f"grammar_key={req.grammar_key}, {req.rid=}"
-                )
-                grammar_obj = InvalidGrammarObject(f"Grammar compilation failed: {e}")
-                outcome = _ResolvedGrammar(
-                    grammar_obj, grammar_obj.error_message, False
-                )
+                        if isinstance(grammar_obj, InvalidGrammarObject):
+                            outcome = _ResolvedGrammar(
+                                grammar_obj, grammar_obj.error_message, True
+                            )
+                        else:
+                            outcome = _ResolvedGrammar(grammar_obj, None, False)
+                    if recovered_by_key is not None:
+                        if (
+                            outcome.error_msg is None
+                            and outcome.grammar is not None
+                            and not isinstance(outcome.grammar, InvalidGrammarObject)
+                        ):
+                            recovered_by_key[req.grammar_key] = _ResolvedGrammar(
+                                outcome.grammar.copy(), None, False
+                            )
+                        else:
+                            recovered_by_key[req.grammar_key] = outcome
+                else:
+                    logger.error(
+                        "Grammar compilation rejected by full queue: %s, "
+                        "key_type=%s, rid=%s",
+                        e,
+                        req.grammar_key[0],
+                        req.rid,
+                    )
+                    grammar_obj = InvalidGrammarObject(
+                        f"Grammar compilation failed: {e}"
+                    )
+                    outcome = _ResolvedGrammar(
+                        grammar_obj,
+                        grammar_obj.error_message,
+                        False,
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
         except Exception as e:
             logger.error(
-                f"Grammar compilation raised an exception: {e}, "
-                f"grammar_key={req.grammar_key}, {req.rid=}"
+                "Grammar compilation raised an exception: %s, key_type=%s, rid=%s",
+                e,
+                req.grammar_key[0],
+                req.rid,
             )
             grammar_obj = InvalidGrammarObject(f"Grammar compilation failed: {e}")
             outcome = _ResolvedGrammar(grammar_obj, grammar_obj.error_message, False)
@@ -184,21 +257,27 @@ class GrammarManager:
         self,
         sync_groups: list[tuple[object, int]],
         compile_errors: dict[int, str],
-    ) -> dict[int, str]:
+        unavailable_idxs: set[int] | None = None,
+    ) -> tuple[dict[int, str], set[int]]:
         synced_errors = compile_errors
+        synced_unavailable = set(unavailable_idxs) if unavailable_idxs else set()
         for sync_group, sync_size in sync_groups:
             all_gather_output = [None] * sync_size
             torch.distributed.all_gather_object(
                 all_gather_output,
-                synced_errors,
+                (synced_errors, synced_unavailable),
                 group=sync_group,
             )
             merged_errors: dict[int, str] = {}
+            merged_unavailable: set[int] = set()
             for x in all_gather_output:
-                for idx, msg in x.items():
+                errs, unavail = x if isinstance(x, tuple) else (x, set())
+                for idx, msg in errs.items():
                     merged_errors.setdefault(idx, msg)
+                merged_unavailable |= unavail
             synced_errors = merged_errors
-        return synced_errors
+            synced_unavailable = merged_unavailable
+        return synced_errors, synced_unavailable
 
     def has_waiting_grammars(self) -> bool:
         return len(self.grammar_queue) > 0
@@ -207,7 +286,9 @@ class GrammarManager:
         self,
         ready_req_idxs: set[int],
         failed_req_idxs: set[int],
-    ) -> tuple[set[int], set[int]]:
+        uncached_ready_idxs: set[int] | None = None,
+        unavailable_failed_idxs: set[int] | None = None,
+    ) -> tuple:
         """
         Synchronize ready/failed grammar request indexes across the PP pipeline.
 
@@ -216,11 +297,20 @@ class GrammarManager:
         un-waited for the window's depth so this rank's rounds are not tied to
         the next rank's.
         """
+        if uncached_ready_idxs or unavailable_failed_idxs:
+            data: tuple = (
+                ready_req_idxs,
+                failed_req_idxs,
+                uncached_ready_idxs or set(),
+                unavailable_failed_idxs or set(),
+            )
+        else:
+            data = (ready_req_idxs, failed_req_idxs)
+
         if self.pp_size <= 1 or self.pp_group is None:
-            return ready_req_idxs, failed_req_idxs
+            return data
 
         self.pp_sync_send_window.begin_round()
-        data = (ready_req_idxs, failed_req_idxs)
         if self.pp_rank > 0:
             data = self.pp_group.recv_object(
                 src=self.pp_rank - 1,
@@ -236,6 +326,57 @@ class GrammarManager:
                 )
             )
         return data
+
+    def _commit_ready_requests(
+        self,
+        grammar_queue: List[Req],
+        ready_idxs: set[int],
+        skip_cache_idxs: set[int],
+        recovered_by_key: dict[tuple[str, str], _ResolvedGrammar] | None = None,
+    ) -> tuple[List[Req], set[int]]:
+        ready_reqs: List[Req] = []
+        uncached_idxs: set[int] = set()
+        for i in sorted(ready_idxs):
+            req = grammar_queue[i]
+            ready_reqs.append(req)
+            if req.finished() or req.grammar is None:  # It is aborted by AbortReq
+                if isinstance(req.grammar, futures.Future):
+                    self._resolved_futures.pop(req.grammar, None)
+                continue
+
+            assert isinstance(req.grammar, futures.Future) and req.grammar_key
+            resolved = self._resolved_futures.pop(req.grammar, None)
+            if resolved is None:
+                resolved = self._resolve_future(req, recovered_by_key=recovered_by_key)
+                self._resolved_futures.pop(req.grammar, None)
+            req.grammar = resolved.grammar
+            if i in skip_cache_idxs:
+                should_cache = False
+            elif resolved.error_msg is not None and not resolved.is_cacheable:
+                # On PP0, non-cacheable exceptions (including transient queue
+                # saturation) are never cached. On PP1+, PP0 already admitted
+                # and cached this key, so an unrecovered failure still caches
+                # the agreed InvalidGrammarObject to keep retries aligned and
+                # prevent a recv_object hang.
+                should_cache = self.pp_rank > 0
+            else:
+                should_cache = True
+            if should_cache:
+                admitted = self.grammar_backend.set_cache(
+                    req.grammar_key, req.grammar.copy()
+                )
+                if admitted is False:
+                    uncached_idxs.add(i)
+            else:
+                uncached_idxs.add(i)
+            self._apply_request_reasoning_config(req)
+            if isinstance(req.grammar, InvalidGrammarObject):
+                error_msg = (
+                    f"Failed to compile {req.grammar_key[0]} grammar: "
+                    f"{req.grammar.error_message}"
+                )
+                self._abort_req(req, error_msg, resolved.status_code)
+        return ready_reqs, uncached_idxs
 
     def _abort(self, recv_req: AbortReq) -> None:
         # An aborted request still runs one prefill pass, which
@@ -368,6 +509,7 @@ class GrammarManager:
         need_pre_resolve = bool(sync_groups) or pp_sync_enabled
         compile_error_msgs: dict[int, str] = {}
         cacheable_invalid_idxs: set[int] = set()
+        unavailable_idxs: set[int] = set()
 
         if self.pp_rank == 0:
             # Poll for ready requests
@@ -390,6 +532,11 @@ class GrammarManager:
                             resolved = self._resolve_future(req)
                             if resolved.error_msg is not None:
                                 compile_error_msgs[i] = resolved.error_msg
+                                if (
+                                    resolved.status_code
+                                    == HTTPStatus.SERVICE_UNAVAILABLE
+                                ):
+                                    unavailable_idxs.add(i)
                                 if resolved.is_cacheable:
                                     cacheable_invalid_idxs.add(i)
                                 else:
@@ -420,6 +567,7 @@ class GrammarManager:
             synced_failed_req_idxs = failed_req_idxs
             synced_compile_errors = compile_error_msgs
             synced_cacheable_invalid = cacheable_invalid_idxs
+            synced_unavailable_idxs = unavailable_idxs
             for sync_group, sync_size in sync_groups:
                 all_gather_output = [None] * sync_size
                 torch.distributed.all_gather_object(
@@ -429,6 +577,7 @@ class GrammarManager:
                         synced_failed_req_idxs,
                         synced_compile_errors,
                         synced_cacheable_invalid,
+                        synced_unavailable_idxs,
                     ),
                     group=sync_group,
                 )
@@ -448,6 +597,12 @@ class GrammarManager:
                     )
                 else:
                     synced_cacheable_invalid = set()
+                if all(len(x) > 4 for x in all_gather_output):
+                    synced_unavailable_idxs = set.union(
+                        *[x[4] for x in all_gather_output]
+                    )
+                else:
+                    synced_unavailable_idxs = set()
                 synced_ready_req_idxs -= synced_failed_req_idxs
 
             if synced_failed_req_idxs:
@@ -463,81 +618,97 @@ class GrammarManager:
                 ) - synced_cacheable_invalid
                 synced_failed_req_idxs |= divergent_errors
                 synced_ready_req_idxs -= synced_failed_req_idxs
+
+            # Commit PP0 ready requests before PP sync so PP1+ learns which
+            # entries PP0 skipped caching (e.g. > max_cache_entry_bytes).
+            return_reqs, pp0_uncached_ready_idxs = self._commit_ready_requests(
+                grammar_queue, synced_ready_req_idxs, set()
+            )
+            pp0_unavailable_failed_idxs = (
+                synced_unavailable_idxs & synced_failed_req_idxs
+            )
         else:
             synced_ready_req_idxs = ready_req_idxs
             synced_failed_req_idxs = failed_req_idxs
             synced_compile_errors = {}
+            return_reqs = []
+            pp0_uncached_ready_idxs = set()
+            pp0_unavailable_failed_idxs = set()
 
         # Propagate PP0's grammar queue decision to later PP ranks.
-        (
+        pp_data = self._pp_sync_ready_failed(
             synced_ready_req_idxs,
             synced_failed_req_idxs,
-        ) = self._pp_sync_ready_failed(
-            synced_ready_req_idxs,
-            synced_failed_req_idxs,
+            pp0_uncached_ready_idxs,
+            pp0_unavailable_failed_idxs,
         )
+        if len(pp_data) == 4:
+            (
+                synced_ready_req_idxs,
+                synced_failed_req_idxs,
+                synced_uncached_ready_idxs,
+                synced_unavailable_failed_idxs,
+            ) = pp_data
+        else:
+            synced_ready_req_idxs, synced_failed_req_idxs = pp_data
+            synced_uncached_ready_idxs = set()
+            synced_unavailable_failed_idxs = set()
 
         # On later PP stages, peers resolve their own futures after PP0 admits
         # the request. Agree on compilation errors across TP/CP before caching
         # or starting prefill, keeping synced_ready_req_idxs intact so queue
-        # ordering matches PP0. Because PP0 already cached every key in
-        # synced_ready_req_idxs, PP1+ caches the agreed outcome too so retries
-        # take the same cache-hit path on every stage and never hang in
-        # recv_object.
-        if self.pp_rank > 0 and sync_groups and synced_ready_req_idxs:
-            pp_compile_errors: dict[int, str] = {}
-            for i in synced_ready_req_idxs:
-                req = grammar_queue[i]
-                if req.finished() or req.grammar is None:
-                    continue
-                resolved = self._resolve_future(req)
-                if resolved.error_msg is not None:
-                    pp_compile_errors[i] = resolved.error_msg
-            synced_pp_errors = self._sync_compile_errors(sync_groups, pp_compile_errors)
-            for i, err_msg in synced_pp_errors.items():
-                req = grammar_queue[i]
-                if req.finished() or req.grammar is None:
-                    continue
-                resolved = self._resolved_futures.get(req.grammar)
-                local_obj = resolved.grammar if resolved is not None else None
-                if not isinstance(local_obj, InvalidGrammarObject):
-                    self._resolved_futures[req.grammar] = _ResolvedGrammar(
-                        InvalidGrammarObject(err_msg),
-                        err_msg,
-                        False,
+        # ordering matches PP0. Mirror PP0's cache admission decision
+        # (synced_uncached_ready_idxs) so retries stay aligned on every stage.
+        if self.pp_rank > 0:
+            recovered_by_key: dict[tuple[str, str], _ResolvedGrammar] = {}
+            if sync_groups and synced_ready_req_idxs:
+                pp_compile_errors: dict[int, str] = {}
+                pp_unavailable_idxs: set[int] = set()
+                for i in sorted(synced_ready_req_idxs):
+                    req = grammar_queue[i]
+                    if req.finished() or req.grammar is None:
+                        continue
+                    resolved = self._resolve_future(
+                        req, recovered_by_key=recovered_by_key
                     )
-
-        # Return ready requests
-        return_reqs: List[Req] = []
-        for i in sorted(synced_ready_req_idxs):
-            req = grammar_queue[i]
-            return_reqs.append(req)
-            if req.finished() or req.grammar is None:  # It is aborted by AbortReq
-                if isinstance(req.grammar, futures.Future):
-                    self._resolved_futures.pop(req.grammar, None)
-                continue
-
-            assert isinstance(req.grammar, futures.Future) and req.grammar_key
-            resolved = self._resolved_futures.pop(req.grammar, None)
-            if resolved is None:
-                resolved = self._resolve_future(req)
-                self._resolved_futures.pop(req.grammar, None)
-            req.grammar = resolved.grammar
-            if resolved.error_msg is not None and not resolved.is_cacheable:
-                # On PP0, non-cacheable exceptions (including transient queue
-                # saturation) are never cached. On PP1+, PP0 already admitted
-                # and cached this key, so an unrecovered failure still caches
-                # the agreed InvalidGrammarObject to keep retries aligned and
-                # prevent a recv_object hang.
-                should_cache = self.pp_rank > 0
-            else:
-                should_cache = True
-            if should_cache:
-                self.grammar_backend.set_cache(req.grammar_key, req.grammar.copy())
-            self._apply_request_reasoning_config(req)
-            if isinstance(req.grammar, InvalidGrammarObject):
-                error_msg = f"Failed to compile {req.grammar_key[0]} grammar: {req.grammar.error_message}"
-                req.set_finish_with_abort(error_msg)
+                    if resolved.error_msg is not None:
+                        pp_compile_errors[i] = resolved.error_msg
+                        if resolved.status_code == HTTPStatus.SERVICE_UNAVAILABLE:
+                            pp_unavailable_idxs.add(i)
+                synced_pp_errors, synced_pp_unavailable = self._sync_compile_errors(
+                    sync_groups, pp_compile_errors, pp_unavailable_idxs
+                )
+                for i, err_msg in synced_pp_errors.items():
+                    req = grammar_queue[i]
+                    if req.finished() or req.grammar is None:
+                        continue
+                    resolved = self._resolved_futures.get(req.grammar)
+                    local_obj = resolved.grammar if resolved is not None else None
+                    err_status = (
+                        HTTPStatus.SERVICE_UNAVAILABLE
+                        if i in synced_pp_unavailable
+                        else HTTPStatus.BAD_REQUEST
+                    )
+                    if not isinstance(local_obj, InvalidGrammarObject):
+                        self._resolved_futures[req.grammar] = _ResolvedGrammar(
+                            InvalidGrammarObject(err_msg),
+                            err_msg,
+                            False,
+                            err_status,
+                        )
+                    elif resolved is not None and resolved.status_code != err_status:
+                        self._resolved_futures[req.grammar] = _ResolvedGrammar(
+                            local_obj,
+                            resolved.error_msg,
+                            resolved.is_cacheable,
+                            err_status,
+                        )
+            return_reqs, _ = self._commit_ready_requests(
+                grammar_queue,
+                synced_ready_req_idxs,
+                synced_uncached_ready_idxs,
+                recovered_by_key=recovered_by_key,
+            )
 
         # Return failed requests
         for i in sorted(synced_failed_req_idxs):
@@ -551,6 +722,17 @@ class GrammarManager:
             assert isinstance(req.grammar, futures.Future) and req.grammar_key
             resolved = self._resolved_futures.pop(req.grammar, None)
             req.grammar.cancel()
+            status_code = (
+                HTTPStatus.SERVICE_UNAVAILABLE
+                if (
+                    i in synced_unavailable_failed_idxs
+                    or (
+                        resolved is not None
+                        and resolved.status_code == HTTPStatus.SERVICE_UNAVAILABLE
+                    )
+                )
+                else HTTPStatus.BAD_REQUEST
+            )
             # Not cached: timeouts and rank-local exceptions do not prove the
             # grammar is deterministically invalid across peers.
             if i in synced_compile_errors:
@@ -560,9 +742,17 @@ class GrammarManager:
                     if isinstance(local_obj, InvalidGrammarObject)
                     else InvalidGrammarObject(synced_compile_errors[i])
                 )
-                error_msg = f"Failed to compile {req.grammar_key[0]} grammar: {req.grammar.error_message}"
+                error_msg = (
+                    f"Failed to compile {req.grammar_key[0]} grammar: "
+                    f"{req.grammar.error_message}"
+                )
+            elif status_code == HTTPStatus.SERVICE_UNAVAILABLE:
+                error_msg = (
+                    f"Failed to compile {req.grammar_key[0]} grammar: "
+                    "Grammar compilation queue is full"
+                )
             else:
                 error_msg = f"Grammar preprocessing timed out: {req.grammar_key=}"
-            req.set_finish_with_abort(error_msg)
+            self._abort_req(req, error_msg, status_code)
 
         return return_reqs

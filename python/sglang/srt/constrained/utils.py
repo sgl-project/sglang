@@ -11,6 +11,10 @@ def check_grammar_input_size(
 
     A non-positive ``max_bytes`` disables the check.
     """
+    if not isinstance(grammar_str, str):
+        raise ValueError(
+            f"Grammar input must be a string, got {type(grammar_str).__name__}."
+        )
     if max_bytes <= 0:
         return None
     # Fast path: each UTF-8 code point encodes to at most 4 bytes.

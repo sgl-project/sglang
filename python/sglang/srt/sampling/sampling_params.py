@@ -448,13 +448,16 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             )
         if set_grammars:
             name, grammar_str = set_grammars[0]
-            if isinstance(grammar_str, str):
-                size_bytes = check_grammar_input_size(grammar_str)
-                if size_bytes is not None:
-                    raise ValueError(
-                        f"{name} size ({size_bytes} bytes) exceeds maximum "
-                        f"allowed size ({DEFAULT_MAX_GRAMMAR_INPUT_BYTES} bytes)."
-                    )
+            if not isinstance(grammar_str, str):
+                raise ValueError(
+                    f"{name} must be a string, got {type(grammar_str).__name__}."
+                )
+            size_bytes = check_grammar_input_size(grammar_str)
+            if size_bytes is not None:
+                raise ValueError(
+                    f"{name} size ({size_bytes} bytes) exceeds maximum "
+                    f"allowed size ({DEFAULT_MAX_GRAMMAR_INPUT_BYTES} bytes)."
+                )
 
     def normalize(self, tokenizer):
         # Process stop strings

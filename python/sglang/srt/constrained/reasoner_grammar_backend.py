@@ -815,16 +815,17 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                 self._budget_variant_keys.move_to_end(key)
         return super().get_cached_or_future_value(key, require_reasoning)
 
-    def set_cache(self, key: Tuple[str, str], value: BaseGrammarObject):
+    def set_cache(self, key: Tuple[str, str], value: BaseGrammarObject) -> bool:
         with self._lock:
-            super().set_cache(key, value)
-            if _THINK_BUDGET_VARIANT not in key[0] or key not in self.cache:
-                return
+            admitted = super().set_cache(key, value)
+            if not admitted or _THINK_BUDGET_VARIANT not in key[0]:
+                return admitted
             self._budget_variant_keys[key] = None
             self._budget_variant_keys.move_to_end(key)
             while len(self._budget_variant_keys) > _BUDGET_VARIANT_CACHE_SIZE:
                 evicted, _ = self._budget_variant_keys.popitem(last=False)
                 self.discard_cache(evicted)
+            return True
 
     def reset(self):
         with self._lock:

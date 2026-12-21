@@ -1,6 +1,7 @@
 import unittest
 from array import array
 from functools import partial
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -16,7 +17,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.invariant_checker import (
@@ -252,6 +253,46 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertIsNone(new_batch)
         self.assertEqual(list(s.waiting_queue), [waiting, victim])
         self.assertEqual(list(s.running_reqs), [other])
+
+    def test_aborted_grammar_request_does_not_evict_waiting_priority_request(self):
+        """An already-aborted high-priority request must not evict a valid
+        waiting request when waiting_queue is at max_queued_requests."""
+        existing = SimpleNamespace(
+            rid="valid_low_prio",
+            priority=10,
+            time_stats=SimpleNamespace(wait_queue_entry_time=1.0),
+        )
+        aborted_reason = FINISH_ABORT(
+            "Grammar compilation queue is full",
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            "ServiceUnavailableError",
+        )
+        trace_ctx = SimpleNamespace(abort=Mock())
+        incoming = SimpleNamespace(
+            rid="rejected_high_prio",
+            priority=1,
+            finished_reason=None,
+            to_finish=aborted_reason,
+            time_stats=SimpleNamespace(trace_ctx=trace_ctx),
+        )
+        retirer = SimpleNamespace(abort=Mock())
+        s = SimpleNamespace(
+            max_queued_requests=1,
+            waiting_queue=[existing],
+            enable_priority_scheduling=True,
+            schedule_low_priority_values_first=True,
+            request_retirer=retirer,
+            _abort_unavailable=Mock(),
+        )
+
+        self.assertTrue(Scheduler._abort_on_queued_limit(s, incoming))
+        s._abort_unavailable.assert_not_called()
+        retirer.abort.assert_called_once_with(
+            incoming,
+            reason=aborted_reason,
+            finished_reason=aborted_reason.to_json(),
+        )
+        self.assertEqual(s.waiting_queue, [existing])
 
 
 if __name__ == "__main__":

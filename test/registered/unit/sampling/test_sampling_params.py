@@ -497,6 +497,15 @@ class TestSamplingParamsVerify(CustomTestCase):
                     self._make(**{grammar: over_limit}).verify(self.VOCAB_SIZE)
         with self.assertRaisesRegex(ValueError, "exceeds maximum allowed size"):
             self._make(json_schema=utf8_over_limit).verify(self.VOCAB_SIZE)
+        for grammar, bad in (
+            ("json_schema", True),
+            ("regex", 123),
+            ("ebnf", ["a"]),
+            ("structural_tag", {"a": 1}),
+        ):
+            with self.subTest(grammar=grammar, bad=bad):
+                with self.assertRaisesRegex(ValueError, "must be a string"):
+                    self._make(**{grammar: bad}).verify(self.VOCAB_SIZE)
 
 
 class TestSamplingParamsNormalize(CustomTestCase):

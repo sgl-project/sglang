@@ -4815,6 +4815,25 @@ class Scheduler(
         ):
             return False
 
+        abort_reason = (
+            recv_req.finished_reason
+            if isinstance(recv_req.finished_reason, FINISH_ABORT)
+            else (
+                recv_req.to_finish
+                if isinstance(recv_req.to_finish, FINISH_ABORT)
+                else None
+            )
+        )
+        if abort_reason is not None:
+            finished_reason = abort_reason.to_json()
+            recv_req.time_stats.trace_ctx.abort(abort_info=finished_reason)
+            self.request_retirer.abort(
+                recv_req,
+                reason=abort_reason,
+                finished_reason=finished_reason,
+            )
+            return True
+
         if self.enable_priority_scheduling:
             # With priority scheduling, consider aboritng an existing request based on the priority.
             # direction = 1  => smaller number = higher priority; -1 => larger number = higher priority.

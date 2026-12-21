@@ -452,7 +452,36 @@ class TestGrammarCompilationBounds(CustomTestCase):
         self.assertTrue(hit)
         self.assertIsInstance(val, InvalidGrammarObject)
         self.assertIn("exceeds maximum", val.error_message)
+        # Non-string input fails closed instead of raising TypeError.
+        bad_val, bad_hit = b.get_cached_or_future_value(("json", True), False)
+        self.assertTrue(bad_hit)
+        self.assertIsInstance(bad_val, InvalidGrammarObject)
+        self.assertIn("must be a string", bad_val.error_message)
         self.assertEqual(b.compile_count, 0)
+        self.assertEqual(b._pending_compilations, 0)
+
+    def test_cancelled_queued_work_does_not_accumulate_in_executor(self):
+        b = _BlockingBackend(max_workers=2, max_pending_compilations=4)
+        self.addCleanup(b.executor.shutdown, wait=True)
+
+        # Saturate both worker threads so subsequent distinct keys stay queued.
+        f_run1, _ = b.get_cached_or_future_value(("json", "run1"), False)
+        f_run2, _ = b.get_cached_or_future_value(("json", "run2"), False)
+        self.assertTrue(b.started.wait(timeout=2))
+
+        for i in range(100):
+            fq, hit = b.get_cached_or_future_value(("json", f"churn_{i}"), False)
+            self.assertFalse(hit)
+            self.assertTrue(fq.cancel())
+
+        self.assertEqual(len(b._queued_entries), 0)
+        self.assertEqual(b._pending_compilations, 2)
+        self.assertLessEqual(b.executor._work_queue.qsize(), b.max_workers)
+
+        b.release.set()
+        self.assertEqual(f_run1.result(timeout=5).tag, "run1")
+        self.assertEqual(f_run2.result(timeout=5).tag, "run2")
+        self.assertEqual(b.compile_count, 2)
         self.assertEqual(b._pending_compilations, 0)
 
     def test_max_cache_entry_bytes_skips_oversized_without_evicting_hot_entries(self):
