@@ -1114,7 +1114,18 @@ class ComponentResidencyManager:
         self, *, skip_stage: str | None = None
     ) -> None:
         for use in self._ordered_uses[self._current_use_index + 1 :]:
-            if not use.memory_intensive or use.stage_name == skip_stage:
+            if use.stage_name == skip_stage:
+                continue
+            if not use.memory_intensive:
+                module = self.get_module(use.component_name)
+                if module is not None and not isinstance(
+                    self.strategy_for(use.component_name, module), ResidentStrategy
+                ):
+                    # Stop lookahead before an intervening offloaded component
+                    # so we do not stack a later large DiT onto GPU and contend
+                    # on PCIe while the intervening stage (e.g. text encoding)
+                    # still has to run.
+                    return
                 continue
             if self._use_key(use) in self._prefetched_use_keys:
                 return

@@ -1177,3 +1177,107 @@ def test_refiner_condition_frame_keeps_the_base_framing(monkeypatch):
     # Cropping at the refiner size shifts the edges by one 20/255 band.
     cropped_at_refiner = preprocess_condition_image(image, height=32, width=48)
     assert float((frame - cropped_at_refiner).abs().max()) > 0.05
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_rmsnorm_scale_shift_broadcast_matches_per_token_and_reference(batch_size):
+    from sglang.kernels.ops.diffusion import (
+        can_use_rmsnorm_scale_shift_per_token,
+        rmsnorm_scale_shift_per_token,
+    )
+
+    torch.manual_seed(0)
+    seq_len, hidden = 131, 2048
+    x = torch.randn(batch_size, seq_len, hidden, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(hidden, device="cuda", dtype=torch.float32)
+    mod = torch.randn(batch_size, 1, 6 * hidden, device="cuda", dtype=torch.float32)
+    shift_b, scale_b = mod.chunk(6, dim=-1)[:2]
+    mod_expanded = mod.expand(-1, seq_len, -1).contiguous()
+    shift_e, scale_e = mod_expanded.chunk(6, dim=-1)[:2]
+
+    assert can_use_rmsnorm_scale_shift_per_token(x, weight, scale_b, shift_b)
+    assert can_use_rmsnorm_scale_shift_per_token(x, weight, scale_e, shift_e)
+
+    out_broadcast = rmsnorm_scale_shift_per_token(x, weight, scale_b, shift_b, 1e-6)
+    out_per_token = rmsnorm_scale_shift_per_token(x, weight, scale_e, shift_e, 1e-6)
+    x_f32 = x.float()
+    ref = (x_f32 * torch.rsqrt(x_f32.pow(2).mean(-1, keepdim=True) + 1e-6) * weight) * (
+        1.0 + scale_b
+    ) + shift_b
+
+    torch.testing.assert_close(out_broadcast, out_per_token, rtol=0, atol=0)
+    torch.testing.assert_close(out_broadcast, ref.to(x.dtype), rtol=1e-2, atol=2e-2)
+
+
+def test_image_conditioning_stage_declares_lazy_vae_use():
+    stage = image_conditioning.LingBotVideoImageConditioningStage(
+        vae=torch.nn.Identity()
+    )
+    server_args = SimpleNamespace(
+        pipeline_config=SimpleNamespace(vae_precision="bf16"),
+        component_precisions={},
+    )
+    uses = stage.component_uses(server_args, "LingBotVideoImageConditioningStage")
+    assert len(uses) == 1
+    assert uses[0].component_name == "vae"
+    assert uses[0].start_at_stage_entry is False
+
+
+def test_joint_freqs_cis_cache_reuses_and_invalidates():
+    calls = 0
+
+    class _FakeRotary:
+        def forward_uncached(self, positions):
+            nonlocal calls
+            calls += 1
+            base = positions[:, :1].float().expand(-1, 4)
+            return base, base + 1.0
+
+    # Build a lightweight instance via the bound method to avoid constructor bypasses.
+    holder = SimpleNamespace(rotary_emb=_FakeRotary(), _cached_freqs_entry=None)
+    get_freqs = LingBotVideoTransformer3DModel._get_joint_freqs_cis.__get__(
+        holder, SimpleNamespace
+    )
+    mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.long)
+
+    first = get_freqs(
+        B=2,
+        gt=1,
+        gh=2,
+        gw=2,
+        L=4,
+        joint_seq_len=8,
+        device=torch.device("cpu"),
+        encoder_attention_mask=mask,
+        shard=None,
+    )
+    second = get_freqs(
+        B=2,
+        gt=1,
+        gh=2,
+        gw=2,
+        L=4,
+        joint_seq_len=8,
+        device=torch.device("cpu"),
+        encoder_attention_mask=mask,
+        shard=None,
+    )
+    assert calls == 1
+    assert second is first
+
+    # Different mask tensor invalidates the cache.
+    mask2 = torch.tensor([[1, 1, 0, 0], [1, 0, 0, 0]], dtype=torch.long)
+    third = get_freqs(
+        B=2,
+        gt=1,
+        gh=2,
+        gw=2,
+        L=4,
+        joint_seq_len=8,
+        device=torch.device("cpu"),
+        encoder_attention_mask=mask2,
+        shard=None,
+    )
+    assert calls == 2
+    assert third is not first

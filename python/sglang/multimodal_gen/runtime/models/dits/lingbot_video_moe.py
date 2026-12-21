@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import weakref
 from typing import Any, Iterable, Iterator, Optional
 
 import torch
@@ -401,9 +402,6 @@ class LingBotVideoBlock(nn.Module):
                 f"(B, 6D); got {tuple(temb6.shape)} for hidden states {tuple(x.shape)}."
             )
         mod = (temb6 + self.scale_shift_table).unsqueeze(1)  # (B, 1, 6D)
-        if LINGBOT_VIDEO_GATED_RESIDUAL.is_enabled(self):
-            # The fused per-token kernels need (B, S, D) modulation views.
-            mod = mod.expand(-1, x.shape[1], -1).contiguous()
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.chunk(
             6, dim=-1
         )
@@ -581,6 +579,77 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         self.__post_init__()
         self.layer_names = ["blocks"]
         self.sp_size = get_sp_world_size()
+        self._cached_freqs_entry: (
+            tuple[
+                tuple,
+                weakref.ReferenceType[torch.Tensor] | None,
+                int | None,
+                tuple[torch.Tensor, torch.Tensor],
+            ]
+            | None
+        ) = None
+
+    def _get_joint_freqs_cis(
+        self,
+        *,
+        B: int,
+        gt: int,
+        gh: int,
+        gw: int,
+        L: int,
+        joint_seq_len: int,
+        device: torch.device,
+        encoder_attention_mask: Optional[torch.Tensor],
+        shard,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        shard_key = (
+            None
+            if shard is None
+            else (shard.orig_len, shard.padded_len, shard.world_size, shard.rank)
+        )
+        cache_key = (B, gt, gh, gw, L, joint_seq_len, shard_key, str(device))
+        cached = self._cached_freqs_entry
+        if cached is not None and cached[0] == cache_key:
+            cached_mask_ref, cached_mask_version, cached_freqs = (
+                cached[1],
+                cached[2],
+                cached[3],
+            )
+            if encoder_attention_mask is None and cached_mask_ref is None:
+                return cached_freqs
+            if (
+                encoder_attention_mask is not None
+                and cached_mask_ref is not None
+                and cached_mask_ref() is encoder_attention_mask
+                and encoder_attention_mask._version == cached_mask_version
+            ):
+                return cached_freqs
+
+        if encoder_attention_mask is not None:
+            text_lens = encoder_attention_mask.sum(dim=-1).long()
+        else:
+            text_lens = torch.full((B,), L, dtype=torch.long, device=device)
+
+        positions = _joint_position_ids(text_lens, gt, gh, gw, L, device)
+        if shard is not None:
+            positions = shard_like(
+                positions.reshape(B, joint_seq_len, 3), shard, pad_mode="repeat_last"
+            ).reshape(-1, 3)
+
+        cos, sin = self.rotary_emb.forward_uncached(positions)
+        freqs_cis = (cos.float(), sin.float())
+        mask_ref = (
+            weakref.ref(encoder_attention_mask)
+            if encoder_attention_mask is not None
+            else None
+        )
+        mask_ver = (
+            encoder_attention_mask._version
+            if encoder_attention_mask is not None
+            else None
+        )
+        self._cached_freqs_entry = (cache_key, mask_ref, mask_ver, freqs_cis)
+        return freqs_cis
 
     def _shard_sequence(self) -> bool:
         if self.sp_size <= 1:
@@ -602,10 +671,6 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         n_video = gt * gh * gw
         L = encoder_hidden_states.shape[1]
         device = hidden_states.device
-        if encoder_attention_mask is not None:
-            text_lens = encoder_attention_mask.sum(dim=-1).long()
-        else:
-            text_lens = torch.full((B,), L, dtype=torch.long, device=device)
 
         patch_tokens = hidden_states.reshape(B, C, gt, pF, gh, pH, gw, pW)
         patch_tokens = patch_tokens.permute(0, 2, 4, 6, 3, 5, 7, 1).reshape(
@@ -617,6 +682,7 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
 
         text = self.text_embedder(encoder_hidden_states)
         joint = torch.cat([x, text], dim=1)  # [video; text]
+        joint_seq_len = joint.shape[1]
 
         attention_mask = None
         # B==1 text is trimmed to true length upstream, so no mask; B>1 may pad, build a key mask.
@@ -629,18 +695,12 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
                 dim=1,
             )
 
-        positions = _joint_position_ids(text_lens, gt, gh, gw, L, device)
-
         # Text shards with the video: attention refuses a replicated segment
         # combined with a key mask.
         shard = None
         if self._shard_sequence():
-            joint_seq_len = joint.shape[1]
             shard = build_shard_plan(joint_seq_len)
             joint = shard_like(joint, shard)
-            positions = shard_like(
-                positions.reshape(B, joint_seq_len, 3), shard, pad_mode="repeat_last"
-            ).reshape(-1, 3)
             if attention_mask is not None:
                 attention_mask = shard_like(attention_mask, shard)
 
@@ -652,8 +712,17 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         else:
             attn_mask_meta = None if shard is None else tail_attn_meta(shard, B, device)
 
-        cos, sin = self.rotary_emb.forward_uncached(positions)
-        freqs_cis = (cos.float(), sin.float())
+        freqs_cis = self._get_joint_freqs_cis(
+            B=B,
+            gt=gt,
+            gh=gh,
+            gw=gw,
+            L=L,
+            joint_seq_len=joint_seq_len,
+            device=device,
+            encoder_attention_mask=encoder_attention_mask,
+            shard=shard,
+        )
 
         timestep_proj = self.time_proj(timestep.float())
         t_emb = self.time_embedder(timestep_proj)  # (B, D)
