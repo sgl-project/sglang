@@ -67,6 +67,37 @@ class TestTemperatureSoftmax(CustomTestCase):
         logits = torch.randn((2, 1032), dtype=torch.float32, device="cuda")[:, 1:1025]
         self.assert_matches_torch(logits, None)
 
+    def test_one_dimensional_temperatures_fall_back(self):
+        """The fallback path must scale rows, including after expanding requests to rows."""
+        for logits_shape, temperatures_shape, rows_per_request in (
+            ((4, 3), (4,), 1),
+            ((4, 4), (4,), 1),
+            ((4, 4), (2,), 2),
+            ((4, 4), (1, 2), 2),
+        ):
+            with self.subTest(
+                logits_shape=logits_shape,
+                temperatures_shape=temperatures_shape,
+                rows_per_request=rows_per_request,
+            ):
+                logits = torch.randn(logits_shape, dtype=torch.float32, device="cuda")
+                num_requests = logits_shape[0] // rows_per_request
+                temperatures = torch.linspace(
+                    0.5, 1.5, num_requests, dtype=torch.float32, device="cuda"
+                ).reshape(temperatures_shape)
+                per_row = (
+                    temperatures.reshape(-1)
+                    .repeat_interleave(rows_per_request)
+                    .reshape(-1, 1)
+                )
+                expected = torch.softmax(logits / per_row, dim=-1)
+                actual = softmax(
+                    logits,
+                    temperatures=temperatures,
+                    rows_per_request=rows_per_request,
+                )
+                torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-7)
+
     def test_sanitized_nan_sentinels(self):
         # SGLANG_SANITIZE_NAN_LOGITS maps +-inf / NaN to +-1e30.
         logits = torch.randn((4, 32000), dtype=torch.float32, device="cuda")

@@ -29,17 +29,21 @@ def _jit_argmax_module(dtype: torch.dtype) -> Module:
 
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+_MAX_GRID_DIM_Y = 65535
 
 
 def can_argmax(logits: torch.Tensor) -> bool:
-    """Whether `argmax` accepts ``logits``: CUDA, a supported dtype, rows of aligned vectors."""
+    """Whether `argmax` accepts ``logits``: CUDA, supported dtype, aligned rows, launch limits."""
     cuda_arch = current_arch().cuda
     if cuda_arch is None or logits.dtype not in _SUPPORTED_DTYPES or logits.ndim != 2:
         return False
+    batch_size, vocab_size = logits.shape
     vec_bytes = cuda_arch.max_vec_bytes
     vec_size = vec_bytes // logits.element_size()
     return (
-        logits.size(1) % vec_size == 0
+        batch_size <= _MAX_GRID_DIM_Y
+        and 0 < vocab_size
+        and vocab_size % vec_size == 0
         and logits.stride(1) == 1
         and logits.stride(0) % vec_size == 0
         and logits.data_ptr() % vec_bytes == 0
