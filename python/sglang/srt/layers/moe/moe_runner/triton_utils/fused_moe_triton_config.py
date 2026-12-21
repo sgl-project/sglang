@@ -250,7 +250,7 @@ def get_default_config(
                 "BLOCK_SIZE_K": block_k,
                 "GROUP_SIZE_M": 32,
                 "num_warps": 4,
-                "num_stages": 4,
+                "num_stages": 3,
             }
     elif dtype == "fp8_w8a8":
         if block_shape is None:
