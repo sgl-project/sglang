@@ -313,7 +313,7 @@ inline void parallel_for(int n, const func_t& f) {
 // per thread) when 2D rounding inflates max per-thread tiles by >10% and
 // n_scale <= m_scale (no extra B-panel unpack reuse along M).
 template <typename func_t>
-inline void parallel_2d(int m, int n, const func_t& f, int m_scale = 0, int n_scale = 0) {
+inline void parallel_2d(int m, int n, int m_scale, int n_scale, const func_t& f) {
   if (m <= 0 || n <= 0) {
     return;
   }
@@ -407,6 +407,11 @@ inline void parallel_2d(int m, int n, const func_t& f, int m_scale = 0, int n_sc
 #else
   f(0, m, 0, n);
 #endif
+}
+
+template <typename func_t>
+inline void parallel_2d(int m, int n, const func_t& f) {
+  parallel_2d(m, n, 0, 0, f);
 }
 
 // limit max cache blocks

@@ -287,71 +287,67 @@ void shared_expert_fp8_kernel_impl(
 
   const int64_t B_tmp_size_per_thread = moe_btmp_elems_per_thread<at::Float8_e4m3fn>(N, K);
 
-  parallel_2d(
-      MB,
-      NB,
-      [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-        int tid = get_thread_num();
-        scalar_t* __restrict__ B_thread = B_tmp + tid * B_tmp_size_per_thread;
-        alignas(64) float C0[BLOCK_M * BLOCK_N];
-        alignas(64) float C1[BLOCK_M * BLOCK_N];
+  const int n_scale = use_brgemm ? 2 : 0;
+  parallel_2d(MB, NB, 0, n_scale, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+    int tid = get_thread_num();
+    scalar_t* __restrict__ B_thread = B_tmp + tid * B_tmp_size_per_thread;
+    alignas(64) float C0[BLOCK_M * BLOCK_N];
+    alignas(64) float C1[BLOCK_M * BLOCK_N];
 
-        loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, 2 * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-          const int64_t nb_upper = nb;
-          const int64_t nb_lower = nb + NB;
-          int64_t m_size = std::min(M - mb * BLOCK_M, BLOCK_M);
-          const int64_t n_size = BLOCK_N;
+    loop_2d<at::Float8_e4m3fn>(mb0, mb1, nb0, nb1, 2 * BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+      const int64_t nb_upper = nb;
+      const int64_t nb_lower = nb + NB;
+      int64_t m_size = std::min(M - mb * BLOCK_M, BLOCK_M);
+      const int64_t n_size = BLOCK_N;
 
-          // do unpacking for the first row
-          bool do_unpack = (mb == mb0);
+      // do unpacking for the first row
+      bool do_unpack = (mb == mb0);
 
-          scalar_t* __restrict__ Btmp0 = B_thread + nb_offset * 2 * BLOCK_N * K;
-          scalar_t* __restrict__ Btmp1 = Btmp0 + BLOCK_N * K;
+      scalar_t* __restrict__ Btmp0 = B_thread + nb_offset * 2 * BLOCK_N * K;
+      scalar_t* __restrict__ Btmp1 = Btmp0 + BLOCK_N * K;
 
-          tinygemm_kernel<scalar_t>(
-              /*   A            */ input + mb * BLOCK_M * K,
-              /*   B            */ packed_w1 + nb_upper * BLOCK_N * K,
-              /*   C            */ C0,
-              /*   Btmp         */ Btmp0,
-              /*   Ctmp         */ nullptr,
-              /*   Bbias        */ nullptr,
-              /*   scale        */ w1s + (nb_upper / blocks_n_per_group) * scale_size_K,
-              /*   M            */ m_size,
-              /*   N            */ n_size,
-              /*   K            */ K,
-              /*   lda          */ K,
-              /*   ldb          */ n_size,
-              /*   ldc          */ BLOCK_N,
-              /*   brg          */ use_brgemm,
-              /*   block_size_K */ block_size_K,
-              /*   do_unpack    */ do_unpack);
-          tinygemm_kernel<scalar_t>(
-              /*   A            */ input + mb * BLOCK_M * K,
-              /*   B            */ packed_w1 + nb_lower * BLOCK_N * K,
-              /*   C            */ C1,
-              /*   Btmp         */ Btmp1,
-              /*   Ctmp         */ nullptr,
-              /*   Bbias        */ nullptr,
-              /*   scale        */ w1s + (nb_lower / blocks_n_per_group) * scale_size_K,
-              /*   M            */ m_size,
-              /*   N            */ n_size,
-              /*   K            */ K,
-              /*   lda          */ K,
-              /*   ldb          */ n_size,
-              /*   ldc          */ BLOCK_N,
-              /*   brg          */ use_brgemm,
-              /*   block_size_K */ block_size_K,
-              /*   do_unpack    */ do_unpack);
+      tinygemm_kernel<scalar_t>(
+          /*   A            */ input + mb * BLOCK_M * K,
+          /*   B            */ packed_w1 + nb_upper * BLOCK_N * K,
+          /*   C            */ C0,
+          /*   Btmp         */ Btmp0,
+          /*   Ctmp         */ nullptr,
+          /*   Bbias        */ nullptr,
+          /*   scale        */ w1s + (nb_upper / blocks_n_per_group) * scale_size_K,
+          /*   M            */ m_size,
+          /*   N            */ n_size,
+          /*   K            */ K,
+          /*   lda          */ K,
+          /*   ldb          */ n_size,
+          /*   ldc          */ BLOCK_N,
+          /*   brg          */ use_brgemm,
+          /*   block_size_K */ block_size_K,
+          /*   do_unpack    */ do_unpack);
+      tinygemm_kernel<scalar_t>(
+          /*   A            */ input + mb * BLOCK_M * K,
+          /*   B            */ packed_w1 + nb_lower * BLOCK_N * K,
+          /*   C            */ C1,
+          /*   Btmp         */ Btmp1,
+          /*   Ctmp         */ nullptr,
+          /*   Bbias        */ nullptr,
+          /*   scale        */ w1s + (nb_lower / blocks_n_per_group) * scale_size_K,
+          /*   M            */ m_size,
+          /*   N            */ n_size,
+          /*   K            */ K,
+          /*   lda          */ K,
+          /*   ldb          */ n_size,
+          /*   ldc          */ BLOCK_N,
+          /*   brg          */ use_brgemm,
+          /*   block_size_K */ block_size_K,
+          /*   do_unpack    */ do_unpack);
 
-          apply_moe_activation_tile(ic + mb * BLOCK_M * N, C0, C1, m_size, N, nb, BLOCK_N, CPUActMethod::silu_and_mul);
-        });
+      apply_moe_activation_tile(ic + mb * BLOCK_M * N, C0, C1, m_size, N, nb, BLOCK_N, CPUActMethod::silu_and_mul);
+    });
 
-        if (use_brgemm) {
-          at::native::cpublas::brgemm_release();
-        }
-      },
-      /*m_scale=*/0,
-      /*n_scale=*/use_brgemm ? 2 : 0);
+    if (use_brgemm) {
+      at::native::cpublas::brgemm_release();
+    }
+  });
 
   // stage 2: output = ic @ w2
   //   w2 : [K, N] as [OC, IC]

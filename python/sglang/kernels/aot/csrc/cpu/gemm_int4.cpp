@@ -377,47 +377,43 @@ void _da8w4_linear_impl(
   const int64_t cache_blocks_nb = use_brgemm ? (MB > 1 ? get_cache_blocks<int8_t>(BLOCK_N * K) : 1) : 0;
   const int64_t dqB_size_per_thread = cache_blocks_nb * BLOCK_N * K;
 
-  parallel_2d(
-      MB,
-      NB,
-      [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-        int tid = get_thread_num();
-        int8_t* dqB_thread = use_brgemm ? (dequant_weight_temp + tid * dqB_size_per_thread) : nullptr;
-        alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
+  const int n_scale = use_brgemm ? 1 : 0;
+  parallel_2d(MB, NB, 0, n_scale, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+    int tid = get_thread_num();
+    int8_t* dqB_thread = use_brgemm ? (dequant_weight_temp + tid * dqB_size_per_thread) : nullptr;
+    alignas(64) int32_t C32[BLOCK_M * BLOCK_N];
 
-        loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-          const int64_t m_start = mb * BLOCK_M;
-          const int64_t m_size = std::min(M - m_start, BLOCK_M);
-          const bool do_unpack = use_brgemm && (mb == mb0);
-          int8_t* dqB_nb = use_brgemm ? (dqB_thread + (MB > 1 ? nb_offset * BLOCK_N * K : 0)) : nullptr;
+    loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+      const int64_t m_start = mb * BLOCK_M;
+      const int64_t m_size = std::min(M - m_start, BLOCK_M);
+      const bool do_unpack = use_brgemm && (mb == mb0);
+      int8_t* dqB_nb = use_brgemm ? (dqB_thread + (MB > 1 ? nb_offset * BLOCK_N * K : 0)) : nullptr;
 
-          tinygemm_kernel_int4_w4a8<out_dtype, has_bias, is_sym>(
-              input + m_start * K,
-              weight + nb * packed_nc_bytes,
-              output + m_start * N + nb * BLOCK_N,
-              dqB_nb,
-              C32,
-              input_scales + m_start * KB,
-              input_zps + m_start * KB,
-              weight_scales + nb * KB * BLOCK_N,
-              weight_meta + nb * num_groups * kMetaBytes,
-              has_bias ? (bias + nb * BLOCK_N) : nullptr,
-              m_size,
-              BLOCK_N,
-              K,
-              group_size,
-              K,
-              N,
-              use_brgemm,
-              do_unpack);
-        });
+      tinygemm_kernel_int4_w4a8<out_dtype, has_bias, is_sym>(
+          input + m_start * K,
+          weight + nb * packed_nc_bytes,
+          output + m_start * N + nb * BLOCK_N,
+          dqB_nb,
+          C32,
+          input_scales + m_start * KB,
+          input_zps + m_start * KB,
+          weight_scales + nb * KB * BLOCK_N,
+          weight_meta + nb * num_groups * kMetaBytes,
+          has_bias ? (bias + nb * BLOCK_N) : nullptr,
+          m_size,
+          BLOCK_N,
+          K,
+          group_size,
+          K,
+          N,
+          use_brgemm,
+          do_unpack);
+    });
 
-        if (use_brgemm) {
-          at::native::cpublas::brgemm_release();
-        }
-      },
-      /*m_scale=*/0,
-      /*n_scale=*/use_brgemm ? 1 : 0);
+    if (use_brgemm) {
+      at::native::cpublas::brgemm_release();
+    }
+  });
 }
 
 }  // anonymous namespace

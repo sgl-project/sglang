@@ -245,6 +245,120 @@ inline void add_bias_stub(float* __restrict__ input, const float* __restrict__ i
   }
 }
 
+enum class PostOpScale {
+  None,
+  PerChannel,
+  PerTensor,
+};
+
+// Post-op epilogue for brgemm: converts fp32 `src` (`M x N`, stride `ld_src`) to `out_t` `dst`
+// (stride `ld_dst`) with optional scale and bias. Specialized for `out_t == float` (in-place on `dst`).
+template <typename out_t, PostOpScale scale_mode, bool has_bias>
+struct BrgemmPostOp {
+  static inline void apply(
+      out_t* __restrict__ dst,
+      const float* __restrict__ src,
+      const float* __restrict__ scale,
+      const float* __restrict__ bias,
+      int64_t M,
+      int64_t N,
+      int64_t ld_dst,
+      int64_t ld_src) {
+    using bVec = at::vec::Vectorized<out_t>;
+    using fVec = at::vec::Vectorized<float>;
+    constexpr int kVecSize = bVec::size();
+    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] : 1.0f;
+    const fVec vscale(scalar_scale);
+
+    for (int64_t m = 0; m < M; ++m) {
+      out_t* out_row = dst + m * ld_dst;
+      const float* in_row = src + m * ld_src;
+      int64_t d = 0;
+#pragma GCC unroll 4
+      for (; d <= N - kVecSize; d += kVecSize) {
+        auto [v0, v1] = load_float_vec2(in_row + d);
+        if constexpr (scale_mode == PostOpScale::PerChannel) {
+          auto [s0, s1] = load_float_vec2(scale + d);
+          v0 = v0 * s0;
+          v1 = v1 * s1;
+        } else if constexpr (scale_mode == PostOpScale::PerTensor) {
+          v0 = v0 * vscale;
+          v1 = v1 * vscale;
+        }
+        if constexpr (has_bias) {
+          auto [b0, b1] = load_float_vec2(bias + d);
+          v0 = v0 + b0;
+          v1 = v1 + b1;
+        }
+        convert_from_float_ext<out_t>(v0, v1).store(out_row + d);
+      }
+      for (; d < N; ++d) {
+        float val = in_row[d];
+        if constexpr (scale_mode == PostOpScale::PerChannel) {
+          val *= scale[d];
+        } else if constexpr (scale_mode == PostOpScale::PerTensor) {
+          val *= scalar_scale;
+        }
+        if constexpr (has_bias) {
+          val += bias[d];
+        }
+        out_row[d] = static_cast<out_t>(val);
+      }
+    }
+  }
+};
+
+template <PostOpScale scale_mode, bool has_bias>
+struct BrgemmPostOp<float, scale_mode, has_bias> {
+  static inline void apply(
+      float* __restrict__ dst,
+      const float* __restrict__ /*src*/,
+      const float* __restrict__ scale,
+      const float* __restrict__ bias,
+      int64_t M,
+      int64_t N,
+      int64_t ld_dst,
+      int64_t /*ld_src*/) {
+    if constexpr (scale_mode == PostOpScale::None && !has_bias) {
+      return;
+    }
+    using fVec = at::vec::Vectorized<float>;
+    constexpr int kVecSize = fVec::size();
+    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] : 1.0f;
+    const fVec vscale(scalar_scale);
+
+    for (int64_t m = 0; m < M; ++m) {
+      float* row = dst + m * ld_dst;
+      int64_t d = 0;
+#pragma GCC unroll 4
+      for (; d <= N - kVecSize; d += kVecSize) {
+        fVec v = fVec::loadu(row + d);
+        if constexpr (scale_mode == PostOpScale::PerChannel) {
+          v = v * fVec::loadu(scale + d);
+        } else if constexpr (scale_mode == PostOpScale::PerTensor) {
+          v = v * vscale;
+        }
+        if constexpr (has_bias) {
+          v = v + fVec::loadu(bias + d);
+        }
+        v.store(row + d);
+      }
+      for (; d < N; ++d) {
+        float val = row[d];
+        if constexpr (scale_mode == PostOpScale::PerChannel) {
+          val *= scale[d];
+        } else if constexpr (scale_mode == PostOpScale::PerTensor) {
+          val *= scalar_scale;
+        }
+        if constexpr (has_bias) {
+          val += bias[d];
+        }
+        row[d] = val;
+      }
+    }
+  }
+};
+
 // pack weight to vnni format
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
