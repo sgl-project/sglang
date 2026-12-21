@@ -4,7 +4,11 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
-from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
+    MLATokenToKVPool,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -55,6 +59,33 @@ class TestMLAPostCaptureLayout(CustomTestCase):
         _, lens, item_lens = cache.state_buf_infos()
         self.assertEqual(lens, [3 * 32, 0])
         self.assertEqual(item_lens, [32, 0])
+
+    def test_mla_get_post_capture_buffer_spans_unpacks_owners(self):
+        pool = object.__new__(MLATokenToKVPool)
+        owner_a = SimpleNamespace(get_final_buffer_spans=lambda: {0x1000: 4096})
+        owner_b = SimpleNamespace(
+            get_final_buffer_spans=lambda: {0x2000: 8192, 0x4000: 2048}
+        )
+        pool._post_capture_owners = [
+            (owner_a, lambda n: n),
+            (owner_b, lambda n: n // 2),
+        ]
+        self.assertEqual(
+            pool.get_post_capture_buffer_spans(),
+            {0x1000: 4096, 0x2000: 8192, 0x4000: 2048},
+        )
+
+    def test_hybrid_linear_forwards_get_post_capture_buffer_spans(self):
+        mla_pool = object.__new__(MLATokenToKVPool)
+        owner = SimpleNamespace(get_final_buffer_spans=lambda: {0x3000: 16384})
+        mla_pool._post_capture_owners = [(owner, lambda n: n)]
+
+        hybrid_pool = object.__new__(HybridLinearKVPool)
+        hybrid_pool.full_kv_pool = mla_pool
+        self.assertEqual(
+            hybrid_pool.get_post_capture_buffer_spans(),
+            {0x3000: 16384},
+        )
 
 
 if __name__ == "__main__":

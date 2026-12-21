@@ -4847,6 +4847,9 @@ class HybridLinearKVPool(KVCache):
         self.full_kv_pool._finalize_backing_tokens(config.max_total_num_tokens)
         self.size = int(config.max_total_num_tokens)
 
+    def get_post_capture_buffer_spans(self) -> dict[int, int]:
+        return self.full_kv_pool.get_post_capture_buffer_spans()
+
     @property
     def dsa_kv_cache_store_fp8(self) -> bool:
         return getattr(self.full_kv_pool, "dsa_kv_cache_store_fp8", False)
@@ -5495,7 +5498,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     def get_post_capture_buffer_spans(self) -> dict[int, int]:
         return {
             ptr: span
-            for owner in self._post_capture_owners
+            for owner, _ in self._post_capture_owners
             for ptr, span in owner.get_final_buffer_spans().items()
         }
 
