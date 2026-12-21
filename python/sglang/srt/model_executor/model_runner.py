@@ -1450,6 +1450,7 @@ class ModelRunner:
         # q_b_proj / w_kc into full-head buffers once here (pre-capture) so the
         # MLA decode path can skip the per-layer Q all-gather.
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.layers.quantization.unquant_hip import a16w16_bmm_uses_gluon
 
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
@@ -1466,6 +1467,15 @@ class ModelRunner:
             ):
                 return (w.to(torch.bfloat16) * w_scale).contiguous()
             return None
+
+        def gather_absorb_weight(w: torch.Tensor) -> torch.Tensor:
+            if not a16w16_bmm_uses_gluon():
+                return dcp_group.all_gather(w, dim=0)
+            # gfx1250: stored [heads, N, K] row-major (logical [heads, K, N]), the
+            # layout AITER's batched GEMM configs are tuned for.
+            return dcp_group.all_gather(
+                w.transpose(1, 2).contiguous(), dim=0
+            ).transpose(1, 2)
 
         n_prepared = 0
         for m in self.model.modules():
@@ -1495,16 +1505,10 @@ class ModelRunner:
             else:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
                 continue
-            # Stored [heads, N, K] row-major (logical [heads, K, N]): the layout the
-            # gfx1250 batched GEMM configs are tuned for; torch.bmm takes either.
-            m.w_kc_qrep = dcp_group.all_gather(
-                w_kc.transpose(1, 2).contiguous(), dim=0
-            ).transpose(1, 2)
+            m.w_kc_qrep = gather_absorb_weight(w_kc)
             w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
             if w_vc is not None:
-                m.w_vc_qrep = dcp_group.all_gather(
-                    w_vc.transpose(1, 2).contiguous(), dim=0
-                ).transpose(1, 2)
+                m.w_vc_qrep = gather_absorb_weight(w_vc)
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",

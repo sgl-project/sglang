@@ -7,6 +7,9 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 from sglang.srt.utils.aiter import use_aiter
 
@@ -14,6 +17,9 @@ _is_hip = is_hip()
 _use_aiter = use_aiter()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx1250 = _is_hip and is_gfx1250_supported()
+# Rows the gfx1250 Gluon BF16 GEMMs take: decode-sized batches only, the limit of the gfx1250 MLA
+# absorb BMMs (forward_mla_rocm._ABSORB_BMM_DECODE_MAX_M). Prefill rows keep hipBLASLt.
+_GFX1250_GLUON_MAX_M = 256
 # (N, K) -> rows of the dense GEMMs hipBLASLt runs faster than AITER's tuned table; keyed by shape only,
 # so every gfx950 BF16 linear of that shape takes the range. Past it (prefill batches) they keep the table.
 _HIPBLASLT_ROWS = {
@@ -154,6 +160,7 @@ def a16w16_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         _use_aiter
         and _is_gfx1250
         and x.dim() == 2
+        and x.shape[0] <= _GFX1250_GLUON_MAX_M
         and x.dtype == weight.dtype == torch.bfloat16
         and x.stride(-1) == 1
         and weight.is_contiguous()
@@ -165,19 +172,27 @@ def a16w16_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.linear(x, weight) if out is None else out
 
 
+def a16w16_bmm_uses_gluon() -> bool:
+    """Whether a16w16_bmm can take AITER's gluon batched GEMM on this platform (gfx1250)."""
+    return _use_aiter and _is_gfx1250
+
+
 def a16w16_bmm(
     x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor] = None
 ) -> torch.Tensor:
     """``torch.bmm(x, weight, out=out)`` for bf16 ``x [B, M, K]`` and ``weight [B, K, N]``,
     on AITER's gluon batched GEMM on gfx1250 (hipBLASLt runs the DCP q-replicate w_kc / w_vc
-    absorbs at under 1 TB/s at decode M there)."""
+    absorbs at under 1 TB/s at decode M there). Prefill rows stay on torch.bmm, and so do
+    piecewise CUDA graphs, since dynamo does not trace the AITER launch."""
     if (
         _use_aiter
         and _is_gfx1250
+        and x.shape[1] <= _GFX1250_GLUON_MAX_M
         and x.dtype == weight.dtype == torch.bfloat16
         and x.stride(-1) == 1
         and (weight.stride(1) == 1 or weight.stride(2) == 1)
         and (out is None or (out.dtype == torch.bfloat16 and out.stride(-1) == 1))
+        and not is_in_tc_piecewise_cuda_graph()
     ):
         from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import batched_gemm_bf16
 
