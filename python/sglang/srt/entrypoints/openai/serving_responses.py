@@ -1105,6 +1105,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 and processed_messages.tool_call_constraint_covers_answer
             ),
         )
+        sampling_params = self._resolve_speculative_sampling_defaults(
+            request, sampling_params
+        )
         if processed_messages is not None:
             set_request_reasoning_end_token_ids(
                 sampling_params, processed_messages.reasoning_end_token_ids
