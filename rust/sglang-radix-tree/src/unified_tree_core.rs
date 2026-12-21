@@ -3486,9 +3486,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
     }
 
-    /// Evict a host leaf, trimming only the needed page-aligned tail in place
-    /// when `max_tokens` is given and the leaf is eligible; otherwise
-    /// atomically evict all components on the leaf.
+    /// Evict a host leaf, trimming only the page-aligned tail when `max_tokens` allows.
     pub(crate) fn evict_host_leaf_up_to_(
         &mut self,
         node_id: NodeIdx_,
@@ -3539,10 +3537,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
     }
 
-    /// Whether `node_id` can release a page-aligned host tail slice in place:
-    /// host-L2-only unsharded tree (no L3 storage, linker, buffer-only mode,
-    /// or page-interleave sharded chains), sole native Full component, unlocked
-    /// H-leaf with settled host KV and no in-flight copies.
     fn can_trim_host_leaf_tail_(&self, node_id: NodeIdx_) -> bool {
         if !self.enable_hicache
             || self.is_host_memory_buffer_only
@@ -3569,9 +3563,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             && node.host_value_len(FULL) == node_len
     }
 
-    /// Release only the page-aligned tail needed for `remaining_tokens` in
-    /// place while preserving `node_id`'s prefix, handle, and recency.
-    /// Returns `false` when whole-leaf eviction should run instead.
+    /// Trim a page-aligned host tail covering `remaining_tokens` in place; return `false` if ineligible.
     fn try_trim_host_leaf_tail_(
         &mut self,
         node_id: NodeIdx_,
@@ -4370,8 +4362,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.record_remove_event_from_page_(node_id, 0, medium);
     }
 
-    /// Queue one BlockRemoved carrying the node's page hashes from `start_page`
-    /// onward; hashes lazily if needed.
+    /// Queue one BlockRemoved for pages `[start_page..]` of `node_id`.
     fn record_remove_event_from_page_(
         &mut self,
         node_id: NodeIdx_,

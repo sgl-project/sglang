@@ -568,18 +568,14 @@ class TestUnifiedRadixCacheKVEvents(UnifiedRadixCacheKVEventsFixtures, CustomTes
         self.assertEqual(len(cpu_hashes), 3)
 
         cache.evict(EvictParams(num_tokens=len(seq)))
-        cache.take_events()  # Clear GPU BlockRemoved.
+        cache.take_events()
 
-        # Trim 1 page (2 tokens) from the 3-page host leaf.
-        evicted = cache.evict_host(2)
-        self.assertEqual(evicted, 2)
+        self.assertEqual(cache.evict_host(2), 2)
         removed_tail = self._removed_events(cache, StorageMedium.CPU)
         self.assertEqual(len(removed_tail), 1)
         self.assertEqual(removed_tail[0].block_hashes, [cpu_hashes[2]])
 
-        # Evicting the remaining 2 pages emits the surviving prefix block hashes.
-        evicted_rest = cache.evict_host(4)
-        self.assertEqual(evicted_rest, 4)
+        self.assertEqual(cache.evict_host(4), 4)
         removed_head = self._removed_events(cache, StorageMedium.CPU)
         self.assertEqual(len(removed_head), 1)
         self.assertEqual(removed_head[0].block_hashes, cpu_hashes[:2])

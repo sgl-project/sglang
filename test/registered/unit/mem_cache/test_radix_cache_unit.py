@@ -331,7 +331,6 @@ class TestRadixKey(unittest.TestCase):
                 request_cache_salt="req-salt-1",
                 media_identity=media,
             )
-            # 8 -> 6: within 2x, shares backing array via limit.
             k6 = key.truncate_prefix(6)
             self.assertEqual(len(k6), 6)
             self.assertIs(k6.token_ids, key.token_ids)
@@ -350,7 +349,6 @@ class TestRadixKey(unittest.TestCase):
             self.assertEqual(k6.request_cache_salt, "req-salt-1")
             self.assertEqual(k6.media_identity, media.slice(0, 6 + int(is_bigram)))
 
-            # 6 -> 3: crosses 2x threshold, compacts backing array and clears limit.
             k3 = k6.truncate_prefix(3)
             self.assertEqual(len(k3), 3)
             self.assertIsNone(k3.limit)

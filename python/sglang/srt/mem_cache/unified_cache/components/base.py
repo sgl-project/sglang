@@ -966,8 +966,7 @@ class TreeComponent(ABC):
         pass
 
     def supports_host_tail_trim(self) -> bool:
-        """Whether a host-only leaf owned solely by this component can release
-        a page-aligned tail slice in place instead of evicting the whole leaf."""
+        """Whether a host leaf of this component supports in-place tail trimming."""
         return False
 
     def storage_and_sub_pool(self):

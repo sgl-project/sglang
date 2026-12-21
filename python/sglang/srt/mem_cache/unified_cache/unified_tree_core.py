@@ -2386,11 +2386,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         *,
         max_tokens: Optional[int] = None,
     ) -> None:
-        """Evict a host leaf, trimming only the needed page-aligned tail in
-        place when ``max_tokens`` is given and the leaf is eligible; otherwise
-        atomically evict all components on the leaf.
-
-        All freed tokens are accumulated into *tracker*."""
+        """Evict a host leaf, trimming only the page-aligned tail when ``max_tokens`` allows."""
         assert self._is_host_leaf(node), f"node {node.id} is not an H-leaf"
 
         if max_tokens is not None and self._try_trim_host_leaf_tail(
@@ -2418,10 +2414,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         )
 
     def _can_trim_host_leaf_tail(self, node: UnifiedTreeNode) -> bool:
-        """Whether ``node`` can release a page-aligned host tail slice in place:
-        host-L2-only unsharded tree (no L3 storage, linker, buffer-only mode,
-        or page-interleave sharded chains), sole built-in Full component,
-        unlocked H-leaf with settled host KV and no in-flight copies."""
         if (
             not self.enable_hicache
             or self.is_host_memory_buffer_only
@@ -2457,9 +2449,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         tracker: dict[ComponentType, int],
         host_frees: dict[ComponentType, list[torch.Tensor]],
     ) -> bool:
-        """Release only the page-aligned tail needed for ``remaining_tokens``
-        in place while preserving ``node``'s prefix, handle, and recency.
-        Returns False when whole-leaf eviction should run instead."""
+        """Trim a page-aligned host tail covering ``remaining_tokens`` in place; return False if ineligible."""
         if remaining_tokens <= 0 or not self._can_trim_host_leaf_tail(node):
             return False
         node_len = len(node.key)

@@ -221,9 +221,7 @@ class RadixKey:
         return self[:aligned_len]
 
     def truncate_prefix(self, keep_len: int) -> RadixKey:
-        """Return the first ``keep_len`` logical units, compacting the token
-        array geometrically so repeated tail trims stay O(1) amortized for
-        token storage (media boundaries, if any, are sliced to the new length)."""
+        """Return the first ``keep_len`` logical units, compacting ``token_ids`` when over 2x live length."""
         logical_len = len(self)
         if not (0 < keep_len < logical_len):
             raise ValueError(

@@ -2556,17 +2556,12 @@ class TestTreeFreesCarryRotationPhase(_TreeCoreBackendCase):
 
 @parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
 class TestShardedHostLeafEviction(_TreeCoreBackendCase):
-    """Sharded host leaves stripe pages cyclically across all N owner classes,
-    so host eviction must evict the whole leaf rather than tail-trimming only
-    the last owner class."""
-
     def test_sharded_host_eviction_frees_every_owner_class_for_backup_alloc(self):
         for victim_base in range(N):
             for new_owner in range(N):
                 with self.subTest(victim_base=victim_base, new_owner=new_owner):
                     tree, allocator = _sharded_unified_tree("cpu", pages_per_rank=4)
                     host_pool = _host_pool(0, device_pages=1)
-                    # Fill every host page except 1 page per owner class (N pages total).
                     filler = host_pool.alloc(
                         host_pool.available_size() - N * PS, start_owner=0
                     )
@@ -2592,15 +2587,12 @@ class TestShardedHostLeafEviction(_TreeCoreBackendCase):
                     self.assertTrue(core.is_full_device_evicted(leaf))
                     self.assertTrue(core.is_backuped(leaf))
 
-                    # Incoming 1-page backup asks for PS tokens (needs `new_owner`).
                     step = core.drive_host_eviction(ComponentType.FULL, PS)
                     self.assertEqual(step.tracker.get(ComponentType.FULL, 0), N * PS)
                     self.assertEqual(_match_len(tree, tokens), 0)
                     for freed in step.host_frees.pop(ComponentType.FULL, []):
                         host_pool.free(freed)
 
-                    # Whole-leaf eviction freed one page per shard class, so
-                    # allocating on ANY `new_owner` succeeds on the first try.
                     new_slots = host_pool.alloc(PS, start_owner=new_owner)
                     self.assertIsNotNone(new_slots)
                     self.assertEqual(_page_classes(new_slots), [new_owner])

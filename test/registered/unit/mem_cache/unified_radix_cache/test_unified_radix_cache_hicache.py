@@ -667,56 +667,7 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         lambda cfg: cfg.components == (ComponentType.FULL,),
         "Host leaf tail trimming applies only to pure Full-KV trees",
     )
-    def test_hicache_host_leaf_tail_trim_preserves_prefix_and_loads_back_exact_kv(self):
-        cache, allocator, req_to_token_pool = self._build_hicache_fixture()
-        ps = self.cfg.page_size
-        seq = self._make_seq(1, 4)
-        self._insert(cache, allocator, req_to_token_pool, seq)
-
-        m = match_prefix(cache, seq)
-        node = m.last_device_node
-        dev_indices = node_device_value(cache, node, ComponentType.FULL)
-        for page_idx in range(4):
-            page_slice = dev_indices[page_idx * ps : (page_idx + 1) * ps]
-            self._fill_full_kv(allocator, page_slice, marker=float(10 + page_idx * 4))
-        expected_k, expected_v = self._snapshot_full_kv(
-            allocator, dev_indices[: 2 * ps]
-        )
-
-        self._backup_node(cache, node)
-        cache.evict(EvictParams(num_tokens=len(seq)))
-
-        host_pool = cache.full_kv_pool_host
-        avail_before = host_pool.available_size()
-        # Sub-page shortfall (when ps > 1) rounds up to 2 pages; ps == 1 trims 2 pages directly.
-        shortfall = ps + 1 if ps > 1 else 2
-        evicted = cache.evict_host(shortfall)
-        self.assertEqual(evicted, 2 * ps)
-        self.assertEqual(host_pool.available_size() - avail_before, 2 * ps)
-
-        # Retained 2-page prefix stays on the same H-leaf, matches, and loads back exact KV.
-        self.assertTrue(cache.tree_core.is_host_evictable_leaf(node))
-        self.assertEqual(node_token_ids(cache, node), seq[: 2 * ps])
-
-        followup_seq = seq + self._make_seq(9000, 1)
-        m_after = match_prefix(cache, followup_seq)
-        self.assertEqual(m_after.best_match_node, node)
-        self.assertEqual(m_after.host_hit_length, 2 * ps)
-
-        loaded_indices = self._load_back_node(cache, node)
-        actual_k, actual_v = self._snapshot_full_kv(allocator, loaded_indices)
-        self.assertTrue(torch.equal(actual_k, expected_k))
-        self.assertTrue(torch.equal(actual_v, expected_v))
-
-        # Re-extending under the trimmed prefix (e.g. 2 pages -> 3 pages) stays valid.
-        self._insert(cache, allocator, req_to_token_pool, followup_seq)
-        cache.sanity_check()
-
-    @requires(
-        lambda cfg: cfg.components == (ComponentType.FULL,),
-        "Host leaf tail trimming applies only to pure Full-KV trees",
-    )
-    def test_hicache_repeated_host_leaf_tail_trims_compact_backing_storage(self):
+    def test_hicache_host_leaf_tail_trim_preserves_prefix_and_compacts(self):
         cache, allocator, req_to_token_pool = self._build_hicache_fixture()
         ps = self.cfg.page_size
         num_pages = 8
@@ -727,7 +678,7 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
         dev_indices = node_device_value(cache, node, ComponentType.FULL)
         for page_idx in range(num_pages):
             page_slice = dev_indices[page_idx * ps : (page_idx + 1) * ps]
-            self._fill_full_kv(allocator, page_slice, marker=float(20 + page_idx * 3))
+            self._fill_full_kv(allocator, page_slice, marker=float(10 + page_idx * 4))
         expected_k, expected_v = self._snapshot_full_kv(allocator, dev_indices[:ps])
 
         self._backup_node(cache, node)
@@ -743,13 +694,20 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
             self.assertIsNotNone(py_host_val)
             initial_host_ptr = py_host_val.data_ptr()
 
-        for remaining_pages in range(num_pages - 1, 0, -1):
+        host_pool = cache.full_kv_pool_host
+        avail_before = host_pool.available_size()
+        shortfall = ps + 1 if ps > 1 else 2
+        self.assertEqual(cache.evict_host(shortfall), 2 * ps)
+        self.assertEqual(host_pool.available_size() - avail_before, 2 * ps)
+
+        for remaining_pages in range(num_pages - 3, 0, -1):
             keep_len = remaining_pages * ps
-            evicted = cache.evict_host(ps)
-            self.assertEqual(evicted, ps)
+            self.assertEqual(cache.evict_host(ps), ps)
             self.assertTrue(cache.tree_core.is_host_evictable_leaf(node))
             self.assertEqual(node_token_ids(cache, node), seq[:keep_len])
-            self.assertEqual(match_prefix(cache, seq).host_hit_length, keep_len)
+            m_after = match_prefix(cache, seq)
+            self.assertEqual(m_after.best_match_node, node)
+            self.assertEqual(m_after.host_hit_length, keep_len)
             if selected_tree_core_test_backend() == "python":
                 py_node = cache.tree_core.node_by_id(node)
                 self.assertLessEqual(
@@ -770,11 +728,14 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
                     keep_len * host_val.element_size() * 2,
                 )
 
-        # Surviving 1-page prefix still loads back exact KV after repeated compactions.
         loaded_indices = self._load_back_node(cache, node)
         actual_k, actual_v = self._snapshot_full_kv(allocator, loaded_indices)
         self.assertTrue(torch.equal(actual_k, expected_k))
         self.assertTrue(torch.equal(actual_v, expected_v))
+
+        self._insert(
+            cache, allocator, req_to_token_pool, seq[:ps] + self._make_seq(9000, 1)
+        )
         cache.sanity_check()
 
     @requires(
