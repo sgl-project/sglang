@@ -123,6 +123,7 @@ class _LoopScheduler:
     scheduling methods, bound unmodified, over real pools, policy, adder and
     result processor. Requests arrive by loop iteration."""
 
+    gc_controller = None
     scala_prefill_graph = None
     event_loop_overlap = Scheduler.event_loop_overlap
     event_loop_normal = Scheduler.event_loop_normal

@@ -108,6 +108,16 @@ for _fn in ("dflash_local_topk", "dflash_select_walk"):
         capabilities=spec.CUDA_SM100_TO_SM103,
     )
 
+# MLA DSpark draft attention: fused QKV RoPE, k_pe broadcast and V zero-pad.
+for _fn in ("fused_dspark_mla_qkv_rope_pad", "fused_dspark_mla_context_kv"):
+    register_op(
+        f"speculative.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        module="dspark_mla_qkv_rope_pad",
+    )
+del _fn
+
 register_op(
     "speculative.plan_dfly_inputs",
     KernelBackend.TRITON,
