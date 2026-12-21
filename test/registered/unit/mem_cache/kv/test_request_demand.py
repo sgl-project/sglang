@@ -18,6 +18,7 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.kv.alloc.demand import (
+    WindowRetirement,
     largest_fitting_chunk,
     request_demand,
 )
@@ -42,9 +43,19 @@ class _WindowCache(RadixCache):
     """One window whose rows the scheduler's own retirement frees, counting
     every row it frees."""
 
-    def __init__(self, *, window, page_size, rows, shares_prefixes, checkpoints=False):
+    def __init__(
+        self,
+        *,
+        window,
+        page_size,
+        rows,
+        shares_prefixes,
+        checkpoints=False,
+        reprefill_tail=0,
+    ):
         self.disable = False
         self.checkpoints = checkpoints
+        self.reprefill_tail = reprefill_tail
         self.sliding_window_size = window
         self.page_size = page_size
         self.shares_prefixes = shares_prefixes
@@ -78,6 +89,9 @@ class _WindowCache(RadixCache):
 
     def supports_prefix_sharing(self):
         return self.shares_prefixes
+
+    def window_reprefill_tail_tokens(self, req=None) -> int:
+        return self.reprefill_tail
 
     def swa_retain_floor(self, req):
         # As `UnifiedRadixCache.swa_retain_floor`: keep the window behind the
@@ -113,6 +127,7 @@ def _retired_peak(
     pages=False,
     reserve=None,
     full_kv_hit=0,
+    reprefill_tail=0,
 ):
     """The most window rows one request holds live (allocated, whole pages
     with ``pages``, less retired) while the scheduler's own retirement
@@ -129,6 +144,7 @@ def _retired_peak(
         rows=prompt + new_tokens + (reserve or 0) + 2 * page_size + 1,
         shares_prefixes=shares,
         checkpoints=bool(checkpoint_grid),
+        reprefill_tail=reprefill_tail,
     )
 
     def live(allocated):
@@ -153,6 +169,16 @@ def _retired_peak(
     with (
         envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
         envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
+        patch(
+            "sglang.srt.managers.schedule_batch.window_retirement",
+            return_value=WindowRetirement(
+                max(chunk or 0, 0) if overlap and not shares else 0,
+                0,
+                interval,
+                shares,
+                prefill_waits_for_result=overlap,
+            ),
+        ),
         patch(
             "sglang.srt.managers.schedule_batch.get_schedule",
             return_value=SimpleNamespace(
@@ -452,6 +478,7 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
         hit = rng.choice((0, 0, rng.randint(0, prompt))) if grid else 0
         spec = rng.random() < 0.5
         reserve = rng.randint(1, 2 * rng.choice((4, 8, 32))) if spec else None
+        reprefill_tail = rng.choice((0, 0, window)) if shares else 0
         return dict(
             prompt=prompt,
             new_tokens=rng.randint(1, 320),
@@ -464,6 +491,7 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
             checkpoint_grid=grid,
             reserve=reserve,
             full_kv_hit=hit,
+            reprefill_tail=reprefill_tail,
         )
 
     def _demand(self, c):
@@ -481,6 +509,7 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
             decode_retire_lag=ahead,
             eviction_interval=c["interval"],
             checkpoint_interval=c["checkpoint_grid"],
+            reprefill_tail_tokens=c.get("reprefill_tail", 0),
         ).window_tokens["swa"]
 
     def test_an_early_branch_checkpoint_keeps_the_whole_chunk(self):
@@ -714,6 +743,47 @@ class TestWindowDemandUnderCheckpointRetention(CustomTestCase):
         self.assertGreaterEqual(demand, live)
 
 
+class TestWindowDemandUnderReplayTail(CustomTestCase):
+    """A cache with a non-zero replay tail keeps an extra window behind the
+    trimmed match boundary; `request_demand` must cover that peak for windows
+    both within and larger than a page."""
+
+    def test_decode_and_prefill_cover_reprefill_tail(self):
+        for window, page, tail, prompt, new_tokens in (
+            # Window within a page (e.g. DSV4.1: window 128, page 256).
+            (128, 256, 128, 1024, 1024),
+            # Window larger than a page, including page=1 (no rounding slack).
+            (WINDOW, 1, WINDOW, 1, 3 * WINDOW),
+            (WINDOW, PAGE, WINDOW, 1024, 3 * WINDOW),
+            # Non-page-aligned window and tail.
+            (17, 16, 18, 256, 256),
+        ):
+            with self.subTest(window=window, page=page, tail=tail):
+                peak = _retired_peak(
+                    prompt,
+                    new_tokens,
+                    window=window,
+                    page_size=page,
+                    chunk=min(CHUNK, max(page, 256)),
+                    overlap=False,
+                    shares=True,
+                    interval=128,
+                    pages=True,
+                    reprefill_tail=tail,
+                )
+                demand = request_demand(
+                    prompt,
+                    new_tokens,
+                    windows={"swa": window},
+                    page_size=page,
+                    chunk_size=min(CHUNK, max(page, 256)),
+                    prefill_retire_lag=0,
+                    eviction_interval=128,
+                    reprefill_tail_tokens=tail,
+                ).window_tokens["swa"]
+                self.assertGreaterEqual(-(-demand // page), -(-peak // page))
+
+
 def _window_rows_beside_the_locked_prompt(
     *,
     prefix,
@@ -726,6 +796,7 @@ def _window_rows_beside_the_locked_prompt(
     overlap=True,
     running_pricings=None,
     publications=None,
+    new_tokens=None,
 ):
     """The most window rows one request makes unavailable from its last
     admission on, and the window demand that admission commits; and the same
@@ -760,7 +831,9 @@ def _window_rows_beside_the_locked_prompt(
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-    new_tokens, rows = 2 * (window + interval) + 3 * page, 1024
+    if new_tokens is None:
+        new_tokens = 2 * (window + interval) + 3 * page
+    rows = 1024
     setup_allocator_context()
     geometry = MHAGeometry(
         head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
@@ -994,6 +1067,28 @@ class TestWindowDemandBesideTheLockedPrompt(CustomTestCase):
         # A running request is re-priced to what retirement still lets it add.
         self.assertEqual(min(c - g for g, c in running), 0)
 
+    def test_a_running_request_counts_the_rows_it_holds(self):
+        """REGRESSION: a running request's remaining decode caps what it adds,
+        not what it keeps past its cursor: the rows it holds there already
+        count too. A decode shorter than its retention left out of the cap
+        under-committed by up to an interval here."""
+        pricings = []
+        _, _, running = _window_rows_beside_the_locked_prompt(
+            prefix=0,
+            prompt=300,
+            chunk=64,
+            release=False,
+            page=16,
+            window=128,
+            interval=8,
+            new_tokens=200,
+            running_pricings=pricings,
+        )
+        for later, recommitted in running:
+            self.assertLessEqual(later, recommitted)
+        for expected, reserved in pricings:
+            self.assertEqual(reserved, expected)
+
     def test_decode_holds_its_window_and_interval_beside_a_cached_prefix(self):
         """The decode bound is what retirement keeps (a page-ceiled window and
         interval plus the rows allocated ahead), with nothing for a cached
@@ -1010,6 +1105,44 @@ class TestWindowDemandBesideTheLockedPrompt(CustomTestCase):
             cached_tokens=4224,
         ).window_tokens["swa"]
         self.assertEqual(demand, 256)
+
+
+class TestWindowDemandOfAStreamingTurn(CustomTestCase):
+    def test_only_the_records_rows_past_its_cursor_count_as_held(self):
+        """REGRESSION: a streaming turn that leaves the session's tree lock on
+        the first turn's prompt holds only its record's rows past its cursor
+        (5 here), not a whole window. On the real storage and tree this turn
+        makes 154 window rows unavailable; crediting a whole window committed
+        130."""
+        demand = request_demand(
+            600,
+            5,
+            windows={"swa": 31},
+            page_size=1,
+            prefill_retire_lag=0,
+            eviction_interval=1,
+            decode_retire_lag=1,
+            chunk_size=64,
+            cached_tokens=305,
+            credited_window_tokens={"swa": 5},
+        ).window_tokens["swa"]
+        self.assertGreaterEqual(demand, 154)
+        # Without a credit limit the cached prefix holds the whole window.
+        whole = dict(
+            windows={"swa": 31},
+            page_size=1,
+            prefill_retire_lag=0,
+            eviction_interval=1,
+            decode_retire_lag=1,
+            chunk_size=64,
+            cached_tokens=305,
+        )
+        self.assertEqual(
+            request_demand(600, 5, **whole).window_tokens["swa"],
+            request_demand(
+                600, 5, credited_window_tokens={"swa": 305}, **whole
+            ).window_tokens["swa"],
+        )
 
 
 class TestWindowDemandWithoutPrefixSharing(CustomTestCase):

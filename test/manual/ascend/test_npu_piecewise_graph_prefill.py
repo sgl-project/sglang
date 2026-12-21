@@ -8,7 +8,7 @@ from sglang.test.ascend.test_ascend_utils import (
 )
 from sglang.test.test_utils import (
     CustomTestCase,
-    run_bench_one_batch,
+    run_bench_model_batch,
 )
 
 TOKENS_TO_CAPTURE = [i for i in range(128, 4096, 128)]
@@ -50,11 +50,11 @@ class TestPiecewiseGraphPrefillBenchmark(CustomTestCase):
         print(f"##=== Testing prefill latency: {self.model} ===##")
         model_metrics = {
             "server": subprocess.list2cmdline(map(str, self.other_args)),
-            "client": "bench_one_batch",
+            "client": "model_batch",
             "latency_threshold": self.latency,
         }
         try:
-            prefill_latency, _, _ = run_bench_one_batch(
+            prefill_latency, _, _ = run_bench_model_batch(
                 self.model,
                 other_args=self.other_args,
             )

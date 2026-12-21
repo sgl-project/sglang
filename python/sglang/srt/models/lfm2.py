@@ -47,6 +47,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_loader.auto_loader import STANDARD_QKV_MAPPING
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -240,10 +241,13 @@ def shortconv_target_verify(
     )
     bs = meta.cache_indices.shape[0]
     Bx_reshaped = Bx.view(bs, draft_token_num, -1).transpose(1, 2)
-    if conv._intermediate_state_indices.shape[0] < bs:
-        conv._intermediate_state_indices = torch.arange(
-            bs, dtype=torch.int32, device=Bx.device
-        )
+    scratch_rows = meta.verify_scratch_rows
+    if scratch_rows is None:
+        if conv._intermediate_state_indices.shape[0] < bs:
+            conv._intermediate_state_indices = torch.arange(
+                bs, dtype=torch.int32, device=Bx.device
+            )
+        scratch_rows = conv._intermediate_state_indices[:bs]
     conv_out = causal_conv1d_update_triton(
         Bx_reshaped,
         meta.layer_cache.conv[0],
@@ -252,7 +256,7 @@ def shortconv_target_verify(
         activation=None,
         conv_state_indices=meta.cache_indices,
         intermediate_conv_window=meta.layer_cache.intermediate_conv_window[0],
-        intermediate_state_indices=conv._intermediate_state_indices[:bs],
+        intermediate_state_indices=scratch_rows,
     )
     return conv_out.transpose(1, 2).reshape(bs * draft_token_num, -1)
 
@@ -631,11 +635,7 @@ class Lfm2BidirectionalModel(Lfm2Model):
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ) -> Set[str]:
-        stacked_params_mapping = [
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-        ]
+        stacked_params_mapping = STANDARD_QKV_MAPPING.mappings
 
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
@@ -752,11 +752,7 @@ class Lfm2ForCausalLM(nn.Module):
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ) -> Set[str]:
-        stacked_params_mapping = [
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-        ]
+        stacked_params_mapping = STANDARD_QKV_MAPPING.mappings
 
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
