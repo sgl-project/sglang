@@ -53,10 +53,11 @@ enum BreakerOutcome {
     /// toward opening.
     Failure,
     /// The worker answered but declined this request — backpressure (503 / 429)
-    /// or a per-request engine exception (500) — or a router-side stream expiry
-    /// or abort → `record_backpressure`: never opens the breaker and, while
-    /// Closed, leaves an in-progress failure streak intact — but still resolves
-    /// a half-open probe so a recovered worker isn't wedged shut.
+    /// or a per-request engine exception (500) — or a router-side stream
+    /// expiry, abort, or client disconnect → `record_backpressure`: never opens
+    /// the breaker and, while Closed, leaves an in-progress failure streak
+    /// intact — but still resolves a half-open probe so a recovered worker
+    /// isn't wedged shut.
     Neutral,
 }
 
@@ -108,14 +109,17 @@ fn breaker_outcome(status: reqwest::StatusCode) -> BreakerOutcome {
     }
 }
 
-/// Router-side expiry or abort says nothing about worker health. Preserve the existing
-/// treatment of completed streams and client disconnects; upstream faults,
+/// Router-side expiry, abort, or client disconnect says nothing about whether
+/// the worker could have completed the stream; keep an in-progress failure
+/// streak intact while still resolving a half-open probe. Upstream faults,
 /// idle timeouts, and pump panics remain failures.
 fn stream_breaker_outcome(end: sse::StreamEnd) -> BreakerOutcome {
     use sse::StreamEndReason;
     match end.reason {
-        StreamEndReason::Expired | StreamEndReason::Aborted => BreakerOutcome::Neutral,
-        StreamEndReason::Completed | StreamEndReason::ClientDisconnect => BreakerOutcome::Success,
+        StreamEndReason::Expired
+        | StreamEndReason::Aborted
+        | StreamEndReason::ClientDisconnect => BreakerOutcome::Neutral,
+        StreamEndReason::Completed => BreakerOutcome::Success,
         StreamEndReason::UpstreamError
         | StreamEndReason::IdleTimeout
         | StreamEndReason::PumpPanicked => BreakerOutcome::Failure,
@@ -718,6 +722,41 @@ mod tests {
             StatusCode::NOT_FOUND,
         ] {
             assert_eq!(breaker_outcome(s), BreakerOutcome::Success, "{s}");
+        }
+    }
+
+    #[test]
+    fn stream_breaker_outcome_treats_client_disconnect_as_neutral() {
+        use sse::{StreamEnd, StreamEndReason};
+        let end = |reason| StreamEnd {
+            reason,
+            saw_error_event: false,
+        };
+        assert_eq!(
+            stream_breaker_outcome(end(StreamEndReason::Completed)),
+            BreakerOutcome::Success,
+        );
+        for reason in [
+            StreamEndReason::Expired,
+            StreamEndReason::Aborted,
+            StreamEndReason::ClientDisconnect,
+        ] {
+            assert_eq!(
+                stream_breaker_outcome(end(reason)),
+                BreakerOutcome::Neutral,
+                "{reason:?}",
+            );
+        }
+        for reason in [
+            StreamEndReason::UpstreamError,
+            StreamEndReason::IdleTimeout,
+            StreamEndReason::PumpPanicked,
+        ] {
+            assert_eq!(
+                stream_breaker_outcome(end(reason)),
+                BreakerOutcome::Failure,
+                "{reason:?}",
+            );
         }
     }
 
