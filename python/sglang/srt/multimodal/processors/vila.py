@@ -11,12 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""VILA image processor.
-
-VILA uses the LLaVA image path with ``image_aspect_ratio="resize"`` (a plain
-square resize, not anyres), so the shared LlavaImageProcessor is reused with
-the VILA model class registered against it.
-"""
+"""VILA image processor."""
 
 from sglang.srt.models.vila import LlavaLlamaModel
 from sglang.srt.multimodal.processors.llava import LlavaImageProcessor
@@ -24,3 +19,4 @@ from sglang.srt.multimodal.processors.llava import LlavaImageProcessor
 
 class VILAImageProcessor(LlavaImageProcessor):
     models = [LlavaLlamaModel]
+    pad_multi_image = False

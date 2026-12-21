@@ -38,6 +38,7 @@ from .common import (
     download_from_hf,
     get_tokenizer_from_processor,
     resolve_runai_obj_uri,
+    resolve_vila_tokenizer_path,
 )
 from .mistral_utils import (
     is_mistral_common_tokenizer,
@@ -407,19 +408,16 @@ def _get_processor(
         checkpoint = Path(
             download_from_hf(
                 model_name or tokenizer_name,
-                allow_patterns=[
-                    "llm/*.json",
-                    "llm/*.model",
-                    "llm/*.jinja",
-                    "vision_tower/preprocessor_config.json",
-                ],
+                allow_patterns=["vision_tower/preprocessor_config.json"],
                 revision=revision,
             )
         )
         tokenizer = get_tokenizer(
-            str(checkpoint / "llm")
-            if model_name is None or model_name == tokenizer_name
-            else tokenizer_name,
+            (
+                resolve_vila_tokenizer_path(tokenizer_name, revision)
+                if model_name is None or model_name == tokenizer_name
+                else tokenizer_name
+            ),
             tokenizer_mode=tokenizer_mode,
             trust_remote_code=trust_remote_code,
             tokenizer_revision=revision,

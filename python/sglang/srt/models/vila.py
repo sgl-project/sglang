@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Inference-only VILA (VILA1.5) model compatible with its HuggingFace weights.
+"""Inference for single-scale VILA1.5 dense and TinyChat AWQ checkpoints.
 
 VILA is a LLaVA-derived model with two differences that matter here:
 
@@ -38,6 +38,9 @@ from sglang.srt.models.llava import LlavaBaseForCausalLM
 from sglang.srt.models.nvila import NVILAMultiModalProjectorDownsampleBlock
 from sglang.srt.runtime_context import get_model
 
+# Inverse of SGLang AWQ's unpack order [0, 4, 1, 5, 2, 6, 3, 7].
+_AWQ_PACK_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
+
 
 class VILAMultiModalProjector(nn.Module):
     """VILA's ``mlp_downsample`` projector.
@@ -63,6 +66,92 @@ class VILAMultiModalProjector(nn.Module):
         return self.layers(x)
 
 
+def _unpack_tinychat_awq_qweight(qweight: torch.Tensor) -> torch.Tensor:
+    """Convert TinyChat's interleaved int16 W4 layout to [out_features, in_features] codes."""
+    out_packed, in_features = qweight.shape
+    if in_features % 64 != 0:
+        raise ValueError(
+            f"TinyChat AWQ input width must be divisible by 64, got {in_features}"
+        )
+
+    shifts = torch.tensor((0, 4, 8, 12), dtype=torch.int32, device=qweight.device)
+    codes = (qweight.to(torch.int32).unsqueeze(-1) >> shifts) & 0xF
+    codes = codes.reshape(out_packed, in_features // 64, 64, 4)
+    codes = (
+        codes.reshape(out_packed, in_features // 64, 4, 64)
+        .permute(0, 2, 1, 3)
+        .reshape(out_packed * 4, in_features)
+    )
+    codes = codes.reshape(out_packed * 4, in_features // 32, 4, 2, 4)
+    codes = codes.permute(0, 1, 2, 4, 3).reshape(out_packed * 4, in_features)
+    codes = codes.reshape(out_packed * 4, in_features // 32, 4, 4, 2)
+    return codes.permute(0, 1, 3, 2, 4).reshape(out_packed * 4, in_features)
+
+
+def _pack_awq_codes(codes: torch.Tensor) -> torch.Tensor:
+    """Pack [rows, output_features] four-bit codes in SGLang's AWQ layout."""
+    rows, output_features = codes.shape
+    if output_features % 8 != 0:
+        raise ValueError(
+            f"AWQ output width must be divisible by 8, got {output_features}"
+        )
+
+    pack_order = torch.tensor(_AWQ_PACK_ORDER, device=codes.device)
+    codes = codes.reshape(rows, output_features // 8, 8)[:, :, pack_order]
+    shifts = torch.arange(8, dtype=torch.int32, device=codes.device) * 4
+    return (codes.to(torch.int32) << shifts).sum(dim=-1).to(torch.int32).contiguous()
+
+
+def _convert_tinychat_awq_weights(
+    weights: Iterable[Tuple[str, torch.Tensor]], group_size: int
+) -> Iterable[Tuple[str, torch.Tensor]]:
+    """Convert TinyChat VILA W4 groups to standard AWQ tensors as they are read."""
+    iterator = iter(weights)
+    for name, tensor in iterator:
+        if not name.endswith(".qweight"):
+            yield name, tensor
+            continue
+
+        prefix = name[: -len(".qweight")]
+        scale_name = f"{prefix}.scales"
+        zeros_name = f"{prefix}.scaled_zeros"
+        try:
+            next_scale_name, scales = next(iterator)
+            next_zeros_name, scaled_zeros = next(iterator)
+        except StopIteration as error:
+            raise ValueError(f"Incomplete TinyChat AWQ weights for {prefix}") from error
+        if (next_scale_name, next_zeros_name) != (scale_name, zeros_name):
+            raise ValueError(f"Unexpected TinyChat AWQ tensor order for {prefix}")
+        if tensor.shape[1] % group_size != 0:
+            raise ValueError(
+                f"TinyChat AWQ input width is not group-aligned in {prefix}"
+            )
+
+        codes = _unpack_tinychat_awq_qweight(tensor)
+        zero_points = torch.where(
+            scales != 0,
+            torch.round(-scaled_zeros.float() / scales.float()),
+            torch.zeros_like(scaled_zeros, dtype=torch.float32),
+        ).to(torch.int32)
+        if torch.any((zero_points < 0) | (zero_points > 15)):
+            raise ValueError(f"Invalid TinyChat AWQ zero point in {prefix}")
+
+        group_count = tensor.shape[1] // group_size
+        if (
+            scales.shape != scaled_zeros.shape
+            or scales.shape[1] != codes.shape[0]
+            or scales.shape[0] < group_count
+        ):
+            raise ValueError(f"Invalid TinyChat AWQ scale shape in {prefix}")
+        # TinyChat pads group rows for its packed kernel; SGLang allocates only
+        # the groups that cover the input width.
+        scales = scales[:group_count]
+        zero_points = zero_points[:group_count]
+        yield name, _pack_awq_codes(codes.transpose(0, 1))
+        yield f"{prefix}.qzeros", _pack_awq_codes(zero_points)
+        yield scale_name, scales
+
+
 class LlavaLlamaModel(LlavaBaseForCausalLM):
     """VILA1.5: SigLIP tower + mlp_downsample projector + Llama language model.
 
@@ -82,6 +171,15 @@ class LlavaLlamaModel(LlavaBaseForCausalLM):
     ) -> None:
         super().__init__()
         self.config = config
+        self.is_tinychat_awq = quant_config is not None
+        if self.is_tinychat_awq:
+            if getattr(quant_config, "get_name", lambda: None)() != "awq":
+                raise ValueError("VILA1.5 supports TinyChat AWQ quantization only")
+            if quant_config.weight_bits != 4 or quant_config.group_size != 128:
+                raise ValueError("VILA1.5 TinyChat AWQ requires 4-bit, group size 128")
+            self.awq_group_size = quant_config.group_size
+            self.allow_patterns_overrides = ["llm/*.pt"]
+            self.safetensors_index_file = None
         if config.mm_projector_type != "mlp_downsample":
             raise ValueError(f"Unsupported VILA projector: {config.mm_projector_type}")
 
@@ -137,7 +235,12 @@ class LlavaLlamaModel(LlavaBaseForCausalLM):
                 loader = getattr(param, "weight_loader", default_weight_loader)
                 loader(param, tensor)
 
-        self.language_model.load_weights(language_weights())
+        source_weights = language_weights()
+        if self.is_tinychat_awq:
+            source_weights = _convert_tinychat_awq_weights(
+                source_weights, self.awq_group_size
+            )
+        self.language_model.load_weights(source_weights)
 
 
 EntryClass = [LlavaLlamaModel]

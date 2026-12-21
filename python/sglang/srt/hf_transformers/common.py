@@ -400,6 +400,15 @@ def download_from_hf(
     )
 
 
+def resolve_vila_tokenizer_path(model_path: str, revision: Optional[str]) -> str:
+    checkpoint = download_from_hf(
+        model_path,
+        allow_patterns=["llm/*.json", "llm/*.model", "llm/*.jinja"],
+        revision=revision,
+    )
+    return str(Path(checkpoint) / "llm")
+
+
 def resolve_runai_obj_uri(model_name_or_path: str) -> str:
     if is_runai_obj_uri(model_name_or_path):
         return ObjectStorageModel.get_path(model_name_or_path)

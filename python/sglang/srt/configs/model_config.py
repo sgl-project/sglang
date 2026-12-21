@@ -3187,6 +3187,7 @@ def is_multimodal_chunked_prefill_supported(model_architectures: List[str]):
         "Grok1VForCausalLM",
         "Grok1AForCausalLM",
         "LlavaLlamaForCausalLM",
+        "LlavaLlamaModel",
         "MllamaForConditionalGeneration",
         "MossVLForConditionalGeneration",
         "CLIPModel",

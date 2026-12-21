@@ -45,8 +45,14 @@ class VILAConfig(PretrainedConfig):
         mm_projector_type: str = "mlp_downsample",
         image_aspect_ratio: str = "resize",
         image_token_index: int | None = None,
+        s2: bool = False,
         **kwargs,
     ) -> None:
+        if s2:
+            raise ValueError(
+                "VILA1.5 S2 checkpoints require multiscale vision encoding"
+            )
+        self.s2 = s2
         llm = llm_cfg or text_config or {}
         vision = vision_tower_cfg or vision_config or {}
         projector = mm_projector_cfg or {}
