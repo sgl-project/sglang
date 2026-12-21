@@ -273,6 +273,8 @@ def get_layer_owner(local_layer_idx: int, shard_size: int, total_layers: int) ->
 
 def is_cp_active(forward_batch) -> bool:
     """Return whether the current forward batch is running through CP."""
+    if getattr(forward_batch, "cp_disabled", False):
+        return False
     forward_mode = getattr(forward_batch, "forward_mode", None)
     if forward_mode is None or not forward_mode.is_context_parallel_extend():
         return False
