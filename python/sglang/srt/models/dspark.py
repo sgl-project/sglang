@@ -725,6 +725,8 @@ class DSparkDraftMixin:
         backbone_weights = []
         params_dict = dict(self.named_parameters())
         quarot_config = self._dspark_quarot_config
+        if quarot_config is not None:
+            weights = quarot_config.prepare_weights(weights, self.config.vocab_size)
         quarot_loaded = set()
         for name, loaded_weight in weights:
             normalized_name = name.removeprefix("model.")
@@ -737,15 +739,9 @@ class DSparkDraftMixin:
                     weight_loader(param, loaded_weight)
                     quarot_loaded.add(normalized_name)
                     continue
-                if normalized_name in ("fc.weight", "encoder.fc.weight"):
-                    from sglang.srt.hardware_backend.npu.dspark_quarot import (
-                        fold_dspark_fc,
-                    )
-
-                    # Always convert the newly received original weight, never
-                    # the already converted Parameter (including on reload).
-                    loaded_weight = fold_dspark_fc(loaded_weight, quarot_config)
-                    name = "fc.weight"
+                if name == "fc.weight":
+                    # Fold the fresh full FC before the backbone loader runs.
+                    loaded_weight = quarot_config.rotation.fold_fc(loaded_weight)
                     quarot_loaded.add(name)
             if any(
                 normalized_name.startswith(p) for p in _DSPARK_SKIPPED_WEIGHT_PREFIXES
@@ -772,7 +768,7 @@ class DSparkDraftMixin:
             } - quarot_loaded
             if missing:
                 raise ValueError(
-                    "GLM DSpark QuaRot correction is missing checkpoint weights: "
+                    "DSpark QuaRot correction is missing checkpoint weights: "
                     + ", ".join(sorted(missing))
                 )
 

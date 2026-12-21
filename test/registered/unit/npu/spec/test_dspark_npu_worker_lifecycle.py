@@ -18,7 +18,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     scatter_compact_to_strided,
 )
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu import dspark_quarot
+from sglang.srt.hardware_backend.npu import draft_quarot, dspark_quarot
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -27,10 +27,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.models.dspark import DSparkConfidenceHead, VanillaMarkov
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
-from sglang.srt.speculative.dspark_components import (
-    dspark_verify,
-    dspark_worker_v2,
-)
+from sglang.srt.speculative.dspark_components import dspark_verify, dspark_worker_v2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync
 from sglang.test.ci.ci_register import register_npu_ci
@@ -136,7 +133,13 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         draft_model=draft,
         resolved_attention_backend="ascend",
     )
-    plan = dspark_quarot.DSparkQuaRotConfig("unused", 8, "unused") if quarot else None
+    plan = (
+        dspark_quarot.GlmDSparkQuaRotAdapter(
+            draft_quarot.ModelSlimRotation("unused", 8)
+        )
+        if quarot
+        else None
+    )
 
     def build(**kwargs):
         # Real eligibility and loading arithmetic have separate loader tests.

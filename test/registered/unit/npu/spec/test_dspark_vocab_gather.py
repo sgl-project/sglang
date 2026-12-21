@@ -10,7 +10,7 @@ from safetensors.torch import save_file
 from torch import nn
 
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu import dspark_quarot
+from sglang.srt.hardware_backend.npu import draft_quarot, dspark_quarot
 from sglang.srt.layers import vocab_parallel_embedding as vocab
 from sglang.srt.models import dspark_minimax
 from sglang.srt.models.dspark import DSparkDraftMixin, VanillaMarkov
@@ -57,7 +57,6 @@ def _quarot_args(tmp_path):
     }
     return dict(
         device="npu",
-        glm_enabled=False,
         target_model_config=SimpleNamespace(
             model_path=tmp_path,
             hf_text_config=SimpleNamespace(
@@ -77,7 +76,7 @@ def _quarot_args(tmp_path):
     )
 
 
-def test_quarot_selection(tmp_path):
+def test_minimax_quarot_selection(tmp_path):
     args = _quarot_args(tmp_path)
     build = dspark_quarot.build_dspark_quarot_config
     assert build(**{**args, "device": "cuda"}) is None
@@ -90,21 +89,107 @@ def test_quarot_selection(tmp_path):
     desc["is_rot_used"] = False
     assert build(**args) is None
     del desc["is_rot_used"]
-    args["draft_model_config"].hf_quant_config = {"quant_method": "fp8"}
+    draft = args["draft_model_config"]
+    draft.hf_config.architectures = ["OtherDraft"]
     assert build(**args) is None
+    draft.hf_config.architectures = ["DSparkMiniMaxDraftModel"]
+    draft.hf_quant_config = None
+    assert build(**args) is None
+    draft.hf_quant_config = {"quant_method": "fp8"}
+    assert build(**args) is None
+
+
+def test_glm_quarot_selection(tmp_path):
+    args = _quarot_args(tmp_path)
+    build = dspark_quarot.build_dspark_quarot_config
+    desc = args["target_model"].quant_config.quant_description
     args["target_model_config"].hf_text_config.architectures = ["GlmMoeDsaForCausalLM"]
     args["draft_model_config"] = None
-    assert build(**args) is None
-    args["glm_enabled"] = True
-    with pytest.raises(ValueError, match="ModelSlim QuaRot"):
-        build(**args)
-    desc["is_rot_used"] = True
-    plan = build(**args)
+    with envs.SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT.override(False):
+        assert build(**args) is None
+    with envs.SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT.override(True):
+        with pytest.raises(ValueError, match="ModelSlim QuaRot"):
+            build(**args)
+        desc["is_rot_used"] = True
+        plan = build(**args)
+    assert isinstance(plan, dspark_quarot.GlmDSparkQuaRotAdapter)
     plan.validate_draft(4, None)
     with pytest.raises(ValueError, match="draft quantization"):
         plan.validate_draft(4, SimpleNamespace(get_name=lambda: "mxfp8"))
     with pytest.raises(ValueError, match="hidden sizes"):
         plan.validate_draft(8, None)
+
+
+def test_glm_draft_preserves_original_vocab_and_normalizes_fc(tmp_path):
+    args = _quarot_args(tmp_path)
+    args["target_model_config"].hf_text_config.architectures = ["GlmMoeDsaForCausalLM"]
+    args["target_model"].quant_config.quant_description["is_rot_used"] = True
+    with envs.SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT.override(True):
+        plan = dspark_quarot.build_dspark_quarot_config(**args)
+    fc = torch.arange(48, dtype=torch.bfloat16).reshape(4, 12)
+    embed = torch.ones(8, 4)
+    head = torch.zeros(8, 4)
+    weights = {"model.embed_tokens.weight": embed, "lm_head.weight": head}
+    for alias in ("model.encoder.fc.weight", "fc.weight"):
+        loaded = dict(plan.prepare_weights([*weights.items(), (alias, fc)], 8))
+        assert loaded["model.embed_tokens.weight"] is embed
+        assert loaded["lm_head.weight"] is head
+        assert loaded["fc.weight"] is fc
+
+
+def test_new_draft_adapter_is_opt_in(tmp_path, monkeypatch):
+    class OtherDraftAdapter(draft_quarot.DraftQuaRotAdapter):
+        @classmethod
+        def try_create(cls, target_model_config, description, draft_model_config):
+            if not draft_model_config.unrotated:
+                return None
+            return cls(
+                draft_quarot.ModelSlimRotation.from_target(
+                    target_model_config, description
+                )
+            )
+
+        def prepare_weights(self, weights, vocab_size):
+            for name, weight in weights:
+                if name == "projection":
+                    yield "fc.weight", weight
+                else:
+                    yield name, weight
+
+    args = _quarot_args(tmp_path)
+    args["target_model_config"].hf_text_config.architectures = ["OtherTarget"]
+    draft = args["draft_model_config"] = SimpleNamespace(unrotated=True)
+    build = dspark_quarot.build_dspark_quarot_config
+    assert build(**args) is None
+    monkeypatch.setattr(
+        dspark_quarot,
+        "_DSPARK_ADAPTERS",
+        (*dspark_quarot._DSPARK_ADAPTERS, ("OtherTarget", OtherDraftAdapter)),
+    )
+    draft.unrotated = False
+    assert build(**args) is None
+    draft.unrotated = True
+    plan = build(**args)
+    assert isinstance(plan, OtherDraftAdapter)
+    weight = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    loaded = dict(plan.prepare_weights([("projection", weight)], 8))
+    folded = plan.rotation.fold_fc(loaded["fc.weight"])
+    torch.testing.assert_close(folded, weight @ torch.eye(4).roll(1, 0))
+
+
+def test_rotation_rejects_invalid_blocks_and_nonfinite_matrix(tmp_path):
+    args = _quarot_args(tmp_path)
+    rotation = draft_quarot.ModelSlimRotation.from_target(
+        args["target_model_config"], args["target_model"].quant_config.quant_description
+    )
+    with pytest.raises(ValueError, match="hidden_size"):
+        rotation.fold_fc(torch.ones(2, 6))
+    save_file(
+        {"global_rotation": torch.full((4, 4), float("nan"))},
+        tmp_path / "q.safetensors",
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        rotation.fold_fc(torch.ones(2, 8))
 
 
 def test_minimax_vocab_reads_only_original_tables(tmp_path):
@@ -122,7 +207,7 @@ def test_minimax_vocab_reads_only_original_tables(tmp_path):
     index = tmp_path / "model.safetensors.index.json"
     index.write_text(json.dumps({"weight_map": mapping}))
     plan = dspark_quarot.build_dspark_quarot_config(**_quarot_args(tmp_path))
-    tables = dict(dspark_quarot.minimax_draft_vocab(plan, 8))
+    tables = dict(plan.prepare_weights((), 8))
     prefix = "language_model.model.dspark."
     torch.testing.assert_close(tables[prefix + "embed_tokens.weight"], weights[embed])
     torch.testing.assert_close(tables[prefix + "lm_head.weight"], weights[head])
@@ -130,7 +215,7 @@ def test_minimax_vocab_reads_only_original_tables(tmp_path):
     del mapping[head]
     index.write_text(json.dumps({"weight_map": mapping}))
     with pytest.raises(ValueError, match="Missing language_model.lm_head.weight"):
-        list(dspark_quarot.minimax_draft_vocab(plan, 8))
+        list(plan.prepare_weights((), 8))
 
 
 @pytest.mark.parametrize("local", [False, True])

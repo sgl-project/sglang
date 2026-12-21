@@ -83,28 +83,16 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     draft_folds_static_commit,
     target_model_type,
 )
-from sglang.srt.speculative.online_acceptance_estimator import (
-    OnlineAcceptanceEstimator,
-)
+from sglang.srt.speculative.online_acceptance_estimator import OnlineAcceptanceEstimator
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
     RaggedVerifyMode,
     read_ragged_verify_mode,
 )
-from sglang.srt.speculative.spec_sampling_mask import (
-    SpeculativeSamplingMaskCapture,
-)
+from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
-from sglang.srt.speculative.spec_utils import (
-    draft_pp_context,
-    draft_tp_context,
-)
-from sglang.srt.utils import (
-    is_cuda,
-    is_cuda_alike,
-    is_hip,
-    is_npu,
-)
+from sglang.srt.speculative.spec_utils import draft_pp_context, draft_tp_context
+from sglang.srt.utils import is_cuda, is_cuda_alike, is_hip, is_npu
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
@@ -267,7 +255,6 @@ class DSparkWorkerV2(BaseSpecWorker):
 
             quarot_config = build_dspark_quarot_config(
                 device=self.device,
-                glm_enabled=glm_quarot_enabled,
                 target_model_config=target_worker.model_runner.model_config,
                 target_model=target_worker.model_runner.model,
                 draft_model_config=draft_config,

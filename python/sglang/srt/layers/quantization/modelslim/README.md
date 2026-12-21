@@ -58,3 +58,17 @@ python -m sglang.launch_server \
 Check the server log for `DSpark draft uses its checkpoint-local embedding and LM head.`
 Verify the average acceptance length as well as accuracy. A target can reject
 most proposals and still return correct answers.
+
+## Adding a dense DSpark draft with an unrotated checkpoint
+
+Implement `DraftQuaRotAdapter` in the NPU backend and register the target
+architecture in `_DSPARK_ADAPTERS` in `dspark_quarot.py`.
+
+- In `try_create`, check the target metadata and the draft export contract.
+  Return `None` for unrelated exports and reject incomplete matching ones.
+  A rotated target alone cannot establish the draft's coordinate system.
+- In `prepare_weights`, map checkpoint keys and supply the original embedding
+  and LM head. Leave FC unrotated.
+- The loader calls `ModelSlimRotation.fold_fc` once per fresh load. It needs
+  complete hidden-size input blocks and can operate on TP output rows.
+  Test with a non-symmetric rotation and reload the same checkpoint twice.
