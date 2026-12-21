@@ -20,7 +20,7 @@ from sglang.multimodal_gen.runtime.managers import worker_bootstrap
 WORKER_MODULE = "sglang.multimodal_gen.runtime.managers.gpu_worker"
 GENERATOR_MODULE = "sglang.multimodal_gen.runtime.entrypoints.diffusion_generator"
 SERVER_ARGS_MODULE = "sglang.multimodal_gen.runtime.server_args.server_args"
-HTTP_SERVER_MODULE = "sglang.multimodal_gen.runtime.launch_server"
+HTTP_SERVER_MODULE = "sglang.multimodal_gen.runtime.entrypoints.launch_server"
 
 METADATA = "Metadata-Version: 2.1\nName: sgl-fake-plugin\nVersion: 0.1\n"
 ENTRY_POINTS = """\
