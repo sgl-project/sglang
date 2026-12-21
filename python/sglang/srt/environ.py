@@ -1192,6 +1192,10 @@ class Envs:
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
+    # Kimi K3.1 full-expert (TP=1/EP=1 or DWDP) MXFP4 MoE on SM100 / SM103:
+    # self-contained CUDA JIT path with no FlashInfer dependency (<= 256 tokens ->
+    # mxfp4_decode_moe, 257..65536 tokens -> mxfp4_prefill_moe).
+    SGLANG_USE_CUDA_MXFP4_PREFILL_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
 

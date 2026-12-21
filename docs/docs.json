@@ -1322,6 +1322,7 @@
                   {
                     "group": "Amazon",
                     "pages": [
+                      "cookbook/autoregressive/Amazon/Ora",
                       "cookbook/autoregressive/Amazon/Ergo"
                     ]
                   },

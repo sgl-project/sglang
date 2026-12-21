@@ -606,6 +606,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     mamba_cow_src_indices: Optional[torch.Tensor] = None
     mamba_cow_dst_indices: Optional[torch.Tensor] = None
     mamba_clear_indices: Optional[torch.Tensor] = None
+    # recurrent history can survive a zero-length full-attention prefix after eviction
+    retained_recurrent_state: Optional[torch.Tensor] = None
 
     # For input embeddings
     input_embeds: Optional[torch.Tensor] = None
@@ -1400,6 +1402,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if ret.positions is None:
                 ret.positions = positions
             ret.extend_logprob_start_lens_cpu = extend_logprob_start_lens
+            if any(req.eviction_request is not None for req in batch.reqs):
+                ret.retained_recurrent_state = torch.tensor(
+                    [
+                        req.eviction_request is not None
+                        and req.eviction_request.physical_start > 0
+                        for req in batch.reqs
+                    ],
+                    dtype=torch.bool,
+                    device=device,
+                )
 
         if model_runner.ngram_embedding_manager.enabled:
             ret._init_ngram_embedding_info(batch, device)
@@ -1708,13 +1720,42 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if seq_positions is None:
             seq_positions = batch.spec_info.positions
             ragged_layout = self.ragged_verify_layout
-        self.mrope_positions = compute_spec_mrope_positions(
+        base = compute_spec_mrope_positions(
             seq_positions,
             batch.multimodal_inputs,
             self.seq_lens.shape[0],
             model_runner.device,
             verify_lens=None if ragged_layout is None else ragged_layout.verify_lens,
         )
+        fm = getattr(self, "forward_mode", None)
+        reqs = getattr(batch, "reqs", ()) if fm and fm.is_target_verify() else ()
+        if any(getattr(req, "eviction_request", None) is not None for req in reqs):
+            flat_positions = seq_positions.reshape(-1)
+            if ragged_layout is not None and ragged_layout.verify_lens is not None:
+                row_lens = [int(v) for v in ragged_layout.verify_lens.tolist()]
+            else:
+                row_len = flat_positions.numel() // len(batch.reqs)
+                row_lens = [row_len] * len(batch.reqs)
+            base_cpu = base.cpu()
+            cols = []
+            offset = 0
+            for req, row_len in zip(batch.reqs, row_lens, strict=True):
+                if req.eviction_request is not None:
+                    start = int(flat_positions[offset].item()) if row_len > 0 else 0
+                    cols.append(
+                        torch.tensor(
+                            req.eviction_request.position_slice(start, row_len),
+                            dtype=torch.int64,
+                        )
+                    )
+                else:
+                    cols.append(base_cpu[:, offset : offset + row_len])
+                offset += row_len
+            self.mrope_positions = torch.cat(cols, dim=1).to(
+                model_runner.device, non_blocking=True
+            )
+        else:
+            self.mrope_positions = base
 
     @staticmethod
     def _expand_mrope_from_input(
@@ -1767,6 +1808,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         mm_inputs = batch.multimodal_inputs
         rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
         seq_lens_int64 = self.seq_lens.to(torch.int64)
+        has_explicit_positions = any(
+            req.eviction_request is not None for req in batch.reqs
+        )
 
         # Some multimodal models (e.g. image generation models) provide
         # precomputed MRoPE positions. In this case, positions cannot be
@@ -1780,13 +1824,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         )
         has_multimodal_input = any(mm is not None for mm in mm_inputs)
 
-        if rl_on_policy_target is not None or not has_multimodal_input:
+        if not has_explicit_positions and (
+            rl_on_policy_target is not None or not has_multimodal_input
+        ):
             # Text-only
             positions_1d = seq_lens_int64 - 1
             self.mrope_positions = positions_1d.unsqueeze(0).repeat(3, 1)
             return
 
-        if not has_precomputed_mrope:
+        if not has_precomputed_mrope and not has_explicit_positions:
             # Device-resident deltas avoid a host sync that stalls overlap scheduling.
             device = model_runner.device
             deltas_list = [
@@ -1807,7 +1853,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         mrope_positions_list = [None] * batch_size
         for batch_idx in range(batch_size):
             mm_input = mm_inputs[batch_idx]
-            if mm_input is None:
+            eviction_request = batch.reqs[batch_idx].eviction_request
+            if eviction_request is not None:
+                mrope_positions = torch.tensor(
+                    eviction_request.position_slice(
+                        int(seq_lens_cpu[batch_idx]) - 1, 1
+                    ),
+                    dtype=torch.int64,
+                )
+            elif mm_input is None:
                 # text only
                 mrope_positions = torch.full(
                     (3, 1),
@@ -1856,7 +1910,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mm_input = mm_inputs[batch_idx]
             extend_seq_len = extend_lens[batch_idx]
             extend_prefix_len = prefix_lens[batch_idx]
-            if mm_input is None or rl_on_policy_target is not None:
+            eviction_request = batch.reqs[batch_idx].eviction_request
+            if eviction_request is not None:
+                mrope_positions = torch.tensor(
+                    eviction_request.position_slice(extend_prefix_len, extend_seq_len),
+                    dtype=torch.int64,
+                )
+            elif mm_input is None or rl_on_policy_target is not None:
                 # text only
                 mrope_positions = (
                     torch.arange(
@@ -1909,6 +1969,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if (
             batch.dllm_config is not None
             or not text_only
+            or any(req.eviction_request is not None for req in batch.reqs)
             or not isinstance(extend_lens, list)
             or not isinstance(prefix_lens, list)
             or self.extend_seq_lens_cpu != extend_lens
@@ -2726,6 +2787,7 @@ def compute_spec_mrope_positions(
         [
             torch.zeros(1, dtype=torch.int64)
             if multimodal_inputs[i] is None
+            or multimodal_inputs[i].mrope_position_delta is None
             else multimodal_inputs[i].mrope_position_delta.reshape(1)
             for i in range(batch_size)
         ],

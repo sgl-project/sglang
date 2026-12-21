@@ -131,6 +131,8 @@ class _LoopScheduler:
     get_next_batch_to_run = Scheduler.get_next_batch_to_run
     get_new_batch_prefill = Scheduler.get_new_batch_prefill
     _get_new_batch_prefill_raw = Scheduler._get_new_batch_prefill_raw
+    _count_waiting_held_rows = Scheduler._count_waiting_held_rows
+    _holds_or_borrows_req_row = Scheduler._holds_or_borrows_req_row
     update_running_batch = Scheduler.update_running_batch
     _try_update_running_batch = Scheduler._try_update_running_batch
     _resolve_decode_pressure = Scheduler._resolve_decode_pressure
@@ -223,7 +225,9 @@ class _LoopScheduler:
 
         # Request lists, policy and ratio, as Scheduler builds them.
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        self.waiting_queue = IndexedReqList(ListKind.WAITING)
+        self.waiting_queue = IndexedReqList(
+            ListKind.WAITING, track_predicate=Scheduler._may_hold_or_borrow_req_row
+        )
         self.running_reqs = KeyedReqList(ListKind.DECODING)
         self.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         self.enable_priority_scheduling = False
@@ -749,9 +753,10 @@ class TestAdmissionBehindTheLatch(CustomTestCase):
             enable_priority_preemption=False,
             is_hybrid_swa=False,
             waiting_queue=[object()],
+            _count_waiting_held_rows=lambda: 0,
             chunked_req=None,
             min_free_slots_delayer=delayer,
-            get_num_allocatable_reqs=lambda running_bs, running_batch: 1,
+            get_num_allocatable_reqs=lambda running_bs, running_batch, num_held_rows: 1,
         )
         result = Scheduler._get_new_batch_prefill_raw(scheduler, None, running_batch)
         self.assertEqual(result, (None, running_batch))

@@ -62,6 +62,8 @@ class _AdmissionHarness:
     _abort_on_queued_limit = Scheduler._abort_on_queued_limit
     _prefetch_kvcache = Scheduler._prefetch_kvcache
     _get_new_batch_prefill_raw = Scheduler._get_new_batch_prefill_raw
+    _count_waiting_held_rows = Scheduler._count_waiting_held_rows
+    _holds_or_borrows_req_row = Scheduler._holds_or_borrows_req_row
     _ack_waiting_health_checks = Scheduler._ack_waiting_health_checks
     _drop_unadmitted_match = Scheduler._drop_unadmitted_match
     _maybe_log_schedule_decision = Scheduler._maybe_log_schedule_decision
