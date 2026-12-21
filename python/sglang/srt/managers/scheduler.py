@@ -4522,7 +4522,6 @@ class Scheduler(
                     self.enable_session_radix_cache
                     or not isinstance(recv_req.session_id, str)
                     or not recv_req.session_id.strip()
-                    or not envs.SGLANG_LINKER_INGRESS_BATCH_SESSION_LABEL.get()
                 )
             )
             or recv_req.mm_inputs is not None
