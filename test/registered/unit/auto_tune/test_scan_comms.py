@@ -270,12 +270,27 @@ class ConstructorRegimeTest(CustomTestCase):
         plan, _, _, _ = backend_plan(AiterScan(None, (), (), (), ()), sglang, "FP")
         base = "sglang.srt.distributed.device_communicators.ca.CustomAllreduce"
         self.assertEqual(sorted(plan), [base, f"{base}@lamport"])
-        self.assertEqual(plan[base]["params"]["kind"], "custom")
+        self.assertEqual(plan[base]["params"]["method"], "custom_all_reduce")
         self.assertEqual(plan[base]["params"]["methods"], ("custom_all_reduce",))
-        self.assertEqual(plan[f"{base}@lamport"]["params"]["kind"], "lamport")
+        self.assertEqual(
+            plan[f"{base}@lamport"]["params"]["method"], "lamport_all_reduce"
+        )
         self.assertEqual(
             plan[f"{base}@lamport"]["params"]["methods"], ("lamport_all_reduce",)
         )
+
+    def test_custom_callable_methods_override_default(self):
+        source = "class NewComm:\n    def fast_ar(self, inp): return inp\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            comms = Path(tmp) / SGLANG_COMMS
+            comms.mkdir(parents=True)
+            (comms / "nc.py").write_text(source)
+            self.assertEqual(scan_sglang(tmp).comms, ())
+            sglang = scan_sglang(tmp, callable_methods=("fast_ar",))
+        plan, _, _, _ = backend_plan(AiterScan(None, (), (), (), ()), sglang, "FP")
+        name = "sglang.srt.distributed.device_communicators.nc.NewComm"
+        self.assertEqual(list(plan), [name])
+        self.assertEqual(plan[name]["params"]["method"], "fast_ar")
 
     def test_a_quantization_that_defaults_to_none_declares_no_regime(self):
         plan, _, _, _ = self.plan_at("FP")

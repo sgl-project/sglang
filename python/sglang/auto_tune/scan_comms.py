@@ -29,61 +29,25 @@ from typing import Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Typ
 
 import msgspec
 
-# Where the communicators live. Each entry is a directory or a file, relative
-# to the AITER tree (``--aiter-dir``) or to the directory that contains the
-# ``sglang`` package (``--sglang-dir``); a tree is read for the entries it has
-# and ignores the others. An entry may use ``*``. The rest of each tree is
-# kernels.
-# FlyDSL all-reduce is whichever ``quick_allreduce*.py`` that revision ships:
-# ``quick_allreduce.py`` on current AITER, ``quick_allreduce_int4.py`` on
-# older trees such as 90596736. The scan reads the files that exist.
-SCAN_DIRS: Tuple[str, ...] = (
-    "aiter/dist/device_communicators",
-    "aiter/ops/flydsl",
-    "sglang/srt/distributed/device_communicators",
+from sglang.auto_tune.all_reduce_backends import (
+    CALLABLE_METHODS,
+    COMM_NAME,
+    FLY_QUANTIZATIONS_VAR,
+    HIP_QR_METHOD,
+    LAMPORT_METHOD,
+    QR_CAST_ENV,
+    QR_ENV,
+    QR_REGIME_CLASS,
+    QUANT_CLASS,
+    QUANT_PARAMETER,
+    SCAN_DIRS,
+    SKIP_CLASSES,
+    select_methods,
 )
 
-_AR_METHOD = re.compile(r"(all_?reduce|fly_ar)", re.IGNORECASE)
-# Methods that ``all_reduce_worker._pick_collective`` can dispatch.
-CALLABLE_METHODS = frozenset(
-    {
-        "all_reduce",
-        "allreduce",
-        "custom_all_reduce",
-        "quick_all_reduce",
-        "pcie_ipc_all_reduce",
-        "outplace_all_reduce",
-        "fly_ar",
-        "lamport_all_reduce",
-    }
-)
-_EXCLUDE_PREFIXES = ("_", "should", "init", "uses", "supports")
-_EXCLUDE_SUBSTRINGS = ("fused", "rmsnorm")
-_EXCLUDE_SUFFIXES = ("rms", "residual", "add")
 _SKIP_DIR_PARTS = frozenset({"__pycache__", "kernels"})
-_SKIP_CLASSES = frozenset(
-    {
-        "FlyDSLQuickAllReduce",  # wrapper around ops.flydsl.quick_allreduce.FlyQuickAllReduce
-        "DeviceCommunicatorBase",  # abstract base class
-    }
-)
-
-# The constructor keyword a class takes its quantization regime from, whose default is the
-# regime it runs when the tuner does not pass one.
-_QUANT_PARAMETER = "quantization"
 
 DEFAULT_OUTPUT_NAME = "scan_comms.csv"
-
-_COMM_NAME = re.compile(r"(AllReduce|Allreduce|Communicator)$")
-
-_QUANT_CLASS = re.compile(r"QuickAllReduce(Int4|INT4|INT8|INT6|INT3|FP8|FP)$")
-
-# The environment variables a QuickReduce module reads to pick its regime and to decide
-# whether bf16 is cast to fp16. AITER spells them ``AITER_QUICK_REDUCE_...`` and SGLang
-# ``ROCM_QUICK_REDUCE_...``, and each module ignores the other's spelling, so the names a
-# module reads are taken from that module.
-_QR_ENV = re.compile(r"[A-Z_]*QUICK_REDUCE_QUANTIZATION")
-_QR_CAST_ENV = re.compile(r"[A-Z_]*QUICK_REDUCE_CAST_BF16_TO_FP16")
 
 CSV_COLUMNS = (
     "source",
@@ -195,7 +159,10 @@ class AiterScan(msgspec.Struct, frozen=True):
     commit: str = ""
 
 
-def scan_aiter(root: Optional[str]) -> AiterScan:
+def scan_aiter(
+    root: Optional[str],
+    callable_methods: Sequence[str] = CALLABLE_METHODS,
+) -> AiterScan:
     """Parse ``root`` and return the communicator classes and quant names.
 
     ``None`` is a run that named no AITER tree: nothing is parsed, and only the SGLang
@@ -207,7 +174,7 @@ def scan_aiter(root: Optional[str]) -> AiterScan:
     path = Path(root)
     if not path.is_dir():
         return AiterScan(None, (), (), (), error=f"{root} is not a directory")
-    found, regimes, fly, found_any = _scan_files(path, _sources(path))
+    found, regimes, fly, found_any = _scan_files(path, _sources(path), callable_methods)
     if not found_any:
         return AiterScan(
             str(path),
@@ -237,7 +204,10 @@ class SglangScan(msgspec.Struct, frozen=True):
     commit: str = ""
 
 
-def scan_sglang(root: Optional[str]) -> SglangScan:
+def scan_sglang(
+    root: Optional[str],
+    callable_methods: Sequence[str] = CALLABLE_METHODS,
+) -> SglangScan:
     """Parse SGLang's device communicators. Nothing is imported.
 
     ``root`` is the directory that contains the ``sglang`` package, and ``None`` a run
@@ -248,7 +218,9 @@ def scan_sglang(root: Optional[str]) -> SglangScan:
     path = Path(root)
     if not path.is_dir():
         return SglangScan(None, (), error=f"{root} is not a directory")
-    found, _regimes, _fly, found_any = _scan_files(path, _sources(path))
+    found, _regimes, _fly, found_any = _scan_files(
+        path, _sources(path), callable_methods
+    )
     if not found_any:
         return SglangScan(
             str(path),
@@ -307,31 +279,9 @@ def run_regimes(item: FoundComm, quant: str) -> Tuple[str, ...]:
     return tuple(dict.fromkeys(name for name in (quant, "FP") if name in regimes))
 
 
-def resolve_kind(methods: Sequence[str], quant_suffix: str = "") -> str:
-    """Map scanned method names (and optional quant suffix) to one backend adapter kind, or ``""``."""
-    names = set(methods)
-    if quant_suffix or ("allreduce" in names and "quick_all_reduce" not in names):
-        return "quant"
-    if "quick_all_reduce" in names:
-        return "quick"
-    if "custom_all_reduce" in names:
-        return "custom"
-    if "pcie_ipc_all_reduce" in names:
-        return "pcie"
-    if "fly_ar" in names:
-        return "fly"
-    if "outplace_all_reduce" in names:
-        return "outplace"
-    if "all_reduce" in names:
-        return "plain"
-    if "lamport_all_reduce" in names:
-        return "lamport"
-    return ""
-
-
 def _call_methods(item: FoundComm) -> bool:
-    """Whether the class body defines a collective this tuner can call."""
-    return bool(resolve_kind(item.methods, item.quant))
+    """Whether the class body defines a callable collective method."""
+    return bool(item.methods)
 
 
 def _entry_matches(qualname: str, entry: str) -> bool:
@@ -365,7 +315,7 @@ class ScannedParams(TypedDict):
     """What the scan knows about one class, before a process group exists."""
 
     qualname: str
-    kind: str
+    method: str
     methods: Tuple[str, ...]
     quant_suffix: str
     quant: str
@@ -435,10 +385,10 @@ def backend_plan(
         lift_cap = (
             ignore_acr_max_size if item.qualname in aiter_names else ignore_scr_max_size
         )
-        primary_methods = tuple(m for m in item.methods if m != "lamport_all_reduce")
-        primary_kind = resolve_kind(primary_methods, item.quant)
+        primary_methods = tuple(m for m in item.methods if m != LAMPORT_METHOD)
+        primary_method = primary_methods[0] if primary_methods else ""
         for regime in running:
-            if primary_kind:
+            if primary_method:
                 name = (
                     item.qualname if len(running) == 1 else f"{item.qualname}@{regime}"
                 )
@@ -446,8 +396,8 @@ def backend_plan(
                     "opener": "scanned",
                     "params": {
                         "qualname": item.qualname,
-                        "kind": primary_kind,
-                        "methods": primary_methods or item.methods,
+                        "method": primary_method,
+                        "methods": primary_methods,
                         "quant_suffix": item.quant,
                         "quant": regime,
                         "lift_cap": bool(lift_cap),
@@ -456,14 +406,16 @@ def backend_plan(
                         "cast_env": item.cast_env,
                     },
                 }
-        if "lamport_all_reduce" in item.methods:
-            lamport_name = f"{item.qualname}@lamport" if primary_kind else item.qualname
+        if LAMPORT_METHOD in item.methods:
+            lamport_name = (
+                f"{item.qualname}@lamport" if primary_method else item.qualname
+            )
             plan[lamport_name] = {
                 "opener": "scanned",
                 "params": {
                     "qualname": item.qualname,
-                    "kind": "lamport",
-                    "methods": ("lamport_all_reduce",),
+                    "method": LAMPORT_METHOD,
+                    "methods": (LAMPORT_METHOD,),
                     "quant_suffix": "",
                     "quant": running[0],
                     "lift_cap": False,
@@ -518,8 +470,11 @@ def _list_block(
 
 
 def _scan_files(
-    root: Path, relatives: Sequence[Path]
+    root: Path,
+    relatives: Sequence[Path],
+    callable_methods: Sequence[str] = CALLABLE_METHODS,
 ) -> Tuple[Tuple[FoundComm, ...], Tuple[str, ...], Tuple[str, ...], bool]:
+    callable_set = frozenset(callable_methods)
     found: List[FoundComm] = []
     regimes: List[str] = []
     fly: List[str] = []
@@ -539,7 +494,7 @@ def _scan_files(
             continue
         found_any = True
         for source in files:
-            _read_source(root, source, found, regimes, fly)
+            _read_source(root, source, found, regimes, fly, callable_set)
     unique: List[FoundComm] = []
     seen: set[str] = set()
     for item in found:
@@ -561,6 +516,7 @@ def _read_source(
     found: List[FoundComm],
     regimes: List[str],
     fly: List[str],
+    callable_set: frozenset[str] = frozenset(CALLABLE_METHODS),
 ) -> None:
     try:
         tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
@@ -570,21 +526,21 @@ def _read_source(
     module_regimes = tuple(
         member
         for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "QuickReduceRegime"
+        if isinstance(node, ast.ClassDef) and node.name == QR_REGIME_CLASS
         for member in _enum_members(node)
     )
-    env = _env_name(tree, _QR_ENV)
-    cast_env = _env_name(tree, _QR_CAST_ENV)
+    env = _env_name(tree, QR_ENV)
+    cast_env = _env_name(tree, QR_CAST_ENV)
     regimes.extend(module_regimes)
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
-            matched = _QUANT_CLASS.search(node.name)
+            matched = QUANT_CLASS.search(node.name)
             quant = matched.group(1).upper() if matched else ""
             if quant:
                 fly.append(quant)
-            if _is_communicator(node):
-                methods = _comm_methods(node)
-                hip = "quick_all_reduce" in methods
+            if _is_communicator(node, callable_set):
+                methods = _comm_methods(node, callable_set)
+                hip = HIP_QR_METHOD in methods
                 found.append(
                     FoundComm(
                         f"{module}.{node.name}",
@@ -643,72 +599,37 @@ def _constructor_quant(node: ast.ClassDef) -> str:
         *arguments.kw_defaults,
     ]
     for argument, default in zip(named, defaults):
-        if argument.arg != _QUANT_PARAMETER:
+        if argument.arg != QUANT_PARAMETER:
             continue
         if isinstance(default, ast.Constant) and isinstance(default.value, str):
             return default.value.upper()
     return ""
 
 
-def _is_excluded_method(name: str) -> bool:
-    low = name.lower()
-    return (
-        low.startswith(_EXCLUDE_PREFIXES)
-        or any(s in low for s in _EXCLUDE_SUBSTRINGS)
-        or low.endswith(_EXCLUDE_SUFFIXES)
-    )
-
-
-def _select_methods(methods: Sequence[str]) -> Tuple[str, ...]:
-    """Select the competition method(s) for a class.
-
-    - If an ``outplace*`` method exists alongside others, pick it.
-    - Otherwise preserve specialized entry points (``quick_all_reduce``, ``custom_all_reduce``)
-      before falling back to ``all_reduce`` or the first surviving method, so the worker
-      dispatches the same path the server uses (env setup, cap lifting, graph registration).
-    - Keep ``lamport_all_reduce`` as a separate gfx1250 entry when present.
-    """
-    out: List[str] = []
-    lamport = [m for m in methods if m == "lamport_all_reduce"]
-    rest = [m for m in methods if m != "lamport_all_reduce"]
-    if rest:
-        if len(rest) > 1:
-            outplace = [m for m in rest if m.lower().startswith("outplace")]
-            if outplace:
-                out.append(outplace[0])
-            elif "quick_all_reduce" in rest:
-                out.append("quick_all_reduce")
-            elif "custom_all_reduce" in rest:
-                out.append("custom_all_reduce")
-            elif "all_reduce" in rest:
-                out.append("all_reduce")
-            else:
-                out.append(rest[0])
-        else:
-            out.append(rest[0])
-    out.extend(lamport)
-    return tuple(out)
-
-
-def _comm_methods(node: ast.ClassDef) -> Tuple[str, ...]:
+def _comm_methods(
+    node: ast.ClassDef,
+    callable_set: frozenset[str] = frozenset(CALLABLE_METHODS),
+) -> Tuple[str, ...]:
     names: List[str] = []
     for child in node.body:
         if (
             isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and not _is_excluded_method(child.name)
-            and _AR_METHOD.search(child.name)
+            and child.name in callable_set
             and child.name not in names
         ):
             names.append(child.name)
-    return _select_methods(names)
+    return select_methods(names)
 
 
-def _is_communicator(node: ast.ClassDef) -> bool:
-    if node.name.startswith("_") or node.name in _SKIP_CLASSES:
+def _is_communicator(
+    node: ast.ClassDef,
+    callable_set: frozenset[str] = frozenset(CALLABLE_METHODS),
+) -> bool:
+    if node.name.startswith("_") or node.name in SKIP_CLASSES:
         return False
-    if _comm_methods(node):
+    if _comm_methods(node, callable_set):
         return True
-    return bool(_COMM_NAME.search(node.name) or _QUANT_CLASS.search(node.name))
+    return bool(COMM_NAME.search(node.name) or QUANT_CLASS.search(node.name))
 
 
 def _enum_members(node: ast.ClassDef) -> Sequence[str]:
@@ -728,7 +649,7 @@ def _fly_quantizations(node: ast.Assign) -> Sequence[str]:
     names = [
         target.id
         for target in node.targets
-        if isinstance(target, ast.Name) and target.id == "FLY_QUANTIZATIONS"
+        if isinstance(target, ast.Name) and target.id == FLY_QUANTIZATIONS_VAR
     ]
     if not names or not isinstance(node.value, ast.Dict):
         return ()
@@ -855,6 +776,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Class names to mark as skipped, as in the tuner.",
     )
     parser.add_argument(
+        "--callable",
+        nargs="+",
+        action="append",
+        default=[],
+        metavar="METHOD",
+        help=(
+            "Method names to treat as callable all-reduce entry points, overriding "
+            "all_reduce_backends.CALLABLE_METHODS."
+        ),
+    )
+    parser.add_argument(
         "--output",
         default=DEFAULT_OUTPUT_NAME,
         help="CSV file to write; a directory gets %(default)s inside it. Default %(default)s.",
@@ -864,8 +796,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("give --aiter-dir, --sglang-dir or both: there is no tree to scan")
 
     skip = [name for group in args.skip for name in group]
-    scan = scan_aiter(args.aiter_dir)
-    sglang = scan_sglang(args.sglang_dir)
+    callable_methods = (
+        tuple(name for group in args.callable for name in group) or CALLABLE_METHODS
+    )
+    scan = scan_aiter(args.aiter_dir, callable_methods=callable_methods)
+    sglang = scan_sglang(args.sglang_dir, callable_methods=callable_methods)
     print(format_scan(scan, sglang, args.qr_quant))
     for package, scanned_dir in (
         ("aiter", args.aiter_dir),
