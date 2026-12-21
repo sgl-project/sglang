@@ -78,7 +78,7 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
         or platform.is_hip
     ):
         raise ValueError(
-            "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 experts) "
+            "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 / MXFP4 experts) "
             "or an SM100-class GPU (MXFP4 / NVFP4 experts); it runs DeepGEMM "
             "kernels over CUDA symmetric memory. On ROCm it runs aiter MegaMoEv2 "
             "(MegaMoEGfx1250 on gfx1250)."
@@ -124,10 +124,15 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
-    if mega_moe_needs_token_budget(
+    sm90_mxfp4 = (
+        get_platform().is_sm90
+        and model_config.is_fp4_experts
+        and not envs.SGLANG_DSV4_FP4_DEQUANT.get()
+    )
+    if sm90_mxfp4 or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
-        validate_mega_moe_token_budget(server_args, model_arch)
+        validate_mega_moe_token_budget(server_args, model_arch, sm90_mxfp4=sm90_mxfp4)
 
 
 # An automatically sized request pool holds at most this many requests per
@@ -282,7 +287,9 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
     return rows
 
 
-def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:
+def validate_mega_moe_token_budget(
+    server_args: ServerArgs, model_label: str, *, sm90_mxfp4: bool = False
+) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
         return
@@ -294,15 +301,14 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     )
     if cfg.disaggregation_mode != "prefill":
         request_cap = cfg.max_running_requests
-        if model_label == ERNIE5_5_MOE_ARCH and request_cap is None:
+        if (sm90_mxfp4 or model_label == ERNIE5_5_MOE_ARCH) and request_cap is None:
             request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
-        if (
-            model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
-            and request_cap is not None
+        if request_cap is not None and (
+            sm90_mxfp4
+            or model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
         ):
-            # Kimi and ERNIE run every batch through MegaMoE: an eager decode or
-            # verify past the largest graph bucket has no fallback either.
+            # Repacked experts need the eager batch to fit even past the last graph.
             eager_requests = _requests_per_rank(cfg, request_cap)
             tokens_per_request = (
                 (cfg.speculative_num_draft_tokens or 1)
