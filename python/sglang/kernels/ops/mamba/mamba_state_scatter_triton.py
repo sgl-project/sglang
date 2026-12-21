@@ -12,6 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.utils.device import get_device_core_count
 
@@ -272,6 +273,7 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     src_step_size,
     dst_req_size,
     BLOCK_SIZE: tl.constexpr,
+    BLOCK_FIRST: tl.constexpr,
 ):
     """
     Fused gather-scatter kernel with built-in masking.
@@ -282,11 +284,11 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     3. If valid, performing the scatter:
        dst[l, dst_indices_raw[pid_req], :] = src[l, pid_req, step_indices_raw[pid_req], :]
 
-    Grid: (total_requests, num_layers, ceil(elem_per_entry / BLOCK_SIZE))
+    Grid: (requests, layers, blocks), or (blocks, layers, requests) on gfx1201.
     """
-    pid_req = tl.program_id(0)
+    pid_req = tl.program_id(2 if BLOCK_FIRST else 0)
     pid_layer = tl.program_id(1).to(tl.int64)
-    pid_block = tl.program_id(2).to(tl.int64)
+    pid_block = tl.program_id(0 if BLOCK_FIRST else 2).to(tl.int64)
 
     # Load step index to check validity (step >= 0 means valid)
     step_idx = tl.load(step_indices_raw_ptr + pid_req).to(tl.int64)
@@ -324,8 +326,17 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     mask = offsets < elem_per_entry
 
     # Load from source and store to destination
-    data = tl.load(src_ptr + src_offset + offsets, mask=mask)
-    tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
+    data = tl.load(
+        src_ptr + src_offset + offsets,
+        mask=mask,
+        cache_modifier=".cg" if BLOCK_FIRST else "",
+    )
+    tl.store(
+        dst_ptr + dst_offset + offsets,
+        data,
+        mask=mask,
+        cache_modifier=".cs" if BLOCK_FIRST else "",
+    )
 
 
 def _is_raw_index(indices: torch.Tensor | None) -> bool:
@@ -426,8 +437,19 @@ def fused_mamba_state_scatter_with_mask(
     # Block size for copying elements
     BLOCK_SIZE = 1024
 
-    # Grid over all requests - invalid ones will early-exit in the kernel
-    grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, BLOCK_SIZE))
+    # Stream adjacent blocks of the same large state before moving to another row.
+    hip = current_arch().hip
+    block_first = (
+        hip is not None
+        and hip.gcn_arch == "gfx1201"
+        and elem_per_entry == 32 * 128 * 128
+        and src.dtype == dst.dtype == torch.float32
+        and total_requests <= 65535
+    )
+    blocks = triton.cdiv(elem_per_entry, BLOCK_SIZE)
+    grid = (total_requests, num_layers, blocks)
+    if block_first:
+        grid = (blocks, num_layers, total_requests)
 
     _fused_mamba_state_scatter_with_mask_kernel[grid](
         src,
@@ -445,6 +467,7 @@ def fused_mamba_state_scatter_with_mask(
         src_step_size,
         dst_req_size,
         BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_FIRST=block_first,
     )
 
 
