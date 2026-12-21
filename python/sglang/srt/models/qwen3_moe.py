@@ -1123,6 +1123,13 @@ class Qwen3MoeForCausalLM(nn.Module):
             ckpt_up_proj_name="up_proj",
             num_experts=self.config.num_experts,
         )
+        # transformers v5 keeps all routed experts of a layer in one tensor, so
+        # trainers that sync its in-memory weights send these names instead.
+        fused_expert_params_mapping = [
+            # (param_name, weight_name, shard_ids)
+            ("experts.w13_weight", "experts.gate_up_proj", ("w1", "w3")),
+            ("experts.w2_weight", "experts.down_proj", ("w2",)),
+        ]
 
         # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
         params_dict = dict(self.named_parameters())
@@ -1155,6 +1162,23 @@ class Qwen3MoeForCausalLM(nn.Module):
                 name = maybe_remap_kv_scale_name(name, params_dict)
                 if name is None:
                     continue
+            fused = next(
+                (m for m in fused_expert_params_mapping if name.endswith(m[1])), None
+            )
+            if fused is not None:
+                param_name, weight_name, shard_ids = fused
+                name = name[: -len(weight_name)] + param_name
+                if name in params_dict:
+                    # gate_up_proj stacks gate over up along its output rows.
+                    shards = loaded_weight.chunk(len(shard_ids), dim=-2)
+                    for shard_id, shard in zip(shard_ids, shards):
+                        FusedMoE.load_stacked_expert_weights(
+                            param=params_dict[name],
+                            loaded_weight=shard,
+                            weight_name=name,
+                            shard_id=shard_id,
+                        )
+                continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 # Skip non-stacked layers and experts (experts handled below).
                 if weight_name not in name:
