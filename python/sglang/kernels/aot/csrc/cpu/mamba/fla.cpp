@@ -1,3 +1,5 @@
+#include <numeric>
+
 #include "common.h"
 #include "gemm.h"
 #include "vec.h"
@@ -350,68 +352,118 @@ struct apply_mask_kernel<at::BFloat16, CHUNK_SIZE, has_beta> {
 };
 #endif
 
+// Forward substitution in FP32: solves A = (I + L)^{-1} in-place on L_f32 (strict lower)
+// and writes BF16 A (unit diagonal) to attn2. Shared by GDN and KDA.
 template <typename scalar_t, int CHUNK_SIZE>
-struct solve_tril_kernel {
-  static inline void apply(scalar_t* __restrict__ attn2, int size) {
-    TORCH_CHECK(false, "solve_tril_kernel: scalar path not implemented!");
+struct solve_tril_fp32_kernel {
+  static inline void apply(scalar_t* __restrict__ attn2, float* __restrict__ L_f32, int size) {
+    TORCH_CHECK(false, "solve_tril_fp32_kernel: scalar path not implemented!");
+  }
+};
+
+#if defined(CPU_CAPABILITY_AVX512)
+template <>
+struct solve_tril_fp32_kernel<at::BFloat16, 64> {
+  static inline void apply(at::BFloat16* __restrict__ attn2, float* __restrict__ L_f32, int size) {
+    constexpr int CHUNK_SIZE = 64;
+
+    // Row 0 of A = (I + L)^{-1} is [1, 0, ..., 0]
+    const __m512i vzero = _mm512_setzero_si512();
+    _mm512_storeu_si512(attn2, vzero);
+    _mm512_storeu_si512(attn2 + 32, vzero);
+    attn2[0] = static_cast<at::BFloat16>(1.0f);
+
+    // Branchless/maskless k-bands directly in FP32, converting each finished row to BF16
+    for (int i = 1; i < size; ++i) {
+      float* __restrict__ row_i = L_f32 + i * CHUNK_SIZE;
+      __m512 s0 = _mm512_loadu_ps(row_i + 0);
+      __m512 s1 = _mm512_loadu_ps(row_i + 16);
+      __m512 s2 = _mm512_loadu_ps(row_i + 32);
+      __m512 s3 = _mm512_loadu_ps(row_i + 48);
+
+      const int k1 = std::min(i, 16);
+      for (int k = 1; k < k1; ++k) {
+        const __m512 va = _mm512_set1_ps(row_i[k]);
+        const float* __restrict__ rk = L_f32 + k * CHUNK_SIZE;
+        s0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 0), s0);
+      }
+      const int k2 = std::min(i, 32);
+      for (int k = 16; k < k2; ++k) {
+        const __m512 va = _mm512_set1_ps(row_i[k]);
+        const float* __restrict__ rk = L_f32 + k * CHUNK_SIZE;
+        s0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 0), s0);
+        s1 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 16), s1);
+      }
+      const int k3 = std::min(i, 48);
+      for (int k = 32; k < k3; ++k) {
+        const __m512 va = _mm512_set1_ps(row_i[k]);
+        const float* __restrict__ rk = L_f32 + k * CHUNK_SIZE;
+        s0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 0), s0);
+        s1 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 16), s1);
+        s2 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 32), s2);
+      }
+      for (int k = 48; k < i; ++k) {
+        const __m512 va = _mm512_set1_ps(row_i[k]);
+        const float* __restrict__ rk = L_f32 + k * CHUNK_SIZE;
+        s0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 0), s0);
+        s1 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 16), s1);
+        s2 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 32), s2);
+        s3 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 48), s3);
+      }
+
+      _mm512_storeu_ps(row_i + 0, s0);
+      _mm512_storeu_ps(row_i + 16, s1);
+      _mm512_storeu_ps(row_i + 32, s2);
+      _mm512_storeu_ps(row_i + 48, s3);
+
+      at::BFloat16* __restrict__ a_dst = attn2 + i * CHUNK_SIZE;
+      _mm512_storeu_si512(a_dst + 0, (__m512i)_mm512_cvtne2ps_pbh(s1, s0));
+      _mm512_storeu_si512(a_dst + 32, (__m512i)_mm512_cvtne2ps_pbh(s3, s2));
+      a_dst[i] = static_cast<at::BFloat16>(1.0f);
+    }
+  }
+};
+#endif
+
+// Strict-lower FP32 mask: out_f32 = -attn * beta * d (for feeding solve_tril_fp32_kernel)
+template <typename scalar_t, int CHUNK_SIZE>
+struct apply_mask_strict_lower_f32_kernel {
+  static inline void apply(
+      float* __restrict__ out_f32,
+      const float* __restrict__ attn,
+      const scalar_t* __restrict__ beta,
+      const float* __restrict__ d,
+      int size,
+      int b_stride) {
+    TORCH_CHECK(false, "apply_mask_strict_lower_f32_kernel: scalar path not implemented!");
   }
 };
 
 #if defined(CPU_CAPABILITY_AVX512)
 template <int CHUNK_SIZE>
-struct solve_tril_kernel<at::BFloat16, CHUNK_SIZE> {
-  static inline void apply(at::BFloat16* __restrict__ attn2, int size) {
+struct apply_mask_strict_lower_f32_kernel<at::BFloat16, CHUNK_SIZE> {
+  static inline void apply(
+      float* __restrict__ out_f32,
+      const float* __restrict__ attn,
+      const at::BFloat16* __restrict__ beta,
+      const float* __restrict__ d,
+      int size,
+      int b_stride) {
     static_assert(CHUNK_SIZE % 16 == 0);
-
     constexpr int COLS = CHUNK_SIZE / 16;
-
-    __m512 va;
-    __m512 vb[COLS];
-    __m512 vsum[COLS];
-
-    // for len == 0 and row < size, we don't have to write back zero again
-    // as in `apply_mask_kernel`, we already set zero for the upper-triangular region
-    for (int i = 1; i < size; ++i) {
-      // load row attn[..., i, :i]
-      at::BFloat16* __restrict__ row_ptr = attn2 + i * CHUNK_SIZE;
+    for (int row = 0; row < size; ++row) {
+      const __m512 vbeta = _mm512_set1_ps(-static_cast<float>(beta[row * b_stride]));
       Unroll<COLS>{}([&](auto col) {
-        int len = std::min(i - col * 16, 16);
+        const int len = std::max(0, std::min(row - static_cast<int>(col) * 16, 16));
+        __m512 vc = _mm512_setzero_ps();
         if (len > 0) {
-          const __mmask16 vmask = (1 << len) - 1;
-          vsum[col] = CVT_BF16_TO_FP32(_mm256_maskz_loadu_epi16(vmask, row_ptr + col * 16));
+          const __mmask16 vmask = static_cast<__mmask16>((1u << len) - 1u);
+          __m512 va = _mm512_maskz_loadu_ps(vmask, attn + row * CHUNK_SIZE + col * 16);
+          __m512 vd = _mm512_maskz_loadu_ps(vmask, d + row * CHUNK_SIZE + col * 16);
+          vc = _mm512_mul_ps(_mm512_mul_ps(va, vbeta), vd);
         }
+        _mm512_storeu_ps(out_f32 + row * CHUNK_SIZE + col * 16, vc);
       });
-
-      // row = attn[..., i, :i].clone()
-      // sub = attn[..., :i, :i].clone()
-      // vsum = row + (row.unsqueeze(-1) * sub).sum(-2)
-      for (int k = 0; k < i; ++k) {
-        va = _mm512_set1_ps(static_cast<float>(row_ptr[k]));
-
-        const at::BFloat16* __restrict__ row_k_ptr = attn2 + k * CHUNK_SIZE;
-        Unroll<COLS>{}([&](auto col) {
-          int len = std::min(k - col * 16, 16);
-          if (len > 0) {
-            const __mmask16 vmask = (1 << len) - 1;
-            vb[col] = CVT_BF16_TO_FP32(_mm256_maskz_loadu_epi16(vmask, row_k_ptr + col * 16));
-            vsum[col] = _mm512_fmadd_ps(va, vb[col], vsum[col]);
-          }
-        });
-      }
-
-      // attn[..., i, :i] = vsum
-      Unroll<COLS>{}([&](auto col) {
-        int len = std::min(i - col * 16, 16);
-        if (len > 0) {
-          const __mmask16 vmask = (1 << len) - 1;
-          _mm256_mask_storeu_epi16(row_ptr + col * 16, vmask, (__m256i)(_mm512_cvtneps_pbh(vsum[col])));
-        }
-      });
-    }
-
-    // attn = attn + torch.eye(chunk_size)
-    for (int i = 0; i < size; ++i) {
-      attn2[i * CHUNK_SIZE + i] += 1.f;
     }
   }
 };
@@ -738,6 +790,7 @@ void chunk_gated_delta_rule_fwd_intra_kernel_impl(
     DECL_ZERO_BUF(scalar_t, tmp, CHUNK_SIZE * D);
     DECL_ZERO_BUF(scalar_t, tmp2, CHUNK_SIZE * D);
     DECL_ZERO_BUF(float, attn, CHUNK_SIZE* CHUNK_SIZE);
+    DECL_ZERO_BUF(float, attn_tril, CHUNK_SIZE* CHUNK_SIZE);
     DECL_ZERO_BUF(scalar_t, attn2, CHUNK_SIZE * CHUNK_SIZE);
     DECL_ZERO_BUF(float, tmp3, CHUNK_SIZE* D);
 
@@ -808,15 +861,11 @@ void chunk_gated_delta_rule_fwd_intra_kernel_impl(
           /*     C */ attn);
 
       for (int64_t hv = h * HG; hv < h * HG + HG; ++hv) {
-        // step 3: attn2 = -attn * beta * d
+        // step 3 & 4: L = -attn * beta * d (strict lower FP32), solve (I + L)^{-1} in FP32 -> BF16 attn2
         const scalar_t* __restrict__ beta_ptr = beta + (batch_offset + mb_start) * Hv + hv;
         const float* __restrict__ d_ptr = d + nt * (Hv * CHUNK_SIZE * CHUNK_SIZE) + hv * (CHUNK_SIZE * CHUNK_SIZE);
-        apply_mask_kernel<scalar_t, CHUNK_SIZE, true>::apply(attn2, attn, beta_ptr, d_ptr, mb_size, Hv);
-
-        // step 4: solve_tril(attn2) -> (I + L)^{-1}, L = strict-lower from step 3
-        //   for i in 1..C-1: attn2[i, :i] += (attn2[i, :i] * attn2[:i, :i]).sum(-1)
-        //   attn2 += eye(C)
-        solve_tril_kernel<scalar_t, CHUNK_SIZE>::apply(attn2, mb_size);
+        apply_mask_strict_lower_f32_kernel<scalar_t, CHUNK_SIZE>::apply(attn_tril, attn, beta_ptr, d_ptr, mb_size, Hv);
+        solve_tril_fp32_kernel<scalar_t, CHUNK_SIZE>::apply(attn2, attn_tril, mb_size);
 
         // step 5: recompute_w_u
         //   w = attn2 @ (k_beta * g.exp().unsqueeze(-1))
@@ -2078,62 +2127,7 @@ struct kda_intra_single_chunk_kernel<at::BFloat16, g_t, D, CHUNK_SIZE> {
         });
       }
 
-      // Row 0 of A = (I + L)^{-1} is [1, 0, ..., 0]
-      {
-        const __m512i vzero = _mm512_setzero_si512();
-        _mm512_storeu_si512(sc.attn2, vzero);
-        _mm512_storeu_si512(sc.attn2 + 32, vzero);
-        sc.attn2[0] = static_cast<scalar_t>(1.0f);
-      }
-
-      // Forward substitution directly in FP32 with branchless/maskless k-bands, converting each finished row to BF16
-      for (int64_t i = 1; i < mb_size; ++i) {
-        float* __restrict__ row_i = sc.Akk_f32 + i * CHUNK_SIZE;
-        __m512 s0 = _mm512_loadu_ps(row_i + 0);
-        __m512 s1 = _mm512_loadu_ps(row_i + 16);
-        __m512 s2 = _mm512_loadu_ps(row_i + 32);
-        __m512 s3 = _mm512_loadu_ps(row_i + 48);
-
-        const int64_t k1 = std::min(i, int64_t(16));
-        for (int64_t k = 1; k < k1; ++k) {
-          const __m512 va = _mm512_set1_ps(row_i[k]);
-          const float* __restrict__ rk = sc.Akk_f32 + k * CHUNK_SIZE;
-          s0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 0), s0);
-        }
-        const int64_t k2 = std::min(i, int64_t(32));
-        for (int64_t k = 16; k < k2; ++k) {
-          const __m512 va = _mm512_set1_ps(row_i[k]);
-          const float* __restrict__ rk = sc.Akk_f32 + k * CHUNK_SIZE;
-          s0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 0), s0);
-          s1 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 16), s1);
-        }
-        const int64_t k3 = std::min(i, int64_t(48));
-        for (int64_t k = 32; k < k3; ++k) {
-          const __m512 va = _mm512_set1_ps(row_i[k]);
-          const float* __restrict__ rk = sc.Akk_f32 + k * CHUNK_SIZE;
-          s0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 0), s0);
-          s1 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 16), s1);
-          s2 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 32), s2);
-        }
-        for (int64_t k = 48; k < i; ++k) {
-          const __m512 va = _mm512_set1_ps(row_i[k]);
-          const float* __restrict__ rk = sc.Akk_f32 + k * CHUNK_SIZE;
-          s0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 0), s0);
-          s1 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 16), s1);
-          s2 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 32), s2);
-          s3 = _mm512_fmadd_ps(va, _mm512_loadu_ps(rk + 48), s3);
-        }
-
-        _mm512_storeu_ps(row_i + 0, s0);
-        _mm512_storeu_ps(row_i + 16, s1);
-        _mm512_storeu_ps(row_i + 32, s2);
-        _mm512_storeu_ps(row_i + 48, s3);
-
-        scalar_t* __restrict__ a_dst = sc.attn2 + i * CHUNK_SIZE;
-        _mm512_storeu_si512(a_dst + 0, (__m512i)_mm512_cvtne2ps_pbh(s1, s0));
-        _mm512_storeu_si512(a_dst + 32, (__m512i)_mm512_cvtne2ps_pbh(s3, s2));
-        a_dst[i] = static_cast<scalar_t>(1.0f);
-      }
+      solve_tril_fp32_kernel<scalar_t, CHUNK_SIZE>::apply(sc.attn2, sc.Akk_f32, mb_size);
     }
 
     // Check if min(g_last) >= -76 so Step 8 can reuse exp(G) from Step 6 via gl_out * rcp(exp_g)
@@ -2596,9 +2590,16 @@ at::Tensor chunk_gated_delta_rule_cpu(
     return o;
   }
 
-  // Adaptive wave size keeps all temporary buffers (q_wave, k_wave, g_, w, u, decay_mask) <= ~16 MB (below 32 MB mmap)
-  const int32_t wave_chunks =
-      std::max<int32_t>(4, std::min<int32_t>(32, static_cast<int32_t>(256 / std::max<int64_t>(1, Hv))));
+  // Choose wave_chunks aligned with num_threads / gcd(num_threads, H) for 100% intra load balance
+  // while keeping temporary wave buffers L3-resident (~28-36 MB).
+  const int64_t num_threads = at::get_num_threads();
+  const int64_t h_step = num_threads / std::gcd(num_threads, H);
+  const int32_t target_chunks =
+      std::max<int32_t>(4, std::min<int32_t>(32, static_cast<int32_t>(512 / std::max<int64_t>(1, Hv))));
+  int32_t wave_chunks = target_chunks;
+  if (h_step <= 32) {
+    wave_chunks = std::min<int32_t>(static_cast<int32_t>(div_up<int64_t>(target_chunks, h_step) * h_step), max_chunks);
+  }
   std::vector<int32_t> wave_indices;
   std::vector<int32_t> wave_offsets;
   const int64_t first_wave_nt =
