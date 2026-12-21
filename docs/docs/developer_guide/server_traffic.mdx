@@ -454,6 +454,8 @@ python3 -m sglang.benchmark.server_traffic \
 
 9) Evaluating large-scale KVCache sharing with mooncake trace (sglang only):
 
+Choose one trace with `--mooncake-workload`: `conversation`, `mooncake`, `toolagent`, or `synthetic`. The benchmark replays the trace timestamps and reads each session's output length from the trace. Use `--use-trace-timestamps` to label the request rate as `trace` in the results.
+
 ```bash Command
 python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
@@ -462,9 +464,8 @@ python3 -m sglang.benchmark.server_traffic \
   --dataset-name mooncake \
   --mooncake-slowdown-factor 1.0 \
   --mooncake-num-rounds 1000 \
-  --mooncake-workload conversation|mooncake|toolagent|synthetic \
-  --use-trace-timestamps \
-  --random-output-len 256
+  --mooncake-workload conversation \
+  --use-trace-timestamps
 ```
 
 10) Fake decode stress testing (PD disaggregation, decode-only):
