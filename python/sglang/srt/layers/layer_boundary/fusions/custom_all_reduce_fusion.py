@@ -63,8 +63,10 @@ def _moe_reduces_over_tp_group() -> bool:
         tp_group = getattr(parallel, "tp_group", None)
         if red_group is None or tp_group is None:
             return False
-        return red_group is tp_group or getattr(red_group, "ranks", None) == getattr(
-            tp_group, "ranks", None
+        red_ranks = getattr(red_group, "ranks", None)
+        tp_ranks = getattr(tp_group, "ranks", None)
+        return red_group is tp_group or (
+            red_ranks is not None and red_ranks == tp_ranks
         )
     return True
 

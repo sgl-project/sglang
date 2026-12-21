@@ -114,6 +114,26 @@ _use_aiter = use_aiter()
 _deferred_finalize_info_logged = False
 
 
+def _post_experts_reduces_over_tp_group() -> bool:
+    """Whether post-experts MoE output owes exactly one all-reduce over tp_group."""
+    parallel = get_parallel()
+    if (
+        parallel.tp_size <= 1
+        or parallel.moe_dp_size != 1
+        or parallel.dwdp_size != 1
+        or post_experts_output_is_complete(is_tp_path=True)
+        or post_experts_output_is_complete(is_tp_path=False)
+    ):
+        return False
+    red_group = post_experts_reduction_group()
+    tp_group = parallel.tp_group
+    if red_group is None or tp_group is None:
+        return False
+    red_ranks = getattr(red_group, "ranks", None)
+    tp_ranks = getattr(tp_group, "ranks", None)
+    return red_group is tp_group or (red_ranks is not None and red_ranks == tp_ranks)
+
+
 def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
     # The LoRA MoE runner applies routed scaling in its own finalize.
     if runner_backend is not None and runner_backend.is_lora():
@@ -727,17 +747,11 @@ class FusedMoE(torch.nn.Module):
         # (defer_sum=True) for push-plane TopKSum + AR + residual + RMSNorm fusion.
         # Only safe when the owed post-experts reduction is a single all-reduce
         # over the full TP group (i.e. moe_dp_size == 1, dwdp_size == 1, and
-        # post_experts_reduction_group() matches tp_group).
-        _parallel = get_parallel()
+        # post_experts_reduction_group() covers tp_group.ranks).
         self.supports_topk_sum_deferred_finalize = (
             _is_cuda
             and envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
-            and _parallel.tp_size > 1
-            and _parallel.moe_dp_size == 1
-            and _parallel.dwdp_size == 1
-            and not post_experts_output_is_complete(is_tp_path=True)
-            and not post_experts_output_is_complete(is_tp_path=False)
-            and post_experts_reduction_group() is _parallel.tp_group
+            and _post_experts_reduces_over_tp_group()
             and self.runner_backend is not None
             and self.runner_backend.is_triton()
             and get_moe_a2a_backend().is_none()

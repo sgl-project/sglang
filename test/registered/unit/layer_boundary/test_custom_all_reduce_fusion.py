@@ -591,6 +591,102 @@ class TestCustomAllReduceFusionTopKSumAndRMSNorm(CustomTestCase):
             p.parallel.dwdp_size = 1
             self.assertTrue(p.fusion.can_defer_finalize(p.plan, p.batch))
 
+    def test_tp4_ep4_distinct_moe_ep_group_keeps_deferred_finalize_enabled(self):
+        """TP4/EP4 with distinct moe_ep_group matching tp_group.ranks stays True; TP8/EP4 (moe_dp_size=2) is False."""
+        from sglang.srt.layers.moe import utils as moe_utils
+        from sglang.srt.layers.moe.fused_moe_triton import layer as moe_layer
+
+        tp4_group = SimpleNamespace(ranks=[0, 1, 2, 3])
+        distinct_ep4_group = SimpleNamespace(ranks=[0, 1, 2, 3])
+        tp1_group = SimpleNamespace(ranks=[0])
+        self.assertIsNot(distinct_ep4_group, tp4_group)
+
+        def _check_topology(parallel_obj):
+            with (
+                patch.object(moe_layer, "get_parallel", lambda: parallel_obj),
+                patch.object(moe_utils, "get_parallel", lambda: parallel_obj),
+                patch.object(custom, "get_parallel", lambda: parallel_obj),
+                patch.object(
+                    moe_layer,
+                    "post_experts_output_is_complete",
+                    return_value=False,
+                ),
+                patch.object(
+                    moe_utils,
+                    "post_experts_output_is_complete",
+                    return_value=False,
+                ),
+            ):
+                layer_ok = moe_layer._post_experts_reduces_over_tp_group()
+                fusion_ok = custom._moe_reduces_over_tp_group()
+            return layer_ok, fusion_ok
+
+        # 1. TP4 / EP4 (moe_dp_size=1, moe_tp_size=1) with distinct moe_ep_group
+        # whose .ranks match tp_group.ranks -> MUST stay True in both layer & fusion.
+        tp4_ep4 = SimpleNamespace(
+            tp_size=4,
+            moe_ep_size=4,
+            moe_tp_size=1,
+            moe_dp_size=1,
+            dwdp_size=1,
+            tp_group=tp4_group,
+            moe_ep_group=distinct_ep4_group,
+            moe_tp_group=tp1_group,
+        )
+        self.assertEqual(_check_topology(tp4_ep4), (True, True))
+
+        # 2. TP4 / EP2 / MoE-TP2 (moe_dp_size=1) -> merged TP reduction -> True.
+        tp4_ep2_tp2 = SimpleNamespace(
+            tp_size=4,
+            moe_ep_size=2,
+            moe_tp_size=2,
+            moe_dp_size=1,
+            dwdp_size=1,
+            tp_group=tp4_group,
+            moe_ep_group=SimpleNamespace(ranks=[0, 2]),
+            moe_tp_group=SimpleNamespace(ranks=[0, 1]),
+        )
+        self.assertEqual(_check_topology(tp4_ep2_tp2), (True, True))
+
+        # 3. TP4 / EP1 / MoE-TP4 (moe_dp_size=1) with distinct moe_tp_group -> True.
+        tp4_moetp4 = SimpleNamespace(
+            tp_size=4,
+            moe_ep_size=1,
+            moe_tp_size=4,
+            moe_dp_size=1,
+            dwdp_size=1,
+            tp_group=tp4_group,
+            moe_ep_group=tp1_group,
+            moe_tp_group=SimpleNamespace(ranks=[0, 1, 2, 3]),
+        )
+        self.assertEqual(_check_topology(tp4_moetp4), (True, True))
+
+        # 4. TP8 / EP4 (moe_dp_size=2, moe_tp_size=1) -> MUST be False in both.
+        tp8_ep4 = SimpleNamespace(
+            tp_size=8,
+            moe_ep_size=4,
+            moe_tp_size=1,
+            moe_dp_size=2,
+            dwdp_size=1,
+            tp_group=SimpleNamespace(ranks=list(range(8))),
+            moe_ep_group=SimpleNamespace(ranks=[0, 1, 2, 3]),
+            moe_tp_group=tp1_group,
+        )
+        self.assertEqual(_check_topology(tp8_ep4), (False, False))
+
+        # 5. Distinct group objects missing .ranks metadata -> MUST be False.
+        missing_ranks = SimpleNamespace(
+            tp_size=4,
+            moe_ep_size=4,
+            moe_tp_size=1,
+            moe_dp_size=1,
+            dwdp_size=1,
+            tp_group=SimpleNamespace(),
+            moe_ep_group=SimpleNamespace(),
+            moe_tp_group=tp1_group,
+        )
+        self.assertEqual(_check_topology(missing_ranks), (False, False))
+
     def test_ar_fusion_sm90_two_shot_threshold_and_hidden_size(self):
         with patch(
             "sglang.srt.runtime_context.get_platform",
