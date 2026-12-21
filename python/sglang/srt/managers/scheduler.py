@@ -3675,9 +3675,15 @@ class Scheduler(
         retirement = window_retirement(
             shares_prefixes=self.tree_cache.supports_prefix_sharing()
         )
+        requested = 1 if prefill_handoff else max_new_tokens
+        dllm = self.dllm_config
+        # Price the full output before admission caps its estimate.
+        output_span = (
+            dllm.output_span(input_len, requested) if dllm is not None else requested
+        )
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
             input_tokens=input_len,
-            max_new_tokens=1 if prefill_handoff else max_new_tokens,
+            max_new_tokens=output_span,
             token_capacity=token_capacity,
             sliding_window_size=self.sliding_window_size,
             # Admission never splits a block-bidirectional prompt: price it whole.
@@ -3691,9 +3697,15 @@ class Scheduler(
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
         )
+        if dllm is not None and max_new_tokens is not None:
+            max_new_tokens = dllm.clip_output_tokens(
+                input_len, requested, max_new_tokens
+            )
         if max_new_tokens is None or (prefill_handoff and max_new_tokens < 1):
             req.set_finish_with_abort(
-                f"Request prompt exceeds the KV memory budget: input_len={input_len}."
+                f"Request prompt and first dLLM block exceed the KV memory budget: input_len={input_len}."
+                if dllm is not None
+                else f"Request prompt exceeds the KV memory budget: input_len={input_len}."
             )
             max_new_tokens = 0
 
@@ -4357,8 +4369,9 @@ class Scheduler(
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)
 
-        # initialize before returning
-        self.init_req_max_new_tokens(req)
+        # A dLLM block depends on the prompt length after any truncation.
+        if self.dllm_config is None:
+            self.init_req_max_new_tokens(req)
 
         # Validate prompt length
         error_msg = validate_input_length(
@@ -4368,6 +4381,12 @@ class Scheduler(
             self._embedding_preserve_last_token_id,
             is_multimodal=recv_req.mm_inputs is not None,
         )
+        if self.dllm_config is not None:
+            self.init_req_max_new_tokens(req)
+            if isinstance(req.to_finish, FINISH_ABORT):
+                # Even a queued abort would have to run a denoising block.
+                self.request_retirer.retire_unadmitted(req)
+                return
         if error_msg:
             req.set_finish_with_abort(error_msg)
             self._add_request_to_queue(req)

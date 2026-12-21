@@ -245,6 +245,20 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
             chunk_limit=16,
         )
 
+    def test_waiting_blocks_protect_all_pools_only_during_admission(self):
+        budget = self.budget
+        with budget.reserve_decode_blocks(count=2, block_size=budget.page_size):
+            held = 2 * budget.page_size
+            self.assertEqual(budget.total_offset, held)
+            self.assertTrue(budget.window_offsets)
+            self.assertEqual(set(budget.window_offsets.values()), {held})
+            self.assertEqual(budget.current_offset, 0)
+            budget.reserve(12, 4)
+        expected = create_prefill_budget(self.allocator, self.cache)
+        expected.reserve(12, 4)
+        self.assertEqual(budget.total_offset, expected.total_offset)
+        self.assertEqual(budget.window_offsets, expected.window_offsets)
+
     def test_pending_batch_cannot_spend_shared_bytes_twice(self):
         """A request priced beside a pending one is refused when only their
         combined reservation overruns the shared bytes, and pricing allocates
@@ -916,6 +930,16 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         allocator.full_available_size = lambda: 128
         allocator.swa_available_size = lambda: 64
         return allocator
+
+    def test_waiting_blocks_protect_both_fixed_pools(self):
+        budget = create_prefill_budget(self._allocator(), _cache())
+        full = budget.remaining_total
+        window = budget.remaining_window_tokens
+        with budget.reserve_decode_blocks(count=2, block_size=5):
+            self.assertEqual(budget.remaining_total, full - 16)
+            self.assertEqual(budget.remaining_window_tokens, window - 16)
+        self.assertEqual(budget.remaining_total, full)
+        self.assertEqual(budget.remaining_window_tokens, window)
 
     def test_ring_slot_is_reserved_once_per_request(self):
         """A chunked continuation takes no second ring slot, and the last

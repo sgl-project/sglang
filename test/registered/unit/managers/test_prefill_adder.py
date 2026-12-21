@@ -12,6 +12,7 @@ from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
 )
+from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.managers.req import Req, ReqKvInfo, RetractionAction
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -2020,10 +2021,8 @@ class TestPrefillAdder(CustomTestCase):
         """After a load-back the request is admitted once, from the end of what
         was loaded to the end of the selected shape, continuing from the
         restored node, and is the chunked request exactly when chunked."""
-        dllm = SimpleNamespace(
-            block_size=4,
-            max_running_requests=2,
-            requires_separate_context_encoding=False,
+        dllm = DllmConfig(
+            "LowConfidence", {}, block_size=4, mask_id=15, max_running_requests=2
         )
         cases = (
             ("full", 0, 24, None, None, 8),
@@ -2051,6 +2050,8 @@ class TestPrefillAdder(CustomTestCase):
                     host_hit=host_hit,
                     tail=extend if chunk is None and dllm_config is None else 8,
                 )
+                if dllm_config is not None:
+                    req.seqlen = len(req.full_untruncated_fill_ids) - dllm.block_size
                 if name.startswith("overdelivery"):
                     req.host_hit_length -= 4
                 restored_node = object()

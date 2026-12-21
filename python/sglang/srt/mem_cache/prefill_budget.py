@@ -19,7 +19,7 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import MappingProxyType
 from typing import (
     Dict,
@@ -441,6 +441,20 @@ class PrefillBudget:
                 self.ceil_paged_tokens(unfinished_input_len) + deferred_max_new_tokens
             )
 
+    @contextmanager
+    def reserve_decode_blocks(self, count: int, block_size: int):
+        """Protect waiting decodes during admission, then let them use the space."""
+        tokens = count * self.ceil_paged_tokens(block_size)
+        self._adjust_decode_reserve(tokens)
+        try:
+            yield
+        finally:
+            self._adjust_decode_reserve(-tokens)
+
+    def _adjust_decode_reserve(self, tokens: int) -> None:
+        # A future block competes for total capacity but writes nothing now.
+        self.total_offset += tokens
+
     def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
         """Commit the window rows the running requests ``reqs`` may still add
         as they decode ``max_new_tokens`` more each; pools of their own commit
@@ -457,6 +471,11 @@ class SWAPrefillBudget(PrefillBudget):
         # pool here, but a pure-SWA pool's total is its window.
         self.projects_decodes = not all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
+
+    def _adjust_decode_reserve(self, tokens: int) -> None:
+        super()._adjust_decode_reserve(tokens)
+        if not self.req_ring:
+            self.swa_offset += tokens
 
     def _window_evictable(self) -> int:
         """Evictable tokens of the static pools' one window."""
@@ -758,6 +777,11 @@ class ChainPrefillBudget(PrefillBudget):
         self._demands: Dict[tuple, KVDemand] = {}
         # The allocator's answers in this pass, by question and memory state.
         self._answers: Dict[tuple, bool] = {}
+
+    def _adjust_decode_reserve(self, tokens: int) -> None:
+        super()._adjust_decode_reserve(tokens)
+        for name in self.window_offsets:
+            self.window_offsets[name] += tokens
 
     def _available_and_evictable(self):
         # Sub-pools share bytes, so no token count says whether a demand fits;

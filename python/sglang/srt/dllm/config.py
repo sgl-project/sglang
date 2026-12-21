@@ -30,6 +30,29 @@ class DllmConfig:
         self.delete_token_id = delete_token_id
         self.split_token_id = split_token_id
 
+    def _output_block_offset(self, input_tokens: int) -> int:
+        # A separate context pass starts a new block. A mixed block can
+        # already contain the last prompt tokens.
+        return (
+            0
+            if self.requires_separate_context_encoding
+            else input_tokens % self.block_size
+        )
+
+    def output_span(self, input_tokens: int, max_new_tokens: int) -> int:
+        """KV positions through the last denoising block, including its unused tail."""
+        used = self._output_block_offset(input_tokens)
+        end = used + max(1, max_new_tokens)
+        return -(-end // self.block_size) * self.block_size - used
+
+    def clip_output_tokens(
+        self, input_tokens: int, max_new_tokens: int, available: int
+    ) -> int | None:
+        """Keep the requested limit if its block fits, or end at the last full block."""
+        used = self._output_block_offset(input_tokens)
+        capacity = (used + available) // self.block_size * self.block_size - used
+        return min(max_new_tokens, capacity) if capacity > 0 else None
+
     def validate_request(self, req) -> str | None:
         from sglang.srt.dllm.algorithm import get_algorithm_cls
 

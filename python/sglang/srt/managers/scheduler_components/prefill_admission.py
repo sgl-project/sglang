@@ -489,19 +489,25 @@ class PrefillAdder:
         Remaining, then clipped: clip-then-subtract would zero out a request
         that has already generated >= CLIP tokens but still has a long decode
         ahead, under-reserving its window."""
-        return beam_decode_budget(
-            req,
-            min(
-                max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
-                CLIP_MAX_NEW_TOKENS,
-            ),
+        remaining = min(max(self._tokens_left(req), 0), CLIP_MAX_NEW_TOKENS)
+        if self.dllm_config is not None:
+            return self.dllm_config.output_span(req.seqlen, remaining)
+        return beam_decode_budget(req, remaining)
+
+    def _prefill_input_len(self, req: Req) -> int:
+        # dLLM appends synthetic masks for the next block. Those positions
+        # belong to the output budget, not the committed input.
+        return (
+            req.seqlen
+            if self.dllm_config is not None
+            else len(req.full_untruncated_fill_ids)
         )
 
     def _check_prefill_budget(
         self,
         req: Req,
         *,
-        extend_input_len: int,
+        prefix_len: int,
         total_tokens: int,
         state_slots: int,
         window_host_hit_lengths: Mapping[str, int],
@@ -515,14 +521,16 @@ class PrefillAdder:
         `projects_decodes` runs the exact decodes to their ends, fewest left
         first, instead of charging them all at once."""
 
+        input_tokens = self._prefill_input_len(req)
+
         def check(decode_projection):
             return self.memory_budget.check_prefill(
-                extend_input_len=extend_input_len,
+                extend_input_len=input_tokens - prefix_len,
                 total_tokens=total_tokens,
                 state_slots=state_slots,
                 request_rows=self._request_rows_for_req(req),
                 max_new_tokens=self._swa_new_tokens(req),
-                input_tokens=len(req.full_untruncated_fill_ids),
+                input_tokens=input_tokens,
                 chunk_limit=chunk_limit,
                 window_host_hit_lengths=window_host_hit_lengths,
                 chunk_align=chunk_align,
@@ -533,9 +541,7 @@ class PrefillAdder:
                     else 0
                 ),
                 decode_projection=decode_projection,
-                credited_window_tokens=self._credited_window_tokens(
-                    req, len(req.full_untruncated_fill_ids) - extend_input_len
-                ),
+                credited_window_tokens=self._credited_window_tokens(req, prefix_len),
             )
 
         if not (self._exact_length(req) and self.memory_budget.projects_decodes):
@@ -875,11 +881,7 @@ class PrefillAdder:
                 limit = min(limit, self.dllm_block_size)
             trunc_len = min(limit, remaining)
         else:
-            trunc_len = (
-                self.dllm_block_size
-                if self.rem_dllm_tokens >= self.dllm_block_size
-                else 0
-            )
+            trunc_len = self._get_dllm_remain_tokens(req)
 
         return trunc_len
 
@@ -962,25 +964,13 @@ class PrefillAdder:
         req.extend_end = req.prefix_len + new_len
         self._admit(req)
 
-        # Update budget: reserve max_new_tokens only if not truncated. A budget
-        # pricing demands reserves only the rows past this block the request may
-        # still write: rows up to extend_end are this block's or held already.
-        if truncated:
-            max_new_tokens = 0
-        elif self.memory_budget.prices_by_demand:
-            max_new_tokens = min(
-                max(
-                    len(req.origin_input_ids)
-                    + req.sampling_params.max_new_tokens
-                    - req.extend_end,
-                    0,
-                ),
-                CLIP_MAX_NEW_TOKENS,
-            )
-        else:
-            max_new_tokens = min(
-                req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
-            )
+        # The current block can include part or all of the output budget.
+        # Only reserve positions beyond this block for future denoising.
+        max_new_tokens = (
+            0
+            if truncated
+            else max(0, req.seqlen + self._swa_new_tokens(req) - req.extend_end)
+        )
         self._update_prefill_budget(
             0,
             req.extend_len,
@@ -1248,7 +1238,11 @@ class PrefillAdder:
     def _exact_length(self, req: Req) -> bool:
         """Whether ``req`` decodes exactly its ``max_new_tokens``, one token a
         step: a beam group's rows grow and finish as a group."""
-        return req.sampling_params.ignore_eos and req.beam_group is None
+        return (
+            self.dllm_config is None
+            and req.sampling_params.ignore_eos
+            and req.beam_group is None
+        )
 
     def _tokens_left(self, req: Req) -> int:
         return req.sampling_params.max_new_tokens - len(req.output_ids)
@@ -1524,7 +1518,7 @@ class PrefillAdder:
         # consume one extra page per request (see alloc_extend), which
         # _update_prefill_budget also deducts.
         total_tokens = (
-            len(req.full_untruncated_fill_ids)
+            self._prefill_input_len(req)
             - req.prefix_len
             + self._swa_new_tokens(req)
             + self.per_req_token_overhead
@@ -1601,7 +1595,7 @@ class PrefillAdder:
             chunk_limit = branch_cut or chunk_limit
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
-            extend_input_len=extend_len,
+            prefix_len=prefix_len,
             total_tokens=total_tokens,
             state_slots=state_slots,
             window_host_hit_lengths=window_host_hit_lengths,
