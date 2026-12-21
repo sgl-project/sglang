@@ -4,13 +4,14 @@ description: "Deploy Hunyuan3D-2 with SGLang Diffusion to generate textured or s
 metatags:
     description: "Serve Hunyuan3D-2 for image-to-3D mesh generation, with optional texture painting, using SGLang Diffusion."
 modalities: [3d]
+capabilities: [image-to-3d]
+highlights: ["3D mesh", "textured GLB", "shape + paint stages", "1 GPU"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#3d">3D</a><a href="/cookbook/browse/by-modality?tag=image-to-3d">Image to 3D</a><span>3D mesh</span><span>textured GLB</span><span>shape + paint stages</span><span>1 GPU</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/tencent/hunyuan3d-2.jsx';
-
-<DiffusionModelTags tags={["3D mesh", "image-to-3D", "textured GLB", "shape + paint stages", "1 GPU"]} />
 
 ## 1. Quick start
 

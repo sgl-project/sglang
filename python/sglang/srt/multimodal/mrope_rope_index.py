@@ -78,15 +78,9 @@ def get_rope_index(
             **kwargs,
         )
     if (
-        model_type.startswith("qwen3_vl")
-        or model_type.startswith("qwen3_vl_moe")
-        or model_type.startswith("qwen3_5")
-        or model_type == "qwen4_exp"
-        or model_type.startswith("interns2_mobius")
-        or model_type.startswith("cosmos3_omni")
-        or model_type.startswith("cosmos3_edge")
-        or model_type == "bailing_moe_v3_vl"
-    ) and video_grid_thw is not None:
+        model_type not in ("qwen2_vl", "qwen2_5_vl", "paddleocr_vl")
+        and video_grid_thw is not None
+    ):
         video_grid_thw = torch.repeat_interleave(
             video_grid_thw, video_grid_thw[:, 0], dim=0
         )
