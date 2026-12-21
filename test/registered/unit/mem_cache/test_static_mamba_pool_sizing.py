@@ -53,6 +53,7 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         decode_ahead=1,
         replay_row_bytes=0,
         extra_row_bytes=0,
+        reserved_kv_bytes=32,
     ):
         from sglang.srt.mem_cache import kv_cache_configurator as kcc
         from sglang.srt.model_executor import pool_configurator as pc
@@ -87,6 +88,7 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
         configurator.attn_dp_size = configurator.pp_size = 1
         configurator.page_size = 4
         configurator.post_capture_kv_active = False
+        configurator.post_capture_mamba_active = False
 
         pool = pc.DefaultPoolConfigurator.__new__(pc.DefaultPoolConfigurator)
         pool._cell_size = 8
@@ -141,14 +143,19 @@ class TestStaticMambaPoolConfigurator(CustomTestCase):
             ),
         ):
             remaining_gib = configurator._handle_max_mamba_cache(
-                7648 / (1 << 30), draft_kv_ring_bytes=32
+                7648 / (1 << 30), reserved_kv_bytes=reserved_kv_bytes
             )
-        return schedule.max_mamba_cache_size, int(remaining_gib * (1 << 30)) - 32
+        remaining_bytes = int(remaining_gib * (1 << 30)) - reserved_kv_bytes
+        return schedule.max_mamba_cache_size, remaining_bytes
 
     def test_concurrency_allocates_slots_and_preserves_kv(self):
         # 120 + 1 state slots, 24 + 1 verify rows of four snapshots, and
         # a draft ring leave 68 KV tokens, including one prefill page.
         self.assertEqual(self._size(), (120, 544))
+
+    def test_extra_kv_reservation_reduces_fitted_requests(self):
+        # One byte more than the exact fit must leave room for the KV context.
+        self.assertEqual(self._size(reserved_kv_bytes=33), (115, 831))
 
     def test_large_decode_lookahead_reserves_more_than_one_prefill_page(self):
         self.assertEqual(self._size(decode_ahead=8), (115, 832))
