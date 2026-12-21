@@ -147,6 +147,15 @@ def _sp_embed_rows(lm, ids: torch.Tensor) -> torch.Tensor:
     return out[: ids.shape[0]]
 
 
+def _rocm_sp_embeds_shard(
+    language_model: nn.Module, forward_batch: ForwardBatch, input_ids: torch.Tensor
+) -> bool:
+    """The ROCm text model (rocm_muse_spark.model.MuseSpark1xModel) embeds the SP token shard itself for this
+    batch; False for the CUDA model, which has no such method."""
+    predicate = getattr(language_model, "sp_embeds_shard", None)
+    return predicate is not None and predicate(forward_batch, input_ids.shape[0])
+
+
 class _NormalizedEmbedding(nn.Module):
     def __init__(self, embedding: nn.Module, norm: nn.Module) -> None:
         super().__init__()
@@ -298,6 +307,18 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             and self.model.language_model.hopper_kernels
         ):
             input_embeds = _sp_embed_rows(self.model.language_model, input_ids)
+        if (
+            input_embeds is None
+            and not is_in_full_prefill_graph()
+            and _rocm_sp_embeds_shard(
+                self.model.language_model, forward_batch, input_ids
+            )
+        ):
+            # ROCm SP prefill: the text model embeds this rank's token shard itself (reduce-scatter of the local
+            # vocab-shard lookups, then the embedding norm on the shard; the same embed_tokens + embed_norm as
+            # _NormalizedEmbedding), so the full-sequence lookup + all-reduce + norm is skipped here. Eager SP
+            # prefill only (not inside a full prefill graph).
+            return super().forward(input_ids, positions, forward_batch)
         if input_embeds is None:
             # Breakable prefill graphs capture the multimodal model's inner
             # transformer against a stable input_embeds buffer.  The eager
