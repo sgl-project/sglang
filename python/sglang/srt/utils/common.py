@@ -120,6 +120,7 @@ BAR_FORMAT = "{desc}: {percentage:3.0f}% Completed | {n_fmt}/{total_fmt} [{elaps
 _CONST_ARANGE_BUFFERS: dict[
     tuple[int, torch.dtype, torch.device], list[torch.Tensor]
 ] = {}
+_CONST_ARANGE_LOCK = threading.Lock()
 
 
 def _resolve_const_arange_device(
@@ -140,6 +141,21 @@ def _resolve_const_arange_device(
     return torch.device(resolved.type, index)
 
 
+def _synchronize_const_arange_initialization(device: torch.device) -> None:
+    """Wait for an asynchronously initialized arange before publishing it.
+
+    Device kernels are enqueued asynchronously, while the cache is process-wide
+    and may be consumed from another stream or thread. Wait for the creating
+    stream before exposing the buffer through the cache.
+    """
+    if device.type in ("cpu", "meta"):
+        return
+    # Local import: device.py imports symbols from this module.
+    from sglang.srt.utils.device import current_device_stream
+
+    current_device_stream(device).synchronize()
+
+
 def _arange_view(buffer: torch.Tensor, length: int) -> torch.Tensor:
     return buffer if buffer.numel() == length else buffer[:length]
 
@@ -156,7 +172,8 @@ def cached_const_arange(
     Buffers grow by powers of two and older buffers stay alive because a graph
     captured against one may still read it on replay. A buffer created during
     stream capture is not cached: the captured arange only writes on replay, so
-    caching it would hand later callers an uninitialized tensor.
+    caching it would hand later callers an uninitialized tensor. A newly
+    created buffer is published only after its initialization completes.
     """
     if length < 0:
         raise ValueError(f"length must be non-negative, got {length}")
@@ -164,21 +181,25 @@ def cached_const_arange(
     if length == 0:
         return torch.empty(0, dtype=dtype, device=resolved_device)
     key = (start, dtype, resolved_device)
-    buffers = _CONST_ARANGE_BUFFERS.get(key)
-    if buffers is not None and buffers[-1].numel() >= length:
-        return _arange_view(buffers[-1], length)
+    with _CONST_ARANGE_LOCK:
+        buffers = _CONST_ARANGE_BUFFERS.get(key)
+        if buffers is not None and buffers[-1].numel() >= length:
+            return _arange_view(buffers[-1], length)
 
-    # Local import: device.py imports symbols from this module.
-    from sglang.srt.utils.device import is_device_stream_capturing
+        # Local import: device.py imports symbols from this module.
+        from sglang.srt.utils.device import is_device_stream_capturing
 
-    if is_device_stream_capturing(resolved_device):
-        # The captured arange only writes on replay; keep it out of the cache
-        # and match the requested extent exactly.
-        return torch.arange(start, start + length, dtype=dtype, device=resolved_device)
-    size = 1 << max(length - 1, 0).bit_length()
-    buffer = torch.arange(start, start + size, dtype=dtype, device=resolved_device)
-    _CONST_ARANGE_BUFFERS.setdefault(key, []).append(buffer)
-    return _arange_view(buffer, length)
+        if is_device_stream_capturing(resolved_device):
+            # The captured arange only writes on replay; keep it out of the cache
+            # and match the requested extent exactly.
+            return torch.arange(
+                start, start + length, dtype=dtype, device=resolved_device
+            )
+        size = 1 << max(length - 1, 0).bit_length()
+        buffer = torch.arange(start, start + size, dtype=dtype, device=resolved_device)
+        _synchronize_const_arange_initialization(resolved_device)
+        _CONST_ARANGE_BUFFERS.setdefault(key, []).append(buffer)
+        return _arange_view(buffer, length)
 
 
 def random_uuid() -> str:

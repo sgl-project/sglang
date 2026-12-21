@@ -393,6 +393,112 @@ class TestCachedConstArange(CustomTestCase):
         self.assertIsNot(captured, second)
         self.assertTrue(sglang_common._CONST_ARANGE_BUFFERS)
 
+    def test_accelerator_buffer_is_published_after_initialization(self):
+        device = torch.device("cuda:0")
+        real_arange = torch.arange
+        cache_sizes_at_sync = []
+
+        def cpu_arange(*args, **kwargs):
+            kwargs["device"] = "cpu"
+            return real_arange(*args, **kwargs)
+
+        def record_cache_size(sync_device):
+            cache_sizes_at_sync.append(
+                (sync_device, len(sglang_common._CONST_ARANGE_BUFFERS))
+            )
+
+        with mock.patch.object(
+            sglang_common, "_resolve_const_arange_device", return_value=device
+        ), mock.patch(
+            "sglang.srt.utils.device.is_device_stream_capturing", return_value=False
+        ), mock.patch.object(
+            sglang_common,
+            "_synchronize_const_arange_initialization",
+            side_effect=record_cache_size,
+        ) as sync_mock, mock.patch.object(
+            sglang_common.torch, "arange", side_effect=cpu_arange
+        ):
+            first = cached_const_arange(16, dtype=torch.int32)
+            second = cached_const_arange(16, dtype=torch.int32)
+
+        sync_mock.assert_called_once_with(device)
+        self.assertEqual(cache_sizes_at_sync, [(device, 0)])
+        self.assertIs(first, second)
+        self.assertEqual(first.tolist(), list(range(16)))
+        self.assertEqual(len(sglang_common._CONST_ARANGE_BUFFERS), 1)
+
+    def test_capture_created_buffer_is_not_synchronized(self):
+        device = torch.device("cuda:0")
+        real_arange = torch.arange
+
+        def cpu_arange(*args, **kwargs):
+            kwargs["device"] = "cpu"
+            return real_arange(*args, **kwargs)
+
+        with mock.patch.object(
+            sglang_common, "_resolve_const_arange_device", return_value=device
+        ), mock.patch(
+            "sglang.srt.utils.device.is_device_stream_capturing", return_value=True
+        ), mock.patch.object(
+            sglang_common, "_synchronize_const_arange_initialization"
+        ) as sync_mock, mock.patch.object(
+            sglang_common.torch, "arange", side_effect=cpu_arange
+        ):
+            captured = cached_const_arange(16, dtype=torch.int32)
+
+        sync_mock.assert_not_called()
+        self.assertEqual(captured.tolist(), list(range(16)))
+        self.assertFalse(sglang_common._CONST_ARANGE_BUFFERS)
+
+    def test_initialization_sync_waits_on_creating_stream(self):
+        device = torch.device("cuda:0")
+        stream = mock.Mock()
+
+        with mock.patch(
+            "sglang.srt.utils.device.current_device_stream", return_value=stream
+        ) as current_stream:
+            sglang_common._synchronize_const_arange_initialization(device)
+
+        current_stream.assert_called_once_with(device)
+        stream.synchronize.assert_called_once_with()
+
+    def test_initialization_sync_skips_cpu_and_meta(self):
+        with mock.patch(
+            "sglang.srt.utils.device.current_device_stream"
+        ) as current_stream:
+            sglang_common._synchronize_const_arange_initialization(
+                torch.device("cpu")
+            )
+            sglang_common._synchronize_const_arange_initialization(
+                torch.device("meta")
+            )
+
+        current_stream.assert_not_called()
+
+    def test_failed_initialization_sync_does_not_publish_buffer(self):
+        device = torch.device("cuda:0")
+        real_arange = torch.arange
+
+        def cpu_arange(*args, **kwargs):
+            kwargs["device"] = "cpu"
+            return real_arange(*args, **kwargs)
+
+        with mock.patch.object(
+            sglang_common, "_resolve_const_arange_device", return_value=device
+        ), mock.patch(
+            "sglang.srt.utils.device.is_device_stream_capturing", return_value=False
+        ), mock.patch.object(
+            sglang_common,
+            "_synchronize_const_arange_initialization",
+            side_effect=RuntimeError("sync failed"),
+        ), mock.patch.object(
+            sglang_common.torch, "arange", side_effect=cpu_arange
+        ):
+            with self.assertRaisesRegex(RuntimeError, "sync failed"):
+                cached_const_arange(16, dtype=torch.int32)
+
+        self.assertFalse(sglang_common._CONST_ARANGE_BUFFERS)
+
 
 if __name__ == "__main__":
     unittest.main()
