@@ -444,6 +444,8 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
     def to(self, *args, **kwargs):
         # _parse_to is private but the only exact parser for .to() overloads.
         device, dtype, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
+        if device is not None:
+            self._cached_freqs_entry = None
         if dtype is None or not is_compute_dtype(dtype):
             return super().to(*args, **kwargs)
 

@@ -6,10 +6,11 @@ Computes, for each token row,
     y = rmsnorm(x) * (1 + scale) + shift
 
 where ``x`` is ``[B, S, D]`` (bf16/fp16/fp32), the RMSNorm weight is ``[D]``, and
-the per-token ``scale``/``shift`` are ``[B, S, D]`` views (cast to fp32 in
-kernel). ``scale``/``shift`` are typically non-contiguous ``chunk`` views of the
-``[B, S, 6D]`` modulation tensor, so the kernel takes their row stride and reads
-them strided instead of materializing contiguous copies. The whole chain runs in
+the ``scale``/``shift`` views are either per-sample ``[B, 1, D]`` (broadcast across
+``S``) or per-token ``[B, S, D]`` (cast to fp32 in kernel). ``scale``/``shift`` are
+typically non-contiguous ``chunk`` views of the ``[B, 1, 6D]`` or ``[B, S, 6D]``
+modulation tensor, so the kernel takes their batch/seq strides and reads them
+strided instead of materializing contiguous copies. The whole chain runs in
 one kernel in fp32 with a single rounding to the output dtype, replacing the
 eager LingBot chain ``(norm(x) * (1 + scale) + shift).to(dtype)``.
 
@@ -128,6 +129,7 @@ def can_use_rmsnorm_scale_shift_per_token(
         and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and weight.is_cuda
         and weight.dim() == 1
+        and weight.is_contiguous()
         and weight.numel() == x.shape[-1]
         and scale.is_cuda
         and shift.is_cuda
