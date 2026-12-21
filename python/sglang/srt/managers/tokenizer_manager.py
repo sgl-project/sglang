@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import copy
 import dataclasses
 import gc
@@ -754,6 +755,12 @@ def _uocr_doc_after_rid(tokenized_obj) -> Optional[str]:
         return None
     after = custom_params.get(_UOCR_DOC_AFTER_KEY)
     return after if isinstance(after, str) and after else None
+
+
+# Writes request dumps in order, off the event loop.
+_DUMP_WRITER = concurrent.futures.ThreadPoolExecutor(
+    1, thread_name_prefix="dump-writer"
+)
 
 
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
@@ -4841,6 +4848,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 state.release_shm_feature_lease()
                 self._notify_dispatch_waiters(rid)
 
+            dumpable = (
+                state.finished and state.obj.log_metrics and not state.prompt_released
+            )
+            # Dump before notifying: setting the event hands control to a caller
+            # that may shut the engine down, and the token map record counts only
+            # what dump_request_list already holds.
+            if self.dump_requests_folder and dumpable:
+                self.dump_requests(state, out_dict)
+
             if out_dict is not None:
                 state.out_list.append(out_dict)
                 pending_notify[rid] = state
@@ -4853,11 +4869,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             if self.enable_metrics and state.obj.log_metrics:
                 self.collect_metrics(state, recv_obj, i, request_stats)
-            dumpable = (
-                state.finished and state.obj.log_metrics and not state.prompt_released
-            )
-            if self.dump_requests_folder and dumpable:
-                self.dump_requests(state, out_dict)
             if self.crash_dump_folder and dumpable:
                 self.record_request_for_crash_dump(state, out_dict)
 
@@ -5383,7 +5394,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if len(self.dump_request_list) >= self.dump_requests_threshold:
             filename = os.path.join(
                 self.dump_requests_folder,
-                datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".pkl",
+                datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                + f"_{os.getpid()}_{time.monotonic_ns()}.pkl",
             )
             self._dump_data_to_file(
                 data_list=self.dump_request_list,
@@ -5430,7 +5442,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._server_args_for_dump(),
             self._dump_config_snapshot(),
         )
-        asyncio.create_task(asyncio.to_thread(save_request_dump, filename, data))
+        # A future, not an asyncio task, so a shutdown that reads the dumps can
+        # wait for the last write from any thread, inside an event loop or not.
+        future = _DUMP_WRITER.submit(save_request_dump, filename, data)
+        # Keyed by a per-batch number: unlike id(), it is never reused.
+        seq = self.__dict__.get("dump_write_seq", 0)
+        self.dump_write_seq = seq + 1
+        self.__dict__.setdefault("dump_write_futures", {})[seq] = future
+        self.__dict__.setdefault("dump_write_errors", {})
+        future.add_done_callback(lambda f, seq=seq: self._on_dump_written(seq, f))
+
+    def _on_dump_written(self, seq: int, future) -> None:
+        error = future.exception()
+        if error is not None:
+            # Only a short message: the exception's traceback holds the whole batch.
+            message = f"{type(error).__name__}: {error}"
+            logger.error("Failed to write a request dump: %s", message)
+            self.dump_write_errors[seq] = message
+        # Recorded before the future is dropped, so a waiting shutdown always
+        # sees a failed write in one of the two.
+        self.dump_write_futures.pop(seq, None)
 
     def dump_requests_before_crash(
         self, hostname: str = os.getenv("HOSTNAME", socket.gethostname())
@@ -5565,6 +5596,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 await asyncio.sleep(5)
             else:
                 break
+
+        if get_spec().speculative_token_map_record and not forced:
+            await asyncio.to_thread(self.finish_token_map_record)
 
         # Stop the watchdog: child exits are expected during shutdown, not crashes.
         if self._subprocess_watchdog is not None:
