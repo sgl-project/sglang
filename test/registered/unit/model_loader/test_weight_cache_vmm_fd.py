@@ -79,7 +79,16 @@ def _cpu_tensor_from_pointer(
 class _HostReservation:
     """Host-memory stand-in for cuda_vmm_utils.VmmReservation."""
 
-    def __init__(self, size, prop, device_id, *, alignment=0, requested_address=0):
+    def __init__(
+        self,
+        size,
+        prop,
+        device_id,
+        *,
+        alignment=0,
+        requested_address=0,
+        read_only=False,
+    ):
         self.size = size
         self.buffer = torch.zeros(size, dtype=torch.uint8)
         self.base = self.buffer.data_ptr()
@@ -1023,6 +1032,17 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
             self.assertEqual(weight.sum().item(), 18.0)
         finally:
             ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
+
+
+class TestVmmWeightStorage(CustomTestCase):
+    def test_snapshot_reader_alone_requests_read_only_access(self):
+        with mock.patch.object(cuda_vmm_utils, "VmmReservation") as reserve:
+            storage = transport.VmmWeightStorage()
+            for importing in (False, True):
+                storage._driver.reserve(512, None, 0, 512, importing=importing)
+                self.assertIs(reserve.call_args.kwargs["read_only"], importing)
+            VmmFdTransportBackend()._driver.reserve(512, None, 0, 512, importing=True)
+            self.assertFalse(reserve.call_args.kwargs["read_only"])
 
 
 if __name__ == "__main__":

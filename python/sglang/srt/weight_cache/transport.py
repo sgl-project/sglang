@@ -317,16 +317,15 @@ class TorchIpcTransportBackend(WeightCacheTransportBackend):
         return MultiprocessingSerializer.deserialize(entry["handle"])
 
 
-class VmmFdTransportBackend(WeightCacheTransportBackend):
+class VmmWeightStorage:
     """Share weights as device VMM allocations passed as POSIX file descriptors.
 
     Daemon (``for_export`` + ``prepare_export``): copy every storage into a
     few large device-local allocations that can be exported as POSIX fds
     (layout in ``vmm_layout``), dropping its reference to each original once
-    it is copied. Each ``fetch_state`` gets the layout, then one freshly
-    exported fd per allocation over ``SCM_RIGHTS``.
+    it is copied. Each reader gets a fresh fd per allocation.
 
-    Engine (``recv_fetch_state_response`` + ``import_tensor``): reserve one
+    Engine (``_map_imported`` + ``import_tensor``): reserve one
     virtual address range, import and map every allocation into it, and build
     the tensors on top. The driver frees an allocation only after all
     of its mappings and handles are released, so the engine's mappings keep
@@ -336,6 +335,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
     """
 
     name = VMM_FD_BACKEND
+    read_only = True
 
     def __init__(
         self,
@@ -345,7 +345,9 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         granularity: int = 0,
         max_alloc_bytes: int = VMM_FD_MAX_ALLOC_BYTES,
     ):
-        self._driver = HipVmmDriver() if is_hip() else CudaVmmDriver()
+        self._driver = (
+            HipVmmDriver() if is_hip() else CudaVmmDriver(read_only=self.read_only)
+        )
         # Daemon-side allocation parameters, filled in by for_export().
         self._device = device
         self._prop = prop
@@ -365,7 +367,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         return len(self._alloc_sizes)
 
     @classmethod
-    def for_export(cls, device_id: int) -> VmmFdTransportBackend:
+    def for_export(cls, device_id: int) -> VmmWeightStorage:
         """Daemon-side backend for ``device_id``.
 
         Creates and exports one granule as a probe, so a GPU or driver that
@@ -496,6 +498,26 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                 largest_alloc,
             )
 
+    @property
+    def allocation_sizes(self) -> list[int]:
+        return self._alloc_sizes.copy()
+
+    def send_fds(self, conn: socket.socket) -> None:
+        fds = self._export_fds()
+        try:
+            send_fds(conn, fds)
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+    def receive_fds(self, sock: socket.socket, sizes: Sequence[int]) -> None:
+        fds = recv_fds(sock, len(sizes))
+        try:
+            self._map_imported(fds, sizes)
+        finally:
+            for fd in fds:
+                os.close(fd)
+
     def _export_fds(self) -> List[int]:
         """Export a fresh POSIX fd per allocation; the caller closes them."""
         fds: List[int] = []
@@ -507,47 +529,6 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                 os.close(fd)
             raise
         return fds
-
-    def send_fetch_state_response(
-        self,
-        conn: socket.socket,
-        *,
-        config: Dict[str, Any],
-        entries: Dict[str, Dict[str, Any]],
-        pid: int,
-        preloaded_weights_bytes: int = 0,
-    ) -> None:
-        response = {
-            "status": "ok",
-            "config": config,
-            "entries": entries,
-            "pid": pid,
-            "transport_backend": self.name,
-            "preloaded_weights_bytes": preloaded_weights_bytes,
-            "allocation_sizes": list(self._alloc_sizes),
-        }
-        fds = self._export_fds()
-        try:
-            send_msg(conn, response)
-            send_fds(conn, fds)
-        finally:
-            for fd in fds:
-                os.close(fd)
-
-    def recv_fetch_state_response(
-        self, sock: socket.socket, result: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        sizes = result.get("allocation_sizes")
-        # Reject a bad layout before reading any fd. Closing the socket makes
-        # the kernel drop the fds still queued on it.
-        validate_vmm_layout(result["entries"], sizes)
-        fds = recv_fds(sock, len(sizes))
-        try:
-            self._map_imported(fds, sizes)
-        finally:
-            for fd in fds:
-                os.close(fd)
-        return result
 
     def _map_imported(self, fds: Sequence[int], sizes: Sequence[int]) -> None:
         """Import each allocation and map them into a contiguous address range."""
@@ -622,6 +603,48 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         reservation, self._reservation = self._reservation, None
         if reservation is not None:
             reservation.close()
+
+
+class VmmFdTransportBackend(VmmWeightStorage, WeightCacheTransportBackend):
+    """Named-tensor IPC compatibility adapter for the original fetch_state RPC."""
+
+    read_only = False
+
+    def send_fetch_state_response(
+        self,
+        conn: socket.socket,
+        *,
+        config: Dict[str, Any],
+        entries: Dict[str, Dict[str, Any]],
+        pid: int,
+        preloaded_weights_bytes: int = 0,
+    ) -> None:
+        response = {
+            "status": "ok",
+            "config": config,
+            "entries": entries,
+            "pid": pid,
+            "transport_backend": self.name,
+            "preloaded_weights_bytes": preloaded_weights_bytes,
+            "allocation_sizes": list(self._alloc_sizes),
+        }
+        fds = self._export_fds()
+        try:
+            send_msg(conn, response)
+            send_fds(conn, fds)
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+    def recv_fetch_state_response(
+        self, sock: socket.socket, result: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        sizes = result.get("allocation_sizes")
+        # Reject a bad layout before reading any fd. Closing the socket makes
+        # the kernel drop the fds still queued on it.
+        validate_vmm_layout(result["entries"], sizes)
+        self.receive_fds(sock, sizes)
+        return result
 
 
 def resolve_daemon_transport(requested: Optional[str]) -> str:
