@@ -5,31 +5,23 @@ from __future__ import annotations
 import functools
 from typing import TYPE_CHECKING, Optional
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels import spec
+from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
-    CUDA_ONLY,
     CapabilityRequirement,
     KernelBackend,
-    KernelSpec,
     PlatformInfo,
 )
 
 if TYPE_CHECKING:
     import torch
 
-register_kernel(
-    KernelSpec(
-        op="sampling.softmax",
-        backend=KernelBackend.CAKE,
-        target="sglang.kernels.cake_kernels.sampling:softmax",
-        capabilities=frozenset(
-            {
-                CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0)),
-                CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3)),
-            }
-        ),
-    )
+register_op(
+    "sampling.softmax",
+    KernelBackend.CAKE,
+    spec.CUDA_SM100_OR_SM103,
+    target="sglang.kernels.cake_kernels.sampling:softmax",
 )
 
 
@@ -41,45 +33,26 @@ def cake_softmax(logits: torch.Tensor) -> torch.Tensor:
 # The JIT softmax's config model is fit on the SM100 family only.
 _JIT_SOFTMAX_CAPABILITY = CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 10))
 
-register_kernel(
-    KernelSpec(
-        op="sampling.softmax",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.sampling.softmax_jit:softmax",
+for _op in ("sampling.softmax", "sampling.softmax_sample"):
+    register_op(
+        _op,
+        KernelBackend.JIT,
+        module="softmax_jit",
         capabilities=frozenset({_JIT_SOFTMAX_CAPABILITY}),
     )
+del _op
+register_op("sampling.argmax", KernelBackend.JIT, spec.CUDA_ONLY, module="argmax_jit")
+register_op(
+    "sampling.verify_penalties",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    target="sglang.kernels.ops.sampling.verify_penalties:apply_verify_penalties",
 )
-register_kernel(
-    KernelSpec(
-        op="sampling.softmax_sample",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.sampling.softmax_jit:softmax_sample",
-        capabilities=frozenset({_JIT_SOFTMAX_CAPABILITY}),
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.argmax",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.sampling.argmax_jit:argmax",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.verify_penalties",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.sampling.verify_penalties:apply_verify_penalties",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.accumulate_penalty_counts",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.sampling.penalty_counts:accumulate_penalty_counts",
-        capabilities=CUDA_ONLY,
-    )
+register_op(
+    "sampling.accumulate_penalty_counts",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="penalty_counts",
 )
 
 
@@ -202,100 +175,38 @@ __all__ = ["argmax", "cake_softmax", "nemotron_diffusion_step", "softmax"]
 
 
 # Migrated from srt/layers/utils/hash.py (RFC #29630, Phase 2.5).
-register_kernel(
-    KernelSpec(
-        op="sampling.murmur_hash32",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.murmur_hash:murmur_hash32",
-    )
-)
+register_op("sampling.murmur_hash32", KernelBackend.TRITON, module="murmur_hash")
 
 
-register_kernel(
-    KernelSpec(
-        op="sampling.nemotron_diffusion_step",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.nemotron_diffusion_step_triton:nemotron_diffusion_step",
-        capabilities=CUDA_ONLY,
-    )
+register_op(
+    "sampling.nemotron_diffusion_step",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="nemotron_diffusion_step_triton",
 )
-register_kernel(
-    KernelSpec(
-        op="sampling.denoiser_statistics",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.denoiser_statistics:denoiser_statistics",
-        capabilities=CUDA_ONLY,
-    )
+register_op("sampling.denoiser_statistics", KernelBackend.TRITON, spec.CUDA_ONLY)
+register_op("sampling.softcap_row_argmax", KernelBackend.TRITON, spec.CUDA_OR_HIP)
+register_op(
+    "sampling.radix_topk", KernelBackend.FLASHINFER, spec.CUDA_ONLY, module="topk"
 )
-register_kernel(
-    KernelSpec(
-        op="sampling.softcap_row_argmax",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.softcap_row_argmax:softcap_row_argmax",
-        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
-    )
+register_op(
+    "sampling.snapshot_selection",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="beam_selection",
 )
-register_kernel(
-    KernelSpec(
-        op="sampling.radix_topk",
-        backend=KernelBackend.FLASHINFER,
-        target="sglang.kernels.ops.sampling.topk:radix_topk",
-        capabilities=CUDA_ONLY,
+for _op in (
+    "synthid_tournament",
+    "synthid_sample",
+    "synthid_project_state",
+    "synthid_commit_state",
+):
+    register_op(
+        f"sampling.{_op}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.sampling.synthid_triton:{_op}_triton",
     )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.snapshot_selection",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.beam_selection:snapshot_selection",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.synthid_tournament",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.synthid_triton:synthid_tournament_triton",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.synthid_sample",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.synthid_triton:synthid_sample_triton",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.synthid_project_state",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.synthid_triton:synthid_project_state_triton",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.synthid_commit_state",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.synthid_triton:synthid_commit_state_triton",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.gather_logit_bias",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.logit_bias:gather_logit_bias",
-        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="sampling.add_logit_bias",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.sampling.logit_bias:add_logit_bias",
-        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
-    )
-)
+for _op in ("sampling.gather_logit_bias", "sampling.add_logit_bias"):
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_OR_HIP, module="logit_bias")
+del _op

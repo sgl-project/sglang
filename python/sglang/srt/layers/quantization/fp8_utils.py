@@ -957,10 +957,15 @@ def can_use_xpu_fp8_moe(
         and config.num_local_experts is not None
         and config.num_experts != config.num_local_experts
     )
+    # The kernel takes a SwiGLU clamp only with the GPT-OSS alpha. Its alpha-free
+    # clamp op (silu_and_mul_clamp) clamps before SiLU, while gemm1_clamp_limit
+    # alone (BailingMoeV3, Step-3.5) clamps after it, as the triton runner does.
+    supported_clamp = config.gemm1_clamp_limit is None or config.gemm1_alpha is not None
     return (
         config.params_dtype == torch.bfloat16
         and valid_block
         and supported_act
+        and supported_clamp
         and not config.apply_router_weight_on_input
         and not config.no_combine
         and not is_ep
@@ -3357,8 +3362,9 @@ def apply_fp8_linear_bmm_flashinfer(
     bias: Optional[torch.Tensor] = None,
     *,
     pre_quant_output_dtype: Optional[torch.dtype] = None,
+    use_torch_scaled_mm: bool = False,
 ) -> torch.Tensor:
-    """Per-tensor static FP8 linear via FlashInfer BMM.
+    """Per-tensor static FP8 linear, using FlashInfer BMM by default.
 
     An E4M3 input is already quantized with ``input_scale`` by its producer.  Match
     :func:`apply_fp8_linear`'s generic prequantized-input contract: do not quantize
@@ -3378,22 +3384,22 @@ def apply_fp8_linear_bmm_flashinfer(
     else:
         qinput, x_scale = static_quant_fp8(input_2d, input_scale, repeat_scale=False)
         output_dtype = input.dtype
-    if bias is not None and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS:
-        # bmm_fp8 takes no bias; torch._scaled_mm runs the same cuBLASLt GEMM
-        # and adds the bias in its epilogue instead of in a separate kernel.
+    fuse_bias = bias is not None and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS
+    if use_torch_scaled_mm or fuse_bias:
+        # Fuse bias for large batches to avoid a separate add.
         output = torch._scaled_mm(
             qinput,
             weight,
             out_dtype=output_dtype,
             scale_a=x_scale,
             scale_b=weight_scale,
-            bias=bias,
+            bias=bias if fuse_bias else None,
             use_fast_accum=True,  # bmm_fp8 sets cuBLASLt fast accumulation too
         )
     else:
         output = flashinfer_bmm_fp8(qinput, weight, x_scale, weight_scale, output_dtype)
-        if bias is not None:
-            output = output + bias
+    if bias is not None and not fuse_bias:
+        output = output + bias
     return output.view(*output_shape)
 
 
