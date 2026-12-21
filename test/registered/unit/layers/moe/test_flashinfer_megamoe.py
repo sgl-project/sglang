@@ -489,10 +489,15 @@ def test_autotune_geometry_key_serializes_enum_and_skips_tensor():
             default_factory=lambda: torch.zeros(1, dtype=torch.int32)
         )
 
-    tuned = MegaMoeTunedForward.__new__(MegaMoeTunedForward)
-    tuned.backend = types.SimpleNamespace(megakernel=Config())
-    tuned.bootstrap = types.SimpleNamespace(world_size=4)
-    tuned.fleet_params = types.SimpleNamespace(token_hidden_size=4096, num_experts=256)
+    tuned = MegaMoeTunedForward(
+        types.SimpleNamespace(world_size=4),
+        types.SimpleNamespace(token_hidden_size=4096, num_experts=256),
+        types.SimpleNamespace(
+            megakernel=Config(),
+            preprocess_weights=False,
+            transformed_weights=object(),
+        ),
+    )
 
     assert '"finalize_mode": "PERSISTENT"' in tuned._geometry_key
 
