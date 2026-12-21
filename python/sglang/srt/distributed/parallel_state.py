@@ -34,6 +34,7 @@ import warnings
 import weakref
 from collections import namedtuple
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing import shared_memory
@@ -393,6 +394,21 @@ def reg_all_to_all_single(
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
     group._all_to_all_single(output, input)
+
+
+_graph_all_reduce_validator: ContextVar[Optional[Callable]] = ContextVar(
+    "graph_all_reduce_validator", default=None
+)
+
+
+@contextmanager
+def validate_graph_all_reduce(validator: Callable):
+    """Validate (without changing) each eager all-reduce route during recording."""
+    token = _graph_all_reduce_validator.set(validator)
+    try:
+        yield
+    finally:
+        _graph_all_reduce_validator.reset(token)
 
 
 class GroupCoordinator:
@@ -903,6 +919,7 @@ class GroupCoordinator:
                 outplace_all_reduce_method="auto",
             )
 
+        validator = _graph_all_reduce_validator.get()
         should_use_pymscclpp_allreduce = (
             self.pymscclpp_comm is not None
             and self.pymscclpp_comm.should_mscclpp_allreduce(input_)
@@ -918,18 +935,24 @@ class GroupCoordinator:
             and not should_use_pymscclpp_allreduce
             and not should_use_custom_allreduce
         ):
+            if validator is not None:
+                validator(self, input_, "pynccl")
             self.debug_check_symmetric_mempool(self, {"input": input_}, "all_reduce")
             with pynccl_comm.change_state(enable=True):
                 pynccl_comm.all_reduce(input_)
                 return input_
 
         if self._can_use_flashinfer_allreduce(input_):
+            if validator is not None:
+                validator(self, input_, "flashinfer")
             return flashinfer_allreduce(input_, group_name=self.unique_name)
 
         outplace_all_reduce_method = self._resolve_outplace_all_reduce_method(
             input_=input_,
             should_use_pymscclpp_allreduce=should_use_pymscclpp_allreduce,
         )
+        if validator is not None:
+            validator(self, input_, outplace_all_reduce_method)
         if outplace_all_reduce_method is not None:
             return outplace_all_reduce(
                 input_,

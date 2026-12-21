@@ -2352,6 +2352,10 @@ class Envs:
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS = EnvInt(2048)
     # gfx1250 V4.1 encoder wo_a HIP graphs. 0 keeps the original eager path.
     SGLANG_DSV41_PREFILL_WO_A_GRAPH_MEMORY_MIB = EnvInt(0)
+    # gfx1250 V4.1 TP4 encoder segments. Mode: off, exact, or bucket.
+    SGLANG_DSV41_PREFILL_ENCODER_GRAPH = EnvStr("off")
+    SGLANG_DSV41_PREFILL_ENCODER_GRAPH_MEMORY_MIB = EnvInt(3072)
+    SGLANG_DSV41_PREFILL_ENCODER_GRAPH_RESERVE_MIB = EnvInt(2048)
     # Prefill-graph shapes of at least this many tokens run the tail from the tail
     # graphs in a break (measured crossover 1536-2048 tokens on GB300 TP4).
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS = EnvInt(2048)
