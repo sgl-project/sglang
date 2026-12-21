@@ -1,5 +1,6 @@
 # Copyright 2025 XunhaoLai. All rights reserved.
 
+import logging
 from typing import Optional, Union
 
 import torch
@@ -22,6 +23,9 @@ from ..common.utils import (
 
 # gfx950 MI350X: per-page wins at <=2 pages/block, loses at >=8
 _MAX_PER_PAGE_SLOT_UNROLL = 2
+
+logger = logging.getLogger(__name__)
+_flashinfer_index_topk_warned = False
 
 
 @triton.heuristics(
@@ -639,6 +643,50 @@ def _use_fused_index_topk(
     return can_fuse_index_topk(q, k_cache, topk, local_blocks, page_size, block_size_k)
 
 
+def _use_flashinfer_index_topk(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    *,
+    disable_index_value: bool,
+    score_type: str,
+    sink: Optional[torch.Tensor],
+    k_scale: float,
+    topk: int,
+    init_blocks: int,
+    local_blocks: int,
+    page_size: int,
+    block_size_q: int,
+    block_size_k: int,
+) -> bool:
+    # Scale-free max scores: a positive sm_scale or q_scale cannot change which blocks win.
+    if not (
+        disable_index_value and score_type == "max" and sink is None and k_scale == 1.0
+    ):
+        return False
+    from .index_topk_sm107 import index_topk_available, supports_index_topk
+
+    return index_topk_available(q.device) and supports_index_topk(
+        q,
+        k_cache,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        block_size_q=block_size_q,
+        block_size_k=block_size_k,
+        page_size=page_size,
+    )
+
+
+def _warn_flashinfer_index_topk_fallback(err: Exception) -> None:
+    global _flashinfer_index_topk_warned
+    if _flashinfer_index_topk_warned:
+        return
+    logger.warning(
+        "FlashInfer index top-k is unavailable (%s); using the Triton indexer.", err
+    )
+    _flashinfer_index_topk_warned = True
+
+
 @torch.no_grad()
 def flash_prefill_with_topk_index(
     q: torch.Tensor,
@@ -667,6 +715,8 @@ def flash_prefill_with_topk_index(
     k_scale: Optional[float] = None,
     v_scale: Optional[float] = None,
     page_size: int = 1,
+    # IndexTopkPlan of this forward (index_topk_sm107); None keeps the Triton indexer.
+    index_topk_plan=None,
 ):
     assert score_type in (
         "max",
@@ -754,6 +804,28 @@ def flash_prefill_with_topk_index(
         raise NotImplementedError(
             "an NVFP4 index K is scored only by the fused gfx950 index top-k"
         )
+    if index_topk_plan is not None and _use_flashinfer_index_topk(
+        q,
+        k_cache,
+        disable_index_value=disable_index_value,
+        score_type=score_type,
+        sink=sink,
+        k_scale=k_scale,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        page_size=page_size,
+        block_size_q=block_size_q,
+        block_size_k=block_size_k,
+    ):
+        from .index_topk_sm107 import flashinfer_index_topk
+
+        # NotImplementedError: FlashInfer declines the call. RuntimeError: a
+        # launch FlashInfer could not submit, or out of memory in the key gather.
+        try:
+            return None, flashinfer_index_topk(q, k_cache, index_topk_plan)
+        except (NotImplementedError, RuntimeError) as err:
+            _warn_flashinfer_index_topk_fallback(err)
     if disable_index_value:
         o = None
     else:

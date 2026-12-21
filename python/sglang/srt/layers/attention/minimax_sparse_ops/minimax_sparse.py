@@ -107,6 +107,8 @@ def minimax_sparse_prefill(
     seq_lens_cpu: Optional[torch.Tensor] = None,
     # The o_proj's fp8_input_quant_format: Gluon may return O as (fp8, scale) for it.
     out_quant: str = "",
+    # IndexTopkPlan of this forward for the SM107 FlashInfer indexer; None disables it.
+    index_topk_plan=None,
 ):
     """Run MiniMax-M3 sparse prefill.
 
@@ -168,6 +170,7 @@ def minimax_sparse_prefill(
             q_scale=idx_q_scale,
             k_scale=idx_k_scale,
             v_scale=idx_v_scale,
+            index_topk_plan=index_topk_plan,
         )
         # Step 2: Reduce topk idx if num_idx_heads > num_kv_heads
         num_idx_heads = idx_q.shape[1]
