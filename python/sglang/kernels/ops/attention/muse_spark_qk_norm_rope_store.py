@@ -74,40 +74,27 @@ def _qk_rms_norm_fwd_kernel(
     is_k = (head >= NUM_Q_HEADS) & (head < NUM_Q_HEADS + NUM_KV_HEADS)
     is_v = head >= NUM_Q_HEADS + NUM_KV_HEADS
 
-    if INDICES_READY:
-        # Caller confirmed POS/CACHE_LOC were produced >=2 kernels back.
-        if HAS_ROPE:
-            pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
-            freq = cols // 2
-            cs_mask = row_mask[:, None] & (cols < D)[None, :]
-            cos = tl.load(
-                COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
-            )
-            sin = tl.load(
-                COS_SIN + pos[:, None] * D + D // 2 + freq[None, :],
-                mask=cs_mask,
-                other=0.0,
-            )
-        if HAS_KV_STORE:
-            loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
-    if USE_PDL:
+    if USE_PDL and not INDICES_READY:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
-    if not INDICES_READY:
-        if HAS_ROPE:
-            pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
-            freq = cols // 2
-            cs_mask = row_mask[:, None] & (cols < D)[None, :]
-            cos = tl.load(
-                COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
-            )
-            sin = tl.load(
-                COS_SIN + pos[:, None] * D + D // 2 + freq[None, :],
-                mask=cs_mask,
-                other=0.0,
-            )
-        if HAS_KV_STORE:
-            loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
+    # When INDICES_READY is True, caller confirmed POS/CACHE_LOC were produced >=2 kernels back.
+    if HAS_ROPE:
+        pos = tl.load(POS + token, mask=row_mask, other=0).to(tl.int64)
+        freq = cols // 2
+        cs_mask = row_mask[:, None] & (cols < D)[None, :]
+        cos = tl.load(
+            COS_SIN + pos[:, None] * D + freq[None, :], mask=cs_mask, other=1.0
+        )
+        sin = tl.load(
+            COS_SIN + pos[:, None] * D + D // 2 + freq[None, :],
+            mask=cs_mask,
+            other=0.0,
+        )
+    if HAS_KV_STORE:
+        loc = tl.load(CACHE_LOC + token, mask=row_mask, other=0).to(tl.int64)
+    if USE_PDL and INDICES_READY:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
 
     src = token * stride_qkv + head * D
     raw = tl.load(QKV + src[:, None] + cols[None, :], mask=mask, other=0.0)
