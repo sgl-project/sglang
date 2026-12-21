@@ -63,6 +63,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
     get_spec,
+    is_pure_pd_decode,
 )
 from sglang.srt.utils import get_available_gpu_memory
 
@@ -376,12 +377,21 @@ def _initialize_model(
     return model
 
 
-def _should_skip_vision_weights(
-    model_config: ModelConfig, state_dict: Dict[str, torch.Tensor]
-) -> bool:
-    return model_config.is_lm_only and not any(
-        key.startswith("vision_tower.") for key in state_dict
-    )
+def _skipped_vision_weight_prefixes(
+    model: nn.Module,
+    model_config: ModelConfig,
+    state_dict: Dict[str, torch.Tensor],
+) -> tuple[str, ...]:
+    prefixes = getattr(type(model), "vision_weight_prefixes", None)
+    if prefixes is None:
+        prefixes = ("vision_tower.",) if model_config.is_lm_only else ()
+    if (
+        not prefixes
+        or not (model_config.is_lm_only or is_pure_pd_decode())
+        or any(key.startswith(prefixes) for key in state_dict)
+    ):
+        return ()
+    return prefixes
 
 
 def post_load_weights(model: nn.Module) -> None:
@@ -1891,11 +1901,15 @@ class ShardedStateLoader(BaseModelLoader):
                 f"pre-sharded checkpoints are currently supported!"
             )
         state_dict = self._filter_subtensors(model.state_dict())
-        skip_vision_weights = _should_skip_vision_weights(model_config, state_dict)
+        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
+            model, model_config, state_dict
+        )
         for path in filepaths:
             with safe_open(path, framework="pt") as f:
                 for key in f.keys():  # noqa: SIM118
-                    if skip_vision_weights and key.startswith("vision_tower."):
+                    if skipped_vision_prefixes and key.startswith(
+                        skipped_vision_prefixes
+                    ):
                         continue
                     tensor = f.get_tensor(key)
                     if key in padded_weights and tensor.shape != state_dict[key].shape:
@@ -3237,6 +3251,9 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         current_platform.empty_cache()
 
         param_dict = dict(model.named_parameters())
+        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
+            model, model_config, param_dict
+        )
         stacked_quant_state_dict: Dict[str, Dict[int, Any]] = {}
         model_type = model_config.hf_config.model_type
         for quant_param_name in quant_state_dict:
@@ -3270,6 +3287,13 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                 )
 
             if quant_param_name not in param_dict:
+                if skipped_vision_prefixes and (
+                    non_stacked_param_name.startswith(skipped_vision_prefixes)
+                    or non_stacked_param_name.removeprefix("model.").startswith(
+                        skipped_vision_prefixes
+                    )
+                ):
+                    continue
                 raise ValueError(
                     f"Parameter {quant_param_name} not found in the model."
                 )
@@ -3784,9 +3808,11 @@ class RemoteModelLoader(BaseModelLoader):
                 quant_method.process_weights_after_loading(module)
         weights_iterator = self._get_weights_iterator_kv(client)
         state_dict = ShardedStateLoader._filter_subtensors(model.state_dict())
-        skip_vision_weights = _should_skip_vision_weights(model_config, state_dict)
+        skipped_vision_prefixes = _skipped_vision_weight_prefixes(
+            model, model_config, state_dict
+        )
         for key, tensor in weights_iterator:
-            if skip_vision_weights and key.startswith("vision_tower."):
+            if skipped_vision_prefixes and key.startswith(skipped_vision_prefixes):
                 continue
             # If loading with LoRA enabled, additional padding may
             # be added to certain parameters. We only load into a

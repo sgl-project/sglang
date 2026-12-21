@@ -2974,7 +2974,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
                 continue
-            if "visual" in name and self.language_model_only:
+            if "visual" in name and self.visual is None:
                 skipped_visual_count += 1
                 continue
             if "language_model" in name:
@@ -3143,8 +3143,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
         if skipped_visual_count > 0:
             logger.info(
-                f"[language_model_only] Qwen4 load_weights: skipped "
-                f"{skipped_visual_count} visual weights"
+                f"Qwen4 load_weights: skipped {skipped_visual_count} visual weights"
             )
 
         for module in self.modules():
