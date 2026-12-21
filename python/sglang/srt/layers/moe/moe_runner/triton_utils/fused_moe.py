@@ -15,6 +15,10 @@ import torch.nn.functional as F
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.activation.fused_silu_mul_quant_fp8 import (
+    can_use_fused_silu_mul_quant_fp8,
+    fused_silu_mul_quant_fp8,
+)
 from sglang.kernels.ops.activation.silu_and_mul_block_quant import (
     silu_and_mul_block_quant_two_group,
 )
@@ -780,6 +784,18 @@ def _fused_moe_kernel_sequence(
             topk_ids,
         )
 
+    use_fused_block_fp8_swiglu = (
+        not fuse_swiglu_interleaved
+        and N // 2 >= 256
+        and (N // 2) % 128 == 0
+        and gemm1_limit is None
+        and (w2_block_shape is None or w2_block_shape[1] == 128)
+        and (
+            not filter_expert
+            or (expert_ids if down_moe_use_tma else topk_ids).dtype == torch.int32
+        )
+        and can_use_fused_silu_mul_quant_fp8(intermediate_cache1)
+    )
     use_native_fused_fp8_tail = (
         not is_batch_invariant_mode_enabled()
         and not fuse_swiglu_interleaved
@@ -795,7 +811,7 @@ def _fused_moe_kernel_sequence(
         and a2_scale is None
         and swiglu_limit is None
         and hooks is None
-        and 128 < N // 2 < 256
+        and (128 < N // 2 < 256 or use_fused_block_fp8_swiglu)
         and (N // 2) % 16 == 0
     )
     if not fuse_swiglu_interleaved:
@@ -849,6 +865,17 @@ def _fused_moe_kernel_sequence(
                     gemm1_alpha,
                     gemm1_limit,
                 )
+        elif use_native_fused_fp8_tail and use_fused_block_fp8_swiglu:
+            intermediate_cache2, a2_scale = fused_silu_mul_quant_fp8(
+                intermediate_cache1.view(-1, N),
+                block_shape[1],
+                expert_ids=(
+                    (expert_ids if down_moe_use_tma else topk_ids.view(-1))
+                    if filter_expert
+                    else None
+                ),
+                expert_step=config["BLOCK_SIZE_M"] if down_moe_use_tma else 1,
+            )
         elif use_native_fused_fp8_tail:
             intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(
                 intermediate_cache1.view(-1, N),
