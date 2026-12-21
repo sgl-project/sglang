@@ -23,10 +23,11 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
     mqa_logits_rows_per_chunk,
     mqa_logits_static_budget_bytes,
 )
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
 if TYPE_CHECKING:
-    from sglang.srt.hardware_backend.mlu.memory_pool import MLUDSATokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -134,13 +135,14 @@ class MLUDSAIndexerMetadata(
         return self.attn_metadata.seq_lens_cpu
 
     def prepare_ragged_groups(
-        self, pool: MLUDSATokenToKVPool, get_budget_bytes: Callable[[int], int]
+        self, pool: KVCache, get_budget_bytes: Callable[[int], int]
     ) -> list[tuple[slice, MLUDSAIndexerMetadata]] | None:
         """Bound packed K before logits chunking, keeping each request intact."""
         meta = self.attn_metadata
         if meta.index_k_gather is not None:
             return meta.index_k_groups
 
+        pool = pool.layer_router.view(IdSpaceKind.FULL)
         lengths = self.get_indexer_seq_len().tolist()
         meta.index_k_gather = pool.index_key_cache.prepare_gather(
             lengths=lengths, page_indices=self.get_logical_page_table()
@@ -179,8 +181,11 @@ class MLUDSAIndexerMetadata(
         meta.index_k_groups = groups
         return groups
 
-    def gather_index_k(self, pool: MLUDSATokenToKVPool, layer_id: int) -> torch.Tensor:
-        return pool.index_key_cache.gather(layer_id, self.attn_metadata.index_k_gather)
+    def gather_index_k(self, pool: KVCache, layer_id: int) -> torch.Tensor:
+        kv = pool.layer_router.read(layer_id)
+        return kv.view.index_key_cache.gather(
+            kv.view_layer_id, self.attn_metadata.index_k_gather
+        )
 
     def get_dsa_extend_len_cpu(self) -> list[int]:
         return self.attn_metadata.extend_lens_cpu
