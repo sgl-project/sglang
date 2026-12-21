@@ -93,6 +93,7 @@ from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
+_is_rocm = current_platform.is_rocm()
 
 if _is_cuda:
     from sglang.kernels.ops.diffusion import (
@@ -1122,6 +1123,13 @@ class WanTransformerBlock(nn.Module):
             query = torch.matmul(query, self.q_rot)
             key = torch.matmul(key, self.k_rot)
 
+        # On ROCm, a caller-owned output buffer opts in to the Triton Ulysses
+        # head merge; without one, the merge stays on the aten permute copy.
+        if _is_rocm and isinstance(self.attn1, USPAttention):
+            output = query.new_empty(
+                (*query.shape[:2], self.local_num_heads, value.shape[-1])
+            )
+            return self.attn1(query, key, value, output=output)
         return self.attn1(query, key, value)
 
 
