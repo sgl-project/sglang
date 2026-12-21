@@ -3,8 +3,7 @@
 //
 // Per-rank layout: [2 phases][2 stages (reduce-scatter, all-gather)][world_size sources][slot_bytes].
 // The phase is bit 0 of the upper word of `epoch[0]`; each launch advances that
-// word by one once all its blocks have committed. The layout, the -0 marker and
-// the epoch protocol are shared with CustomAllReduceV2.lamport_two_shot_view().
+// word by one once all its blocks have committed.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 

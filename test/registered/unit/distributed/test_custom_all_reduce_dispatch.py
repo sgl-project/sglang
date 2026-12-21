@@ -337,36 +337,6 @@ class TestCommunicatorApi(CustomTestCase):
             comm._lamport = None
         return comm
 
-    def test_uses_lamport_two_shot_bounds(self):
-        comm = self.comm()
-        for nbytes in (96 * KB, 1 * MB, 2 * MB):
-            self.assertTrue(comm.uses_lamport_two_shot(nbytes))
-        for nbytes in (0, 96 * KB - 256, 2 * MB + 256, 1 * MB + 16):
-            self.assertFalse(comm.uses_lamport_two_shot(nbytes))
-
-    def test_uses_lamport_two_shot_off(self):
-        self.assertFalse(self.comm(built=False).uses_lamport_two_shot(1 * MB))
-        self.assertFalse(self.comm(config=_sm100(16)).uses_lamport_two_shot(1 * MB))
-        comm = self.comm()
-        comm.forced_algo = car_v2.AllReduceAlgo.TWO_SHOT_PUSH
-        self.assertFalse(comm.uses_lamport_two_shot(1 * MB))
-        comm = self.comm()
-        comm.disabled = True
-        self.assertFalse(comm.uses_lamport_two_shot(1 * MB))
-
-    def test_view(self):
-        comm = self.comm()
-        self.assertIs(comm.lamport_two_shot_view(), comm._lamport.view.return_value)
-        self.assertIsNone(self.comm(built=False).lamport_two_shot_view())
-        comm.disabled = True
-        self.assertIsNone(comm.lamport_two_shot_view())
-
-    def test_workspace_lease(self):
-        comm = self.comm()
-        self.assertIs(comm.workspace_lease, comm._lease)
-        comm.disabled = True
-        self.assertIsNone(comm.workspace_lease)
-
     def test_eager_plan(self):
         comm = self.comm()
         self.assertEqual(

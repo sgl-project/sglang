@@ -583,8 +583,8 @@ def test_lamport_two_shot_back_to_back_and_graph() -> None:
         _lamport_expected(world_size=world_size, nbytes=n, seed=s).view(-1, 128)
         for n, s in calls
     ]
-    # each launch adds 1 << 32 to epoch[0], which lamport_two_shot_view() readers follow
-    epoch = lamport.view().epoch_counter
+    # each launch adds 1 << 32 to epoch[0]
+    epoch = lamport.epoch
     start = int(epoch[0].item())
     outs = [lamport.all_reduce(x) for x in inputs]
     torch.cuda.synchronize()
@@ -650,19 +650,18 @@ def _init_lamport_comm_once() -> CustomAllReduceV2:
 @torch.inference_mode()
 def test_lamport_two_shot_communicator() -> None:
     """Where the table picks lamport_two_shot, CustomAllReduceV2 runs it eager and
-    captured next to the other kernels, matching NCCL, and its view follows it."""
+    captured next to the other kernels, matching NCCL, and its epoch follows it."""
     comm = _init_lamport_comm_once()
-    view = comm.lamport_two_shot_view()
-    assert len(view.peer_ptrs) == comm.world_size
-    assert (view.min_bytes, view.max_bytes) == tuple(LAMPORT_SERVED)
+    lamport = comm._lamport
+    assert len(lamport.peer_ptrs) == comm.world_size
+    assert lamport.served == LAMPORT_SERVED
     xs = [
         torch.zeros(nbytes // dtype.itemsize, dtype=dtype, device=comm.device)
         for dtype, nbytes in LAMPORT_COMM_CASES
     ]
     assert all(comm.should_custom_ar(x) for x in xs)
     lamport_calls = sum(
-        x.dtype == torch.bfloat16
-        and comm.uses_lamport_two_shot(x.numel() * x.element_size())
+        comm._eager_plan(x.numel() * x.element_size(), x.dtype)[1] == "lamport_two_shot"
         for x in xs
     )
     assert lamport_calls == 5
@@ -680,7 +679,7 @@ def test_lamport_two_shot_communicator() -> None:
             dist.all_reduce(ref, group=nccl_group)
             torch.testing.assert_close(out, ref, atol=0, rtol=0)
 
-    epoch = view.epoch_counter
+    epoch = lamport.epoch
     start = int(epoch[0].item())
     check(seed=0, run=lambda: [comm.custom_all_reduce(x) for x in xs])
     assert int(epoch[0].item()) == start + (lamport_calls << 32)

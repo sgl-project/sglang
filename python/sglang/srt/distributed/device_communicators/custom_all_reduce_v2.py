@@ -75,7 +75,6 @@ from .dpx_hier_all_reduce import DpxHierAllReduce
 from .gfx1250_fabric import probe_spx
 from .lamport_two_shot_all_reduce import (
     LamportTwoShotAllReduce,
-    LamportTwoShotView,
     agree_on_build,
     build_lamport_two_shot,
     clear_lamport_ranges,
@@ -610,18 +609,6 @@ class CustomAllReduceV2:
     def has_multicast(self) -> bool:
         return self._lease.has_multicast
 
-    @property
-    def workspace_lease(self) -> Optional["WorkspaceLease"]:
-        """The shared symmetric workspace this instance draws from; None when disabled."""
-        return None if self.disabled else self._lease
-
-    def lamport_two_shot_view(self) -> Optional[LamportTwoShotView]:
-        """The lamport_two_shot buffer and epoch counter, for kernels that join its
-        rounds; None where this instance does not run lamport_two_shot."""
-        if self.disabled or self._lamport is None:
-            return None
-        return self._lamport.view()
-
     # ------------------------------------------------------------------
     # Algo selection
     # ------------------------------------------------------------------
@@ -744,20 +731,6 @@ class CustomAllReduceV2:
             return self.forced_algo == AllReduceAlgo.TWO_SHOT_PUSH
         choice = choose_algo(self.config, nbytes, can_use_graph=self._can_use_graph())
         return choice is not None and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH
-
-    def uses_lamport_two_shot(self, nbytes: int) -> bool:
-        """Whether an all-reduce of a bf16 tensor of ``nbytes`` runs lamport_two_shot."""
-        if self.disabled or nbytes <= 0 or self.forced_algo is not None:
-            return False
-        if not self._lamport_eligible(nbytes, torch.bfloat16):
-            return False
-        choice = choose_algo(
-            self.config,
-            nbytes,
-            can_use_graph=self._can_use_graph(),
-            lamport_eligible=True,
-        )
-        return choice is not None and choice.use_lamport
 
     # ------------------------------------------------------------------
     # All-gather (gfx1250 SPX): the hooks GroupCoordinator._all_gather_into_tensor

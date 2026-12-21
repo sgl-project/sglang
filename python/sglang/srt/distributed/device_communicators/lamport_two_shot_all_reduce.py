@@ -5,7 +5,6 @@ kernel keys its slots on bf16 -0 and keeps an epoch counter of its own."""
 import logging
 from typing import Optional, Sequence, Tuple
 
-import msgspec
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
@@ -27,25 +26,6 @@ _MAX_BLOCKS = 132
 _SLOT_ALIGN = 4096
 # bf16 -0 as int16: the empty marker of every slot (kEmptyWord in lamport_two_shot.cuh)
 _EMPTY = -32768
-
-
-class LamportTwoShotView(msgspec.Struct, frozen=True, kw_only=True):
-    """Read-only handle on the lamport_two_shot buffer, for kernels that share it.
-
-    Each rank's buffer at ``peer_ptrs[rank]`` is laid out ``[2 phases][2 stages
-    (reduce-scatter, all-gather)][world_size sources][slot_bytes]``; a 16 B
-    vector is empty while it holds bf16 -0, so writers turn -0 into +0, and a
-    reader puts -0 back once it has read. ``epoch_counter`` (int64 [2] on this
-    rank, element 1 unused) picks the phase: bit 32 of element 0. Every launch
-    must add exactly ``1 << 32`` to element 0 once all its blocks are done, and
-    must run in the same order on every rank, on the stream of the all-reduces.
-    """
-
-    peer_ptrs: Tuple[int, ...]
-    slot_bytes: int
-    epoch_counter: torch.Tensor
-    min_bytes: int
-    max_bytes: int
 
 
 def lamport_slot_bytes(*, max_bytes: int, world_size: int) -> int:
@@ -187,15 +167,6 @@ class LamportTwoShotAllReduce:
             rank=self.rank,
             epoch=self.epoch,
             num_blocks=_launch_blocks(nbytes, self.max_blocks),
-        )
-
-    def view(self) -> LamportTwoShotView:
-        return LamportTwoShotView(
-            peer_ptrs=self.peer_ptrs,
-            slot_bytes=self.slot_bytes,
-            epoch_counter=self.epoch,
-            min_bytes=self.served.min_bytes,
-            max_bytes=self.served.max_bytes,
         )
 
     def close(self) -> None:
