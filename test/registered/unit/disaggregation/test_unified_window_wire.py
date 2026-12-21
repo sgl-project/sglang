@@ -5,11 +5,14 @@ import asyncio
 import dataclasses
 import json
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
 
+from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
+from sglang.kernels.ops.kv_canary.verify import CANARY_SLOT_BYTES
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
@@ -17,21 +20,31 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.utils import (
-    align_window_tails,
+    align_state_indices,
     check_stage_state_wires,
     check_state_wire,
     setup_state_kv_args,
     state_indices_per_entry,
     state_wire,
 )
+from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+from sglang.srt.kv_canary.pd_labels import (
+    label_state_entries,
+    label_wire_key,
+    with_draft_labels,
+)
+from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
+    Region,
     WindowLayers,
     kv_layer_decls,
 )
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+from sglang.srt.mem_cache.static_kv_storage import LabelStateEntry, kv_storage_of
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
@@ -186,6 +199,128 @@ def _served_info(server):
     return PrefillServerInfo(**json.loads(response.text))
 
 
+@contextmanager
+def _refused(test, reason):
+    """The block raises the decode's refusal of that prefill, matching ``reason``."""
+    with test.assertRaisesRegex(RuntimeError, reason):
+        yield
+
+
+class TestStaticLabelEntries(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.full, self.window, self.draft = (
+            CanaryBand(
+                kind=kind,
+                labels=torch.zeros(slots, CANARY_SLOT_BYTES, dtype=torch.uint8),
+                real_kv_sources=(),
+                id_translation=None,
+                kv_token_id_vs_position_offset=offset,
+            )
+            for kind, slots, offset in (
+                (PoolKind.FULL, 16, 0),
+                (PoolKind.SWA, 8, 0),
+                (PoolKind.FULL, 16, 1),
+            )
+        )
+        self.config = CanaryConfig(
+            mode=CanaryMode.RAISE,
+            ring_capacity=16,
+            sweep_interval=0,
+            real_kv_hash_mode=RealKvHashMode.NONE,
+            enable_write_input_assert=False,
+            enable_verify_token_assert=True,
+            stats_print_every_n_steps=0,
+        )
+        self.key = label_wire_key(self.config)
+
+    def test_label_format_describes_which_bytes_are_checked(self):
+        for mode in RealKvHashMode:
+            for fold_v in (False, True):
+                config = dataclasses.replace(
+                    self.config,
+                    real_kv_hash_mode=mode,
+                    fold_v_into_fingerprint=fold_v,
+                )
+                suffix = (
+                    "" if mode is RealKvHashMode.NONE else (".kv" if fold_v else ".k")
+                )
+                self.assertEqual(
+                    label_wire_key(config), f"kv_canary.v2.{mode.name.lower()}{suffix}"
+                )
+
+    def test_regions_keep_band_order_and_draft_pages_across_request_tables(self):
+        target = label_state_entries(
+            (self.full, self.window), page_size=4, wire_key=self.key
+        )
+        draft = label_state_entries((self.draft,), page_size=4, wire_key=self.key)
+        merged = with_draft_labels(target, draft)
+
+        def request_table():
+            return ReqToTokenPool(
+                size=4, row_width=8, device="cpu", enable_memory_saver=False
+            )
+
+        setup_allocator_context()
+        pool = MHATokenToKVPool(
+            size=12,
+            page_size=4,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=8,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        allocator = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
+        storage = kv_storage_of(request_table(), allocator)
+        self.assertFalse(storage.wire_entries())
+        storage.bind_label_entries(target)
+        self.assertEqual(len(storage.wire_entries()), 2)
+        storage.bind_label_entries(merged)
+        self.assertEqual(
+            storage.entry_wire_key(storage.wire_entries()[0]), self.key + "+draft"
+        )
+        storage = kv_storage_of(request_table(), allocator)
+        full, window = storage.wire_entries()
+        self.assertEqual(full.state_type, StateType.KV_CANARY)
+        self.assertEqual(window.state_type, StateType.KV_CANARY_SWA)
+        self.assertEqual(storage.entry_wire_key(full), self.key + "+draft")
+        self.assertEqual(storage.entry_wire_key(window), self.key)
+        for entry, bands in ((full, (self.full, self.draft)), (window, (self.window,))):
+            region = storage.regions(entry.sub_pool)
+            self.assertEqual(region.ptrs, tuple(b.labels.data_ptr() for b in bands))
+            self.assertEqual(region.lens, tuple(b.labels.nbytes for b in bands))
+            self.assertEqual(region.item_lens, (4 * CANARY_SLOT_BYTES,) * len(bands))
+
+    def test_draft_labels_need_one_compatible_full_target(self):
+        target = label_state_entries(
+            (self.full, self.window), page_size=4, wire_key=self.key
+        )
+        draft = label_state_entries((self.draft,), page_size=4, wire_key=self.key)
+        self.assertEqual(with_draft_labels(target, ()), target)
+        for entries, extra, reason in (
+            (target[1:], draft, "full-band target"),
+            (target, target[1:], "window labels"),
+            (target, draft + draft, "one full-band draft"),
+            (
+                target,
+                label_state_entries((self.draft,), page_size=4, wire_key="other"),
+                "formats",
+            ),
+            (
+                target,
+                label_state_entries((self.draft,), page_size=8, wire_key=self.key),
+                "page sizes",
+            ),
+        ):
+            with (
+                self.subTest(reason=reason),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                with_draft_labels(entries, extra)
+
+
 class TestStateEntryAgreement(CustomTestCase):
     def _register_stages(self, stage_wires):
         server = CommonKVBootstrapServer("127.0.0.1", 0)
@@ -231,7 +366,7 @@ class TestStateEntryAgreement(CustomTestCase):
             state_types=[StateType.SWA, StateType.SWA, StateType.SWA],
             state_sub_pools=["window_16", "window_8", None],
         )
-        aligned = align_window_tails(
+        aligned = align_state_indices(
             kv_args,
             [[1, 2, 3, 4], [5, 6, 7, 8, 9], [10, 11, 12]],
             [[0, 0, 0, 0], [0, 0, 0], [0, 0]],
@@ -332,6 +467,183 @@ class TestStateEntryAgreement(CustomTestCase):
             check_stage_state_wires([[["swa", None]]] * 2, decode_wire)
         # A stage not registered yet leaves the coverage to be judged later.
         check_stage_state_wires([[["swa", None]], None], decode_wire)
+
+    def test_canary_labels_pair_only_with_the_same_format(self):
+        """A peer writing or checking labels another way would report every row
+        it receives; one without labels, or with another label format or
+        fingerprint recipe, is refused as a canary mismatch, from either side."""
+        labels = [["kv_canary", "fmt.partial"], ["kv_canary_swa", "fmt.partial"]]
+        ours = [["swa", None], *labels]
+        check_state_wire(ours, ours)
+        other_recipe = [["swa", None]] + [[t, "fmt.all"] for t, _ in labels]
+        for theirs in ([["swa", None]], other_recipe):
+            for prefill, decode in ((theirs, ours), (ours, theirs)):
+                with self.subTest(prefill=prefill, decode=decode):
+                    with _refused(self, "KV canary labels"):
+                        check_state_wire(prefill, decode)
+
+    def test_canary_labels_need_a_prefill_that_registers_them(self):
+        """A dense prefill without labels registers no state entries and sends
+        no state wire, which the entry check accepts; a decode checking labels
+        refuses it, and a prefill on another PP size, whose labels cover other
+        layers. Across attention TP sizes a decode rank takes one prefill rank's
+        labels, so only labels every rank writes alike pair: identity only, or
+        a fingerprint of MLA latent rows, which every rank holds whole."""
+        partial = "kv_canary.v2.partial.k"
+        identity = "kv_canary.v2.none"
+
+        def decode(state_types, *, key=partial, mla=False):
+            return SimpleNamespace(
+                attn_tp_size=1,
+                pp_size=1,
+                pp_rank=0,
+                is_mla_backend=mla,
+                is_hybrid_mla_backend=False,
+                kv_args=SimpleNamespace(
+                    state_types=state_types,
+                    state_wire_keys=[key] * len(state_types),
+                    state_window_tails=[None] * len(state_types),
+                ),
+            )
+
+        stateless = PrefillServerInfo(
+            attn_tp_size=1,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=4,
+            kv_cache_dtype="auto",
+            follow_bootstrap_room=True,
+        )
+        with_labels = dataclasses.replace(
+            stateless, state_wire=[["kv_canary", partial]]
+        )
+        other_tp = dataclasses.replace(with_labels, attn_tp_size=2)
+        check = CommonKVManager._check_prefill_canary_labels
+        with _refused(self, "registers no canary labels"):
+            check(decode(["kv_canary"]), stateless)
+        with _refused(self, "same PP size"):
+            check(decode(["kv_canary"]), dataclasses.replace(with_labels, pp_size=2))
+        with _refused(self, "--kv-canary-real-data none"):
+            check(decode(["kv_canary"]), other_tp)
+        check(
+            decode(["kv_canary"], key=identity),
+            dataclasses.replace(other_tp, state_wire=[["kv_canary", identity]]),
+        )
+        check(decode(["kv_canary"], mla=True), other_tp)
+        check(decode(["kv_canary"]), with_labels)
+        check(decode([]), stateless)
+
+    def test_canary_labels_need_the_stage_a_decode_rank_pairs_with(self):
+        """Stages that register different entries send one wire per stage, and
+        the entry check passes a stage that registered none. The stage a decode
+        rank receives from must hold the decode's own label entries: one with
+        no labels, or with labels of another format, is refused."""
+        decode = SimpleNamespace(
+            attn_tp_size=1,
+            pp_size=2,
+            pp_rank=1,
+            is_mla_backend=False,
+            is_hybrid_mla_backend=False,
+            kv_args=SimpleNamespace(
+                state_types=["swa", "kv_canary"],
+                state_wire_keys=[None, "fmt.partial"],
+                state_window_tails=[None, None],
+            ),
+        )
+        info = PrefillServerInfo(
+            attn_tp_size=1,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=2,
+            page_size=4,
+            kv_cache_dtype="auto",
+            follow_bootstrap_room=True,
+        )
+        # Stage 0 registers one more entry, so the stages differ.
+        stage0 = [["swa", None], ["kv_canary", "fmt.partial"], ["c128_state", None]]
+        check = CommonKVManager._check_prefill_canary_labels
+        for stage1, error in (
+            (None, "registers no canary labels"),
+            ([["swa", None]], "registers no canary labels"),
+            ([["swa", None], ["kv_canary", "fmt.all"]], "registers canary labels"),
+        ):
+            with self.subTest(stage1=stage1):
+                with _refused(self, error):
+                    check(
+                        decode, dataclasses.replace(info, state_wires=[stage0, stage1])
+                    )
+        with _refused(self, "registers no canary labels"):
+            check(decode, dataclasses.replace(info, state_wires=[stage0]))
+        check(
+            decode,
+            dataclasses.replace(
+                info,
+                state_wires=[stage0, [["swa", None], ["kv_canary", "fmt.partial"]]],
+            ),
+        )
+
+    def test_a_draft_s_labels_pair_only_with_a_draft_s(self):
+        """Under PD an EAGLE draft's label rows ride after the target's in the
+        full band's component. A peer whose component holds the target's rows
+        alone is refused, from either side; the merged key still names the
+        fingerprint recipe, so identity-only labels pair across TP sizes."""
+
+        def wire(key, *, draft):
+            def entry(ptr):
+                return LabelStateEntry(
+                    state_type=StateType.KV_CANARY,
+                    region=Region(ptrs=(ptr,), lens=(64,), item_lens=(32,)),
+                    wire_key=key,
+                )
+
+            entries = (entry(1),)
+            if draft:
+                entries = with_draft_labels(entries, (entry(2),))
+            return [[entry.state_type.value, entry.wire_key] for entry in entries]
+
+        def decode(wire):
+            return SimpleNamespace(
+                attn_tp_size=1,
+                pp_size=1,
+                pp_rank=0,
+                is_mla_backend=False,
+                is_hybrid_mla_backend=False,
+                kv_args=SimpleNamespace(
+                    state_types=[state_type for state_type, _ in wire],
+                    state_wire_keys=[key for _, key in wire],
+                    state_window_tails=[None] * len(wire),
+                ),
+            )
+
+        info = PrefillServerInfo(
+            attn_tp_size=1,
+            attn_cp_size=1,
+            dp_size=1,
+            pp_size=1,
+            page_size=4,
+            kv_cache_dtype="auto",
+            follow_bootstrap_room=True,
+        )
+        check = CommonKVManager._check_prefill_canary_labels
+        partial = "kv_canary.v2.partial.k"
+        target_only = wire(partial, draft=False)
+        with_draft = wire(partial, draft=True)
+        check_state_wire(with_draft, with_draft)
+        check(decode(with_draft), dataclasses.replace(info, state_wire=with_draft))
+        for prefill, ours in ((target_only, with_draft), (with_draft, target_only)):
+            with self.subTest(prefill=prefill, decode=ours):
+                with _refused(self, "KV canary labels"):
+                    check_state_wire(prefill, ours)
+                with _refused(self, "registers canary labels"):
+                    check(decode(ours), dataclasses.replace(info, state_wire=prefill))
+        other_tp = dataclasses.replace(info, attn_tp_size=2)
+        with _refused(self, "--kv-canary-real-data none"):
+            check(
+                decode(with_draft), dataclasses.replace(other_tp, state_wire=with_draft)
+            )
+        identity = wire("kv_canary.v2.none", draft=True)
+        check(decode(identity), dataclasses.replace(other_tp, state_wire=identity))
 
     def test_ranks_of_one_stage_must_agree(self):
         server = CommonKVBootstrapServer("127.0.0.1", 0)

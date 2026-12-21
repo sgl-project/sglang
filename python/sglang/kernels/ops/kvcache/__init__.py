@@ -56,6 +56,8 @@ _TRITON_KERNELS = [
     ("shuffle_5d_cache", "launch_reshape_and_cache_shuffle_5d"),
     ("shuffle_5d_cache", "launch_gather_shuffle_5d_to_linear"),
     ("pd_dcp_gather", "copy_mla_rows_into_pack"),
+    ("checked_read", "prepare_physical_read"),
+    ("checked_read", "bind_physical_stores"),
     ("kv_read_table", "build_kv_read_table"),
     ("kv_read_table", "build_kv_read_table_packed"),
     ("cache_move", "set_kv_buffer_prefix_valid_tiled"),

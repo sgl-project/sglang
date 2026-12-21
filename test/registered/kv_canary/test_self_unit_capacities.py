@@ -90,7 +90,7 @@ class TestComputeLaunchCapacities(CustomTestCase):
                     t.nbytes for t in shared_tensors
                 )
                 self.assertEqual(
-                    capacities.per_forward_workspace_bytes(num_buffer_groups=groups),
+                    capacities.per_forward_workspace_bytes(num_bands=groups),
                     actual_bytes,
                 )
 

@@ -1,20 +1,70 @@
 from __future__ import annotations
 
 import io
+import json
 import subprocess
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from sglang.benchmark.server_traffic import run_benchmark
 from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (
+    DEFAULT_MLA_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     get_benchmark_args,
     popen_launch_server,
 )
 
+# An MLA model's config with two layers (one dense, one MoE): dummy weights fit any runner.
+MOCK_MLA_MODEL_PATH = DEFAULT_MLA_MODEL_NAME_FOR_TEST
+MOCK_MLA_MODEL_ARGS: tuple[str, ...] = (
+    "--trust-remote-code",
+    "--json-model-override-args",
+    json.dumps({"num_hidden_layers": 2}),
+)
+
+# DeepSeek-V3.2's config with two (dense) layers: DSA latent rows and index keys.
+MOCK_DSA_MODEL_PATH = "deepseek-ai/DeepSeek-V3.2"
+MOCK_DSA_MODEL_ARGS: tuple[str, ...] = (
+    "--json-model-override-args",
+    json.dumps({"num_hidden_layers": 2}),
+)
+
 MOCK_MODEL_PATH = "Qwen/Qwen3-0.6B"
+
+# DeepSeek-V3 cut to its first two layers (both dense); its NextN layer, an MoE
+# layer over an MLA pool, is the EAGLE draft. Both mocks drop the checkpoint's
+# FP8 quantization: their FP8 GEMMs would JIT-compile for every shape at startup.
+MOCK_NEXTN_MODEL_PATH = "deepseek-ai/DeepSeek-V3"
+MOCK_NEXTN_MODEL_ARGS: tuple[str, ...] = (
+    "--trust-remote-code",
+    "--json-model-override-args",
+    json.dumps({"num_hidden_layers": 2, "quantization_config": None}),
+    "--speculative-draft-model-path",
+    MOCK_NEXTN_MODEL_PATH,
+)
+
+# MiMo-V2-Flash cut to one full-attention and one sliding-window layer, both
+# dense; its three MTP layers draft one step each (multi-layer EAGLE).
+MOCK_MTP_MODEL_PATH = "XiaomiMiMo/MiMo-V2-Flash"
+MOCK_MTP_MODEL_ARGS: tuple[str, ...] = (
+    "--trust-remote-code",
+    "--json-model-override-args",
+    json.dumps(
+        {
+            "num_hidden_layers": 2,
+            "hybrid_layer_pattern": [0, 1],
+            "moe_layer_freq": [0, 0],
+            "quantization_config": None,
+        }
+    ),
+)
+
+# Hybrid linear-attention models: one full-attention layer, MHA in the first,
+# MLA in the second; the rest are linear-attention layers with recurrent state.
+MOCK_HYBRID_LINEAR_MODEL_PATH = "yujiepan/qwen3.5-tiny-random"
+MOCK_HYBRID_LINEAR_MLA_MODEL_PATH = "yujiepan/kimi-linear-tiny-random"
 
 _MOCK_MODEL_SERVER_ARGS_NO_CANARY: list[str] = [
     "--load-format",
@@ -49,23 +99,33 @@ def mock_model_server_args(*extra_args: str, canary_mode: str = "raise") -> list
     ]
 
 
-def mock_model_server_env(*, input_check_enabled: bool = True) -> dict[str, str]:
-    """Return env overrides for popen_launch_server in mock-model + canary mode."""
-    return {
+def mock_model_server_env(
+    *, input_check_enabled: bool = True, token_check_enabled: bool = False
+) -> dict[str, str]:
+    """Return env overrides for popen_launch_server in mock-model + canary mode.
+    ``token_check_enabled`` compares each verified row's token with the request's
+    tokens; it checks eager forwards only, as graphs capture no request tokens."""
+    env = {
         "SGLANG_KV_CANARY_ENABLE_WRITE_INPUT_ASSERT": (
             "1" if input_check_enabled else "0"
         ),
         "SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE": "1",
     }
+    if token_check_enabled:
+        env["SGLANG_KV_CANARY_ENABLE_VERIFY_TOKEN_ASSERT"] = "1"
+    return env
 
 
 def run_mock_model_bench_server_traffic(
     *,
     extra_server_args: Sequence[str],
     input_check_enabled: bool = True,
+    token_check_enabled: bool = False,
     num_prompts: int = 32,
     random_input_len: int = 6144,
     random_output_len: int = 1024,
+    model_path: str = MOCK_MODEL_PATH,
+    extra_env: Mapping[str, str] | None = None,
 ) -> MockModelBenchResult:
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
@@ -73,18 +133,24 @@ def run_mock_model_bench_server_traffic(
     process: subprocess.Popen[Any] | None = None
     try:
         process = popen_launch_server(
-            MOCK_MODEL_PATH,
+            model_path,
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
             other_args=mock_model_server_args(*extra_server_args),
-            env=mock_model_server_env(input_check_enabled=input_check_enabled),
+            env={
+                **mock_model_server_env(
+                    input_check_enabled=input_check_enabled,
+                    token_check_enabled=token_check_enabled,
+                ),
+                **(extra_env or {}),
+            },
             return_stdout_stderr=(stdout_buf, stderr_buf),
         )
 
         args = get_benchmark_args(
             base_url=DEFAULT_URL_FOR_TEST,
             dataset_name="random",
-            tokenizer=MOCK_MODEL_PATH,
+            tokenizer=model_path,
             num_prompts=num_prompts,
             random_input_len=random_input_len,
             random_output_len=random_output_len,
