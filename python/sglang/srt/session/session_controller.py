@@ -652,11 +652,14 @@ class Session:
 
     def abort_req(self, req: Optional[Req] = None):
         """Release only this request's ownership; preserve the last finished turn."""
-        if req is not None and req is not self._inflight_req:
+        if req is None:
+            req = self._inflight_req
+        if req is None:
             return
-        if self._inflight_req is not None:
-            self.abort_eviction(self._inflight_req)
-        self._inflight_req = None
+        # A reservation can precede registration of the turn that owns it.
+        self.abort_eviction(req)
+        if req is self._inflight_req:
+            self._inflight_req = None
 
     def abort_eviction(self, req: Req) -> None:
         """Record consumed input while the row still carries that evidence."""
