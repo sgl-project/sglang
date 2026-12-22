@@ -803,24 +803,46 @@ class Glm47MoeDetector(BaseFormatDetector):
 
             func_name, func_args_raw, is_tool_end, match_end = partial_match
 
-            # Initialize tool call state if needed (keeping existing logic)
-            if self.current_tool_id == -1:
-                self.current_tool_id = 0
-                self.prev_tool_call_arr = []
-                self.streamed_args_for_tool = [""]
-                self._streamed_raw_length = 0
-                self.current_tool_name_sent = False  # Reset for new tool call
-                self._reset_streaming_state()
-
-            # Ensure tracking arrays are large enough (keeping existing logic)
-            while len(self.prev_tool_call_arr) <= self.current_tool_id:
-                self.prev_tool_call_arr.append({})
-            while len(self.streamed_args_for_tool) <= self.current_tool_id:
-                self.streamed_args_for_tool.append("")
+            # detect_and_parse drops a call to a tool the request does not
+            # define; stream nothing for it either, and drop its text once the
+            # call is closed. The name is complete once <arg_key or the end
+            # marker follows it.
+            if (
+                not self.current_tool_name_sent
+                and func_name
+                and ("<arg_key" in current_text or is_tool_end == self.eot_token)
+                and self._drops_undefined_tool(func_name, tools)
+            ):
+                if is_tool_end == self.eot_token:
+                    logger.warning(
+                        "Model attempted to call undefined function: %s", func_name
+                    )
+                    self._buffer = current_text[match_end:]
+                return StreamingParseResult(normal_text=normal_text, calls=[])
 
             # Determine if function name is complete by checking for <arg_key> in the full text
             # This is important for streaming scenarios where args come in later chunks
             has_arg_key = "<arg_key" in current_text
+
+            # Allocate the slot only once the name is accepted; a slot left by a
+            # dropped call makes the final flush send "{}" for an unnamed call.
+            if self.current_tool_name_sent or (
+                func_name and (has_arg_key or is_tool_end == self.eot_token)
+            ):
+                # Initialize tool call state if needed (keeping existing logic)
+                if self.current_tool_id == -1:
+                    self.current_tool_id = 0
+                    self.prev_tool_call_arr = []
+                    self.streamed_args_for_tool = [""]
+                    self._streamed_raw_length = 0
+                    self.current_tool_name_sent = False  # Reset for new tool call
+                    self._reset_streaming_state()
+
+                # Ensure tracking arrays are large enough (keeping existing logic)
+                while len(self.prev_tool_call_arr) <= self.current_tool_id:
+                    self.prev_tool_call_arr.append({})
+                while len(self.streamed_args_for_tool) <= self.current_tool_id:
+                    self.streamed_args_for_tool.append("")
 
             # Send tool name if needed
             tool_name_item = self._send_tool_name_if_needed(
