@@ -10,10 +10,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.arg_groups.model_overrides import inkling_hip as _hip
-INKLING2_ARCHS = (
-    "Inkling2ForConditionalGeneration",
-    "Inkling2LoopForConditionalGeneration",
-)
+from sglang.srt.configs.model_constants import INKLING2_ARCHS
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 logger = logging.getLogger(__name__)

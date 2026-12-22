@@ -31,6 +31,7 @@ def _ensure_dtensor():
         RowwiseParallel as _RowwiseParallel,
         parallelize_module as _parallelize_module,
     )
+
     dt = _dt
     ColwiseParallel = _ColwiseParallel
     RowwiseParallel = _RowwiseParallel
@@ -49,7 +50,7 @@ def _ensure_dtensor():
                 "weight",
                 nn.Parameter(_shard_tensor(module.weight, device_mesh, [dt.Shard(1)])),
             )
-            if getattr(module, "bias", None) is not None:
+            if module.bias is not None:
                 module.register_parameter(
                     "bias",
                     nn.Parameter(
@@ -58,7 +59,9 @@ def _ensure_dtensor():
                 )
 
         @staticmethod
-        def _prepare_output_fn(output_layouts, use_local_output, mod, outputs, device_mesh):
+        def _prepare_output_fn(
+            output_layouts, use_local_output, mod, outputs, device_mesh
+        ):
             outputs = super(
                 _RowwiseParallelMaybeWait, _RowwiseParallelMaybeWait
             )._prepare_output_fn(

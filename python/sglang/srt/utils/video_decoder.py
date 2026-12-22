@@ -200,9 +200,11 @@ class VideoDecoderWrapper:
         chunks = [list(c) for c in np.array_split(indices, num_threads) if len(c) > 0]
         source = self._source
         kwargs = self._tc_kwargs
+        _get_backend()
+        video_decoder_cls = _VIDEO_DECODER_CLS
 
         def _decode_chunk(chunk):
-            d = VideoDecoder(source, **kwargs)
+            d = video_decoder_cls(source, **kwargs)
             return d.get_frames_at(chunk).data
 
         with ThreadPoolExecutor(max_workers=len(chunks)) as executor:

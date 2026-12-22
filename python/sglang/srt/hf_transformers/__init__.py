@@ -21,7 +21,7 @@ loads a config, tokenizer, or processor.
 All public symbols are re-exported here for convenience.
 """
 
-import importlib as _importlib
+from sglang._lazy_import import lazy_exports
 
 _HF_PATCHES_APPLIED = False
 
@@ -37,8 +37,14 @@ def _ensure_hf_patches() -> None:
 
 
 _LAZY_EXPORTS = {
-    "apply_all_hf_patches": ("sglang.srt.utils.hf_transformers_patches", "apply_all_hf_patches"),
-    "normalize_rope_scaling_compat": ("sglang.srt.utils.hf_transformers_patches", "normalize_rope_scaling_compat"),
+    "apply_all_hf_patches": (
+        "sglang.srt.utils.hf_transformers_patches",
+        "apply_all_hf_patches",
+    ),
+    "normalize_rope_scaling_compat": (
+        "sglang.srt.utils.hf_transformers_patches",
+        "normalize_rope_scaling_compat",
+    ),
     "CONTEXT_LENGTH_KEYS": (".common", "CONTEXT_LENGTH_KEYS"),
     "AutoConfig": (".common", "AutoConfig"),
     "attach_additional_stop_token_ids": (".common", "attach_additional_stop_token_ids"),
@@ -58,20 +64,14 @@ _LAZY_EXPORTS = {
 }
 
 
-def __getattr__(name: str):
-    spec = _LAZY_EXPORTS.get(name)
-    if spec is not None:
-        _ensure_hf_patches()
-        mod_name, attr = spec
-        mod = _importlib.import_module(mod_name, __name__)
-        value = getattr(mod, attr)
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__getattr__ = lazy_exports(
+    __name__, _LAZY_EXPORTS, globals(), before_load=_ensure_hf_patches
+)
 
 
 def __dir__():
     return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "AutoConfig",

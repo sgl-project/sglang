@@ -77,16 +77,9 @@ _LAZY_CONNECTORS = {
 }
 
 
-def __getattr__(name: str):
-    spec = _LAZY_CONNECTORS.get(name)
-    if spec is not None:
-        import importlib
+from sglang._lazy_import import lazy_exports
 
-        mod_name, attr_name = spec
-        val = getattr(importlib.import_module(mod_name), attr_name)
-        globals()[name] = val
-        return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__getattr__ = lazy_exports(__name__, _LAZY_CONNECTORS, globals())
 
 
 __all__ = [

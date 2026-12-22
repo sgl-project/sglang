@@ -34,7 +34,8 @@ if _sys.platform == "darwin" and _platform.machine() == "arm64":
 
     _install_platform_stubs()
 
-from sglang._lazy_import import LazyImport
+from sglang._lazy_import import LazyImport, lazy_exports
+
 _LAZY_LANG_EXPORTS = {
     "Runtime": ("sglang.lang.api", "Runtime"),
     "assistant": ("sglang.lang.api", "assistant"),
@@ -68,20 +69,13 @@ _LAZY_LANG_EXPORTS = {
 }
 
 
-def __getattr__(name: str):
-    spec = _LAZY_LANG_EXPORTS.get(name)
-    if spec is not None:
-        import importlib
-
-        mod_name, attr_name = spec
-        value = getattr(importlib.import_module(mod_name), attr_name)
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__getattr__ = lazy_exports(__name__, _LAZY_LANG_EXPORTS, globals())
 
 
 def __dir__():
     return sorted(set(globals()) | set(_LAZY_LANG_EXPORTS))
+
+
 from sglang.version import __version__
 
 # Lazy backend clients

@@ -27,7 +27,7 @@ from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
     DSV4_DEFAULT_SWA_FULL_TOKENS_RATIO,
     DSV4_PAGE_SIZE,
 )
-ERNIE5_5_MOE_ARCH = "Ernie5_5_MoeForCausalLM"
+from sglang.srt.configs.model_constants import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_sm100_supported
 

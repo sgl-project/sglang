@@ -9,14 +9,9 @@ from typing import TYPE_CHECKING, Any, List, Optional, Union
 import msgspec
 import torch
 
-from typing import TYPE_CHECKING
-
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
-    from sglang.srt.layers.logits_processor import (
-        LogitsProcessorOutput,
-        SamplingMaskOutput,
-    )
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
     from sglang.srt.state_capturer.base import TopkCaptureOutput
 

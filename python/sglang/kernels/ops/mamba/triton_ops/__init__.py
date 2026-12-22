@@ -9,16 +9,9 @@ _LAZY_EXPORTS = {
 }
 
 
-def __getattr__(name: str):
-    spec = _LAZY_EXPORTS.get(name)
-    if spec is not None:
-        import importlib
+from sglang._lazy_import import lazy_exports
 
-        rel_mod, attr_name = spec
-        value = getattr(importlib.import_module(rel_mod, __name__), attr_name)
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__getattr__ = lazy_exports(__name__, _LAZY_EXPORTS, globals())
 
 __all__ = [
     "PAD_SLOT_ID",

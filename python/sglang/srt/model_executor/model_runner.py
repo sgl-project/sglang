@@ -27,6 +27,9 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Union
 import torch
 import torch.distributed as dist
 
+if TYPE_CHECKING:
+    from sglang.srt.lora.lora_manager import LoRAManager
+
 from sglang.srt.beam_search.trie_output_head import configure_model_trie_output_heads
 from sglang.srt.configs.load_config import (
     _DEFAULT_LOAD_GROUP,
@@ -489,7 +492,7 @@ class ModelRunner:
             assert_published(server_args, role="scheduler")
         # Set by maybe_init_lora_manager; stays None when LoRA is off and on
         # draft runners, which serve adapters' target model unadapted.
-        self.lora_manager: Optional["LoRAManager"] = None
+        self.lora_manager: Optional[LoRAManager] = None
         self.device = get_device().device
         self.draft_attention_backend = resolve_draft_attention_backend(
             draft_attention_backend=draft_attention_backend,

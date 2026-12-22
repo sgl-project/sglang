@@ -14,10 +14,14 @@ from sglang.srt.configs.shared_experts import (
     default_shared_experts_config,
 )
 from sglang.srt.environ import envs
+
+
 def _is_dp_attention_enabled() -> bool:
     from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 
     return is_dp_attention_enabled()
+
+
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,

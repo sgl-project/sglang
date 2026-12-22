@@ -10,6 +10,7 @@ import torch
 from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+
 if TYPE_CHECKING:
     from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.runtime_context import get_exec, get_memory, get_schedule, get_serving

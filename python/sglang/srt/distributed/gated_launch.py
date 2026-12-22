@@ -70,7 +70,7 @@ def _wait_until_activated(*, world_group, server: "_GatedLaunchServer") -> None:
 class _GatedLaunchServer:
     def __init__(self):
         self.activated = False
-        self._server: Optional["uvicorn.Server"] = None
+        self._server: Optional[uvicorn.Server] = None
         self._thread: Optional[threading.Thread] = None
 
     def serve(self, *, host: str, port: int) -> None:

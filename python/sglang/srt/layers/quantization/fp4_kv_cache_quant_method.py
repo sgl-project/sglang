@@ -41,7 +41,7 @@ from typing import Iterable, Optional
 import torch
 from torch import Tensor
 
-E2M1_MAX = 6.0
+from sglang.srt.configs.model_constants import E2M1_MAX
 from sglang.srt.runtime_context import get_platform
 
 
