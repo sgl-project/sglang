@@ -43,7 +43,9 @@ class TestTritonTopkTransform(unittest.TestCase):
         pt = torch.stack(
             [torch.randperm(1 << 20, generator=g)[:pages] for _ in range(rows)]
         ).int()
-        out = self.fn(logits, lens.to(self.dev), pt.to(self.dev), PAGE, TOPK)
+        # The server passes int32 lengths; int64 would compile another specialization.
+        lens = lens.to(device=self.dev, dtype=torch.int32)
+        out = self.fn(logits, lens, pt.to(self.dev), PAGE, TOPK)
         torch.cuda.synchronize()
         return out.cpu(), pt
 
@@ -75,12 +77,22 @@ class TestTritonTopkTransform(unittest.TestCase):
                 int((vals[pos] > kth).sum()), int((vals > kth).sum()), f"row {r}"
             )
 
+    def _fallback_rows_during(self, logits, lens):
+        """Checks the selection; returns how many rows took the exact fallback."""
+        from sglang.kernels.ops.attention.dsa import triton_topk_transform as m
+
+        before = int(m.fallback_rows(self.dev).item())
+        self._check(logits, torch.tensor(lens))
+        return int(m.fallback_rows(self.dev).item()) - before
+
     def test_random_rows(self):
         g = torch.Generator(device=self.dev).manual_seed(0)
         for rows, width in ((1, 4096), (6, 200_000), (48, 300_000), (128, 65_536)):
             with self.subTest(rows=rows, width=width):
                 logits = torch.randn(rows, width, device=self.dev, generator=g)
-                lens = torch.randint(1, width + 1, (rows,), generator=None).int()
+                lens = torch.randint(
+                    1, width + 1, (rows,), generator=torch.Generator().manual_seed(rows)
+                ).int()
                 lens[0] = width
                 self._check(logits, lens)
 
@@ -117,9 +129,10 @@ class TestTritonTopkTransform(unittest.TestCase):
         span = width // m._SMP_NCH
         probe = (torch.arange(width) % span) < m._SMP_CH
         free = torch.nonzero(~probe).flatten()
-        logits[0, free[torch.randperm(free.numel())[:5000]]] = 1.0
-        logits[1] = torch.randn(width, device=self.dev)
-        self._check(logits, torch.tensor([width, width]))
+        g = torch.Generator().manual_seed(3)
+        logits[0, free[torch.randperm(free.numel(), generator=g)[:5000]]] = 1.0
+        logits[1] = torch.randn(width, generator=g).to(self.dev)
+        self.assertEqual(self._fallback_rows_during(logits, [width, width]), 1)
 
     def test_candidate_underflow_takes_exact_path(self):
         """A biased sample admits only 256 candidates for top-2048. The remaining
@@ -131,7 +144,7 @@ class TestTritonTopkTransform(unittest.TestCase):
         positions = (probes // m._SMP_CH) * (width // m._SMP_NCH) + (probes % m._SMP_CH)
         logits = torch.zeros(1, width, device=self.dev)
         logits[0, positions[:256]] = 100.0
-        self._check(logits, torch.tensor([width]))
+        self.assertEqual(self._fallback_rows_during(logits, [width]), 1)
 
     def test_clustered_high_scores_stay_on_fast_path(self):
         """A run of high scores at the start (attention sink) and a high recent
@@ -149,11 +162,12 @@ class TestTritonTopkTransform(unittest.TestCase):
         )
         n = ctr[:, 1].cpu()
         self.assertTrue(bool(((n >= TOPK) & (n <= m._CAND)).all()), n.tolist())
-        self._check(logits, lens)
+        self.assertEqual(self._fallback_rows_during(logits, lens.tolist()), 0)
 
     def test_all_equal_row(self):
         logits = torch.full((3, 100_000), 0.5, device=self.dev)
-        self._check(logits, torch.tensor([100_000, 50_000, 3000]))
+        # Every key ties, so rows longer than the candidate buffer take the exact path.
+        self.assertEqual(self._fallback_rows_during(logits, [100_000, 50_000, 3000]), 2)
 
 
 if __name__ == "__main__":

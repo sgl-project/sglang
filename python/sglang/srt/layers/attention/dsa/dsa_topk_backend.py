@@ -7,7 +7,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_spec
-from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_gfx942_supported, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -114,14 +114,14 @@ class DSATopKBackend(Enum):
         # Ahead of v2 and independent of it: ROCm turns v2 off for DSA by default,
         # and real_page_table is always built on ROCm (only CUDA drops page_table_1).
         if (
-            _use_triton_topk(logits, topk)
-            and self.is_sgl_kernel()
+            self.is_sgl_kernel()
             and topk_transform_method == TopkTransformMethod.PAGED
             and row_starts is None
             and batch_idx_list is None
             and lengths.shape[0]
             == logits.shape[0]
             == attn_metadata.real_page_table.shape[0]
+            and _use_triton_topk(logits, topk)
         ):
             from sglang.kernels.ops.attention.dsa.triton_topk_transform import (
                 topk_transform_paged_triton,
@@ -369,6 +369,9 @@ def _use_triton_topk(logits: torch.Tensor, topk: int) -> bool:
     """SGLANG_DSA_TOPK_TRITON (ROCm): the single-pass selector for decode-shaped
     PAGED rows; see kernels/ops/attention/dsa/triton_topk_transform.py."""
     if not _is_hip or not envs.SGLANG_DSA_TOPK_TRITON.get():
+        return False
+    # The collector hard-codes wave64 layouts and CDNA3/CDNA4 buffer ops.
+    if not (is_gfx942_supported() or is_gfx95_supported()):
         return False
 
     from sglang.kernels.ops.attention.dsa.triton_topk_transform import MAX_ROWS

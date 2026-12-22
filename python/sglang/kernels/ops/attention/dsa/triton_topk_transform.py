@@ -216,6 +216,7 @@ def _topk_select(
     page_ptr,
     stride_p,
     out_ptr,
+    fallback_rows_ptr,
     CAND: tl.constexpr,
     TOPK: tl.constexpr,
     CSTR: tl.constexpr,
@@ -231,6 +232,7 @@ def _topk_select(
     if (n_all < k) | (n_all > CAND):
         # The sampled threshold was too high (underflow) or too low (overflow):
         # select exactly from the whole row instead. Rare and slow.
+        tl.atomic_add(fallback_rows_ptr, 1, sem="relaxed")
         row = logits_ptr + r.to(tl.int64) * stride_l
         thr = _row_threshold(row, L, k, BLOCK)
         base = 0
@@ -346,6 +348,24 @@ def _estimate_and_collect(li: torch.Tensor, lengths: torch.Tensor, topk: int):
     return ctr, ckey, cidx
 
 
+_FALLBACK_ROWS: dict[int, torch.Tensor] = {}
+
+
+def fallback_rows(device: torch.device) -> torch.Tensor:
+    """int32 [1] count of rows that took the exact whole-row fallback on this
+    device, summed over every call since it was created. Read it (and zero it)
+    off the hot path. It is allocated on the device's first call, which must be
+    eager: a counter first allocated inside CUDA graph capture would be reset by
+    every replay."""
+    device = torch.device(device)
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    counter = _FALLBACK_ROWS.get(index)
+    if counter is None:
+        counter = torch.zeros(1, dtype=torch.int32, device=device)
+        _FALLBACK_ROWS[index] = counter
+    return counter
+
+
 def topk_transform_paged_triton(
     logits: torch.Tensor,
     lengths: torch.Tensor,
@@ -356,7 +376,8 @@ def topk_transform_paged_triton(
     """Top-``topk`` of ``logits[row, :lengths[row]]`` mapped to physical KV slots
     ``page_table[row, p // page_size] * page_size + p % page_size``; ``-1`` padded.
 
-    ``logits`` fp32 ``[rows, >= max(lengths)]``, a multiple of 4 wide, unit column stride,
+    ``logits`` fp32 ``[rows, >= max(lengths)]``, a multiple of 4 wide, unit column stride;
+    ``lengths[r] <= logits.shape[1]`` is the caller's invariant (collect's tail load relies on it),
     ``page_table`` int32 ``[rows, pages]``.  ``rows <= MAX_ROWS`` and
     ``rows * logits.stride(0) * 4 < 2**31`` (32-bit buffer offsets).
     """
@@ -365,6 +386,8 @@ def topk_transform_paged_triton(
     assert page_size & (page_size - 1) == 0, page_size
     assert logits.dtype == torch.float32 and logits.stride(1) == 1
     assert logits.shape[1] % 4 == 0, logits.shape  # collect loads 16-byte vectors
+    # select reads page_table[r, slot >> PAGE_SHIFT] as int32 with unit column stride
+    assert page_table.dtype == torch.int32 and page_table.stride(1) == 1
     li = logits.view(torch.int32)
     sl = li.stride(0)
     ctr, ckey, cidx = _estimate_and_collect(li, lengths, topk)
@@ -379,6 +402,7 @@ def topk_transform_paged_triton(
         page_table,
         page_table.stride(0),
         out,
+        fallback_rows(logits.device),
         CAND=_CAND,
         TOPK=topk,
         CSTR=_CSTR,
