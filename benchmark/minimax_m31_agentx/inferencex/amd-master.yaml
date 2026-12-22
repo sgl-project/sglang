@@ -4,7 +4,8 @@
 # Replace the existing `minimaxm31flash-fp4-mi355x-sglang-agentic-dspark:` block and add
 # `minimaxm31flash-fp4-mi355x-sglang-disagg-agentic-dspark:`, substituting the real
 # `@sha256:<64-hex-digest>` from the published Docker image (required by InferenceX
-# schema validation: `^[^\s@]+@sha256:[0-9a-f]{64}$`).
+# schema validation: `^[^\s@]+@sha256:[0-9a-f]{64}$`) and the image's exact
+# `mooncake-transfer-engine` version for `kv-offload-backend.version`.
 #
 # See `benchmark/minimax_m31_agentx/inferencex/HANDOFF.md` for full build & PR steps.
 
@@ -20,14 +21,16 @@ minimaxm31flash-fp4-mi355x-sglang-agentic-dspark:
   scenarios:
     agentic-coding:
     - search-space:
-      # Verified 1h MI355X V45 TP4 pure-DRAM Pareto frontier:
-      #   C16 (mr=1):  22,937 tok/s/GPU @ 1.473 ms p90 (beats ATOM C1/4/8 & vLLM C1/2/4/8)
-      #   C44 (mr=4):  47,941 tok/s/GPU @ 2.495 ms p90 (beats ATOM C16 +63.4% & vLLM C56 4P+8D +26.9%)
-      #   C46 (mr=8):  73,535 tok/s/GPU @ 3.793 ms p90 (beats vLLM C32 +15.7%)
+      # 1h MI355X V45 TP4 pure-DRAM Pareto frontier (5 locked + C68 mr=7 targeting vLLM C80):
+      #   C16  (mr=1):  22,937 tok/s/GPU @ 1.473 ms p90 (beats ATOM C1/4/8 & vLLM C1/2/4/8)
+      #   C44  (mr=4):  47,941 tok/s/GPU @ 2.495 ms p90 (beats ATOM C16 +63.4% & vLLM C56 4P+8D +26.9%)
+      #   C68  (mr=7):  targets vLLM C80 4P+8D (#2004209 mfs=3: 58,501 @ 3.227 ms; #2004313 mfs=4 certifying)
+      #   C46  (mr=8):  73,535 tok/s/GPU @ 3.793 ms p90 (beats vLLM C32 +15.7%)
       #   C104 (mr=32): 126,002 tok/s/GPU @ 8.295 ms p90 (beats vLLM C64 +12.4%)
       #   C112 (mr=60): 149,961 tok/s/GPU @ 10.911 ms p90 (beats vLLM C96 6TB SSD +10.8% in pure DRAM)
       - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: hicache }, conc-list: [16], srt-recipe: agentic.yaml:override_tp4_c16_lowc }
       - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: hicache }, conc-list: [44], srt-recipe: agentic.yaml:override_tp4_c44_mr4 }
+      - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: hicache }, conc-list: [68], srt-recipe: agentic.yaml:override_tp4_c68_mr7 }
       - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: hicache }, conc-list: [46], srt-recipe: agentic.yaml:override_tp4_c46_mr8 }
       - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: hicache }, conc-list: [104], srt-recipe: agentic.yaml:override_tp4_c104_interactive }
       - { gpus-per-worker: 4, tp: 4, spec-decoding: mtp, kv-offloading: dram, kv-offload-backend: { name: hicache }, conc-list: [112], srt-recipe: agentic.yaml:override_tp4_c112_peak }
@@ -39,20 +42,35 @@ minimaxm31flash-fp4-mi355x-sglang-disagg-agentic-dspark:
   runner: cluster:mi355x-amds
   precision: fp4
   framework: sglang
-  router: { name: sglang-router }
+  router: { name: sglang-router, version: "0.3.2" }
   kv-p2p-transfer: mooncake
   multinode: true
   disagg: true
   srt-recipe-dir: minimaxm31flash/sglang/mi355x-fp4/agentx
   scenarios:
     agentic-coding:
-    # 1P2D (1x TP4 prefill + 2x TP4 decode = 12 GPUs across 2 nodes) with unified Mooncake Store L3
-    # (1,408 GiB HOT RDMA DRAM + 12.0 TiB COLD NVMe SSD via offload_on_evict + promotion_on_hit).
+    # 1P2D (1x TP4 prefill + 2x TP4 decode = 12 GPUs across 2 nodes) with pure-DRAM Mooncake Store L3:
+    # Prefill node (4/8 GPUs <=1.5 TB): 384 GB L2 HiCache + 960 GiB (1,031 GB) Store = 1,415 GB.
+    # Decode node (8/8 GPUs <=3.0 TB): 2,000 GiB (2,147 GB) Store. Total = 3,318 GiB pure DRAM.
     - search-space:
-      - spec-decoding: 'mtp'
-        conc-list: [260]
-        kv-offloading: dram+ssd
-        kv-offload-backend: { name: mooncake }
-        srt-recipe: disagg-1p2d-mcstore.yaml:override_1p2d_c260_dmr32
+      - spec-decoding: "mtp"
+        conc-list: [160]
+        kv-offloading: dram
+        kv-offload-backend: { name: mooncake, version: "<MOONCAKE_VERSION_IN_IMAGE>" }
+        srt-recipe: disagg-1p2d-mcstore.yaml:override_1p2d_c160_dmr24
+        prefill: { num-worker: 1, gpus-per-worker: 4, tp: 4, ep: 1, dp-attn: false }
+        decode: { num-worker: 2, gpus-per-worker: 4, tp: 4, ep: 1, dp-attn: false }
+      - spec-decoding: "mtp"
+        conc-list: [200]
+        kv-offloading: dram
+        kv-offload-backend: { name: mooncake, version: "<MOONCAKE_VERSION_IN_IMAGE>" }
+        srt-recipe: disagg-1p2d-mcstore.yaml:override_1p2d_c200_dmr30
+        prefill: { num-worker: 1, gpus-per-worker: 4, tp: 4, ep: 1, dp-attn: false }
+        decode: { num-worker: 2, gpus-per-worker: 4, tp: 4, ep: 1, dp-attn: false }
+      - spec-decoding: "mtp"
+        conc-list: [240]
+        kv-offloading: dram
+        kv-offload-backend: { name: mooncake, version: "<MOONCAKE_VERSION_IN_IMAGE>" }
+        srt-recipe: disagg-1p2d-mcstore.yaml:override_1p2d_c240_dmr36
         prefill: { num-worker: 1, gpus-per-worker: 4, tp: 4, ep: 1, dp-attn: false }
         decode: { num-worker: 2, gpus-per-worker: 4, tp: 4, ep: 1, dp-attn: false }
