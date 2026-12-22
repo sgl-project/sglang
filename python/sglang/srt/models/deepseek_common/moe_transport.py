@@ -120,6 +120,7 @@ class MoeRowTransport(ComputeTransport):
         use_cp=None,
         moe_gather=None,
         attn_scatter=None,
+        attn_tp_sharded: bool = False,
     ):
         self.moe_a2a_backend = get_moe_a2a_backend()
         _use_cp = is_cp_active(forward_batch) if use_cp is None else use_cp
@@ -214,8 +215,11 @@ class MoeRowTransport(ComputeTransport):
         _a2a_scatter_chunks = None
         if _use_tp_attn_a2a_scatter:
             s, r = get_parallel().attn_tp_size, get_parallel().attn_tp_rank
-            _a2a_scatter_chunks = list(hidden_states.tensor_split(s))
-            hidden_states = _a2a_scatter_chunks[r].contiguous()
+            # Sequence-parallel mHC already owns local rows. IDs and the
+            # Ascend allgather row counts still use the same TP partition.
+            if not attn_tp_sharded:
+                _a2a_scatter_chunks = list(hidden_states.tensor_split(s))
+                hidden_states = _a2a_scatter_chunks[r].contiguous()
             # DSpark next-token layers are not hash-routed and intentionally do not
             # carry token IDs. Only split IDs for callers that actually provide them.
             if input_ids is not None:
@@ -245,7 +249,6 @@ class MoeRowTransport(ComputeTransport):
         forward_batch = self.batch
         _use_cp = self._use_cp
         _use_tp_moe_gather = self._use_tp_moe_gather
-        _use_tp_attn_a2a_scatter = self._use_tp_attn_a2a_scatter
         _shared_local = self._shared_local
         _a2a_scatter_chunks = self._a2a_scatter_chunks
         if _use_cp and self.moe_a2a_backend.is_none():
@@ -284,8 +287,7 @@ class MoeRowTransport(ComputeTransport):
             if _shared_local is not None:
                 n = hidden_states.shape[0]
                 hidden_states = hidden_states + _shared_local[:n]
-        if _use_tp_attn_a2a_scatter:
-            assert _a2a_scatter_chunks is not None
+        if _a2a_scatter_chunks is not None:
             if _is_hip:
                 hidden_states = _attn_tp_all_gather_chunks(
                     hidden_states, chunk_rows=[t.shape[0] for t in _a2a_scatter_chunks]

@@ -97,11 +97,13 @@ from sglang.srt.layers.dp_attention import (
     dp_shard_sizes,
     dp_slot_in,
     get_global_dp_buffer_len,
+    get_is_extend_in_batch,
     is_allocation_symmetric,
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
 from sglang.srt.layers.layer_boundary import append_stages, get_attn_tp_context
+from sglang.srt.layers.layer_boundary.adapters.attention import attn_tp_gather
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -110,7 +112,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
-from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_ascend_ops_config
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.utils import (
     current_moe_backends,
@@ -159,7 +161,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_interfaces import (
     CPBoundedTailLogits,
     CPLogitsInputs,
@@ -177,6 +179,9 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
 )
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.deepseek_v4_names import (
@@ -3291,6 +3296,7 @@ class MQALayer(MqaAttentionBase):
             self.attn_tp_size > 1
             and (
                 _is_cuda
+                or (_is_npu and self.attn_tp_size < get_parallel().tp_size)
                 or (
                     self.attn_tp_size == get_parallel().tp_size
                     and self.wo_b.reduce_results
@@ -4036,6 +4042,11 @@ DeepseekV4DecoderLayer = (
 )
 
 
+def _gather_mhc_rows(rows: torch.Tensor) -> torch.Tensor:
+    full = attn_tp_gather(rows.flatten(1).contiguous(), owned=True)
+    return full.view(-1, *rows.shape[1:])
+
+
 class DeepseekV4Model(nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level defaults for instances built without running __init__.
@@ -4329,6 +4340,27 @@ class DeepseekV4Model(nn.Module):
                 hoisted[i] = (emb, kv, side_stream.record_event())
         return hoisted
 
+    def _use_mhc_sp(self, forward_batch: ForwardBatch, rows: int) -> bool:
+        return (
+            _is_npu
+            and envs.SGLANG_OPT_NPU_DSV41_MHC_SP.get()
+            and self.config.model_type == "deepseek_v41"
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and get_is_extend_in_batch()
+            and self.moe_a2a_backend.is_ascend_ops()
+            and get_moe_ascend_ops_config().prefill == "allgather"
+            and get_parallel().attn_tp_size == 2
+            and get_parallel().attn_dp_size > 1
+            and get_parallel().attn_cp_size == 1
+            and not is_cp_active(forward_batch)
+            and not get_attn_tp_context().input_scattered
+            and not get_forward().mlp_reduce_scatter
+            and not is_in_prefill_graph_scope()
+            and self.late_layer_start is None
+            and rows > 0
+            and rows % 2 == 0
+        )
+
     def _forward_layers_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -4419,6 +4451,7 @@ class DeepseekV4Model(nn.Module):
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
+        mhc_sp = self._use_mhc_sp(forward_batch, hidden_states.shape[0])
         state = mhc.HcState(hidden_states)
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
         if _is_cuda:
@@ -4561,6 +4594,11 @@ class DeepseekV4Model(nn.Module):
                         else None
                     )
             engram = self.layers[i].engram
+            # Engram and the final layer consume full residuals and pre-mix.
+            sharded = mhc_sp and i > self.start_layer
+            if sharded and (engram is not None or i == self.end_layer - 1):
+                state = state.take_rows(_gather_mhc_rows)
+                sharded = False
             if engram is not None:
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
@@ -4591,7 +4629,12 @@ class DeepseekV4Model(nn.Module):
                 aux = state.residual
                 if tail is not None and i < self.late_layer_start:
                     aux = tail.rows(aux)
-                mhc_stream_mean(aux, out=dspark_aux_hidden_states.slot(aux[:, 0]))
+                if sharded:
+                    dspark_aux_hidden_states.append(
+                        _gather_mhc_rows(mhc_stream_mean(aux))
+                    )
+                else:
+                    mhc_stream_mean(aux, out=dspark_aux_hidden_states.slot(aux[:, 0]))
                 del aux
             ctx = (
                 nullcontext()
@@ -4626,6 +4669,7 @@ class DeepseekV4Model(nn.Module):
                         input_ids=input_ids,
                         forward_batch=forward_batch,
                         input_ids_global=input_ids_global,
+                        mhc_sp=mhc_sp and i < self.end_layer - 1,
                     )
         if _is_cuda:
             state = residual_batch.read_output(
