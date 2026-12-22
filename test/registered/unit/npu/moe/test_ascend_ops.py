@@ -17,10 +17,11 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     _AllGatherState,
     _AllToAllVState,
     _MC2State,
+    _MegaMoEState,
 )
 from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -498,6 +499,92 @@ class TestDispatchLowLatency(CustomTestCase):
         ) as mc2:
             d._dispatch_low_latency(hs, torch.zeros(3, 2), torch.zeros(3, 2))
         self.assertEqual(mc2.call_args.kwargs["padded_bs"], 3)
+
+
+class TestMegaMoEShared(CustomTestCase):
+    def test_shared_mxfp8_layout_and_reload(self):
+        from sglang.srt.hardware_backend.npu.moe.mega_moe_shared import (
+            shared_expert_args,
+        )
+
+        def projection(n, k):
+            weight = (torch.arange(n * k) % 17).reshape(n, k).to(torch.float8_e4m3fn)
+            scale = torch.arange(n * k // 32, dtype=torch.uint8).reshape(n, k // 64, 2)
+            return SimpleNamespace(
+                weight=weight.T, weight_scale_inv=scale.transpose(0, 1), bias=None
+            )
+
+        config = SimpleNamespace(hidden_size=192, intermediate_size_per_partition=64)
+        shared = SimpleNamespace(
+            gate_up_proj=projection(128, 192), down_proj=projection(192, 64)
+        )
+        args = shared_expert_args(shared, config, torch.clone)
+        self.assertIs(args, shared_expert_args(shared, config, torch.clone))
+        for i, proj in enumerate((shared.gate_up_proj, shared.down_proj), 1):
+            w = args[f"shared_l{i}_weights"][0]
+            sf = args[f"shared_l{i}_weights_sf"][0]
+            self.assertTrue(w.is_contiguous() and sf.is_contiguous())
+            self.assertEqual(sf.dtype, torch.float8_e8m0fnu)
+            torch.testing.assert_close(w[0].float().T, proj.weight.float())
+            torch.testing.assert_close(
+                sf[0].view(torch.uint8).transpose(0, 1), proj.weight_scale_inv
+            )
+
+        shared.down_proj.weight = torch.zeros_like(shared.down_proj.weight)
+        new = shared_expert_args(shared, config, torch.clone)
+        self.assertFalse(new["shared_l2_weights"][0].float().any())
+        shared.gate_up_proj.weight_scale_inv = torch.ones(3, 128, 2)
+        with self.assertRaisesRegex(ValueError, "MXFP8 projection 1"):
+            shared_expert_args(shared, config, torch.clone)
+
+    def test_shared_empty_rank_and_padding(self):
+        from sglang.srt.hardware_backend.npu.moe import mega_moe as mega
+        from sglang.srt.hardware_backend.npu.moe.mega_moe_shared import MegaMoEForward
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUMXFP8MoEMethod,
+        )
+
+        layer = SimpleNamespace(
+            w2_kernel=object.__new__(NPUMXFP8MoEMethod),
+            w13_weight=torch.empty(2, 64, 128, dtype=torch.float8_e4m3fn),
+            w13_weight_scale=torch.ones(2, 1, 128, 2, dtype=torch.uint8),
+            w2_weight=torch.empty(2, 64, 64, dtype=torch.float8_e4m3fn),
+            w2_weight_scale=torch.ones(2, 1, 64, 2, dtype=torch.uint8),
+        )
+        config = SimpleNamespace(
+            layer=layer,
+            activation="silu",
+            gemm1_clamp_limit=None,
+            gemm1_alpha=None,
+            swiglu_limit=10.0,
+        )
+
+        def provider(*, x, topk_weights, shared_l1_weights, **kwargs):
+            # Model the provider's unweighted shared add with a scalar MLP.
+            self.assertGreater(x.shape[0], 0)
+            self.assertIsNone(kwargs["x_active_mask"])
+            return x * (topk_weights.sum(1, keepdim=True) + shared_l1_weights[0]), None
+
+        for rows in (0, 3):
+            x = torch.ones(rows, 64)
+            x[1:] = float("nan")
+            ids = torch.tensor([[0, 1], [3, 1], [2, 0]], dtype=torch.int32)[:rows]
+            weights = torch.full((rows, 2), 1.25)
+            state = _MegaMoEState("ep", ids, weights, buffer_capacity=8)
+            ctx = MegaMoEForward({"shared_l1_weights": [3.0]}, fast_prep=True)
+            ctx.valid_ids = ids
+            ctx.mask_weights(weights, torch.tensor(1))
+            with (
+                get_forward().scoped(npu_mega_moe_forward=ctx),
+                patch.object(mega, "_mega_moe_ops", return_value=(provider, None)),
+                patch.object(mega, "_get_symm_buffer", return_value=object()),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=True,
+                ),
+            ):
+                output = mega.run_mega_moe(x, config, state)
+            torch.testing.assert_close(output, x.nan_to_num() * 5.5)
 
 
 if __name__ == "__main__":
