@@ -388,6 +388,7 @@ class ServerArgs:
         "Cosmos3EdgeForConditionalGeneration",
         "HYV4VLForConditionalGeneration",
         "Gemma4ForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
         "HYV4FlashForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
         "KimiK31ForConditionalGeneration",

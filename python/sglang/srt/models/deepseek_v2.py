@@ -218,7 +218,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_xpu,
     is_wint4afp8_or_wint4a16_config,
 )
-from sglang.srt.models.utils import is_non_idle_and_non_empty
+from sglang.srt.models.utils import configure_dflash_capture, is_non_idle_and_non_empty
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
@@ -4032,13 +4032,7 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         if not self.pp_group.is_last_rank:
             return
 
-        if layer_ids is None:
-            raise ValueError(
-                "DFLASH requires explicit layer_ids for aux hidden capture."
-            )
-
-        self.capture_aux_hidden_states = True
-        self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_dflash_capture(self, layer_ids)
 
     def prepare_context_parallel_metadata_for_dcp(
         self,

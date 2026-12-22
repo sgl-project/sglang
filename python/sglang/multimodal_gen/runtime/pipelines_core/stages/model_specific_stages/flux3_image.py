@@ -486,26 +486,30 @@ def validate_generation(
 
 
 def _flux3_prims_ts_autotune_context(server_args: ServerArgs):
-    """Autotune FlashInfer PrimsTS GEMMs during FLUX.3 request warmup."""
-    from flashinfer.autotuner import autotune
+    """Autotune FlashInfer PrimsTS GEMMs during FLUX.3 request warmup.
 
-    cache_root = Path(envs.SGLANG_CACHE_DIR.get())
+    Winners go to this rank's FlashInfer-managed store. The process scope keeps the
+    store attached after warmup, so requests serve the tuned tactics and the next
+    server reuses them without measuring again.
+    """
+    from flashinfer import autotune_v2
+
     model_key = hashlib.sha256(str(server_args.model_path).encode()).hexdigest()[:16]
     rank = int(os.environ.get("RANK", "0"))
-    device = torch.cuda.get_device_name(torch.cuda.current_device()).replace(" ", "_")
-    cache_path = (
-        cache_root
+    # FlashInfer keys the GPU and its library versions below the root.
+    cache_root = (
+        Path(envs.SGLANG_CACHE_DIR.get())
         / "flashinfer"
         / "autotune"
         / "flux3_prims_ts"
-        / device
         / model_key
-        / f"rank{rank}.json"
+        / f"rank{rank}"
     )
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
     raw_buckets = envs.SGLANG_OPT_FLUX3_PRIMS_TS_TUNING_BUCKETS.get()
     buckets = tuple(int(value) for value in raw_buckets) or None
-    return autotune(True, cache=str(cache_path), tuning_buckets=buckets, round_up=True)
+    return autotune_v2(
+        mode="tune", cache_root=cache_root, tuning_buckets=buckets, round_up=True
+    )
 
 
 def _mode(batch: Req, pipeline_config) -> str:
