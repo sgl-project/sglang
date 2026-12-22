@@ -211,12 +211,14 @@ class TestRankersAreReadOnly(_ServerArgsTestCase):
 
 
 class TestPrefillChunkShare(_ServerArgsTestCase):
-    def make_planner(self, share_min_tokens, *, schedule_policy="fcfs"):
+    def make_planner(
+        self, share_min_tokens, *, schedule_policy="fcfs", enable_priority=False
+    ):
         return SchedulePlanner(
             policy=schedule_policy,
             tree_cache=RadixCache.create_simulated(),
             enable_hierarchical_cache=False,
-            enable_priority_scheduling=False,
+            enable_priority_scheduling=enable_priority,
             schedule_low_priority_values_first=False,
             prefill_chunk_share_min_tokens=share_min_tokens,
         )
@@ -241,9 +243,20 @@ class TestPrefillChunkShare(_ServerArgsTestCase):
         )
         return _make_req("turn", "", list(history) + list(range(-new, 0)))
 
-    def limit(self, planner, waiting, budget, *, join_slots=8, kv_admits=None):
+    def limit(
+        self,
+        planner,
+        waiting,
+        budget,
+        *,
+        join_slots=8,
+        kv_admits=None,
+        chunked_priority=0,
+    ):
+        chunked = self.make_req("continuation", 300000)
+        chunked.priority = chunked_priority
         return planner.next_chunk_tokens(
-            self.make_req("continuation", 300000),
+            chunked,
             waiting,
             budget,
             256,
@@ -270,6 +283,20 @@ class TestPrefillChunkShare(_ServerArgsTestCase):
         ]:
             with self.subTest(budget=budget, waiting=[r.rid for r in waiting]):
                 self.assertEqual(self.limit(planner, waiting, budget), expected)
+
+    def test_lower_priority_request_does_not_cap_the_chunk(self):
+        """Under priority scheduling, a waiting request that ranks behind the
+        chunked prompt's priority gets no room in its pass, as under the other
+        chunk caps; one of equal or higher priority still does."""
+        planner = self.make_planner(1024, enable_priority=True)
+        for turn_priority, expected in [(0, 4096), (10, 3584), (20, 3584)]:
+            with self.subTest(turn_priority=turn_priority):
+                turn = self.make_req("turn", 500)
+                turn.priority = turn_priority
+                self.assertEqual(
+                    self.limit(planner, [turn], 4096, chunked_priority=10),
+                    expected,
+                )
 
     def test_reservation_is_bounded_by_the_requests_that_can_join(self):
         """With no request slot or KV left to admit anyone, the chunk keeps the

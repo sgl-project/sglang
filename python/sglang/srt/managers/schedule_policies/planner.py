@@ -227,6 +227,7 @@ class SchedulePlanner:
                 prefill_work=partial(prefill_work, tree_cache),
                 chunk_charge=self._continuing_chunk_charge,
                 scan_limit=WAITING_QUEUE_PREFIX_MATCH_MAX,
+                priority_sign=priority_sign,
             )
             if prefill_chunk_share_min_tokens and not is_spf
             else None
