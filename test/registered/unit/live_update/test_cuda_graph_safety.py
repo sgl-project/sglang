@@ -10,6 +10,7 @@ os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
 import msgspec  # noqa: E402
 import torch  # noqa: E402
+
 from sglang.kernels.ops.activation.activation import (  # noqa: E402
     gelu_tanh_and_mul,
     silu_and_mul,
@@ -30,6 +31,7 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     verify_swap,
 )
 from sglang.srt.live_update.cuda_graph.rank import graph_swaps  # noqa: E402
+from sglang.srt.live_update.cuda_graph.recording import _freeze_value  # noqa: E402
 from sglang.srt.live_update.cuda_graph.region_swap import (  # noqa: E402
     _check_region_tensor,
     region_launch,
@@ -37,7 +39,6 @@ from sglang.srt.live_update.cuda_graph.region_swap import (  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
     OpSite,
     TensorMeta,
-    _freeze_value,
     get_registry,
     materialize_value,
     region_copy_binding,
@@ -784,6 +785,27 @@ class TestGraphSafety(CustomTestCase):
         self.assertTrue(is_random("at::PhiloxCudaState"))
         self.assertTrue(is_random("CuRand"))
         self.assertFalse(is_random(self.swap.old.name))
+
+    def test_patch_reuses_coverage_but_verifies_the_updated_template(self):
+        g, x, y = self.capture(2)
+        swap = rpc._verify_activations(self.step, self.swap, PARAMS)
+        gp = self.step.decide(plan=PLAN, swaps=[swap])
+        self.assertIs(gp.action, GraphAction.PATCH)
+        # A write that silently did nothing must be caught by the real verify().
+        with patch.object(driver, "set_params"):
+            with self.assertRaisesRegex(RuntimeError, "still launch a replaced kernel"):
+                self.step.updater.apply(gp)
+        with patch.object(driver, "kernel_nodes", wraps=driver.kernel_nodes) as scan:
+            receipt = self.step.updater.apply(gp)
+        try:
+            # Only verification needs a second full traversal after coverage.
+            scan.assert_called_once()
+            g.replay()
+            self.assertTrue(torch.equal(y, gelu_tanh_and_mul(x).neg()))
+        finally:
+            self.step.updater.undo(receipt)
+        g.replay()
+        self.assertTrue(torch.equal(y, silu_and_mul(x).neg()))
 
     def test_partial_patch_restores_templates_and_replay(self):
         graphs = [self.capture(2), self.capture(3)]
