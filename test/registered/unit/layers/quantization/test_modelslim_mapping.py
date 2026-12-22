@@ -275,5 +275,73 @@ class TestModelSlimMapping(CustomTestCase):
             )
 
 
+class TestRmsnormBiasPatchTrigger(CustomTestCase):
+    """The patch must fire for genuine RMSNorm biases only.
+
+    A LayerNorm key that merely matches "norm.bias" must not trigger
+    _patch_rmsnorm_with_bias: the patch replaces the forward with an
+    RMSNorm-with-bias kernel that silently drops the subtract-mean term.
+    """
+
+    def _make(self, entries, hf_config=None):
+        if hf_config is not None:
+            entries = dict(entries)
+            entries["hf_config"] = hf_config
+        return ModelSlimConfig(entries)
+
+    def test_layernorm_indexer_bias_does_not_patch(self):
+        # DSA indexer k_norm is a LayerNorm by default.
+        with patch(
+            "sglang.srt.layers.quantization.modelslim.modelslim._patch_rmsnorm_with_bias"
+        ) as p:
+            self._make({"model.layers.0.indexer.k_norm.bias": "W8A8_DYNAMIC"})
+        p.assert_not_called()
+
+    def test_rmsnorm_indexer_bias_patches(self):
+        # index_k_norm_type == "rms" builds an RMSNorm k_norm (GigaChat-4):
+        # the bias is genuine and must be covered.
+        with patch(
+            "sglang.srt.layers.quantization.modelslim.modelslim._patch_rmsnorm_with_bias"
+        ) as p:
+            self._make(
+                {"model.layers.0.indexer.k_norm.bias": "W8A8_DYNAMIC"},
+                hf_config=SimpleNamespace(index_k_norm_type="rms"),
+            )
+        p.assert_called_once()
+
+    def test_rmsnorm_indexer_bias_without_hf_config_does_not_patch(self):
+        # No hf_config to consult: stay conservative, treat as LayerNorm.
+        with patch(
+            "sglang.srt.layers.quantization.modelslim.modelslim._patch_rmsnorm_with_bias"
+        ) as p:
+            self._make({"model.layers.0.indexer.k_norm.bias": "W8A8_DYNAMIC"})
+        p.assert_not_called()
+
+    def test_vision_merger_layernorm_bias_does_not_patch(self):
+        # glm4v / glm5_next post_projection_norm is a LayerNorm.
+        with patch(
+            "sglang.srt.layers.quantization.modelslim.modelslim._patch_rmsnorm_with_bias"
+        ) as p:
+            self._make(
+                {"model.visual.merger.post_projection_norm.bias": "W8A8_DYNAMIC"},
+                hf_config=SimpleNamespace(index_k_norm_type="rms"),
+            )
+        p.assert_not_called()
+
+    def test_genuine_rmsnorm_bias_patches(self):
+        with patch(
+            "sglang.srt.layers.quantization.modelslim.modelslim._patch_rmsnorm_with_bias"
+        ) as p:
+            self._make({"model.layers.0.post_attention_layernorm.bias": "W8A8_DYNAMIC"})
+        p.assert_called_once()
+
+    def test_no_norm_bias_does_not_patch(self):
+        with patch(
+            "sglang.srt.layers.quantization.modelslim.modelslim._patch_rmsnorm_with_bias"
+        ) as p:
+            self._make({"model.layers.0.post_attention_layernorm.weight": "W8A8_DYNAMIC"})
+        p.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
