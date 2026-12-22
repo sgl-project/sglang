@@ -33,6 +33,8 @@ def test_markov_vocab_gather_skips_nvlink_on_npu(npu, enabled, expected):
     draft = SimpleNamespace(
         is_nemotron_35_draft=False,
         supports_vocab_parallel_draft_logits=True,
+        quantize_markov_bias=DSparkDraftMixin.quantize_markov_bias,
+        vocab_sharded_markov_heads=DSparkDraftMixin.vocab_sharded_markov_heads,
         markov_head=head,
     )
     lm_head = SimpleNamespace(tp_size=8)
