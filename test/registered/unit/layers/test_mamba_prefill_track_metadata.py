@@ -16,6 +16,7 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
+from sglang.srt.mem_cache.kv.track_slots import resolve_request_track_slots
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context
@@ -480,6 +481,19 @@ def make_verify_batch():
             state=SimpleNamespace(tracks_decode_state=True)
         ),
     )
+
+
+class TestRequestTrackSlots(unittest.TestCase):
+    def test_explicit_plan_with_bidirectional_and_released_rows(self):
+        batch = make_verify_batch()
+        slots = resolve_request_track_slots(
+            batch.req_to_token_pool,
+            batch.req_pool_indices,
+            batch.reqs,
+            track_positions=[-1, None, 1],
+        )
+        self.assertEqual(slots.positions, [-1, 0, 1])
+        self.assertEqual(slots.indices.tolist(), [0, 0, 21])
 
 
 class TestVerifyTrackIndexReuse(unittest.TestCase):

@@ -52,7 +52,7 @@ def prefill_replay_len(req, prefix_len: int) -> int:
     return 0
 
 
-def prefill_replay_resets(reqs) -> list[bool] | None:
+def prepare_prefill_replay_resets(reqs) -> list[bool] | None:
     """Validate replay inputs and capture reset decisions before slot allocation."""
     if not get_exec().features.enable_encoder_swa_bounded_replay:
         return None

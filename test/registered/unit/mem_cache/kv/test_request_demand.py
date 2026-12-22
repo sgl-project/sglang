@@ -13,14 +13,16 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
-    branch_checkpoint,
-    prefill_checkpoint_boundary,
 )
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.kv.alloc.demand import (
     WindowRetirement,
     largest_fitting_chunk,
     request_demand,
+)
+from sglang.srt.mem_cache.prefill_checkpoint import (
+    branch_checkpoint,
+    prefill_checkpoint_boundary,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -470,7 +472,7 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
         shares = rng.random() < 0.5
         grid = page * rng.choice((0, 0, 1, 4, 16)) if shares else 0
         if grid:
-            # Every cut lands on the checkpoint grid (`mamba_prefill_chunk_grid`;
+            # Every cut lands on the checkpoint grid (`prefill_alignment`;
             # a configured chunk below it is refused at startup).
             chunk = grid * max(1, chunk // grid)
         prompt = rng.randint(1, 2048)
@@ -537,7 +539,7 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
     def test_chunks_below_the_checkpoint_grid_retire_no_window_row(self):
         """REGRESSION: chunks below the checkpoint grid retire no window row,
         which the bound does not cover; the scheduler keeps them from running
-        (`mamba_prefill_chunk_grid`), and on the grid the bound holds."""
+        (`prefill_alignment`), and on the grid the bound holds."""
         c = dict(
             prompt=4096,
             new_tokens=1,

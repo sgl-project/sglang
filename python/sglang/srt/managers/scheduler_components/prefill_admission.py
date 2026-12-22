@@ -12,13 +12,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.runtime_context import (
-    get_context,
-    get_exec,
-    get_memory,
-    get_parallel,
     get_schedule,
-    mamba_cache_chunk_size,
-    mamba_checkpoint_grid,
 )
 from sglang.srt.utils import is_gfx95_supported, is_hip
 
@@ -70,6 +64,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
 from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
+from sglang.srt.mem_cache.prefill_plan import PrefillCuts
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
@@ -190,65 +185,6 @@ class _PrefillAdmission:
     branch_cut: bool = False
 
 
-def mamba_prefill_chunk_grid(tree_cache: Optional[BasePrefixCache] = None) -> int:
-    """Grid a truncated prefill cut must land on, or 1 to leave the cut alone.
-
-    DCP donates a mamba checkpoint only when the cached prefix is a whole
-    number of kernel chunks from the extend start and also on the radix page.
-    A cut off that grid costs the request every later donation. Without DCP,
-    #40907 donates from a prefix-relative snapshot, so rounding the cut would
-    only drop up to one grid of prefill budget, except where windows retire
-    behind the checkpoints (`windows_retire_behind_checkpoints`): a chunk below
-    the checkpoint grid takes none, so every cut lands on that grid. Under
-    deterministic inference (`deterministic_cuts_on_grid`) every cut lands on
-    the kernel chunk grid. A PrefillAdder built before the server config is
-    published, as in unit tests, leaves the cut.
-    """
-    ctx = get_context()
-    if not (
-        ctx.is_config_namespace_published("exec")
-        and ctx.is_config_namespace_published("parallel")
-    ):
-        return 1
-    if get_exec().mamba.enable_mamba_extra_buffer:
-        if get_parallel().dcp_enabled:
-            return mamba_cache_chunk_size()
-        if windows_retire_behind_checkpoints(tree_cache):
-            return mamba_checkpoint_grid(tree_cache.page_size)
-    if deterministic_cuts_on_grid(tree_cache):
-        return mamba_cache_chunk_size()
-    return 1
-
-
-def deterministic_cuts_on_grid(tree_cache: Optional[BasePrefixCache]) -> bool:
-    """Whether deterministic inference keeps prefill cuts on the mamba kernel
-    chunk grid: the kernel chunks each extend from its start, so an off-grid
-    cut changes the result."""
-    return bool(
-        tree_cache is not None
-        and get_context().is_config_namespace_published("exec")
-        and get_exec().deterministic.enable_deterministic_inference
-        and tree_cache.supports_mamba()
-    )
-
-
-def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> bool:
-    """Whether a prefill retires window rows only behind the state checkpoints
-    its chunks take, so no chunk but a prompt's last may be cut below the grid."""
-    ctx = get_context()
-    return bool(
-        tree_cache is not None
-        and ctx.is_config_namespace_published("exec")
-        and ctx.is_config_namespace_published("parallel")
-        and ctx.is_config_namespace_published("memory")
-        and get_exec().mamba.enable_mamba_extra_buffer
-        and not get_parallel().dcp_enabled
-        and get_memory().enable_unified_memory
-        and tree_cache.window_sub_pools()
-        and tree_cache.window_checkpoint_interval() > 0
-    )
-
-
 class PrefillAdder:
     def __init__(
         self,
@@ -271,22 +207,10 @@ class PrefillAdder:
         kv_awaiting_transfer: bool = False,
     ):
         self.page_size = page_size
-        self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
-        self.mamba_branch_checkpoint_grid = (
-            mamba_checkpoint_grid(tree_cache.page_size)
-            if get_context().is_config_namespace_published("exec")
-            and get_exec().mamba.enable_mamba_extra_buffer
-            and tree_cache.supports_mamba()
-            and not tree_cache.disable
-            else 0
-        )
-        self.windows_retire_behind_checkpoints = windows_retire_behind_checkpoints(
-            tree_cache
-        )
-        # Whether every cut must land on that grid, never below it.
-        self.strict_chunk_grid = (
-            self.windows_retire_behind_checkpoints
-            or deterministic_cuts_on_grid(tree_cache)
+        self.cuts = PrefillCuts.for_cache(
+            tree_cache,
+            page_size=page_size,
+            exact_fill=_use_exact_chunk_fill() and dllm_config is None,
         )
         self.prefill_tile_block_m = prefill_tile_block_m
         self.tree_cache = tree_cache
@@ -301,17 +225,6 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.dllm_config = dllm_config
-        # Mamba checkpoints only land on page-aligned chunk ends.
-        # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
-        # ends on pages, which some batch-invariant kernels depend on.
-        self.exact_chunk_fill = (
-            _use_exact_chunk_fill()
-            and dllm_config is None
-            and not (
-                tree_cache.supports_mamba() and tree_cache.supports_prefix_sharing()
-            )
-            and not get_exec().deterministic.enable_deterministic_inference
-        )
 
         if self.dllm_config is not None:
             self._init_dllm_meta(dllm_config)
@@ -535,39 +448,6 @@ class PrefillAdder:
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
 
-    @staticmethod
-    def _cuts_bidir_prompt(req: Req, cut: int) -> bool:
-        # Only the prompt is indivisible;
-        # replayed output attends causally, so a later chunk may continue it.
-        return req.bidir_prefix_len >= 0 and cut < len(req.origin_input_ids)
-
-    def floor_chunked_tokens(self, trunc_len: int, remaining: int) -> int:
-        """Round a *truncated* chunk down to the mamba kernel chunk grid.
-
-        The chunk that finishes a request may stop anywhere, so only shorten
-        when `trunc_len` really is a cut. Leave the cut alone when rounding
-        would empty it: making no progress is worse than losing a donation.
-        Under `strict_chunk_grid` such a cut returns 0 and the caller waits.
-        """
-        if self.mamba_chunk_grid <= 1 or trunc_len >= remaining:
-            return trunc_len
-        floored = trunc_len // self.mamba_chunk_grid * self.mamba_chunk_grid
-        if self.strict_chunk_grid:
-            # A continuation still gets one unit: see `_fit_next_chunk` and
-            # `grid_continuation_limit`.
-            return floored
-        return floored or trunc_len
-
-    def grid_continuation_limit(self, limit: int, remaining: int) -> int:
-        """Where windows retire behind the checkpoints, a continuing request's
-        chunk limit after the pass's runtime limits: floored onto the grid but
-        at least one unit (or the prompt's rest), so it never starves.
-        Elsewhere the limit may carry the memory bound, so it stays."""
-        if not self.windows_retire_behind_checkpoints or limit >= remaining:
-            return limit
-        grid = self.mamba_chunk_grid
-        return max(limit // grid * grid, min(grid, remaining))
-
     @capacity_decision
     def budget_state(self):
         no_token = self.chunked_req_waits or not self.memory_budget.admits_more()
@@ -622,7 +502,7 @@ class PrefillAdder:
         raw_extend_input_len = extend_input_len
         rounded_extend_input_len = self.ceil_paged_tokens(extend_input_len)
         compute_charge = (
-            raw_extend_input_len if self.exact_chunk_fill else rounded_extend_input_len
+            raw_extend_input_len if self.cuts.exact_fill else rounded_extend_input_len
         ) + replay_len
         extend_input_len = self._storage_tokens(
             raw_extend_input_len, prefix_tokens=prefix_len
@@ -843,7 +723,7 @@ class PrefillAdder:
         # A retained incomplete block runs on the rows it holds (the extend
         # allocation reuses them), so it is priced and charged no new rows.
         reuses_kv = bool(req.dllm_incomplete_ids) and req.kv.holds_kv
-        self.memory_budget.prepare_block(req)
+        self.memory_budget.prepare_dllm_block_for_pricing(req)
         _rem_tokens = self._get_dllm_remain_tokens(req, reuses_kv=reuses_kv)
 
         if _rem_tokens <= 0:
@@ -922,7 +802,7 @@ class PrefillAdder:
 
     def chunk_budget(self, req: Req) -> int:
         if not self.has_chunk_budget:
-            # Without chunked prefill, a mamba branch cut chunks the prompt.
+            # A reuse cut can split a prompt even without a configured chunk limit.
             return len(req.full_untruncated_fill_ids) - req.prefix_len
         return max(self.rem_chunk_tokens, 0)
 
@@ -1025,38 +905,26 @@ class PrefillAdder:
                 waiting_queue_len=self.waiting_queue_len,
             )
 
-        limit = chunk_tokens
-        if self.strict_chunk_grid and not self.windows_retire_behind_checkpoints:
-            # A cut below the grid waits: the room kept for shorter
-            # requests must leave the continuation one grid unit.
-            limit = max(limit, self.mamba_chunk_grid)
-        _rem_tokens = min(_rem_tokens, limit)
-
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        branch_cut = self._mamba_branch_cut(
+        limit = self.cuts.continuation_limit(
             req,
-            prefix_len=req.prefix_len,
-            chunk_limit=_rem_tokens,
-            cut_alignment=math.lcm(self.mamba_chunk_grid, truncation_align_size or 1),
-        )
-        _rem_tokens = self.grid_continuation_limit(
-            branch_cut or _rem_tokens, cand_extend_input_len
+            remaining=cand_extend_input_len,
+            available=_rem_tokens,
+            requested=chunk_tokens,
+            alignment=truncation_align_size,
         )
         _rem_tokens = self.memory_budget.fit_chunk(
             req,
             state_slots=self.memory_budget.request_state_slots(req),
             extend_input_len=cand_extend_input_len,
             max_new_tokens=self._remaining_decode_tokens(req),
-            chunk_limit=_rem_tokens,
-            # A chunk cut short of the prompt lands on the cut grid.
-            chunk_align=self.mamba_chunk_grid if self.mamba_chunk_grid > 1 else None,
+            chunk_limit=limit,
+            chunk_align=self.cuts.grid if self.cuts.grid > 1 else None,
         )
         if _rem_tokens is None:
             return None
         truncated = cand_extend_input_len > _rem_tokens
-        new_len = self.floor_chunked_tokens(
-            min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
-        )
+        new_len = self.cuts.continuation_length(_rem_tokens, cand_extend_input_len)
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return None
@@ -1436,35 +1304,6 @@ class PrefillAdder:
         # the request slot. Once loaded, only unallocated state remains pending.
         return total_tokens, self.memory_budget.state_slots_with_load_back(req)
 
-    def _mamba_branch_cut(
-        self,
-        req: Req,
-        *,
-        prefix_len: int,
-        chunk_limit: Optional[int],
-        cut_alignment: int,
-    ) -> Optional[int]:
-        grid = self.mamba_branch_checkpoint_grid
-        if not grid:
-            return None
-        branch = req.mamba_branching_seqlen
-        end = len(req.full_untruncated_fill_ids)
-        if (
-            branch is not None
-            and prefix_len < branch
-            and end - branch >= grid
-            and (branch - prefix_len) % mamba_cache_chunk_size() == 0
-            and (chunk_limit is None or end - prefix_len - chunk_limit < grid)
-        ):
-            # One extend tracks one state: leave the prompt-end snapshot to
-            # the next chunk instead of replacing it with the branch snapshot.
-            cut = -(-(branch - prefix_len) // cut_alignment) * cut_alignment
-            if end - prefix_len - cut >= grid and not self._cuts_bidir_prompt(
-                req, prefix_len + cut
-            ):
-                return cut
-        return None
-
     def _select_prefill_admission(
         self,
         req: Req,
@@ -1483,7 +1322,7 @@ class PrefillAdder:
         # Whether the request fits whole. Against the raw length under
         # exact-chunk-fill, so a request whose ceiled length would spill is
         # not needlessly split into a second chunk.
-        chunk_fit_tokens = extend_len if self.exact_chunk_fill else input_tokens
+        chunk_fit_tokens = extend_len if self.cuts.exact_fill else input_tokens
         replay_len = prefill_replay_len(req, prefix_len)
         chunk_limit = self.rem_chunk_tokens
         if chunk_limit is not None and replay_len:
@@ -1494,11 +1333,12 @@ class PrefillAdder:
         has_chunked_req = has_chunked_req or self.new_chunked_req is not None
         branch_cut = None
         if not has_chunked_req:
-            branch_cut = self._mamba_branch_cut(
+            branch_cut = self.cuts.preferred_cut(
                 req,
                 prefix_len=prefix_len,
-                chunk_limit=chunk_limit,
-                cut_alignment=math.lcm(self.page_size, truncation_align_size or 1),
+                remaining=extend_len,
+                limit=chunk_limit,
+                alignment=math.lcm(self.page_size, truncation_align_size or 1),
             )
             chunk_limit = branch_cut or chunk_limit
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
@@ -1547,28 +1387,13 @@ class PrefillAdder:
                 # continuation cut short by memory or a branch cut, or
                 # skipped, leaves chunk budget to spare.
                 return AddReqResult.OTHER
-            if self.exact_chunk_fill:
-                # Take the remainder verbatim so the batch hits exactly
-                # chunked_prefill_size. `chunk_fit_tokens > chunk_tokens_limit`
-                # here, so this never runs past the end of the prompt. Uses the
-                # limit rather than rem_chunk_tokens so an SWA-capped chunk stays
-                # capped.
-                extend_len = chunk_tokens_limit
-                if truncation_align_size is not None:
-                    extend_len = (
-                        extend_len // truncation_align_size * truncation_align_size
-                    )
-            else:
-                extend_len = chunk_tokens_limit // self.page_size * self.page_size
-                if truncation_align_size is not None:
-                    extend_len = (
-                        extend_len // truncation_align_size * truncation_align_size
-                    )
-                end = (prefix_len + extend_len) // self.page_size * self.page_size
-                extend_len = end - prefix_len
-            if extend_len <= 0 or self._cuts_bidir_prompt(
-                req=req, cut=prefix_len + extend_len
-            ):
+            extend_len = self.cuts.first_length(
+                req,
+                prefix_len=prefix_len,
+                limit=chunk_tokens_limit,
+                alignment=truncation_align_size,
+            )
+            if not extend_len:
                 return AddReqResult.OTHER
             is_chunked = True
             max_new_tokens = 0

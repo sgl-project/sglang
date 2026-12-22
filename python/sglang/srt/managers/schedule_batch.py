@@ -3,14 +3,11 @@ from __future__ import annotations
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
-    get_parallel,
     get_schedule,
-    mamba_cache_chunk_size,
-    mamba_checkpoint_grid,
     mamba_track_grid,
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
-from sglang.srt.utils.device import async_h2d, is_pin_memory_available
+from sglang.srt.utils.device import is_pin_memory_available
 
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -46,12 +43,11 @@ import sys
 from array import array
 from functools import lru_cache
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
 import msgspec
 import torch
 
-from sglang.kernels.ops.mamba.sconv_tracking import exact_track_seqlen
 from sglang.srt.beam_search.batch_tail import (
     BeamTail,
     append_beam_tail,
@@ -64,6 +60,9 @@ from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.mamba.prefill_track_metadata import (
+    build_prefill_track_metadata,
+)
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
@@ -86,10 +85,15 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     window_retirement,
     windows_retire_by_forward,
 )
+from sglang.srt.mem_cache.kv.track_slots import (
+    resolve_request_track_slots,
+    resolve_track_slots,
+)
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_checkpoint import prepare_prefill_checkpoints
 from sglang.srt.mem_cache.prefill_match import PendingStateInit, take_pending_state_init
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_resets
+from sglang.srt.model_executor.encoder_swa_replay import prepare_prefill_replay_resets
 from sglang.srt.model_executor.forward_batch_info import direct_load_back_ints_to_device
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 
@@ -160,24 +164,6 @@ def split_cached_prefix_by_tier(
     return device, host, storage
 
 
-class _MambaRadixCacheV2TrackEntry(NamedTuple):
-    track_mask: bool
-    track_position: int
-    track_seqlen: int
-
-
-def _gather_mamba_track_indices(
-    ping_pong_mapping: torch.Tensor,
-    req_pool_indices: torch.Tensor,
-    track_positions: torch.Tensor,
-) -> torch.Tensor:
-    """Each request's ping-pong slot id at its track position, read on the device.
-    A negative position has no slot and gives the reserved slot 0, which a
-    forward may write but nothing reads."""
-    slots = ping_pong_mapping[req_pool_indices, track_positions.clamp(min=0)]
-    return torch.where(track_positions >= 0, slots, 0)
-
-
 def mamba_lazy_spec_in_window(
     req, mamba_track_interval: int, max_draft_tokens: int
 ) -> bool:
@@ -192,31 +178,14 @@ def mamba_lazy_spec_in_window(
 
 
 def set_mamba_track_indices_from_reqs(
-    batch, track_positions: Optional[List[int]] = None
-):
-    """Build mamba_track_indices from req objects (authoritative source).
-
-    track_positions: optional per-req ping-pong position override (the lazy
-    spec track plan, see mamba_lazy_spec_prepare); -1 has no slot.
-    """
-    mapping = batch.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping
-    if track_positions is None:
-        track_positions = [req.kv.mamba_next_track_idx for req in batch.reqs]
-    batch.mamba_track_buffer_indices = [0 if p is None else p for p in track_positions]
-    # A request with no ping-pong buffer (none given yet in spec v2 verify, or
-    # freed under overlap, when it may already belong to another request) has
-    # no slot.
-    host_positions = [
-        -1 if req.kv.mamba_next_track_idx is None else position
-        for req, position in zip(batch.reqs, track_positions)
-    ]
-    positions = async_h2d(host_positions, dtype=torch.int64, device=mapping.device)
-    if min(host_positions, default=0) >= 0:
-        batch.mamba_track_indices = mapping[batch.req_pool_indices, positions]
-    else:
-        batch.mamba_track_indices = _gather_mamba_track_indices(
-            mapping, batch.req_pool_indices, positions
-        )
+    batch: ScheduleBatch, track_positions: Optional[List[int]] = None
+) -> None:
+    """Bind decode positions or the lazy verify plan to the current request rows."""
+    slots = resolve_request_track_slots(
+        batch.req_to_token_pool, batch.req_pool_indices, batch.reqs, track_positions
+    )
+    batch.mamba_track_buffer_indices = slots.positions
+    batch.mamba_track_indices = slots.indices
 
 
 def unresumable_abort_message(*, is_bidir: bool = False) -> str:
@@ -463,36 +432,6 @@ def _compute_chunked_req_next_prompt_token(
         return None
     if origin_ids[fill_len] < vocab_size:
         return int(origin_ids[fill_len])
-    return None
-
-
-def prefill_checkpoint_boundary(
-    prefix_len: int, extend_len: int, checkpoint_grid: int
-) -> Optional[int]:
-    """Depth a prefill extend checkpoints at without DCP: the last whole
-    ``checkpoint_grid`` multiple past the prefix; None (no checkpoint, so no
-    window row retires behind one) for an extend shorter than the grid."""
-    if extend_len < checkpoint_grid:
-        return None
-    return prefix_len + extend_len // checkpoint_grid * checkpoint_grid
-
-
-def branch_checkpoint(
-    prefix_len: int,
-    branching_seqlen: Optional[int],
-    track_seqlen: int,
-    cache_chunk_size: int,
-) -> Optional[int]:
-    """The branch depth (`branching_checkpoint_depth`) an extend tracks instead
-    of its own checkpoint, when it lies inside the extend before ``track_seqlen``
-    on the state-chunk grid past the prefix; else None."""
-    if branching_seqlen is None:
-        return None
-    if (
-        prefix_len < branching_seqlen < track_seqlen
-        and (branching_seqlen - prefix_len) % cache_chunk_size == 0
-    ):
-        return branching_seqlen
     return None
 
 
@@ -982,7 +921,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.seq_lens_cpu = seq_lens_cpu
         self.extend_num_tokens = extend_num_tokens
 
-        if (resets := prefill_replay_resets(reqs)) is not None:
+        if (resets := prepare_prefill_replay_resets(reqs)) is not None:
             self.encoder_swa_reset = resets
         # Allocate memory
         out_cache_loc, req_pool_indices_tensor, req_pool_indices_cpu = alloc_for_extend(
@@ -998,9 +937,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         input_id_lens = [len(input_id) for input_id in input_ids]
         extend_input_logprob_token_ids = []
         multimodal_inputs = []
-        mamba_track_mask_cpu = []
-        mamba_track_positions_cpu = []
-        mamba_track_seqlens_cpu = []
 
         for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
             req.extend_batch_idx += 1
@@ -1068,12 +1004,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
                 req.already_computed = seq_len
             req.is_retracted = False
-
-            if get_exec().mamba.enable_mamba_extra_buffer:
-                track_entry = self._mamba_radix_cache_v2_req_prepare_for_extend(req)
-                mamba_track_mask_cpu.append(track_entry.track_mask)
-                mamba_track_positions_cpu.append(track_entry.track_position)
-                mamba_track_seqlens_cpu.append(track_entry.track_seqlen)
 
             if self.return_logprob:
                 # Find input logprob token ids.
@@ -1188,25 +1118,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.extend_logprob_start_lens = extend_logprob_start_lens
         self.extend_input_logprob_token_ids = extend_input_logprob_token_ids
 
-        if get_exec().mamba.enable_mamba_extra_buffer:
-            self.mamba_prefill_track_mask_cpu = mamba_track_mask_cpu
-            self.mamba_track_seqlens_cpu = mamba_track_seqlens_cpu
-            # Ping-pong slot ids live on the device; gather them there.
-            track_positions = torch.tensor(
-                mamba_track_positions_cpu, dtype=torch.int64, pin_memory=_pin
-            ).to(self.device, non_blocking=True)
-            self.mamba_track_indices = _gather_mamba_track_indices(
-                self.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping,
-                self.req_pool_indices,
-                track_positions,
-            )
-            self.mamba_track_mask = torch.tensor(
-                mamba_track_mask_cpu, dtype=torch.bool, pin_memory=_pin
-            ).to(self.device, non_blocking=True)
-            self.mamba_track_seqlens = torch.tensor(
-                mamba_track_seqlens_cpu, dtype=torch.int64, pin_memory=_pin
-            ).to(self.device, non_blocking=True)
-
+        self._prepare_prefill_tracking()
         self.pending_state_init = take_pending_state_init(
             reqs, previous=self.pending_state_init
         )
@@ -1219,157 +1131,27 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             vocab_size=self.model_config.vocab_size, device=self.device
         )
 
-    def _mamba_radix_cache_v2_req_prepare_for_extend(
-        self,
-        req: Req,
-    ) -> _MambaRadixCacheV2TrackEntry:
-        cache_chunk_size = mamba_cache_chunk_size()
-        state_chunk_size = getattr(
-            self.model_config.hf_text_config, "mamba_chunk_size", 64
+    def _prepare_prefill_tracking(self) -> None:
+        checkpoints = prepare_prefill_checkpoints(
+            self.reqs,
+            tree_cache=self.tree_cache,
+            model_config=self.model_config,
+            pool=self.req_to_token_pool,
+            allocator=self.token_to_kv_pool_allocator,
         )
-        # Donated depth must land on the actual DCP-widened radix page, while
-        # kernel snapshots stay on the cache chunk grid.
-        checkpoint_grid = mamba_checkpoint_grid(self.tree_cache.page_size)
+        if checkpoints is None:
+            return
 
-        def _force_track_h(i: int) -> int:
-            # h is indexed relative to the extend start, so check that offset.
-            assert (i - req.prefix_len) % cache_chunk_size == 0, (
-                f"The force track calculation only handles last-position or "
-                f"unaligned seqlens, so it needs a chunk-aligned offset to "
-                f"start from. But i={i} prefix_len={req.prefix_len} "
-                f"chunk_size={cache_chunk_size} checkpoint_grid={checkpoint_grid}"
-            )
-            # There are 3 cases for mamba_track_seqlen passed to mamba_track_seqlens_cpu:
-            # 1) aligned with cache_chunk_size-> retrieve from last_recurrent_state
-            #    a) is the last position -> retrieve from last_recurrent_state
-            #    b) is NOT the last position -> retrieve from h
-            # 2) unaligned with cache_chunk_size -> retrieve from h
-            # Currently, the math calculation only supports case 1a and 2. So for 1b, we need to add 1
-            # to force the math calculation to retrieve the correct mamba state from h.
-            return i + 1
-
-        prefix_len = req.prefix_len
-        seq_end = req.extend_end
-        track_end = (
-            min(seq_end, req.bidir_prefix_len) if req.bidir_prefix_len >= 0 else seq_end
+        self.mamba_track_indices = resolve_track_slots(
+            self.req_to_token_pool,
+            self.req_pool_indices,
+            [row.position for row in checkpoints.rows],
         )
-        track_extend_len = max(0, track_end - prefix_len)
-        if req.shares_history and prefix_len % checkpoint_grid != 0:
-            return self._streaming_turn_track_entry(
-                req=req,
-                checkpoint_grid=checkpoint_grid,
-                state_chunk_size=state_chunk_size,
-            )
-        if get_parallel().dcp_enabled:
-            # DCP widens radix pages beyond scheduler chunk boundaries. Pick an
-            # absolute page depth only when the kernel produced an h snapshot.
-            mamba_track_seqlen_aligned = (
-                track_end // checkpoint_grid
-            ) * checkpoint_grid
-            mask = (
-                mamba_track_seqlen_aligned > prefix_len
-                and (mamba_track_seqlen_aligned - prefix_len) % cache_chunk_size == 0
-            )
-        else:
-            # Chunked prefill can leave an active request off the absolute
-            # checkpoint grid. Without DCP, keep tracking snapshots relative to
-            # that request prefix so later chunks can continue donating states.
-            boundary = prefill_checkpoint_boundary(
-                prefix_len=prefix_len,
-                extend_len=track_extend_len,
-                checkpoint_grid=checkpoint_grid,
-            )
-            mask = boundary is not None
-            mamba_track_seqlen_aligned = prefix_len if boundary is None else boundary
-        track_position = req.kv.mamba_next_track_idx
-        mamba_track_seqlen = -1
-        if mask:
-            # mamba_track_seqlen is used to calculate the indices to track in
-            # hybrid_linear_attn_backend's _init_track_ssm_indices. Due to the
-            # fact that the ssm state between aligned and non-aligned are retrieved differently,
-            # if 1) last pos and 2) is aligned, then retrieved from the last_recurrent_state,
-            # otherwise retrieved from h (i.e. unaligned).
-            # We need to pass the non-aligned seqlen to the calculation. Even though
-            # we pass in mamba_track_seqlen, the actual tracked seqlen is mamba_last_track_seqlen.
-            mamba_track_seqlen = seq_end
-
-            # A coarser checkpoint grid may not be a model-state boundary, so
-            # force retrieval from the intermediate h state in that case.
-            mamba_track_fla_chunk_aligned = (
-                req.prefix_len + (req.extend_len // state_chunk_size) * state_chunk_size
-            )
-            if mamba_track_fla_chunk_aligned != mamba_track_seqlen_aligned:
-                # We want to track mamba_track_seqlen_aligned, and it's not the last position,
-                # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
-                mamba_track_seqlen = _force_track_h(mamba_track_seqlen_aligned)
-
-            # Admission splits at the branch when alignment permits. Otherwise
-            # keep the tail snapshot if no later chunk can take another one.
-            branch = None
-            if (
-                req.mamba_branching_seqlen is not None
-                and len(req.full_untruncated_fill_ids) - seq_end >= checkpoint_grid
-            ):
-                branch = branch_checkpoint(
-                    req.prefix_len,
-                    req.mamba_branching_seqlen,
-                    mamba_track_seqlen,
-                    cache_chunk_size,
-                )
-            if branch is not None:
-                # We want to track mamba_track_seqlen_aligned, and it's not the last position,
-                # so we need to add 1 to the seqlen to retrieve the correct mamba state from h.
-                # See _force_track_h() for more details.
-                mamba_track_seqlen = _force_track_h(branch)
-                mamba_track_seqlen_aligned = branch
-            self._advance_state_tracking(
-                req, boundary=mamba_track_seqlen_aligned, track_position=track_position
-            )
-
-        return _MambaRadixCacheV2TrackEntry(
-            track_mask=mask,
-            track_position=track_position,
-            track_seqlen=mamba_track_seqlen,
-        )
-
-    def _streaming_turn_track_entry(
-        self, *, req: Req, checkpoint_grid: int, state_chunk_size: int
-    ) -> _MambaRadixCacheV2TrackEntry:
-        """A streaming turn resumes off the page grid, so a checkpoint counted from
-        its prefix names no radix page: track the last page boundary the extend
-        crosses at an exact depth, which must leave a full state chunk inside it."""
-        boundary = req.extend_end // checkpoint_grid * checkpoint_grid
-        track_position = req.kv.mamba_next_track_idx
-        if boundary - req.prefix_len < state_chunk_size:
-            return _MambaRadixCacheV2TrackEntry(
-                track_mask=False, track_position=track_position, track_seqlen=-1
-            )
-        self._advance_state_tracking(
-            req, boundary=boundary, track_position=track_position
-        )
-        return _MambaRadixCacheV2TrackEntry(
-            track_mask=True,
-            track_position=track_position,
-            track_seqlen=exact_track_seqlen(boundary),
-        )
-
-    def _advance_state_tracking(
-        self, req: Req, *, boundary: int, track_position: int
-    ) -> None:
-        kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator).advance(
-            req,
-            tracking=TrackingAdvance(
-                boundary=boundary,
-                last_position=track_position,
-                next_position=(
-                    track_position
-                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
-                    else self.req_to_token_pool.get_mamba_ping_pong_other_idx(
-                        track_position
-                    )
-                ),
-            ),
-        )
+        metadata = build_prefill_track_metadata(checkpoints, self.reqs, self.device)
+        self.mamba_prefill_track_mask_cpu = metadata.mask_cpu
+        self.mamba_track_seqlens_cpu = metadata.seqlens_cpu
+        self.mamba_track_mask = metadata.mask
+        self.mamba_track_seqlens = metadata.seqlens
 
     def mix_with_running(self, running_batch: ScheduleBatch):
         self.forward_mode = ForwardMode.MIXED

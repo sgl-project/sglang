@@ -6,6 +6,63 @@ before these row indices gather physical source and destination slots.
 
 from dataclasses import dataclass
 from itertools import accumulate
+from typing import TYPE_CHECKING
+
+import msgspec
+import torch
+
+from sglang.kernels.ops.mamba.sconv_tracking import exact_track_seqlen
+from sglang.srt.mem_cache.kv.track_slots import upload_track_metadata
+
+if TYPE_CHECKING:
+    from sglang.srt.configs.mamba_utils import SnapshotGrid
+    from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.prefill_checkpoint import (
+        PrefillCheckpoint,
+        PrefillCheckpoints,
+    )
+
+
+def encode_track_seqlen(
+    row: "PrefillCheckpoint", req: "Req", *, snapshots: "SnapshotGrid"
+) -> int:
+    """Encode a cache depth for both host and device row selection."""
+    if row.depth is None:
+        return -1
+    if row.origin == "streaming":
+        return exact_track_seqlen(row.depth)
+    if row.origin == "extend" and snapshots.is_last_complete(
+        row.depth, prefix=req.prefix_len, end=req.extend_end
+    ):
+        # An aligned end selects the final state. A partial last chunk
+        # selects the snapshot immediately before it.
+        return req.extend_end
+    # An aligned interior selector would pick the final state. Point
+    # into the next chunk to recover the intermediate snapshot instead.
+    return row.depth + 1
+
+
+class PrefillTrackMetadata(msgspec.Struct, frozen=True):
+    mask_cpu: list[bool]
+    seqlens_cpu: list[int]
+    mask: torch.Tensor
+    seqlens: torch.Tensor
+
+
+def build_prefill_track_metadata(
+    checkpoints: "PrefillCheckpoints", reqs: list["Req"], device: torch.device
+) -> PrefillTrackMetadata:
+    mask = [row.depth is not None for row in checkpoints.rows]
+    lengths = [
+        encode_track_seqlen(row, req, snapshots=checkpoints.snapshots)
+        for row, req in zip(checkpoints.rows, reqs, strict=True)
+    ]
+    return PrefillTrackMetadata(
+        mask,
+        lengths,
+        upload_track_metadata(mask, dtype=torch.bool, device=device),
+        upload_track_metadata(lengths, dtype=torch.int64, device=device),
+    )
 
 
 @dataclass
