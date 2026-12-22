@@ -63,6 +63,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import (
     rope_cos_sin,
 )
 from sglang.srt.hardware_backend.npu.utils import (
+    is_npu_arch35,
     use_npu_arch35_mxfp8_wo_a,
 )
 from sglang.srt.hf_transformers import get_rope_config
@@ -1038,6 +1039,15 @@ class MqaAttentionBase(nn.Module):
     ) -> None:
         super().__init__()
         self.is_dsv41 = getattr(config, "model_type", None) == "deepseek_v41"
+        # The target uses its configured ratios. Draft attention overrides the
+        # ratio and owns a separately formatted KV pool.
+        self.use_npu_flashmla_decode = (
+            self.is_dsv41
+            and compress_ratio is None
+            and _is_npu
+            and envs.SGLANG_NPU_DSV41_FUSED_FLASHMLA_DECODE.get()
+            and is_npu_arch35()
+        )
         self.attn_tp_rank: int = get_parallel().attn_tp_rank
         self.attn_tp_size: int = get_parallel().attn_tp_size
 
@@ -1096,7 +1106,9 @@ class MqaAttentionBase(nn.Module):
         # NPU Ascend 950 runs wo_a as a batched MXFP8 GEMM instead of deep_gemm's FP8 one,
         # but it needs the same quantized weights.
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(
-            quant_config, wo_a_keeps_quant_config
+            quant_config,
+            wo_a_keeps_quant_config,
+            allow_v41_block32=self.use_npu_flashmla_decode,
         )
         quantize_wo_a = fp8 or self.use_npu_arch35_mxfp8_wo_a
         if wo_a_keeps_quant_config is None:
@@ -1501,6 +1513,22 @@ class MQALayer(MqaAttentionBase):
             # rounding the table once equals rounding each gathered element.
             rope.ensure_tables(torch.float32)
             rope.ensure_tables(torch.bfloat16)
+            if self.use_npu_flashmla_decode:
+                if (
+                    not self.use_npu_arch35_mxfp8_wo_a
+                    or getattr(quant_config, "scale_fmt", None) != "ue8m0"
+                    or self.n_local_heads != 64
+                    or self.head_dim != 512
+                    or self.qk_rope_head_dim != 64
+                    or self.n_local_groups <= 0
+                    or self.n_local_heads % self.n_local_groups
+                ):
+                    raise ValueError(
+                        "Fused FlashMLA decode requires 64 local query heads, "
+                        "512-dimensional heads, 64-dimensional RoPE and "
+                        "grouped MXFP8 wo_a with UE8M0 checkpoint scales."
+                    )
+                rope.flashmla_table()
             # npu_rms_norm has no weight-free overload; the per-head q norm
             # reads this cached ones vector instead of paying a per-call
             # alloc + fill.
@@ -2350,6 +2378,7 @@ class MQALayer(MqaAttentionBase):
         q_rope_out: Optional[torch.Tensor] = None,
         k_nope_out: Optional[torch.Tensor] = None,
         k_rope_out: Optional[torch.Tensor] = None,
+        fused_flashmla_decode: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         x_linear = x_quant if x_quant is not None else x
         if self.fuse_wqa_wkv:
@@ -2553,7 +2582,7 @@ class MQALayer(MqaAttentionBase):
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
-            if self.q_head_norm:
+            if self.q_head_norm and not fused_flashmla_decode:
                 q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
 
             if qkv_a is not None:
@@ -2565,13 +2594,22 @@ class MQALayer(MqaAttentionBase):
             cos4, sin4 = self._get_npu_rope_position_cache(
                 forward_batch, positions, q.dtype, inverse=False
             )
-            Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                q,
-                kv.unsqueeze(1),
-                cos4,
-                sin4,
-                qk_nope_dim=self.qk_nope_head_dim,
-            )
+            if fused_flashmla_decode:
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    kv.unsqueeze(1),
+                    None,
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
+            else:
+                Dsv4NpuRoPE.apply_rotary_mul_inplace(
+                    q,
+                    kv.unsqueeze(1),
+                    cos4,
+                    sin4,
+                    qk_nope_dim=self.qk_nope_head_dim,
+                )
             kv_for_cache = kv
             if use_cp:
                 kv_for_cache = cp_gather_full_sequence_states(
@@ -2923,6 +2961,16 @@ class MQALayer(MqaAttentionBase):
                 tp_slice = slice(0, self.n_local_heads)
                 q_out = q_padded[:, tp_slice, :]
         attn_sink = self._local_attn_sink(kernel_num_heads)
+        fused_flashmla_decode = (
+            _is_npu
+            and getattr(attn_backend, "_dsv41_flashmla", False)
+            and self.use_npu_flashmla_decode
+            and forward_batch.forward_mode.is_decode()
+            and x.shape[0] > 0
+        )
+        if fused_flashmla_decode:
+            # The fused operator consumes the local, unrotated BF16 queries.
+            enable_multi_stream = False
 
         q_rope_freqs = None
         if enable_multi_stream:
@@ -2978,6 +3026,7 @@ class MQALayer(MqaAttentionBase):
                 q_rope_out=q_rope,
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
+                **({"fused_flashmla_decode": True} if fused_flashmla_decode else {}),
             )
             # set by _forward_prepare when q comes back unroped for the attention to rope
             q_rope_freqs, self._hip_q_rope_freqs = self._hip_q_rope_freqs, None
@@ -2992,6 +3041,35 @@ class MQALayer(MqaAttentionBase):
             o = self._forward_mega(
                 q, kernel_num_heads, attn_sink, forward_batch, attn_backend
             )
+            return self._project_wo_b(o, defer_all_reduce)
+
+        if fused_flashmla_decode:
+            from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
+                FlashMLADecodeParams,
+                flashmla_wo_a_scales,
+            )
+
+            cos_sin_cache = Dsv4NpuRoPE.for_freqs(
+                self.freqs_cis, self.rotary_emb
+            ).flashmla_table(allow_build=False)
+            o_fp8, o_sf = attn_backend.forward(
+                q=q,
+                k=q,
+                v=q,
+                layer=self.attn_mqa,
+                forward_batch=forward_batch,
+                compress_ratio=self.compress_ratio,
+                attn_sink=attn_sink,
+                save_kv_cache=False,
+                fused_flashmla=FlashMLADecodeParams(
+                    positions=positions,
+                    cos_sin_cache=cos_sin_cache,
+                    n_wv_group=self.n_local_groups,
+                    enable_q_norm=self.q_head_norm,
+                    rms_norm_eps=self.eps,
+                ),
+            )
+            o = self._project_npu_mxfp8_wo_a(o_fp8, flashmla_wo_a_scales(o_sf))
             return self._project_wo_b(o, defer_all_reduce)
 
         # save_kv_cache = kv is not None selects who writes the ring. When kv is
@@ -3183,18 +3261,7 @@ class MQALayer(MqaAttentionBase):
                 o, o_scale = npu_quant_ops.dynamic_mx_quant(
                     o, dst_type=torch.float8_e4m3fn
                 )
-                o = npu_matmul_ops.transpose_quant_batchmatmul(
-                    o,
-                    self.wo_a.weight,
-                    dtype=torch.bfloat16,
-                    bias=None,
-                    group_sizes=(0, 0, 32),
-                    x1_scale=o_scale.view(torch.float8_e8m0fnu),
-                    x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
-                    perm_x1=(1, 0, 2),
-                    perm_x2=(0, 1, 2),
-                    perm_y=(1, 0, 2),
-                )
+                o = self._project_npu_mxfp8_wo_a(o, o_scale)
             elif self.wo_a_fp8 and _wo_a_fp8_mxscale is not None:
                 # ROCm gfx950/gfx1250: same fp8 absorb GEMM as the DeepGEMM path below,
                 # but through aiter's e8m0 block-scale batched GEMM. The
@@ -3283,6 +3350,20 @@ class MQALayer(MqaAttentionBase):
                     )
 
         return o
+
+    def _project_npu_mxfp8_wo_a(self, o, o_scale):
+        return npu_matmul_ops.transpose_quant_batchmatmul(
+            o,
+            self.wo_a.weight,
+            dtype=torch.bfloat16,
+            bias=None,
+            group_sizes=(0, 0, 32),
+            x1_scale=o_scale.view(torch.float8_e8m0fnu),
+            x2_scale=self.wo_a.weight_scale_inv.view(torch.float8_e8m0fnu),
+            perm_x1=(1, 0, 2),
+            perm_x2=(0, 1, 2),
+            perm_y=(1, 0, 2),
+        )
 
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
@@ -5116,7 +5197,11 @@ class DeepseekV4ForCausalLM(
         self.tp_size = get_parallel().tp_size
         self.quant_config = quant_config
         self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
-        self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
+        self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(
+            quant_config,
+            allow_v41_block32=config.model_type == "deepseek_v41"
+            and envs.SGLANG_NPU_DSV41_FUSED_FLASHMLA_DECODE.get(),
+        )
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None

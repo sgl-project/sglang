@@ -1494,6 +1494,8 @@ class Envs:
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
+    # Ascend A5 DeepSeek-V4.1: FlashMLA KV rows and fused MXFP8 decode.
+    SGLANG_NPU_DSV41_FUSED_FLASHMLA_DECODE = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the
     # routed front / DeepEP dispatch / routed GEMMs, respectively.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)

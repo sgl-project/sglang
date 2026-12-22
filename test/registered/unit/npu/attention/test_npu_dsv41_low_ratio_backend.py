@@ -1099,6 +1099,50 @@ class TestForwardDispatch(CustomTestCase):
             )
         self.assertEqual(backend._forward_low_ratio_attention.call_count, 3)
 
+    def test_flashmla_route_maps_window_and_compressed_page_tables(self):
+        backend = _low_ratio_backend()
+        backend._dsv41_flashmla = True
+        fm = backend.forward_metadata
+        fm.actual_seq_lengths_q_pa = torch.arange(2, dtype=torch.int32)
+        fm.swa_page_table = torch.tensor([[2]], dtype=torch.int32)
+        fm.dsv41_win_sparse_indices = torch.tensor([[[0, 1]]], dtype=torch.int32)
+        fm.dsv41_win_topk_length = torch.tensor([[2]], dtype=torch.int32)
+        fm.c2_page_table = torch.tensor([[3]], dtype=torch.int32)
+        fm.c2_topk_indices = torch.tensor([[[1]]], dtype=torch.int32)
+        fm.dsv41_cmp_topk_length_c2 = torch.tensor([[1]], dtype=torch.int32)
+        swa = torch.empty(4, 4, 1, 528, dtype=torch.uint8)
+        compressed = torch.empty(4, 2, 1, 288, dtype=torch.uint8)
+        backend.token_to_kv_pool = SimpleNamespace(
+            get_swa_buffer=MagicMock(return_value=swa),
+            get_compress_buffer=MagicMock(return_value=compressed),
+        )
+        q = torch.zeros(1, 64, 512, dtype=torch.bfloat16)
+        fused = dsv4_backend.FlashMLADecodeParams(
+            torch.tensor([1]), torch.ones(2, 64), 8, False, 0.0
+        )
+        batch = SimpleNamespace(
+            forward_mode=dsv4_backend.ForwardMode.DECODE,
+            seq_lens=torch.tensor([2]),
+        )
+        with patch.object(dsv4_backend, "flashmla_attention", return_value="OUT") as op:
+            out = backend.forward(
+                q,
+                q,
+                q,
+                SimpleNamespace(layer_id=0, scaling=0.1),
+                batch,
+                compress_ratio=2,
+                save_kv_cache=False,
+                fused_flashmla=fused,
+            )
+        self.assertEqual(out, "OUT")
+        kwargs = op.call_args.kwargs
+        self.assertIs(kwargs["k_cache"], swa)
+        self.assertIs(kwargs["extra_k_cache"], compressed)
+        self.assertIs(kwargs["fused"], fused)
+        self.assertEqual(kwargs["indices"][0, :2].tolist(), [8, 9])
+        self.assertEqual(kwargs["extra_indices"][0, 0].item(), 7)
+
     def test_v4_backend_still_rejects_v41_ratios(self):
         backend = _low_ratio_backend(ratios=())
         with self.assertRaises(ValueError):

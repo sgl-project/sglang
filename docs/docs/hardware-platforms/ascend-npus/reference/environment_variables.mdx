@@ -33,6 +33,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_DSV41_FUSED_FLASHMLA_DECODE</code></td>
+      <td>Enables experimental fused FlashMLA decode and the corresponding packed KV format for DeepSeek-V4.1 on a full 32-core Ascend 950 (A5). Requires an Ascend FlashMLA installation exposing <code>fused_norm_rope_attn_rope_cast.decode</code>, sgl-kernel-npu exposing <code>fused_flash_mla_decode</code>, 64 local query heads, and FP8 output projection weights with UE8M0 checkpoint scales. Set to <code>1</code> on all workers sharing the KV cache.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>ASCEND_USE_PAGED_MTP</code></td>
       <td>Enables <code>paged_mtp_attention_decode</code> for draft-model MHA attention in DSpark, such as the Kimi-K3 DSpark draft model. Applies to eager execution and graph replay. Does not change target-model attention or ordinary non-speculative decode.</td>
       <td><code>false</code></td>
