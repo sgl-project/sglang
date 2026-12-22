@@ -370,6 +370,7 @@ class KVStorage:
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
         reprefill_tail_tokens: int = 0,
+        retain_ranges: Optional[list[tuple[int, int]]] = None,
     ) -> None:
         """Apply checkpoint tracking and retire rows outside the read window.
 
@@ -402,7 +403,15 @@ class KVStorage:
             free_segment=lambda ids, start_pos: self._allocator.free_window_segment(
                 sub_pool, ids, start_pos=start_pos
             ),
+            retain_ranges=retain_ranges,
         )
+
+    def free_window_rows(
+        self, sub_pool: str, ids: torch.Tensor, *, start_pos: int
+    ) -> None:
+        """Give back one window's rows of a request's row positions starting at
+        ``start_pos`` (a retained window the tree did not adopt)."""
+        self._allocator.free_window_segment(sub_pool, ids, start_pos=start_pos)
 
     def release_row(self, holder) -> None:
         """Give back ``holder``'s row; its ids went back before. An active
