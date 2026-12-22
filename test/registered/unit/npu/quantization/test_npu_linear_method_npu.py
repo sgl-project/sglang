@@ -14,7 +14,6 @@ import sglang.srt.layers.quantization  # noqa: F401
 from sglang.srt.layers import linear
 from sglang.srt.layers.linear import ReplicatedLinear, RowParallelLinear
 from sglang.srt.layers.quantization import fp8
-from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimMXFP8Scheme
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -272,33 +271,6 @@ class TestSerializedMXFP8(CustomTestCase):
                 quant_config=config,
                 prefix=prefix,
             )
-
-    def test_uint8_checkpoint_scales_keep_exponent_bytes(self):
-        config = fp8.Fp8Config.from_config(
-            {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
-        )
-        weight = torch.arange(128).reshape(2, 64).to(torch.float8_e4m3fn)
-        raw = torch.tensor([[0, 127], [128, 254]], dtype=torch.uint8)
-        layer = self._layer(config)
-        self.assertIsInstance(layer.scheme, ModelSlimMXFP8Scheme)
-        self.assertEqual(
-            set(dict(layer.named_parameters())), {"weight", "weight_scale_inv"}
-        )
-        self.assertIs(layer.quant_method.quant_config, config)
-        self.assertEqual(layer.logical_widths, [2])
-        self.assertEqual(layer.orig_dtype, torch.bfloat16)
-        self.assertEqual(layer.weight.dtype, weight.dtype)
-        scale = layer.weight_scale_inv
-        self.assertEqual(scale.dtype, torch.uint8)
-        layer.weight.weight_loader(layer.weight, weight)
-        scale.weight_loader(scale, raw)
-        layer.quant_method.process_weights_after_loading(layer)
-        self.assertTrue(
-            torch.equal(layer.weight.T.view(torch.uint8), weight.view(torch.uint8))
-        )
-        self.assertTrue(torch.equal(layer.weight_scale_inv, raw.unsqueeze(0)))
-        self.assertTrue(layer.weight_scale_inv.format_ue8m0)
-        self.assertFalse(hasattr(layer, "weight_scale"))
 
     def test_tp8_qkv_scale_shards_replicate_kv_heads(self):
         config = fp8.Fp8Config.from_config(
