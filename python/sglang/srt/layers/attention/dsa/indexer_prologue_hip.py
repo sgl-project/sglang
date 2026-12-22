@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 from typing import Optional, Tuple
 
@@ -9,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.ops.attention.dsa.fp4_index_hip import (
     HEAD_DIM as _FP4_HEAD_DIM,
     Fp4IndexQuery,
@@ -232,6 +234,24 @@ def _indexer_front_fp4_kernel(
                 )
 
 
+@cache_once
+def _fp4_indexer_front_hip_module():
+    return load_jit(
+        "fp4_indexer_front_gfx950",
+        cuda_files=["dsa/fp4_indexer_front_gfx950.cuh"],
+        cuda_wrappers=[("fp4_indexer_front", "Fp4IndexerFrontGfx950Kernel::run")],
+        extra_cuda_cflags=["-O3", "-ffp-contract=off"],
+    )
+
+
+def _use_fp4_indexer_front_hip() -> bool:
+    if os.environ.get("SGLANG_ROCM_FP4_INDEXER_FRONT_HIP", "1") == "0":
+        return False
+    from sglang.srt.utils import is_gfx95_supported
+
+    return is_gfx95_supported()
+
+
 def indexer_front_fp4(
     query: torch.Tensor,
     gate: torch.Tensor,
@@ -282,9 +302,6 @@ def indexer_front_fp4(
         (tokens, heads, 1), dtype=torch.float32, device=query.device
     )
 
-    hb = _Q_HEADS_PER_PROGRAM
-    q_groups = heads // hb
-    nq_progs = tokens * q_groups
     k_loc = out_loc if out_loc.is_contiguous() else out_loc.contiguous()
     k_tokens = min(key.shape[0], k_loc.shape[0]) if store_k else 0
 
@@ -292,6 +309,66 @@ def indexer_front_fp4(
     if mla_kv_store is not None:
         kv_args, kv_kw, kv_progs = quantize_k_cache_store_plan(**mla_kv_store)
 
+    if (
+        _use_fp4_indexer_front_hip()
+        and query.data_ptr() % 16 == 0
+        and query.stride(0) % 8 == 0
+        and (k_tokens == 0 or (key.data_ptr() % 16 == 0 and key.stride(0) % 8 == 0))
+        and norm_weight.is_contiguous()
+        and norm_bias.is_contiguous()
+        and (
+            kv_progs == 0
+            or (
+                kv_args[2].data_ptr() % 4 == 0
+                and kv_args[2].stride(0) % 2 == 0
+                and (kv_kw["KV_DIM_ROPE"] == 0 or (kv_args[3].data_ptr() % 4 == 0 and kv_args[3].stride(0) % 2 == 0))
+                and kv_args[4].is_contiguous()
+            )
+        )
+    ):
+        has_kv = 1 if kv_progs > 0 else 0
+        kv_tokens = kv_progs // kv_kw["KV_BLOCKS"] if has_kv else 0
+        _fp4_indexer_front_hip_module().fp4_indexer_front(
+            query,
+            gate,
+            q_payload,
+            q_scale,
+            weights,
+            float(heads**-0.5),
+            float(softmax_scale),
+            key,
+            norm_weight,
+            norm_bias,
+            k_loc,
+            k_payload,
+            k_scale,
+            float(eps),
+            int(k_tokens),
+            int(page_keys),
+            int(dcp_rank),
+            int(dcp_size),
+            int(has_kv),
+            kv_args[1] if has_kv else k_payload,
+            kv_args[2] if has_kv else key,
+            kv_args[3] if has_kv else key,
+            kv_args[4] if has_kv else k_loc,
+            int(kv_tokens),
+            int(kv_args[5]) if has_kv else 0,
+            int(kv_kw["KV_ROW_STRIDE"]) if has_kv else 0,
+            int(kv_kw["KV_PAGE_SIZE"]) if has_kv else 1,
+            int(kv_kw["KV_PAGE_STRIDE"]) if has_kv else 0,
+            int(kv_kw["KV_DIM_NOPE"]) if has_kv else 0,
+            int(kv_kw["KV_DIM_ROPE"]) if has_kv else 0,
+            int(kv_kw["KV_NOPE_PART_BYTES"]) if has_kv else 0,
+            int(bool(kv_kw["KV_UE8M0"])) if has_kv else 0,
+            int(kv_kw["KV_DCP_RANK"]) if has_kv else 0,
+            int(kv_kw["KV_DCP_WORLD"]) if has_kv else 1,
+        )
+        return Fp4IndexQuery(q_payload, q_scale), weights
+
+    hb = _Q_HEADS_PER_PROGRAM
+    q_groups = heads // hb
+    nq_progs = tokens * q_groups
     total_progs = nq_progs + k_tokens + kv_progs
     if total_progs > 0:
         _indexer_front_fp4_kernel[(total_progs,)](
