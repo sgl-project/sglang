@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_scores import (
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+    VerifyWorkspace,
     finish_paged_indexer_topk,
     finish_prefill_indexer_topk,
     flat_selection_slots,
@@ -158,23 +159,25 @@ def get_index_k_cache(
     return k_cache.view(k_cache.shape[0], page_size, 1, 68)
 
 
-def _index_q_and_weights(
+def index_q_and_weights(
     *,
     indexer: DeepseekV41Indexer,
     x: torch.Tensor,
     q_lora: torch.Tensor,
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
+    head_weights_raw: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """fp4 index queries ``[rows, heads, 64]`` int8 with ``[rows, heads]`` packed
-    ue8m0 scales, and fp32 head weights ``[rows, heads]``."""
+    ue8m0 scales, and fp32 head weights ``[rows, heads]``. ``head_weights_raw`` is
+    ``indexer.head_weights_raw(x)`` when the caller already projected it."""
     rows, heads = x.shape[0], indexer.n_local_heads
     q, _ = indexer.wq_b(q_lora)
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),
         torch.view_as_real(freqs_cis).flatten(-2),
         positions,
-        indexer.head_weights_raw(x),
+        indexer.head_weights_raw(x) if head_weights_raw is None else head_weights_raw,
         indexer.head_weight_scale,
     )
     return q_fp4.view(rows, heads, 64), q_sf.view(rows, heads), weights
@@ -186,13 +189,16 @@ def get_deep_gemm_decode_data(
     indexer = inputs.indexer
     # The kernel sums head scores locally, so the indexer heads must be replicated.
     assert indexer.n_local_heads == indexer.n_heads
-    q_fp4, q_sf, weights = _index_q_and_weights(
-        indexer=indexer,
-        x=inputs.x,
-        q_lora=inputs.q_lora,
-        freqs_cis=inputs.freqs_cis,
-        positions=inputs.positions,
-    )
+    if inputs.index_q is not None:
+        q_fp4, q_sf, weights = inputs.index_q
+    else:
+        q_fp4, q_sf, weights = index_q_and_weights(
+            indexer=indexer,
+            x=inputs.x,
+            q_lora=inputs.q_lora,
+            freqs_cis=inputs.freqs_cis,
+            positions=inputs.positions,
+        )
     bs = q_fp4.shape[0]
     q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, 64)
     q_sf = q_sf.view(bs, 1, indexer.n_local_heads)
@@ -279,7 +285,7 @@ def get_deep_gemm_prefill_data(inputs: PrefillInputs) -> Optional[DeepGEMMPrefil
             plans[ratio] = plan
     if plan is None:
         return None
-    q_fp4, q_sf, weights = _index_q_and_weights(
+    q_fp4, q_sf, weights = index_q_and_weights(
         indexer=inputs.indexer,
         x=inputs.x,
         q_lora=inputs.q_lora,
@@ -358,7 +364,7 @@ def sharded_dense_prefill_topk(
 # ---------- torch ----------
 
 
-# Arbitrary cap on one bf16 [rows, heads, lc] score chunk; transients run ~3x this.
+# Arbitrary soft cap on one BF16 [rows, heads, lc] score chunk.
 _TORCH_SCORE_BUDGET_BYTES = 1 << 30
 
 
@@ -419,27 +425,17 @@ def prefill_requests(
             inputs.req_pool_indices, repeats, output_size=pos.numel()
         )
     assert inputs.seq_lens_cpu is not None
-    # First flattened-K column of each request row, as inputs.k_slots lays them out.
-    k_starts = dict(
-        zip(
-            inputs.req_pool_indices.tolist(),
-            itertools.accumulate((s // ratio for s in inputs.seq_lens_cpu), initial=0),
-        )
-    )
     inputs.reset_outputs()
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
     topk = indexer.index_topk
-    for r in torch.unique_consecutive(req).tolist():
-        tok = (req == r).nonzero().squeeze(1)
-        lens = compress_lens[tok]
-        lc = int(lens.max().item())
+    for k_start, tok, lens, lc in _request_rows(inputs, req, compress_lens):
         if lc == 0:
             continue
         j = torch.arange(lc, device=pos.device)
-        slots = inputs.k_slots[k_starts[r] : k_starts[r] + lc]
+        slots = inputs.k_slots[k_start : k_start + lc]
         # Dequantize only this request's visible K rows; the table is pool-sized.
         index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
         # Keep BF16 GEMM output rows aligned for Hopper tensor-core kernels.
@@ -463,6 +459,38 @@ def prefill_requests(
                 candidate_block_size=candidate_block_size,
             ),
         )
+
+
+def _request_rows(
+    inputs: PrefillInputs,
+    req: torch.Tensor,
+    compress_lens: torch.Tensor,
+) -> Iterator[tuple[int, torch.Tensor, torch.Tensor, int]]:
+    """Yield the K offset, query rows, per-row lengths and visible K width."""
+    widths = [s // inputs.compress_ratio for s in inputs.seq_lens_cpu]
+    starts = itertools.accumulate(widths, initial=0)
+    rows = inputs.rows_per_request
+    if (
+        inputs.rows_grouped
+        and rows is not None
+        and len(rows) == len(widths)
+        and sum(rows) == compress_lens.numel()
+    ):
+        tokens = torch.arange(compress_lens.numel(), device=compress_lens.device)
+        start = 0
+        for k_start, n, width in zip(starts, rows, widths):
+            if n:
+                end = start + n
+                yield k_start, tokens[start:end], compress_lens[start:end], width
+                start = end
+        return
+
+    # A CP rank may not hold the newest row, so use the actual local positions.
+    by_req = dict(zip(inputs.req_pool_indices.tolist(), starts))
+    for r in torch.unique_consecutive(req).tolist():
+        tok = (req == r).nonzero().squeeze(1)
+        lens = compress_lens[tok]
+        yield by_req[r], tok, lens, int(lens.max().item())
 
 
 def _score_chunks(
@@ -566,6 +594,7 @@ def decode_scores(
     token_to_kv_pool: DeepSeekV4TokenToKVPool,
     req_to_token: torch.Tensor,
     candidate_mask: Optional[torch.Tensor] = None,
+    workspace: Optional[VerifyWorkspace] = None,
     compute_topk_plan: bool = True,
 ) -> Optional[DecodeScores | PagedDecodeScores]:
     """None when there is no row, or nothing visible yet."""
@@ -607,6 +636,7 @@ def decode_scores(
             lmax,
             ratio,
             candidate_mask,
+            workspace=workspace,
             rows_per_request=(
                 metadata.rows_per_request
                 if inputs.is_verify

@@ -8,7 +8,7 @@ import time
 import zlib
 from array import array
 from collections import deque
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from http import HTTPStatus
 from queue import Queue
@@ -26,10 +26,13 @@ from typing import (
 import msgspec
 import torch
 
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.distributed.parallel_state import isend_outside_profiler
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.managers.cache_controller import CacheOperation
+from sglang.srt.managers.load_snapshot import PrefetchLoadStats
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     ShmTagExchange,
     fold_u64,
@@ -99,6 +102,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
     UpdatePendingBackupOnNodeSplit,
+    unpack_device_kv_slots,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -128,6 +132,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     NodeId,
     uses_joint_lru,
 )
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.observability.metrics_collector import (
     StorageMetrics,
     StorageMetricsCollector,
@@ -137,6 +142,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_observability,
+    get_parallel,
 )
 from sglang.srt.session.streaming_session import StreamingSession, is_virtual_node
 from sglang.srt.utils.common import ceil_align
@@ -154,6 +160,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         PrefetchOperation,
     )
+    from sglang.srt.mem_cache.l2_transfer import TransferCompletion
     from sglang.srt.mem_cache.pool_host import PoolEntry
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import DocReuse
@@ -192,6 +199,37 @@ device_module = get_device_module()
 # A drain is an object gather over the attention groups whatever its size,
 # so residency events coalesce this long instead of gathering every step.
 _STORAGE_KV_EVENT_DRAIN_INTERVAL_S = 0.1
+# Arbitrary; far above the few rounds a stage takes to report in a new epoch.
+_STORAGE_UNREPORTED_WARN_ROUNDS = 1000
+# Port, host length, host bytes (an IPv6 literal fits).
+_PP_STORE_ADDRESS_SLOTS = 2 + 64
+# Arbitrary; failed ticks in a row before PP0 escalates to one error.
+_PP_STORE_OPEN_ERROR_TICKS = 100
+
+
+class _PPSyncAddressRelay:
+    """PPConsensusStore's PP-group handle: sends PP0's address down the HiCache
+    PP-sync channel in tick order. A collective would make PP0 wait for stages
+    that receive the attach only after PP0's tick (PD prefill forwards it later)."""
+
+    def __init__(self, cache: UnifiedRadixCache):
+        self._cache = cache
+        self.exchanged = False
+        self.address: Optional[tuple[str, int]] = None
+
+    def broadcast_object(self, obj, src=0):
+        data = torch.zeros(_PP_STORE_ADDRESS_SLOTS, dtype=torch.int64)
+        if obj is not None:
+            host = list(obj[0].encode())
+            data[0], data[1] = obj[1], len(host)
+            data[2 : 2 + len(host)] = torch.tensor(host)
+        self._cache._pp_sync(data)
+        self.exchanged = True
+        port, size = data[:2].tolist()
+        if port == 0:
+            raise RuntimeError("PP0 has no HiCache PP store this tick")
+        self.address = (bytes(data[2 : 2 + size].tolist()).decode(), port)
+        return self.address
 
 
 class _OngoingWriteThrough(NamedTuple):
@@ -200,6 +238,19 @@ class _OngoingWriteThrough(NamedTuple):
     node_id: NodeId
     lock_params: Optional[DecLockRefParams]
     publish_node_ids: list[NodeId]
+
+
+class _NodeBackupSpec(NamedTuple):
+    """One node's pending D->H backup: its transfers and the lock it holds."""
+
+    node_id: NodeId
+    lock_params: Optional[DecLockRefParams]
+    device_value: torch.Tensor
+    comp_xfers: dict[ComponentType, list[PoolTransfer]]
+    publish_node_ids: list[NodeId]
+    # Owner of the first Full KV page under logical-page KV sharding; None
+    # without sharding or without Full KV to back up.
+    rotation_phase: Optional[int]
 
 
 class _OngoingLoadBack(NamedTuple):
@@ -230,14 +281,39 @@ class _OngoingPrefetch(NamedTuple):
 
 
 class UnifiedRadixCache(BasePrefixCache):
+    @property
+    def supports_media_prefix(self):
+        # A configured external linker can reattach to a populated tree after
+        # a detach. Keep the legacy namespace for its full lifetime.
+        return (
+            self._enable_media_prefix
+            and self.linker is None
+            and self.linker_attachment is None
+        )
+
     # Unlimited-OCR v2 split-document KV reuse; None for every other model.
     uocr_doc_reuse: Optional[DocReuse] = None
     # Whether eviction walks every component in one joint LRU order; set from the
     # eviction policy at construction (a cache built piecemeal walks per component).
     evicts_by_joint_lru: bool = False
+    # Cache-mode PP only: replicates each stage's storage-queue totals to PP0.
+    # Kept across detach: a stage's close can block in zmq term once PP0's is gone.
+    _pp_ready_store: Optional[PPConsensusStore] = None
+    # Whether this cache opens that store, in the first tick with storage on.
+    _pp_store_expected: bool = False
+    # PP0's failed store opens in a row, for one warning and one later error.
+    _pp_store_open_failures: int = 0
+    # Per-queue counts every stage drained in lockstep this epoch.
+    _storage_drained: tuple[int, ...] = ()
+    # Bumped by each reset and rank-local drain on every stage; part of each store key.
+    _storage_epoch: int = 0
+    # PP0's rounds in a row with a silent stage while it has items queued.
+    _storage_unreported_rounds: int = 0
     # Whether storage can hold Full KV past its last SWA window, a gap the cache
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
+    # Set by defer_device_frees: device frees collect here instead.
+    _deferred_free_sink: Optional[list] = None
     # Joins the per-shard residency of a backend that publishes KV events;
     # set by _init_storage_kv_events for a backend configured at launch.
     _storage_event_reducer: Optional[StorageEventReducer] = None
@@ -247,12 +323,16 @@ class UnifiedRadixCache(BasePrefixCache):
     _storage_events_drained_at: float = float("-inf")
     # The attention groups the drain gathers over, resolved on first use.
     _storage_event_groups: Optional[list] = None
+    # Set by the scheduler: whether a retraction backup returns before its copies end.
+    nonblocking_retraction_backup: bool = False
+    linker: Optional[UnifiedCacheLinkerWrapper] = None
 
     def __init__(
         self,
         params: CacheInitParams,
     ):
         self.req_to_token_pool = params.req_to_token_pool
+        self._enable_media_prefix = params.enable_media_prefix
         self.token_to_kv_pool_allocator = params.token_to_kv_pool_allocator
         self.logical_page_size = params.page_size
         if self.token_to_kv_pool_allocator is not None:
@@ -341,10 +421,10 @@ class UnifiedRadixCache(BasePrefixCache):
         for component in self.components.values():
             component.tree_core = self.tree_core
 
-        if (
-            page_interleave_shard_size(params.token_to_kv_pool_allocator) > 1
-            and not self.tree_core.supports_rotation_base
-        ):
+        self.kv_shard_size = page_interleave_shard_size(
+            params.token_to_kv_pool_allocator
+        )
+        if self.kv_shard_size > 1 and not self.tree_core.supports_rotation_base:
             # A core that does not model rotation_base would never decline a
             # cross-base graft, and the resulting cached path's page owners are
             # not one cyclic run: later readers take a negative allgather pad or
@@ -401,6 +481,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # flight, each with its copy's finish event; their host slots are
         # returned once the copy has finished.
         self._pending_restore_backups: list[tuple[object, RetractionBackup]] = []
+        # Finish events of retraction backup copies that may still run.
+        self._backup_copy_events: list = []
         # Owns the storage backend lifecycle; built by init_hicache.
         self._storage_attachment: Optional[StorageAttachment] = None
         self.linker: Optional[UnifiedCacheLinkerWrapper] = None
@@ -476,7 +558,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self._all_reduce_attn_groups(data, tp_reduce_op)
         self._pp_sync(data)
 
-    def _pp_sync(self, data: torch.Tensor) -> None:
+    def _pp_sync(
+        self, data: torch.Tensor, tag: P2PTag = P2PTag.HICACHE_PP_SYNC
+    ) -> None:
         """
         Synchronize data across the PP pipeline, where PPn (n>0) will receive PP0's data.
         """
@@ -487,15 +571,15 @@ class UnifiedRadixCache(BasePrefixCache):
                 data,
                 group_src=self.pp_rank - 1,
                 group=self.pp_group,
-                tag=P2PTag.HICACHE_PP_SYNC,
+                tag=tag,
             )
         if self.pp_rank + 1 < self.pp_size:
             copy_of_data = data.clone()
-            send_work = torch.distributed.isend(
+            send_work = isend_outside_profiler(
                 copy_of_data,
                 group_dst=self.pp_rank + 1,
                 group=self.pp_group,
-                tag=P2PTag.HICACHE_PP_SYNC,
+                tag=tag,
             )
             self.work_rounds[-1].append(send_work)
 
@@ -515,7 +599,16 @@ class UnifiedRadixCache(BasePrefixCache):
             self.prefetch_timeout_per_page = (
                 self.page_size / 1024 * timeout_per_ki_token
             )
-        self.linker = UnifiedCacheLinkerWrapper(self, cache_linker)
+        pp_offload_store = None
+        if self.pp_size > 1:
+            from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
+
+            pp_offload_store = PPConsensusStore(
+                self.pp_size, self.pp_rank, get_parallel().pp_group
+            )
+        self.linker = UnifiedCacheLinkerWrapper(
+            self, cache_linker, pp_offload_store=pp_offload_store
+        )
 
     def reset(self) -> None:
         if self.linker is not None:
@@ -526,12 +619,18 @@ class UnifiedRadixCache(BasePrefixCache):
         """Full reset: destroy entire tree and all state."""
         # In-flight restores still read their host slots; finish them first.
         self._discard_restore_backups()
+        # Backup copies still write theirs.
+        for event in self._backup_copy_events:
+            event.synchronize()
+        self._backup_copy_events = []
         self.tree_core.reset()
         self.session_refs.reset()
 
         # Reset Controller.
         self.session.slots.clear()
         self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
+        # Locked write-through nodes awaiting flush_pending_backups, in queue order.
+        self.queued_backups: dict[NodeId, Optional[DecLockRefParams]] = {}
         self._fenced_write_acks: deque[HiCacheAck] = deque()
         self.ongoing_load_back: dict[
             int, _OngoingLoadBack | list[_OngoingLoadBack]
@@ -556,6 +655,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # ongoing_backup: the ack drain settles every write at a rank-agreed
         # written prefix of this span (buffer mode reads it from its entry).
         self._backup_requested_tokens: dict[int, int] = {}
+        self._restart_storage_totals()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.reset()
             # The dropped writes' content no longer reaches a storage ack.
@@ -700,6 +800,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         self.load_back_threshold = 10
         self.prefetch_stop_policy = get_memory().hicache_storage_prefetch_policy
+        self._pp_store_expected = (
+            self.pp_size > 1
+            and self.pp_group is not None
+            and self.host_memory_mode == "cache"
+        )
 
         # Runtime attach/detach of the L3 backend (startup, admin API, atexit).
         atexit.register(self.shutdown)
@@ -733,6 +838,11 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None:
             self.linker.close()
         if self.host_pool_group is not None:
+            # Restore and backup copies still in flight use the host buffers.
+            for finish_event, _ in self._pending_restore_backups:
+                finish_event.synchronize()
+            for event in self._backup_copy_events:
+                event.synchronize()
             self.host_pool_group.destroy()
 
     @rank_consensus(
@@ -749,6 +859,8 @@ class UnifiedRadixCache(BasePrefixCache):
         return self._match_tree(params)
 
     def _match_tree(self, params: MatchPrefixParams) -> MatchResult:
+        if getattr(params.req, "eviction_request", None) is not None:
+            return self.tree_core.empty_match_result
         if self.disable:
             return self.tree_core.empty_match_result
         result = self.tree_core.match_prefix(params)
@@ -766,11 +878,10 @@ class UnifiedRadixCache(BasePrefixCache):
         assert not result.cache_actions
         # Outside the tree a window's host hit goes by its sub-pool's name.
         result = result.with_window_hits_by_sub_pool(self.window_sub_pool_of_slot)
-        # PD decode has no linker load-back path, so it only offloads.
         if (
-            self.linker is not None
-            and params.req is not None
-            and get_disagg().disaggregation_mode != "decode"
+            params.req is not None
+            and params.probe_external
+            and self.probes_external_store()
         ):
             result = self.linker.match(params.key, params.req, result)
         if self._heals_storage_swa_gap:
@@ -791,6 +902,14 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def supports_fast_match_prefix(self) -> bool:
         return self.tree_core.supports_fast_match_prefix()
+
+    def probes_external_store(self) -> bool:
+        # PD decode has no linker load-back path; prefetch mode looks up on enqueue.
+        return (
+            self.linker is not None
+            and self.linker.load_mode != "prefetch"
+            and get_disagg().disaggregation_mode != "decode"
+        )
 
     def touch_prefix(self, key: RadixKey) -> None:
         # Tree walk only; skips match_prefix's session shortcut, finalizers and linker.
@@ -870,10 +989,13 @@ class UnifiedRadixCache(BasePrefixCache):
             step = self.tree_core.begin_insert(params)
             while True:
                 self._apply_cache_actions(step.actions)
-                if step.result is not None:
+                result = step.result
+                if result is not None:
                     # Walk actions flow through the steps; the result is action-free.
-                    assert not step.result.cache_actions
-                    return step.result
+                    assert not result.cache_actions
+                    if self.linker is not None and not result.rotation_tail_declined:
+                        self.linker.publish_inserted_kv(result.last_device_node)
+                    return result
                 step = self.tree_core.resume_insert()
         finally:
             # Drain still-pending actions so frees reach the allocator on abort.
@@ -1134,6 +1256,14 @@ class UnifiedRadixCache(BasePrefixCache):
         demand: Optional[dict[ComponentType, int]] = None,
         satisfied: Optional[Callable[[], bool]] = None,
     ) -> EvictResult:
+        if self._deferred_free_sink is not None:
+            # Eviction frees only unlocked nodes, never a transfer's pages: apply
+            # its frees now, or an allocation that evicts to make room fails.
+            sink, self._deferred_free_sink = self._deferred_free_sink, None
+            try:
+                return self._evict(params, demand=demand, satisfied=satisfied)
+            finally:
+                self._deferred_free_sink = sink
         if self.disable:
             return EvictResult()
         start_time = time.perf_counter()
@@ -1310,15 +1440,13 @@ class UnifiedRadixCache(BasePrefixCache):
 
         for ct in self.tree_components:
             request_cnt = request_by_type[ct]
-            # An allocation-driven FULL request names the allocator's
-            # shortfall, not what the walk must free: an allocator can hide
-            # headroom behind a clamp (a reserve it refills before raw
-            # allocation sees a page again) or page rounding, so freeing
-            # exactly the shortfall can leave its target unmet. Such a walk
-            # runs to the target; the check after every victim still stops it
-            # at the first sufficient one.
+            # FULL reserves and peer-pinned state can delay reuse after an
+            # eviction. For allocation requests, stop once the pool has room.
             to_target = (
-                ct == self.slot_id(TREE_TOKEN)
+                (
+                    ct == self.slot_id(TREE_TOKEN)
+                    or (ct == self.slot_id(TREE_STATE) and self.has_pinned_device_slots)
+                )
                 and request_cnt > 0
                 and demand is not None
                 and ct in demand
@@ -1330,7 +1458,8 @@ class UnifiedRadixCache(BasePrefixCache):
             walk_quota = request_cnt
             if to_target:
                 walk_quota = max(
-                    request_cnt, tracker[ct] + self.tree_core.full_evictable_size()
+                    request_cnt,
+                    tracker[ct] + self.tree_core.component_evictable_size(ct),
                 )
             self._evict_device_walk(
                 ct,
@@ -1678,14 +1807,21 @@ class UnifiedRadixCache(BasePrefixCache):
     def maybe_hand_to_session(self, req: Req) -> None:
         self.session.take(req)
 
-    def free_kv_row(self, kv: ReqKvInfo, ranges: list[tuple[int, int]]) -> None:
+    def free_kv_row(
+        self,
+        kv: ReqKvInfo,
+        ranges: list[tuple[int, int]],
+        *,
+        rotation_base: Optional[int] = None,
+    ) -> None:
         # A restore's host-to-device copy may still be writing this row's
         # pages; they must not return to the allocator before it finishes.
         self._finish_restore(kv)
         if len(self.window_slots()) > 1:
+            # Window pools never run under logical-page KV sharding.
             self.kv_storage().free_row(kv, ranges)
         else:
-            super().free_kv_row(kv, ranges)
+            super().free_kv_row(kv, ranges, rotation_base=rotation_base)
 
     def claim_kv_row(self, req: Req) -> bool:
         if (
@@ -1751,6 +1887,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
+        if req.bidir_prefix_len >= 0:
+            up_to = min(up_to, req.bidir_prefix_len)
         token_ids = req.full_untruncated_fill_ids[:up_to]
 
         if self.disable:
@@ -1785,6 +1923,16 @@ class UnifiedRadixCache(BasePrefixCache):
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
+        cleanup_params = insert_params
+        if req.bidir_prefix_len > 0:
+            effective_cache_len, insert_params = self._bidir_state_block_fallback(
+                req=req,
+                token_ids_len=len(token_ids),
+                is_finished=is_finished,
+                effective_cache_len=effective_cache_len,
+                insert_params=insert_params,
+            )
+
         radix_key = RadixKey.from_req(
             req,
             token_ids[:effective_cache_len],
@@ -1800,8 +1948,13 @@ class UnifiedRadixCache(BasePrefixCache):
             # sliding window of live SWA and the match after the insert rejects it.
             # The insert stops at page_floor(len(radix_key)), and a bigram key is
             # one shorter than the tokens it spans, so measure the key.
+            frontier = len(radix_key) - 1
+            if insert_params.mamba_checkpoint_dropped:
+                # Nothing is inserted, so no leaf needs a window behind the key:
+                # retire behind the request's own frontier, as decode does.
+                frontier = len(token_ids) - 1
             for comp in self._components_tuple:
-                comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)
+                comp.free_out_of_window_slots(req, frontier, insert_params)
 
         if effective_cache_len <= 0:
             for comp in self._components_tuple:
@@ -1846,10 +1999,23 @@ class UnifiedRadixCache(BasePrefixCache):
             # prefix.
             for comp in self._components_tuple:
                 comp.cleanup_after_caching_req(
-                    req, is_finished=is_finished, insert_params=insert_params
+                    req=req, is_finished=is_finished, insert_params=cleanup_params
                 )
             return
-        req.kv.record_insert(page_aligned_len)
+        req.kv.record_insert(page_aligned_len, result.prefix_len)
+        last_node = result.last_device_node
+
+        if is_finished and page_aligned_len < req.bidir_prefix_len <= len(token_ids):
+            # A bidir request reuses a state block only when all of it matched,
+            # so keep the state KV past the component checkpoint.
+            page_aligned_len, last_node = self._keep_bidir_state_block(
+                req=req,
+                token_ids=token_ids,
+                kv_indices=kv_indices_orig,
+                insert_params=insert_params,
+                page_aligned_len=page_aligned_len,
+                last_node=last_node,
+            )
 
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
@@ -1879,7 +2045,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # With PD decode radix caching, SWA matching can stop short of the inserted path.
         # Repoint from that path to protect all tree-owned KV.
-        new_last_node = result.last_device_node
+        new_last_node = last_node
         new_indices = self.path_device_indices(new_last_node)
         new_prefix_len = result.prefix_len
         assert req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1, (
@@ -1917,10 +2083,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # cleanup
         for comp in self._components_tuple:
             comp.cleanup_after_caching_req(
-                req,
+                req=req,
                 is_finished=is_finished,
                 insert_result=result,
-                insert_params=insert_params,
+                insert_params=cleanup_params,
             )
 
         if (
@@ -1936,9 +2102,7 @@ class UnifiedRadixCache(BasePrefixCache):
             from sglang.srt.managers.req_types import FINISH_ABORT
 
             if not isinstance(req.finished_reason, FINISH_ABORT):
-                self.session_refs.register_session_ref(
-                    req, leaf=result.last_device_node
-                )
+                self.session_refs.register_session_ref(req=req, leaf=last_node)
 
         # After the last prefill chunk, decode retires the request's own window, so
         # the rest of the forward must enter the tree now to keep a window at its end.
@@ -1949,6 +2113,66 @@ class UnifiedRadixCache(BasePrefixCache):
             and up_to >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+
+    def _bidir_state_block_fallback(
+        self,
+        *,
+        req: Req,
+        token_ids_len: int,
+        is_finished: bool,
+        effective_cache_len: int,
+        insert_params: InsertParams,
+    ) -> tuple[int, InsertParams]:
+        if not (
+            is_finished
+            and effective_cache_len <= 0 < req.bidir_prefix_len <= token_ids_len
+            and req.kv.cache_protected_len < req.bidir_prefix_len
+        ):
+            return effective_cache_len, insert_params
+        # No component checkpoint, as the state ran past the key while decoding;
+        # keep the state block via a copy, so cleanup still frees the staged state.
+        state_params = replace(
+            insert_params,
+            mamba_value=None,
+            mamba_host_value=None,
+            mamba_host_src=None,
+            allow_missing_mamba=True,
+        )
+        return req.bidir_prefix_len, state_params
+
+    def _keep_bidir_state_block(
+        self,
+        *,
+        req: Req,
+        token_ids,
+        kv_indices: torch.Tensor,
+        insert_params: InsertParams,
+        page_aligned_len: int,
+        last_node: Any,
+    ) -> tuple[int, Any]:
+        state_key = RadixKey.from_req(
+            req,
+            token_ids[: req.bidir_prefix_len],
+            is_bigram=self.tree_core.is_eagle,
+        ).page_aligned(self.page_size)
+        with self._linker_offload_skip_prefix(req=req, token_ids=token_ids):
+            state_result = self.insert(
+                replace(
+                    insert_params,
+                    key=state_key,
+                    value=kv_indices[: len(state_key)].to(dtype=torch.int64, copy=True),
+                    mamba_value=None,
+                    mamba_host_value=None,
+                    mamba_host_src=None,
+                    allow_missing_mamba=True,
+                    prev_prefix_len=page_aligned_len,
+                    inserted_len=page_aligned_len,
+                )
+            )
+        if state_result.rotation_tail_declined:
+            return page_aligned_len, last_node
+        req.kv.record_insert(len(state_key))
+        return len(state_key), state_result.last_device_node
 
     @rank_consensus(same_params=["req.rid"])
     def advance_unpublished_req(self, req: Req) -> None:
@@ -2007,7 +2231,26 @@ class UnifiedRadixCache(BasePrefixCache):
         finally:
             actions.reverse()
 
+    @contextmanager
+    def defer_device_frees(self, sink: list):
+        """Collect device KV and state-slot frees into ``sink`` instead of
+        applying them; ``apply_deferred_frees`` applies them once nothing reads
+        those pages (e.g. a PD transfer of the same request has ended)."""
+        prev, self._deferred_free_sink = self._deferred_free_sink, sink
+        try:
+            yield sink
+        finally:
+            self._deferred_free_sink = prev
+
+    def apply_deferred_frees(self, sink: list) -> None:
+        self._apply_cache_actions(sink)
+
     def _apply_cache_action(self, action: CacheAction | ComponentAction) -> None:
+        if self._deferred_free_sink is not None and isinstance(
+            action, (FreeDeviceKV, FreeDeviceKVFullOnly, FreeComponentDeviceSlot)
+        ):
+            self._deferred_free_sink.append(action)
+            return
         # Component actions route to their component class; the rest are
         # cache-owned and handled here by type.
         if isinstance(action, ComponentAction):
@@ -2027,8 +2270,8 @@ class UnifiedRadixCache(BasePrefixCache):
         elif isinstance(action, FreeDeviceKV):
             # tree values are page-aligned copies of a kv row: page-exact segments
             storage = self.kv_storage()
-            for indices in action.indices:
-                storage.free_token_rows(indices)
+            for indices, phase in map(unpack_device_kv_slots, action.indices):
+                storage.free_token_rows(indices, rotation_base=phase)
         elif isinstance(action, FreeDeviceKVFullOnly):
             storage = self.kv_storage()
             for indices in action.indices:
@@ -2036,6 +2279,10 @@ class UnifiedRadixCache(BasePrefixCache):
         elif isinstance(action, BackupKV):
             if self.linker is not None:
                 self.linker.offload_nodes(action.node_ids)
+            elif self.buffer_pipeline is None and not self.is_write_back:
+                # Write-through backups are queued and merged at flush; write-back
+                # backs up only its target, so it stays at insert time.
+                self._queue_write_through_backup(action)
             else:
                 self._execute_and_commit_kv_backup(action)
         else:
@@ -2129,9 +2376,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self, req: Req
     ) -> tuple[torch.Tensor, list[PoolTransfer]]:
         num_tokens = req.seqlen - 1
+        # The transfers own a copy of the row's indices.
         full_indices = self.req_to_token_pool.req_to_token[
             req.kv.req_pool_idx, :num_tokens
-        ].to(torch.int64)
+        ].to(torch.int64, copy=True)
         full_indices = self._pad_retraction_indices(full_indices, self.page_size)
 
         component_transfers: dict[ComponentType, list[PoolTransfer]] = {}
@@ -2142,7 +2390,7 @@ class UnifiedRadixCache(BasePrefixCache):
             window_start = window_start // self.page_size * self.page_size
             window_indices = self.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, window_start:num_tokens
-            ].to(torch.int64)
+            ].to(torch.int64, copy=True)
             storage, sub_pool = component.storage_and_sub_pool()
             swa_indices = storage.window_ids(sub_pool, window_indices)
             # Checked on the device: a host-side check would wait for the GPU.
@@ -2231,19 +2479,108 @@ class UnifiedRadixCache(BasePrefixCache):
             pool_transfers=resolved,
         )
         try:
-            write_host, write_device, write_pools = (
-                self.cache_controller._move_write_operation(operation)
+            copy_events = self._copy_retraction_backup(
+                operation, num_tokens=req.seqlen - 1
             )
-            completion = self.cache_controller.l2_transfer_engine.submit_device_to_host(
-                self.cache_controller._l2_transfers(
-                    write_host, write_device, write_pools
-                )
-            )
-            completion.finish_event.synchronize()
         except Exception:
             self.discard_kv_cache_backup(backup)
             raise
-        return backup
+        return backup._replace(copy_events=copy_events)
+
+    def _copy_retraction_backup(
+        self, operation: CacheOperation, num_tokens: int
+    ) -> tuple:
+        """Copy a backup to the host, only the page the step in flight writes
+        after that step; returns the copies' finish events unless the host waited."""
+        fence = self.cache_controller.write_fence_stream
+        assert fence is not None, "retraction backup has no write fence"
+        earlier, last_page = self._split_last_page(
+            operation, num_tokens=num_tokens, page_size=self.page_size
+        )
+        completions = []
+        try:
+            if earlier is not None:
+                completions.append(self._submit_backup_copy(earlier))
+            if last_page is not None:
+                # The decode step a retraction overtakes may still write this page.
+                # Only this copy waits for the forward stream, and on the GPU, so a
+                # non-blocking backup does not hold up preparing the next step.
+                completions.append(self._submit_backup_copy(last_page, fence))
+            events = tuple(completion.finish_event for completion in completions)
+            if not self.nonblocking_retraction_backup:
+                # Each completion covers only its own copy: wait for each.
+                for event in events:
+                    event.synchronize()
+                return ()
+            # The next step and the reuses behind the forward stream follow the copies.
+            streams = [fence]
+            if self.token_to_kv_pool_allocator.frees_act_at_once:
+                # So do the release's frees, which act on this stream at once.
+                streams.append(device_module.current_stream())
+            for stream in streams:
+                for event in events:
+                    stream.wait_event(event)
+            self._backup_copy_events = [
+                event for event in self._backup_copy_events if not event.query()
+            ]
+            self._backup_copy_events.extend(events)
+            return events
+        except Exception:
+            # The caller frees the host slots: wait for the copies already queued.
+            for completion in completions:
+                completion.finish_event.synchronize()
+            raise
+
+    @staticmethod
+    def _split_last_page(
+        operation: CacheOperation, num_tokens: int, page_size: int
+    ) -> tuple[Optional[CacheOperation], Optional[CacheOperation]]:
+        """Split off the backup's page that the step in flight writes."""
+        # Step N, the step in flight, writes KV from position num_tokens.
+        if num_tokens % page_size == 0:
+            return operation, None
+
+        def take(indices: torch.Tensor, span: slice) -> torch.Tensor:
+            # Each transfer lists whole pages in token order.
+            assert len(indices) % page_size == 0, (
+                "retraction backup is not page aligned"
+            )
+            return indices[span]
+
+        def split(span: slice) -> CacheOperation:
+            return CacheOperation(
+                take(operation.host_indices, span),
+                take(operation.device_indices, span),
+                node_id=-1,
+                pool_transfers=[
+                    replace(
+                        transfer,
+                        host_indices=take(transfer.host_indices, span),
+                        device_indices=take(transfer.device_indices, span),
+                    )
+                    for transfer in operation.pool_transfers or ()
+                ]
+                or None,
+            )
+
+        earlier = (
+            split(slice(None, -page_size))
+            if len(operation.device_indices) > page_size
+            else None
+        )
+        return earlier, split(slice(-page_size, None))
+
+    def _submit_backup_copy(
+        self, operation: CacheOperation, after_stream=None
+    ) -> TransferCompletion:
+        controller = self.cache_controller
+        write_host, write_device, write_pools = controller._move_write_operation(
+            operation
+        )
+        return controller.l2_transfer_engine.submit_device_to_host(
+            controller._l2_transfers(write_host, write_device, write_pools),
+            after_stream=after_stream,
+        )
 
     def restore_kv_cache(self, req: Req, backup: RetractionBackup) -> None:
         self.start_restore_kv_cache(req, backup)
@@ -2273,6 +2610,9 @@ class UnifiedRadixCache(BasePrefixCache):
             f"Host backup has {len(backup.host_indices)} slots, but restore has "
             f"{len(device_indices)}"
         )
+        # The host slots fill with the backup's own copies.
+        for event in backup.copy_events:
+            device_module.current_stream().wait_event(event)
 
         current_by_name = {transfer.name: transfer for transfer in current_transfers}
         saved_by_name = {
@@ -2329,6 +2669,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self._finish_restore(req.kv)
 
     def discard_kv_cache_backup(self, backup: RetractionBackup) -> None:
+        # The next backup takes freed host slots: the copies into them end first.
+        for event in backup.copy_events:
+            event.synchronize()
         self.host_pool_group.free(backup.host_indices)
         self.host_pool_group.release_transfers(backup.pool_transfers)
 
@@ -2389,7 +2732,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 continue
             sidecar_xfers = self._build_backup_sidecar(device_value, comp_xfers)
             host_indices = self._execute_kv_backup(
-                node_id, device_value, comp_xfers, sidecar_xfers
+                node_id,
+                device_value,
+                comp_xfers,
+                sidecar_xfers,
             )
             if host_indices is None:
                 return None
@@ -2403,6 +2749,97 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             written = len(host_indices)
         return written
+
+    def _build_node_backup_spec(
+        self, node_id: NodeId, lock_params: Optional[DecLockRefParams]
+    ) -> Optional[_NodeBackupSpec]:
+        """Read what a node still needs backed up; None (lock released) when nothing."""
+        device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
+        # Overlapping chain actions may revisit nodes with Full KV already
+        # backed up. Skip only when no transfer remains.
+        if device_value.numel() == 0 and not comp_xfers:
+            self._release_queued_backup(node_id, lock_params)
+            return None
+        return _NodeBackupSpec(
+            node_id,
+            lock_params,
+            device_value,
+            comp_xfers,
+            self._backup_publish_node_ids(node_id, comp_xfers),
+            (
+                self.tree_core.rotation_phase_of(node_id)
+                if device_value.numel() > 0
+                else None
+            ),
+        )
+
+    def _backup_specs(
+        self, specs: list[_NodeBackupSpec], *, write_back: bool = False
+    ) -> Optional[int]:
+        """Full KV tokens written, or None if host alloc fails (locks stay held)."""
+        device_value, comp_xfers, groups = self._merge_backup_transfers(specs)
+        # The drain keeps a batch's Full KV pages on one owner cycle, so the
+        # first page's owner places them all.
+        start_owner = next(
+            (s.rotation_phase for s in specs if s.rotation_phase is not None), None
+        )
+        host_indices = self._execute_kv_backup(
+            -1,
+            device_value,
+            comp_xfers,
+            self._build_backup_sidecar(device_value, comp_xfers),
+            node_ids=[spec.node_id for spec in specs],
+            start_owner=start_owner,
+        )
+        if host_indices is None:
+            return None
+        for merged, transfers in groups:
+            sizes = [len(t.device_indices) for t in transfers]
+            for transfer, host_slice in zip(
+                transfers, merged.host_indices.split(sizes)
+            ):
+                transfer.host_indices = host_slice
+        sizes = [len(spec.device_value) for spec in specs]
+        for spec, host_slice in zip(specs, host_indices.split(sizes)):
+            self.tree_core.commit_backup(spec.node_id, host_slice, spec.comp_xfers)
+            lock_params = spec.lock_params
+            if not write_back and lock_params is None:
+                lock_params = self.inc_lock_ref(spec.node_id).to_dec_params()
+            self._track_write_through_node(
+                spec.node_id, lock_params, publish_node_ids=spec.publish_node_ids
+            )
+        return len(host_indices)
+
+    @staticmethod
+    def _merge_backup_transfers(
+        specs: list[_NodeBackupSpec],
+    ) -> tuple[
+        torch.Tensor,
+        dict[ComponentType, list[PoolTransfer]],
+        list[tuple[PoolTransfer, list[PoolTransfer]]],
+    ]:
+        """Concatenate the nodes' transfers per (component, pool); each merged
+        transfer comes back paired with the per-node transfers it covers."""
+        if len(specs) == 1:
+            return specs[0].device_value, specs[0].comp_xfers, []
+        parts: dict[tuple[ComponentType, PoolName], list[PoolTransfer]] = {}
+        for spec in specs:
+            for component_type, transfers in spec.comp_xfers.items():
+                for transfer in transfers:
+                    parts.setdefault((component_type, transfer.name), []).append(
+                        transfer
+                    )
+        comp_xfers: dict[ComponentType, list[PoolTransfer]] = {}
+        groups = []
+        for (component_type, name), transfers in parts.items():
+            merged = PoolTransfer(
+                name=name,
+                device_indices=torch.cat([t.device_indices for t in transfers]),
+            )
+            comp_xfers.setdefault(component_type, []).append(merged)
+            groups.append((merged, transfers))
+        device_value = torch.cat([spec.device_value for spec in specs])
+        return device_value, comp_xfers, groups
 
     @staticmethod
     def _backup_publish_node_ids(
@@ -2424,8 +2861,17 @@ class UnifiedRadixCache(BasePrefixCache):
             CacheTransferPhase.BACKUP_HOST, kv_xfer, comp_xfers
         )
 
-    def _execute_kv_backup(self, node_id, device_value, comp_xfers, sidecar_xfers):
-        """Execute Backup action."""
+    def _execute_kv_backup(
+        self,
+        node_id,
+        device_value,
+        comp_xfers,
+        sidecar_xfers,
+        *,
+        node_ids=None,
+        start_owner=None,
+    ):
+        """Allocate host slots and queue a single-node or batched D->H backup."""
         kv_tokens = len(device_value)
         anchor_entry = self.cache_controller.mem_pool_host.anchor_entry
         if (
@@ -2439,16 +2885,21 @@ class UnifiedRadixCache(BasePrefixCache):
                     return None
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        # Preserve the ordinary controller API when no shard owner is present.
-        start_owner = self.tree_core.rotation_phase_of(node_id)
-        shard_kwargs = {} if start_owner is None else {"start_owner": start_owner}
+        if node_ids is None:
+            start_owner = self.tree_core.rotation_phase_of(node_id)
+        # Preserve the ordinary controller API for unsharded single-node backups.
+        optional_kwargs = {}
+        if node_ids is not None:
+            optional_kwargs["node_ids"] = node_ids
+        if start_owner is not None:
+            optional_kwargs["start_owner"] = start_owner
         # Defer submission so the next flush can merge pending node backups.
         return self.cache_controller.write(
             device_value,
             node_id=node_id,
             extra_pools=aux_xfers or None,
             flush=False,
-            **shard_kwargs,
+            **optional_kwargs,
         )
 
     def _track_write_through_node(
@@ -2776,6 +3227,7 @@ class UnifiedRadixCache(BasePrefixCache):
         key: RadixKey,
         matched_prefix_tokens: Optional[list[int]],
         last_hash: Optional[str],
+        media_identity: Optional[MediaPrefixIdentity] = None,
     ) -> Optional[dict[str, Any]]:
         # Binding rehashes the whole prefix, so skip it unless a backend reads it.
         if not self.forwards_kv_hint_actions(kv_hints):
@@ -2787,6 +3239,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.page_size,
                 matched_prefix_tokens,
                 last_hash,
+                media_identity=media_identity,
                 namespace_seed=self.tree_core.kv_events.namespace_seed(
                     key.extra_key, key.cache_salt
                 ),
@@ -2829,6 +3282,7 @@ class UnifiedRadixCache(BasePrefixCache):
         *,
         kv_hints: Optional[KvHintsEnvelope] = None,
         matched_prefix_tokens: Optional[list[int]] = None,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> int:
         """Probe L3 with the request namespace."""
         if (
@@ -2843,6 +3297,10 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
+            media_identity=media_identity.slice(
+                len(matched_prefix_tokens or ()),
+                len(matched_prefix_tokens or ()) + len(new_input_tokens),
+            ),
         ).page_aligned(self.page_size)
         if len(prefetch_key) < self.prefetch_threshold:
             return 0
@@ -2853,7 +3311,7 @@ class UnifiedRadixCache(BasePrefixCache):
             last_hash,
             prefix_keys,
             storage_read_metadata=self._storage_read_metadata(
-                kv_hints, prefetch_key, matched_prefix_tokens, last_hash
+                kv_hints, prefetch_key, matched_prefix_tokens, last_hash, media_identity
             ),
         )
         _, storage_hit_count = self.cache_controller._storage_hit_query(operation)
@@ -2879,6 +3337,7 @@ class UnifiedRadixCache(BasePrefixCache):
         storage_hit_end: Optional[int] = None,
         *,
         kv_hints: Optional[KvHintsEnvelope] = None,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET,
     ) -> Optional[bool]:
         if not self.enable_storage or self.cache_controller is None:
@@ -2930,6 +3389,9 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
+            media_identity=media_identity.slice(
+                storage_start, storage_start + len(new_input_tokens)
+            ),
             request_cache_salt=request_cache_salt,
         ).page_aligned(self.page_size)
         assume_stored = (
@@ -2990,6 +3452,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     extra_key=extra_key,
                     is_bigram=self.tree_core.is_eagle,
                     cache_salt=cache_salt,
+                    media_identity=media_identity.slice(0, storage_start),
                 ),
             )
             if transfers:
@@ -3012,6 +3475,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     matched_prefix_tokens,
                     last_hash,
                     storage_keys=keys,
+                    media_identity=media_identity,
                 )
             )
         submission = self.cache_controller.submit_prefetch(
@@ -3022,8 +3486,9 @@ class UnifiedRadixCache(BasePrefixCache):
             matched_prefix_tokens,
             aux_xfers or None,
             assume_stored=assume_stored,
+            media_identity=media_identity,
             storage_read_metadata=self._storage_read_metadata(
-                kv_hints, prefetch_key, matched_prefix_tokens, last_hash
+                kv_hints, prefetch_key, matched_prefix_tokens, last_hash, media_identity
             ),
             **event_kwargs,
         )
@@ -3059,6 +3524,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 matched_prefix_tokens,
                 extra_key=extra_key,
                 cache_salt=cache_salt,
+                media_identity=media_identity,
             )
         else:
             # Cache mode reserves the requested span up front; buffer mode
@@ -3241,6 +3707,7 @@ class UnifiedRadixCache(BasePrefixCache):
             ticket.matched_prefix_tokens,
             extra_key=prefetch_key.extra_key,
             cache_salt=prefetch_key.cache_salt,
+            media_identity=ticket.media_identity,
         )
         self.buffer_pipeline.try_lock_anchor(request, operation.completed_tokens)
         self.cache_controller.append_host_mem_release(
@@ -3264,6 +3731,10 @@ class UnifiedRadixCache(BasePrefixCache):
     def waiting_storage_span(
         self, request: CacheRequestHandle
     ) -> Optional[tuple[int, int]]:
+        if self.linker is not None:
+            span = self.linker.waiting_storage_span(request)
+            if span is not None:
+                return span
         if self.buffer_pipeline is None:
             return None
         info = self.ongoing_prefetch.get(request)
@@ -3277,6 +3748,11 @@ class UnifiedRadixCache(BasePrefixCache):
         if staged is not None:
             return staged.matched_len, staged.matched_len + staged.num_tokens
         return None
+
+    def get_prefetch_load_stats(self) -> PrefetchLoadStats:
+        if self.linker is not None:
+            return self.linker.get_prefetch_load_stats()
+        return PrefetchLoadStats()
 
     @rank_consensus(same_params=True, same_results=True)
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
@@ -3916,7 +4392,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         old_key = info.prefetch_key
         prefix_ctx = self.buffer_pipeline._prefetch_prefix_ctx[request]
-        prefix_tokens, extra_key, cache_salt = prefix_ctx
+        prefix_tokens, extra_key, cache_salt, media_identity = prefix_ctx
         # Prefix context excludes the boundary token; the suffix owns it even
         # when all FULL pages are trimmed and only sidecars remain to fetch.
         new_prefix_tokens = prefix_tokens + list(old_key.token_ids[:trim_tokens])
@@ -3924,6 +4400,7 @@ class UnifiedRadixCache(BasePrefixCache):
             new_prefix_tokens,
             extra_key,
             cache_salt,
+            media_identity,
         )
         info = info._replace(
             prefetch_key=RadixKey(
@@ -3931,6 +4408,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_key=old_key.extra_key,
                 is_bigram=old_key.is_bigram,
                 cache_salt=old_key.cache_salt,
+                # a fully trimmed EAGLE span retains its one raw boundary token
+                media_identity=old_key.media_identity.slice(
+                    trim_tokens, old_key._raw_len()
+                ),
                 request_cache_salt=old_key.request_cache_salt,
             )
         )
@@ -3989,21 +4470,26 @@ class UnifiedRadixCache(BasePrefixCache):
 
         buffer_mode = self.host_memory_mode == "buffer_only"
 
-        def _try_alloc_storage_hit(operation) -> bool:
+        def _try_alloc_storage_hit(
+            operation, info: Optional[_OngoingPrefetch] = None
+        ) -> bool:
             """Allocate the hit-sized bounce and launch the transfer.
             Returns False when staging pressure defers the allocation
             (buffer mode parks and retries; cache mode revokes)."""
             request = operation.handle
-            info = self.ongoing_prefetch.get(request)
             hit_tokens = operation.storage_hit_count
             if info is None:
-                return True  # aborted/cleaned; nothing to retry
-            if operation.is_terminated():
-                if operation.deadline_expired:
-                    # Cut by the tick vote while parked: same reason as the poll.
-                    self._finish_storage_prefetch(request, 0, reason="deadline")
-                self.revoke_pending_prefetch(request)
-                return True
+                info = self.ongoing_prefetch.get(request)
+                if info is None or info.operation is not operation:
+                    return (
+                        True  # aborted/cleaned or superseded by retry; nothing to retry
+                    )
+                if operation.is_terminated():
+                    if operation.deadline_expired:
+                        # Cut by the tick vote while parked: same reason as the poll.
+                        self._finish_storage_prefetch(request, 0, reason="deadline")
+                    self.revoke_pending_prefetch(request)
+                    return True
 
             if buffer_mode and cc.prefetch_rate_limited():
                 # Pool is load-saturated: hold the KNOWN hit until staged
@@ -4130,8 +4616,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 request = operation.handle
                 hit_tokens = operation.storage_hit_count
                 info = self.ongoing_prefetch.get(request)
-                if info is None:
-                    if hit_tokens > 0:
+                if info is None or info.operation is not operation:
+                    if info is None and hit_tokens > 0:
                         self.discard_storage_prefetch_accounting(request)
                     continue
                 self._record_storage_swa_gap(operation)
@@ -4170,7 +4656,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 parked_ahead = buffer_mode and bool(
                     self.buffer_pipeline.pending_hit_allocs
                 )
-                if parked_ahead or not _try_alloc_storage_hit(operation):
+                if parked_ahead or not _try_alloc_storage_hit(operation, info):
                     # Counted once at first parking, not per retry tick.
                     self._prefetch_outcome_stats["declined_rate_limited"] += 1
                     self.buffer_pipeline.pending_hit_allocs.append(operation)
@@ -4224,7 +4710,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 written = [req or 0 for req in requested]
             else:
                 written = [
-                    min(op.completed_tokens, req or 0)
+                    self._backup_written_tokens(op, req)
                     for op, req in zip(acked, requested)
                 ]
             if n_backup is not None:
@@ -4297,6 +4783,9 @@ class UnifiedRadixCache(BasePrefixCache):
         else:
             self._all_reduce(data, torch.distributed.ReduceOp.MIN)
 
+    def _backup_written_tokens(self, operation, requested: Optional[int]) -> int:
+        return min(operation.completed_tokens, requested or 0)
+
     def _backup_requested_tokens_of(self, operation_id: int) -> Optional[int]:
         """Requested KV tokens of an acked storage write; None for a write no
         longer tracked (dropped by reset or detach) and for a buffer-mode
@@ -4367,6 +4856,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
 
     def drain_storage_control_queues(self) -> None:
+        """PP=1 only (test kits): under PP, check_hicache_events drains only what
+        every stage has received."""
         cc = self.cache_controller
         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
         extra_pool_names = list(extra_release_queues)
@@ -4423,6 +4914,7 @@ class UnifiedRadixCache(BasePrefixCache):
             },
             log_metrics=False,
         )
+        self._restart_storage_totals()
 
     # ---- HiCache: Storage backend lifecycle (delegated) ----
 
@@ -4480,8 +4972,123 @@ class UnifiedRadixCache(BasePrefixCache):
             ready_count += 1
         return ready_count
 
+    def _storage_queue_sizes(
+        self, extra_pool_names: tuple[PoolName, ...]
+    ) -> tuple[int, ...]:
+        cc = self.cache_controller
+        return (
+            cc.prefetch_hit_queue.qsize(),
+            cc.ack_prefetch_queue.qsize(),
+            cc.ack_backup_queue.qsize(),
+            cc.host_mem_release_queue.qsize(),
+            *(cc.extra_host_mem_release_queues[n].qsize() for n in extra_pool_names),
+        )
+
+    def _open_pp_ready_store(self) -> None:
+        # Runs in the tick, where storage is on at the same point on every stage.
+        if not self._pp_store_expected or self._pp_ready_store is not None:
+            return
+        relay = _PPSyncAddressRelay(self)
+        try:
+            self._pp_ready_store = PPConsensusStore(self.pp_size, self.pp_rank, relay)
+        except Exception:
+            if not relay.exchanged:
+                # Keep the PP-sync stream aligned: PP0 says "no store", the rest hear it.
+                with suppress(RuntimeError):
+                    relay.broadcast_object(None)
+            if relay.address is not None:
+                raise  # PP0 opened a store this rank cannot join
+            if self.pp_rank == 0:
+                self._pp_store_open_failures += 1
+                if self._pp_store_open_failures in (1, _PP_STORE_OPEN_ERROR_TICKS):
+                    log = (
+                        logger.warning
+                        if self._pp_store_open_failures == 1
+                        else logger.error
+                    )
+                    log(
+                        "HiCache PP storage drain: PP0 could not open its PP store "
+                        "(%d ticks in a row); retrying every tick, and nothing is "
+                        "drained until it opens.",
+                        self._pp_store_open_failures,
+                        exc_info=True,
+                    )
+
+    def _storage_ready_key(self, index: int) -> str:
+        return f"hicache_storage:{self._storage_epoch}:{index}"
+
+    def _storage_drained_counts(self, num_queues: int) -> tuple[int, ...]:
+        # Sized on the first report of an epoch; the extra host pools are fixed by then.
+        if not self._storage_drained:
+            self._storage_drained = (0,) * num_queues
+        return self._storage_drained
+
+    def _report_storage_totals(self, sizes: tuple[int, ...]) -> None:
+        # Items received so far (drained + queued) only grow, so PP0 may read
+        # a stale total and still never ask a stage for more than it holds.
+        drained = self._storage_drained_counts(len(sizes))
+        for index, (done, size) in enumerate(zip(drained, sizes)):
+            key = self._storage_ready_key(index)
+            if self._pp_ready_store.get(key) != done + size:
+                self._pp_ready_store[key] = done + size
+
+    def _min_storage_totals(self, sizes: tuple[int, ...]) -> tuple[int, ...]:
+        drained = self._storage_drained_counts(len(sizes))
+        store = self._pp_ready_store
+        peer_totals = [
+            (
+                store.collect(self._storage_ready_key(index))[1:]
+                if store is not None
+                else [None] * (self.pp_size - 1)
+            )
+            for index in range(len(sizes))
+        ]
+        self._warn_on_unreported_stages(sizes=sizes, peer_totals=peer_totals)
+        # A stage that has not reported in this epoch holds nothing undrained.
+        return tuple(
+            min(done + size, *(done if t is None else t for t in totals)) - done
+            for done, size, totals in zip(drained, sizes, peer_totals)
+        )
+
+    def _warn_on_unreported_stages(
+        self, *, sizes: tuple[int, ...], peer_totals: list[list[Optional[int]]]
+    ) -> None:
+        # Epochs out of step (unequal resets or detaches across stages) look like
+        # a stage that never reports: PP0 relays 0 and the queues only grow.
+        unreported = any(sizes) and any(None in totals for totals in peer_totals)
+        self._storage_unreported_rounds = (
+            self._storage_unreported_rounds + 1 if unreported else 0
+        )
+        if self._storage_unreported_rounds == _STORAGE_UNREPORTED_WARN_ROUNDS:
+            missing = sorted(
+                {
+                    rank
+                    for totals in peer_totals
+                    for rank, total in enumerate(totals, start=1)
+                    if total is None
+                }
+            )
+            logger.warning(
+                "HiCache PP storage drain: PP ranks %s sent no queue totals for "
+                "storage epoch %d in %d rounds while PP0 has items queued; nothing "
+                "is drained until they do (epochs out of step across stages?).",
+                missing,
+                self._storage_epoch,
+                self._storage_unreported_rounds,
+            )
+
+    def _restart_storage_totals(self) -> None:
+        # A rank-local drain or clear desyncs the drained counts; a new epoch
+        # keeps PP0 from reading totals counted against the old ones.
+        if self._pp_ready_store is not None:
+            for index in range(len(self._storage_drained)):
+                self._pp_ready_store.pop(self._storage_ready_key(index))
+        self._storage_epoch += 1
+        self._storage_drained = ()
+        self._storage_unreported_rounds = 0
+
     def _sync_hicache_ready_counts(
-        self,
+        self, *, extra_counts: tuple[int, ...] = ()
     ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
         cc = self.cache_controller
         extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
@@ -4495,20 +5102,18 @@ class UnifiedRadixCache(BasePrefixCache):
             storage_queue_sizes = (
                 (0,) * (4 + len(extra_pool_names)) if self.enable_storage else ()
             )
+            if self._pp_ready_store is not None and self.enable_storage:
+                self._report_storage_totals(self._storage_queue_sizes(extra_pool_names))
         else:
             write_acks = self._count_ready_acks(cc.ack_write_queue)
             load_acks = self._count_ready_acks(cc.ack_load_queue)
             storage_queue_sizes = (
-                (
-                    cc.prefetch_hit_queue.qsize(),
-                    cc.ack_prefetch_queue.qsize(),
-                    cc.ack_backup_queue.qsize(),
-                    cc.host_mem_release_queue.qsize(),
-                    *(extra_release_queues[name].qsize() for name in extra_pool_names),
-                )
+                self._storage_queue_sizes(extra_pool_names)
                 if self.enable_storage
                 else ()
             )
+            if self._pp_store_expected and storage_queue_sizes:
+                storage_queue_sizes = self._min_storage_totals(storage_queue_sizes)
 
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order and live prefetch set matched on every rank.
@@ -4524,8 +5129,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 >= _STORAGE_KV_EVENT_DRAIN_INTERVAL_S
             )
             event_column = (0 if due else 1,)
+        storage_queue_sizes += extra_counts
         counts_end = 2 + len(storage_queue_sizes)
-        exchange = self._shm_count_exchange()
+        exchange = (
+            self._shm_count_exchange(width=counts_end + len(event_column) + 2)
+            if extra_counts
+            else self._shm_count_exchange()
+        )
         if exchange is not None:
             values = [
                 write_acks,
@@ -4577,7 +5187,7 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_pool_names,
         )
 
-    def _shm_count_exchange(self) -> Optional[ShmTagExchange]:
+    def _shm_count_exchange(self, *, width: int = 0) -> Optional[ShmTagExchange]:
         # Only the single-group, single-stage layout; anything else keeps the gloo reduce.
         if self.pp_size > 1 or self.cache_controller is None:
             return None
@@ -4594,8 +5204,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # Across hosts the leaders' all_gather beats an all-rank gloo reduce (measured at TP8);
         # the request broadcast stays on gloo there, a one-source broadcast does not gain.
         # A publishing backend's event column makes a dense storage row 9 wide.
-        width = 8 + int(self.storage_kv_events_enabled)
-        return get_shm_exchange(group, "hicache", multihost=True, width=width)
+        # An exchange is cached by group and name, not by row width.
+        kind = f"hicache_{width}" if width else "hicache"
+        width = max(width, 8 + int(self.storage_kv_events_enabled))
+        return get_shm_exchange(group, kind, multihost=True, width=width)
 
     def _storage_event_gather_groups(self) -> list:
         """The attention groups the storage KV event drain gathers over.
@@ -4682,8 +5294,12 @@ class UnifiedRadixCache(BasePrefixCache):
         cc = self.cache_controller
         cc.start_writing()
         # Without overlap the forward and state copies run on the current stream.
+        # Frees that act at once take effect on the current stream too.
         current_stream = (
-            None if cc.forward_on_fence_stream else device_module.current_stream()
+            None
+            if cc.forward_on_fence_stream
+            and not self.token_to_kv_pool_allocator.frees_act_at_once
+            else device_module.current_stream()
         )
         for ack in cc.ack_write_queue:
             if current_stream is not None:
@@ -4723,6 +5339,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if write_back:
             # Blocking: submit what is still queued, then wait for every ack.
+            if self.queued_backups:
+                self._drain_queued_backups()
             cc.start_writing()
             while self.ongoing_write_through:
                 for ack in cc.ack_write_queue:
@@ -4838,6 +5456,14 @@ class UnifiedRadixCache(BasePrefixCache):
             return False
         return comp._mamba_host_only_checkpoint()
 
+    def _anchor_lacks_mamba_state(self, node_id: NodeId) -> bool:
+        return (
+            self._mamba_host_only_checkpoint()
+            and not self.tree_core.is_root(node_id)
+            and self.tree_core.get_component_device_value(node_id, ComponentType.MAMBA)
+            is None
+        )
+
     def _init_mamba_path_cap_counts_host(self) -> None:
         """Let the per-path Mamba state cap count and free host copies; a no-op
         without a cap (checkpoints level 3) or a Mamba host pool in cache mode."""
@@ -4860,7 +5486,8 @@ class UnifiedRadixCache(BasePrefixCache):
         params: InitLoadBackParams,
     ) -> Optional[tuple[int, NodeId]]:
         """None means admission retries without committing a load: buffer
-        mode, or a host-only anchor whose previous load-back is still in flight."""
+        mode, a host-only anchor whose previous load-back is still in flight,
+        or a refused load-back whose device anchor has no state to extend from."""
         if self.buffer_pipeline is not None:
             return self.buffer_pipeline.init_load_back(params)
         best_match_node_id = params.best_match_node
@@ -4885,12 +5512,20 @@ class UnifiedRadixCache(BasePrefixCache):
             # ongoing_load_back is keyed by anchor. A host-only mamba
             # checkpoint stays off the device after its load, so another
             # request can reach this anchor before the first H->D is acked.
-            if (
+            # A state-only fetch may go beside it: its H->D fills only the request's
+            # own slot, and the load stream orders it after the anchor's.
+            beside_inflight = (
                 self._mamba_host_only_checkpoint()
                 and best_match_node_id in self.ongoing_load_back
+            )
+            if beside_inflight and not (
+                params.host_hit_length == 0
+                and not any(req.window_host_hit_lengths.values())
+                and not self.tree_core.is_full_device_evicted(best_match_node_id)
             ):
                 return None
             if self.load_back(best_match_node_id, mem_quota, req=req):
+                req.load_back_refusals = 0
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id
                 )
@@ -4903,6 +5538,17 @@ class UnifiedRadixCache(BasePrefixCache):
                     best_match_node_id,
                 )
                 return len(new_indices), best_match_node_id
+            if beside_inflight:
+                # Refused beside the in-flight load: retry, as before, rather than
+                # run on from a cleared state slot.
+                return None
+            # A refused load-back falls back to the device anchor and extends from
+            # its device Mamba state. A non-root anchor without one (host-only
+            # checkpoints) would extend from zeros, so admission retries instead;
+            # past LOAD_BACK_REFUSAL_LIMIT the request matches from root.
+            if self._anchor_lacks_mamba_state(last_best_match_device_node_id):
+                req.load_back_refusals += 1
+                return None
 
         return 0, last_best_match_device_node_id
 
@@ -4919,7 +5565,11 @@ class UnifiedRadixCache(BasePrefixCache):
         them."""
         if self.linker is None:
             return []
-        failed_rids = set(self.linker.finish_loads())
+        return self.mark_failed_linker_loads(reqs, self.linker.finish_loads())
+
+    @staticmethod
+    def mark_failed_linker_loads(reqs: list[Req], failed_rids) -> list[Req]:
+        failed_rids = set(failed_rids)
         failed = [req for req in reqs if req.rid in failed_rids]
         if failed:
             from sglang.srt.managers.req_types import FINISH_ABORT
@@ -4950,26 +5600,20 @@ class UnifiedRadixCache(BasePrefixCache):
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
-            finish_counts = torch.tensor(
-                [self.linker.num_completed_offloads()],
-                dtype=torch.int,
-                device="cpu",
-            )
-            self._all_reduce_attn_groups(finish_counts, torch.distributed.ReduceOp.MIN)
-            offload_count = int(finish_counts.item())
-            local_successes = self.linker.take_completed_offloads(offload_count)
-            if local_successes:
-                successes = torch.tensor(local_successes, dtype=torch.int, device="cpu")
-                self._all_reduce_attn_groups(successes, torch.distributed.ReduceOp.MIN)
-                self.linker.commit_completed_offloads(
-                    [bool(success) for success in successes.tolist()]
-                )
+            if self.pp_size > 1:
+                self._commit_pp_linker_offloads()
+            # Every rank queues the same offloads in the same step, so all ranks
+            # skip this per-step CPU all-reduce together when none is in flight.
+            elif self.linker.pending_offloads:
+                self._commit_linker_offloads()
             self.linker.check_prefetch_events()
             return
 
         if self.enable_storage:
             self._raise_if_storage_workers_died()
         self._bound_async_work()
+        if self.enable_storage:
+            self._open_pp_ready_store()
         # Backups queued outside process_batch_result: the chunked-prefill stash
         # in get_next_batch_to_run, abort_request, and the PD prefill release.
         self.flush_pending_backups()
@@ -4997,6 +5641,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_release_counts=extra_release_counts,
                 log_metrics=True,
             )
+            if self._pp_ready_store is not None:
+                self._storage_drained = tuple(
+                    done + n
+                    for done, n in zip(self._storage_drained, storage_queue_sizes)
+                )
         if self.enable_storage:
             # After the drain: a prefetch it retired is not voted on.
             self._vote_prefetch_deadlines()
@@ -5010,11 +5659,54 @@ class UnifiedRadixCache(BasePrefixCache):
                 storage_metrics.prefetch_stats = self.prefetch_outcome_stats_snapshot()
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
 
+    def _commit_linker_offloads(self) -> None:
+        finish_counts = torch.tensor(
+            [self.linker.num_completed_offloads()],
+            dtype=torch.int,
+            device="cpu",
+        )
+        self._all_reduce_attn_groups(finish_counts, torch.distributed.ReduceOp.MIN)
+        offload_count = int(finish_counts.item())
+        local_successes = self.linker.take_completed_offloads(offload_count)
+        if local_successes:
+            successes = torch.tensor(local_successes, dtype=torch.int, device="cpu")
+            self._all_reduce_attn_groups(successes, torch.distributed.ReduceOp.MIN)
+            self.linker.commit_completed_offloads(
+                [bool(success) for success in successes.tolist()]
+            )
+
+    def _commit_pp_linker_offloads(self) -> None:
+        # PP0 commits the offloads every rank of every stage acked and sends the
+        # decision down the pipeline, so all stages unlock the same nodes.
+        self._bound_async_work()
+        linker = self.linker
+        linker.publish_completed_offloads()
+        decision = torch.zeros(2, dtype=torch.int64, device="cpu")
+        if self.pp_rank == 0:
+            count, mask = linker.pp_offload_consensus()
+            counts = torch.tensor([count], dtype=torch.int64, device="cpu")
+            self._all_reduce_attn_groups(counts, torch.distributed.ReduceOp.MIN)
+            count = int(counts.item())
+            if count:
+                bits = torch.tensor(
+                    [(mask >> index) & 1 for index in range(count)],
+                    dtype=torch.int64,
+                    device="cpu",
+                )
+                self._all_reduce_attn_groups(bits, torch.distributed.ReduceOp.MIN)
+                mask = sum(bit << index for index, bit in enumerate(bits.tolist()))
+            decision[0] = count
+            decision[1] = mask if count else 0
+        self._pp_sync(decision, tag=P2PTag.LINKER_OFFLOAD_PP_SYNC)
+        count, mask = (int(value) for value in decision.tolist())
+        linker.commit_pp_offloads(count, mask)
+
     def transfers_in_flight(self) -> bool:
         # The buffer-mode pipeline (storage without a host pool) tracks its
         # own device-to-host copies and load-backs.
         return bool(
-            self.ongoing_write_through
+            self.queued_backups
+            or self.ongoing_write_through
             or self.ongoing_load_back
             or self.ongoing_backup
             or self.ongoing_prefetch
@@ -5022,10 +5714,121 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def flush_pending_backups(self) -> None:
-        """Submit pending D2H backups as a merged operation."""
+        """Back queued write-through nodes up and submit every pending D2H backup."""
         if self.linker is not None or self.cache_controller is None:
             return
+        if self.queued_backups:
+            self._drain_queued_backups()
         self.cache_controller.start_writing()
+
+    def _queue_write_through_backup(self, action: BackupKV) -> None:
+        for node_id in action.node_ids:
+            if node_id in self.queued_backups or node_id in self.ongoing_write_through:
+                continue
+            self.queued_backups[node_id] = self.inc_lock_ref(node_id).to_dec_params()
+
+    def _drain_queued_backups(self) -> None:
+        """Back queued nodes up ancestors first, merged as far as SWA windows and
+        KV-shard owner cycles allow; like a failed BackupKV chain, a node whose
+        parent stays unbacked is dropped."""
+        queued, self.queued_backups = self.queued_backups, {}
+        batch: list[_NodeBackupSpec] = []
+        batch_ids: set[NodeId] = set()
+        covered: set[NodeId] = set()
+        # Owner the batch's next Full KV page must start at; None before any.
+        next_phase: Optional[int] = None
+        for node_id, lock_params in self._ancestors_first(queued).items():
+            spec = self._build_node_backup_spec(node_id, lock_params)
+            if spec is not None and (
+                not covered.isdisjoint(spec.publish_node_ids)
+                or not self._continues_rotation(spec, next_phase)
+            ):
+                # A node already in the batch sits in this one's SWA window, or
+                # this node's pages start a different owner cycle: commit the
+                # batch, then rebuild the spec as node by node would see it.
+                self._backup_queued_batch(batch)
+                batch, batch_ids, covered = [], set(), set()
+                next_phase = None
+                spec = self._build_node_backup_spec(node_id, lock_params)
+            if spec is None:
+                continue
+            if not self._parent_backed_up(node_id, batch_ids):
+                self._release_queued_backup(node_id, lock_params)
+                continue
+            batch.append(spec)
+            batch_ids.add(node_id)
+            covered.update(spec.publish_node_ids)
+            if spec.rotation_phase is not None:
+                next_phase = (
+                    spec.rotation_phase + len(spec.device_value) // self.page_size
+                )
+        self._backup_queued_batch(batch)
+
+    def _continues_rotation(
+        self, spec: _NodeBackupSpec, next_phase: Optional[int]
+    ) -> bool:
+        """Whether a merged host allocation can carry the spec's Full KV: a KV-sharded
+        batch draws owners in one cycle from its first page."""
+        return (
+            spec.rotation_phase is None
+            or next_phase is None
+            or (spec.rotation_phase - next_phase) % self.kv_shard_size == 0
+        )
+
+    def _ancestors_first(
+        self, queued: dict[NodeId, Optional[DecLockRefParams]]
+    ) -> dict[NodeId, Optional[DecLockRefParams]]:
+        """Queued nodes in an order that puts every unbacked or queued ancestor first.
+
+        A split can queue a parent behind its child or leave it unqueued (no lock
+        held). A queued ancestor with Full already backed up must still go first:
+        a descendant's SWA window would otherwise mark it pending under the
+        descendant's ack before its own incremental backup claims it."""
+        ordered: dict[NodeId, Optional[DecLockRefParams]] = {}
+        # Every node above a walked node was already placed or ruled out.
+        walked: set[NodeId] = set()
+        for node_id, lock_params in queued.items():
+            chain = []
+            parent = self.tree_core.get_parent_node_id(node_id)
+            while parent is not None and parent not in walked:
+                walked.add(parent)
+                if parent in queued or self._is_unbacked_node(parent):
+                    chain.append(parent)
+                parent = self.tree_core.get_parent_node_id(parent)
+            for ancestor in reversed(chain):
+                ordered[ancestor] = queued.get(ancestor)
+            ordered.setdefault(node_id, lock_params)
+        return ordered
+
+    def _is_unbacked_node(self, node_id: Optional[NodeId]) -> bool:
+        """A non-root node with no host backup yet."""
+        return (
+            node_id is not None
+            and not self.tree_core.is_root(node_id)
+            and not self.tree_core.is_backuped(node_id)
+        )
+
+    def _parent_backed_up(self, node_id: NodeId, batch_ids: set[NodeId]) -> bool:
+        parent = self.tree_core.get_parent_node_id(node_id)
+        return parent in batch_ids or not self._is_unbacked_node(parent)
+
+    def _release_queued_backup(
+        self, node_id: NodeId, lock_params: Optional[DecLockRefParams]
+    ) -> None:
+        if lock_params is not None:
+            self.dec_lock_ref(node_id, lock_params)
+
+    def _backup_queued_batch(self, batch: list[_NodeBackupSpec]) -> None:
+        if not batch or self._backup_specs(batch) is not None:
+            return
+        # The merged host allocation failed: retry node by node, ancestors first.
+        for spec in batch:
+            if not self._parent_backed_up(spec.node_id, set()):
+                self._release_queued_backup(spec.node_id, spec.lock_params)
+                continue
+            retry = self._build_node_backup_spec(spec.node_id, spec.lock_params)
+            if retry is not None and self._backup_specs([retry]) is None:
+                self._release_queued_backup(spec.node_id, spec.lock_params)
 
     def ready_to_load_host_cache(self) -> int:
         """Notify the cache controller to start the KV cache loading."""
@@ -5075,6 +5878,8 @@ class UnifiedRadixCache(BasePrefixCache):
         writes late-layer window KV only for an extend's tail rows, so a matched
         prefix may lack it; a streaming turn borrowing its own record has it.
         """
+        if not self.supports_prefix_sharing():
+            return 0
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_triton,
         )
@@ -5251,6 +6056,10 @@ class UnifiedRadixCache(BasePrefixCache):
     def evictable_size(self) -> int:
         return self.tree_core.evictable_size()
 
+    def gpu_cache_eviction_age_s(self) -> Optional[float]:
+        fn = getattr(self.tree_core, "gpu_cache_eviction_age_s", None)
+        return fn() if fn is not None else None
+
     def protected_size(self) -> int:
         return self.full_protected_size()
 
@@ -5269,8 +6078,19 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         return self.tree_core.component_evictable_size(component)
 
-    def mamba_evictable_size(self) -> int:
-        return self.tree_core.mamba_evictable_size()
+    @property
+    def has_pinned_device_slots(self) -> bool:
+        """Whether an attached external linker may pin resident device slots."""
+        return (
+            self.linker is not None
+            and self.linker.cache_linker.publishes_inserted_kv is True
+        )
+
+    def mamba_evictable_size(self, include_pinned: bool = True) -> int:
+        evictable = self.tree_core.mamba_evictable_size()
+        if not include_pinned and self.linker is not None:
+            evictable -= self.linker.cache_linker.pinned_slots(PoolName.MAMBA)
+        return max(0, evictable)
 
     def window_protected_size(self, sub_pool: str) -> int:
         try:
@@ -5440,6 +6260,21 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def path_device_indices(self, node: NodeId) -> torch.Tensor:
         return self.tree_core.collect_full_device_indices(node, self.root_node_handle())
+
+    def path_token_lens(
+        self, nodes: Sequence[Any]
+    ) -> list[tuple[tuple[Any, int], ...]]:
+        paths: list[tuple[tuple[Any, int], ...]] = [() for _ in nodes]
+        # A session's virtual node shows no path: its slot holds the prefix.
+        shown = [
+            i
+            for i, node in enumerate(nodes)
+            if node is not None and not is_virtual_node(node)
+        ]
+        infos = self.tree_core.collect_path_info([nodes[i] for i in shown])
+        for i, path in zip(shown, infos):
+            paths[i] = tuple((info.node_id, info.full_value_len or 0) for info in path)
+        return paths
 
     def root_node_handle(self, extra_key: Optional[str] = None) -> NodeId:
         """The root's NodeId -- URC match results carry NodeIds."""

@@ -3,11 +3,17 @@ import os
 from typing import Optional
 
 import torch
-from transformers import BaseImageProcessor, BatchFeature
+from transformers import BaseImageProcessor, BatchFeature, ProcessorMixin
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import build_processor_fingerprint
+from sglang.srt.multimodal.exact_gpu_image_preprocess import (
+    with_exact_gpu_image_preprocess,
+)
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors.base_processor import (
+    _pixel_values_transport_dtype,
+)
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.serving_preprocessing import (
@@ -25,7 +31,7 @@ from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
 )
 from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
 from sglang.srt.runtime_context import get_exec, get_mm
-from sglang.srt.utils import is_cuda_alike
+from sglang.srt.utils import is_cuda, is_cuda_alike
 
 # MultimodalProcessorOutput token-ID field -> mm_token_expansion_params key.
 _OUTPUT_TOKEN_ID_PARAMS = {
@@ -60,6 +66,8 @@ class TokenSpaceSGLangProcessor:
     """
 
     prefer_tokenized_input = True
+    generates_input_ids_from_raw_prompt = False
+    string_content_media_placeholders: Optional[dict[str, str]] = None
     _strategy_class = None
     _serving_spec_class = TokenSpaceServingSpec
 
@@ -92,6 +100,14 @@ class TokenSpaceSGLangProcessor:
         )
         self._disable_fast_image_processor = mm.image_processor_backend == "pil"
         self._rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
+        self._mm_preprocessing_device = mm.mm_preprocessing_device
+        # nvJPEG and GPU video decode would allocate on the GPU that CPU
+        # preprocessing keeps free.
+        self._gpu_image_decode = None
+        if self._mm_preprocessing_device == "cpu":
+            self._gpu_image_decode = False
+            if self._video_preprocessing_device is None:
+                self._video_preprocessing_device = "cpu"
         processor_config = MultimodalProcessorConfig(
             image_processor_backend=mm.image_processor_backend,
             mm_process_config=mm.mm_process_config,
@@ -104,6 +120,7 @@ class TokenSpaceSGLangProcessor:
                     _processor,
                     disable_fast_image_processor=self._disable_fast_image_processor,
                     rl_on_policy_target=self._rl_on_policy_target,
+                    mm_preprocessing_device=self._mm_preprocessing_device,
                 ),
                 declared=None,
             ),
@@ -118,6 +135,13 @@ class TokenSpaceSGLangProcessor:
             allowed_local_media_paths=mm.allowed_local_media_paths,
             keep_mm_features_on_device=self._feature_transport.keep_mm_features_on_device,
         )
+        if (
+            is_cuda()
+            and not self._disable_fast_image_processor
+            and isinstance(_processor, ProcessorMixin)
+        ):
+            # The same exact copy the legacy processors use, so both routes match.
+            _processor = with_exact_gpu_image_preprocess(_processor)
         self._core = TokenSpaceProcessor.for_strategy(strategy_class)(
             hf_config,
             _processor,
@@ -132,10 +156,25 @@ class TokenSpaceSGLangProcessor:
         self._image_device = self._serving_image_processor_device()
         self._processor_fingerprint = None
 
+    def normalize_chat_messages(self, messages, template_kwargs):
+        return self._serving_spec.normalize_chat_messages(
+            self._core._processor, messages, template_kwargs
+        )
+
+    def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
+        """Send pixel values in the model dtype where the serving spec opts in."""
+        if self._serving_spec.pixel_values_in_model_dtype:
+            # The core casts each item before its host copy, as legacy does.
+            self._core._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
+
     @property
     def cudaipc_mmfeature_pool(self):
-        # PositionalEmbedsTransport looks this pool up by name.
+        # None until a feature or an embedding override has allocated the pool.
         return self._feature_transport.cudaipc_mmfeature_pool
+
+    def get_cuda_ipc_pool(self):
+        # Shared with PositionalEmbedsTransport; the first call allocates the pool.
+        return self._feature_transport.get_cuda_ipc_pool()
 
     # Adapted from the device choice in sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.process_mm_data.
     def _serving_image_processor_device(self) -> Optional[str]:
@@ -149,6 +188,7 @@ class TokenSpaceSGLangProcessor:
                 processor,
                 base_gpu_id=self._server_args.base_gpu_id,
                 rl_on_policy_target=self._rl_on_policy_target,
+                mm_preprocessing_device=self._mm_preprocessing_device,
             )
             if device == "npu":
                 apply_npu_image_preprocess_patches(processor)
@@ -184,6 +224,7 @@ class TokenSpaceSGLangProcessor:
             input_ids=input_ids,
             image_device=image_device,
             video_device=video_device,
+            gpu_image_decode=self._gpu_image_decode,
             compute_mrope_positions=True,
             package_output=self._package_output,
         )
@@ -220,6 +261,11 @@ class TokenSpaceSGLangProcessor:
             input_ids=input_ids_list,
             mm_items=mm_items,
             has_causal_image_positions=self._serving_spec.supports_causal_image_positions,
+            causal_media_prefix=(
+                bool(offsets)
+                and offsets.keys() <= self._serving_spec.causal_media_prefix_modalities
+                and output.get("mrope_positions") is not None
+            ),
             **{
                 field: params.get(param)
                 for field, param in _OUTPUT_TOKEN_ID_PARAMS.items()

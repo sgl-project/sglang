@@ -22,8 +22,10 @@ EXPANDED = list(range(100, 140))  # one image token expanded to many
 def _scheduler():
     scheduler = MagicMock()
     scheduler.enable_session_radix_cache = False
+    scheduler.tree_cache.supports_media_prefix = False
     scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.validate_dllm_request.return_value = None
+    scheduler._validate_bidir_prompt_cut.return_value = None
     scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
     scheduler._try_apply_padded_mm_input_ids.return_value = False
     scheduler._lacks_decode_peer.return_value = False
@@ -59,6 +61,7 @@ class TestRoutedExpertsStartLenMultimodal(CustomTestCase):
             return_sampling_mask=False,
             is_prefill_only=False,
             return_logprob=False,
+            eviction_request=None,
         )
         scheduler._create_generation_req.return_value = req
         with (

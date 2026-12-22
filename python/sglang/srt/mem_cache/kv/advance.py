@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 import msgspec
 
-from sglang.srt.mem_cache.kv.alloc.demand import retained_window_tokens
+from sglang.srt.mem_cache.kv.alloc.demand import window_retire_to
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -26,6 +26,8 @@ class TrackingAdvance(msgspec.Struct, frozen=True, kw_only=True):
     last_position: Optional[int] = None
     next_position: Optional[int] = None
     preserve_previous: bool = False
+    # The other slot's checkpoint can no longer be named.
+    forget_previous: bool = False
     release_positions: Tuple[int, ...] = ()
 
 
@@ -42,6 +44,36 @@ def advance_tracking(storage, req, update: TrackingAdvance) -> None:
         kv.mamba_last_track_idx = update.last_position
     if update.next_position is not None:
         kv.mamba_next_track_idx = update.next_position
+    if update.forget_previous:
+        kv.mamba_prev_track_seqlen = None
+
+
+def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
+    """The tracking of a record cut at ``up_to`` while a forward may still be in
+    flight: its latest checkpoint at or before ``up_to``, or none. That forward
+    may write the other slot, so only the kept checkpoint stays named."""
+    position = kv.mamba_last_track_idx
+    if kv.mamba_ping_pong_track_buffer is None or position is None:
+        return TrackingAdvance()
+    last_len = kv.mamba_last_track_seqlen
+    if last_len is None or last_len <= up_to:
+        return TrackingAdvance(forget_previous=True)
+    other = table.get_mamba_ping_pong_other_idx(position)
+    prev_len = kv.mamba_prev_track_seqlen
+    if (
+        other == position
+        or kv.mamba_ping_pong_empty[other]
+        or prev_len is None
+        or prev_len > up_to
+    ):
+        return TrackingAdvance(boundary=None, forget_previous=True)
+    # The next checkpoint overwrites the one dropped.
+    return TrackingAdvance(
+        boundary=prev_len,
+        last_position=other,
+        next_position=position,
+        forget_previous=True,
+    )
 
 
 def coalesce_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -68,6 +100,7 @@ def retire_window_rows(
     retain_floor: int | None = None,
     free_segment: Callable[..., None] | None = None,
     eviction_interval: int = 1,
+    reprefill_tail_tokens: int = 0,
 ) -> None:
     """Free the rows of a request's ``window_sub_pool`` that fell out of its
     window since its cursor, keeping what a prefix-sharing cache needs and
@@ -97,25 +130,17 @@ def retire_window_rows(
     # (the trailing floor keeps it page-aligned). A prefix-sharing cache keeps
     # whole pages, so the last leaf, below page_floor(seq_len), is never
     # all-tombstone.
-    evict_threshold = pre_len - retained_window_tokens(
-        sliding_window_size,
-        page_size,
-        supports_prefix_sharing=supports_prefix_sharing,
+    new_evicted_seqlen = window_retire_to(
+        evicted_seqlen,
+        pre_len,
+        window=sliding_window_size,
+        page_size=page_size,
+        shares_prefixes=supports_prefix_sharing,
+        reprefill_tail_tokens=reprefill_tail_tokens,
+        replay_page_size=window_page_size,
+        retain_floor=retain_floor,
+        group_size=window_page_size if cp_sharded else 1,
     )
-    if retain_floor is not None and supports_prefix_sharing:
-        # The caller owns where the floor is (see BasePrefixCache.swa_retain_floor);
-        # this only promises not to free past it. Without prefix sharing a retained
-        # checkpoint could never be matched, so holding it is pure cost.
-        evict_threshold = min(evict_threshold, retain_floor)
-
-    new_evicted_seqlen = max(evicted_seqlen, evict_threshold)
-
-    if page_size > 1:
-        new_evicted_seqlen = (new_evicted_seqlen // page_size) * page_size
-    if cp_sharded:
-        # Release complete logical groups so every rank frees the same span.
-        group_size = from_cp_sharded(page_size)
-        new_evicted_seqlen = (new_evicted_seqlen // group_size) * group_size
 
     if new_evicted_seqlen > evicted_seqlen:
         free_slots = req_to_token_pool.req_to_token[

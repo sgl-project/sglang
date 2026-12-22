@@ -32,7 +32,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     LAYERWISE_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.utils.condition_expansion import (
@@ -146,6 +146,7 @@ class WanT2V480PConfig(PipelineConfig):
     """Base configuration for Wan T2V 1.3B pipeline architecture."""
 
     task_type: ModelTaskType = ModelTaskType.T2V
+    light_decoder_arch: str | None = "taew2_1"
     # WanConfig-specific parameters with defaults
     # DiT
     dit_config: DiTConfig = field(default_factory=WanVideoConfig)
@@ -326,6 +327,7 @@ class Wan2_2_TI2V_5B_Config(WanT2V480PConfig, WanI2VCommonConfig):
     task_type: ModelTaskType = ModelTaskType.TI2V
     expand_timesteps: bool = True
     vae_decode_precision: str = "fp32"
+    light_decoder_arch: str | None = "taew2_2"
     # ti2v, 5B
     vae_stride = (4, 16, 16)
 
