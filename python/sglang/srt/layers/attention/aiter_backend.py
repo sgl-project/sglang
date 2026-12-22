@@ -48,6 +48,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils import (
     is_gfx95_supported,
+    is_gfx942_supported,
     is_gfx1250_supported,
     print_info_once,
 )
@@ -1535,6 +1536,17 @@ class AiterAttnBackend(AttentionBackend):
             return True, False
         return fast_mode, intra_batch_mode
 
+    def _mla_metadata_q_dtype(self) -> torch.dtype:
+        """Dtype of the q passed to mla_decode_fwd. aiter folds the heads by it, so
+        the metadata must match: on gfx942 only the DCP paths cast q to fp8."""
+        if (
+            self.kv_cache_dtype == fp8_dtype
+            and self.dcp_world_size <= 1
+            and is_gfx942_supported()
+        ):
+            return self.input_dtype
+        return self.kv_cache_dtype
+
     def make_mla_decode_meta_data_buffer(
         self,
         max_seqlen_qo,
@@ -1553,7 +1565,6 @@ class AiterAttnBackend(AttentionBackend):
             if nhead_override is None
             else nhead_override
         )
-        dtype = self.kv_cache_dtype
 
         # The auto count is -1, which this min() would turn into a real cap.
         if self.attn_dp_enabled and not self.use_mla_auto_kv_splits:
@@ -1584,8 +1595,8 @@ class AiterAttnBackend(AttentionBackend):
             batch_size,
             max_seqlen_qo,
             nhead,
-            dtype,
-            dtype,
+            self._mla_metadata_q_dtype(),
+            self.kv_cache_dtype,
             is_sparse=False,
             fast_mode=metadata_fast_mode,
             num_kv_splits=self.max_split_per_batch,
@@ -1649,7 +1660,6 @@ class AiterAttnBackend(AttentionBackend):
     ):
         nhead_kv = 1
         page_size = self.page_size
-        dtype = self.kv_cache_dtype
         nhead = (
             self.mla_kernel_num_head_padded
             if nhead_override is None
@@ -1676,8 +1686,8 @@ class AiterAttnBackend(AttentionBackend):
             max_split_per_batch=max_split_per_batch,
             intra_batch_mode=intra_batch_mode,
             is_cp_round_robin=is_cp_round_robin,
-            dtype_q=dtype,
-            dtype_kv=dtype,
+            dtype_q=self._mla_metadata_q_dtype(),
+            dtype_kv=self.kv_cache_dtype,
         )
 
     @property
