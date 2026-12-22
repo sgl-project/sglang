@@ -18,6 +18,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.speculative.spec_info import SpecInputType
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -181,12 +182,14 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         self, forward_batch: ForwardBatch, ndt: int
     ) -> SimpleNamespace:
         lengths, requests = self._verify_queries(forward_batch, ndt)
+        native_bt = None
+        if self._native_sparse_ok and _native_attn_enabled():
+            max_blocks = (self._max_seqlen_k + self.page_size - 1) // self.page_size
+            native_bt = self._build_native_block_table(requests, max_blocks)
         return SimpleNamespace(
             per_query_seq_lens=lengths,
             per_query_req=requests,
-            native_bt=self._build_native_block_table(
-                requests, self.max_kv_len // self.page_size, requests.device
-            ),
+            native_bt=native_bt,
         )
 
     def init_forward_metadata_out_graph(
@@ -204,6 +207,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         else:
             self._max_seqlen_q = 1
 
+        capacity = self.max_kv_len // self.page_size * self.page_size
         if in_capture and (
             forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
@@ -212,19 +216,21 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             # (longer sequences) does not miss KV blocks.
             # The request row includes up to page_size - 1 spare columns for
             # allocation rounding. Direct lookup only accepts complete pages.
-            self._max_seqlen_k = self.max_kv_len // self.page_size * self.page_size
+            self._max_seqlen_k = capacity
+        elif forward_batch.forward_mode.is_target_verify():
+            # EAGLE's CPU prefix can exclude the verify window. The host
+            # bound and DFlash/DSpark CPU lengths already include it.
+            bound = forward_batch.max_seq_len_host
+            cpu = forward_batch.seq_lens_cpu
+            if not bound and cpu is not None and cpu.numel():
+                bound = int(cpu.max())
+                spec = forward_batch.spec_info
+                if spec is None or spec.spec_input_type != SpecInputType.DFLASH_VERIFY:
+                    window = getattr(spec, "draft_token_num", None)
+                    bound += window or self.speculative_num_draft_tokens or capacity
+            self._max_seqlen_k = min(bound or capacity, capacity)
         else:
             self._max_seqlen_k = int(forward_batch.seq_lens_cpu.max().item())
-
-        ndt = self.speculative_num_draft_tokens
-        if forward_batch.forward_mode.is_target_verify() and ndt:
-            cached = self._verify_meta_cg.get((forward_batch.seq_lens.shape[0], ndt))
-            if cached is not None:
-                # Replay reads the captured buffers by address.
-                current = self._build_verify_metadata(forward_batch, ndt)
-                cached.per_query_req.copy_(current.per_query_req)
-                cached.per_query_seq_lens.copy_(current.per_query_seq_lens)
-                cached.native_bt.copy_(current.native_bt)
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         # Layer-invariant decode/verify metadata as captured ops (re-read at replay).
@@ -382,13 +388,14 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         return topk_merged.permute(1, 0, 2).contiguous()
 
     def _build_native_block_table(
-        self, req_indices: torch.Tensor, max_blocks: int, device
+        self, req_indices: torch.Tensor, max_blocks: int
     ) -> torch.Tensor:
         """Logical->physical page table for the native sparse main op."""
-        blk_cols = (
-            torch.arange(max_blocks, device=device, dtype=torch.long) * self.page_size
-        ).clamp(max=self.max_kv_len - 1)
-        return (self.req_to_token[req_indices][:, blk_cols] // self.page_size).to(
+        # Select page starts before gathering rows to avoid copying the full context.
+        page_starts = self.req_to_token[
+            :, : max_blocks * self.page_size : self.page_size
+        ]
+        return (page_starts.index_select(0, req_indices) // self.page_size).to(
             torch.int32
         )
 
@@ -440,7 +447,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
                 _bt = self._native_decode_bt.get(_fb_id)
                 if _bt is None or _bt.shape[0] != q.shape[0]:
                     _bt = self._build_native_block_table(
-                        forward_batch.req_pool_indices.long(), max_blocks, q.device
+                        forward_batch.req_pool_indices.long(), max_blocks
                     )
                     self._native_decode_bt = {_fb_id: _bt}
                 _native_main_kwargs = {"block_table": _bt}
@@ -573,7 +580,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
                 )
                 if _bt is None:
                     _bt = self._build_native_block_table(
-                        per_query_req.long(), max_blocks, q.device
+                        per_query_req.long(), max_blocks
                     )
                 _native_main_kwargs = {"block_table": _bt}
             except Exception:
