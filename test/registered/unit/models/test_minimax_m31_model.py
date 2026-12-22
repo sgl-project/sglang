@@ -141,6 +141,37 @@ def gfx950():
     )
 
 
+class TestMiniMaxM31Npu(CustomTestCase):
+    def test_dspark_prefix_kv_store_default(self):
+        from sglang.srt.arg_groups.model_overrides.minimax_m3 import (
+            _minimax_m3_overrides,
+        )
+        from sglang.srt.environ import envs
+
+        flag = envs.SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE
+        for npu, algorithm, explicit, expected in (
+            (True, "DSPARK", None, True),
+            (True, "DSPARK", False, False),
+            (True, "EAGLE3", None, None),
+            (False, "DSPARK", None, None),
+        ):
+            with (
+                self.subTest(npu=npu, algorithm=algorithm, explicit=explicit),
+                patch.dict("os.environ"),
+                override_platform(
+                    is_npu=npu, is_hip=False, is_sm90=False, is_sm100=False
+                ),
+            ):
+                flag.clear()
+                if explicit is not None:
+                    flag.set(explicit)
+                _minimax_m3_overrides(
+                    server_args(speculative_algorithm=algorithm),
+                    SimpleNamespace(architectures=ARCH),
+                )
+                self.assertEqual(flag.get() if flag.is_set() else None, expected)
+
+
 class TestMiniMaxM31Rocm(CustomTestCase):
     def test_loader_requires_every_checkpoint_weight_except_runtime_scales(self):
         model = object.__new__(DSparkMiniMaxDraftModel)

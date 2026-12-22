@@ -153,6 +153,15 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["attention_backend"] = "trtllm_mha"
         return overrides
 
+    # Avoid the host synchronization from nonzero when committing accepted
+    # DSpark tokens to the draft KV cache on Ascend.
+    if (
+        get_platform().is_npu
+        and cfg.speculative_algorithm == "DSPARK"
+        and not envs.SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE.is_set()
+    ):
+        envs.SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE.set(True)
+
     if get_platform().is_hip:
         keeps_custom_all_reduce = _hip.rocm_overrides(
             cfg, hf_config, quant_resolved, overrides
