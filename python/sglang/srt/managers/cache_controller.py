@@ -1511,7 +1511,7 @@ class HiCacheController:
 
     def _storage_batch_size(self) -> int:
         if getattr(self.storage_backend, "supports_fused_kv_get_v2", False):
-            return 512
+            return 64
         return STORAGE_BATCH_SIZE
 
     def _prefetch_io_workers(self) -> int:
