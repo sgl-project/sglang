@@ -1,12 +1,12 @@
 """Row-style request-window storage and metadata for Ascend 950 bounded replay."""
 
-from itertools import accumulate
 from typing import Optional
 
 import msgspec
 import torch
 from typing_extensions import override
 
+from sglang.kernels.ops.kvcache.dsv4_request_window_copy import commit_packed_rows
 from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
     identity_page_table,
     ring_page_table,
@@ -20,17 +20,15 @@ from sglang.srt.mem_cache.dsv41_request_window import (
 from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils.common import ceil_div
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, rows_where
 
 
 class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
     """A5 window metadata for staged prefill rows or direct ring access."""
 
     page_table: torch.Tensor
-    # Staged writes use the workspace suffix unless requests leave gaps.
-    commit_src: Optional[torch.Tensor] = None
-    commit_dst: Optional[torch.Tensor] = None
-    commit_pos: Optional[torch.Tensor] = None
+    # Empty for fused commits, otherwise (workspace rows, ring rows, positions).
+    commit_rows: tuple[torch.Tensor, ...] = ()
 
     def bind(self, fm) -> None:
         # Graph refresh writes into this layout, so every metadata tensor must alias it.
@@ -50,19 +48,15 @@ class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):
             or self.indices.shape != other.indices.shape
         ):
             raise ValueError("request-window graph geometry must stay fixed")
-        if not self.direct and (
-            (self.commit_src is None) != (other.commit_src is None)
-            or self.commit_dst.shape != other.commit_dst.shape
+        if len(self.commit_rows) != len(other.commit_rows) or (
+            self.commit_rows and self.commit_rows[0].shape != other.commit_rows[0].shape
         ):
             raise ValueError("request-window commit geometry must stay fixed")
         super().copy_(other)
         if self.direct:
             self.page_table.copy_(other.page_table)
-            return
-        if self.commit_src is not None:
-            self.commit_src.copy_(other.commit_src)
-        self.commit_dst.copy_(other.commit_dst)
-        self.commit_pos.copy_(other.commit_pos)
+        for dst, src in zip(self.commit_rows, other.commit_rows):
+            dst.copy_(src)
 
 
 def _zero_pad(t: torch.Tensor, rows: int) -> torch.Tensor:
@@ -110,20 +104,18 @@ class NPURequestWindow(RequestWindow):
         floor=None,
     ) -> NPUWindowLayout:
         pos = positions.reshape(-1).to(torch.int64)
-        rows = int(pos.numel())
-        if rows == 0:
-            raise ValueError("request-window layout needs at least one query")
+        rows = pos.numel()
         device = pos.device
         slots = req.reshape(-1).to(device=device, dtype=torch.int64)
-        bs = int(slots.numel())
-        counts_cpu = counts if isinstance(counts, (list, tuple)) else None
-        if counts_cpu is not None:
-            if sum(counts_cpu) != rows:
+        bs = slots.numel()
+        host_counts = isinstance(counts, (list, tuple))
+        if host_counts:
+            total = sum(counts)
+            if total != rows:
                 raise ValueError(
-                    f"request-window lengths describe {sum(counts_cpu)} rows "
-                    f"for {rows} positions"
+                    f"request-window lengths describe {total} rows for {rows} positions"
                 )
-            counts_t = async_h2d(counts_cpu, dtype=torch.int64, device=device)
+            counts_t = async_h2d(counts, dtype=torch.int64, device=device)
         else:
             counts_t = torch.as_tensor(
                 counts, dtype=torch.int64, device=device
@@ -133,8 +125,9 @@ class NPURequestWindow(RequestWindow):
                 f"request-window lengths describe {counts_t.numel()} requests "
                 f"for {bs} request slots"
             )
-        row_req = slots.repeat_interleave(counts_t, output_size=rows)
-        # NPU uses the native torch path in the shared layout builder.
+        row_req = slots.clamp(0, self.num_slots - 1).repeat_interleave(
+            counts_t, output_size=rows
+        )
         shared = window_layout(
             row_req,
             pos,
@@ -144,36 +137,24 @@ class NPURequestWindow(RequestWindow):
             floor=floor,
             num_groups=bs,
         )
-        commit_src = None
-        if counts_cpu is None:
-            # Keep a fixed shape when the host does not know the retained row count.
-            dst = self.row_loc(row_req.clamp(0, self.num_slots - 1), pos)
-            commit_dst = torch.where(shared.commit_mask, dst, self.sink_row)
-            commit_pos = pos
-        else:
-            # Only truncating a later request can leave a gap in the suffix.
-            if any(n > self.capacity for n in counts_cpu[1:]):
-                rows_to_keep = [
-                    i
-                    for n, end in zip(counts_cpu, accumulate(counts_cpu))
-                    for i in range(end - min(n, self.capacity), end)
-                ]
-                keep = async_h2d(rows_to_keep, dtype=torch.int64, device=device)
-                commit_src = keep + shared.history_loc.numel()
-            else:
-                keep = slice(max(0, counts_cpu[0] - self.capacity), None)
+        commit_rows = ()
+        # Above 8K rows on Ascend 950, compact writes avoid scanning every query per layer.
+        if pos.is_cpu or (host_counts and rows > 8192):
+            keep = shared.commit_mask
+            if not pos.is_cpu:
+                keep = rows_where(keep, sum(min(n, self.capacity) for n in counts))
             commit_pos = pos[keep]
-            commit_dst = self.row_loc(
-                row_req[keep].clamp(0, self.num_slots - 1), commit_pos
+            commit_rows = (
+                shared.write_loc[keep].long(),
+                self.row_loc(row_req[keep], commit_pos),
+                commit_pos,
             )
         return NPUWindowLayout(
             **msgspec.structs.asdict(shared),
             page_table=identity_page_table(
                 bs, ceil_div(shared.size, self.page_size), device
             ),
-            commit_src=commit_src,
-            commit_dst=commit_dst,
-            commit_pos=commit_pos.to(self.tags.dtype),
+            commit_rows=commit_rows,
         )
 
     def build_direct_layout(
@@ -307,12 +288,10 @@ class NPURequestWindow(RequestWindow):
 
     @override
     def _copy_history(self, layer: int, layout: WindowLayout) -> None:
-        self._workspace_bytes.index_copy_(
-            0,
-            layout.history_loc.to(torch.int64),
-            self._state_bytes[layer].index_select(
-                0, layout.history_src.to(torch.int64)
-            ),
+        # Both layout builders put history in a contiguous workspace prefix.
+        src = layout.history_src
+        torch.index_select(
+            self._state_bytes[layer], 0, src, out=self._workspace_bytes[: src.numel()]
         )
 
     @override
@@ -331,15 +310,22 @@ class NPURequestWindow(RequestWindow):
                 self._tags_layout = layout
             self._tags_layer = layer
             return
-        dst = layout.commit_dst
-        workspace = self._workspace_bytes
-        rows = (
-            workspace[layout.size - dst.numel() : layout.size]
-            if layout.commit_src is None
-            else workspace.index_select(0, layout.commit_src)
-        )
-        self._state_bytes[layer].index_copy_(0, dst, rows)
-        self.tags[layer].index_copy_(0, dst, layout.commit_pos)
+        if layout.commit_rows:
+            src, dst, pos = layout.commit_rows
+            self._state_bytes[layer].index_copy_(
+                0, dst, self._workspace_bytes.index_select(0, src)
+            )
+            self.tags[layer].index_copy_(0, dst, pos)
+        else:
+            commit_packed_rows(
+                self.workspace.kv_buffer[0],
+                self.state.kv_buffer[layer],
+                self.tags[layer],
+                layout,
+                page_size=self.page_size,
+                capacity=self.capacity,
+                layout=None,
+            )
         self.prepared = None
 
 

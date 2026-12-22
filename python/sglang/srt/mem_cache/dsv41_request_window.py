@@ -109,14 +109,14 @@ def window_layout(
     n = pos.numel()
     if n == 0:
         raise ValueError("request-window layout needs at least one query")
-    if req.is_cuda and not _is_hip:
+    if not _is_hip and req.device.type in ("cuda", "npu"):
         from sglang.kernels.ops.kvcache.dsv41_window_layout import build_window_layout
 
         group, first, last = _first_row_offsets(req)
         if (
             num_groups is not None
             and resolve_level() >= InvariantCheckLevel.WARN
-            and not _capturing()
+            and not is_device_stream_capturing(req.device)
         ):
             expect(_WINDOW_GROUPS_FIT, group[-1:] < num_groups, msg="request runs")
         return WindowLayout(
@@ -268,10 +268,6 @@ def copy_packed_tokens(src, dst, src_loc, dst_loc, *, page_size, layout=KVLayout
     if not src_loc.numel():
         return
     copy_packed_rows(src, dst, src_loc, dst_loc, page_size=page_size, layout=layout)
-
-
-def _capturing() -> bool:
-    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
 class PackedWindowView(msgspec.Struct, frozen=True, kw_only=True):

@@ -886,7 +886,7 @@ class TestWindowIndices(CustomTestCase):
         for counts in ([20, 2], torch.tensor([20, 2])):
             window = self._request_window(torch.float8_e4m3fn)
             layout = window.build_extend_layout(req, pos, counts=counts, window=8)
-            self.assertIsNone(layout.commit_src)
+            self.assertEqual(layout.commit_mask.tolist(), [False] * 4 + [True] * 18)
             window.activate(layout)
             data = torch.arange(22, dtype=torch.uint8)[:, None].expand(-1, 4)
             window.buffer(0).view(torch.uint8)[layout.write_loc.long()] = data
