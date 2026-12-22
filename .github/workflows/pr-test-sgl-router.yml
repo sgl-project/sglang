@@ -27,6 +27,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # PyTorch stack for scripts/ci/cuda/ci_install_dependency.sh. Set here because
+  # some self-hosted runners export an older CU_VERSION into the job environment.
+  CU_VERSION: cu134
   SGLANG_IS_IN_CI: true
 
 jobs:
@@ -49,7 +52,7 @@ jobs:
               - 'rust/Cargo.toml'
               - 'rust/sglang-processor/**'
               - 'rust/sglang-api-types/**'
-              - 'rust/sglang-runtime-v1-types/**'
+              - 'python/sglang/srt/multimodal/media_networks.json'
               - 'proto/**'
               - '.github/workflows/pr-test-sgl-router.yml'
               - '.github/workflows/_pr-test-sgl-router-build.yml'
@@ -92,6 +95,9 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
           sparse-checkout: sgl-router/tests/fixtures/tokenizer_parity
 
       - name: Fetch the parity matrix tokenizers
@@ -126,6 +132,9 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
       # Best effort: the sccache release CDN fails intermittently.
       - name: Configure sccache
@@ -214,6 +223,9 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
       - uses: ./.github/actions/download-sgl-router
         with:
           artifact_name: ${{ needs.sgl-router-build.outputs.artifact_name }}
@@ -261,6 +273,9 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Fork PR code under pull_request_target: safe because pr-gate.yml approved this exact
+          # commit first and the checkout keeps no credentials (persist-credentials: false).
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
       # Push and dispatch runs hold HF_TOKEN, so they build from source rather than trust
       # a cache. PR runs hold no token and can restore it.
       - uses: ./.github/actions/download-rust-ext

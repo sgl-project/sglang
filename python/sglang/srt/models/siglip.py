@@ -105,6 +105,7 @@ class SiglipEncoderLayer(nn.Module):
         qkv_backend: Optional[str] = None,
         flatten_batch: bool = True,
         use_data_parallel: bool = False,
+        one_image_per_call: bool = False,
     ) -> None:
         super().__init__()
         if norm_layer is None:
@@ -117,6 +118,7 @@ class SiglipEncoderLayer(nn.Module):
             projection_size=config.hidden_size,
             use_qkv_parallel=True,
             flatten_batch=flatten_batch,
+            one_image_per_call=one_image_per_call,
             qkv_backend=qkv_backend,
             use_data_parallel=use_data_parallel,
             quant_config=quant_config,
@@ -149,7 +151,6 @@ class SiglipEncoderLayer(nn.Module):
         hidden_states = self.self_attn(
             hidden_states,
             attention_mask=attn_mask,
-            # causal_attention_mask=causal_attention_mask,
         )
 
         hidden_states = residual + hidden_states
@@ -179,6 +180,7 @@ class SiglipEncoder(nn.Module):
         act_layer: Callable[[], nn.Module] = QuickGELU,
         flatten_batch: bool = True,
         use_data_parallel: bool = False,
+        one_image_per_call: bool = False,
     ) -> None:
         super().__init__()
 
@@ -194,6 +196,7 @@ class SiglipEncoder(nn.Module):
                     qkv_backend=qkv_backend,
                     act_layer=act_layer,
                     flatten_batch=flatten_batch,
+                    one_image_per_call=one_image_per_call,
                     use_data_parallel=use_data_parallel,
                     quant_config=quant_config,
                     prefix=add_prefix(f"layers.{layer_idx}", prefix),
@@ -234,6 +237,7 @@ class SiglipVisionTransformer(nn.Module):
         act_layer: Callable[[], nn.Module] = QuickGELU,
         flatten_batch: bool = True,
         use_data_parallel: bool = False,
+        one_image_per_call: bool = False,
     ) -> None:
         super().__init__()
 
@@ -249,17 +253,11 @@ class SiglipVisionTransformer(nn.Module):
             qkv_backend=qkv_backend,
             act_layer=act_layer,
             flatten_batch=flatten_batch,
+            one_image_per_call=one_image_per_call,
             use_data_parallel=use_data_parallel,
             quant_config=quant_config,
             prefix=add_prefix("encoder", prefix),
         )
-
-        num_hidden_layers = config.num_hidden_layers
-        if len(self.encoder.layers) > config.num_hidden_layers:
-            raise ValueError(
-                f"The original encoder only has {num_hidden_layers} "
-                f"layers, but you requested {len(self.encoder.layers)} layers."
-            )
 
         # VisionAttention in SiglipEncoderLayer is multihead attention
         self.post_layernorm = nn.LayerNorm(embed_dim, eps=config.layer_norm_eps)
@@ -276,12 +274,7 @@ class SiglipVisionTransformer(nn.Module):
             self.post_layernorm.weight.dtype
         )
 
-        return_all_hidden_states = False
-
-        last_hidden_state = self.encoder(
-            inputs_embeds=hidden_states,
-            return_all_hidden_states=return_all_hidden_states,
-        )
+        last_hidden_state = self.encoder(inputs_embeds=hidden_states)
 
         last_hidden_state = self.post_layernorm(last_hidden_state)
 
@@ -299,6 +292,7 @@ class SiglipVisionModel(nn.Module):
         act_layer: Callable[[], nn.Module] = QuickGELU,
         flatten_batch: bool = True,
         use_data_parallel: bool = False,
+        one_image_per_call: bool = False,
     ):
         super().__init__()
         self.vision_model = SiglipVisionTransformer(
@@ -306,6 +300,7 @@ class SiglipVisionModel(nn.Module):
             qkv_backend=qkv_backend,
             act_layer=act_layer,
             flatten_batch=flatten_batch,
+            one_image_per_call=one_image_per_call,
             use_data_parallel=use_data_parallel,
             quant_config=quant_config,
             prefix=add_prefix("vision_model", prefix),
