@@ -49,6 +49,9 @@ class LinkerAttachment:
             return False, (
                 "--enable-linker-mla-dedup does not support runtime attach or detach."
             )
+        if self._cache.pp_size > 1:
+            # PP0 runs this before relaying it, so a PP-wide collective would deadlock.
+            return False, "Runtime attach or detach does not support --pp-size > 1."
         if not attach:
             # A failed detach is fatal on every rank; let it terminate the scheduler.
             return True, self.detach()
