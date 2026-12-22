@@ -116,7 +116,7 @@ def set_mla_kv_buffer(
     module = set_mla_kv_buffer_module(nope_bytes, rope_bytes, is_arch_support_pdl())
     module.set_mla_kv_buffer(
         buf,
-        loc,
+        loc.contiguous(),
         src_nope,
         src_rope,
         num_warps,

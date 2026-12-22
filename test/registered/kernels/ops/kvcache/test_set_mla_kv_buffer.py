@@ -5,6 +5,7 @@ import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.kvcache.mla_buffer import (
+    get_mla_kv_buffer_triton,
     set_mla_kv_buffer_naive,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
@@ -47,7 +48,7 @@ def _ref(kv_buffer, loc, cache_k_nope, cache_k_rope):
     kv_view[loc.long(), nope_dim : nope_dim + src_rope.shape[-1]] = src_rope
 
 
-def _check_random_write(batch_size, shape, dtype, loc_dtype=None):
+def _check_random_write(batch_size, shape, dtype, loc_dtype=None, *, strided=False):
     nope_dim, rope_dim = shape
 
     def random_tensor(rows, width):
@@ -63,6 +64,8 @@ def _check_random_write(batch_size, shape, dtype, loc_dtype=None):
     loc = torch.randperm(CACHE_SIZE - 1, device=DEVICE)[:batch_size] + 1
     if loc_dtype is not None:
         loc = loc.to(loc_dtype)
+    if strided:
+        loc = torch.stack((torch.zeros_like(loc), loc), dim=1)[:, 1]
 
     set_mla_kv_buffer(kv_buffer, loc, cache_k_nope, cache_k_rope)
     _ref(kv_ref, loc, cache_k_nope, cache_k_rope)
@@ -78,9 +81,10 @@ def test_set_mla_kv_buffer_correctness(dtype, shape, batch_size):
 
 
 @pytest.mark.parametrize("loc_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("strided", [False, True])
 @CUDA_TMA_ONLY
-def test_set_mla_kv_buffer_loc_dtypes(loc_dtype):
-    _check_random_write(128, (512, 64), torch.bfloat16, loc_dtype)
+def test_set_mla_kv_buffer_loc_dtypes(loc_dtype, strided):
+    _check_random_write(128, (512, 64), torch.bfloat16, loc_dtype, strided=strided)
 
 
 @CUDA_TMA_ONLY
@@ -168,6 +172,24 @@ def test_set_mla_kv_buffer_zero_index_can_be_written_when_skip_disabled():
 
 
 @pytest.mark.parametrize("rope_dim", [TRITON_ROPE_DIM, 0])
+def test_mla_kv_buffer_strided_locations(rope_dim):
+    # Column 1 is the slot. Column 0 contains unrelated, valid indices.
+    loc = torch.tensor([[1, 4], [2, 0], [3, 5]], device=DEVICE)[:, 1]
+    nope = torch.arange(3 * TRITON_NOPE_DIM, device=DEVICE).view(3, 1, -1).bfloat16()
+    rope = nope[..., :rope_dim].contiguous()
+    kv = nope.new_zeros((6, 1, TRITON_NOPE_DIM + rope_dim))
+    expected = kv.clone()
+    expected[loc[[0, 2]]] = torch.cat((nope, rope), dim=-1)[[0, 2]]
+    set_mla_kv_buffer_triton(kv, loc, nope, rope)
+    torch.testing.assert_close(kv, expected)
+
+    out_nope = torch.empty_like(nope)
+    out_rope = torch.empty_like(rope)
+    get_mla_kv_buffer_triton(kv, loc, out_nope, out_rope)
+    torch.testing.assert_close(torch.cat((out_nope, out_rope), dim=-1), expected[loc])
+
+
+@pytest.mark.parametrize("rope_dim", [TRITON_ROPE_DIM, 0])
 @pytest.mark.parametrize("loc_dtype", [torch.int32, torch.int64])
 def test_set_mla_kv_buffer_triton_reserved_skip_index(loc_dtype, rope_dim):
     kv_buffer, cache_k_nope, cache_k_rope = _write_around_reserved_slot(
@@ -233,7 +255,8 @@ def test_set_mla_kv_buffer_triton_fp8_quant_reserved_skip_index():
 
 
 @pytest.mark.parametrize("dcp_rank", range(4))
-def test_set_mla_kv_buffer_triton_fp8_quant_dcp_owner_rows(dcp_rank):
+@pytest.mark.parametrize("strided", [False, True])
+def test_set_mla_kv_buffer_triton_fp8_quant_dcp_owner_rows(dcp_rank, strided):
     dcp_world_size = 4
     fp8_dtype = torch.float8_e4m3fnuz if torch.version.hip else torch.float8_e4m3fn
     # DCP-widened locs: every residue, the reserved slot 0 (owned by rank 0),
@@ -243,6 +266,8 @@ def test_set_mla_kv_buffer_triton_fp8_quant_dcp_owner_rows(dcp_rank):
         dtype=torch.int64,
         device=DEVICE,
     )
+    if strided:
+        loc = torch.stack((loc, torch.full_like(loc, 0)), dim=1)[:, 0]
     cache_k_nope = torch.randn(
         (loc.numel(), 1, TRITON_NOPE_DIM), dtype=torch.bfloat16, device=DEVICE
     )

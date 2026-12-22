@@ -241,6 +241,8 @@ def _set_mla_kv_buffer_impl(
         )
         return
 
+    # KV kernels index loc as a flat array, including under DCP.
+    loc = loc.contiguous()
     has_rope = cache_k_rope is not None and cache_k_rope.numel() > 0
     n_loc = loc.numel()
     nope_dim = cache_k_nope.shape[-1]
@@ -384,7 +386,7 @@ def set_mla_kv_buffer_cast_triton(
         kv_buffer,
         cache_k_nope,
         cache_k_rope,
-        loc,
+        loc.contiguous(),
         reserved_skip_index,
         kv_buffer.stride(0),
         cache_k_nope.stride(0),
@@ -499,7 +501,7 @@ def set_mla_kv_buffer_triton_fp8_quant(
         kv_buffer_fp8,
         cache_k_nope,
         cache_k_rope,
-        loc,
+        loc.contiguous(),
         reserved_skip_index,
         kv_buffer_fp8.stride(0),
         cache_k_nope.stride(0),
@@ -578,7 +580,7 @@ def set_mla_kv_scale_buffer_triton(
         kv_buffer,
         cache_k_nope,
         cache_k_rope,
-        loc,
+        loc.contiguous(),
         reserved_skip_index,
         kv_buffer.stride(0),
         cache_k_nope.stride(0),
@@ -652,6 +654,7 @@ def get_mla_kv_buffer_triton(
 ):
     # The source data type will be implicitly converted to the target data type.
     nope_dim = cache_k_nope.shape[-1]  # 512
+    loc = loc.contiguous()
     n_loc = loc.numel()
     grid = (n_loc,)
 
