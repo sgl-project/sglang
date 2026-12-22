@@ -245,7 +245,11 @@ class VerifyStep(msgspec.Struct, frozen=True):
         return logits, sampling_info
 
     def commit(
-        self, accept: _Accept, *, logits_output: LogitsProcessorOutput
+        self,
+        accept: _Accept,
+        *,
+        logits_output: LogitsProcessorOutput,
+        logprobs_folded: bool = False,
     ) -> _Accept:
         """Cut each request whose custom logit processor reads no uncommitted
         output ids to its first token (into a new accept), commit the accept to
@@ -263,7 +267,11 @@ class VerifyStep(msgspec.Struct, frozen=True):
             )
         if self.watermark is not None:
             self.watermark.commit(accept)
-        if batch.return_logprob and not batch.forward_mode.is_idle():
+        if (
+            batch.return_logprob
+            and not logprobs_folded
+            and not batch.forward_mode.is_idle()
+        ):
             accept.compute_logprobs(batch, logits_output)
         return accept
 
