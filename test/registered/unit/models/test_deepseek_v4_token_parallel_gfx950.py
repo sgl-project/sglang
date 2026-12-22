@@ -5,12 +5,17 @@ reduce-scattered or selected row must equal the full-row reference bit for bit:
 the feature's accuracy rests on all gathers being exact, and on the exit gather
 returning exactly the tail rows the rest of the forward reads. Summed values are
 small integers, so fp32 / bf16 reductions are exact in any order.
+
+A fake AITER engine checks the start-up path: the reduce-scatter engine is built
+with the mesh algorithm and preflighted, and a failed preflight fails the start.
 """
 
 import socket
+import sys
 import traceback
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest import mock
 
 import torch
 import torch.distributed as dist
@@ -276,6 +281,141 @@ class TestTokenParallelLayout(unittest.TestCase):
             for name, ok in res:
                 with self.subTest(rank=rank, check=name):
                     self.assertTrue(ok)
+
+
+class _FakeFlyQuickAllReduce:
+    """ROCm/aiter#7444's FlyQuickAllReduce on CPU: algorithm is keyword-only and
+    required, and compile_sp checks reduce_scatter's size rules."""
+
+    preflight_error = None
+
+    def __init__(
+        self, *, group, device, rank, world_size, inbox_memory="auto", algorithm
+    ):
+        if algorithm != "mesh":
+            raise ValueError(f"reduce_scatter needs the mesh algorithm: {algorithm}")
+        self.device = torch.device("cpu")
+        self.world_size = world_size
+        self.preflighted = False
+
+    def compile_sp(self, full, shard):
+        full_bytes = full.numel() * full.element_size()
+        shard_bytes = shard.numel() * shard.element_size()
+        if full_bytes != self.world_size * shard_bytes or full_bytes % (32 << 10):
+            raise ValueError(f"sizes {tuple(full.shape)} / {tuple(shard.shape)}")
+        if self.preflight_error is not None:
+            raise self.preflight_error
+        self.preflighted = True
+
+
+class TestReduceScatterStartUp(unittest.TestCase):
+    def setUp(self):
+        quick_allreduce = ModuleType("aiter.ops.flydsl.quick_allreduce")
+        quick_allreduce.FlyQuickAllReduce = _FakeFlyQuickAllReduce
+        self.group = SimpleNamespace(world_size=WORLD, rank_in_group=1, cpu_group=None)
+        runtime_context = ModuleType("sglang.srt.runtime_context")
+        runtime_context.get_parallel = lambda: SimpleNamespace(tp_group=self.group)
+        modules = {
+            "aiter": ModuleType("aiter"),
+            "aiter.ops": ModuleType("aiter.ops"),
+            "aiter.ops.flydsl": ModuleType("aiter.ops.flydsl"),
+            "aiter.ops.flydsl.quick_allreduce": quick_allreduce,
+            "sglang.srt.runtime_context": runtime_context,
+        }
+        for patcher in (
+            mock.patch.dict(sys.modules, modules),
+            mock.patch.object(torch.cuda, "current_device", return_value=0),
+            mock.patch.object(tp, "_INT4_RS_ENGINE", None),
+            mock.patch.object(tp, "_COMM", None),
+            mock.patch.object(_FakeFlyQuickAllReduce, "preflight_error", None),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.model = SimpleNamespace(config=SimpleNamespace(hidden_size=4096))
+
+    def test_engine_builds_with_the_mesh_algorithm(self):
+        """#7444's constructor requires algorithm: without it the build raised
+        TypeError and the server ran without token-parallel prefill."""
+        self.assertIsInstance(
+            tp._int4_reduce_scatter_engine(self.group), _FakeFlyQuickAllReduce
+        )
+
+    def test_failed_preflight_fails_the_start(self):
+        """A preflight that fails (JIT build, residency) must stop the start, not
+        raise in the first reduce_scatter of a live prefill."""
+        _FakeFlyQuickAllReduce.preflight_error = RuntimeError("residency check")
+        with mock.patch.object(tp, "_static_ineligible", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "aiter#7444"):
+                tp.check_at_start_up(self.model)
+        self.assertIsNone(tp._COMM)
+
+    def test_start_up_check_follows_the_static_check(self):
+        """A model the static check refuses (V4-Flash, TP 1) builds nothing; an
+        accepted one gets preflighted collectives for its prefills."""
+        with mock.patch.object(tp, "_static_ineligible", return_value="tp 1"):
+            tp.check_at_start_up(self.model)
+        self.assertIsNone(tp._INT4_RS_ENGINE)
+        self.assertIsNone(tp._COMM)
+        with mock.patch.object(tp, "_static_ineligible", return_value=None):
+            tp.check_at_start_up(self.model)
+        self.assertTrue(tp._COMM._engine.preflighted)
+
+
+class TestStaticCheck(unittest.TestCase):
+    def test_process_wide_refusals(self):
+        """TP 1, DP / CP attention and a2a MoE must be refused by the static check:
+        the start-up check builds the AITER engine for every model it accepts."""
+        model = SimpleNamespace(
+            config=SimpleNamespace(model_type="deepseek_v41"),
+            hc_pre_from_prev_sublayer=False,
+        )
+        pure_tp = dict(
+            tp_size=WORLD, attn_tp_size=WORLD, attn_dp_size=1, attn_cp_size=1
+        )
+        cases = [
+            ("tp 1", dict(pure_tp, tp_size=1, attn_tp_size=1), True),
+            (
+                "DP / CP attention",
+                dict(pure_tp, attn_tp_size=1, attn_dp_size=WORLD),
+                True,
+            ),
+            ("DP / CP attention", dict(pure_tp, attn_cp_size=2), True),
+            ("a2a MoE", pure_tp, False),
+            ("needs the hc_pre_from_prev layer loop", pure_tp, True),
+        ]
+        utils = ModuleType("sglang.srt.utils")
+        utils.is_hip = utils.is_gfx95_supported = lambda: True
+        for want, parallel, a2a_none in cases:
+            runtime_context = ModuleType("sglang.srt.runtime_context")
+            runtime_context.get_parallel = lambda p=parallel: SimpleNamespace(**p)
+            moe = ModuleType("sglang.srt.layers.moe")
+            moe.get_moe_a2a_backend = lambda n=a2a_none: SimpleNamespace(
+                is_none=lambda: n
+            )
+            modules = {
+                "sglang.srt.runtime_context": runtime_context,
+                "sglang.srt.layers.moe": moe,
+                "sglang.srt.utils": utils,
+            }
+            with (
+                self.subTest(want=want, parallel=parallel),
+                mock.patch.dict(sys.modules, modules),
+            ):
+                self.assertEqual(tp._static_check(model), want)
+
+
+class TestStateScope(unittest.TestCase):
+    def test_state_is_per_batch_and_cleared_on_errors(self):
+        """A layer that raises inside the region must not leave a state that a
+        later batch's wo_b would reduce-scatter with."""
+        batch, other = object(), object()
+        with mock.patch.object(tp, "_ACTIVE", SimpleNamespace(forward_batch=batch)):
+            self.assertIsNotNone(tp.token_parallel_state(batch))
+            self.assertIsNone(tp.token_parallel_state(other))
+            with self.assertRaises(ValueError):
+                with tp.layer_loop_scope():
+                    raise ValueError("layer failed")
+            self.assertIsNone(tp.token_parallel_state(batch))
 
 
 if __name__ == "__main__":

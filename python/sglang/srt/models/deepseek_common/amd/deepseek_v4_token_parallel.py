@@ -52,7 +52,8 @@ ROW_ALIGN = 16
 PACK_ALIGN = 16
 
 _ACTIVE: Optional[TokenParallelState] = None
-_DISABLED_REASON: Optional[str] = None
+# Built by check_at_start_up, where the static check accepts the model.
+_COMM: Optional[Collectives] = None
 _LOGGED: set = set()
 
 
@@ -248,11 +249,20 @@ class SglangCollectives(Collectives):
 
     name = "aiter-int4"
 
-    def __init__(self, group):
+    def __init__(self, group, hidden_size: int):
+        """Collective over the TP group: builds the engine and runs AITER's
+        reduce-scatter preflight (JIT build, residency check, cross-rank vote),
+        which the first reduce_scatter would otherwise run inside a forward."""
         self.group = group
         self.world = group.world_size
         self.rank = group.rank_in_group
         self._engine = _int4_reduce_scatter_engine(group)
+        full = torch.empty(
+            (self.world * ROW_ALIGN, hidden_size),
+            dtype=torch.bfloat16,
+            device=self._engine.device,
+        )
+        self._engine.compile_sp(full=full, shard=torch.empty_like(full[:ROW_ALIGN]))
 
     def all_gather(self, out: torch.Tensor, inp: torch.Tensor) -> None:
         self.group.all_gather_into_tensor(
@@ -263,18 +273,24 @@ class SglangCollectives(Collectives):
         self._engine.reduce_scatter(inp, out)
 
 
-def require_int4_reduce_scatter() -> None:
-    """Fail at start-up when the installed AITER lacks the INT4 reduce-scatter
-    the switch needs."""
-    try:
-        from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduce
+def check_at_start_up(model) -> None:
+    """With the switch on, where the static check accepts the model: build the
+    collectives and run the reduce-scatter preflight, so an AITER without a working
+    INT4 reduce-scatter fails the start instead of a prefill."""
+    global _COMM
+    if _static_ineligible(model) is not None:
+        return
+    from sglang.srt.runtime_context import get_parallel
 
-        FlyQuickAllReduce.reduce_scatter
-    except (ImportError, AttributeError) as e:
+    try:
+        _COMM = SglangCollectives(
+            group=get_parallel().tp_group, hidden_size=model.config.hidden_size
+        )
+    except Exception as e:
         raise RuntimeError(
             "SGLANG_DSV4_TOKEN_PARALLEL_PREFILL=1 needs the INT4 reduce-scatter of "
-            "ROCm/aiter#7444 (FlyQuickAllReduce.reduce_scatter), which the "
-            "installed AITER does not have"
+            "ROCm/aiter#7444 (FlyQuickAllReduce.reduce_scatter, mesh algorithm), "
+            "which failed to build or to pass its preflight"
         ) from e
 
 
@@ -283,20 +299,20 @@ _INT4_RS_ENGINE = None
 
 def _int4_reduce_scatter_engine(group):
     """One FlyQuickAllReduce per process for the reduce-scatters, separate from
-    the INT4 all-reduce engine. Built on first use (a collective over the TP CPU
-    group); the first reduce_scatter runs compile_sp (also a collective)."""
+    the INT4 all-reduce engine (a collective over the TP CPU group)."""
     global _INT4_RS_ENGINE
     if _INT4_RS_ENGINE is None:
         from aiter.ops.flydsl.quick_allreduce import FlyQuickAllReduce
 
         t0 = time.time()
-        # reduce_scatter runs on the uncached inbox only.
+        # reduce_scatter needs the mesh algorithm and the uncached inbox.
         _INT4_RS_ENGINE = FlyQuickAllReduce(
             group=group.cpu_group,
             device=torch.device("cuda", torch.cuda.current_device()),
             rank=group.rank_in_group,
             world_size=group.world_size,
             inbox_memory="uncached",
+            algorithm="mesh",
         )
         _log_once(
             "int4-rs",
@@ -426,14 +442,18 @@ def token_parallel_state(forward_batch) -> Optional[TokenParallelState]:
     return state if state is not None and state.forward_batch is forward_batch else None
 
 
-def active_state() -> Optional[TokenParallelState]:
-    """The state of the forward in flight (for callees without the forward batch)."""
-    return _ACTIVE
-
-
 def exit_token_parallel() -> None:
     global _ACTIVE
     _ACTIVE = None
+
+
+@contextlib.contextmanager
+def layer_loop_scope():
+    """Around the layer loop: no token-parallel state outlives it, also when it raises."""
+    try:
+        yield
+    finally:
+        exit_token_parallel()
 
 
 # ---------------------------------------------------------------------------
@@ -478,12 +498,25 @@ def _static_ineligible(model) -> Optional[str]:
 
 
 def _static_check(model) -> Optional[str]:
+    from sglang.srt.layers.moe import get_moe_a2a_backend
+    from sglang.srt.runtime_context import get_parallel
     from sglang.srt.utils import is_gfx95_supported, is_hip
 
     if not (is_hip() and is_gfx95_supported()):
         return "needs ROCm gfx950"
     if model.config.model_type not in ("deepseek_v41", "deepseek_v41_text"):
         return f"model_type {model.config.model_type}"
+    par = get_parallel()
+    if par.tp_size < 2:
+        return "tp 1"
+    if (
+        par.attn_tp_size != par.tp_size
+        or par.attn_dp_size != 1
+        or par.attn_cp_size != 1
+    ):
+        return "DP / CP attention"
+    if not get_moe_a2a_backend().is_none():
+        return "a2a MoE"
     if not model.hc_pre_from_prev_sublayer:
         return "needs the hc_pre_from_prev layer loop"
     if model.late_layer_start is None or not model.tail_writes_source_kv:
@@ -538,7 +571,6 @@ def _dynamic_ineligible(
     from sglang.srt.layers.attention.dsv4.dsv41_sparse import DeepseekV41Indexer
     from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
     from sglang.srt.layers.cp.utils import is_cp_active
-    from sglang.srt.layers.moe import get_moe_a2a_backend
     from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang.srt.model_executor.runner import get_is_capture_mode
@@ -550,19 +582,8 @@ def _dynamic_ineligible(
 
     if forward_batch.forward_mode != ForwardMode.EXTEND:
         return "not a plain extend"
-    par = get_parallel()
-    if par.tp_size < 2:
-        return "tp 1"
-    if num_tokens < max(config.min_tokens, par.tp_size**2):
+    if num_tokens < max(config.min_tokens, get_parallel().tp_size ** 2):
         return "short"
-    if (
-        par.attn_tp_size != par.tp_size
-        or par.attn_dp_size != 1
-        or par.attn_cp_size != 1
-    ):
-        return "DP / CP attention"
-    if not get_moe_a2a_backend().is_none():
-        return "a2a MoE"
     if is_cp_active(forward_batch):
         return "CP"
     if (
@@ -631,7 +652,7 @@ def enter_token_parallel(
     global _ACTIVE
     _ACTIVE = None
     config = _config(model)
-    if not config.enabled or _DISABLED_REASON is not None:
+    if not config.enabled:
         return None
     num_tokens = hidden_states.shape[0]
     reason = _static_ineligible(model)
@@ -653,11 +674,12 @@ def enter_token_parallel(
             "skip:" + reason, "this forward stays replicated (%s); logged once", reason
         )
         return None
-    comm = _collectives()
-    if comm is None:
-        return None
+    if _COMM is None:
+        raise RuntimeError(
+            "token-parallel prefill: check_at_start_up did not build the collectives"
+        )
     state = TokenParallelState(
-        num_tokens, input_ids, comm, end_layer=model.late_layer_start
+        num_tokens, input_ids, _COMM, end_layer=model.late_layer_start
     )
     state.forward_batch = forward_batch
     _ACTIVE = state
@@ -669,40 +691,9 @@ def enter_token_parallel(
         state.local,
         model.start_layer,
         model.late_layer_start,
-        comm.name,
+        _COMM.name,
     )
     return state
-
-
-_COMM: Optional[Collectives] = None
-
-
-def _collectives() -> Optional[Collectives]:
-    """The process's collectives, built on the first eligible forward. The ranks
-    agree on the outcome once, over the TP CPU group, so no rank waits in a
-    collective the others skip."""
-    global _COMM, _DISABLED_REASON
-    if _COMM is not None:
-        return _COMM
-    import torch.distributed as dist
-
-    from sglang.srt.runtime_context import get_parallel
-
-    group = get_parallel().tp_group
-    comm, ok = None, 1.0
-    try:
-        comm = SglangCollectives(group)
-    except Exception:  # noqa: BLE001
-        ok = 0.0
-        logger.exception("%s reduce-scatter engine failed to build", LOG_PREFIX)
-    flag = torch.tensor([ok])
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group.cpu_group)
-    if flag.item() < 1.0:
-        _DISABLED_REASON = "reduce-scatter engine unavailable on some rank"
-        logger.warning("%s DISABLED for this process: %s", LOG_PREFIX, _DISABLED_REASON)
-        return None
-    _COMM = comm
-    return _COMM
 
 
 # ---------------------------------------------------------------------------

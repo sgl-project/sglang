@@ -3173,7 +3173,11 @@ class MQALayer(MqaAttentionBase):
             inv_rope=inv_rope,
             wo_a_quant_freqs=wo_a_quant_freqs,
         )
-        projected = self._project_wo_b(o, defer_all_reduce)
+        projected = (
+            self._project_wo_b(o, defer_all_reduce)
+            if tp_state is None
+            else token_parallel.project_wo_b(attn=self, o=o, state=tp_state)
+        )
         return (
             query_layout.gather(projected)
             if enable_decode_dp_for_prefill_cp
@@ -3373,9 +3377,6 @@ class MQALayer(MqaAttentionBase):
     def _project_wo_b(self, o, defer_all_reduce: bool = False):
         from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 
-        tp_state = token_parallel.active_state()
-        if tp_state is not None:
-            return token_parallel.project_wo_b(self, o, tp_state)
         defer_all_reduce = defer_all_reduce and (
             self.attn_tp_size > 1
             and (
@@ -4305,7 +4306,7 @@ class DeepseekV4Model(nn.Module):
         if not self.lora_bounded_replay:
             self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
         if _is_gfx95_supported and envs.SGLANG_DSV4_TOKEN_PARALLEL_PREFILL.get():
-            token_parallel.require_int4_reduce_scatter()
+            token_parallel.check_at_start_up(self)
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4778,7 +4779,6 @@ class DeepseekV4Model(nn.Module):
                         input_ids_global=input_ids_global,
                     )
         if tp_state is not None:
-            token_parallel.exit_token_parallel()
             raise RuntimeError(
                 "token-parallel prefill left the layer loop without its exit"
             )
@@ -5055,11 +5055,14 @@ class DeepseekV4Model(nn.Module):
             del hidden_states
             # Restore the original adapter rows before logits, also on errors.
             with (
-                ExitStack()
-                if self.lora_bounded_replay
-                and forward_batch.forward_mode.is_extend_without_speculative()
-                else nullcontext()
-            ) as lora_scope:
+                (
+                    ExitStack()
+                    if self.lora_bounded_replay
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                    else nullcontext()
+                ) as lora_scope,
+                token_parallel.layer_loop_scope(),
+            ):
                 hidden_states, last_pre, tail = self._forward_layers_hc_pre_from_prev(
                     positions,
                     layer_input.pop(),
