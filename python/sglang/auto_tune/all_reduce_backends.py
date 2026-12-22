@@ -2,7 +2,7 @@
 
 All AITER- and SGLang-specific knowledge lives here: the source directories to scan
 (``SCAN_DIRS``), skipped classes (``SKIP_CLASSES``), quantization/env patterns, the
-default callable method allowlist (``CALLABLE_METHODS``), and the ``BACKEND_FOR_METHOD``
+default callable method allowlist (``CALLABLE_METHODS``), and the ``CALLABLE_ADAPTER_MAP``
 dispatch table mapping each method name to its ``AllReduceBackend`` adapter.
 
 ``torch`` is imported lazily-safe so ``scan_comms.py`` can import the constants without
@@ -86,33 +86,58 @@ HIP_QR_METHOD = "quick_all_reduce"
 LAMPORT_METHOD = "lamport_all_reduce"
 
 
+def _capture_register_enabled() -> bool:
+    """SGLang's memory saver turns off registration for CUDA graph capture; the opposite is passed on."""
+    from sglang.srt.environ import envs
+
+    return not envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+
+
+# Constructor parameters the tuner fills in, by name, from the process group, device and FlyDSL
+# schedule of the opener. A name not here is filled only if it has a default. Each value is
+# computed when that parameter is asked for, so a class that does not take it reads nothing.
+# Update this when a scanned class's constructor changes in AITER or SGLang.
+CONSTRUCT_PARAM_VAL: Dict[str, Callable[[ProcessGroup, torch.device, str], Any]] = {
+    "group": lambda group, device, algorithm: group,
+    "cpu_group": lambda group, device, algorithm: group,
+    "algorithm": lambda group, device, algorithm: algorithm,
+    "device": lambda group, device, algorithm: device,
+    "rank": lambda group, device, algorithm: dist.get_rank(group=group),
+    "world_size": lambda group, device, algorithm: dist.get_world_size(group=group),
+    "enable_register_for_capturing": lambda group, device, algorithm: (
+        _capture_register_enabled()
+    ),
+}
+
+# Default mapping from callable all-reduce method name to its ``AllReduceBackend`` adapter class.
+# Order defines selection priority in ``select_methods`` when a class exposes multiple methods.
+CALLABLE_ADAPTER_MAP: Dict[str, str] = {
+    "outplace_all_reduce": "PlainARBackend",
+    HIP_QR_METHOD: "QuickARBackend",
+    "custom_all_reduce": "CustomARBackend",
+    "all_reduce": "PlainARBackend",
+    "allreduce": "QuantARBackend",
+    "fly_ar": "FlyDSLBackend",
+    "pcie_ipc_all_reduce": "PcieIpcBackend",
+    LAMPORT_METHOD: "LamportARBackend",
+}
+
+# Default callable all-reduce method names recognised by ``scan_comms.py`` (override with ``--callable``).
+CALLABLE_METHODS: Tuple[str, ...] = tuple(CALLABLE_ADAPTER_MAP)
+
+
 def select_methods(methods: Sequence[str]) -> Tuple[str, ...]:
     """Select the competition method(s) for a scanned communicator class.
 
-    - If an ``outplace*`` method exists alongside others, pick it.
-    - Otherwise preserve specialized entry points (``quick_all_reduce``, ``custom_all_reduce``)
-      before falling back to ``all_reduce`` or the first surviving method, so the worker
-      dispatches the same path the server uses (env setup, cap lifting, graph registration).
+    - Pick the highest-priority method according to ``CALLABLE_METHODS`` order
+      (falling back to the first surviving method for custom ``--callable`` names).
     - Keep ``lamport_all_reduce`` as a separate gfx1250 entry when present.
     """
     out: list[str] = []
     lamport = [m for m in methods if m == LAMPORT_METHOD]
     rest = [m for m in methods if m != LAMPORT_METHOD]
     if rest:
-        if len(rest) > 1:
-            outplace = [m for m in rest if m.lower().startswith("outplace")]
-            if outplace:
-                out.append(outplace[0])
-            elif HIP_QR_METHOD in rest:
-                out.append(HIP_QR_METHOD)
-            elif "custom_all_reduce" in rest:
-                out.append("custom_all_reduce")
-            elif "all_reduce" in rest:
-                out.append("all_reduce")
-            else:
-                out.append(rest[0])
-        else:
-            out.append(rest[0])
+        out.append(next((m for m in CALLABLE_METHODS if m in rest), rest[0]))
     out.extend(lamport)
     return tuple(out)
 
@@ -416,21 +441,6 @@ class LamportARBackend(AllReduceBackend):
         return self.comm.lamport_all_reduce(tensor)
 
 
-BACKEND_FOR_METHOD: Dict[str, type[AllReduceBackend]] = {
-    "custom_all_reduce": CustomARBackend,
-    "quick_all_reduce": QuickARBackend,
-    "allreduce": QuantARBackend,
-    "fly_ar": FlyDSLBackend,
-    "pcie_ipc_all_reduce": PcieIpcBackend,
-    "outplace_all_reduce": PlainARBackend,
-    "all_reduce": PlainARBackend,
-    "lamport_all_reduce": LamportARBackend,
-}
-
-# Default callable all-reduce method names recognised by ``scan_comms.py`` (override with ``--callable``).
-CALLABLE_METHODS: Tuple[str, ...] = tuple(BACKEND_FOR_METHOD)
-
-
 def _constructor_parameters(cls: type) -> Dict[str, inspect.Parameter]:
     """Parameters ``cls`` can be called with, including those forwarded through ``**kwargs``."""
     merged: Dict[str, inspect.Parameter] = {}
@@ -479,22 +489,8 @@ def _construct(
             inspect.Parameter.VAR_KEYWORD,
         ):
             continue
-        if name in ("group", "cpu_group"):
-            kwargs[name] = group
-        elif name == "algorithm":
-            kwargs[name] = algorithm
-        elif name == "device":
-            kwargs["device"] = device
-        elif name == "rank":
-            kwargs["rank"] = dist.get_rank(group=group)
-        elif name == "world_size":
-            kwargs["world_size"] = dist.get_world_size(group=group)
-        elif name == "enable_register_for_capturing":
-            from sglang.srt.environ import envs
-
-            kwargs[
-                "enable_register_for_capturing"
-            ] = not envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+        if name in CONSTRUCT_PARAM_VAL:
+            kwargs[name] = CONSTRUCT_PARAM_VAL[name](group, device, algorithm)
         elif param.default is inspect.Parameter.empty:
             raise TypeError(f"{cls.__name__} requires {name}")
     return cls(**kwargs)
@@ -515,8 +511,10 @@ def open_backend(
     method = params["method"]
     if not method:
         return None, "no callable method in params"
-    adapter_cls = BACKEND_FOR_METHOD.get(method)
-    if adapter_cls is None:
+    adapter_name = CALLABLE_ADAPTER_MAP.get(method)
+    if adapter_name is not None:
+        adapter_cls: type[AllReduceBackend] = globals()[adapter_name]
+    else:
         adapter_cls = QuantARBackend if params["quant_suffix"] else PlainARBackend
 
     qualname = params["qualname"]

@@ -338,8 +338,8 @@ def backend_plan(
     scan: AiterScan,
     sglang: SglangScan,
     quant: str,
-    ignore_acr_max_size: bool = False,
-    ignore_scr_max_size: bool = False,
+    ignore_acr_max_size: bool = True,
+    ignore_scr_max_size: bool = True,
     qr_cast_bf16_to_fp16: bool = True,
     skip: Sequence[str] = (),
 ) -> Tuple[Dict[str, OpenerSpec], Tuple[str, ...], Tuple[str, ...], Tuple[str, ...]]:
@@ -472,9 +472,8 @@ def _list_block(
 def _scan_files(
     root: Path,
     relatives: Sequence[Path],
-    callable_methods: Sequence[str] = CALLABLE_METHODS,
+    callable_methods: Sequence[str],
 ) -> Tuple[Tuple[FoundComm, ...], Tuple[str, ...], Tuple[str, ...], bool]:
-    callable_set = frozenset(callable_methods)
     found: List[FoundComm] = []
     regimes: List[str] = []
     fly: List[str] = []
@@ -494,7 +493,7 @@ def _scan_files(
             continue
         found_any = True
         for source in files:
-            _read_source(root, source, found, regimes, fly, callable_set)
+            _read_source(root, source, found, regimes, fly, callable_methods)
     unique: List[FoundComm] = []
     seen: set[str] = set()
     for item in found:
@@ -516,7 +515,7 @@ def _read_source(
     found: List[FoundComm],
     regimes: List[str],
     fly: List[str],
-    callable_set: frozenset[str] = frozenset(CALLABLE_METHODS),
+    callable_methods: Sequence[str],
 ) -> None:
     try:
         tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
@@ -538,8 +537,8 @@ def _read_source(
             quant = matched.group(1).upper() if matched else ""
             if quant:
                 fly.append(quant)
-            if _is_communicator(node, callable_set):
-                methods = _comm_methods(node, callable_set)
+            if _is_communicator(node, callable_methods):
+                methods = _comm_methods(node, callable_methods)
                 hip = HIP_QR_METHOD in methods
                 found.append(
                     FoundComm(
@@ -608,13 +607,13 @@ def _constructor_quant(node: ast.ClassDef) -> str:
 
 def _comm_methods(
     node: ast.ClassDef,
-    callable_set: frozenset[str] = frozenset(CALLABLE_METHODS),
+    callable_methods: Sequence[str],
 ) -> Tuple[str, ...]:
     names: List[str] = []
     for child in node.body:
         if (
             isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and child.name in callable_set
+            and child.name in callable_methods
             and child.name not in names
         ):
             names.append(child.name)
@@ -623,11 +622,11 @@ def _comm_methods(
 
 def _is_communicator(
     node: ast.ClassDef,
-    callable_set: frozenset[str] = frozenset(CALLABLE_METHODS),
+    callable_methods: Sequence[str],
 ) -> bool:
     if node.name.startswith("_") or node.name in SKIP_CLASSES:
         return False
-    if _comm_methods(node, callable_set):
+    if _comm_methods(node, callable_methods):
         return True
     return bool(COMM_NAME.search(node.name) or QUANT_CLASS.search(node.name))
 
@@ -693,6 +692,8 @@ def classification_rows(
     sglang: SglangScan,
     quant: str,
     skip: Sequence[str] = (),
+    ignore_acr_max_size: bool = True,
+    ignore_scr_max_size: bool = True,
 ) -> List[Dict[str, str]]:
     """One row per competitor the tuner plans at ``quant``, and one per class it does not plan.
 
@@ -704,7 +705,14 @@ def classification_rows(
     a row per regime, because it competes twice. A class with regimes but no ``FP`` is ``left out``.
     ``invoked_by`` says how the regime is selected.
     """
-    plan, _skipped, defaulted, left_out = backend_plan(scan, sglang, quant, skip=skip)
+    plan, _skipped, defaulted, left_out = backend_plan(
+        scan,
+        sglang,
+        quant,
+        ignore_acr_max_size=ignore_acr_max_size,
+        ignore_scr_max_size=ignore_scr_max_size,
+        skip=skip,
+    )
     planned: Dict[str, List[str]] = {}
     for spec in plan.values():
         planned.setdefault(spec["params"]["qualname"], []).append(
@@ -787,6 +795,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
     )
     parser.add_argument(
+        "--ignore-acr-max-size",
+        type=int,
+        choices=(0, 1),
+        default=1,
+        help="1 (default): lift AITER custom all-reduce max size cap, as in round.py. 0 keeps the cap.",
+    )
+    parser.add_argument(
+        "--ignore-scr-max-size",
+        type=int,
+        choices=(0, 1),
+        default=1,
+        help="1 (default): lift SGLang custom all-reduce max size cap, as in round.py. 0 keeps the cap.",
+    )
+    parser.add_argument(
         "--output",
         default=DEFAULT_OUTPUT_NAME,
         help="CSV file to write; a directory gets %(default)s inside it. Default %(default)s.",
@@ -815,7 +837,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 file=sys.stderr,
             )
 
-    rows = classification_rows(scan, sglang, args.qr_quant, skip)
+    rows = classification_rows(
+        scan,
+        sglang,
+        args.qr_quant,
+        skip,
+        ignore_acr_max_size=bool(args.ignore_acr_max_size),
+        ignore_scr_max_size=bool(args.ignore_scr_max_size),
+    )
     output = Path(args.output)
     if output.is_dir() or args.output.endswith(("/", os.sep)):
         output = output / DEFAULT_OUTPUT_NAME
