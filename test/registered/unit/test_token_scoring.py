@@ -446,6 +446,7 @@ class TestSWAMultiItemScoringIngressGuard(CustomTestCase):
             custom_logit_processor=None,
             bidir_prefix_len=-1,
             require_reasoning=False,
+            initial_reasoning_state=None,
             return_hidden_states=False,
             return_routed_experts=False,
             routed_experts_start_len=0,
