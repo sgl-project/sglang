@@ -612,6 +612,7 @@ def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
         assert state.calls == state.signal == 0
 
         pending = state.submit(layer, x, x, plan=plan, write_rows=write)
+        assert pending.can_chain is push
         sender = state.copy_stream if push else stream
         assert state.memops.mock_calls == [
             call.write(sender, state.peer_flag, i) for i in (1, 2, 3)
